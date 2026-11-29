@@ -153,9 +153,47 @@ def post_skip(req, body):
     return req._send(200, {"ok": True})
 
 
+def _pending_reply_record(con, history):
+    if history["ticket"]["stage"] != "blocked" or not history["current_block"]["reply_pending"]:
+        return None
+    # The configuration record can replace the displayed question while its answer is still queued.
+    event = con.execute("""SELECT id FROM events WHERE ticket_gid=? AND kind='reply'
+                           ORDER BY id DESC LIMIT 1""", (history["ticket"]["gid"],)).fetchone()
+    reply_id = f"event:{event['id']}" if event else "pending-reply"
+    entry = next((entry for entry in history["timeline"] if entry["id"] == reply_id), None)
+    if entry and entry["kind"] == "reply":
+        return entry["data"].get("block_id") or reply_id
+    return None
+
+
 def post_reply(req, body):
     # only records the answer; the host prechecks (every 5 min) relaunch the agent with it
-    P.request_reply(body["ticket"], body.get("text") or "")
+    ticket, answer = body["ticket"], body.get("text") or ""
+    if "record_id" not in body and "project" not in body:
+        P.request_reply(ticket, answer)
+        return req._send(200, {"ok": True})
+
+    project, record_id = body.get("project"), body.get("record_id")
+    if not all(isinstance(value, str) and value for value in (project, record_id)):
+        return req._send(400, {"error": "project and record_id are required"})
+
+    # The project detail and its record IDs come from the ticket history API.
+    from .. import ticket_history
+
+    with closing(db()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        history = ticket_history.detail(con, project, ticket)
+        block = history and history["current_block"]
+        target = None
+        if block:
+            if not answer.strip():
+                target = _pending_reply_record(con, history)
+            elif block["can_reply"]:
+                target = block["record_id"]
+        if target == record_id:
+            P.request_reply(ticket, answer, db=lambda: con)
+    if target != record_id:
+        return req._send(409, {"error": "막힘 상태가 바뀌었어요. 최신 기록을 확인해 주세요."})
     return req._send(200, {"ok": True})
 
 

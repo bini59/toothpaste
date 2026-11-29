@@ -30,10 +30,15 @@ try {
       id: "테스트 프로젝트", section, conv: section === "settings" ? "repo 1" : "", part: section === "settings" ? "deploy" : "",
     });
   }
+  const gid = "gh:bini59/toothpaste#92";
+  const blocked = parseHash(projectHref("demo", "blocked", gid));
+  assert.equal(blocked.tab, "projects");
+  assert.deepEqual(parseProjectSub(blocked.sub), { id: "demo", section: "blocked", conv: gid, part: "" });
   assert.equal(parseHash("#projects/demo/settings/repo/deploy").scrollScope, "#projects/demo/settings");
   const projects = [{ id: "demo", unsorted: false, repos: [{ name: "demo-repo" }] }];
   assert.equal(routeReplacement(parseHash("#projects/demo-repo/settings"), projects), "#projects/demo/settings/demo-repo");
   assert.equal(routeReplacement(parseHash("#projects/demo-repo/chat/c1"), projects), "#projects/demo/chat/c1");
+  assert.equal(routeReplacement(parseHash(projectHref("demo-repo", "blocked", gid)), projects), blocked.hash);
   assert.equal(routeReplacement(parseHash("#projects/demo/settings"), projects), undefined);
   assert.equal(routeReplacement(parseHash("#settings/history"), null), "#history");
   assert.equal(routeReplacement(parseHash(""), []), "#start");
