@@ -8,6 +8,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import closing
+from datetime import datetime
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -148,8 +149,10 @@ class DashboardHTTPTest(unittest.TestCase):
     def test_ticket_history_keeps_questions_answers_and_relaunches(self):
         gid = "gh:example/dashboard#1"
         self.con.execute("INSERT INTO tickets(gid,key,repo_override,stage) VALUES (?, 'DEMO-1','dashboard','in_progress')", (gid,))
-        self.con.execute("""INSERT INTO runs(ticket_gid,repo,worktree_path,worktree_name,state,ws_status)
-                            VALUES (?,'dashboard',?,'demo-1','active','in-progress')""", (gid, str(self.root)))
+        old_handle = f"456 {self.root}/first.log"
+        self.con.execute("""INSERT INTO runs(ticket_gid,repo,worktree_path,worktree_name,state,ws_status,terminal)
+                            VALUES (?,'dashboard',?,'demo-1','active','in-progress',?)""",
+                         (gid, str(self.root), old_handle))
         self.con.commit()
 
         def block(text):
@@ -169,15 +172,32 @@ class DashboardHTTPTest(unittest.TestCase):
         stale = pipeline.find_ticket(self.con, gid)
         reply("")
         self.assertFalse(self.history()[1]["current_block"]["reply_pending"])
-        with mock.patch.object(review.R, "launch") as launch:
+        with mock.patch.object(review.R, "running", return_value=True), mock.patch.object(review.R, "stop") as stop, \
+             mock.patch.object(review.R, "launch") as launch:
             self.assertFalse(review.unblock(self.con, stale, log=lambda *_: None))
+            stop.assert_not_called()
             launch.assert_not_called()
+            self.assertEqual(review.latest_run(self.con, gid)["terminal"], old_handle)
         reply("두 번째 답장")
-        launch = f"789 {self.root}/second.log"
-        with mock.patch.object(review.R, "launch", return_value=launch):
+        new_handle = f"789 {self.root}/second.log"
+
+        def stop_old(_):
+            self.assertTrue(self.con.in_transaction)
+
+        def launch_new(*_, **__):
+            self.assertTrue(self.con.in_transaction)
+            return new_handle
+
+        with mock.patch.object(review.R, "running", return_value=True), \
+             mock.patch.object(review.R, "stop", side_effect=stop_old) as stop, \
+             mock.patch.object(review.R, "launch", side_effect=launch_new) as launch:
             self.assertFalse(review.unblock(self.con, stale, log=lambda *_: None))
+            stop.assert_not_called()
+            launch.assert_not_called()
             ticket = pipeline.find_ticket(self.con, gid)
             self.assertTrue(review.unblock(self.con, ticket, log=lambda *_: None))
+            stop.assert_called_once_with(old_handle)
+            launch.assert_called_once()
             pipeline.restage(self.con)
             self.con.commit()
         self.assertIsNone(self.history()[1]["current_block"])
@@ -199,8 +219,10 @@ class DashboardHTTPTest(unittest.TestCase):
         reply("질문이 바뀌기 전 답장")
         stale = pipeline.find_ticket(self.con, gid)
         block("BLOCKED: 다른 질문")
-        with mock.patch.object(review.R, "launch") as launch:
+        with mock.patch.object(review.R, "running", return_value=True), mock.patch.object(review.R, "stop") as stop, \
+             mock.patch.object(review.R, "launch") as launch:
             self.assertFalse(review.unblock(self.con, stale, log=lambda *_: None))
+            stop.assert_not_called()
             launch.assert_not_called()
         data = self.history()[1]
         self.assertFalse(data["current_block"]["reply_pending"])
@@ -324,6 +346,80 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertEqual(runner.last_message(f"789 {log}", final_only=True), "Which table?")
         transcript.unlink()
         self.assertEqual(runner.last_message(f"789 {log}", final_only=True), "")
+
+    def test_ticket_history_recovers_legacy_claude_messages(self):
+        logs = self.root / "agents"
+        logs.mkdir()
+        config_dir = self.root / "claude"
+        folder = config_dir / "projects" / "old-project"
+        folder.mkdir(parents=True)
+        start = datetime.fromisoformat("2026-11-01T00:00:00Z").timestamp()
+        self.con.execute("INSERT INTO tickets(gid,key,repo_override,stage) VALUES ('legacy','T-1','dashboard','blocked')")
+        self.con.execute("INSERT INTO tickets(gid,key,repo_override,stage) VALUES ('memo','T-2','dashboard','blocked')")
+
+        def saved_run(log, answer):
+            log.write_text("private-runtime-output")
+            Path(f"{log}.json").write_text(json.dumps({"agent": "claude", "cwd": str(self.root), "session": log.stem,
+                                                       "started": start, "transcript_home": str(config_dir)}))
+            records = [
+                {"type": "user", "timestamp": "2026-11-01T00:00:00Z", "message": {
+                    "content": [{"type": "text", "text": "private-user-prompt"}]}},
+                {"type": "assistant", "timestamp": "2026-11-01T00:00:01Z", "message": {
+                    "content": [{"type": "text", "text": answer}, {"type": "tool_use", "input": "private-command"}]}},
+                {"type": "assistant", "isSidechain": True, "timestamp": "2026-11-01T00:00:02Z", "message": {
+                    "content": [{"type": "text", "text": "private-subagent"}]}},
+            ]
+            transcript = folder / f"{log.stem}.jsonl"
+            transcript.write_text("".join(json.dumps(record) + "\n" for record in records))
+            return transcript
+
+        reason = "agent exited (code 1) without marking the PR ready"
+        blocked_log, message_log, memo_log = (logs / f"{name}.log" for name in ("blocked", "message", "memo"))
+        blocked_transcript = saved_run(blocked_log, "Which table?")
+        message_transcript = saved_run(message_log, "Earlier execution answer\nSECRET_TOKEN=private-secret")
+        with message_transcript.open("a") as f:
+            f.write(json.dumps({"type": "assistant", "timestamp": "2026-11-02T00:00:00Z", "message": {
+                "content": [{"type": "text", "text": "private-after-run"}]}}) + "\n")
+        saved_run(memo_log, "Which column?")
+        foreign_log = self.root / "foreign.log"
+        saved_run(foreign_log, "private-outside-log")
+        alias_log = logs / "alias.log"
+        Path(f"{alias_log}.json").symlink_to(Path(f"{foreign_log}.json"))
+        linked_log = logs / "linked.log"
+        linked_transcript = saved_run(linked_log, "private-linked-transcript")
+        linked_transcript.rename(self.root / linked_transcript.name)
+        linked_transcript.symlink_to(self.root / linked_transcript.name)
+        core.event(self.con, "agent_exit", "old-job: BLOCKED: private-mixed-log", "legacy")
+        exit_event = self.con.execute("SELECT last_insert_rowid()").fetchone()[0]
+        notifications.blocked(self.con, "legacy", f"BLOCKED: private-mixed-log\n({reason}; log {blocked_log})", "dashboard")
+        self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,exit_event,started_at,finished_at)
+                                VALUES (?,'work','legacy',?,?,?)""",
+                             [(str(log), exit_event if log == blocked_log else None, start, start + 2)
+                              for log in (blocked_log, message_log, foreign_log, alias_log, linked_log)])
+        self.con.execute("""INSERT INTO runs(ticket_gid,repo,terminal,state,ws_comment)
+                            VALUES ('memo','dashboard',?,'active',?)""",
+                         (f"789 {memo_log}", f"BLOCKED: private-memo-log\n({reason}; log {memo_log})"))
+        self.con.commit()
+
+        with mock.patch.object(runner, "LOGS", logs):
+            code, data = self.history("legacy")
+            self.assertEqual(code, 200)
+            self.assertEqual([r["text"] for r in data["timeline"] if r["kind"] == "block"], [f"Which table?\n{reason}"])
+            self.assertEqual([r["text"] for r in data["timeline"] if r["kind"] == "agent_message"],
+                             ["Earlier execution answer\n[redacted]"])
+            self.assertNotIn("private-", json.dumps(data))
+            code, data = self.history("memo")
+            self.assertEqual(code, 200)
+            self.assertEqual([r["text"] for r in data["timeline"] if r["category"] == "message"], [f"Which column?\n{reason}"])
+            record_id = data["current_block"]["record_id"]
+            self.assertEqual(self.call("POST", "/api/reply", {"ticket": "memo", "text": "Use the first column"})[0], 200)
+            data = self.history("memo")[1]
+            self.assertEqual(data["current_block"]["record_id"], record_id)
+            self.assertEqual([r["text"] for r in data["timeline"] if r["kind"] == "block"], [f"Which column?\n{reason}"])
+            blocked_transcript.unlink()
+            message_transcript.unlink()
+            data = self.history("legacy")[1]
+            self.assertEqual([r["text"] for r in data["timeline"] if r["category"] == "message"], [reason])
 
     def test_callbacks_static_assets_and_downloads(self):
         dist = self.root / "web" / "dist"

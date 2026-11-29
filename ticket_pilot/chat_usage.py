@@ -65,6 +65,9 @@ def transcript(cwd: str, session: str, start: float, end: float | None, *,
         return _total(())
     for source in paths:
         try:
+            if on_text and (source.is_symlink() or source.resolve().parent.parent != projects.resolve()
+                            or not source.is_file()):
+                continue
             with source.open("rb") as f:
                 for line in f:
                     row = _json(line)

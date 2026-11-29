@@ -335,14 +335,16 @@ def unblock(con, t, dry_run=False, log=print) -> bool:
         return False
 
     def reply_still_pending():
-        # Dispatch read the reply before preparing the worktree. Serialize the launch with reply edits.
+        # Serialize stopping and relaunching the agent with edits to the queued reply.
         own_transaction = not con.in_transaction
         if own_transaction:
             con.execute("BEGIN IMMEDIATE")
-        current = con.execute("SELECT stage,reply FROM tickets WHERE gid=?", (t["gid"],)).fetchone()
+        current = con.execute("SELECT stage,reply,milestone_error FROM tickets WHERE gid=?", (t["gid"],)).fetchone()
         current_run = latest_run(con, t["gid"])
-        if (current and current["stage"] == "blocked" and current["reply"] == t["reply"] and current["reply"]
-                and current_run and all(current_run[k] == r[k] for k in ("id", "ws_comment", "terminal", "state"))):
+        if (current and current["stage"] == "blocked" and current["milestone_error"] is None
+                and current["reply"] and current["reply"] == t["reply"]
+                and current_run and all(current_run[k] == r[k] for k in (
+                    "id", "repo", "worktree_path", "branch", "ws_status", "ws_comment", "terminal", "state"))):
             return True
         if own_transaction:
             con.rollback()
@@ -350,7 +352,7 @@ def unblock(con, t, dry_run=False, log=print) -> bool:
 
     comment = f"answered: {t['reply']}"[:120]
     try:
-        handle = relaunch(con, r, brief, f"{slug(t['key'])}-unblock", comment, ticket=t, before_launch=reply_still_pending)
+        handle = relaunch(con, r, brief, f"{slug(t['key'])}-unblock", comment, ticket=t, before_relaunch=reply_still_pending)
     except Exception as e:  # noqa: BLE001
         event(con, "error", f"{t['key']}: unblock launch failed: {e}", t["gid"])
         con.commit()
@@ -375,19 +377,19 @@ def st_agent() -> str:
     return R.resolve(None)["tool"]
 
 
-def relaunch(con, r, brief: str, tag: str, comment: str, *, ticket=None, before_launch=None) -> str | None:
+def relaunch(con, r, brief: str, tag: str, comment: str, *, ticket=None, before_relaunch=None) -> str | None:
     """Start the agent again in a run's worktree (rework / conflict / unblock); returns the new handle.
     An agent still running there is stopped first: two agents on one branch fight over it."""
+    if before_relaunch and not before_relaunch():
+        return None
+    if ticket is not None and (err := notion_tickets.retry_error(con, ticket, lock=True)):
+        raise notion.NotionError(err)
     if R.running(r["terminal"]):
         R.stop(r["terminal"])
     if (r["branch"] or "").startswith(M.PREFIX) and r["worktree_path"]:
         # milestone PR worktree: subtask merges may have moved the branch on GitHub since the checkout
         run(["git", "-C", r["worktree_path"], "pull", "-q", "--ff-only"], timeout=180, check=False)
-    if before_launch and not before_launch():
-        return None
     rp = con.execute("SELECT path FROM repos WHERE name=?", (r["repo"],)).fetchone()
-    if ticket is not None and (err := notion_tickets.retry_error(con, ticket, lock=True)):
-        raise notion.NotionError(err)
     mirror_orca(r, "in-progress", comment)
     handle = R.launch(r["worktree_path"], brief, tag, repo_path=rp["path"] if rp else None,
                       agent=R.repo_extra(r["repo"]).get("agent"), capture_final=True)

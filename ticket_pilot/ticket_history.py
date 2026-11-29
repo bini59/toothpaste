@@ -19,6 +19,7 @@ SYSTEM_EVENTS = {
 }
 BLOCK_CAUSES = {"agent_exit", "agent_timeout", "check_fail", "rework_cap", "violation", "ws_set_blocked"}
 EXIT_CAUSES = {"agent_exit", "agent_timeout"}
+RETAINED_TEXT_LIMIT = 64_000
 EXIT_PATH = re.compile(r"(without marking the PR ready); log [^\n]*", re.IGNORECASE)
 EXIT_REASON = re.compile(
     r"(?m)^\(?(agent (?:stopped after \d+ min \(agent_max_min\)|exited \(code (?:-?\d+|None)\))"
@@ -138,13 +139,13 @@ def _system_text(row):
 
 
 def _sidecar(log, suffix):
-    """Read bounded final output or the exit code, never combined output, stderr, prompts or metadata."""
+    """Read a bounded sidecar file in the runner's log directory."""
     try:
         path = Path(f"{log}{suffix}")
         if path.parent.resolve() != runner.LOGS.resolve() or path.is_symlink() or not path.is_file():
             return None
         with path.open(encoding="utf-8", errors="replace") as f:
-            return f.read(64_000).strip()
+            return f.read(RETAINED_TEXT_LIMIT).strip()
     except (OSError, ValueError, RuntimeError):
         return None
 
@@ -245,16 +246,32 @@ def detail(con, project, gid):
             add(f"event:{ident}", at, "system", kind, _system_text(row), order=ident, actor=row["actor"], block_id=anchors.get(aid))
 
     executions = _execution_rows(con, gid, runs)
+
+    def execution_message(log):
+        if text := _sidecar(log, ".last"):
+            return text
+        if metadata := _sidecar(log, ".json"):
+            end = executions[log].get("finished_at") or None
+            return runner.claude_transcript_answer(metadata, end=end)[:RETAINED_TEXT_LIMIT]
+
     exit_logs = {row["exit_event"]: log for log, row in executions.items() if row.get("exit_event") is not None}
+    latest_block = next(reversed(blocks.values()), None)
+    block_logs = set()
     for ident, row in blocks.items():
         cause = causes.get(ident)
-        legacy_log = exit_logs.get(cause["id"]) if cause and cause["block_id"] is None else None
-        body = _block_text(row["body"], cause, _sidecar(legacy_log, ".last") if legacy_log else None)
+        log = exit_logs.get(cause["id"]) if cause else None
+        legacy = cause is None or cause["block_id"] is None
+        if (legacy and not log and row is latest_block and last_run and notifications.matches_block(row, preview)
+                and EXIT_REASON.search(row["body"] or "") and (path := runner.log_path(last_run["terminal"]))):
+            log = str(path)
+        if log:
+            block_logs.add(log)
+        final = execution_message(log) if log and legacy else None
+        body = _block_text(row["body"], cause, final)
         add(anchors[ident], row["ts"], "message", "block", body, order=cause["id"] if cause else 0,
             cause=cause["kind"] if cause else None)
 
     current_id = None
-    latest_block = next(reversed(blocks.values()), None)
     reported_blocks = {notifications.blocked_text(b["body"]) for b in blocks.values() if b["body"]}
     reported_memos = {e["detail"]: f"event:{e['id']}" for e in events if e["kind"] == "agent_message"}
     for r in runs:
@@ -269,9 +286,12 @@ def detail(con, project, gid):
                 memo_id = anchors[latest_block["id"]]
             elif question not in reported_blocks or r is last_run:
                 ident = notifications.run_block_id(r["id"], latest_block and latest_block["id"])
-                log = runner.log_path(r["terminal"]) if EXIT_REASON.search(question) else None
+                path = runner.log_path(r["terminal"]) if EXIT_REASON.search(question) else None
+                log = str(path) if path else None
+                if log:
+                    block_logs.add(log)
                 memo_id = add(ident, r["updated_at"], "message", "block",
-                              _block_text(question, final=_sidecar(log, ".last") if log else None), cause=None)
+                              _block_text(question, final=execution_message(log) if log else None), cause=None)
         elif not memo.startswith("answered: "):
             memo_id = reported_memos.get(memo) or add(f"run-memo:{r['id']}", r["updated_at"], "message", "workspace_memo", memo)
         if r is last_run:
@@ -281,7 +301,6 @@ def detail(con, project, gid):
     if t["reply"] and latest_reply is None:
         add("pending-reply", None, "message", "reply", t["reply"], block_id=current_id)
 
-    block_event_ids = {row["id"] for row in causes.values()}
     reported_text = [(timestamp(e["ts"]), visible_text(e["detail"])) for e in events if e["kind"] == "agent_message"]
     reported_text.extend((timestamp(blocks[ident]["ts"]), visible_text(blocks[ident]["body"]))
                          for ident, cause in causes.items() if cause["kind"] == "ws_set_blocked")
@@ -293,9 +312,9 @@ def detail(con, project, gid):
         execution_id = "execution:" + sha256(Path(log).name.encode()).hexdigest()[:24]
         add(execution_id, started, "result", "execution", finished_at=finished, exit_code=code, tool=row.get("tool"),
             workspace_signal=None if row.get("has_ws_set") is None else bool(row["has_ws_set"]), run_id=row.get("run_id"))
-        if row.get("exit_event") in block_event_ids:
+        if log in block_logs:
             continue  # the exit's message is part of the saved question
-        if text := _sidecar(log, ".last"):
+        if text := execution_message(log):
             start, end = row.get("started_at"), row.get("finished_at")
             answer = visible_text(notifications.blocked_text(text))
             if row.get("has_ws_set") and (

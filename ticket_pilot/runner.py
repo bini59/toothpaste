@@ -513,8 +513,8 @@ def claude_turn_usage(handle: str | None, end: float | None) -> tuple:
     return (None,) * 5
 
 
-def _legacy_claude_answer(log: Path) -> str:
-    """An older Claude ticket run only has a combined log. Recover assistant text from its own session."""
+def claude_transcript_answer(metadata: str, *, end: float | None = None) -> str:
+    """Recover the latest assistant text in the execution's saved Claude session."""
     answer, newest = "", 0
 
     def on_text(at, text):
@@ -523,18 +523,21 @@ def _legacy_claude_answer(log: Path) -> str:
             answer, newest = text, at
 
     try:
-        meta = json.loads(Path(f"{log}.json").read_text())
-        if meta.get("agent") == "claude" and meta.get("session"):
-            chat_usage.transcript(meta["cwd"], meta["session"], meta["started"], None,
+        meta = json.loads(metadata)
+        if (meta.get("agent") == "claude" and meta.get("session")
+                and type(meta.get("started")) in (int, float) and 0 < meta["started"]):
+            chat_usage.transcript(meta["cwd"], meta["session"], meta["started"], end,
                                   on_text=on_text, config_dir=meta.get("transcript_home"))
-    except (OSError, TypeError, ValueError, KeyError, AttributeError, RuntimeError):
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, RuntimeError, OverflowError):
         pass
     return answer.strip()
 
 
 def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = False) -> str:
-    """The agent's final message (often its question for the owner): codex writes it to <log>.last (-o), claude -p
-    prints nothing else. Keeps the end, where the question usually is. final_only excludes old combined logs."""
+    """Read the agent's final message, keeping the end where the question usually is.
+
+    With final_only, use the dedicated output file or retained Claude assistant text.
+    """
     _, log = _parts(handle)
     if not log:
         return ""
@@ -548,8 +551,13 @@ def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = Fa
             text = text.rpartition("--- agent\n")[2].strip()
         if text:
             return text if len(text) <= limit else "…" + text[-limit:]
-    if final_only and (text := _legacy_claude_answer(log)):
-        return text if len(text) <= limit else "…" + text[-limit:]
+    if final_only:
+        try:
+            text = claude_transcript_answer(Path(f"{log}.json").read_text())
+        except (OSError, UnicodeError):
+            return ""
+        if text:
+            return text if len(text) <= limit else "…" + text[-limit:]
     return ""
 
 
