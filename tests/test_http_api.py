@@ -158,3 +158,57 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertIsNone(self.actors.get(timeout=2))
         row = self.con.execute("SELECT message, actor FROM events WHERE kind='view'").fetchone()
         self.assertEqual(tuple(row), ("board", "Owner"))
+
+    def test_project_reply_only_changes_the_displayed_block(self):
+        from importlib.util import find_spec
+
+        from ticket_pilot import notifications
+
+        if find_spec("ticket_pilot.ticket_history") is None:
+            self.skipTest("requires the ticket history API (TOOTHPASTE-91)")
+
+        gid = "gh:example/dashboard#7"
+        self.con.execute("INSERT INTO tickets(gid,key,name,repo_override,stage) VALUES (?,?,?,'dashboard','blocked')",
+                         (gid, "DEMO-7", "Question"))
+        self.con.execute("""INSERT INTO runs(ticket_gid,repo,worktree_name,worktree_path,state,ws_status)
+                            VALUES (?,'dashboard','demo-7',?,'active','todo')""", (gid, str(self.root)))
+
+        def block(question):
+            comment = f"BLOCKED: {question}"
+            with self.con:
+                self.con.execute("UPDATE runs SET ws_comment=? WHERE ticket_gid=?", (comment, gid))
+                notifications.blocked(self.con, gid, comment, "dashboard")
+
+        def record_id():
+            query = urlencode({"project": "demo", "ticket": gid})
+            status, data, _ = self.call("GET", f"/api/tickets/history?{query}")
+            self.assertEqual(status, 200)
+            return data["current_block"]["record_id"]
+
+        def reply(record, text):
+            return self.call("POST", "/api/reply", {
+                "project": "demo", "ticket": gid, "record_id": record, "text": text,
+            })[0]
+
+        def pending():
+            return self.con.execute("SELECT reply FROM tickets WHERE gid=?", (gid,)).fetchone()["reply"]
+
+        block("Which table?")
+        first = record_id()
+        block("Which field?")
+        self.assertEqual(reply(first, "Answer to the first question"), 409)
+        self.assertIsNone(pending())
+
+        second = record_id()
+        self.assertNotEqual(first, second)
+        self.assertEqual(reply(second, "Answer to the second question"), 200)
+        self.assertEqual(reply(first, ""), 409)
+        self.assertEqual(pending(), "Answer to the second question")
+        self.assertEqual(reply(second, ""), 200)
+        self.assertIsNone(pending())
+
+        self.assertEqual(reply(None, "Missing identity"), 400)
+        with self.con:
+            self.con.execute("UPDATE tickets SET stage='in_progress' WHERE gid=?", (gid,))
+        self.assertEqual(reply(second, "Already resolved"), 409)
+        self.assertIsNone(pending())

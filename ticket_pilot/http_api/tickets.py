@@ -155,7 +155,27 @@ def post_skip(req, body):
 
 def post_reply(req, body):
     # only records the answer; the host prechecks (every 5 min) relaunch the agent with it
-    P.request_reply(body["ticket"], body.get("text") or "")
+    ticket, answer = body["ticket"], body.get("text") or ""
+    if "record_id" not in body and "project" not in body:
+        P.request_reply(ticket, answer)
+        return req._send(200, {"ok": True})
+
+    project, record_id = body.get("project"), body.get("record_id")
+    if not all(isinstance(value, str) and value for value in (project, record_id)):
+        return req._send(400, {"error": "project and record_id are required"})
+
+    # The project detail and its record IDs come from the ticket history API.
+    from .. import ticket_history
+
+    with closing(db()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        history = ticket_history.detail(con, project, ticket)
+        block = history and history["current_block"]
+        matches = block and block["can_reply"] and block["record_id"] == record_id
+        if matches:
+            P.request_reply(ticket, answer, db=lambda: con)
+    if not matches:
+        return req._send(409, {"error": "막힘 상태가 바뀌었어요. 최신 기록을 확인해 주세요."})
     return req._send(200, {"ok": True})
 
 

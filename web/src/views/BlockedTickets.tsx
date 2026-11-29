@@ -8,18 +8,20 @@ import type { Project, Ticket } from "../types";
 import { Button, cn } from "../ui";
 import { ExternalLink, linkClass, TicketTimeline, type TicketHistory } from "./blocked/Timeline";
 
-function TicketReply({ gid, pending, onChanged }: { gid: string; pending: boolean; onChanged: () => Promise<void> }) {
+function TicketReply({ project, gid, recordId, pending, onError, onChanged }: {
+  project: string; gid: string; recordId: string; pending: boolean;
+  onError: (message: string) => void; onChanged: () => Promise<void>;
+}) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
   const send = async (answer: string) => {
     setBusy(true);
-    setError("");
+    onError("");
     try {
-      await post("/api/reply", { ticket: gid, text: answer });
+      await post("/api/reply", { project, ticket: gid, record_id: recordId, text: answer });
       setText("");
     } catch (e) {
-      setError((e as Error).message);
+      onError((e as Error).message);
     } finally {
       await onChanged();
       setBusy(false);
@@ -28,7 +30,6 @@ function TicketReply({ gid, pending, onChanged }: { gid: string; pending: boolea
 
   return (
     <div className="space-y-2 border-t border-border p-3">
-      {error && <p role="alert" className="text-sm text-danger-700">{error}</p>}
       {pending ? (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p role="status" className="text-sm font-medium text-text-muted">답장 보냄 · 재실행 대기</p>
@@ -48,7 +49,8 @@ function TicketReply({ gid, pending, onChanged }: { gid: string; pending: boolea
 export function TicketDetail({ history, settingsHref, onChanged }: {
   history: TicketHistory; settingsHref: string; onChanged: () => Promise<void>;
 }) {
-  const { ticket, current_block: block } = history;
+  const { project, ticket, current_block: block } = history;
+  const [replyError, setReplyError] = useState("");
   return (
     <>
       <div className="space-y-1 border-b border-border p-3">
@@ -59,8 +61,10 @@ export function TicketDetail({ history, settingsHref, onChanged }: {
         <h2 className="wrap-anywhere text-sm font-bold text-text-main">{ticket.name}</h2>
       </div>
       <TicketTimeline history={history} settingsHref={settingsHref} />
-      {ticket.stage === "blocked" && (block?.reply_pending || block?.can_reply) && (
-        <TicketReply key={block.record_id} gid={ticket.gid} pending={block.reply_pending} onChanged={onChanged} />
+      {replyError && <p role="alert" className="px-3 py-2 text-sm text-danger-700">{replyError}</p>}
+      {ticket.stage === "blocked" && block?.can_reply && block.record_id && (
+        <TicketReply key={block.record_id} project={project} gid={ticket.gid} recordId={block.record_id}
+          pending={block.reply_pending} onError={setReplyError} onChanged={onChanged} />
       )}
     </>
   );

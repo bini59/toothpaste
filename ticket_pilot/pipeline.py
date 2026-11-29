@@ -308,7 +308,8 @@ def set_skip(ticket_ref: str, skip: bool):
     con.commit()
 
 
-def request_reply(ticket_ref: str, text: str):
+def request_reply(ticket_ref: str, text: str, *, db=lambda: db()):
+    """Allow the project detail handler to validate and write on the same connection."""
     con = db()
     t = find_ticket(con, ticket_ref)
     if t["stage"] != "blocked":
