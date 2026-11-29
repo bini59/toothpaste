@@ -2,10 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { Bell, Bot, CheckCheck, CircleHelp, MessageSquare, Milestone, Rocket } from "lucide-react";
 import { Button } from "../ui";
 import { getJson, postJson } from "../api";
+import { projectHref } from "../app/navigation";
 import { ago } from "../lib";
 import type { InboxItem, InboxNotification } from "../types";
 import { UnreadBadge } from "./chat/ConversationList";
-import { projectHref } from "./Projects";
 
 const KIND = {
   review: { label: "AI 리뷰", icon: Bot },
@@ -118,7 +118,7 @@ function AlertRow({ a, onOpen }: { a: InboxNotification; onOpen: () => void }) {
       {a.kind === "review" && a.pr_url && a.pr_url !== a.href && (
         <a href={a.pr_url} target="_blank" rel="noreferrer" className="mt-3 shrink-0 text-[11px] text-text-muted underline hover:text-text-main">PR</a>
       )}
-      {(a.kind === "review" || a.kind === "blocked") && a.ticket_url && (
+      {(a.kind === "review" || (blocked && a.ticket_url !== a.href)) && a.ticket_url && (
         <a href={a.ticket_url} target="_blank" rel="noreferrer" className="mt-3 shrink-0 text-[11px] text-text-muted underline hover:text-text-main">티켓</a>
       )}
     </li>

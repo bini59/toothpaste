@@ -103,14 +103,20 @@ def unread_count() -> int:
     return db().execute("SELECT COUNT(*) FROM notifications WHERE read_at IS NULL").fetchone()[0]
 
 
-def review_href(con, t, repo: str | None, layout: list[dict]) -> str | None:
-    """Where a review alert opens (TP-119): the milestone page for milestone work, else the board that shows the ticket,
-    in web lib.ts inProject's order: the tp project linked to its Asana project, else the first one (미분류 last) with
-    the PR's repo. None = no board shows it (keep the PR)."""
+def ticket_milestone_href(t) -> str | None:
     if M.is_ms(t["gid"]):
         return milestone_href(M.parse(t["gid"])[0])
     if M.in_milestone(t):
         return milestone_href(t["parent_gid"])
+    return None
+
+
+def review_href(con, t, repo: str | None, layout: list[dict]) -> str | None:
+    """Where a review alert opens (TP-119): the milestone page for milestone work, else the board that shows the ticket,
+    in web lib.ts inProject's order: the tp project linked to its Asana project, else the first one (미분류 last) with
+    the PR's repo. None = no board shows it (keep the PR)."""
+    if href := ticket_milestone_href(t):
+        return href
     own = t["project_gid"] and con.execute("SELECT project_id FROM project_map WHERE project_gid=? AND project_id IS NOT NULL",
                                            (t["project_gid"],)).fetchone()
     pid = own["project_id"] if own else next((p["id"] for p in layout if any(r["name"] == repo for r in p["repos"])), None)
@@ -118,21 +124,28 @@ def review_href(con, t, repo: str | None, layout: list[dict]) -> str | None:
 
 
 def unread() -> list[dict]:
-    """Unread alerts, newest first; ticket_key / ticket_url from the ticket they are about. A review alert's href is
-    worked out here (stored href = the PR, kept as pr_url) so alerts saved before TP-119 follow the same rule."""
+    """Resolve review and blocked destinations at read time, including for alerts saved before those routes existed."""
+    from . import ticket_history
+
     con = db()
     out, layout = [], None
     for r in con.execute(
             """SELECT n.id, n.ts, n.kind, n.ticket_gid, n.title, n.body, n.href, t.key AS ticket_key, t.url AS ticket_url
                FROM notifications n LEFT JOIN tickets t ON t.gid=n.ticket_gid WHERE n.read_at IS NULL ORDER BY n.id DESC"""):
         a = dict(r)
-        if a["kind"] == "review":
-            a["pr_url"] = a["href"]
+        if a["kind"] in ("review", "blocked"):
             t = con.execute("SELECT * FROM tickets WHERE gid=?", (a["ticket_gid"],)).fetchone()
-            pr = con.execute("SELECT repo FROM prs WHERE url=?", (a["href"],)).fetchone()
             if t:
                 layout = CH._layout() if layout is None else layout
-                a["href"] = review_href(con, t, pr and pr["repo"], layout) or a["href"]
+            if a["kind"] == "review":
+                a["pr_url"] = a["href"]
+                if t:
+                    pr = con.execute("SELECT repo FROM prs WHERE url=?", (a["href"],)).fetchone()
+                    a["href"] = review_href(con, t, pr and pr["repo"], layout) or a["href"]
+            elif t and (project := ticket_history.project_for_ticket(con, t, layout)):
+                a["href"] = f"#projects/{quote(project, safe='')}/blocked/{quote(t['gid'], safe='')}"
+            else:
+                a["href"] = (t and ticket_milestone_href(t)) or a["ticket_url"] or "#board"
         out.append(a)
     return out
 

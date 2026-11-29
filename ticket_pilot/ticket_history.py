@@ -78,6 +78,16 @@ def _visible_ticket(con, ticket, runs, prs):
     return any(p["url"] in staged.get(p["repo"], ()) for p in prs)
 
 
+def project_for_ticket(con, ticket, layout):
+    """First project whose history page can show this ticket, in dashboard order."""
+    gid = ticket["gid"]
+    runs = con.execute("SELECT repo FROM runs WHERE ticket_gid=?", (gid,)).fetchall()
+    prs = con.execute("SELECT repo,url FROM prs WHERE ticket_gid=?", (gid,)).fetchall()
+    project = next((p["id"] for p in layout if (p["id"] != UNSORTED or p["repos"])
+                    and _in_project(con, p["id"], ticket, runs, prs)), None)
+    return project if project and _visible_ticket(con, ticket, runs, prs) else None
+
+
 def _instructions(t):
     try:
         if path := find_brief(ROOT, t["gid"], t["key"], t["url"]):

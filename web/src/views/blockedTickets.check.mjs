@@ -9,6 +9,7 @@ test("project blocked tab follows the board and keeps resolved ticket links", as
   try {
     const { Projects } = await vite.ssrLoadModule("/src/views/Projects.tsx");
     const { TicketDetail } = await vite.ssrLoadModule("/src/views/BlockedTickets.tsx");
+    const { TicketCard } = await vite.ssrLoadModule("/src/components/TicketCard.tsx");
     const { blockedTicketHref, parseHash } = await vite.ssrLoadModule("/src/app/navigation.ts");
     const { blockedTickets, indexState } = await vite.ssrLoadModule("/src/lib.ts");
     const demo = { id: "demo", name: "Demo", repos: [{ name: "shared" }], repo: "shared", path_ok: true };
@@ -21,7 +22,9 @@ test("project blocked tab follows the board and keeps resolved ticket links", as
     const s = {
       tickets: [question, setup, hidden, elsewhere],
       project_map: [{ project_gid: "100", project_id: "demo", repo: "shared" }, { project_gid: "200", project_id: "other", repo: "shared" }],
-      runs: [], prs: [], repos: [{ name: "shared" }],
+      runs: [{ ticket_gid: question.gid, repo: "shared", ws_comment: "BLOCKED: 어느 설정을 사용할까요?" }],
+      prs: [{ ticket_gid: question.gid, repo: "shared", number: 5, state: "OPEN", staging_deploy_error: "PR 배포 설정을 확인하세요." }],
+      repos: [{ name: "shared" }], meta: {},
     };
     const I = indexState(s);
     const questionHref = blockedTicketHref(demo.id, question.gid);
@@ -37,6 +40,22 @@ test("project blocked tab follows the board and keeps resolved ticket links", as
     assert(list.includes(`href="${questionHref}"`));
     assert(list.includes(`href="${setupHref}"`));
     assert.match(render(questionHref), /작업 기록을 불러오는 중/);
+
+    const card = (t, inMilestoneView = false, projects = [demo, other]) =>
+      renderToStaticMarkup(createElement(TicketCard, { t, s, I, projects, inMilestoneView }));
+    const blockedCard = card(question);
+    assert(blockedCard.includes(`href="${questionHref}"`));
+    assert.match(blockedCard, /막힘 채팅 열기.*그만두기/s);
+    assert.match(blockedCard, /PR 배포 설정을 확인하세요/);
+    assert.doesNotMatch(blockedCard, /어느 설정을 사용할까요|<textarea/);
+    const pending = { ...question, reply: "대기 중인 답장 본문" };
+    assert.doesNotMatch(card(pending), /대기 중인 답장 본문|그만두기|<textarea/);
+    const setupCard = card(setup, true);
+    assert(setupCard.includes(`href="${setupHref}"`));
+    assert.doesNotMatch(setupCard, /staging 머지를 설정하세요|<textarea/);
+    assert(card(hidden, true).includes(`href="${blockedTicketHref(demo.id, hidden.gid)}"`));
+    assert.match(card(question, false, []), /<details[^>]*><summary[^>]*>막힘 확인.*어느 설정을 사용할까요.*답장하고 재실행.*그만두기/s);
+    assert.match(card(pending, false, []), /막힘 확인.*재실행 대기.*답장 취소/s);
 
     const detail = (history, settingsHref = "#projects/demo/settings") => renderToStaticMarkup(createElement(TicketDetail, { history, settingsHref }));
     const pr = "https://github.com/example/shared/pull/5";

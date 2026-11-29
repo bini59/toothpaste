@@ -205,9 +205,9 @@ export default function App({ me }: { me: LanMe }) {
           ) : tab === "inbox" ? (
             <Inbox onChanged={loadProjects} />
           ) : tab === "board" ? (
-            <Board s={s} I={I} {...actions} />
+            <Board s={s} I={I} projects={projects} {...actions} />
           ) : tab === "milestones" ? (
-            <Milestones s={s} I={I} sub={sub} {...actions} onMilestoneDone={onMilestoneDone} onReload={load} />
+            <Milestones s={s} I={I} projects={projects} sub={sub} {...actions} onMilestoneDone={onMilestoneDone} onReload={load} />
           ) : tab === "office" ? (
             <Office s={s} />
           ) : tab === "release" ? (

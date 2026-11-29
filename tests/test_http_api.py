@@ -107,6 +107,46 @@ class DashboardHTTPTest(unittest.TestCase):
     def history(self, gid="gh:example/dashboard#1", project="demo"):
         return self.call("GET", "/api/tickets/history?" + urlencode({"project": project, "ticket": gid}))[:2]
 
+    def test_inbox_blocked_alerts_resolve_existing_ticket_history(self):
+        config.update_many([{
+            "scope": "project.linked", "value": {"name": "Linked", "source": "asana", "asana_gid": "123",
+                                                "repos": [{"repo": "dashboard", "role": "app"}]},
+        }], actor="cli")
+        subtask = "gh:example/dashboard#7"
+        source_url = "https://github.com/example/removed/issues/1"
+        with self.con:
+            self.con.executemany("""INSERT INTO tickets(gid,key,project_gid,repo_override,assigned,stage,parent_gid,in_milestone,url)
+                                    VALUES (?,?,?,'dashboard',?,?,?,?,?)""", [
+                (subtask, "DEMO-7", None, 1, "blocked", "gh:example/dashboard#6", 1, None),
+                ("setup", "DEMO-8", "123", 1, "milestone_error", None, 0, None),
+                ("hidden", "DEMO-9", None, 0, "blocked", None, 0, source_url),
+                ("unowned-subtask", "DEMO-11", None, 1, "blocked", "parent", 1, source_url),
+            ])
+            self.con.execute("UPDATE tickets SET milestone_error='Check the milestone link' WHERE gid='setup'")
+            self.con.execute("UPDATE tickets SET repo_override='removed-repo' WHERE gid='unowned-subtask'")
+            current = notifications.blocked(self.con, subtask, "BLOCKED: Which table?", "dashboard")
+            legacy = notifications.add(self.con, "blocked", "DEMO-8 답변 필요: old question", "old question", "#board", "setup")
+            hidden = notifications.add(self.con, "blocked", "DEMO-9 답변 필요: old question", "old question", "#board", "hidden")
+            deleted = notifications.add(self.con, "blocked", "DEMO-10 답변 필요: old question", "old question", "#projects/deleted/board", "deleted")
+            milestone = notifications.add(self.con, "blocked", "DEMO-11 답변 필요: old question", "old question", "#board", "unowned-subtask")
+
+        def unread():
+            code, data, _ = self.call("GET", "/api/chat/inbox")
+            self.assertEqual(code, 200)
+            return {row["id"]: row for row in data["notifications"]}
+
+        alerts = unread()
+        self.assertEqual(alerts[current]["href"], "#projects/demo/blocked/gh%3Aexample%2Fdashboard%237")
+        self.assertEqual(alerts[legacy]["href"], "#projects/linked/blocked/setup")
+        self.assertEqual(alerts[hidden]["href"], source_url)
+        self.assertEqual(alerts[deleted]["href"], "#board")
+        self.assertEqual(alerts[milestone]["href"], "#milestones/parent")
+        self.assertEqual(self.history(subtask)[1]["current_block"]["record_id"], f"block:{current}")
+        self.assertTrue(self.history("setup", "linked")[1]["current_block"]["configuration_error"])
+        self.assertEqual(self.con.execute("SELECT href FROM notifications WHERE id=?", (legacy,)).fetchone()["href"], "#board")
+        self.assertEqual(self.call("POST", "/api/notifications/read", {"id": legacy})[0], 200)
+        self.assertEqual(set(unread()), {current, hidden, deleted, milestone})
+
     def test_ticket_history_scope_and_dashboard_session(self):
         (self.root / "solo").mkdir()
         config.update_many([

@@ -100,6 +100,7 @@ function TicketHistoryView({ projectId, gid, settingsHref, onChanged }: {
       {error && <div className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm">
         <p role="alert" className="text-danger-700">{error === "Error: not found" ? "이 프로젝트에서 티켓을 찾을 수 없어요." : `작업 기록을 불러오지 못했어요. ${error}`}</p>
         <Button size="sm" variant="secondary" onClick={() => void reload()}>다시 시도</Button>
+        {error === "Error: not found" && <a href={projectHref(projectId, "board")} className={linkClass}>프로젝트 보드 열기</a>}
       </div>}
       {history ? <TicketDetail history={history} settingsHref={settingsHref} onChanged={afterReply} />
         : !error && <p role="status" className="p-3 text-sm text-text-muted">작업 기록을 불러오는 중…</p>}
