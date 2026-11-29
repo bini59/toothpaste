@@ -9,6 +9,7 @@ import type { Project, State } from "../types";
 interface Props {
   s: State;
   I: Index;
+  projects: Project[] | null;
   sub: string;
   onAssign: (gid: string, repo: string) => void;
   onSkip: (gid: string, skip: boolean) => void;
@@ -138,7 +139,7 @@ function Detail({ m, ...p }: Props & { m: Milestone }) {
   const { s, I } = p;
   const branch = "milestone/" + (m.gid.startsWith("gh:") ? m.gid.replace(/[:/#]/g, "-").replaceAll("..", "+") : m.gid.replace(/^notion:/, ""));
   const card = (t: Milestone["subtasks"][number]) => (
-    <TicketCard key={t.gid} t={t} s={s} I={I} onAssign={p.onAssign} onSkip={p.onSkip} onApprove={p.onApprove}
+    <TicketCard key={t.gid} t={t} s={s} I={I} projects={p.projects} onAssign={p.onAssign} onSkip={p.onSkip} onApprove={p.onApprove}
       onOverride={p.onOverride} onReply={p.onReply} onDrop={p.onDrop} inMilestoneView />
   );
   return (

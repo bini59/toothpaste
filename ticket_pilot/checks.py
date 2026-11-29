@@ -206,9 +206,9 @@ def _escalate_unchanged(con, p, log=print) -> bool:
     mirror_orca(con.execute("SELECT * FROM runs WHERE id=?", (p["run_id"],)).fetchone(), "todo", q, unread=True)
     con.execute("UPDATE runs SET ws_status='todo', ws_comment=?, updated_at=? WHERE id=?", (q, now(), p["run_id"]))
     from . import notifications as N
-    N.blocked(con, p["ticket_gid"], q, p["repo"])
+    block_id = N.blocked(con, p["ticket_gid"], q, p["repo"])
     event(con, "check_fail", f"{p['key']}: PR #{p['number']} still fails tp checks without a new commit -> asked the owner",
-          p["ticket_gid"])
+          p["ticket_gid"], block_id=block_id)
     from .pipeline import restage
     restage(con)
     con.commit()

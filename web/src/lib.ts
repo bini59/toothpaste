@@ -32,11 +32,12 @@ export const STAGES: Record<string, [string, Status]> = {
 export const PENDING = ["queued", "needs_repo", "unmapped", "waiting_dep"];
 /** stages with a live, unmerged run; mirrors pipeline.DROPPABLE */
 export const DROPPABLE = ["conflict", "rework", "dispatched", "in_progress", "blocked", "agent_done", "pr_open", "reviewed", "approving"];
+export const BLOCKED_COLUMN = { title: "막힘", color: "bg-danger-500", stages: ["blocked", "milestone_error", "needs_staging"] };
 /** color: the column's segment in the board summary bar (TP-106) */
 export const BOARD: { title: string; color: string; stages: string[] }[] = [
   { title: "대기", color: "bg-grey-300", stages: ["conflict", "rework", ...PENDING, "ms_hold"] },
   { title: "작업 중", color: "bg-primary-500", stages: ["collecting", "dispatched", "in_progress"] },
-  { title: "막힘", color: "bg-danger-500", stages: ["blocked", "milestone_error", "needs_staging"] },
+  BLOCKED_COLUMN,
   { title: "PR / 리뷰 대기", color: "bg-warning-500", stages: ["agent_done", "pr_open"] },
   { title: "리뷰 완료", color: "bg-success-500", stages: ["reviewed", "approving"] },
   { title: "배포 대기", color: "bg-info-300", stages: ["milestone", "deploying", "staged", "merged"] },
@@ -140,11 +141,14 @@ export function inProject(s: State, I: Index, t: Ticket, p: Project): boolean {
   return ticketRepos(s, I, t).some((r) => repos.has(r));
 }
 
+export const blockedTickets = (s: State, I: Index, project: Project) =>
+  s.tickets.filter((t) => BLOCKED_COLUMN.stages.includes(t.stage) && onBoard(t) && inProject(s, I, t, project));
+
 /** milestone detail columns (2026-10-30) */
 export const MILESTONE_COLS: { title: string; stages: string[] }[] = [
   { title: "대기", stages: ["conflict", "rework", ...PENDING, "collecting", "open"] },
   { title: "작업 중", stages: ["dispatched", "in_progress"] },
-  { title: "막힘", stages: ["blocked", "milestone_error", "needs_staging"] },
+  BLOCKED_COLUMN,
   { title: "리뷰 중", stages: ["agent_done", "pr_open", "reviewed", "approving"] },
   { title: "반영 완료", stages: ["milestone", "deploying", "staged", "merged", "done", "closed", "skipped"] },
 ];

@@ -189,7 +189,7 @@ def _sync_asana(con, st, mapped, names, hidden, ts, new_tagged):
 
 
 def sync(log=print) -> dict:
-    from .pipeline import restage
+    from .pipeline import record_configuration_errors, restage
 
     st = settings()
     con = db()
@@ -203,6 +203,7 @@ def sync(log=print) -> dict:
     names = {r["project_gid"]: r["project_name"] for r in con.execute("SELECT project_gid, project_name FROM project_map")}
     hidden = list(mapping.get("hidden_projects") or {})
     con.executemany("UPDATE tickets SET assigned=0 WHERE completed=0 AND project_gid=?", [(g,) for g in hidden])
+    record_configuration_errors(con)
     ts, new_tagged = now(), []
     incomplete, dropped, asana_error = 0, 0, None
     if st.get("asana_enabled", True):

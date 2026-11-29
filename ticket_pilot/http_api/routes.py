@@ -57,6 +57,7 @@ ROUTES = {
         "/api/chat/inbox": Route(chat.get_inbox),
         "/api/chat/compactions": Route(chat.get_compactions, Query.OPTIONAL),
         "/api/state": Route(tickets.get_state),
+        "/api/tickets/history": Route(tickets.get_history, Query.OPTIONAL),
         "/api/reviews": Route(tickets.get_reviews),
         "/api/check-log": Route(tickets.get_check_log, Query.REQUIRED),
         "/api/events": Route(operations.get_events),

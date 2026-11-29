@@ -58,7 +58,9 @@ export default function App({ me }: { me: LanMe }) {
   const closeMobile = useCallback(() => setMobileOpen(false), []);
   const { projects, projectsError, nAlerts, loadProjects } = useDashboardProjects();
   const { tab, sub } = useHashNavigation(projects, closeMobile);
-  const { s, error, syncing, load, act, refresh } = useDashboardState(tab);
+  const proj = parseProjectSub(sub);
+  const blockedView = tab === "projects" && proj.section === "blocked";
+  const { s, error, syncing, load, act, refresh } = useDashboardState(tab, blockedView);
   const { usage, loadUsage } = useAgentUsage();
   const { open: palette, setOpen: setPalette, isMac } = useCommandPalette();
   const [starred, setStarred] = useState<string[]>(() => {
@@ -92,9 +94,7 @@ export default function App({ me }: { me: LanMe }) {
   const I = useMemo(() => (s ? indexState(s) : null), [s]);
   const leaf = (k: Tab) => ({ label: TABS[k].label, icon: TABS[k].icon, href: `#${k}`, active: tab === k, onClick: closeMobile });
   const nReady = s ? deployable(s).length : 0;
-  const proj = parseProjectSub(sub);
-  // 프로젝트 채팅 (TP-101): no page padding, the conversation list and the chat fill the rest of the viewport
-  const chatFull = !!s && tab === "projects" && proj.section === "chat" && !!projects?.some((p) => p.id === proj.id);
+  const chatFull = !!s && tab === "projects" && (proj.section === "chat" || blockedView) && !!projects?.some((p) => p.id === proj.id);
   const stars = (projects ?? []).filter((p) => starred.includes(p.id));
   // no star yet: the 5 repos chatted in last (ISO timestamps sort as strings; never chatted in: settings order, last)
   const shortcuts = stars.length ? stars
@@ -205,9 +205,9 @@ export default function App({ me }: { me: LanMe }) {
           ) : tab === "inbox" ? (
             <Inbox onChanged={loadProjects} />
           ) : tab === "board" ? (
-            <Board s={s} I={I} {...actions} />
+            <Board s={s} I={I} projects={projects} {...actions} />
           ) : tab === "milestones" ? (
-            <Milestones s={s} I={I} sub={sub} {...actions} onMilestoneDone={onMilestoneDone} onReload={load} />
+            <Milestones s={s} I={I} projects={projects} sub={sub} {...actions} onMilestoneDone={onMilestoneDone} onReload={load} />
           ) : tab === "office" ? (
             <Office s={s} />
           ) : tab === "release" ? (

@@ -45,6 +45,7 @@ def norm_projects(projects: list) -> list:
 
 
 _COLUMNS = {
+    "notifications": {"history_id": "TEXT"},
     "notion_status_queue": {"next_attempt_at": "REAL NOT NULL DEFAULT 0"},
     # source: NULL = AI review, 'check' = tp check failure sent back to the agent through the same rework flow
     "reviews": {"rework_at": "TEXT", "source": "TEXT", "manual": "INTEGER", "agent_log": "TEXT"},

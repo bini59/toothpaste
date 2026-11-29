@@ -178,15 +178,27 @@ def rewrite(con, fix, apply: bool) -> dict:
     in log text (events, ticket notes, chat messages) change too, which is harmless."""
     counts: dict = {}
     for (t,) in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall():
-        cols = [c[1] for c in con.execute(f'PRAGMA table_info("{t}")')]
-        for row in con.execute(f'SELECT rowid AS _rid, * FROM "{t}"').fetchall():
+        info = con.execute(f'PRAGMA table_info("{t}")').fetchall()
+        cols = [c[1] for c in info]
+        try:
+            rows = con.execute(f'SELECT rowid AS _rid, * FROM "{t}"')
+            keys, where = ["_rid"], "rowid=?"
+        except sqlite3.OperationalError as e:
+            if str(e) != "no such column: rowid":
+                raise
+            # WITHOUT ROWID tables are identified by their declared primary key.
+            keys = [c[1] for c in info if c[5]]
+            where = " AND ".join(f'"{c}"=?' for c in keys)
+            rows = con.execute(f'SELECT * FROM "{t}"')
+        for row in rows.fetchall():
             new = {c: fix(row[c]) for c in cols if isinstance(row[c], str)}
             new = {c: v for c, v in new.items() if v != row[c]}
             for c in new:
                 counts[f"{t}.{c}"] = counts.get(f"{t}.{c}", 0) + 1
             if new and apply:
-                con.execute('UPDATE "%s" SET %s WHERE rowid=?' % (t, ", ".join('"%s"=?' % c for c in new)),
-                            (*new.values(), row["_rid"]))
+                assignments = ", ".join(f'"{c}"=?' for c in new)
+                con.execute(f'UPDATE "{t}" SET {assignments} WHERE {where}',
+                            (*new.values(), *(row[c] for c in keys)))
     return counts
 
 

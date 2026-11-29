@@ -4,7 +4,7 @@ import type { AgentUsage, InboxNotification, Project, State } from "../types";
 import type { Tab } from "./navigation";
 import { pollingError, startPollingRequest, usePolling } from "./usePolling";
 
-export function useDashboardState(tab: Tab) {
+export function useDashboardState(tab: Tab, blockedView: boolean) {
   const [s, setState] = useState<State | null>(null);
   const [error, setError] = useState("");
   const [syncing, setSyncing] = useState(false);
@@ -20,8 +20,7 @@ export function useDashboardState(tab: Tab) {
       if (message) setError(message);
     }
   }, []);
-  // The office animates people between stages and polls faster. Every top-level tab visit reloads state.
-  const load = usePolling(read, tab === "office" ? 15000 : 60000, { resetOn: tab });
+  const load = usePolling(read, tab === "office" || blockedView ? 15000 : 60000, { resetOn: tab });
 
   const act = async (path: string, body: unknown) => {
     try { await post(path, body); } catch (e) { alert((e as Error).message); }

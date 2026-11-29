@@ -283,14 +283,15 @@ def command(a: dict, log: Path) -> list[str]:
 def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path: str | None = None,
            agent: dict | None = None, resume: str | None = None, split_stderr: bool = False,
            images: list[str] | None = None, add_dirs: list[str] | None = None, role: str = "work",
-           compact: bool = False, chat_turn: tuple[str, int] | None = None) -> str:
+           compact: bool = False, chat_turn: tuple[str, int] | None = None, capture_final: bool = False) -> str:
     """Start the agent (agent = a repo's agent settings, see resolve()) in cwd with the prompt on stdin, detached;
     returns the handle "<pid> <log>". setup (a repo's worktree setup script) runs first in the same wrapper; its
     failure is logged, the agent still runs. resume = a session id of the same tool to continue. split_stderr
     writes stderr (codex progress, CLI warnings) to <log>.err so the log holds only the answer (chat.py).
     images = image files codex gets with --image (claude reads them itself from the paths in the prompt).
     role = whose agent card applies when the repo sets none (resolve()). compact = Claude /compact of the
-    resumed history, with a PostCompact hook and session persistence disabled."""
+    resumed history, with a PostCompact hook and session persistence disabled. capture_final keeps a ticket's Claude
+    stdout separately from setup output and stderr, matching the final-answer files of Codex and Antigravity."""
     a = resolve(agent, role)
     a["resume"] = resume
     a["images"] = images
@@ -314,14 +315,18 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
         cmd = [sys.executable, chat_usage.__file__, str(log), *cmd]
     elif a["tool"] == "agy":
         cmd = [sys.executable, "-I", antigravity.__file__, str(log), *cmd]
+    invoke = '"$@" < "$TP_PROMPT"; echo $? > "$TP_EXIT"'
+    final_env = {}
+    if capture_final and a["tool"] == "claude" and not compact:
+        invoke = '"$@" < "$TP_PROMPT" > "$TP_FINAL_ANSWER"; code=$?; cat "$TP_FINAL_ANSWER"; echo "$code" > "$TP_EXIT"'
+        final_env["TP_FINAL_ANSWER"] = f"{log}.last"
     script = ('if [ -n "$TP_SETUP" ]; then echo "--- worktree setup"; sh -c "$TP_SETUP" < /dev/null '
-              '|| echo "--- worktree setup failed ($?), starting the agent anyway"; echo "--- agent"; fi; '
-              '"$@" < "$TP_PROMPT"; echo $? > "$TP_EXIT"')
+              '|| echo "--- worktree setup failed ($?), starting the agent anyway"; echo "--- agent"; fi; ' + invoke)
     # TP_AGENT marks the agent's processes for `tp asana` (asana_write.py); the PAT stays with tp (keychain).
     # gh_env: gh and https git push use tp's GitHub token (TP-112); without one they fail instead of using the owner's login
     parent_env = {k: v for k, v in os.environ.items()
                   if k not in ("ASANA_PAT", "TP_CHAT_ID", "TP_CHAT_TURN_ID", "TP_REVIEW_LOG")}
-    env = gh_env({**parent_env, "TP_PROMPT": str(prompt_file),
+    env = gh_env({**parent_env, **final_env, "TP_PROMPT": str(prompt_file),
                   "TP_EXIT": f"{log}.exit", "TP_SETUP": setup or "", "TP_BIN": str(ROOT / "bin" / "tp"),
                   "PATH": agent_path(), "TP_AGENT": tag}, required=False)
     from .accounts import agent_env  # accounts imports this module
@@ -402,16 +407,17 @@ def started_at(handle: str | None) -> float | None:
         return None
 
 
+def _exit_time(log: Path) -> float | None:
+    try:
+        return Path(f"{log}.exit").stat().st_mtime
+    except OSError:
+        return None
+
+
 def window(handle: str | None) -> tuple[float | None, float | None]:
     """(start, end) of an agent as unix times; end None while it runs (the exit file's mtime once it ended)."""
     _, log = _parts(handle)
-    if not log:
-        return None, None
-    try:
-        end = Path(f"{log}.exit").stat().st_mtime
-    except OSError:
-        end = None
-    return started_at(handle), end
+    return (started_at(handle), _exit_time(log)) if log else (None, None)
 
 
 def stop(handle: str | None, wait_s: float = 5) -> bool:
@@ -508,19 +514,53 @@ def claude_turn_usage(handle: str | None, end: float | None) -> tuple:
     return (None,) * 5
 
 
-def last_message(handle: str | None, limit: int = 4000) -> str:
-    """The agent's final message (often its question for the owner): codex writes it to <log>.last (-o), claude -p
-    prints nothing else. Keeps the end, where the question usually is."""
+def claude_transcript_answer(metadata: str, *, end: float) -> str:
+    """Recover the latest assistant text in the execution's saved Claude session."""
+    answer, newest = "", 0
+
+    def on_text(at, text):
+        nonlocal answer, newest
+        if at >= newest:
+            answer, newest = text, at
+
+    try:
+        meta = json.loads(metadata)
+        if (meta.get("agent") == "claude" and meta.get("session")
+                and type(meta.get("started")) in (int, float) and 0 < meta["started"]):
+            chat_usage.transcript(meta["cwd"], meta["session"], meta["started"], end,
+                                  on_text=on_text, config_dir=meta.get("transcript_home"))
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, RuntimeError, OverflowError):
+        pass
+    return answer.strip()
+
+
+def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = False, end: float | None = None) -> str:
+    """Read the agent's final message, keeping the end where the question usually is.
+
+    With final_only, use the dedicated output file or Claude assistant text within the execution window.
+    """
     _, log = _parts(handle)
     if not log:
         return ""
-    for f in (Path(f"{log}.last"), log):
+    final = Path(f"{log}.last")
+    for f in (final,) if final_only else (final, log):
         try:
             text = f.read_text(errors="replace").strip()
         except OSError:
             continue
         if f == log:
             text = text.rpartition("--- agent\n")[2].strip()
+        if text:
+            return text if len(text) <= limit else "…" + text[-limit:]
+    if final_only:
+        if (exit_at := _exit_time(log)) is not None:
+            end = exit_at if end is None else min(end, exit_at)
+        if end is None:
+            return ""
+        try:
+            text = claude_transcript_answer(Path(f"{log}.json").read_text(), end=end)
+        except (OSError, UnicodeError):
+            return ""
         if text:
             return text if len(text) <= limit else "…" + text[-limit:]
     return ""

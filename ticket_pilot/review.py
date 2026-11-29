@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 from . import metrics_usage as MU
@@ -17,6 +18,7 @@ from . import notifications as N
 from . import notion, notion_tickets
 from . import runner as R
 from .briefs import find_brief, render_agent_brief, slug, write_brief
+from .storage.records import preserve_pending_reply
 from .core import ROOT, db, event, gh_api, now, orca_json, project_map, run, settings
 from .pr_tracking import latest_run, mirror_orca, run_pr
 
@@ -206,9 +208,9 @@ def escalate_rework(con, t, cap, dry_run=False, log=print) -> bool:
     # rework_at marks this review handled, so the reply relaunches only one agent (unblock), not a rework too
     con.execute("UPDATE reviews SET rework_at=? WHERE id=?", (ts, rv["id"]))
     con.execute("UPDATE runs SET ws_status='todo', ws_comment=?, updated_at=? WHERE id=?", (q, ts, r["id"]))
+    block_id = N.blocked(con, t["gid"], q, pr["repo"])
     event(con, "rework_cap", f"{t['key']}: PR #{pr['number']} still needs changes after {cap} rounds -> asked the owner",
-          t["gid"])
-    N.blocked(con, t["gid"], q, pr["repo"])
+          t["gid"], block_id=block_id)
     con.commit()
     log(f"rework cap {t['key']}: asked the owner")
     return True
@@ -250,7 +252,7 @@ def rework(con, t, dry_run=False, log=print) -> bool:
     why = "tp checks failed" if rv["source"] == "check" else "AI review requested changes"
     comment = f"rework: {why} on PR #{pr['number']}"[:120]
     try:
-        handle = relaunch(con, r, brief, f"{slug(t['key'])}-rework", comment, ticket=t)
+        handle = relaunch(con, r, brief, f"{slug(t['key'])}-rework", ticket=t)
     except Exception as e:  # noqa: BLE001
         event(con, "error", f"{t['key']}: rework launch failed: {e}", t["gid"])
         con.commit()
@@ -264,6 +266,7 @@ def rework(con, t, dry_run=False, log=print) -> bool:
     event(con, "rework", f"{t['key']}: PR #{pr['number']} {rv['summary'] if rv['source'] == 'check' else 'changes requested'}"
                          f" -> agent relaunched in {r['worktree_name']}", t["gid"])
     con.commit()
+    mirror_orca(r, "in-progress", comment)
     log(f"rework {t['key']} -> {r['repo']}/{r['worktree_name']} terminal={handle}")
     return True
 
@@ -295,7 +298,7 @@ def resolve_conflict(con, t, dry_run=False, log=print) -> bool:
     write_brief(ROOT, t["gid"], brief, name=f"conflict-{(pr['head_sha'] or '')[:7]}")
     comment = f"conflict: PR #{pr['number']} conflicts with {pr['base']}, merging it in"[:120]
     try:
-        handle = relaunch(con, r, brief, f"{slug(t['key'])}-conflict", comment, ticket=t)
+        handle = relaunch(con, r, brief, f"{slug(t['key'])}-conflict", ticket=t)
     except Exception as e:  # noqa: BLE001
         event(con, "error", f"{t['key']}: conflict relaunch failed: {e}", t["gid"])
         con.commit()
@@ -310,12 +313,15 @@ def resolve_conflict(con, t, dry_run=False, log=print) -> bool:
     event(con, "conflict_rework", f"{t['key']}: PR #{pr['number']} ({(pr['head_sha'] or '')[:7]}) conflicts with "
                                   f"{pr['base']} -> agent relaunched in {r['worktree_name']}", t["gid"])
     con.commit()
+    mirror_orca(r, "in-progress", comment)
     log(f"conflict {t['key']} -> {r['repo']}/{r['worktree_name']} terminal={handle}")
     return True
 
 
 def unblock(con, t, dry_run=False, log=print) -> bool:
     """BLOCKED + the owner's dashboard reply -> relaunch the agent in the same worktree with their answer."""
+    from .pipeline import restage
+
     r = latest_run(con, t["gid"])
     if not (r and r["worktree_path"]):
         log(f"unblock {t['key']}: missing run, skipped")
@@ -330,20 +336,43 @@ def unblock(con, t, dry_run=False, log=print) -> bool:
     if dry_run:
         log(f"--- would relaunch {st_agent()} in {r['worktree_path']}\n{brief}")
         return False
+
+    def reply_still_pending():
+        # Serialize stopping and relaunching the agent with edits to the queued reply.
+        own_transaction = not con.in_transaction
+        if own_transaction:
+            con.execute("BEGIN IMMEDIATE")
+        current = con.execute("SELECT stage,reply,milestone_error FROM tickets WHERE gid=?", (t["gid"],)).fetchone()
+        current_run = latest_run(con, t["gid"])
+        if (current and current["stage"] == "blocked" and current["milestone_error"] is None
+                and current["reply"] and current["reply"] == t["reply"]
+                and current_run and all(current_run[k] == r[k] for k in (
+                    "id", "repo", "worktree_path", "branch", "ws_status", "ws_comment", "terminal", "state"))):
+            return True
+        if own_transaction:
+            con.rollback()
+        return False
+
     comment = f"answered: {t['reply']}"[:120]
     try:
-        handle = relaunch(con, r, brief, f"{slug(t['key'])}-unblock", comment, ticket=t)
+        handle = relaunch(con, r, brief, f"{slug(t['key'])}-unblock", ticket=t, before_relaunch=reply_still_pending)
     except Exception as e:  # noqa: BLE001
         event(con, "error", f"{t['key']}: unblock launch failed: {e}", t["gid"])
         con.commit()
         log(f"ERROR unblock {t['key']}: {e}")
         return False
-    ts = now()
+    if handle is None:
+        return False
+    block_id = N.preserve_block(con, r)
+    preserve_pending_reply(con, t, block_id)
+    N.read_blocked(con, t["gid"])
     con.execute("UPDATE runs SET ws_status='in-progress', ws_comment=?, terminal=?, updated_at=? WHERE id=?",
-                (comment, handle, ts, r["id"]))
+                (comment, handle, now(), r["id"]))
     con.execute("UPDATE tickets SET reply=NULL WHERE gid=?", (t["gid"],))
-    event(con, "unblock", f"{t['key']}: the owner answered -> agent relaunched in {r['worktree_name']}", t["gid"])
+    event(con, "unblock", f"{t['key']}: the owner answered -> agent relaunched in {r['worktree_name']}", t["gid"], block_id=block_id)
+    restage(con, ticket_gid=t["gid"])
     con.commit()
+    mirror_orca(r, "in-progress", comment)
     log(f"unblock {t['key']} -> {r['repo']}/{r['worktree_name']} terminal={handle}")
     return True
 
@@ -352,19 +381,43 @@ def st_agent() -> str:
     return R.resolve(None)["tool"]
 
 
-def relaunch(con, r, brief: str, tag: str, comment: str, *, ticket=None) -> str:
+def _fetch_milestone_head(r) -> str | None:
+    if not ((r["branch"] or "").startswith(M.PREFIX) and r["worktree_path"]):
+        return None
+    git = ["git", "-C", r["worktree_path"]]
+    # Other Git commands in the same checkout can overwrite FETCH_HEAD.
+    ref = f"refs/ticket-pilot/relaunch/{uuid.uuid4().hex}"
+    try:
+        fetched = run([*git, "fetch", "-q", "--no-recurse-submodules", "--no-tags", "--no-prune",
+                       "--no-write-fetch-head", "--refmap=", "origin", f"refs/heads/{r['branch']}:{ref}"],
+                      timeout=180, check=False)
+        if fetched.returncode:
+            return None
+        head = run([*git, "rev-parse", "--verify", f"{ref}^{{commit}}"], timeout=10, check=False)
+        return head.stdout.strip() if head.returncode == 0 else None
+    finally:
+        run([*git, "update-ref", "-d", ref], timeout=10, check=False)
+
+
+def relaunch(con, r, brief: str, tag: str, *, ticket=None, before_relaunch=None) -> str | None:
     """Start the agent again in a run's worktree (rework / conflict / unblock); returns the new handle.
     An agent still running there is stopped first: two agents on one branch fight over it."""
-    if R.running(r["terminal"]):
-        R.stop(r["terminal"])
-    if (r["branch"] or "").startswith(M.PREFIX) and r["worktree_path"]:
-        # milestone PR worktree: subtask merges may have moved the branch on GitHub since the checkout
-        run(["git", "-C", r["worktree_path"], "pull", "-q", "--ff-only"], timeout=180, check=False)
-    mirror_orca(r, "in-progress", comment)
-    rp = con.execute("SELECT path FROM repos WHERE name=?", (r["repo"],)).fetchone()
+    head = _fetch_milestone_head(r)
+    if before_relaunch and not before_relaunch():
+        return None
     if ticket is not None and (err := notion_tickets.retry_error(con, ticket, lock=True)):
         raise notion.NotionError(err)
+    if head:
+        git = ["git", "-C", r["worktree_path"]]
+        branch = run([*git, "symbolic-ref", "--quiet", "HEAD"], timeout=10, check=False)
+        if branch.stdout.strip() != f"refs/heads/{r['branch']}":
+            raise RuntimeError("마일스톤 워크트리의 브랜치가 바뀌었어요")
+    if R.running(r["terminal"]):
+        R.stop(r["terminal"])
+    if head:
+        run([*git, "merge", "-q", "--ff-only", head], timeout=10, check=False)
+    rp = con.execute("SELECT path FROM repos WHERE name=?", (r["repo"],)).fetchone()
     handle = R.launch(r["worktree_path"], brief, tag, repo_path=rp["path"] if rp else None,
-                      agent=R.repo_extra(r["repo"]).get("agent"))
+                      agent=R.repo_extra(r["repo"]).get("agent"), capture_final=True)
     MU.register(con, handle, "work", r["ticket_gid"], track_ws_set=True)
     return handle
