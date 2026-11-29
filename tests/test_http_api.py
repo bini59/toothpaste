@@ -232,45 +232,70 @@ class DashboardHTTPTest(unittest.TestCase):
         gid = "gh:example/dashboard#1"
         old = f"456 {self.root}/first.log"
         new = f"789 {self.root}/second.log"
-        branch = "refs/heads/milestone/parent"
-        sha = "a" * 40
+        remote = self.root / "remote"
+        remote.mkdir()
+        worktree = self.root / "worktree"
+
+        def git_at(repo, *args):
+            return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+        def commit(message):
+            git_at(remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                   "-c", "commit.gpgsign=false", "commit", "-qm", message, "--allow-empty")
+            return git_at(remote, "rev-parse", "HEAD")
+
+        git_at(remote, "init", "-qb", "milestone/parent")
+        initial_sha = commit("initial milestone")
+        git_at(self.root, "clone", "-q", str(remote), str(worktree))
+        milestone_sha = commit("new milestone head")
+        git_at(remote, "switch", "-qc", "other")
+        other_sha = commit("other branch can also fast-forward")
+
         self.con.executemany("INSERT INTO tickets(gid,key,name,stage) VALUES (?, ?, 'Task','blocked')",
                              [(gid, "DEMO-1"), ("other", "DEMO-2")])
         self.con.execute("""INSERT INTO runs(ticket_gid,repo,worktree_path,branch,terminal,state,ws_status,ws_comment)
                             VALUES (?,'dashboard',?,'milestone/parent',?,'active','todo','BLOCKED: A or B?')""",
-                         (gid, str(self.root), old))
+                         (gid, str(worktree), old))
         core.meta_set(self.con, "github_missing_logged", True)
         self.con.commit()
 
         def reply(ticket, text):
             self.assertEqual(self.call("POST", "/api/reply", {"ticket": ticket, "text": text})[0], 200)
 
-        git_steps = []
+        fetch_count = 0
         dispatch_log = []
+        git_run = review.run
 
-        def git(args, **_):
+        def interleave_fetch(args, **kwargs):
+            nonlocal fetch_count
             step = args[3]
-            git_steps.append(step)
             if step == "fetch":
+                fetch_count += 1
                 self.assertFalse(self.con.in_transaction)
-                self.assertEqual(args[-2:], ["origin", branch])
-                if git_steps == ["fetch"]:
+                if fetch_count == 1:
                     reply("other", "Go ahead")
                     reply(gid, "")  # A separate HTTP connection cancels the answer while Git is in flight.
+                fetched = git_run(args, **kwargs)
+                self.assertEqual(fetched.returncode, 0, fetched.stderr)
+                # A real fetch from the same checkout lands between the milestone fetch and SHA lookup.
+                git_at(worktree, "fetch", "-q", "origin", "refs/heads/other")
+                self.assertEqual(git_at(worktree, "rev-parse", "FETCH_HEAD"), other_sha)
+                return fetched
             elif step == "merge":
                 self.assertTrue(self.con.in_transaction)
-                self.assertEqual(args[4:], ["-q", "--ff-only", sha])
                 stop.assert_called_once_with(old)
-            return SimpleNamespace(returncode=0, stdout={"rev-parse": sha, "symbolic-ref": branch}.get(step, ""))
+            return git_run(args, **kwargs)
 
         with mock.patch.object(dispatch, "github_token", return_value="fixture"), \
-             mock.patch.object(review, "run", side_effect=git), \
+             mock.patch.object(review, "run", side_effect=interleave_fetch), \
              mock.patch.object(review.R, "running", return_value=True), \
              mock.patch.object(review.R, "stop") as stop, \
              mock.patch.object(review.R, "launch", return_value=new) as launch:
             reply(gid, "A")
             self.assertEqual(dispatch.dispatch(only=gid, log=dispatch_log.append), [])
-            self.assertEqual(git_steps, ["fetch", "rev-parse"])
+            self.assertEqual(fetch_count, 1)
+            self.assertEqual(git_at(worktree, "rev-parse", "HEAD"), initial_sha)
+            self.assertEqual(git_at(worktree, "for-each-ref", "refs/ticket-pilot/relaunch"), "")
             self.assertIsNone(pipeline.find_ticket(self.con, gid)["reply"])
             self.assertEqual(pipeline.find_ticket(self.con, "other")["reply"], "Go ahead")
             self.assertEqual(review.latest_run(self.con, gid)["terminal"], old)
@@ -279,7 +304,9 @@ class DashboardHTTPTest(unittest.TestCase):
 
             reply(gid, "B")
             self.assertEqual(dispatch.dispatch(only=gid, log=dispatch_log.append), ["DEMO-1"], dispatch_log)
-            self.assertEqual(git_steps[2:], ["fetch", "rev-parse", "symbolic-ref", "merge"])
+            self.assertEqual(fetch_count, 2)
+            self.assertEqual(git_at(worktree, "rev-parse", "HEAD"), milestone_sha)
+            self.assertEqual(git_at(worktree, "for-each-ref", "refs/ticket-pilot/relaunch"), "")
             self.assertEqual(review.latest_run(self.con, gid)["terminal"], new)
             self.assertIsNone(pipeline.find_ticket(self.con, gid)["reply"])
             launch.assert_called_once()

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 from . import metrics_usage as MU
@@ -384,14 +385,18 @@ def _fetch_milestone_head(r) -> str | None:
     if not ((r["branch"] or "").startswith(M.PREFIX) and r["worktree_path"]):
         return None
     git = ["git", "-C", r["worktree_path"]]
-    # Milestone PR worktrees track their milestone branch on origin. Fetch without touching the checkout.
-    fetched = run([*git, "fetch", "-q", "--no-recurse-submodules", "origin", f"refs/heads/{r['branch']}"],
-                  timeout=180, check=False)
-    if fetched.returncode == 0:
-        head = run([*git, "rev-parse", "--verify", "FETCH_HEAD^{commit}"], timeout=10, check=False)
-        if head.returncode == 0:
-            return head.stdout.strip()
-    return None
+    # Other Git commands in the same checkout can overwrite FETCH_HEAD.
+    ref = f"refs/ticket-pilot/relaunch/{uuid.uuid4().hex}"
+    try:
+        fetched = run([*git, "fetch", "-q", "--no-recurse-submodules", "--no-tags", "--no-prune",
+                       "--no-write-fetch-head", "--refmap=", "origin", f"refs/heads/{r['branch']}:{ref}"],
+                      timeout=180, check=False)
+        if fetched.returncode:
+            return None
+        head = run([*git, "rev-parse", "--verify", f"{ref}^{{commit}}"], timeout=10, check=False)
+        return head.stdout.strip() if head.returncode == 0 else None
+    finally:
+        run([*git, "update-ref", "-d", ref], timeout=10, check=False)
 
 
 def relaunch(con, r, brief: str, tag: str, *, ticket=None, before_relaunch=None) -> str | None:
