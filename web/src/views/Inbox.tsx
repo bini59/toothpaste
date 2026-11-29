@@ -2,10 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { Bell, Bot, CheckCheck, CircleHelp, MessageSquare, Milestone, Rocket } from "lucide-react";
 import { Button } from "../ui";
 import { getJson, postJson } from "../api";
+import { projectHref } from "../app/navigation";
 import { ago } from "../lib";
 import type { InboxItem, InboxNotification } from "../types";
 import { UnreadBadge } from "./chat/ConversationList";
-import { projectHref } from "./Projects";
 
 const KIND = {
   review: { label: "AI 리뷰", icon: Bot },
@@ -100,6 +100,9 @@ export function Inbox({ onChanged }: { onChanged: () => void }) {
 
 function AlertRow({ a, onOpen }: { a: InboxNotification; onOpen: () => void }) {
   const { label, icon: Icon } = KIND[a.kind] ?? KIND.review;
+  const blocked = a.kind === "blocked";
+  // An older alert can outlive the ticket row. Its saved title starts with the ticket key.
+  const title = blocked ? a.ticket_key || a.title.match(/^(.+?) 답변 필요:/)?.[1] || "티켓 정보 없음" : a.title;
   const external = /^https?:/.test(a.href);
   return (
     <li className="flex items-start gap-2 pr-4 transition-colors hover:bg-grey-50">
@@ -107,15 +110,15 @@ function AlertRow({ a, onOpen }: { a: InboxNotification; onOpen: () => void }) {
         <span className="flex items-center gap-2 text-sm">
           <Icon className="h-4 w-4 shrink-0 text-primary" />
           <span className="shrink-0 text-xs font-medium text-text-muted">{label}</span>
-          <span className="line-clamp-2 min-w-0 flex-1 font-bold break-words text-text-main" title={a.title}>{a.title}</span>
+          <span className="line-clamp-2 min-w-0 flex-1 font-bold break-words text-text-main" title={title}>{title}</span>
           <span className="shrink-0 text-[11px] text-text-muted">{ago(a.ts)}</span>
         </span>
-        <span className="mt-1 block truncate pl-6 text-xs text-text-muted" title={a.body}>{a.body}</span>
+        {!blocked && <span className="mt-1 block truncate pl-6 text-xs text-text-muted" title={a.body}>{a.body}</span>}
       </a>
       {a.kind === "review" && a.pr_url && a.pr_url !== a.href && (
         <a href={a.pr_url} target="_blank" rel="noreferrer" className="mt-3 shrink-0 text-[11px] text-text-muted underline hover:text-text-main">PR</a>
       )}
-      {(a.kind === "review" || a.kind === "blocked") && a.ticket_url && (
+      {(a.kind === "review" || (blocked && a.ticket_url !== a.href)) && a.ticket_url && (
         <a href={a.ticket_url} target="_blank" rel="noreferrer" className="mt-3 shrink-0 text-[11px] text-text-muted underline hover:text-text-main">티켓</a>
       )}
     </li>

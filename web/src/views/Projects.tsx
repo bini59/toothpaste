@@ -187,7 +187,7 @@ export function Projects({ s, I, sub, onChanged, actions, list, error, onReload:
           )}
         </div>
       ) : section === "board" ? (
-        <Board s={s} I={I} project={cur} {...actions} />
+        <Board s={s} I={I} project={cur} projects={list} {...actions} />
       ) : section === "milestones" ? (
         <MilestoneList s={s} I={I} project={cur} />
       ) : section === "tickets" ? (

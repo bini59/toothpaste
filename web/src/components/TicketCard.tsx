@@ -1,7 +1,8 @@
-import { Badge, Button, Card } from "../ui";
 import { useState } from "react";
-import { DROPPABLE, PENDING, VERDICT, ago, isMs, isOverdue, liveReleaseOf, reposFor, ticketRepos, type Index } from "../lib";
-import type { State, Ticket } from "../types";
+import { Badge, Button, Card } from "../ui";
+import { blockedTicketHref } from "../app/navigation";
+import { BLOCKED_COLUMN, DROPPABLE, PENDING, VERDICT, ago, inProject, isMs, isOverdue, liveReleaseOf, reposFor, ticketRepos, type Index } from "../lib";
+import type { Project, State, Ticket } from "../types";
 import { CheckBadges, OverrideForm } from "./CheckBadges";
 import { ConfirmButton } from "./ConfirmButton";
 import { Select } from "./Select";
@@ -11,6 +12,7 @@ interface Props {
   t: Ticket;
   s: State;
   I: Index;
+  projects: Project[] | null;
   onAssign: (gid: string, repo: string) => void;
   onSkip: (gid: string, skip: boolean) => void;
   onApprove: (gid: string, cancel: boolean, override?: string, overrideReview?: string) => void;
@@ -23,8 +25,37 @@ interface Props {
   repoBadge?: boolean;
 }
 
-export function TicketCard({ t, s, I, onAssign, onSkip, onApprove, onOverride, onReply, onDrop, inMilestoneView, repoBadge }: Props) {
+function BlockedCardFallback({ t, reason, onReply }: { t: Ticket; reason?: string | null; onReply: Props["onReply"] }) {
   const [reply, setReply] = useState("");
+  return (
+    <details className="mt-2 text-xs text-text-muted">
+      <summary className="cursor-pointer font-medium text-primary">막힘 확인</summary>
+      <p className="mt-1">막힘 채팅을 열 수 없어요.</p>
+      {reason && <p className="mt-1 whitespace-pre-wrap">{reason}</p>}
+      {t.stage === "blocked" && !t.milestone_kind_blocked && (t.reply ? (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <span>답장 보냄 · 재실행 대기</span>
+          <Button size="sm" variant="secondary" onClick={() => onReply(t.gid, "")}>답장 취소</Button>
+        </div>
+      ) : (
+        <form className="mt-2 space-y-1.5" onSubmit={(e) => {
+          e.preventDefault();
+          if (reply.trim()) { onReply(t.gid, reply); setReply(""); }
+        }}>
+          <textarea aria-label="에이전트에게 답장" rows={2} value={reply} onChange={(e) => setReply(e.target.value)}
+            placeholder="에이전트에게 답장…" className="w-full rounded-md border border-border bg-surface px-2 py-1.5 text-xs text-text-main" />
+          <Button type="submit" size="sm" disabled={!reply.trim()}>답장하고 재실행</Button>
+        </form>
+      ))}
+    </details>
+  );
+}
+
+export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onOverride, onReply, onDrop, inMilestoneView, repoBadge }: Props) {
+  const blocked = BLOCKED_COLUMN.stages.includes(t.stage);
+  // Match the inbox's first eligible project (settings order, with 미분류 last).
+  const blockedProject = blocked ? projects?.find((p) => inProject(s, I, t, p)) : undefined;
+  const canDrop = DROPPABLE.includes(t.stage) && (t.stage !== "blocked" || !t.reply || t.milestone_kind_blocked);
   const dropButton = (
     <ConfirmButton
       size="sm"
@@ -47,7 +78,10 @@ export function TicketCard({ t, s, I, onAssign, onSkip, onApprove, onOverride, o
   // staging approval: any repo whose deploy rule has a staging branch and the `staging` mode
   const stg = rule?.staging && rule.modes.includes("staging") ? (msBase ?? rule.staging.branch) : null;
   const milestoneOf = t.parent_gid && (t.in_milestone || isMs(t.gid)) ? t.parent_gid : null;
-  const milestoneError = t.milestone_error || t.staging_config_error || pr?.staging_deploy_error;
+  const blockError = t.milestone_error || t.staging_config_error;
+  const milestoneError = blockError || pr?.staging_deploy_error;
+  // The PR can need a deployment setting independently of the agent's current question.
+  const cardError = blocked && blockError ? null : milestoneError;
   const okReview = !milestoneError && t.stage === "reviewed" && pr?.state === "OPEN" && verdict === "approve";
   const approvable = !!stg && okReview;
   const baseOk = pr?.base === stg;
@@ -103,7 +137,7 @@ export function TicketCard({ t, s, I, onAssign, onSkip, onApprove, onOverride, o
         {repoBadge && ticketRepos(s, I, t).map((r) => <Badge key={r} status="draft">{r}</Badge>)}
       </div>
       <div className="my-1.5 text-sm font-semibold leading-snug text-text-main">{t.name}</div>
-      {milestoneError && <p className="mb-2 text-xs text-danger-700">{milestoneError}</p>}
+      {cardError && <p className="mb-2 text-xs text-danger-700">{cardError}</p>}
       <div className="text-xs leading-relaxed text-text-muted">
         {t.project_name || "-"}
         {run ? (
@@ -115,7 +149,7 @@ export function TicketCard({ t, s, I, onAssign, onSkip, onApprove, onOverride, o
           ` → ${t.repo_override}`
         ) : null}
       </div>
-      {run?.ws_comment && <div className="text-xs leading-relaxed text-text-muted">메모: {run.ws_comment}</div>}
+      {!blocked && run?.ws_comment && <div className="text-xs leading-relaxed text-text-muted">메모: {run.ws_comment}</div>}
       {milestoneOf && !inMilestoneView && (
         <a href={`#milestones/${encodeURIComponent(milestoneOf)}`} className="text-xs font-medium text-primary hover:text-primary-700 hover:underline">
           마일스톤: {t.parent_name || milestoneOf} →
@@ -265,33 +299,13 @@ export function TicketCard({ t, s, I, onAssign, onSkip, onApprove, onOverride, o
         </p>
       )}
       {t.approve_error && t.stage === "reviewed" && !conflict && <p className="mt-2 text-xs font-medium text-danger-700">머지 실패: {t.approve_error}</p>}
-      {t.stage === "blocked" && !t.milestone_kind_blocked &&
-        (t.reply ? (
-          <div className="mt-2 flex items-center justify-between gap-2 text-xs text-text-muted">
-            <span>답장 보냄 · 5분 안에 에이전트 재실행: {t.reply}</span>
-            <Button size="sm" variant="secondary" onClick={() => onReply(t.gid, "")}>
-              취소
-            </Button>
-          </div>
-        ) : (
-          <div className="mt-2.5 flex flex-col gap-1.5">
-            <textarea
-              aria-label="에이전트에게 답장"
-              rows={2}
-              value={reply}
-              onChange={(e) => setReply(e.target.value)}
-              placeholder="에이전트에게 답장…"
-              className="w-full rounded-md border border-border bg-surface px-2 py-1.5 text-xs text-text-main"
-            />
-            <div className="flex gap-1.5">
-              <Button size="sm" disabled={!reply.trim()} onClick={() => { onReply(t.gid, reply); setReply(""); }}>
-                답장하고 재실행
-              </Button>
-              {dropButton}
-            </div>
-          </div>
-        ))}
-      {DROPPABLE.includes(t.stage) && (t.stage !== "blocked" || t.milestone_kind_blocked) && <div className="mt-2">{dropButton}</div>}
+      {blocked && !blockedProject && <BlockedCardFallback t={t} reason={blockError || run?.ws_comment} onReply={onReply} />}
+      {(blockedProject || canDrop) && (
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          {blockedProject && <a href={blockedTicketHref(blockedProject.id, t.gid)} className="ui-button ui-button-sm ui-button-primary">막힘 채팅 열기</a>}
+          {canDrop && dropButton}
+        </div>
+      )}
       {PENDING.includes(t.stage) && (
         <Button size="sm" variant="secondary" className="mt-2" onClick={() => onSkip(t.gid, true)}>
           건너뛰기
