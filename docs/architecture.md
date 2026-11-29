@@ -56,6 +56,12 @@
 - **처리** — [chat.py](../ticket_pilot/chat.py)가 대화, 첨부, 에이전트 세션과 응답을 관리한다. `tp tick`에서 호출되는 `compact_idle()`은 압축 대상을 고르고, `_finalize_compaction()`은 요약을 다음 세션에 전달할 수 있게 저장한다. [chat_usage.py](../ticket_pilot/chat_usage.py)가 사용량을 집계하고, `chat.compaction_report()`가 압축 이력을 제공한다.
 - **테스트** — [test_chat_attach.py](../tests/test_chat_attach.py)에서 첨부와 압축 후 세션 인계를, [test_chat_unread.py](../tests/test_chat_unread.py)에서 읽음 상태를, [test_chat_usage.py](../tests/test_chat_usage.py)에서 사용량을, [pollChat.check.mjs](../web/src/views/chat/pollChat.check.mjs)에서 폴링 주기와 요청·타이머 정리를 확인한다.
 
+## 프로젝트 막힘
+
+- [Projects.tsx](../web/src/views/Projects.tsx)는 [lib.ts](../web/src/lib.ts)의 `inProject`, `onBoard`, `BLOCKED_COLUMN`으로 프로젝트 보드의 막힘 티켓을 세고 [BlockedTickets.tsx](../web/src/views/BlockedTickets.tsx)에 넘긴다. 보드와 수신함의 링크는 [navigation.ts](../web/src/app/navigation.ts)의 `blockedTicketHref(projectId, ticketGid)`를 사용해 `#projects/<project id>/blocked/<ticket gid>`를 만들 수 있다. 각 ID는 별도의 URL 세그먼트로 인코딩한다.
+- 막힘 상세는 `GET /api/tickets/history?project=<id>&ticket=<gid>`에서 티켓과 기록을 읽는다. [Timeline.tsx](../web/src/views/blocked/Timeline.tsx)는 [Messages.tsx](../web/src/views/chat/Messages.tsx)의 말풍선과 마크다운 컴포넌트를 공유하고 `current_block.record_id`의 기록으로 이동한다. 보드 상태에서 빠진 티켓도 기록 API가 프로젝트 소속을 확인해 상세를 제공한다.
+- 상세에서 답장 본문 또는 빈 문자열을 `POST /api/reply`로 보내 재실행 요청 또는 취소를 접수한다. 보드 상태와 상세 기록을 각각 15초마다 조회하며 답장이나 취소 직후 두 응답을 다시 읽는다. [blockedTickets.check.mjs](../web/src/views/blockedTickets.check.mjs)에서 프로젝트별 집계, 기록 순서와 현재 막힘 표시, 리뷰·설정 링크, 답장 대기, 막힘 해소 후 기록을 확인한다.
+
 ## 지표
 
 - **화면·API** — 모니터링 목록의 지표 링크(`#metrics`)를 열면 [App.tsx](../web/src/App.tsx)가 [Metrics.tsx](../web/src/views/Metrics.tsx)를 불러온다. 채팅 압축 검색 항목(`#metrics/chat-compactions`)과 기존 `#chat-compactions` 주소는 지표의 채팅 압축 탭을 연다. 개요·주간 추이·시점 비교는 `GET /api/metrics`로 리포트를 읽고 `POST /api/metrics/mark`로 시점을 기록한다.

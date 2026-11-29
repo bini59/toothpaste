@@ -1,0 +1,128 @@
+import { useCallback, useState } from "react";
+import { ArrowLeft } from "lucide-react";
+import { getJson, post } from "../api";
+import { blockedTicketHref, projectHref } from "../app/navigation";
+import { pollingError, usePolling } from "../app/usePolling";
+import { StageBadge } from "../components/StageBadge";
+import type { Project, Ticket } from "../types";
+import { Button, cn } from "../ui";
+import { ExternalLink, linkClass, TicketTimeline, type TicketHistory } from "./blocked/Timeline";
+
+function TicketReply({ gid, pending, onChanged }: { gid: string; pending: boolean; onChanged: () => Promise<void> }) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const send = async (answer: string) => {
+    setBusy(true);
+    setError("");
+    try {
+      await post("/api/reply", { ticket: gid, text: answer });
+      setText("");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      await onChanged();
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-2 border-t border-border p-3">
+      {error && <p role="alert" className="text-sm text-danger-700">{error}</p>}
+      {pending ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p role="status" className="text-sm font-medium text-text-muted">답장 보냄 · 재실행 대기</p>
+          <Button size="sm" variant="secondary" loading={busy} onClick={() => void send("")}>답장 취소</Button>
+        </div>
+      ) : (
+        <form className="flex flex-col items-end gap-2" onSubmit={(e) => { e.preventDefault(); if (!busy && text.trim()) void send(text); }}>
+          <textarea aria-label="에이전트에게 답장" placeholder="에이전트에게 답장…" rows={2} value={text} onChange={(e) => setText(e.target.value)}
+            className="w-full resize-y rounded-lg border border-border bg-surface px-3 py-2 text-sm text-text-main" />
+          <Button type="submit" size="sm" loading={busy} disabled={!text.trim()}>답장하고 재실행</Button>
+        </form>
+      )}
+    </div>
+  );
+}
+
+export function TicketDetail({ history, settingsHref, onChanged }: {
+  history: TicketHistory; settingsHref: string; onChanged: () => Promise<void>;
+}) {
+  const { ticket, current_block: block } = history;
+  return (
+    <>
+      <div className="space-y-1 border-b border-border p-3">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {ticket.url ? <ExternalLink url={ticket.url} label={ticket.key} /> : <span>{ticket.key}</span>}
+          <StageBadge stage={ticket.stage} />
+        </div>
+        <h2 className="wrap-anywhere text-sm font-bold text-text-main">{ticket.name}</h2>
+      </div>
+      <TicketTimeline history={history} settingsHref={settingsHref} />
+      {ticket.stage === "blocked" && (block?.reply_pending || block?.can_reply) && (
+        <TicketReply key={block.record_id} gid={ticket.gid} pending={block.reply_pending} onChanged={onChanged} />
+      )}
+    </>
+  );
+}
+
+function TicketHistoryView({ projectId, gid, settingsHref, onChanged }: {
+  projectId: string; gid: string; settingsHref: string; onChanged: () => Promise<void>;
+}) {
+  const [history, setHistory] = useState<TicketHistory | null>(null);
+  const [error, setError] = useState("");
+  const read = useCallback(async (signal: AbortSignal) => {
+    try {
+      const query = new URLSearchParams({ project: projectId, ticket: gid });
+      const next = await getJson<TicketHistory>(`/api/tickets/history?${query}`, signal);
+      if (!signal.aborted) {
+        setHistory(next);
+        setError("");
+      }
+    } catch (e) {
+      const message = pollingError(signal, e);
+      if (message === "Error: not found") setHistory(null);
+      if (message) setError(message);
+    }
+  }, [projectId, gid]);
+  const reload = usePolling(read, 15000, { refreshOnFocus: true });
+  const afterReply = async () => { await Promise.all([reload(), onChanged()]); };
+
+  return (
+    <>
+      {error && <div className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm">
+        <p role="alert" className="text-danger-700">{error === "Error: not found" ? "이 프로젝트에서 티켓을 찾을 수 없어요." : `작업 기록을 불러오지 못했어요. ${error}`}</p>
+        <Button size="sm" variant="secondary" onClick={() => void reload()}>다시 시도</Button>
+      </div>}
+      {history ? <TicketDetail history={history} settingsHref={settingsHref} onChanged={afterReply} />
+        : !error && <p role="status" className="p-3 text-sm text-text-muted">작업 기록을 불러오는 중…</p>}
+    </>
+  );
+}
+
+export function BlockedTickets({ project, tickets, gid, settingsHref, onChanged }: {
+  project: Project; tickets: Ticket[]; gid: string; settingsHref: string; onChanged: () => Promise<void>;
+}) {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+      <nav aria-label="막힌 티켓 목록"
+        className={cn("min-w-0 flex-col gap-1 overflow-y-auto border-border p-2 lg:w-[280px] lg:shrink-0 lg:border-r", gid ? "hidden lg:flex" : "flex")}>
+        {tickets.length ? tickets.map((t) => (
+          <a key={t.gid} href={blockedTicketHref(project.id, t.gid)} aria-current={t.gid === gid ? "page" : undefined}
+            className={cn("block rounded-lg px-3 py-2 text-sm transition-colors", t.gid === gid ? "bg-primary-50 text-primary-700" : "text-text-main hover:bg-grey-50")}>
+            <span className="flex flex-wrap items-center gap-2 text-xs text-text-muted">{t.key}<StageBadge stage={t.stage} /></span>
+            <span className="mt-1 block wrap-anywhere font-medium">{t.name}</span>
+          </a>
+        )) : <p className="px-3 py-6 text-center text-sm text-text-muted">막힌 티켓이 없어요.</p>}
+      </nav>
+      {gid ? (
+        <section className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <a href={projectHref(project.id, "blocked")} className={cn("flex items-center gap-1 border-b border-border px-3 py-2 text-xs lg:hidden", linkClass)}>
+            <ArrowLeft aria-hidden className="h-3.5 w-3.5" /> 막힘 목록
+          </a>
+          <TicketHistoryView key={gid} projectId={project.id} gid={gid} settingsHref={settingsHref} onChanged={onChanged} />
+        </section>
+      ) : tickets.length > 0 && <p className="hidden flex-1 p-4 text-sm text-text-muted lg:block">티켓을 선택해 막힌 내용을 확인하세요.</p>}
+    </div>
+  );
+}

@@ -46,23 +46,26 @@ export function parseHash(hash: string) {
   const tab = Object.hasOwn(TABS, key) ? (key as Tab) : "board";
   const view = key === tab && segments[0] ? `${tab}/${segments[0]}` : tab;
   const rawSub = segments.join("/");
-  let sub = rawSub;
-  try { sub = decodeURIComponent(rawSub); } catch { /* keep malformed bookmarks navigable */ }
+  const sub = tab === "projects" ? rawSub : decodeSegment(rawSub);
   // A repo's settings sit below the project's own. Keep scroll when switching repo settings sections.
   const scrollScope = hash.split("/").slice(0, 3).join("/");
   return { hash, tab, sub, view, scrollScope };
 }
 
-/** #projects/<project id>/<chat|board|milestones|tickets|settings>/<conversation id | repo (settings)>/<section of the repo's settings>: one project's chat
- * with an agent, its ticket board, its milestones, all its tickets (완료 포함) and its settings (TP-91: a project has 1..N repos) */
-export const SECTIONS = { chat: "채팅", board: "보드", milestones: "마일스톤", tickets: "전체 티켓", settings: "설정" } as const;
+function decodeSegment(segment: string) {
+  try { return decodeURIComponent(segment); } catch { return segment; }
+}
+
+/** Project subroutes can select a conversation, a blocked ticket, or a repo's settings. */
+export const SECTIONS = { chat: "채팅", blocked: "막힘", board: "보드", milestones: "마일스톤", tickets: "전체 티켓", settings: "설정" } as const;
 export type ProjectSection = keyof typeof SECTIONS;
 export const parseProjectSub = (sub: string) => {
-  const [id = "", section = "", conv = "", part = ""] = sub.split("/");
+  const [id = "", section = "", conv = "", part = ""] = sub.split("/").map(decodeSegment);
   return { id, section: Object.hasOwn(SECTIONS, section) ? (section as ProjectSection) : ("chat" as const), conv, part };
 };
 export const projectHref = (id: string, section: ProjectSection = "chat", conv = "", part = "") =>
   `#projects/${encodeURIComponent(id)}/${section}${conv ? `/${encodeURIComponent(conv)}${part ? `/${part}` : ""}` : ""}`;
+export const blockedTicketHref = (id: string, gid: string) => projectHref(id, "blocked", gid);
 /** before TP-91 the address held a repo name: the project with that repo (a real one before 미분류) */
 export const projectOfRepo = (list: Project[], repo: string) =>
   [...list].sort((a, b) => +a.unsorted - +b.unsorted).find((p) => p.repos.some((r) => r.name === repo));
