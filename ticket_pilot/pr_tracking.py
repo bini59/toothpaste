@@ -185,19 +185,20 @@ def agent_exits(con) -> None:
         if not R.is_handle(r["terminal"]):
             continue  # legacy Orca run: Orca's workspace status (scan) decides
         alive, code = R.agent_state(r["terminal"])
-        timed_out = False
+        stopped_at = None
         if alive:
             started = R.started_at(r["terminal"])
             if not (limit and started and time.time() - started > limit * 60):
                 continue
             R.stop(r["terminal"])
-            timed_out, code = True, None
+            stopped_at, code = time.time(), None
+        timed_out = stopped_at is not None
         pr = run_pr(con, r["id"])
         log_path = r["terminal"].split(" ", 1)[-1]
         if code == 0 and pr and pr["state"] == "OPEN" and not timed_out:
             st, msg = "in-review", f"PR #{pr['number']} ready (agent exited)"
         else:
-            said = R.last_message(r["terminal"], final_only=True)
+            said = R.last_message(r["terminal"], final_only=True, end=stopped_at)
             how = (f"agent stopped after {limit} min (agent_max_min) without marking the PR ready; log {log_path}"
                    if timed_out else f"agent exited (code {code}) without marking the PR ready; log {log_path}")
             st, msg = "todo", (f"BLOCKED: {said}" + "\n" + f"({how})" if said else f"BLOCKED: {how}")

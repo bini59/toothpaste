@@ -1,6 +1,7 @@
 """User-facing history for a ticket on a project board."""
 from __future__ import annotations
 
+import os
 import re
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -145,7 +146,7 @@ def _sidecar(log, suffix):
         if path.parent.resolve() != runner.LOGS.resolve() or path.is_symlink() or not path.is_file():
             return None
         with path.open(encoding="utf-8", errors="replace") as f:
-            return f.read(RETAINED_TEXT_LIMIT).strip()
+            return f.read(RETAINED_TEXT_LIMIT).strip(), os.fstat(f.fileno()).st_mtime
     except (OSError, ValueError, RuntimeError):
         return None
 
@@ -246,13 +247,20 @@ def detail(con, project, gid):
             add(f"event:{ident}", at, "system", kind, _system_text(row), order=ident, actor=row["actor"], block_id=anchors.get(aid))
 
     executions = _execution_rows(con, gid, runs)
+    exit_times = {e["id"]: timestamp(e["ts"]) for e in events if e["kind"] in EXIT_CAUSES}
+    for log, row in executions.items():
+        if (marker := _sidecar(log, ".exit")) and re.fullmatch(r"-?\d{1,3}", marker[0]):
+            row.update(exit_code=int(marker[0]), exit_at=marker[1])
 
-    def execution_message(log):
-        if text := _sidecar(log, ".last"):
-            return text
-        if metadata := _sidecar(log, ".json"):
-            end = executions[log].get("finished_at") or None
-            return runner.claude_transcript_answer(metadata, end=end)[:RETAINED_TEXT_LIMIT]
+    def execution_message(log, cause=None):
+        if (final := _sidecar(log, ".last")) and final[0]:
+            return final[0]
+        row = executions[log]
+        # Exit events use whole seconds. Use them only when the execution has no precise end time.
+        end = min((at for at in (row.get("finished_at"), row.get("exit_at")) if at and at > 0), default=None)
+        end = end or exit_times.get(row.get("exit_event")) or (exit_times.get(cause["id"]) if cause else None)
+        if end and (metadata := _sidecar(log, ".json")):
+            return runner.claude_transcript_answer(metadata[0], end=end)[:RETAINED_TEXT_LIMIT]
 
     exit_logs = {row["exit_event"]: log for log, row in executions.items() if row.get("exit_event") is not None}
     latest_block = next(reversed(blocks.values()), None)
@@ -266,7 +274,7 @@ def detail(con, project, gid):
             log = str(path)
         if log:
             block_logs.add(log)
-        final = execution_message(log) if log and legacy else None
+        final = execution_message(log, cause) if log and legacy else None
         body = _block_text(row["body"], cause, final)
         add(anchors[ident], row["ts"], "message", "block", body, order=cause["id"] if cause else 0,
             cause=cause["kind"] if cause else None)
@@ -307,10 +315,8 @@ def detail(con, project, gid):
     for log, row in executions.items():
         started = _iso(row.get("started_at")) or row.get("fallback_at")
         finished = _iso(row.get("finished_at"))
-        exit_text = _sidecar(log, ".exit")
-        code = int(exit_text) if exit_text and re.fullmatch(r"-?\d{1,3}", exit_text) else None
         execution_id = "execution:" + sha256(Path(log).name.encode()).hexdigest()[:24]
-        add(execution_id, started, "result", "execution", finished_at=finished, exit_code=code, tool=row.get("tool"),
+        add(execution_id, started, "result", "execution", finished_at=finished, exit_code=row.get("exit_code"), tool=row.get("tool"),
             workspace_signal=None if row.get("has_ws_set") is None else bool(row["has_ws_set"]), run_id=row.get("run_id"))
         if log in block_logs:
             continue  # the exit's message is part of the saved question

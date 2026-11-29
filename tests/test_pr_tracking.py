@@ -91,12 +91,13 @@ class PullRequestTrackingTest(unittest.TestCase):
                 mock.patch.object(pr_tracking.R, "agent_state", return_value=(True, None)), \
                 mock.patch.object(pr_tracking.R, "started_at", return_value=1), \
                 mock.patch.object(pr_tracking.time, "time", return_value=62), \
-                mock.patch.object(pr_tracking.R, "last_message", return_value="still working"), \
+                mock.patch.object(pr_tracking.R, "last_message", return_value="still working") as last_message, \
                 mock.patch.object(pr_tracking.R, "stop") as stop:
             pr_tracking.agent_exits(self.con)
             pr_tracking.agent_exits(self.con)
 
         stop.assert_called_once_with(self.handle)
+        last_message.assert_called_once_with(self.handle, final_only=True, end=62)
         r = pr_tracking.latest_run(self.con, "A")
         self.assertEqual(r["ws_status"], "todo")
         self.assertIn("BLOCKED: still working", r["ws_comment"])

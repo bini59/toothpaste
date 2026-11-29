@@ -407,16 +407,17 @@ def started_at(handle: str | None) -> float | None:
         return None
 
 
+def _exit_time(log: Path) -> float | None:
+    try:
+        return Path(f"{log}.exit").stat().st_mtime
+    except OSError:
+        return None
+
+
 def window(handle: str | None) -> tuple[float | None, float | None]:
     """(start, end) of an agent as unix times; end None while it runs (the exit file's mtime once it ended)."""
     _, log = _parts(handle)
-    if not log:
-        return None, None
-    try:
-        end = Path(f"{log}.exit").stat().st_mtime
-    except OSError:
-        end = None
-    return started_at(handle), end
+    return (started_at(handle), _exit_time(log)) if log else (None, None)
 
 
 def stop(handle: str | None, wait_s: float = 5) -> bool:
@@ -513,7 +514,7 @@ def claude_turn_usage(handle: str | None, end: float | None) -> tuple:
     return (None,) * 5
 
 
-def claude_transcript_answer(metadata: str, *, end: float | None = None) -> str:
+def claude_transcript_answer(metadata: str, *, end: float) -> str:
     """Recover the latest assistant text in the execution's saved Claude session."""
     answer, newest = "", 0
 
@@ -533,10 +534,10 @@ def claude_transcript_answer(metadata: str, *, end: float | None = None) -> str:
     return answer.strip()
 
 
-def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = False) -> str:
+def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = False, end: float | None = None) -> str:
     """Read the agent's final message, keeping the end where the question usually is.
 
-    With final_only, use the dedicated output file or retained Claude assistant text.
+    With final_only, use the dedicated output file or Claude assistant text within the execution window.
     """
     _, log = _parts(handle)
     if not log:
@@ -552,8 +553,12 @@ def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = Fa
         if text:
             return text if len(text) <= limit else "…" + text[-limit:]
     if final_only:
+        if (exit_at := _exit_time(log)) is not None:
+            end = exit_at if end is None else min(end, exit_at)
+        if end is None:
+            return ""
         try:
-            text = claude_transcript_answer(Path(f"{log}.json").read_text())
+            text = claude_transcript_answer(Path(f"{log}.json").read_text(), end=end)
         except (OSError, UnicodeError):
             return ""
         if text:
