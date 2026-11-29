@@ -142,7 +142,7 @@ tp ticket create --project app --title "모바일 수정" --milestone APP-24
 - Asana: 설정에서 사용을 끄면 동기화와 Asana 작업을 중지하며 기존 연결 정보와 티켓은 보존합니다. 다시 켜면 다음 동기화부터 재개합니다. Asana 연결에 오류가 나도 GitHub 이슈는 동기화합니다. 나에게 배정된 미완료 태스크에 설정 `asana_tag`의 태그(새 설치 기본 **`tp`**)를 붙이면 티켓이 됩니다. 태스크의 프로젝트가 설정에서 레포와 연결돼 있어야 해요.
 - GitHub 이슈: 설정 `github_issues`에 있는 레포의 열린 이슈는 모두 티켓입니다(키 `TP-<번호>` 등). 출처가 `github`인 프로젝트의 레포는 라벨 `tp`가 붙은 열린 이슈만 받습니다. 라벨을 떼면 티켓이 빠지고, 다시 붙이면 돌아와요.
 - Notion은 프로젝트에서 선택한 연결과 데이터 소스로부터 조건에 맞는 페이지를 가져옵니다. 페이지 ID가 티켓 키의 기준이라 제목이나 담당자가 바뀌어도 같은 티켓을 갱신해요.
-- 티켓 번호는 Asana `ID` 커스텀 필드(예: `CRSC-340`), 없으면 `AS-<gid>`. worktree와 브랜치는 소문자 번호(`tp/crsc-340`)입니다.
+- 티켓 번호는 Asana `ID` 커스텀 필드에서 가져오고, 없으면 `AS-<gid>`를 씁니다. `CRSC-340`의 기본 worktree 이름은 `crsc-340`, 기본 브랜치는 `tp/crsc-340`입니다. 기존 worktree나 로컬 브랜치가 이름을 사용 중이면 `--retry-1`부터 비어 있는 이름을 골라 새로 만듭니다.
 
 **Notion OAuth 앱 등록 (운영자, 최초 배포)**
 
@@ -219,6 +219,7 @@ Notion 하위 티켓을 만들 때는 같은 작업 DB의 부모 키(`NT-…`)�
 같은 프로젝트 레포의 기능 base 브랜치(예: staging)에 머지되면 풀리고, 이때 worktree는 그 브랜치에서 시작합니다.
 
 **건너뛰기**: 투입하지 않을 티켓은 건너뜀(`tp skip <키>`, 되돌리기 `tp unskip <키>`).
+시작 실패로 예약된 worktree는 동일한 체크아웃임을 확인하고 실행 중인 작업이나 직접 띄운 서버가 끝난 뒤 정리합니다. 체크아웃이 교체됐거나 예전 예약에 식별자가 없으면 worktree를 보존합니다.
 
 ## milestone · 마일스톤
 하위 태스크를 모아 한 번에 staging과 프로덕션에 올리기.
@@ -290,6 +291,29 @@ AI 리뷰, 수정 라운드 상한, tp 검사, 사유를 적고 승인하기.
   ("사유 적고 승인…", "사유 적고 검사 무시…"; `tp approve <키> --override "사유"`, `--override-review "사유"`, `tp check-override <키> "사유"`).
   그 head에만 적용되고 카드에 사유가 남습니다.
 
+**공개 toothpaste의 staging 검사**는 일반 티켓, 마일스톤, `main` 동기화 PR을 포함해 `staging`을 대상으로 하는 모든 PR에서 실행합니다.
+PR을 열거나 다시 열 때, 새 커밋을 올릴 때, 대상을 `staging`으로 바꿀 때 Ubuntu와 macOS에서 Python 3.12 단위 테스트와 Node 24 웹 빌드·검사를 실행해요.
+두 환경이 모두 성공해야 `staging-ci-passed`가 통과합니다. 제목이나 본문만 편집하면 진행 중인 검사와 기존 결과를 유지합니다.
+
+1. 첫 `staging` 대상 PR의 **Checks**에서 **staging-ci** 실행이 성공하면 집계 검사 이름이 `staging-ci-passed`인지 확인하세요.
+   실행 상세 URL의 `<RUN_ID>`로 아래 명령을 실행하면 검사 이름과 결론, 출처(`GitHub Actions`)를 확인할 수 있어요.
+
+   ```bash
+   check_url=$(gh api 'repos/<OWNER>/<REPO>/actions/runs/<RUN_ID>/jobs' --paginate \
+     --jq '.jobs[] | select(.name == "staging-ci-passed") | .check_run_url')
+   gh api "$check_url" --jq '{name, conclusion, source: .app.name}'
+   ```
+
+2. GitHub **Settings → Branches**에서 `staging`의 브랜치 보호 규칙을 열거나 추가하세요. **Require a pull request before merging**과
+   **Require status checks to pass before merging**을 켜고, `staging-ci-passed`를 추가해 출처로 **GitHub Actions**를 선택하세요.
+   **Do not allow bypassing the above settings**을 켜고 **Require linear history**는 끈 뒤 저장하세요. 저장소의 **Settings → General → Pull Requests**에서
+   **Allow merge commits**를 켜세요. GitHub에서 필수 검사로 검색하려면 최근 7일 안에 성공한 실행이 필요합니다.
+   [GitHub 브랜치 보호 문서](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches) ·
+   [필수 검사 문제 해결](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
+3. 보호 규칙을 적용한 뒤 첫 PR의 제목이나 본문을 편집하고 머지 영역에 `staging-ci-passed`의 통과 상태가 유지되는지 확인하세요.
+   평소에는 검사 통과를 확인한 뒤 대시보드에서 **staging 머지 승인**을 누르세요. GitHub는 머지 시 필수 검사를 확인하며,
+   대시보드에서 tp 검사 예외를 승인해도 이 규칙이 적용됩니다.
+
 ## blocked · 막힘
 BLOCKED의 뜻, 답장, 그만두기.
 
@@ -344,9 +368,14 @@ merging**과 관리자 우회 금지를 켜고, 우회 허용 목록은 비워 �
 GitHub는 머지 시점에 검사한 `staging` SHA가 최신 `main`을 포함하는지 검사합니다. 이 API는 head만 고정하므로 배포가 진행되는 동안
 PR 대상을 유지하세요. 머지 후 `main` 대상과 실제 파일 트리를 다시 확인합니다.
 
-배포 후 다음 작업을 `staging`에 넣기 전에 `staging`을 새 `main` 머지 커밋으로 fast-forward하세요. 두 브랜치가 이미 갈라졌으면
-리뷰와 승인 절차가 있는 `staging` 대상 PR을 통해 `main`을 반영해야 열차가 동기화 커밋을 승인된 변경으로 확인할 수 있습니다.
-배포 PR은 갱신된 커밋에서 전체 테스트를 통과해야 합니다.
+배포 후 다음 작업을 `staging`에 넣기 전에 새 `main` 머지 커밋을 반영하세요. **리뷰**의 staging 보호 규칙을 적용하면
+fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 브랜치가 갈라졌을 때도 같은 절차를 따르세요.
+리뷰 승인과 `staging-ci-passed` 통과를 확인한 뒤 GitHub에서 **Create a merge commit**을 선택하세요.
+이 방식은 실제 `main` SHA를 `staging`의 조상으로 보존합니다.
+직접 갱신이 허용되고 `staging`이 `main`의 조상일 때만 fast-forward할 수 있습니다.
+
+동기화 PR을 ticket-pilot이 추적하지 않으면 다음 배포는 배포 화면의 **staging 전체 → prod**로 진행하세요.
+배포 열차는 추적 중인 PR의 커밋만 집계합니다. 다음 배포 PR은 갱신된 head에서 `deployment-tests-passed`를 통과해야 합니다.
 
 머지 이벤트를 받으면 같은 PR의 최종 커밋에서 전체 테스트가 머지 전에 성공했고, 테스트한 파일 트리가 머지 결과와 일치하는지
 확인합니다. 확인을 통과하면 실제 `main` 머지 커밋으로 태그, GitHub Release, 웹 빌드와 Docker 이미지를 발행합니다.
