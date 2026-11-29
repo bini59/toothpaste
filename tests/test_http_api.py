@@ -179,31 +179,53 @@ class DashboardHTTPTest(unittest.TestCase):
                 self.con.execute("UPDATE runs SET ws_comment=? WHERE ticket_gid=?", (comment, gid))
                 notifications.blocked(self.con, gid, comment, "dashboard")
 
-        def record_id():
+        def current_block():
             query = urlencode({"project": "demo", "ticket": gid})
             status, data, _ = self.call("GET", f"/api/tickets/history?{query}")
             self.assertEqual(status, 200)
-            return data["current_block"]["record_id"]
+            return data["current_block"]
 
-        def reply(record, text):
+        def reply(record, text, project="demo"):
             return self.call("POST", "/api/reply", {
-                "project": "demo", "ticket": gid, "record_id": record, "text": text,
+                "project": project, "ticket": gid, "record_id": record, "text": text,
             })[0]
 
         def pending():
             return self.con.execute("SELECT reply FROM tickets WHERE gid=?", (gid,)).fetchone()["reply"]
 
         block("Which table?")
-        first = record_id()
+        first = current_block()["record_id"]
         block("Which field?")
         self.assertEqual(reply(first, "Answer to the first question"), 409)
         self.assertIsNone(pending())
 
-        second = record_id()
+        second = current_block()["record_id"]
         self.assertNotEqual(first, second)
         self.assertEqual(reply(second, "Answer to the second question"), 200)
         self.assertEqual(reply(first, ""), 409)
         self.assertEqual(pending(), "Answer to the second question")
+
+        with self.con:
+            self.con.execute("UPDATE tickets SET milestone_error='Check the milestone settings' WHERE gid=?", (gid,))
+        configuration = current_block()
+        self.assertTrue(configuration["configuration_error"])
+        self.assertTrue(configuration["reply_pending"])
+        self.assertFalse(configuration["can_reply"])
+        self.assertNotEqual(configuration["record_id"], second)
+        self.assertEqual(reply(second, "A new answer while settings are broken"), 409)
+        self.assertEqual(reply(configuration["record_id"], ""), 409)
+        self.assertEqual(reply(first, ""), 409)
+        self.assertEqual(reply(second, "", project="other"), 409)
+        self.assertEqual(pending(), "Answer to the second question")
+        self.assertEqual(reply(second, ""), 200)
+        self.assertIsNone(pending())
+        self.assertFalse(current_block()["reply_pending"])
+        self.assertEqual(reply(second, ""), 409)
+
+        with self.con:
+            self.con.execute("UPDATE tickets SET milestone_error=NULL WHERE gid=?", (gid,))
+        self.assertEqual(current_block()["record_id"], second)
+        self.assertEqual(reply(second, "Answer after fixing the settings"), 200)
         self.assertEqual(reply(second, ""), 200)
         self.assertIsNone(pending())
 
@@ -212,3 +234,29 @@ class DashboardHTTPTest(unittest.TestCase):
             self.con.execute("UPDATE tickets SET stage='in_progress' WHERE gid=?", (gid,))
         self.assertEqual(reply(second, "Already resolved"), 409)
         self.assertIsNone(pending())
+
+    def test_project_reply_cancels_legacy_answers_during_configuration_error(self):
+        from importlib.util import find_spec
+
+        if find_spec("ticket_pilot.ticket_history") is None:
+            self.skipTest("requires the ticket history API (TOOTHPASTE-91)")
+
+        for gid, has_event in (("legacy-event", True), ("legacy-no-event", False)):
+            with self.subTest(gid=gid):
+                with self.con:
+                    self.con.execute("""INSERT INTO tickets(gid,key,repo_override,stage,milestone_error,reply)
+                                        VALUES (?,?,'dashboard','blocked','Check settings','Legacy answer')""", (gid, gid))
+                    self.con.execute("""INSERT INTO runs(ticket_gid,repo,worktree_path,state,ws_comment)
+                                        VALUES (?,'dashboard',?,'active','BLOCKED: Which table?')""", (gid, str(self.root)))
+                    if has_event:
+                        core.event(self.con, "reply", f"{gid}: BLOCKED answered", gid)
+
+                query = urlencode({"project": "demo", "ticket": gid})
+                status, data, _ = self.call("GET", f"/api/tickets/history?{query}")
+                self.assertEqual(status, 200)
+                [entry] = [row for row in data["timeline"] if row["kind"] == "reply"]
+                record = entry["data"].get("block_id") or entry["id"]
+                self.assertEqual(self.call("POST", "/api/reply", {
+                    "project": "demo", "ticket": gid, "record_id": record, "text": "",
+                })[:2], (200, {"ok": True}))
+                self.assertIsNone(self.con.execute("SELECT reply FROM tickets WHERE gid=?", (gid,)).fetchone()["reply"])

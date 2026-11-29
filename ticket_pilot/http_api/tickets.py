@@ -153,6 +153,19 @@ def post_skip(req, body):
     return req._send(200, {"ok": True})
 
 
+def _pending_reply_record(con, history):
+    if history["ticket"]["stage"] != "blocked" or not history["current_block"]["reply_pending"]:
+        return None
+    # The configuration record can replace the displayed question while its answer is still queued.
+    event = con.execute("""SELECT id FROM events WHERE ticket_gid=? AND kind='reply'
+                           ORDER BY id DESC LIMIT 1""", (history["ticket"]["gid"],)).fetchone()
+    reply_id = f"event:{event['id']}" if event else "pending-reply"
+    entry = next((entry for entry in history["timeline"] if entry["id"] == reply_id), None)
+    if entry and entry["kind"] == "reply":
+        return entry["data"].get("block_id") or reply_id
+    return None
+
+
 def post_reply(req, body):
     # only records the answer; the host prechecks (every 5 min) relaunch the agent with it
     ticket, answer = body["ticket"], body.get("text") or ""
@@ -171,10 +184,15 @@ def post_reply(req, body):
         con.execute("BEGIN IMMEDIATE")
         history = ticket_history.detail(con, project, ticket)
         block = history and history["current_block"]
-        matches = block and block["can_reply"] and block["record_id"] == record_id
-        if matches:
+        target = None
+        if block:
+            if not answer.strip():
+                target = _pending_reply_record(con, history)
+            elif block["can_reply"]:
+                target = block["record_id"]
+        if target == record_id:
             P.request_reply(ticket, answer, db=lambda: con)
-    if not matches:
+    if target != record_id:
         return req._send(409, {"error": "막힘 상태가 바뀌었어요. 최신 기록을 확인해 주세요."})
     return req._send(200, {"ok": True})
 

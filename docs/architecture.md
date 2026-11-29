@@ -60,7 +60,7 @@
 
 - [Projects.tsx](../web/src/views/Projects.tsx)는 [lib.ts](../web/src/lib.ts)의 `inProject`, `onBoard`, `BLOCKED_COLUMN`으로 프로젝트 보드의 막힘 티켓을 세고 [BlockedTickets.tsx](../web/src/views/BlockedTickets.tsx)에 넘긴다. 보드와 수신함의 링크는 [navigation.ts](../web/src/app/navigation.ts)의 `blockedTicketHref(projectId, ticketGid)`를 사용해 `#projects/<project id>/blocked/<ticket gid>`를 만들 수 있다. 각 ID는 별도의 URL 세그먼트로 인코딩한다.
 - 막힘 상세는 `GET /api/tickets/history?project=<id>&ticket=<gid>`에서 티켓과 기록을 읽는다. [Timeline.tsx](../web/src/views/blocked/Timeline.tsx)는 [Messages.tsx](../web/src/views/chat/Messages.tsx)의 말풍선과 마크다운 컴포넌트를 공유하고 `current_block.record_id`의 기록으로 이동한다. 보드 상태에서 빠진 티켓도 기록 API가 프로젝트 소속을 확인해 상세를 제공한다.
-- 상세에서 프로젝트 ID, 현재 막힘의 `record_id`와 답장 본문 또는 빈 문자열을 `POST /api/reply`로 보낸다. [tickets.py](../ticket_pilot/http_api/tickets.py)는 한 쓰기 트랜잭션에서 기록 API가 계산한 답장 가능 여부와 막힘 ID를 확인하고 [pipeline.py](../ticket_pilot/pipeline.py)의 답장 처리에 같은 연결을 전달한다. 막힘이 바뀌면 409를 반환한다. 보드 상태와 상세 기록을 각각 15초마다 조회하며 답장이나 취소 시도 직후 두 응답을 다시 읽는다. [test_http_api.py](../tests/test_http_api.py)는 폴링 사이에 막힘이 바뀐 경우의 전송과 취소를 검증하고, [blockedTickets.check.mjs](../web/src/views/blockedTickets.check.mjs)는 프로젝트별 집계, 기록 순서와 현재 막힘 표시, 리뷰·설정 링크, 답장 대기, 막힘 해소 후 기록을 확인한다.
+- 상세에서 프로젝트 ID, 대상 기록의 `record_id`와 답장 본문 또는 빈 문자열을 `POST /api/reply`로 보낸다. [tickets.py](../ticket_pilot/http_api/tickets.py)는 한 쓰기 트랜잭션에서 새 답장에는 현재 막힘 ID와 답장 가능 여부를 확인하고, 취소에는 대기 답장이 연결된 막힘 ID를 확인한다. 연결 정보가 없는 예전 답장은 답장 기록 ID로 취소한다. [pipeline.py](../ticket_pilot/pipeline.py)의 답장 처리에 같은 연결을 전달하며 대상이 바뀌면 409를 반환한다. 보드 상태와 상세 기록을 각각 15초마다 조회하며 답장이나 취소 시도 직후 두 응답을 다시 읽는다. [test_http_api.py](../tests/test_http_api.py)와 [blockedTickets.check.mjs](../web/src/views/blockedTickets.check.mjs)는 질문이 바뀌었을 때의 보호 동작과 설정 오류 중 대기 답장 취소를 검증한다.
 
 ## 지표
 

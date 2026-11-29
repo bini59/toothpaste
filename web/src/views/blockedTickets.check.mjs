@@ -54,7 +54,7 @@ test("project blocked tab follows the board and keeps resolved ticket links", as
     assert.match(open, /data-record-id="block:1" class="border-l-2/);
 
     current_block.reply_pending = true;
-    timeline.push({ id: "event:4", category: "message", kind: "reply", text: "기본 설정을 사용하세요.", data: {} });
+    timeline.push({ id: "event:4", category: "message", kind: "reply", text: "기본 설정을 사용하세요.", data: { block_id: "block:1" } });
     assert.match(detail(history), /기본 설정을 사용하세요.*재실행 대기.*답장 취소/s);
     const config = detail({ project: demo.id, ticket: setup,
       current_block: { record_id: "configuration:staging", can_reply: false, configuration_error: true, reply_pending: false },
@@ -62,7 +62,15 @@ test("project blocked tab follows the board and keeps resolved ticket links", as
     }, "#projects/demo/settings/shared/deploy");
     assert(config.includes('href="#projects/demo/settings/shared/deploy"'));
     assert.match(config, /staging 머지를 설정하세요/);
-    assert.doesNotMatch(config, /답장하고 재실행/);
+    assert.doesNotMatch(config, /답장하고 재실행|답장 취소/);
+
+    const blockedBySettings = detail({
+      ...history,
+      current_block: { record_id: "configuration:milestone", can_reply: false, configuration_error: true, reply_pending: true },
+      timeline: [...timeline, { id: "configuration:milestone", category: "system", kind: "configuration", text: "마일스톤 연결을 확인하세요.", data: {} }],
+    }, "#projects/demo/settings");
+    assert.match(blockedBySettings, /마일스톤 연결을 확인하세요.*관련 설정 열기.*재실행 대기.*답장 취소/s);
+    assert.doesNotMatch(blockedBySettings, /답장하고 재실행/);
 
     question.stage = "in_progress";
     setup.stage = "queued";

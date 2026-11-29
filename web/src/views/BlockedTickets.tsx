@@ -6,7 +6,7 @@ import { pollingError, usePolling } from "../app/usePolling";
 import { StageBadge } from "../components/StageBadge";
 import type { Project, Ticket } from "../types";
 import { Button, cn } from "../ui";
-import { ExternalLink, linkClass, TicketTimeline, type TicketHistory } from "./blocked/Timeline";
+import { ExternalLink, linkClass, pendingReplyRecord, TicketTimeline, type TicketHistory } from "./blocked/Timeline";
 
 function TicketReply({ project, gid, recordId, pending, onError, onChanged }: {
   project: string; gid: string; recordId: string; pending: boolean;
@@ -51,6 +51,9 @@ export function TicketDetail({ history, settingsHref, onChanged }: {
 }) {
   const { project, ticket, current_block: block } = history;
   const [replyError, setReplyError] = useState("");
+  const cancelRecord = pendingReplyRecord(history);
+  const replyRecord = block?.can_reply && !block.reply_pending ? block.record_id : null;
+  const actionRecord = cancelRecord ?? replyRecord;
   return (
     <>
       <div className="space-y-1 border-b border-border p-3">
@@ -62,9 +65,9 @@ export function TicketDetail({ history, settingsHref, onChanged }: {
       </div>
       <TicketTimeline history={history} settingsHref={settingsHref} />
       {replyError && <p role="alert" className="px-3 py-2 text-sm text-danger-700">{replyError}</p>}
-      {ticket.stage === "blocked" && block?.can_reply && block.record_id && (
-        <TicketReply key={block.record_id} project={project} gid={ticket.gid} recordId={block.record_id}
-          pending={block.reply_pending} onError={setReplyError} onChanged={onChanged} />
+      {actionRecord && (
+        <TicketReply key={actionRecord} project={project} gid={ticket.gid} recordId={actionRecord}
+          pending={cancelRecord !== null} onError={setReplyError} onChanged={onChanged} />
       )}
     </>
   );

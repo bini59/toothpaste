@@ -15,6 +15,7 @@ type Entry = {
     url?: string | null;
     pr_url?: string | null;
     comment_url?: string | null;
+    block_id?: string | null;
     body?: string | null;
     number?: number | null;
     status?: string | null;
@@ -33,6 +34,23 @@ export type TicketHistory = {
   current_block: { record_id: string | null; reply_pending: boolean; configuration_error: boolean; can_reply: boolean } | null;
   timeline: Entry[];
 };
+
+export function pendingReplyRecord({ ticket, current_block, timeline }: TicketHistory): string | null {
+  if (ticket.stage !== "blocked" || !current_block?.reply_pending) return null;
+  let latest: Entry | undefined;
+  let latestId = 0n;
+  for (const entry of timeline) {
+    if (entry.id === "pending-reply") return entry.data.block_id ?? entry.id;
+    if (entry.kind !== "reply" && entry.kind !== "reply_cancelled") continue;
+    // Use event insertion order even if the system clock jumped between replies.
+    const id = BigInt(entry.id.slice("event:".length));
+    if (id > latestId) {
+      latest = entry;
+      latestId = id;
+    }
+  }
+  return latest?.kind === "reply" ? latest.data.block_id ?? latest.id : null;
+}
 
 const labels: Record<string, string> = {
   instruction: "작업 지시", agent_message: "에이전트", workspace_memo: "에이전트 메모", block: "막힘",
