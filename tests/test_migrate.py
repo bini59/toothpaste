@@ -245,5 +245,23 @@ class FixerTest(unittest.TestCase):
             self.assertEqual(fix(keep), keep)
 
 
+class RewriteTest(unittest.TestCase):
+    def test_without_rowid_uses_original_composite_key(self):
+        with contextlib.closing(sqlite3.connect(":memory:")) as con:
+            con.row_factory = sqlite3.Row
+            con.execute("""CREATE TABLE history (event_id INTEGER, source TEXT, detail TEXT,
+                                                  PRIMARY KEY (event_id, source)) WITHOUT ROWID""")
+            original = [(1, "/old/log", "see /old/log"), (1, "owner", "keep")]
+            con.executemany("INSERT INTO history VALUES (?, ?, ?)", original)
+            fix = M._fixer({"/old": "/new"})
+            counts = {"history.source": 1, "history.detail": 1}
+            self.assertEqual(M.rewrite(con, fix, apply=False), counts)
+            self.assertEqual([tuple(row) for row in con.execute("SELECT * FROM history ORDER BY source")], original)
+            self.assertEqual(M.rewrite(con, fix, apply=True), counts)
+            self.assertEqual([tuple(row) for row in con.execute("SELECT * FROM history ORDER BY source")],
+                             [(1, "/new/log", "see /new/log"), (1, "owner", "keep")])
+            self.assertEqual(M.rewrite(con, fix, apply=True), {})
+
+
 if __name__ == "__main__":
     unittest.main()
