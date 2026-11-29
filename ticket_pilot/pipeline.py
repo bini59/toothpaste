@@ -21,6 +21,7 @@ from .dispatch import chosen_repo, dispatch, resume_staging_error
 from .pr_tracking import VIOLATION, latest_run, legacy, repo_paths, run_pr
 from .review import escalate_rework, max_rework_rounds, resolve_conflict, review_overridden, review_queue, rework, unblock
 from .runner import repo_extra
+from .storage.records import preserve_pending_reply
 from .ticket_sync import ISSUE_LABEL, field, issue_ref, issue_repos, sync
 
 ACTIVE_STAGES = ("dispatched", "in_progress")
@@ -310,14 +311,22 @@ def set_skip(ticket_ref: str, skip: bool):
 
 def request_reply(ticket_ref: str, text: str):
     con = db()
-    t = find_ticket(con, ticket_ref)
-    if t["stage"] != "blocked":
-        raise SystemExit(f"{t['key']} is not blocked")
-    con.execute("UPDATE tickets SET reply=? WHERE gid=?", (text.strip() or None, t["gid"]))
-    if text.strip():
-        N.read_blocked(con, t["gid"])
-    event(con, "reply", f"{t['key']}: BLOCKED {'answered' if text.strip() else 'answer cleared'}", t["gid"])
-    con.commit()
+    with con:
+        if not con.in_transaction:
+            con.execute("BEGIN IMMEDIATE")
+        t = find_ticket(con, ticket_ref)
+        if t["stage"] != "blocked":
+            raise SystemExit(f"{t['key']} is not blocked")
+        answer = text.strip() or None
+        if answer == t["reply"]:
+            return
+        block_id = N.preserve_block(con, latest_run(con, t["gid"]))
+        preserve_pending_reply(con, t, block_id)
+        con.execute("UPDATE tickets SET reply=? WHERE gid=?", (answer, t["gid"]))
+        if answer:
+            N.read_blocked(con, t["gid"])
+        event(con, "reply", f"{t['key']}: BLOCKED {'answered' if answer else 'answer cleared'}", t["gid"],
+              detail=answer, block_id=block_id)
 
 
 # stages with a live, unmerged run that the owner can throw away from the dashboard
@@ -337,9 +346,12 @@ def drop(ticket_ref: str):
         R.stop(r["terminal"])
     elif legacy(r) and r["worktree_path"]:
         run(["orca", "terminal", "close", "--worktree", f"path:{r['worktree_path']}", "--all", "--json"], timeout=60, check=False)
+    block_id = N.preserve_block(con, r)
+    preserve_pending_reply(con, t, block_id)
     con.execute("UPDATE runs SET state='abandoned', updated_at=? WHERE id=?", (now(), r["id"]))
     con.execute("UPDATE tickets SET skip=1, reply=NULL, approve_requested_at=NULL WHERE gid=?", (t["gid"],))
     N.read_blocked(con, t["gid"])
-    event(con, "abandoned", f"{t['key']}: the owner dropped the {t['stage']} run ({r['worktree_name']})", t["gid"])
+    event(con, "abandoned", f"{t['key']}: the owner dropped the {t['stage']} run ({r['worktree_name']})", t["gid"],
+          block_id=block_id)
     restage(con)
     con.commit()

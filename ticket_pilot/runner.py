@@ -283,14 +283,15 @@ def command(a: dict, log: Path) -> list[str]:
 def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path: str | None = None,
            agent: dict | None = None, resume: str | None = None, split_stderr: bool = False,
            images: list[str] | None = None, add_dirs: list[str] | None = None, role: str = "work",
-           compact: bool = False, chat_turn: tuple[str, int] | None = None) -> str:
+           compact: bool = False, chat_turn: tuple[str, int] | None = None, capture_final: bool = False) -> str:
     """Start the agent (agent = a repo's agent settings, see resolve()) in cwd with the prompt on stdin, detached;
     returns the handle "<pid> <log>". setup (a repo's worktree setup script) runs first in the same wrapper; its
     failure is logged, the agent still runs. resume = a session id of the same tool to continue. split_stderr
     writes stderr (codex progress, CLI warnings) to <log>.err so the log holds only the answer (chat.py).
     images = image files codex gets with --image (claude reads them itself from the paths in the prompt).
     role = whose agent card applies when the repo sets none (resolve()). compact = Claude /compact of the
-    resumed history, with a PostCompact hook and session persistence disabled."""
+    resumed history, with a PostCompact hook and session persistence disabled. capture_final keeps a ticket's Claude
+    stdout separately from setup output and stderr, matching the final-answer files of Codex and Antigravity."""
     a = resolve(agent, role)
     a["resume"] = resume
     a["images"] = images
@@ -314,14 +315,18 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
         cmd = [sys.executable, chat_usage.__file__, str(log), *cmd]
     elif a["tool"] == "agy":
         cmd = [sys.executable, "-I", antigravity.__file__, str(log), *cmd]
+    invoke = '"$@" < "$TP_PROMPT"; echo $? > "$TP_EXIT"'
+    final_env = {}
+    if capture_final and a["tool"] == "claude" and not compact:
+        invoke = '"$@" < "$TP_PROMPT" > "$TP_FINAL_ANSWER"; code=$?; cat "$TP_FINAL_ANSWER"; echo "$code" > "$TP_EXIT"'
+        final_env["TP_FINAL_ANSWER"] = f"{log}.last"
     script = ('if [ -n "$TP_SETUP" ]; then echo "--- worktree setup"; sh -c "$TP_SETUP" < /dev/null '
-              '|| echo "--- worktree setup failed ($?), starting the agent anyway"; echo "--- agent"; fi; '
-              '"$@" < "$TP_PROMPT"; echo $? > "$TP_EXIT"')
+              '|| echo "--- worktree setup failed ($?), starting the agent anyway"; echo "--- agent"; fi; ' + invoke)
     # TP_AGENT marks the agent's processes for `tp asana` (asana_write.py); the PAT stays with tp (keychain).
     # gh_env: gh and https git push use tp's GitHub token (TP-112); without one they fail instead of using the owner's login
     parent_env = {k: v for k, v in os.environ.items()
                   if k not in ("ASANA_PAT", "TP_CHAT_ID", "TP_CHAT_TURN_ID", "TP_REVIEW_LOG")}
-    env = gh_env({**parent_env, "TP_PROMPT": str(prompt_file),
+    env = gh_env({**parent_env, **final_env, "TP_PROMPT": str(prompt_file),
                   "TP_EXIT": f"{log}.exit", "TP_SETUP": setup or "", "TP_BIN": str(ROOT / "bin" / "tp"),
                   "PATH": agent_path(), "TP_AGENT": tag}, required=False)
     from .accounts import agent_env  # accounts imports this module
@@ -508,13 +513,33 @@ def claude_turn_usage(handle: str | None, end: float | None) -> tuple:
     return (None,) * 5
 
 
-def last_message(handle: str | None, limit: int = 4000) -> str:
+def _legacy_claude_answer(log: Path) -> str:
+    """An older Claude ticket run only has a combined log. Recover assistant text from its own session."""
+    answer, newest = "", 0
+
+    def on_text(at, text):
+        nonlocal answer, newest
+        if at >= newest:
+            answer, newest = text, at
+
+    try:
+        meta = json.loads(Path(f"{log}.json").read_text())
+        if meta.get("agent") == "claude" and meta.get("session"):
+            chat_usage.transcript(meta["cwd"], meta["session"], meta["started"], None,
+                                  on_text=on_text, config_dir=meta.get("transcript_home"))
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, RuntimeError):
+        pass
+    return answer.strip()
+
+
+def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = False) -> str:
     """The agent's final message (often its question for the owner): codex writes it to <log>.last (-o), claude -p
-    prints nothing else. Keeps the end, where the question usually is."""
+    prints nothing else. Keeps the end, where the question usually is. final_only excludes old combined logs."""
     _, log = _parts(handle)
     if not log:
         return ""
-    for f in (Path(f"{log}.last"), log):
+    final = Path(f"{log}.last")
+    for f in (final,) if final_only else (final, log):
         try:
             text = f.read_text(errors="replace").strip()
         except OSError:
@@ -523,6 +548,8 @@ def last_message(handle: str | None, limit: int = 4000) -> str:
             text = text.rpartition("--- agent\n")[2].strip()
         if text:
             return text if len(text) <= limit else "…" + text[-limit:]
+    if final_only and (text := _legacy_claude_answer(log)):
+        return text if len(text) <= limit else "…" + text[-limit:]
     return ""
 
 

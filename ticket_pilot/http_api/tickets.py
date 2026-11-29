@@ -11,6 +11,7 @@ from .. import notion_tickets
 from .. import pipeline as P
 from .. import release as R
 from .. import runner
+from .. import ticket_history
 from .. import update as UP
 from ..core import ROOT, db, meta_get, meta_set, project_map, repo_rules, settings
 
@@ -122,6 +123,17 @@ def factory_repo(name: str) -> dict:
 
 def get_state(req):
     return req._send(200, state())
+
+
+def get_history(req):
+    query = req.query(keep_blank_values=True)
+    project, ticket = query.get("project", []), query.get("ticket", [])
+    if len(project) != 1 or len(ticket) != 1 or not project[0] or not ticket[0]:
+        return req._send(400, {"error": "project and ticket are required"})
+    with closing(db()) as con:
+        con.execute("BEGIN")
+        data = ticket_history.detail(con, project[0], ticket[0])
+    return req._send(200, data) if data else req._send(404, {"error": "not found"})
 
 
 def get_reviews(req):

@@ -86,6 +86,7 @@ class PullRequestTrackingTest(unittest.TestCase):
         self.assertEqual(self.count_events("violation"), 1)
 
     def test_timeout_stops_the_agent_and_blocks_once(self):
+        pr_tracking.MU.register(self.con, self.handle, "work", "A", track_ws_set=True)
         with mock.patch.object(pr_tracking, "settings", return_value={"agent_max_min": 1}), \
                 mock.patch.object(pr_tracking.R, "agent_state", return_value=(True, None)), \
                 mock.patch.object(pr_tracking.R, "started_at", return_value=1), \
@@ -101,3 +102,5 @@ class PullRequestTrackingTest(unittest.TestCase):
         self.assertIn("BLOCKED: still working", r["ws_comment"])
         self.assertIn("agent stopped after 1 min", r["ws_comment"])
         self.assertEqual(self.count_events("agent_timeout"), 1)
+        self.assertEqual(self.con.execute("SELECT exit_event FROM metric_agent_runs").fetchone()[0],
+                         self.con.execute("SELECT id FROM events WHERE kind='agent_timeout'").fetchone()[0])

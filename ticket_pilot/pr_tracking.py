@@ -70,8 +70,17 @@ def scan(log=print, *, restage) -> dict:
                     orca_wts = {}
             ow = orca_wts.get(path)
             if ow:
+                status, comment = ow.get("workspaceStatus"), ow.get("comment")
+                if (status, comment) != (r["ws_status"], r["ws_comment"]):
+                    N.preserve_block(con, r)
+                    if status == "todo" and (comment or "").upper().startswith("BLOCKED"):
+                        if not N.matches_block(N.latest_block(con, r["ticket_gid"]), comment):
+                            block_id = N.blocked(con, r["ticket_gid"], comment, r["repo"])
+                            event(con, "ws_set_blocked", "Orca workspace status: BLOCKED", r["ticket_gid"], block_id=block_id)
+                    else:
+                        N.read_blocked(con, r["ticket_gid"])
                 con.execute("UPDATE runs SET ws_status=?, ws_comment=? WHERE id=?",
-                            (ow.get("workspaceStatus"), ow.get("comment"), r["id"]))
+                            (status, comment, r["id"]))
         found_prs += refresh_prs(con, r, branch)
         try:
             audit_pushes(con, r, branch)
@@ -188,15 +197,15 @@ def agent_exits(con) -> None:
         if code == 0 and pr and pr["state"] == "OPEN" and not timed_out:
             st, msg = "in-review", f"PR #{pr['number']} ready (agent exited)"
         else:
-            said = R.last_message(r["terminal"])
+            said = R.last_message(r["terminal"], final_only=True)
             how = (f"agent stopped after {limit} min (agent_max_min) without marking the PR ready; log {log_path}"
                    if timed_out else f"agent exited (code {code}) without marking the PR ready; log {log_path}")
             st, msg = "todo", (f"BLOCKED: {said}" + "\n" + f"({how})" if said else f"BLOCKED: {how}")
         con.execute("UPDATE runs SET ws_status=?, ws_comment=?, updated_at=? WHERE id=?", (st, msg, now(), r["id"]))
-        event(con, "agent_timeout" if timed_out else "agent_exit", f"{r['worktree_name']}: {msg[:300]}", r["ticket_gid"])
+        block_id = N.blocked(con, r["ticket_gid"], msg, r["repo"]) if st == "todo" else None
+        event(con, "agent_timeout" if timed_out else "agent_exit", f"{r['worktree_name']}: {msg[:300]}", r["ticket_gid"],
+              block_id=block_id)
         MU.workspace_signal(con, r["terminal"], exit_event=True)
-        if st == "todo":
-            N.blocked(con, r["ticket_gid"], msg, r["repo"])
 
 
 # ---------------------------------------------------------------- audit (brief rules the agent could still break)
@@ -212,8 +221,8 @@ def flag_violation(con, r, what: str, ref: str) -> bool:
     t = con.execute("SELECT key FROM tickets WHERE gid=?", (r["ticket_gid"],)).fetchone()
     msg = f"{VIOLATION}: {what}. 확인한 뒤 답장(이어서 진행)하거나 그만두기를 눌러 주세요."
     con.execute("UPDATE runs SET ws_status='todo', ws_comment=?, updated_at=? WHERE id=?", (msg, now(), r["id"]))
-    N.blocked(con, r["ticket_gid"], msg, r["repo"])
-    event(con, "violation", f"{t['key'] if t else r['worktree_name']}: {what} ({ref})", r["ticket_gid"])
+    block_id = N.blocked(con, r["ticket_gid"], msg, r["repo"])
+    event(con, "violation", f"{t['key'] if t else r['worktree_name']}: {what} ({ref})", r["ticket_gid"], block_id=block_id)
     return True
 
 
@@ -279,20 +288,28 @@ def ws_set(status: str, comment: str, path: str = ".", *, restage) -> None:
     in-review = PR ready for the AI review, todo + "BLOCKED: ..." = needs the owner."""
     top = os.path.realpath(run(["git", "-C", path, "rev-parse", "--show-toplevel"]).stdout.strip())
     con = db()
-    rows = [r for r in con.execute("SELECT r.*, rp.github FROM runs r LEFT JOIN repos rp ON rp.name=r.repo "
-                                   "WHERE r.state='active' AND r.worktree_path IS NOT NULL").fetchall()
-            if os.path.realpath(r["worktree_path"]) == top]
-    if not rows:
-        raise SystemExit(f"no active ticket run for {top}")
-    for r in rows:
-        con.execute("UPDATE runs SET ws_status=?, ws_comment=?, updated_at=? WHERE id=?", (status, comment, now(), r["id"]))
-        MU.workspace_signal(con, r["terminal"])
-        if status == "todo" and comment.upper().startswith("BLOCKED"):
-            event(con, "ws_set_blocked", "ws-set --status todo: BLOCKED", r["ticket_gid"])
-            N.blocked(con, r["ticket_gid"], comment, r["repo"])
-        else:  # the agent moved on (e.g. in-review after the owner's answer): nothing waits for them
-            N.read_blocked(con, r["ticket_gid"])
-    con.commit()  # the status is saved even if GitHub is slow or down below
+    with con:  # save the status and its history even if GitHub is slow or down below
+        if not con.in_transaction:
+            con.execute("BEGIN IMMEDIATE")
+        rows = [r for r in con.execute("SELECT r.*, rp.github FROM runs r LEFT JOIN repos rp ON rp.name=r.repo "
+                                       "WHERE r.state='active' AND r.worktree_path IS NOT NULL").fetchall()
+                if os.path.realpath(r["worktree_path"]) == top]
+        if not rows:
+            raise SystemExit(f"no active ticket run for {top}")
+        for r in rows:
+            changed = (status, comment) != (r["ws_status"], r["ws_comment"])
+            if changed:
+                N.preserve_block(con, r)
+            con.execute("UPDATE runs SET ws_status=?, ws_comment=?, updated_at=? WHERE id=?", (status, comment, now(), r["id"]))
+            MU.workspace_signal(con, r["terminal"])
+            if status == "todo" and comment.upper().startswith("BLOCKED"):
+                if changed or not N.matches_block(N.latest_block(con, r["ticket_gid"]), comment):
+                    block_id = N.blocked(con, r["ticket_gid"], comment, r["repo"])
+                    event(con, "ws_set_blocked", "ws-set --status todo: BLOCKED", r["ticket_gid"], block_id=block_id)
+            else:  # the agent moved on (e.g. in-review after the owner's answer): nothing waits for them
+                N.read_blocked(con, r["ticket_gid"])
+                if changed and comment:
+                    event(con, "agent_message", f"ws-set --status {status}", r["ticket_gid"], detail=comment)
     # read the just-pushed head now: a stale head/mergeable would show the old review until the next scan
     for r in rows:
         try:
