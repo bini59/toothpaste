@@ -390,6 +390,63 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertTrue(data["current_block"]["configuration_error"])
         self.assertIn("staging 머지", data["timeline"][0]["text"])
 
+    def test_ticket_history_orders_same_second_instructions_before_worktree_and_legacy_block(self):
+        gid = "same-second"
+        stamp = "2026-11-29T12:00:00+00:00"
+        with self.con, mock.patch("ticket_pilot.storage.records.now", return_value=stamp):
+            self.con.execute("""INSERT INTO tickets(gid,key,repo_override,stage,notes,first_seen)
+                                VALUES (?,'T-1','dashboard','blocked','작업 지시',?)""", (gid, stamp))
+            self.con.execute("""INSERT INTO runs(ticket_gid,repo,worktree_name,created_at)
+                                VALUES (?,'dashboard','t-1',?)""", (gid, stamp))
+            # Older notifications have no linked event to give them an insertion order.
+            self.con.execute("""INSERT INTO notifications(ts,kind,ticket_gid,body)
+                                VALUES (?,'blocked',?,'질문')""", (stamp, gid))
+            core.event(self.con, "stage", "T-1: in_progress -> blocked", gid)
+        code, data = self.history(gid)
+        self.assertEqual(code, 200)
+        self.assertEqual([r["at"] for r in data["timeline"]], [stamp] * 4)
+        self.assertEqual([r["kind"] for r in data["timeline"]], ["instruction", "run", "block", "stage"])
+
+    def test_ticket_history_keeps_staging_errors_after_configuration_saves(self):
+        gid = "gh:example/dashboard#4"
+        stamp = "2026-11-29T12:00:00+00:00"
+        later = "2026-11-29T12:10:00+00:00"
+        # Simulate an existing blocked ticket that predates configuration history.
+        with self.con:
+            self.con.execute("""INSERT INTO tickets(gid,key,repo_override,stage,has_tag,parent_gid,in_milestone,notes,first_seen,last_seen)
+                                VALUES (?,'T-4','dashboard','needs_staging',1,'gh:example/dashboard#3',1,'작업 지시',?,?)""",
+                             (gid, stamp, stamp))
+
+        def configure(deploy):
+            self.assertEqual(self.call("POST", "/api/config", {"scope": "repo.dashboard", "value": {
+                "path": str(self.root), "github": "example/dashboard", "deploy": deploy,
+            }})[0], 200)
+
+        valid = {"modes": ["staging"], "staging": {"branch": "staging"}, "prod": {"branch": "main"}}
+        with mock.patch("ticket_pilot.storage.records.now", return_value=stamp):
+            configure(valid)
+            with self.con:
+                pipeline.restage(self.con)
+        code, data = self.history(gid)
+        self.assertEqual((code, data["ticket"]["stage"], data["current_block"]), (200, "queued", None))
+        self.assertEqual([r["kind"] for r in data["timeline"]], ["instruction", "configuration", "stage"])
+        first = data["timeline"][1]
+        self.assertEqual(first["at"], stamp)
+        self.assertIn("staging 머지", first["text"])
+
+        configure({"modes": ["direct"], "prod": {"branch": "main"}})
+        with self.con, mock.patch("ticket_pilot.storage.records.now", return_value=later):
+            pipeline.restage(self.con)
+            pipeline.restage(self.con)
+        code, data = self.history(gid)
+        self.assertEqual(code, 200)
+        first_again, second = [r for r in data["timeline"] if r["kind"] == "configuration"]
+        self.assertEqual(first_again, first)
+        self.assertEqual((second["text"], second["at"]), (first["text"], later))
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(data["current_block"], {"record_id": second["id"], "configuration_error": True,
+                                                 "reply_pending": False, "can_reply": False})
+
     def test_ticket_history_results_and_user_facing_text_only(self):
         gid = "gh:example/dashboard#1"
         log = self.root / "agent.log"

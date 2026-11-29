@@ -93,10 +93,10 @@ def build_brief(con, t, repo: dict) -> str:
     return render_agent_brief(tpl, t)
 
 
-def resume_staging_error(con, t):
+def resume_staging_error(con, t, *, rules=None):
     """A retry uses the existing worktree's repo even if the project mapping has changed."""
     if (M.notion_milestone(t) or M.github_milestone(t)) and (r := latest_run(con, t["gid"])):
-        return M.staging_config_error(t, r["repo"])
+        return M.staging_config_error(t, r["repo"], rules=rules)
     return None
 
 

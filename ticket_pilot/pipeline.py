@@ -7,8 +7,8 @@ import re
 from pathlib import Path
 
 from .core import (
-    ROOT, db, dispatch_lock, event,
-    meta_get, meta_set, now, project_map, repo_rules, repos_for_project, run, settings,
+    ROOT, db, dispatch_lock, effective_config, event,
+    meta_get, meta_set, now, project_map, read_config, repo_rules, repos_for_project, run, settings,
     feature_base,
 )
 from . import runner as R
@@ -183,14 +183,52 @@ def unmet_deps(con, t) -> list[dict]:
 
 
 DONE_STAGES = ("done", "closed")
+BLOCKED_STAGES = ("blocked", "milestone_error", "needs_staging")
+
+
+def configuration_error(con, t, *, rules=None):
+    stage = t["stage"]
+    if stage == "needs_staging" or (stage == "blocked" and (M.notion_milestone(t) or M.github_milestone(t))):
+        if rules is None:
+            rules = repo_rules(config=effective_config(read_config(con)))
+    if stage == "needs_staging":
+        if t["repo_override"] and not t["gid"].startswith("notion:"):
+            return M.staging_config_error(t, t["repo_override"], rules=rules)
+        if repo := chosen_repo(con, t):
+            return M.staging_config_error(t, repo["repo"], rules=rules)
+    if stage == "blocked":
+        return (t["milestone_error"] or resume_staging_error(con, t, rules=rules)
+                or (notion_tickets.retry_error(con, t) if t["project_gid"] else None))
+    if stage == "milestone_error":
+        return t["milestone_error"]
+
+
+def _record_configuration_error(con, t, *, rules=None):
+    error = configuration_error(con, t, rules=rules)
+    previous = con.execute("""SELECT d.detail FROM events e LEFT JOIN ticket_history_event_details d ON d.event_id=e.id
+                              WHERE e.ticket_gid=? AND e.kind='configuration' ORDER BY e.id DESC LIMIT 1""",
+                           (t["gid"],)).fetchone()
+    if error != (previous["detail"] if previous else None):
+        change = "configuration error" if error else "configuration error cleared"
+        event(con, "configuration", f"{t['key']}: {change}", t["gid"], detail=error)
+
+
+def record_configuration_errors(con, *, rules=None):
+    """Record configuration details while the inputs and the current stage are still available."""
+    for t in con.execute("SELECT * FROM tickets WHERE stage IN (?,?,?)", BLOCKED_STAGES).fetchall():
+        _record_configuration_error(con, t, rules=rules)
 
 
 def restage(con, *, ticket_gid=None):
+    if not con.in_transaction:
+        con.execute("BEGIN IMMEDIATE")
     tickets = (con.execute("SELECT * FROM tickets").fetchall() if ticket_gid is None
                else con.execute("SELECT * FROM tickets WHERE gid=?", (ticket_gid,)).fetchall())
     for t in tickets:
         s = compute_stage(con, t)
         done = s in DONE_STAGES
+        if t["stage"] in BLOCKED_STAGES and s not in BLOCKED_STAGES:
+            _record_configuration_error(con, t)
         if s != t["stage"] or done != bool(t["done_at"]):
             # done_at: kept while the ticket stays done/closed, cleared when it is reopened
             con.execute("UPDATE tickets SET stage=?, done_at=? WHERE gid=?",
@@ -200,6 +238,8 @@ def restage(con, *, ticket_gid=None):
                 notion_stages.enqueue(con, t, s)
             if t["stage"] is not None and s != "open":
                 event(con, "stage", f"{t['key']}: {t['stage']} -> {s}", t["gid"])
+        if t["stage"] in BLOCKED_STAGES or s in BLOCKED_STAGES:
+            _record_configuration_error(con, dict(t) | {"stage": s})
 
 
 def prepare_worktree(repo: str, repo_path: str, wt_path: str) -> tuple[str | None, str]:
@@ -291,13 +331,17 @@ def triage_list(mark=True) -> list[dict]:
 
 def assign(ticket_ref: str, repo: str | None):
     con = db()
-    t = find_ticket(con, ticket_ref)
-    if repo and not con.execute("SELECT 1 FROM repos WHERE name=?", (repo,)).fetchone():
-        raise SystemExit(f"unknown repo {repo}")
-    con.execute("UPDATE tickets SET repo_override=? WHERE gid=?", (repo, t["gid"]))
-    event(con, "assign", f"{t['key']} -> {repo}", t["gid"])
-    restage(con)
-    con.commit()
+    with con:
+        if not con.in_transaction:
+            con.execute("BEGIN IMMEDIATE")
+        t = find_ticket(con, ticket_ref)
+        if repo and not con.execute("SELECT 1 FROM repos WHERE name=?", (repo,)).fetchone():
+            raise SystemExit(f"unknown repo {repo}")
+        if t["stage"] == "needs_staging":
+            _record_configuration_error(con, t)
+        con.execute("UPDATE tickets SET repo_override=? WHERE gid=?", (repo, t["gid"]))
+        event(con, "assign", f"{t['key']} -> {repo}", t["gid"])
+        restage(con)
 
 
 def set_skip(ticket_ref: str, skip: bool):

@@ -587,6 +587,8 @@ def changes(old: dict, new: dict) -> list[dict]:
 def save(con, new: dict, actor: str, note: str | None = None, *, old=None) -> list[dict]:
     """Validate and store new (a full doc); record each changed key and back up. Returns the changes.
     Running work is not touched: the next tick (and the dashboard within CONFIG_TTL_S) reads the new values."""
+    from .pipeline import record_configuration_errors
+
     old = old if old is not None else current(con)
     new = core.effective_config(new)
     errs = validate(new, old, con=con)
@@ -601,6 +603,7 @@ def save(con, new: dict, actor: str, note: str | None = None, *, old=None) -> li
         if current(con) != old:
             con.rollback()
             raise ConfigError(["확인하는 동안 설정이 바뀌었어요. 새로 고친 뒤 다시 저장하세요"])
+    record_configuration_errors(con, rules=core.repo_rules(config=old))
     core.write_config(con, new)
     ts = now()
     for c in ch:
@@ -613,6 +616,7 @@ def save(con, new: dict, actor: str, note: str | None = None, *, old=None) -> li
     removed_repos = old["project_map"]["repos"].keys() - new["project_map"]["repos"].keys()
     con.executemany("UPDATE tickets SET repo_override=NULL WHERE gid LIKE 'notion:%' AND repo_override=?",
                     [(repo,) for repo in removed_repos])
+    record_configuration_errors(con, rules=core.repo_rules(config=new))
     con.commit()
     core.config_cache_clear()
     backup(con)

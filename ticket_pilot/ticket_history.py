@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 
-from . import milestone, notifications, notion_tickets, pipeline, release, runner
+from . import milestone, notifications, pipeline, release, runner
 from .briefs import find_brief
 from .core import ROOT, UNSORTED
 from .metrics_usage import timestamp
@@ -20,6 +20,8 @@ SYSTEM_EVENTS = {
 }
 BLOCK_CAUSES = {"agent_exit", "agent_timeout", "check_fail", "rework_cap", "violation", "ws_set_blocked"}
 EXIT_CAUSES = {"agent_exit", "agent_timeout"}
+# Some records have whole-second timestamps and no shared sequence number.
+TIMELINE_ORDER = {"instruction": -4, "run": -3, "execution": -2, "pr": -1}
 RETAINED_TEXT_LIMIT = 64_000
 EXIT_PATH = re.compile(r"(without marking the PR ready); log [^\n]*", re.IGNORECASE)
 EXIT_REASON = re.compile(
@@ -100,16 +102,6 @@ def _instructions(t):
     except (OSError, UnicodeError):
         pass
     return t["notes"]
-
-
-def _config_error(con, t):
-    if t["stage"] == "needs_staging" and (repo := pipeline.chosen_repo(con, t)):
-        return milestone.staging_config_error(t, repo["repo"])
-    if t["stage"] == "blocked":
-        return (t["milestone_error"] or pipeline.resume_staging_error(con, t)
-                or (notion_tickets.retry_error(con, t) if t["project_gid"] else None))
-    if t["stage"] == "milestone_error":
-        return t["milestone_error"]
 
 
 def _legacy_block(row, blocks):
@@ -207,7 +199,7 @@ def detail(con, project, gid):
         record = {"id": ident, "at": at, "category": category, "kind": kind, "text": visible_text(text),
                   "actor": visible_text(actor),
                   "data": {key: visible_text(value) if isinstance(value, str) else value for key, value in data.items()}}
-        entries.append(((timestamp(at) or 0, order, ident), record))
+        entries.append(((timestamp(at) or 0, TIMELINE_ORDER.get(kind, 0), order, ident), record))
         return ident
 
     if text := _instructions(t):
@@ -237,6 +229,7 @@ def detail(con, project, gid):
     last_run = runs[-1] if runs else None
     preview = last_run["ws_comment"] if last_run else None
     legacy_answer = t["reply"] or (preview.removeprefix("answered: ") if preview and preview.startswith("answered: ") else None)
+    saved_configuration, configuration_id = None, None
     for row in events:
         kind, ident, at = row["kind"], row["id"], row["ts"]
         aid = row["block_id"]
@@ -248,6 +241,10 @@ def detail(con, project, gid):
         if kind == "agent_message":
             add(f"event:{ident}", at, "message", kind, row["detail"], order=ident,
                 status=(row["message"] or "").removeprefix("ws-set --status ") or None)
+        elif kind == "configuration":
+            saved_configuration = row["detail"]
+            configuration_id = (add(f"event:{ident}", at, "system", kind, saved_configuration, order=ident)
+                                if saved_configuration else None)
         elif kind == "reply":
             canceled = (row["message"] or "").endswith("answer cleared")
             answer = row["detail"] or (legacy_answer if ident == latest_reply and not canceled else None)
@@ -293,7 +290,7 @@ def detail(con, project, gid):
     reported_blocks = {notifications.blocked_text(b["body"]) for b in blocks.values() if b["body"]}
     reported_memos = {e["detail"]: f"event:{e['id']}" for e in events if e["kind"] == "agent_message"}
     for r in runs:
-        add(f"run:{r['id']}", r["created_at"], "result", "run", repo=r["repo"], worktree=r["worktree_name"],
+        add(f"run:{r['id']}", r["created_at"], "result", "run", order=r["id"], repo=r["repo"], worktree=r["worktree_name"],
             status=r["state"], origin=r["origin"], workspace_status=r["ws_status"])
         if not (memo := r["ws_comment"]):
             continue
@@ -342,11 +339,12 @@ def detail(con, project, gid):
                 continue
             add(execution_id + ":message", finished or started, "message", "agent_message", text, execution_id=execution_id)
 
-    error = _config_error(con, t)
+    error = pipeline.configuration_error(con, t)
     if error:
-        current_id = add("configuration:" + sha256(error.encode()).hexdigest()[:24], t["last_seen"], "system", "configuration", error)
+        current_id = configuration_id if error == saved_configuration else add(
+            "configuration:" + sha256(error.encode()).hexdigest()[:24], t["last_seen"], "system", "configuration", error)
     current_block = None
-    if t["stage"] in ("blocked", "milestone_error", "needs_staging"):
+    if t["stage"] in pipeline.BLOCKED_STAGES:
         current_block = {"record_id": current_id, "reply_pending": bool(t["reply"]), "configuration_error": bool(error),
                          "can_reply": bool(t["stage"] == "blocked" and not error and last_run and last_run["worktree_path"])}
     return {"project": project, "ticket": {k: visible_text(t[k]) if k in ("url", "name") else t[k]
