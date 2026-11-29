@@ -54,8 +54,13 @@ test("project blocked tab follows the board and keeps resolved ticket links", as
     assert(setupCard.includes(`href="${setupHref}"`));
     assert.doesNotMatch(setupCard, /staging 머지를 설정하세요|<textarea/);
     assert(card(hidden, true).includes(`href="${blockedTicketHref(demo.id, hidden.gid)}"`));
-    assert.match(card(question, false, []), /<details[^>]*><summary[^>]*>막힘 확인.*어느 설정을 사용할까요.*답장하고 재실행.*그만두기/s);
-    assert.match(card(pending, false, []), /막힘 확인.*재실행 대기.*답장 취소/s);
+    for (const projects of [[], null]) {
+      assert.match(card(question, false, projects), /<details[^>]*><summary[^>]*>막힘 확인.*어느 설정을 사용할까요.*답장하고 재실행.*그만두기/s);
+      assert.match(card(pending, false, projects), /막힘 확인.*재실행 대기.*답장 취소/s);
+      const milestoneFallback = card(setup, true, projects);
+      assert.match(milestoneFallback, /막힘 확인.*staging 머지를 설정하세요/s);
+      assert.doesNotMatch(milestoneFallback, /답장하고 재실행|답장 취소/);
+    }
 
     const detail = (history, settingsHref = "#projects/demo/settings") => renderToStaticMarkup(createElement(TicketDetail, { history, settingsHref }));
     const pr = "https://github.com/example/shared/pull/5";

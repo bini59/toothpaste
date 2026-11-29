@@ -30,7 +30,7 @@ function BlockedCardFallback({ t, reason, onReply }: { t: Ticket; reason?: strin
   return (
     <details className="mt-2 text-xs text-text-muted">
       <summary className="cursor-pointer font-medium text-primary">막힘 확인</summary>
-      <p className="mt-1">막힘 채팅을 열 수 있는 프로젝트가 없어요.</p>
+      <p className="mt-1">막힘 채팅을 열 수 없어요.</p>
       {reason && <p className="mt-1 whitespace-pre-wrap">{reason}</p>}
       {t.stage === "blocked" && !t.milestone_kind_blocked && (t.reply ? (
         <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -299,7 +299,7 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
         </p>
       )}
       {t.approve_error && t.stage === "reviewed" && !conflict && <p className="mt-2 text-xs font-medium text-danger-700">머지 실패: {t.approve_error}</p>}
-      {blocked && projects && !blockedProject && <BlockedCardFallback t={t} reason={blockError || run?.ws_comment} onReply={onReply} />}
+      {blocked && !blockedProject && <BlockedCardFallback t={t} reason={blockError || run?.ws_comment} onReply={onReply} />}
       {(blockedProject || canDrop) && (
         <div className="mt-2 flex flex-wrap gap-1.5">
           {blockedProject && <a href={blockedTicketHref(blockedProject.id, t.gid)} className="ui-button ui-button-sm ui-button-primary">막힘 채팅 열기</a>}
