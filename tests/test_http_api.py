@@ -3,16 +3,20 @@ import http.client
 import json
 import os
 import queue
+import subprocess
 import tempfile
 import threading
 import unittest
 from contextlib import closing
+from datetime import datetime
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import urlencode
 
-from ticket_pilot import chat, config, core, server
+from ticket_pilot import chat, config, core, dispatch, notifications, pipeline, pr_tracking, review, runner, server, ticket_history
+from ticket_pilot.briefs import write_brief
 from ticket_pilot.http_api import operations
 from ticket_pilot.storage import connection
 
@@ -99,6 +103,445 @@ class DashboardHTTPTest(unittest.TestCase):
                 self.assertEqual(self.call(method, path)[:2], (404, {"error": "not found"}))
         self.assertEqual(self.call("GET", "/api/chat/compactions?")[:2], (200, {"rows": []}))
         self.assertEqual(self.call("GET", "/api/onboard/clone?id=bad")[:2], (404, {"error": "not found"}))
+
+    def history(self, gid="gh:example/dashboard#1", project="demo"):
+        return self.call("GET", "/api/tickets/history?" + urlencode({"project": project, "ticket": gid}))[:2]
+
+    def test_ticket_history_scope_and_dashboard_session(self):
+        (self.root / "solo").mkdir()
+        config.update_many([
+            {"scope": "project.shared", "value": {"name": "Shared", "source": "none",
+                                                  "repos": [{"repo": "dashboard", "role": "app"}]}},
+            {"scope": "project.linked", "value": {"name": "Linked", "source": "asana", "asana_gid": "123",
+                                                  "repos": [{"repo": "dashboard", "role": "app"}]}},
+            {"scope": "repo.solo", "value": {"path": str(self.root / "solo"), "github": "example/solo"}},
+        ], actor="cli")
+        self.con.executemany("INSERT INTO tickets(gid,key,project_gid,repo_override,stage) VALUES (?,?,?,?,?)", [
+            ("gh:example/dashboard#1", "DEMO-1", None, "dashboard", "blocked"),
+            ("linked", "T-2", "123", "dashboard", "open"),
+            ("unsorted", "T-3", None, "solo", "open"),
+            ("via-run", "T-4", None, None, "open"),
+            ("ms:another:dashboard", "T-5", None, None, "open"),
+        ])
+        self.con.execute("INSERT INTO runs(ticket_gid,repo) VALUES ('via-run','dashboard')")
+        self.con.execute("""INSERT INTO tickets(gid,key,project_gid,assigned,notes)
+                            VALUES ('removed','T-6','123',0,'hidden source notes')""")
+        self.con.commit()
+        for gid, project, code in (("linked", "linked", 200), ("linked", "demo", 404),
+                                   ("unsorted", core.UNSORTED, 200), ("unsorted", "demo", 404),
+                                   ("via-run", "shared", 200), ("ms:another:dashboard", "demo", 200),
+                                   ("missing", "demo", 404), ("linked", "missing", 404), ("removed", "linked", 404)):
+            with self.subTest(gid=gid, project=project):
+                self.assertEqual(self.history(gid, project)[0], code)
+        code, data = self.history(project="shared")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["timeline"], [])
+        self.assertIsNone(data["current_block"]["record_id"])
+        self.assertEqual(self.call("GET", "/api/tickets/history")[0], 400)
+        self.assertEqual(self.call("GET", "/api/tickets/history?project=demo")[0], 400)
+        self.assertEqual(self.call("GET", "/api/tickets/history?project=demo&project=shared&ticket=linked")[0], 400)
+        self.assertEqual(self.call("GET", "/api/tickets/history?project=demo&project=&ticket=linked")[0], 400)
+        with mock.patch.dict(os.environ, TP_MODE="docker"), mock.patch.object(server.DU, "maintenance", return_value=False):
+            self.assertEqual(self.history()[0], 401)
+            with mock.patch.object(server.L, "session_login", return_value="member"):
+                self.assertEqual(self.history()[0], 200)
+
+    def test_ticket_history_keeps_questions_answers_and_relaunches(self):
+        gid = "gh:example/dashboard#1"
+        self.con.execute("INSERT INTO tickets(gid,key,repo_override,stage) VALUES (?, 'DEMO-1','dashboard','in_progress')", (gid,))
+        old_handle = f"456 {self.root}/first.log"
+        self.con.execute("""INSERT INTO runs(ticket_gid,repo,worktree_path,worktree_name,state,ws_status,terminal)
+                            VALUES (?,'dashboard',?,'demo-1','active','in-progress',?)""",
+                         (gid, str(self.root), old_handle))
+        self.con.commit()
+
+        def block(text):
+            with mock.patch.object(pr_tracking, "run", return_value=SimpleNamespace(stdout=str(self.root))), \
+                 mock.patch.object(pr_tracking, "refresh_prs"):
+                pipeline.ws_set("todo", text)
+
+        def reply(text):
+            self.assertEqual(self.call("POST", "/api/reply", {"ticket": gid, "text": text})[0], 200)
+
+        block("BLOCKED: 어느 테이블인가요?\n둘 다 수정할까요?")
+        block("BLOCKED: 어느 테이블인가요?\n둘 다 수정할까요?")
+        first = self.history()[1]["current_block"]["record_id"]
+        reply("첫 답장")
+        reply("첫 답장")
+        self.assertTrue(self.history()[1]["current_block"]["reply_pending"])
+        stale = pipeline.find_ticket(self.con, gid)
+        reply("")
+        self.assertFalse(self.history()[1]["current_block"]["reply_pending"])
+        with mock.patch.object(review.R, "running", return_value=True), mock.patch.object(review.R, "stop") as stop, \
+             mock.patch.object(review.R, "launch") as launch:
+            self.assertFalse(review.unblock(self.con, stale, log=lambda *_: None))
+            stop.assert_not_called()
+            launch.assert_not_called()
+            self.assertEqual(review.latest_run(self.con, gid)["terminal"], old_handle)
+        reply("두 번째 답장")
+        new_handle = f"789 {self.root}/second.log"
+
+        def stop_old(_):
+            self.assertTrue(self.con.in_transaction)
+
+        def launch_new(*_, **__):
+            self.assertTrue(self.con.in_transaction)
+            return new_handle
+
+        with mock.patch.object(review.R, "running", return_value=True), \
+             mock.patch.object(review.R, "stop", side_effect=stop_old) as stop, \
+             mock.patch.object(review.R, "launch", side_effect=launch_new) as launch:
+            self.assertFalse(review.unblock(self.con, stale, log=lambda *_: None))
+            stop.assert_not_called()
+            launch.assert_not_called()
+            ticket = pipeline.find_ticket(self.con, gid)
+            self.assertTrue(review.unblock(self.con, ticket, log=lambda *_: None))
+            stop.assert_called_once_with(old_handle)
+            launch.assert_called_once()
+            pipeline.restage(self.con)
+            self.con.commit()
+        self.assertIsNone(self.history()[1]["current_block"])
+        block("BLOCKED: 어느 테이블인가요?\n둘 다 수정할까요?")
+        (self.root / "second.log.last").write_text("어느 테이블인가요?\n둘 다 수정할까요?")
+        with mock.patch.object(runner, "LOGS", self.root):
+            data = self.history()[1]
+        self.assertNotEqual(data["current_block"]["record_id"], first)
+        rows = [r for r in data["timeline"] if r["kind"] in {"block", "reply", "reply_cancelled", "unblock"}]
+        self.assertEqual([r["kind"] for r in rows], ["block", "reply", "reply_cancelled", "reply", "unblock", "block"])
+        self.assertEqual([r["text"] for r in rows if r["kind"] == "reply"], ["첫 답장", "두 번째 답장"])
+        self.assertTrue(all(row["data"]["block_id"] == first for row in rows[1:-1]))
+        self.assertIn("둘 다 수정할까요?", rows[0]["text"])
+        self.assertEqual(rows[0]["data"]["cause"], "ws_set_blocked")
+        self.assertFalse(any(row["kind"] == "agent_message" for row in data["timeline"]))
+        self.assertEqual(len({r["id"] for r in data["timeline"]}), len(data["timeline"]))
+        self.assertNotIn("두 번째 답장", json.dumps(self.call("GET", "/api/events")[1], ensure_ascii=False))
+
+        reply("질문이 바뀌기 전 답장")
+        stale = pipeline.find_ticket(self.con, gid)
+        block("BLOCKED: 다른 질문")
+        with mock.patch.object(review.R, "running", return_value=True), mock.patch.object(review.R, "stop") as stop, \
+             mock.patch.object(review.R, "launch") as launch:
+            self.assertFalse(review.unblock(self.con, stale, log=lambda *_: None))
+            stop.assert_not_called()
+            launch.assert_not_called()
+        data = self.history()[1]
+        self.assertFalse(data["current_block"]["reply_pending"])
+        self.assertIn("질문이 바뀌기 전 답장", [r["text"] for r in data["timeline"] if r["kind"] == "reply"])
+
+    def test_milestone_unblock_allows_writes_during_fetch_and_rechecks_reply(self):
+        gid = "gh:example/dashboard#1"
+        old = f"456 {self.root}/first.log"
+        new = f"789 {self.root}/second.log"
+        remote = self.root / "remote"
+        remote.mkdir()
+        worktree = self.root / "worktree"
+
+        def git_at(repo, *args):
+            return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+        def commit(message):
+            git_at(remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                   "-c", "commit.gpgsign=false", "commit", "-qm", message, "--allow-empty")
+            return git_at(remote, "rev-parse", "HEAD")
+
+        git_at(remote, "init", "-qb", "milestone/parent")
+        initial_sha = commit("initial milestone")
+        git_at(self.root, "clone", "-q", str(remote), str(worktree))
+        milestone_sha = commit("new milestone head")
+        git_at(remote, "switch", "-qc", "other")
+        other_sha = commit("other branch can also fast-forward")
+
+        self.con.executemany("INSERT INTO tickets(gid,key,name,stage) VALUES (?, ?, 'Task','blocked')",
+                             [(gid, "DEMO-1"), ("other", "DEMO-2")])
+        self.con.execute("""INSERT INTO runs(ticket_gid,repo,worktree_path,branch,terminal,state,ws_status,ws_comment)
+                            VALUES (?,'dashboard',?,'milestone/parent',?,'active','todo','BLOCKED: A or B?')""",
+                         (gid, str(worktree), old))
+        core.meta_set(self.con, "github_missing_logged", True)
+        self.con.commit()
+
+        def reply(ticket, text):
+            self.assertEqual(self.call("POST", "/api/reply", {"ticket": ticket, "text": text})[0], 200)
+
+        fetch_count = 0
+        dispatch_log = []
+        git_run = review.run
+
+        def interleave_fetch(args, **kwargs):
+            nonlocal fetch_count
+            step = args[3]
+            if step == "fetch":
+                fetch_count += 1
+                self.assertFalse(self.con.in_transaction)
+                if fetch_count == 1:
+                    reply("other", "Go ahead")
+                    reply(gid, "")  # A separate HTTP connection cancels the answer while Git is in flight.
+                fetched = git_run(args, **kwargs)
+                self.assertEqual(fetched.returncode, 0, fetched.stderr)
+                # A real fetch from the same checkout lands between the milestone fetch and SHA lookup.
+                git_at(worktree, "fetch", "-q", "origin", "refs/heads/other")
+                self.assertEqual(git_at(worktree, "rev-parse", "FETCH_HEAD"), other_sha)
+                return fetched
+            elif step == "merge":
+                self.assertTrue(self.con.in_transaction)
+                stop.assert_called_once_with(old)
+            return git_run(args, **kwargs)
+
+        with mock.patch.object(dispatch, "github_token", return_value="fixture"), \
+             mock.patch.object(review, "run", side_effect=interleave_fetch), \
+             mock.patch.object(review.R, "running", return_value=True), \
+             mock.patch.object(review.R, "stop") as stop, \
+             mock.patch.object(review.R, "launch", return_value=new) as launch:
+            reply(gid, "A")
+            self.assertEqual(dispatch.dispatch(only=gid, log=dispatch_log.append), [])
+            self.assertEqual(fetch_count, 1)
+            self.assertEqual(git_at(worktree, "rev-parse", "HEAD"), initial_sha)
+            self.assertEqual(git_at(worktree, "for-each-ref", "refs/ticket-pilot/relaunch"), "")
+            self.assertIsNone(pipeline.find_ticket(self.con, gid)["reply"])
+            self.assertEqual(pipeline.find_ticket(self.con, "other")["reply"], "Go ahead")
+            self.assertEqual(review.latest_run(self.con, gid)["terminal"], old)
+            stop.assert_not_called()
+            launch.assert_not_called()
+
+            reply(gid, "B")
+            self.assertEqual(dispatch.dispatch(only=gid, log=dispatch_log.append), ["DEMO-1"], dispatch_log)
+            self.assertEqual(fetch_count, 2)
+            self.assertEqual(git_at(worktree, "rev-parse", "HEAD"), milestone_sha)
+            self.assertEqual(git_at(worktree, "for-each-ref", "refs/ticket-pilot/relaunch"), "")
+            self.assertEqual(review.latest_run(self.con, gid)["terminal"], new)
+            self.assertIsNone(pipeline.find_ticket(self.con, gid)["reply"])
+            launch.assert_called_once()
+
+    def test_ticket_history_reads_legacy_block_and_configuration_error(self):
+        self.con.executemany("""INSERT INTO tickets(gid,key,repo_override,stage,milestone_error,reply) VALUES
+                                 (?,?,'dashboard',?,?,?)""", [
+            ("legacy", "T-1", "blocked", None, "저장된 답장"), ("config", "T-2", "milestone_error", "관계 설정이 비었어요", None),
+        ])
+        self.con.execute("""INSERT INTO tickets(gid,key,repo_override,stage,parent_gid,in_milestone)
+                            VALUES ('gh:example/dashboard#4','T-4','dashboard','needs_staging','gh:example/dashboard#3',1)""")
+        self.con.execute("INSERT INTO runs(ticket_gid,repo,worktree_path,state,ws_comment,updated_at) "
+                         "VALUES ('legacy','dashboard',?,'active','BLOCKED: 예전 메모','2026-11-28T10:00:00+00:00')", (str(self.root),))
+        core.event(self.con, "reply", "T-1: BLOCKED answered", "legacy")
+        self.con.commit()
+        _, data = self.history("legacy")
+        anchor = data["current_block"]["record_id"]
+        self.assertIn("예전 메모", [r["text"] for r in data["timeline"] if r["id"] == anchor])
+        self.assertIn("저장된 답장", [r["text"] for r in data["timeline"]])
+        self.assertEqual(self.call("POST", "/api/reply", {"ticket": "legacy", "text": ""})[0], 200)
+        _, data = self.history("legacy")
+        self.assertEqual(data["current_block"]["record_id"], anchor)
+        self.assertIn("저장된 답장", [r["text"] for r in data["timeline"]])
+
+        self.con.execute("UPDATE runs SET ws_comment='blocked: 다음 질문' WHERE ticket_gid='legacy'")
+        self.con.commit()
+        next_anchor = self.history("legacy")[1]["current_block"]["record_id"]
+        self.assertNotEqual(next_anchor, anchor)
+        self.assertEqual(self.call("POST", "/api/reply", {"ticket": "legacy", "text": "다음 답장"})[0], 200)
+        _, data = self.history("legacy")
+        self.assertEqual(data["current_block"]["record_id"], next_anchor)
+        self.assertEqual({r["id"] for r in data["timeline"] if r["kind"] == "block"}, {anchor, next_anchor})
+
+        _, data = self.history("config")
+        current = data["current_block"]
+        self.assertTrue(current["configuration_error"])
+        self.assertFalse(current["can_reply"])
+        [config_record] = data["timeline"]
+        self.assertEqual((config_record["id"], config_record["text"]), (current["record_id"], "관계 설정이 비었어요"))
+        _, data = self.history("gh:example/dashboard#4")
+        self.assertTrue(data["current_block"]["configuration_error"])
+        self.assertIn("staging 머지", data["timeline"][0]["text"])
+
+    def test_ticket_history_results_and_user_facing_text_only(self):
+        gid = "gh:example/dashboard#1"
+        log = self.root / "agent.log"
+        log.write_text("full-runtime-output")
+        Path(f"{log}.last").write_text('Retained agent message\nSECRET_TOKEN=env-value\n'
+                                      '{"AWS_ACCESS_KEY_ID": "json-env-value"}\nexport TOKEN="multi-line\nsecond-line"\n'
+                                      'DefaultEndpointsProtocol=https;AccountName=fixture;AccountKey=fixture-account-key\n')
+        Path(f"{log}.exit").write_text("0")
+        self.con.execute("INSERT INTO tickets(gid,key,repo_override,stage) VALUES (?,'DEMO-1','dashboard','blocked')", (gid,))
+        pr = "https://github.com/example/dashboard/pull/8"
+        self.con.execute("INSERT INTO prs(url,ticket_gid,title,state) VALUES (?,?,'Update docs','OPEN')", (pr, gid))
+        self.con.execute("INSERT INTO checks(pr_url,ticket_gid,name,status,cmd,log_path) VALUES (?,?, 'unit','fail','private-cmd','private-path')", (pr, gid))
+        self.con.executemany("INSERT INTO reviews(pr_url,ticket_gid,summary,body,source) VALUES (?,?,?,?,?)", [
+            (pr, gid, "Checks failed", "private-check-tail", "check"), (pr, gid, "Review passed", "review details", None),
+        ])
+        self.con.execute("INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at) VALUES (?,'work',?,1,2)", (str(log), gid))
+        core.event(self.con, "error", "private-exception", gid)
+        core.event(self.con, "stage", "out-of-scope-ticket", "other")
+        for cause, msg, q in (
+            ("agent_timeout", "job: BLOCKED: mixed-legacy-output",
+             f"BLOCKED: mixed-legacy-output\n(agent stopped after 1 min (agent_max_min) without marking the PR ready; log {log})"),
+            ("agent_exit", "job: BLOCKED: question", "BLOCKED: question"),
+            ("rework_cap", "PR #8 still needs changes -> asked the owner", "BLOCKED: 계속 / 방향 변경 / 그만두기?"),
+        ):
+            if cause == "agent_timeout":  # older rows have no explicit event-to-question link
+                core.event(self.con, cause, msg, gid)
+                notifications.blocked(self.con, gid, q, "dashboard")
+            else:
+                block_id = notifications.blocked(self.con, gid, q, "dashboard")
+                core.event(self.con, cause, msg, gid, block_id=block_id)
+        self.con.commit()
+        write_brief(self.root, gid, "# DEMO-1: Sample\n\n## Ticket\nTask and saved source comments\n"
+                                    "## Where you are\nprivate-agent-prompt\n")
+        with mock.patch.object(ticket_history, "ROOT", self.root), mock.patch.object(runner, "LOGS", self.root):
+            code, data = self.history()
+        self.assertEqual(code, 200)
+        rows = data["timeline"]
+        self.assertEqual([r["data"]["cause"] for r in rows if r["kind"] == "block"], ["agent_timeout", "agent_exit", "rework_cap"])
+        self.assertTrue({"pr", "check", "review", "execution", "agent_message", "instruction"} <= {r["kind"] for r in rows})
+        self.assertEqual(next(r["data"]["exit_code"] for r in rows if r["kind"] == "execution"), 0)
+        payload = json.dumps(data)
+        for allowed in ("Retained agent message", "review details", "Task and saved source comments"):
+            self.assertIn(allowed, payload)
+        for hidden in ("full-runtime-output", "mixed-legacy-output", "env-value", "second-line", "fixture-account-key", "private-",
+                       "out-of-scope-ticket", str(log), "SECRET_TOKEN"):
+            self.assertNotIn(hidden, payload)
+
+    def test_ticket_runner_keeps_claude_answer_separate_from_runtime_output(self):
+        popen = subprocess.Popen
+
+        def run_wrapper(*args, **kwargs):
+            process = popen(*args, **kwargs)
+            process.wait(timeout=5)
+            return process
+
+        with mock.patch.object(runner, "LOGS", self.root), mock.patch.object(
+            runner, "command", return_value=["sh", "-c", "echo 'agent answer'; echo 'stderr' >&2; exit 7"],
+        ), mock.patch.object(runner, "gh_env", side_effect=lambda env, **_: env), mock.patch(
+            "ticket_pilot.accounts.agent_env", return_value={},
+        ), mock.patch.object(subprocess, "Popen", side_effect=run_wrapper):
+            handle = runner.launch(str(self.root), "question", "ticket", setup="echo setup", agent={"tool": "claude"}, capture_final=True)
+        self.assertEqual(runner.last_message(handle, final_only=True), "agent answer")
+        self.assertEqual(runner.agent_state(handle), (False, 7))
+        self.assertIn("stderr", runner.log_path(handle).read_text())
+
+    def test_legacy_claude_exit_recovers_only_assistant_text(self):
+        log = self.root / "old.log"
+        log.write_text("--- agent\nmixed process output")
+        folder = self.root / "claude-config" / "projects" / "old-project"
+        folder.mkdir(parents=True)
+        Path(f"{log}.json").write_text(json.dumps({"agent": "claude", "cwd": str(self.root), "session": "old-session",
+                                                   "started": 1, "transcript_home": str(folder.parent.parent)}))
+        transcript = folder / "old-session.jsonl"
+        records = [
+            {"type": "assistant", "timestamp": "2026-11-01T00:00:00Z", "message": {
+                "content": [{"type": "text", "text": "Which table?"}, {"type": "tool_use", "input": "private-command"}]}},
+            {"type": "assistant", "timestamp": "2026-11-02T00:00:00Z", "message": {
+                "content": [{"type": "text", "text": "Resumed later"}]}},
+        ]
+        transcript.write_text("".join(json.dumps(record) + "\n" for record in records))
+        end = datetime.fromisoformat("2026-11-01T00:00:03Z").timestamp()
+        handle = f"789 {log}"
+        self.assertEqual(runner.last_message(handle, final_only=True), "")
+        self.assertEqual(runner.last_message(handle, final_only=True, end=end), "Which table?")
+        marker = Path(f"{log}.exit")
+        marker.write_text("1")
+        os.utime(marker, (end, end))
+        self.assertEqual(runner.last_message(handle, final_only=True), "Which table?")
+        transcript.unlink()
+        self.assertEqual(runner.last_message(handle, final_only=True), "")
+
+    def test_ticket_history_recovers_legacy_claude_messages(self):
+        logs = self.root / "agents"
+        logs.mkdir()
+        config_dir = self.root / "claude"
+        folder = config_dir / "projects" / "old-project"
+        folder.mkdir(parents=True)
+        start = datetime.fromisoformat("2026-11-01T00:00:00Z").timestamp()
+        self.con.executemany("INSERT INTO tickets(gid,key,repo_override,stage) VALUES (?,?,'dashboard','blocked')",
+                             [("legacy", "T-1"), ("memo", "T-2"), ("timeout", "T-3"), ("unknown", "T-4")])
+
+        def saved_run(log, answer):
+            log.write_text("private-runtime-output")
+            Path(f"{log}.json").write_text(json.dumps({"agent": "claude", "cwd": str(self.root), "session": log.stem,
+                                                       "started": start, "transcript_home": str(config_dir)}))
+            records = [
+                {"type": "user", "timestamp": "2026-11-01T00:00:00Z", "message": {
+                    "content": [{"type": "text", "text": "private-user-prompt"}]}},
+                {"type": "assistant", "timestamp": "2026-11-01T00:00:01Z", "message": {
+                    "content": [{"type": "text", "text": answer}, {"type": "tool_use", "input": "private-command"}]}},
+                {"type": "assistant", "isSidechain": True, "timestamp": "2026-11-01T00:00:02Z", "message": {
+                    "content": [{"type": "text", "text": "private-subagent"}]}},
+                {"type": "assistant", "timestamp": "2026-11-02T00:00:00Z", "message": {
+                    "content": [{"type": "text", "text": "private-after-run"}]}},
+            ]
+            transcript = folder / f"{log.stem}.jsonl"
+            transcript.write_text("".join(json.dumps(record) + "\n" for record in records))
+            return transcript
+
+        reason = "agent exited (code 1) without marking the PR ready"
+        blocked_log, message_log, memo_log = (logs / f"{name}.log" for name in ("blocked", "message", "memo"))
+        blocked_transcript = saved_run(blocked_log, "Which table?")
+        message_transcript = saved_run(message_log, "Earlier execution answer\nSECRET_TOKEN=private-secret")
+        saved_run(memo_log, "Which column?")
+        marker = Path(f"{memo_log}.exit")
+        marker.write_text("1")
+        os.utime(marker, (start + 2, start + 2))
+        timeout_log = logs / "timeout.log"
+        saved_run(timeout_log, "Retry the first check?")
+        unknown_log = logs / "unbounded.log"
+        saved_run(unknown_log, "private-unbounded-answer")
+        unknown_message_log = logs / "unbounded-message.log"
+        saved_run(unknown_message_log, "private-unbounded-execution")
+        foreign_log = self.root / "foreign.log"
+        saved_run(foreign_log, "private-outside-log")
+        alias_log = logs / "alias.log"
+        Path(f"{alias_log}.json").symlink_to(Path(f"{foreign_log}.json"))
+        linked_log = logs / "linked.log"
+        linked_transcript = saved_run(linked_log, "private-linked-transcript")
+        linked_transcript.rename(self.root / linked_transcript.name)
+        linked_transcript.symlink_to(self.root / linked_transcript.name)
+        core.event(self.con, "agent_exit", "old-job: BLOCKED: private-mixed-log", "legacy")
+        exit_event = self.con.execute("SELECT last_insert_rowid()").fetchone()[0]
+        notifications.blocked(self.con, "legacy", f"BLOCKED: private-mixed-log\n({reason}; log {blocked_log})", "dashboard")
+        self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,exit_event,started_at,finished_at)
+                                VALUES (?,'work','legacy',?,?,?)""",
+                             [(str(log), exit_event if log == blocked_log else None, start, start + 2)
+                              for log in (blocked_log, message_log, foreign_log, alias_log, linked_log)])
+        self.con.execute("INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at) VALUES (?,'work','unknown',?)",
+                         (str(unknown_message_log), start))
+        timeout_reason = "agent stopped after 1 min (agent_max_min) without marking the PR ready"
+        timeout_memo = f"BLOCKED: private-timeout-log\n({timeout_reason}; log {timeout_log})"
+        ended_at = "2026-11-01T00:01:00+00:00"
+        self.con.execute("INSERT INTO events(ts,kind,ticket_gid,message) VALUES (?,'agent_timeout','timeout',?)",
+                         (ended_at, "old-job: BLOCKED: private-timeout-log"))
+        notifications.blocked(self.con, "timeout", timeout_memo, "dashboard", ts=ended_at)
+        self.con.executemany("""INSERT INTO runs(ticket_gid,repo,terminal,state,ws_comment,updated_at)
+                                VALUES (?,'dashboard',?,'active',?,'2026-11-03T00:00:00+00:00')""", [
+            ("memo", f"789 {memo_log}", f"BLOCKED: private-memo-log\n({reason}; log {memo_log})"),
+            ("timeout", f"790 {timeout_log}", timeout_memo),
+            ("unknown", f"791 {unknown_log}", f"BLOCKED: private-unknown-log\n({reason}; log {unknown_log})"),
+        ])
+        self.con.commit()
+
+        with mock.patch.object(runner, "LOGS", logs):
+            code, data = self.history("legacy")
+            self.assertEqual(code, 200)
+            self.assertEqual([r["text"] for r in data["timeline"] if r["kind"] == "block"], [f"Which table?\n{reason}"])
+            self.assertEqual([r["text"] for r in data["timeline"] if r["kind"] == "agent_message"],
+                             ["Earlier execution answer\n[redacted]"])
+            self.assertNotIn("private-", json.dumps(data))
+            code, data = self.history("memo")
+            self.assertEqual(code, 200)
+            self.assertEqual([r["text"] for r in data["timeline"] if r["category"] == "message"], [f"Which column?\n{reason}"])
+            record_id = data["current_block"]["record_id"]
+            self.assertEqual(self.call("POST", "/api/reply", {"ticket": "memo", "text": "Use the first column"})[0], 200)
+            data = self.history("memo")[1]
+            self.assertEqual(data["current_block"]["record_id"], record_id)
+            self.assertEqual([r["text"] for r in data["timeline"] if r["kind"] == "block"], [f"Which column?\n{reason}"])
+            data = self.history("timeout")[1]
+            self.assertEqual([r["text"] for r in data["timeline"] if r["category"] == "message"],
+                             [f"Retry the first check?\n{timeout_reason}"])
+            data = self.history("unknown")[1]
+            self.assertEqual([r["text"] for r in data["timeline"] if r["category"] == "message"], [reason])
+            self.assertEqual(sum(r["kind"] == "execution" for r in data["timeline"]), 2)
+            self.assertEqual(self.call("POST", "/api/reply", {"ticket": "unknown", "text": "Continue"})[0], 200)
+            data = self.history("unknown")[1]
+            self.assertEqual([r["text"] for r in data["timeline"] if r["kind"] == "block"], [reason])
+            blocked_transcript.unlink()
+            message_transcript.unlink()
+            data = self.history("legacy")[1]
+            self.assertEqual([r["text"] for r in data["timeline"] if r["category"] == "message"], [reason])
 
     def test_callbacks_static_assets_and_downloads(self):
         dist = self.root / "web" / "dist"
