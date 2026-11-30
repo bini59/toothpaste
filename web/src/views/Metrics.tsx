@@ -17,9 +17,11 @@ const sections = [
 ] as const;
 type Section = (typeof sections)[number]["key"];
 type Comparison = NonNullable<Report["comparison"]>;
-const comparisonRows = charts.flatMap((chart) => chart.series.map((series) => ({
-  series, label: series.unit === "hours" ? `${chart.title} · ${series.label}` : series.label,
-})));
+const comparisonRows = charts.flatMap((chart) => chart.series.map((series) => {
+  const label = series.unit === "hours" ? `${chart.title} · ${series.label}` : series.label;
+  // The narrow table column shows up to two lines: `short` keeps the part that tells similar rows apart.
+  return { series, label, short: series.short ?? label };
+}));
 
 export function Metrics({ sub }: { sub: string }) {
   const section = sections.find((item) => item.key === sub)?.key ?? "overview";
@@ -298,7 +300,7 @@ function PeriodComparison({ comparison: { before, after, complete } }: { compari
         { label: "상세", className: "w-16 px-1 sm:w-20 sm:px-2" },
       ]} renderRow={(row) => (
         <>
-          <th scope="row" className="px-2 font-medium sm:px-3"><span className="block truncate" title={row.label}>{row.label}</span></th>
+          <th scope="row" className="px-2 font-medium sm:px-3"><span className="line-clamp-2" title={row.label}>{row.short}</span></th>
           {periods.map(({ label, period }) => <td key={label} className="px-1 sm:px-2">
             <PeriodValue period={period} series={row.series} />
           </td>)}

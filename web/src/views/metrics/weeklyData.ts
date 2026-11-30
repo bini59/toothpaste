@@ -11,13 +11,15 @@ export type Report = {
 };
 
 type Unit = "percent" | "tokens" | "hours" | "rounds" | "calls" | "count";
-export type Series = { key: string; label: string; unit: Unit; sample: string; color?: number };
+export type Series = { key: string; label: string; short?: string; unit: Unit; sample: string; color?: number };
 export type Chart = { title: string; series: Series[] };
 export const production: Series[] = [
   { key: "intervention_free", label: "무개입 프로덕션 도달률", unit: "percent", sample: "티켓" },
-  { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰 (캐시 제외)", unit: "tokens", sample: "티켓" },
+  { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰 (캐시 제외)", short: "티켓당 토큰 (캐시 제외)", unit: "tokens", sample: "티켓" },
 ];
-export const cacheRead: Series = { key: "cache_read_per_ticket", label: "프로덕션 티켓당 캐시 읽기 토큰", unit: "tokens", sample: "티켓" };
+export const cacheRead: Series = {
+  key: "cache_read_per_ticket", label: "프로덕션 티켓당 캐시 읽기 토큰", short: "티켓당 캐시 읽기", unit: "tokens", sample: "티켓",
+};
 const targets = ["milestone", "staging", "main", "기타"];
 function durationSeries(key: string): Series[] {
   return targets.map((label, color) => ({

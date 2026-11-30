@@ -136,8 +136,10 @@ def _records(con, rules):
     for row in con.execute(f"""SELECT ticket_gid,started_at,tool,{split.format(p='')} FROM metric_agent_runs
                                WHERE kind='work'
                                UNION ALL
-                               SELECT r.ticket_gid,r.started_at,a.tool,{split.format(p='r.')} FROM metric_review_tokens r
-                               JOIN metric_agent_runs a ON a.log=r.log"""):
+                               SELECT r.ticket_gid,r.started_at,a.tool,{split.format(p='s.')} FROM metric_review_tokens r
+                               JOIN metric_agent_runs a ON a.log=r.log
+                               LEFT JOIN metric_review_token_split s ON s.log=r.log AND s.ticket_gid=r.ticket_gid
+                                 AND s.input_tokens+s.cache_read_tokens+s.cache_write_tokens+s.output_tokens=r.tokens"""):
         usage[row["ticket_gid"]].append((row["started_at"], row["tool"], row["fresh"], row["cache_read"]))
     agents = con.execute("SELECT * FROM metric_agent_runs WHERE finished_at>0").fetchall()
     return prs, production, intervention, stability, first_reviews, reviews, usage, agents

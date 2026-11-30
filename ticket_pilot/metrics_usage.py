@@ -10,7 +10,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from . import chat_usage, runner
-from .agents import SHELL_TOOLS, reader, timestamp  # noqa: F401 (timestamp is imported from here)
+from .agents import SHELL_TOOLS, codex, reader, timestamp  # noqa: F401 (timestamp is imported from here)
 from .core import meta_get, meta_set
 
 LOG_NAME = re.compile(r"(.+)-\d{8}-\d{6}-\d{6}\.log\.json$")
@@ -181,6 +181,10 @@ def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owne
     if (adapter := reader(tool)) and (path := adapter.locate(meta, session, subagents=True)):
         usage = adapter.read(path, start, end, on_call=on_call, on_tool=on_tool, subagents=True)
         readable = usage is not None
+        if not readable and path.suffix == ".zst" and not codex.can_decode_zst():
+            # Not this file's fault: the host cannot decode zstd now (missing or broken decoder). Callers keep the
+            # run for a later read instead of treating the session as unreadable for good (TOOTHPASTE-117).
+            raise codex.DecoderUnavailable(f"cannot decode {path}")
     return tool, tokens, len(seen) if readable else None, patterns, shares
 
 
@@ -192,11 +196,40 @@ def _split(counts):
     return (None,) * 4 if counts is None else counts
 
 
+SPLIT = "input_tokens,cache_read_tokens,cache_write_tokens,output_tokens"
+
+
+def _save_split(con, log, gid, used):
+    """The review share's split lives in its own table: metric_review_tokens keeps its four columns, so the code
+    from before TOOTHPASTE-123 (INSERT ... VALUES(?,?,?,?)) still writes it after a rollback."""
+    if used is None:
+        con.execute("DELETE FROM metric_review_token_split WHERE log=? AND ticket_gid=?", (str(log), gid))
+    else:
+        con.execute(f"INSERT OR REPLACE INTO metric_review_token_split(log,ticket_gid,{SPLIT}) VALUES(?,?,?,?,?,?)",
+                    (str(log), gid, *used))
+
+
 def _save_shares(con, log, boundaries, owners, shares):
     for gid, used in shares.items():
-        con.execute("""INSERT OR REPLACE INTO metric_review_tokens(log,ticket_gid,started_at,tokens,
-                       input_tokens,cache_read_tokens,cache_write_tokens,output_tokens) VALUES(?,?,?,?,?,?,?,?)""",
-                    (str(log), gid, boundaries[owners.index(gid)], _total(used), *_split(used)))
+        con.execute("INSERT OR REPLACE INTO metric_review_tokens(log,ticket_gid,started_at,tokens) VALUES(?,?,?,?)",
+                    (str(log), gid, boundaries[owners.index(gid)], _total(used)))
+        _save_split(con, log, gid, used)
+
+
+def _backfill_split(con, row, tokens, shares):
+    """Fill the split of a run measured before it, only where the re-read adds up to the earlier total. A re-read that
+    finds part of the transcripts (the parent file gone, a subagent file left) or a different review window must not
+    replace what was measured with less: the earlier totals are never changed here, and a run or review share whose
+    re-read total differs keeps its total without a split (split_unreadable = 1 on the run)."""
+    log = row["log"]
+    if tokens is None or sum(tokens) != row["tokens"]:
+        con.execute("UPDATE metric_agent_runs SET split_unreadable=1 WHERE log=?", (log,))
+        return
+    con.execute(f"UPDATE metric_agent_runs SET ({SPLIT})=(?,?,?,?) WHERE log=?", (*tokens, log))
+    earlier = dict(con.execute("SELECT ticket_gid,tokens FROM metric_review_tokens WHERE log=?", (log,)).fetchall())
+    for gid, used in shares.items():
+        if used is not None and gid in earlier and earlier[gid] == sum(used):
+            _save_split(con, log, gid, used)
 
 
 def _end(row, log, start):
@@ -218,6 +251,7 @@ def collect(con, batch=40, budget=8):
     _discover_history(con)
     deadline = time.monotonic() + budget
     done = 0
+    decoder_down = False
     # TOOTHPASTE-123 backfill: executions measured before the token split (a total without input_tokens) are read
     # again over the same window, after the executions that were never measured.
     for row in con.execute("""SELECT * FROM metric_agent_runs WHERE finished_at IS NULL
@@ -228,22 +262,20 @@ def collect(con, batch=40, budget=8):
         meta = _meta(log)
         start = _start(meta)
         if row["finished_at"] is not None:
+            if decoder_down and row["tool"] == "codex":
+                continue
             start, end = row["started_at"], row["finished_at"]
             boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
             try:
                 tokens, shares = measure(log, meta, start, end, boundaries, owners)[1::3]
+            except codex.DecoderUnavailable:
+                # A compressed rollout and no working decoder now: read it on a later tick (the same as _reread_codex).
+                decoder_down = True
+                continue
             except (OSError, ValueError, TypeError, OverflowError):
-                tokens = None
+                tokens, shares = None, {}
             with con:
-                if tokens is None:
-                    # The session file is gone: keep the earlier total, tool counts and review shares.
-                    con.execute("UPDATE metric_agent_runs SET split_unreadable=1 WHERE log=?", (str(log),))
-                else:
-                    # Tool counts stay as measured. Only the totals (and shares) are replaced by the split.
-                    con.execute("""UPDATE metric_agent_runs SET tokens=?,input_tokens=?,cache_read_tokens=?,
-                                   cache_write_tokens=?,output_tokens=? WHERE log=?""",
-                                (_total(tokens), *tokens, str(log)))
-                    _save_shares(con, log, boundaries, owners, shares)
+                _backfill_split(con, row, tokens, shares)
         elif start is None:
             if row["handle"] and runner.running(row["handle"]):
                 continue
@@ -252,12 +284,19 @@ def collect(con, batch=40, budget=8):
             con.commit()
         elif (end := _end(row, log, start)) is not None:
             boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
+            reread = False
             try:
                 tool, tokens, calls, patterns, shares = measure(log, meta, start, end, boundaries, owners)
+            except codex.DecoderUnavailable:
+                # Record the run like an unreadable one, and (re)open the re-read pass, which waits for a decoder.
+                tool, tokens, calls, patterns, shares = "codex", None, None, (0, 0, 0), dict.fromkeys(owners)
+                reread = True
             except (OSError, ValueError, TypeError, OverflowError):
                 # An unreadable retained log still counts toward coverage and must not hold up newer runs.
                 tool, tokens, calls, patterns, shares = None, None, None, (0, 0, 0), dict.fromkeys(owners)
             with con:
+                if reread:
+                    con.execute("DELETE FROM meta WHERE k IN (?,?)", (REREAD, f"{REREAD}_after"))
                 con.execute("""UPDATE metric_agent_runs SET started_at=?,finished_at=?,tool=?,tokens=?,tool_calls=?,
                                help_calls=?,dev_calls=?,wait_calls=?,input_tokens=?,cache_read_tokens=?,
                                cache_write_tokens=?,output_tokens=? WHERE log=?""",
@@ -268,4 +307,57 @@ def collect(con, batch=40, budget=8):
         done += 1
         if done >= batch or time.monotonic() >= deadline:
             break
+    _reread_codex(con, deadline)
     return done
+
+
+REREAD = "codex_zst_reread"
+
+
+def _reread_codex(con, deadline):
+    """TOOTHPASTE-117: Codex 0.171+ compresses finished rollouts (.jsonl.zst), which the reader used to miss.
+    Read finished Codex runs without tokens once more, a few per tick (cursor: meta codex_zst_reread_after).
+    A run is only updated when its tokens are read now; otherwise its row (finish time, counts) stays as is.
+    The pass waits until this host can decode .zst, so installing or repairing zstd later still recovers the old runs:
+    it stops without moving its cursor when the decoder fails mid-pass, and collect() reopens it for runs that
+    finished while the decoder did not work."""
+    if meta_get(con, REREAD) or time.monotonic() >= deadline:
+        return
+    # The decoder check may take a few seconds (a slow host). It does not use up the pass's time, or a check as slow as
+    # the tick budget would leave no time to read a single run on any tick.
+    checked = time.monotonic()
+    if not codex.can_decode_zst():
+        return
+    deadline += time.monotonic() - checked
+    after = meta_get(con, f"{REREAD}_after", "")
+    rows = con.execute("""SELECT * FROM metric_agent_runs WHERE tool='codex' AND tokens IS NULL AND finished_at>0
+                          AND log>? ORDER BY log""", (after,)).fetchall()
+    for row in rows:
+        if time.monotonic() >= deadline:
+            return
+        log = Path(row["log"])
+        meta = _meta(log)
+        start, end = _start(meta), row["finished_at"]
+        found = None
+        if start is not None and end >= start:
+            boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
+            try:
+                tool, tokens, calls, patterns, shares = measure(log, meta, start, end, boundaries, owners)
+                if tool == "codex" and tokens is not None:
+                    found = tokens, calls, patterns, shares
+            except codex.DecoderUnavailable:
+                return  # the decoder broke: retry from this run once it works again
+            except (OSError, ValueError, TypeError, OverflowError):
+                pass
+        with con:
+            if found:
+                tokens, calls, patterns, shares = found
+                # The total and its split (TOOTHPASTE-123), like a run collect() measures now
+                con.execute(f"""UPDATE metric_agent_runs SET tokens=?,tool_calls=?,help_calls=?,dev_calls=?,wait_calls=?,
+                                ({SPLIT})=(?,?,?,?) WHERE log=? AND tokens IS NULL""",
+                            (_total(tokens), calls, *patterns, *tokens, str(log)))
+                _save_shares(con, log, boundaries, owners, shares)
+            meta_set(con, f"{REREAD}_after", str(log))
+    with con:
+        con.execute("DELETE FROM meta WHERE k=?", (f"{REREAD}_after",))
+        meta_set(con, REREAD, time.time())
