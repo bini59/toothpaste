@@ -207,10 +207,6 @@ def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owne
             raise codex.DecoderUnavailable(f"cannot decode {path}")
         usage = adapter.read(path, start, end, on_call=on_call, on_tool=on_tool, subagents=True)
         readable = usage is not None
-        if not readable and path.suffix == ".zst" and not codex.can_decode_zst():
-            # Not this file's fault: the host cannot decode zstd now (missing or broken decoder). Callers keep the
-            # run for a later read instead of treating the session as unreadable for good (TOOTHPASTE-117).
-            raise codex.DecoderUnavailable(f"cannot decode {path}")
     return tool, tokens, len(seen) if readable else None, patterns, shares
 
 
@@ -275,15 +271,38 @@ def _end(row, log, start):
 def collect(con, batch=40, budget=8):
     """Called under the tick lock. Commit one execution at a time without a DB lock during transcript I/O."""
     _discover_history(con)
+    _backfill_codex(con)
     deadline = time.monotonic() + budget
-    done = 0
-    decoder_down = False
+    # Runs whose zstd decoder failed (unmeasured runs and split backfills alike) go last, the one tried longest ago
+    # first. A decoder that keeps failing on one rollout, or a slow one that uses up the budget, must not keep readable
+    # runs, or the other waiting runs, from their turn (TOOTHPASTE-117).
+    waits = meta_get(con, DECODER_WAITS) or {}
+    before = dict(waits)
     # TOOTHPASTE-123 backfill: executions measured before the token split (a total without input_tokens) are read
     # again over the same window, after the executions that were never measured.
-    for row in con.execute("""SELECT * FROM metric_agent_runs WHERE finished_at IS NULL
-                                OR (finished_at>0 AND started_at IS NOT NULL AND tokens IS NOT NULL
-                                    AND input_tokens IS NULL AND split_unreadable IS NULL)
-                              ORDER BY finished_at IS NOT NULL, started_at DESC""").fetchall():
+    query = """SELECT * FROM metric_agent_runs WHERE finished_at IS NULL
+                 OR (finished_at>0 AND started_at IS NOT NULL AND tokens IS NOT NULL
+                     AND input_tokens IS NULL AND split_unreadable IS NULL)"""
+    rows = con.execute(query).fetchall()
+    rows.sort(key=lambda r: (r["log"] in waits, waits.get(r["log"], 0), r["finished_at"] is not None,
+                             -(r["started_at"] or 0)))
+    try:
+        done = _collect_rows(con, rows, waits, batch, deadline)
+    finally:
+        pending = {r["log"] for r in con.execute(query)}
+        if (waits := {log: at for log, at in waits.items() if log in pending}) != before:
+            with con:
+                meta_set(con, DECODER_WAITS, waits)
+    return done
+
+
+DECODER_WAITS = "codex_decoder_waits"
+
+
+def _collect_rows(con, rows, waits, batch, deadline):
+    done = 0
+    decoder_down = False
+    for row in rows:
         log = Path(row["log"])
         meta = _meta(log)
         start = _start(meta)
@@ -292,10 +311,16 @@ def collect(con, batch=40, budget=8):
             boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
             try:
                 tokens, shares = measure(log, meta, start, end, boundaries, owners, not decoder_down)[1::3]
-            except codex.DecoderUnavailable:
-                # A compressed rollout and no working decoder now: read it on a later tick (the same as _reread_codex).
-                # Later compressed rollouts are skipped without another decode attempt; plain .jsonl ones still fill.
-                decoder_down = True
+            except codex.DecoderUnavailable as e:
+                # A compressed rollout that could not be decoded now: read it on a later tick, after the others.
+                # Without a decoder, later compressed rollouts are skipped without another attempt (plain .jsonl ones
+                # still fill); a decoder killed on this rollout leaves the others their try. A skipped one goes to the
+                # back too: locating its rollout took time, and the plain ones behind it must get their turn on a
+                # later tick even when that search uses up the budget.
+                waits[row["log"]] = time.time()
+                decoder_down = decoder_down or not isinstance(e, codex.DecoderKilled)
+                if time.monotonic() >= deadline:
+                    break
                 continue
             except (OSError, ValueError, TypeError, OverflowError):
                 tokens, shares = None, {}
@@ -309,19 +334,22 @@ def collect(con, batch=40, budget=8):
             con.commit()
         elif (end := _end(row, log, start)) is not None:
             boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
-            reread = False
             try:
                 tool, tokens, calls, patterns, shares = measure(log, meta, start, end, boundaries, owners)
-            except codex.DecoderUnavailable:
-                # Record the run like an unreadable one, and (re)open the re-read pass, which waits for a decoder.
-                tool, tokens, calls, patterns, shares = "codex", None, None, (0, 0, 0), dict.fromkeys(owners)
-                reread = True
+            except codex.DecoderUnavailable as e:
+                # zstd is missing, cannot run or was killed: keep finished_at empty so a later tick reads the run
+                # again, after the others. It does not count toward the batch (TOOTHPASTE-117).
+                waits[row["log"]] = time.time()
+                # Without a decoder the split backfill skips compressed rollouts this tick; a kill on this rollout does
+                # not stop the others.
+                decoder_down = decoder_down or not isinstance(e, codex.DecoderKilled)
+                if time.monotonic() >= deadline:
+                    break
+                continue
             except (OSError, ValueError, TypeError, OverflowError):
                 # An unreadable retained log still counts toward coverage and must not hold up newer runs.
                 tool, tokens, calls, patterns, shares = None, None, None, (0, 0, 0), dict.fromkeys(owners)
             with con:
-                if reread:
-                    con.execute("DELETE FROM meta WHERE k IN (?,?)", (REREAD, f"{REREAD}_after"))
                 con.execute("""UPDATE metric_agent_runs SET started_at=?,finished_at=?,tool=?,tokens=?,tool_calls=?,
                                help_calls=?,dev_calls=?,wait_calls=?,input_tokens=?,cache_read_tokens=?,
                                cache_write_tokens=?,output_tokens=? WHERE log=?""",
@@ -332,57 +360,20 @@ def collect(con, batch=40, budget=8):
         done += 1
         if done >= batch or time.monotonic() >= deadline:
             break
-    _reread_codex(con, deadline)
     return done
 
 
-REREAD = "codex_zst_reread"
+BACKFILL = "codex_zst_backfill"
 
 
-def _reread_codex(con, deadline):
-    """TOOTHPASTE-117: Codex 0.171+ compresses finished rollouts (.jsonl.zst), which the reader used to miss.
-    Read finished Codex runs without tokens once more, a few per tick (cursor: meta codex_zst_reread_after).
-    A run is only updated when its tokens are read now; otherwise its row (finish time, counts) stays as is.
-    The pass waits until this host can decode .zst, so installing or repairing zstd later still recovers the old runs:
-    it stops without moving its cursor when the decoder fails mid-pass, and collect() reopens it for runs that
-    finished while the decoder did not work."""
-    if meta_get(con, REREAD) or time.monotonic() >= deadline:
+def _backfill_codex(con):
+    """TOOTHPASTE-117, once per DB: the reader used to miss Codex 0.171+ compressed rollouts (.jsonl.zst). Clear
+    finished_at of finished Codex runs without tokens so collect() reads them again. Nothing else in the row changes.
+    Runs whose metadata is gone are left alone: collect() could not read them and would drop their finish time."""
+    if meta_get(con, BACKFILL):
         return
-    # The decoder check may take a few seconds (a slow host). It does not use up the pass's time, or a check as slow as
-    # the tick budget would leave no time to read a single run on any tick.
-    checked = time.monotonic()
-    if not codex.can_decode_zst():
-        return
-    deadline += time.monotonic() - checked
-    after = meta_get(con, f"{REREAD}_after", "")
-    rows = con.execute("""SELECT * FROM metric_agent_runs WHERE tool='codex' AND tokens IS NULL AND finished_at>0
-                          AND log>? ORDER BY log""", (after,)).fetchall()
-    for row in rows:
-        if time.monotonic() >= deadline:
-            return
-        log = Path(row["log"])
-        meta = _meta(log)
-        start, end = _start(meta), row["finished_at"]
-        found = None
-        if start is not None and end >= start:
-            boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
-            try:
-                tool, tokens, calls, patterns, shares = measure(log, meta, start, end, boundaries, owners)
-                if tool == "codex" and tokens is not None:
-                    found = tokens, calls, patterns, shares
-            except codex.DecoderUnavailable:
-                return  # the decoder broke: retry from this run once it works again
-            except (OSError, ValueError, TypeError, OverflowError):
-                pass
-        with con:
-            if found:
-                tokens, calls, patterns, shares = found
-                # The total and its split (TOOTHPASTE-123), like a run collect() measures now
-                con.execute(f"""UPDATE metric_agent_runs SET tokens=?,tool_calls=?,help_calls=?,dev_calls=?,wait_calls=?,
-                                ({SPLIT})=(?,?,?,?) WHERE log=? AND tokens IS NULL""",
-                            (_total(tokens), calls, *patterns, *tokens, str(log)))
-                _save_shares(con, log, boundaries, owners, shares)
-            meta_set(con, f"{REREAD}_after", str(log))
+    rows = con.execute("SELECT log FROM metric_agent_runs WHERE tool='codex' AND tokens IS NULL AND finished_at>0")
+    logs = [(log,) for (log,) in rows.fetchall() if _start(_meta(Path(log))) is not None]
     with con:
-        con.execute("DELETE FROM meta WHERE k=?", (f"{REREAD}_after",))
-        meta_set(con, REREAD, time.time())
+        con.executemany("UPDATE metric_agent_runs SET finished_at=NULL WHERE log=? AND tokens IS NULL", logs)
+        meta_set(con, BACKFILL, time.time())
