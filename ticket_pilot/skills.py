@@ -12,7 +12,7 @@ import tempfile
 import threading
 import zipfile
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .core import project_map
@@ -173,13 +173,33 @@ def _package(location: Location, name: str, enabled: bool, *, nested: bool) -> P
     return package
 
 
+def _package_revision(package: Path, info: os.stat_result, manifest_revision: str) -> str:
+    def raise_walk_error(error):
+        raise error
+
+    revision = hashlib.sha256(manifest_revision.encode("ascii"))
+    # Renaming the package for activation changes the root's ctime on Linux.
+    revision.update(f"{info.st_dev}:{info.st_ino}:{info.st_mode}:{info.st_mtime_ns}\0".encode("ascii"))
+    for directory, dirs, files, fd in os.fwalk(package, onerror=raise_walk_error, follow_symlinks=False):
+        relative = os.path.relpath(directory, package)
+        dirs.sort()
+        for name in sorted(dirs + files):
+            entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            revision.update(os.fsencode(os.path.join(relative, name)) + b"\0")
+            # ctime covers in-place edits even when the writer restores mtime.
+            revision.update(f"{entry.st_dev}:{entry.st_ino}:{entry.st_mode}:{entry.st_size}:"
+                            f"{entry.st_mtime_ns}:{entry.st_ctime_ns}\0".encode("ascii"))
+    return revision.hexdigest()
+
+
 def _read_package(package: Path) -> Snapshot:
     info = package.lstat()
     if stat.S_ISLNK(info.st_mode):
         return Snapshot(_revision(info, os.fsencode(os.readlink(package))), linked=True)
     if not stat.S_ISDIR(info.st_mode):
         raise SkillError("스킬 폴더를 찾을 수 없어요", 404)
-    return _read(package / "SKILL.md")
+    snapshot = _read(package / "SKILL.md")
+    return replace(snapshot, revision=_package_revision(package, info, snapshot.revision))
 
 
 def _inventory(root: Path, *, nested: bool):

@@ -125,6 +125,49 @@ class DashboardHTTPTest(unittest.TestCase):
                 self.assertEqual(self.skill(scope, method="POST", action="delete", revision=current["revision"], **installed)[0], 200)
                 self.assertFalse(package.exists())
 
+    def test_skill_delete_rejects_stale_support_files(self):
+        scope = {"agent": "claude", "repo": "dashboard"}
+        target = {"location": "claude", "name": "demo", "enabled": True}
+        package = self.root / ".claude" / "skills" / "demo"
+        references = package / "references"
+        references.mkdir(parents=True)
+        manifest = package / "SKILL.md"
+        manifest.write_text("# Demo\n")
+        reference = references / "checks.txt"
+        reference.write_text("before")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (references / "linked").symlink_to(outside, target_is_directory=True)
+
+        def edit_reference():
+            info = reference.stat()
+            reference.write_text("edited")
+            os.utime(reference, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+        added = references / "new.txt"
+        for action, change, added_exists in (
+            ("edit", edit_reference, False),
+            ("add", lambda: added.write_text("new"), True),
+            ("remove", added.unlink, False),
+        ):
+            with self.subTest(action=action):
+                code, detail = self.skill(scope, **target)
+                self.assertEqual(code, 200)
+                change()
+                code, response = self.skill(scope, method="POST", action="delete", revision=detail["revision"], **target)
+                self.assertEqual(code, 409, response)
+                self.assertEqual(reference.read_text(), "edited")
+                self.assertEqual(manifest.read_text(), "# Demo\n")
+                self.assertEqual(added.exists(), added_exists)
+
+        code, detail = self.skill(scope, **target)
+        self.assertEqual(code, 200)
+        external_file = outside / "keep.txt"
+        external_file.write_text("outside the package")
+        self.assertEqual(self.skill(scope, method="POST", action="delete", revision=detail["revision"], **target)[0], 200)
+        self.assertFalse(package.exists())
+        self.assertEqual(external_file.read_text(), "outside the package")
+
     def test_skill_zip_install_and_path_validation(self):
         scope = {"agent": "claude", "repo": "dashboard"}
         target = {"method": "POST", "action": "install", "location": "claude"}
