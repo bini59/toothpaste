@@ -230,6 +230,72 @@ class DashboardHTTPTest(unittest.TestCase):
                    patch={"command": "fixture", "enabled_tools": "read_only"})
         self.assertEqual(self.call("POST", "/api/agents/mcp", req)[0], 400)
 
+    def test_mcp_rejects_invalid_codex_options_without_replacing_config(self):
+        profile = self.root / "codex"
+        self.enterContext(mock.patch.dict(os.environ, CODEX_HOME=str(profile)))
+        invalid = (
+            ("tools", {"tools": {"example": "bad"}}),
+            ("approval_mode", {"tools": {"example": {"approval_mode": "bad"}}}),
+            ("output_token_limit", {"tools": {"example": {"output_token_limit": 0}}}),
+            ("output_token_limit", {"tools": {"example": {"output_token_limit": True}}}),
+            ("default_tools_approval_mode", {"default_tools_approval_mode": "bad"}),
+            ("env_vars", {"env_vars": [{"source": "local"}]}),
+            ("env_vars", {"env_vars": [{"name": "MCP_TEST", "source": "bad"}]}),
+            ("env_vars", {"env_vars": [{"name": "MCP_TEST", "extra": True}]}),
+            ("oauth.client_id", {"command": None, "url": "https://example.test/mcp",
+                                 "oauth": {"client_id": False}}),
+            ("oauth.callback_port", {"command": None, "url": "https://example.test/mcp",
+                                     "oauth": {"callback_port": 65536}}),
+            ("oauth.client_secret", {"command": None, "url": "https://example.test/mcp",
+                                     "oauth": {"client_secret": "fixture"}}),
+            ("omit_tools_from", {"omit_tools_from": ["bad"]}),
+            ("startup_readiness", {"startup_readiness": "bad"}),
+            ("tool_input_schema_max_bytes", {"tool_input_schema_max_bytes": 0}),
+            ("http_headers", {"http_headers": {"X-Test": "fixture"}}),
+            ("저장할 수 없어요", {"future_option": {"limit": 2**63}}),
+        )
+        original = b'# keep this comment\n[mcp_servers.demo]\ncommand = "fixture"\n'
+        for repo, path in (("", profile / "config.toml"), ("dashboard", self.root / ".codex/config.toml")):
+            path.parent.mkdir()
+            url = "/api/agents/mcp?" + urlencode({"tool": "codex", "repo": repo})
+            for field, patch in invalid:
+                with self.subTest(repo=repo, field=field, patch=patch):
+                    path.write_bytes(original)
+                    code, listed, _ = self.call("GET", url)
+                    self.assertEqual(code, 200)
+                    req = {"tool": "codex", "repo": repo, "action": "edit", "name": "demo",
+                           "revision": listed["revision"], "patch": patch}
+                    code, response, _ = self.call("POST", "/api/agents/mcp", req)
+                    self.assertEqual(code, 400, response)
+                    self.assertIn(field, response["error"])
+                    self.assertEqual(path.read_bytes(), original)
+
+    def test_mcp_saves_valid_codex_options_and_preserves_nested_patch_semantics(self):
+        profile = self.root / "codex"
+        self.enterContext(mock.patch.dict(os.environ, CODEX_HOME=str(profile)))
+        code, listed, _ = self.call("GET", "/api/agents/mcp?tool=codex")
+        self.assertEqual(code, 200)
+        patch = {"url": "https://example.test/mcp", "enabled": False,
+                 "oauth": {"client_id": "fixture", "callback_port": 4567},
+                 "default_tools_approval_mode": "auto",
+                 "tools": {"example": {"approval_mode": "prompt", "output_token_limit": 100},
+                           "remove": {"approval_mode": "writes"}}}
+        req = {"tool": "codex", "repo": "", "action": "add", "name": "demo",
+               "revision": listed["revision"], "patch": patch}
+        path = profile / "config.toml"
+        invalid = {**patch, "tools": {"example": "bad"}}
+        self.assertEqual(self.call("POST", "/api/agents/mcp", {**req, "patch": invalid})[0], 400)
+        self.assertFalse(path.exists())
+        code, added, _ = self.call("POST", "/api/agents/mcp", req)
+        self.assertEqual(code, 200, added)
+        self.assertEqual(tomllib.loads(path.read_text())["mcp_servers"]["demo"], patch)
+        req.update(action="edit", revision=added["revision"],
+                   patch={"tools": {"example": {"output_token_limit": 200}, "remove": None}})
+        code, edited, _ = self.call("POST", "/api/agents/mcp", req)
+        self.assertEqual(code, 200, edited)
+        expected = {**patch, "tools": {"example": {"approval_mode": "prompt", "output_token_limit": 200}}}
+        self.assertEqual(tomllib.loads(path.read_text())["mcp_servers"]["demo"], expected)
+
     def history(self, gid="gh:example/dashboard#1", project="demo"):
         return self.call("GET", "/api/tickets/history?" + urlencode({"project": project, "ticket": gid}))[:2]
 

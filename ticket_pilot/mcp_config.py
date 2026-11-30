@@ -22,6 +22,8 @@ WORKSPACE_FILES = {
     "agy": ".agents/mcp_config.json",
 }
 EDIT_LOCK = threading.Lock()
+TOML_INT_MAX = 2**63 - 1
+CODEX_APPROVAL_MODES = ("auto", "prompt", "writes", "approve")
 
 
 class MCPError(Exception):
@@ -135,13 +137,13 @@ def _validate(tool: str, config: dict) -> None:
         if key in config and (not isinstance(config[key], list) or
                               not all(isinstance(v, str) and "\0" not in v for v in config[key])):
             raise MCPError(f"{key}는 문자열 배열이어야 해요.")
-    if tool == "codex":
-        _validate_codex(config)
     transports = ("command", "url", "serverUrl") if tool == "agy" else ("command", "url")
     selected = [k for k in transports if k in config]
     if len(selected) != 1:
         raise MCPError(f"{', '.join(transports)} 중 하나를 입력해 주세요.")
     transport = selected[0]
+    if tool == "codex":
+        _validate_codex(config, transport)
     if transport == "command":
         command = config["command"]
         if not isinstance(command, str) or not command.strip() or "\0" in command:
@@ -168,8 +170,9 @@ def _validate(tool: str, config: dict) -> None:
         raise MCPError(f"{transport}에 유효한 서버 URL을 입력해 주세요.")
 
 
-def _validate_codex(config: dict) -> None:
-    for key in ("bearer_token_env_var", "cwd", "http_headers_helper", "oauth_resource"):
+def _validate_codex(config: dict, transport: str) -> None:
+    # Match the known fields in Codex's RawMcpServerConfig and its transport conversion.
+    for key in ("bearer_token_env_var", "cwd", "environment_id", "http_headers_helper", "name", "oauth_resource"):
         if key in config and not isinstance(config[key], str):
             raise MCPError(f"{key}는 문자열이어야 해요.")
     for key in ("required", "supports_parallel_tool_calls"):
@@ -178,17 +181,80 @@ def _validate_codex(config: dict) -> None:
     for key in ("startup_timeout_sec", "tool_timeout_sec"):
         if key in config:
             value = config[key]
-            if type(value) not in (float, int) or not 0 <= value <= 2**63 - 1:
+            if type(value) not in (float, int) or not 0 <= value <= TOML_INT_MAX:
                 raise MCPError(f"{key}에 0 이상의 제한 시간을 입력해 주세요.")
-    for key in ("startup_timeout_ms", "tool_input_schema_max_bytes"):
-        if key in config and (type(config[key]) is not int or config[key] < 0):
-            raise MCPError(f"{key}에 0 이상의 정수를 입력해 주세요.")
-    if "env_vars" in config and (not isinstance(config["env_vars"], list) or
-                                 not all(isinstance(v, (str, dict)) for v in config["env_vars"])):
-        raise MCPError("env_vars에는 환경변수 배열을 입력해 주세요.")
-    for key in ("oauth", "tools"):
-        if key in config and not isinstance(config[key], dict):
-            raise MCPError(f"{key}에는 JSON 객체를 입력해 주세요.")
+    for key, minimum in (("startup_timeout_ms", 0), ("tool_input_schema_max_bytes", 1)):
+        if key in config and (type(config[key]) is not int or not minimum <= config[key] <= TOML_INT_MAX):
+            raise MCPError(f"{key}에 {minimum} 이상의 TOML 정수를 입력해 주세요.")
+    for key, choices in (
+        ("auth", ("oauth", "chatgpt", "ema_auth")),
+        ("startup_readiness", ("connection", "catalog")),
+        ("default_tools_approval_mode", CODEX_APPROVAL_MODES),
+    ):
+        if key in config and config[key] not in choices:
+            raise MCPError(f"{key}에는 {', '.join(choices)} 중 하나를 입력해 주세요.")
+    if "omit_tools_from" in config:
+        surfaces = config["omit_tools_from"]
+        if not isinstance(surfaces, list) or any(v not in ("code_mode", "deferred", "direct") for v in surfaces):
+            raise MCPError("omit_tools_from에는 code_mode, deferred, direct로 구성된 배열을 입력해 주세요.")
+
+    env_vars = config.get("env_vars", [])
+    if not isinstance(env_vars, list) or not all(
+        isinstance(value, str) or (
+            isinstance(value, dict) and value.keys() <= {"name", "source"}
+            and isinstance(value.get("name"), str) and value.get("source", "local") in ("local", "remote")
+        )
+        for value in env_vars
+    ):
+        raise MCPError("env_vars에는 문자열 또는 name과 선택 항목 source(local, remote)를 가진 객체의 배열을 입력해 주세요.")
+    _validate_codex_tools(config.get("tools", {}))
+    if "oauth" in config:
+        _validate_codex_oauth(config["oauth"], config.get("auth"))
+
+    unsupported = (
+        ("auth", "bearer_token_env_var", "http_headers_helper", "http_headers", "env_http_headers", "oauth", "oauth_resource")
+        if transport == "command" else ("args", "env", "env_vars", "cwd")
+    )
+    for key in ("bearer_token", *unsupported):
+        if key in config:
+            raise MCPError(f"{key}는 Codex의 {transport} 연결에서 사용할 수 없어요.")
+    if "http_headers_helper" in config and (
+        not config["http_headers_helper"].strip() or config.get("environment_id", "local") != "local"
+    ):
+        raise MCPError("http_headers_helper는 로컬 환경에서 실행할 명령을 입력해 주세요.")
+
+
+def _validate_codex_tools(tools: dict) -> None:
+    if not isinstance(tools, dict) or any(not isinstance(options, dict) for options in tools.values()):
+        raise MCPError("tools에는 도구 이름별 설정을 JSON 객체로 입력해 주세요.")
+    for options in tools.values():
+        if "approval_mode" in options and options["approval_mode"] not in CODEX_APPROVAL_MODES:
+            raise MCPError(f"tools의 approval_mode에는 {', '.join(CODEX_APPROVAL_MODES)} 중 하나를 입력해 주세요.")
+        if "output_token_limit" in options:
+            limit = options["output_token_limit"]
+            if type(limit) is not int or not 1 <= limit <= TOML_INT_MAX:
+                raise MCPError("tools의 output_token_limit에 1 이상의 TOML 정수를 입력해 주세요.")
+
+
+def _validate_codex_oauth(oauth: dict, auth: str | None) -> None:
+    if not isinstance(oauth, dict):
+        raise MCPError("oauth에는 JSON 객체를 입력해 주세요.")
+    for key in ("client_id", "client_secret", "callback_url", "authorization_server_issuer"):
+        if key in oauth and not isinstance(oauth[key], str):
+            raise MCPError(f"oauth.{key}는 문자열이어야 해요.")
+    if "callback_port" in oauth:
+        port = oauth["callback_port"]
+        if type(port) is not int or not 0 <= port <= 65535:
+            raise MCPError("oauth.callback_port에는 0부터 65535까지의 정수를 입력해 주세요.")
+    if "client_secret" in oauth and (not oauth["client_secret"].strip() or not oauth.get("client_id", "").strip()):
+        raise MCPError("oauth.client_secret을 사용하려면 비어 있지 않은 client_id와 client_secret을 입력해 주세요.")
+    if "token_endpoint_auth_method" in oauth:
+        if oauth["token_endpoint_auth_method"] not in ("client_secret_basic", "client_secret_post"):
+            raise MCPError("oauth.token_endpoint_auth_method에는 client_secret_basic 또는 client_secret_post를 입력해 주세요.")
+        if auth != "ema_auth" or "client_secret" not in oauth:
+            raise MCPError("oauth.token_endpoint_auth_method에는 ema_auth와 client_secret이 필요해요.")
+    if "authorization_server_issuer" in oauth and auth != "ema_auth":
+        raise MCPError("oauth.authorization_server_issuer에는 ema_auth가 필요해요.")
 
 
 def _toml_string(value: str) -> str:
@@ -206,6 +272,8 @@ def _toml_value(value) -> str:
         return value.isoformat()
     if isinstance(value, float):
         return repr(value)
+    if type(value) is int and not -TOML_INT_MAX - 1 <= value <= TOML_INT_MAX:
+        raise ValueError("integer outside TOML range")
     return json.dumps(value)
 
 
