@@ -244,24 +244,37 @@ class AgentReaderTest(unittest.TestCase):
         core._migrate(con)
         core.meta_set(con, "metrics_history_discovered", True)
         logs = [self._codex_log(name, split_stderr=False) for name in ("first", "second")]
-        expected = metrics_usage.measure(logs[0], metrics_usage._meta(logs[0]), self.start, self.end)[1]
-        self.assertEqual(expected, 1350)
+        split = metrics_usage.measure(logs[0], metrics_usage._meta(logs[0]), self.start, self.end)[1]
+        self.assertEqual(sum(split), 1350)
+        expected = (1350, *split)  # the total and its split (TOOTHPASTE-123)
+        none = (None,) * 5
         self._zst()
         self.rollout.unlink()  # Codex 0.171+ keeps only the compressed rollout
         for log in logs:
             con.execute("INSERT INTO metric_agent_runs(log,kind,started_at) VALUES(?,'work',?)", (str(log), self.start))
 
         def rows():
-            return [tuple(r) for r in con.execute("SELECT finished_at,tokens FROM metric_agent_runs ORDER BY log")]
+            return [(r[0], r[1:]) for r in con.execute(f"""SELECT finished_at,tokens,{metrics_usage.SPLIT}
+                                                           FROM metric_agent_runs ORDER BY log""")]
 
         killed = self._fake_zstd(FAKE_ZSTD + "import os, signal; os.kill(os.getpid(), signal.SIGKILL)\n")
         with mock.patch.object(codex, "_zstd", None):
             for path in (self._broken_zstd(), str(self.root), killed):  # cannot run, not installed, killed
                 with mock.patch.dict(os.environ, {"PATH": path}):
                     self.assertEqual(metrics_usage.collect(con, batch=1), 0)
-                self.assertEqual(rows(), [(None, None), (None, None)])  # left for a later tick
+                self.assertEqual(rows(), [(None, none), (None, none)])  # left for a later tick
             with mock.patch.dict(os.environ, {"PATH": self._fake_zstd()}):
                 self.assertEqual(metrics_usage.collect(con), 2)
+            self.assertEqual(rows(), [(self.end, expected), (self.end, expected)])
+            # TOOTHPASTE-123 backfill of a run measured before the split: a broken decoder leaves it for a later tick
+            # (not marked unreadable), and a working one fills the split
+            con.execute(f"UPDATE metric_agent_runs SET ({metrics_usage.SPLIT})=(NULL,NULL,NULL,NULL)")
+            with mock.patch.dict(os.environ, {"PATH": self._broken_zstd()}):
+                metrics_usage.collect(con)
+            self.assertEqual(rows(), [(self.end, (1350, None, None, None, None))] * 2)
+            self.assertEqual([r[0] for r in con.execute("SELECT split_unreadable FROM metric_agent_runs")], [None] * 2)
+            with mock.patch.dict(os.environ, {"PATH": self._fake_zstd()}):
+                metrics_usage.collect(con)
             self.assertEqual(rows(), [(self.end, expected), (self.end, expected)])
 
     def test_codex_runs_waiting_for_a_decoder_do_not_hold_up_others(self):

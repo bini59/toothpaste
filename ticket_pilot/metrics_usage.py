@@ -107,17 +107,39 @@ def _discover_history(con):
         meta_set(con, "metrics_history_discovered", True)
 
 
-def _review_windows(con, log, start, end):
-    """Return boundaries and owners. Charge shared setup/teardown to the first/last review."""
+LEGACY_SAVES = """SELECT created_at,ticket_gid,CAST(strftime('%s',created_at) AS INTEGER) AS second FROM reviews
+                  WHERE agent_log IS NULL AND source IS NULL AND NOT COALESCE(manual,0) AND ticket_gid IS NOT NULL"""
+
+
+def review_saves(con):
+    """All saved reviews at once, for callers that compute many windows:
+    ({agent_log: rows}, legacy rows ordered by second, their seconds)."""
+    by_log = defaultdict(list)
+    for row in con.execute("SELECT agent_log,created_at,ticket_gid FROM reviews WHERE agent_log IS NOT NULL ORDER BY id"):
+        by_log[row["agent_log"]].append(row)
+    legacy = con.execute(f"{LEGACY_SAVES} AND second IS NOT NULL ORDER BY second,id").fetchall()
+    return by_log, legacy, [row["second"] for row in legacy]
+
+
+def _review_windows(con, log, start, end, saved=None, charge_setup=True):
+    """Return boundaries and owners. Charge shared setup/teardown to the first/last review.
+
+    With charge_setup=False (review time), a recorded first review start is kept, so the setup before it belongs
+    to no PR; a start inferred from saved reviews has no better bound than the run start either way."""
     starts = [tuple(r) for r in con.execute("""SELECT at,ticket_gid FROM metric_review_starts
                                                WHERE log=? AND at BETWEEN ? AND ? ORDER BY at""", (str(log), start, end))]
-    saves = con.execute("SELECT created_at,ticket_gid FROM reviews WHERE agent_log=? ORDER BY id", (str(log),)).fetchall()
+    if saved is None:
+        saves = con.execute("SELECT created_at,ticket_gid FROM reviews WHERE agent_log=? ORDER BY id", (str(log),)).fetchall()
+    else:
+        saves = saved[0].get(str(log), [])
     if not (starts or saves):
         # Older automations saved reviews in order. The saved second (inclusive) ends that PR's share.
-        saves = con.execute("""SELECT created_at,ticket_gid FROM reviews
-                               WHERE agent_log IS NULL AND source IS NULL AND NOT COALESCE(manual,0)
-                                 AND ticket_gid IS NOT NULL AND CAST(strftime('%s',created_at) AS INTEGER) BETWEEN ? AND ?
-                               ORDER BY strftime('%s',created_at),id""", (int(start), int(end))).fetchall()
+        if saved is None:
+            saves = con.execute(f"{LEGACY_SAVES} AND second BETWEEN ? AND ? ORDER BY second,id",
+                                (int(start), int(end))).fetchall()
+        else:
+            _, legacy, seconds = saved
+            saves = legacy[bisect.bisect_left(seconds, int(start)):bisect.bisect_right(seconds, int(end))]
     previous_save = start
     for save in saves:
         at = timestamp(save["created_at"])
@@ -131,13 +153,20 @@ def _review_windows(con, log, start, end):
     if not starts:
         return [], []
     starts.sort(key=lambda row: row[0])
-    starts[0] = (start, starts[0][1])
+    if charge_setup:
+        starts[0] = (start, starts[0][1])
     boundaries, owners = zip(*starts)
     return boundaries, owners
 
 
-def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owners=()):
-    """Read the session's transcripts. Return tokens, numeric tool counts and review token shares."""
+def _add(total, counts):
+    return tuple(a + b for a, b in zip(total or (0, 0, 0, 0), counts))
+
+
+def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owners=(), decode_zst=True):
+    """Read the session's transcripts. Return token counts (input, cache read, cache write, output), numeric tool
+    counts and review token shares (the same 4-tuples). decode_zst=False: the caller already found the decoder down,
+    so a compressed rollout raises DecoderUnavailable without another attempt (a plain one is still read)."""
     seen = set()
     patterns = [0, 0, 0]
     tokens = None
@@ -145,11 +174,10 @@ def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owne
 
     def on_call(at, counts):
         nonlocal tokens
-        used = sum(counts)
-        tokens = (tokens or 0) + used
+        tokens = _add(tokens, counts)
         if owners:
             owner = owners[max(0, bisect.bisect_right(boundaries, at) - 1)]
-            shares[owner] = (shares[owner] or 0) + used
+            shares[owner] = _add(shares[owner], counts)
 
     def on_tool(ident, name, args):
         if isinstance(ident, str):
@@ -175,9 +203,55 @@ def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owne
     tool = tool if isinstance(tool, str) else None
     readable = False
     if (adapter := reader(tool)) and (path := adapter.locate(meta, session, subagents=True)):
+        if path.suffix == ".zst" and not decode_zst:
+            raise codex.DecoderUnavailable(f"cannot decode {path}")
         usage = adapter.read(path, start, end, on_call=on_call, on_tool=on_tool, subagents=True)
         readable = usage is not None
     return tool, tokens, len(seen) if readable else None, patterns, shares
+
+
+def _total(counts):
+    return None if counts is None else sum(counts)
+
+
+def _split(counts):
+    return (None,) * 4 if counts is None else counts
+
+
+SPLIT = "input_tokens,cache_read_tokens,cache_write_tokens,output_tokens"
+
+
+def _save_split(con, log, gid, used):
+    """The review share's split lives in its own table: metric_review_tokens keeps its four columns, so the code
+    from before TOOTHPASTE-123 (INSERT ... VALUES(?,?,?,?)) still writes it after a rollback."""
+    if used is None:
+        con.execute("DELETE FROM metric_review_token_split WHERE log=? AND ticket_gid=?", (str(log), gid))
+    else:
+        con.execute(f"INSERT OR REPLACE INTO metric_review_token_split(log,ticket_gid,{SPLIT}) VALUES(?,?,?,?,?,?)",
+                    (str(log), gid, *used))
+
+
+def _save_shares(con, log, boundaries, owners, shares):
+    for gid, used in shares.items():
+        con.execute("INSERT OR REPLACE INTO metric_review_tokens(log,ticket_gid,started_at,tokens) VALUES(?,?,?,?)",
+                    (str(log), gid, boundaries[owners.index(gid)], _total(used)))
+        _save_split(con, log, gid, used)
+
+
+def _backfill_split(con, row, tokens, shares):
+    """Fill the split of a run measured before it, only where the re-read adds up to the earlier total. A re-read that
+    finds part of the transcripts (the parent file gone, a subagent file left) or a different review window must not
+    replace what was measured with less: the earlier totals are never changed here, and a run or review share whose
+    re-read total differs keeps its total without a split (split_unreadable = 1 on the run)."""
+    log = row["log"]
+    if tokens is None or sum(tokens) != row["tokens"]:
+        con.execute("UPDATE metric_agent_runs SET split_unreadable=1 WHERE log=?", (log,))
+        return
+    con.execute(f"UPDATE metric_agent_runs SET ({SPLIT})=(?,?,?,?) WHERE log=?", (*tokens, log))
+    earlier = dict(con.execute("SELECT ticket_gid,tokens FROM metric_review_tokens WHERE log=?", (log,)).fetchall())
+    for gid, used in shares.items():
+        if used is not None and gid in earlier and earlier[gid] == sum(used):
+            _save_split(con, log, gid, used)
 
 
 def _end(row, log, start):
@@ -203,8 +277,13 @@ def collect(con, batch=40, budget=8):
     # the budget, so it must not keep readable runs, or the other waiting runs, from their turn (TOOTHPASTE-117).
     waits = meta_get(con, DECODER_WAITS) or {}
     before = dict(waits)
-    rows = con.execute("SELECT * FROM metric_agent_runs WHERE finished_at IS NULL").fetchall()
-    rows.sort(key=lambda r: (r["log"] in waits, waits.get(r["log"], 0), -(r["started_at"] or 0)))
+    # TOOTHPASTE-123 backfill: executions measured before the token split (a total without input_tokens) are read
+    # again over the same window, after the executions that were never measured.
+    rows = con.execute("""SELECT * FROM metric_agent_runs WHERE finished_at IS NULL
+                            OR (finished_at>0 AND started_at IS NOT NULL AND tokens IS NOT NULL
+                                AND input_tokens IS NULL AND split_unreadable IS NULL)""").fetchall()
+    rows.sort(key=lambda r: (r["finished_at"] is not None, r["log"] in waits, waits.get(r["log"], 0),
+                             -(r["started_at"] or 0)))
     try:
         done = _collect_rows(con, rows, waits, batch, deadline)
     finally:
@@ -220,11 +299,26 @@ DECODER_WAITS = "codex_decoder_waits"
 
 def _collect_rows(con, rows, waits, batch, deadline):
     done = 0
+    decoder_down = False
     for row in rows:
         log = Path(row["log"])
         meta = _meta(log)
         start = _start(meta)
-        if start is None:
+        if row["finished_at"] is not None:
+            start, end = row["started_at"], row["finished_at"]
+            boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
+            try:
+                tokens, shares = measure(log, meta, start, end, boundaries, owners, not decoder_down)[1::3]
+            except codex.DecoderUnavailable:
+                # A compressed rollout and no working decoder now: read it on a later tick.
+                # Later compressed rollouts are skipped without another decode attempt; plain .jsonl ones still fill.
+                decoder_down = True
+                continue
+            except (OSError, ValueError, TypeError, OverflowError):
+                tokens, shares = None, {}
+            with con:
+                _backfill_split(con, row, tokens, shares)
+        elif start is None:
             if row["handle"] and runner.running(row["handle"]):
                 continue
             # Retain a coverage entry for the missing execution. It has no usable weekly timestamp.
@@ -238,6 +332,7 @@ def _collect_rows(con, rows, waits, batch, deadline):
                 # zstd is missing, cannot run or was killed: keep finished_at empty so a later tick reads the run
                 # again, after the others. It does not count toward the batch (TOOTHPASTE-117).
                 waits[row["log"]] = time.time()
+                decoder_down = True  # the split backfill below skips compressed rollouts this tick
                 if time.monotonic() >= deadline:
                     break
                 continue
@@ -246,11 +341,10 @@ def _collect_rows(con, rows, waits, batch, deadline):
                 tool, tokens, calls, patterns, shares = None, None, None, (0, 0, 0), dict.fromkeys(owners)
             with con:
                 con.execute("""UPDATE metric_agent_runs SET started_at=?,finished_at=?,tool=?,tokens=?,tool_calls=?,
-                               help_calls=?,dev_calls=?,wait_calls=? WHERE log=?""",
-                            (start, end, tool, tokens, calls, *patterns, str(log)))
-                for gid, used in shares.items():
-                    con.execute("INSERT OR REPLACE INTO metric_review_tokens VALUES(?,?,?,?)",
-                                (str(log), gid, boundaries[owners.index(gid)], used))
+                               help_calls=?,dev_calls=?,wait_calls=?,input_tokens=?,cache_read_tokens=?,
+                               cache_write_tokens=?,output_tokens=? WHERE log=?""",
+                            (start, end, tool, _total(tokens), calls, *patterns, *_split(tokens), str(log)))
+                _save_shares(con, log, boundaries, owners, shares)
         else:
             continue
         done += 1

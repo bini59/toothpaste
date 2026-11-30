@@ -3,16 +3,20 @@ import { getJson, postJson } from "../api";
 import { Select } from "../components/Select";
 import { Button, Card, Input, cn } from "../ui";
 import { ChatCompactions } from "./ChatCompactions";
+import { CiCd } from "./metrics/CiCd";
 import { MetricChart } from "./metrics/MetricChart";
 import { MetricsDialog, MetricsStatus, MetricsTable } from "./metrics/MetricsTable";
 import { Method } from "./metrics/Method";
-import { chartsFor, comparisonRowsFor, counts, dateRange, day, display, integer, isPartial, markerDate, production, sample,
-  seriesFor, views, type Chart, type Marker, type Period, type Report, type Series, type View } from "./metrics/weeklyData";
+import { cacheRead, chartsFor, comparisonRowsFor, counts, dateRange, day, display, integer, isPartial, markerDate,
+  overviewChartsFor, partialSplit, production, sample, seriesFor, spreadLine, stats, tokenSplit, views, type Chart, type Marker, type Period,
+  type Report, type Series, type View,
+} from "./metrics/weeklyData";
 
 const sections = [
   { key: "overview", label: "개요" },
   { key: "weekly", label: "주간 추이" },
   { key: "comparison", label: "시점 비교" },
+  { key: "ci-cd", label: "CI / CD" },
   { key: "chat-compactions", label: "채팅 압축" },
 ] as const;
 type Section = (typeof sections)[number]["key"];
@@ -23,7 +27,7 @@ export function Metrics({ sub }: { sub: string }) {
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
       <h1 className="shrink-0 text-xl font-bold text-text-main sm:text-2xl">지표</h1>
-      <nav aria-label="지표 탭" className="grid shrink-0 grid-cols-4 border-b border-border sm:flex sm:gap-2">
+      <nav aria-label="지표 탭" className="grid shrink-0 grid-cols-5 border-b border-border sm:flex sm:gap-2">
         {sections.map(({ key, label }) => (
           <a key={key} href={key === "overview" ? "#metrics" : `#metrics/${key}`}
             aria-current={key === section ? "page" : undefined}
@@ -45,10 +49,13 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
   const [reportError, setReportError] = useState("");
   const [reload, setReload] = useState(0);
   const [overviewIndex, setOverviewIndex] = useState(0);
+  // The statistic shown in each active-time overview chart of the comparison (index into its choices, 0 = 평균).
+  const [overviewStats, setOverviewStats] = useState<Record<string, number>>({});
   const [chartIndex, setChartIndex] = useState(0);
   const [view, setView] = useState<View>("all");
   const charts = useMemo(() => chartsFor(view), [view]);
   const chart = charts[Math.min(chartIndex, charts.length - 1)];
+  const overviewCharts = useMemo(() => overviewChartsFor(view), [view]);
   const [selected, setSelected] = useState<number | null>(null);
   const [days, setDays] = useState("14");
   const [appliedDays, setAppliedDays] = useState(14);
@@ -159,7 +166,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           <div className="grid shrink-0 gap-3 sm:grid-cols-2">
             {production.map((base, i) => (
               <Card key={base.key} className={cn("min-w-0 p-3 sm:block sm:p-4", overviewIndex !== i && "hidden")}>
-                <h2 className="text-sm font-semibold text-text-muted">{base.label}</h2>
+                <h2 className="text-sm font-semibold text-text-muted">{base.label}{base.spread && " · 평균"}</h2>
                 <div className="flex flex-wrap gap-x-6">
                   {seriesFor(base, view).map((s) => <OverviewValue key={s.key} period={report.period} series={s} named={view === "compare"} />)}
                 </div>
@@ -170,12 +177,26 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           {(!report.initialized || report.pending > 0) && <p className="shrink-0 text-xs text-text-muted">
             {report.initialized ? `실행 중 또는 집계 대기 ${integer.format(report.pending)}개` : "첫 tick에서 이전 실행의 사용량 집계를 시작해요."}
           </p>}
-          <div className="grid min-h-[218px] min-w-0 flex-1 gap-3 sm:grid-cols-2">
-            {charts.slice(0, production.length).map((chart, i) => (
-              <div key={`${view}:${chart.title}`} className={cn("min-h-0 min-w-0 flex-col sm:flex", overviewIndex === i ? "flex" : "hidden")}>
-                <WeeklyChart chart={chart} report={report} selected={selected} onMarkerSelect={chooseMarker} />
-              </div>
-            ))}
+          {/* Rows grow to their content (title, plot, week select, multi-line legend) so a legend never spills over. */}
+          <div className="grid min-h-[218px] min-w-0 flex-1 auto-rows-[minmax(min-content,1fr)] gap-3 sm:grid-cols-2">
+            {overviewCharts.map((choices, i) => {
+              const metric = production[i].key;
+              const stat = Math.min(overviewStats[metric] ?? 0, choices.length - 1);
+              const chart = choices[stat];
+              return (
+                <div key={`${view}:${metric}`} className={cn("min-h-[218px] min-w-0 flex-col gap-2 sm:flex", overviewIndex === i ? "flex" : "hidden")}>
+                  {choices.length > 1 && (
+                    <div className="flex shrink-0 flex-wrap gap-1" role="group" aria-label={`${production[i].label} 통계`}>
+                      {stats.map(([key, label], j) => (
+                        <Button key={key} size="sm" variant={stat === j ? "primary" : "secondary"} aria-pressed={stat === j}
+                          onClick={() => setOverviewStats((prev) => ({ ...prev, [metric]: j }))}>{label}</Button>
+                      ))}
+                    </div>
+                  )}
+                  <WeeklyChart key={chart.title} chart={chart} report={report} selected={selected} onMarkerSelect={chooseMarker} />
+                </div>
+              );
+            })}
           </div>
         </>
       )}
@@ -200,6 +221,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           </div>
         </>
       )}
+      {report && section === "ci-cd" && <CiCd report={report} view={view} />}
       {report && section === "comparison" && (
         <>
           <form className="flex shrink-0 flex-wrap items-end gap-x-2 gap-y-1" onSubmit={(event) => {
@@ -270,7 +292,14 @@ function WeeklyChart({ chart, report, selected, onMarkerSelect }: {
     tick: day(week.start),
     label: `${dateRange(week.start, week.end)}${isPartial(week) ? " · 관측 중" : ""}`,
     values: chart.series.map((s) => week.values[s.key].value),
-    notes: chart.series.map((s) => sample(week, s)),
+    notes: chart.series.map((s, i) => {
+      if (!chart.stacked) return sample(week, s);
+      // Each part's share of the stacked total in that week; the sample, the same tickets for both parts, goes below once.
+      const values = chart.series.map((part) => week.values[part.key].value ?? 0);
+      const total = values.reduce((sum, v) => sum + v, 0);
+      return total ? display(values[i] / total, "percent") : "";
+    }),
+    footnote: chart.stacked ? sample(week, chart.series[0]) : undefined,
   })), [weeks, chart]);
   const markerLines = useMemo(() => markers.map((m) => ({
     id: m.id, at: Date.parse(m.at), label: m.label, date: day(m.at), details: markerLabel(m),
@@ -280,7 +309,7 @@ function WeeklyChart({ chart, report, selected, onMarkerSelect }: {
   })), [chart]);
   const axis = useMemo(() => (value: number) => display(value, unit, true), [unit]);
   return <MetricChart title={chart.title} start={start} end={end} points={points} series={series}
-    axis={axis} percent={unit === "percent"} integerTicks={unit === "count"} markers={markerLines}
+    axis={axis} percent={unit === "percent"} integerTicks={unit === "count"} stacked={chart.stacked} markers={markerLines}
     selectedMarker={selected} onMarkerSelect={onMarkerSelect} periodLabel="주간 값" />;
 }
 
@@ -292,9 +321,16 @@ function OverviewValue({ period, series, named }: { period: Period; series: Seri
       <p className="text-2xl font-bold tabular-nums text-text-main">{display(period.values[series.key].value, series.unit)}
         {series.unit === "tokens" && <span className="ml-1 text-xs font-medium text-text-muted">토큰</span>}
       </p>
+      {series.spread && <p className="mt-1 text-xs tabular-nums text-text-main">{spreadLine(period, series)}</p>}
+      {series.unit === "tokens" && <p className="mt-1 text-xs text-text-muted">
+        {cacheRead.label.replace("프로덕션 티켓당 ", "")} {display(
+          period.values[series.tool ? `${cacheRead.key}_${series.tool}` : cacheRead.key].value, cacheRead.unit)} (따로 집계)
+      </p>}
       <p className="mt-1 text-xs text-text-muted">{sample(period, series)}
         {series.unit === "tokens" && scope.linked_runs > 0 && ` · 사용량 기록 ${scope.token_runs}/${scope.linked_runs}개`}
       </p>
+      {(series.metric ?? series.key) === "tokens_per_ticket" && tokenSplit(period, series.tool) &&
+        <p className="mt-1 text-xs text-text-muted">{tokenSplit(period, series.tool)}</p>}
     </div>
   );
 }
@@ -303,6 +339,8 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
   const comparisonRows = useMemo(() => comparisonRowsFor(view), [view]);
   const [detail, setDetail] = useState<(typeof comparisonRows)[number] | null>(null);
   const periods = [{ label: "이전", period: before }, { label: "이후", period: after }];
+  const partial = comparisonRows.some((row) => row.series.some((series) =>
+    periods.some(({ period }) => partialSplit(period, series))));
   return (
     <>
       <div className="grid shrink-0 grid-cols-2 gap-2 text-xs text-text-muted">
@@ -313,7 +351,8 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
           </Card>
         ))}
         <p className="col-span-2">표본 10개 미만인 비율·평균·중앙값은 흐리게 표시해요.
-          {!complete && " 관측한 만큼 양쪽을 비교해요."}</p>
+          {!complete && " 관측한 만큼 양쪽을 비교해요."}
+          {partial && " 값 옆 *는 부분 집계예요(단계별 사용량이 없는 티켓은 빠짐)."}</p>
       </div>
       <MetricsTable label="시점 비교 지표" rows={comparisonRows} rowKey={({ key }) => key} columns={[
         { label: "지표", className: "w-2/5 px-2 sm:px-3" },
@@ -323,16 +362,16 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
       ]} renderRow={(row) => (
         <>
           <th scope="row" className="px-2 font-medium sm:px-3">
-            {row.series.length === 1 && !row.scope ? <span className="block truncate" title={row.label}>{row.label}</span>
-              : row.scope ? <span className="flex min-w-0 items-center gap-1" title={row.label}>
-                <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-4 sm:text-sm sm:leading-5">{row.name}</span>
-                <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">{row.scope}</span>
-              </span>
-              : <span className="flex min-w-0 items-center gap-1">
-                <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-4 sm:text-sm sm:leading-5" title={row.label}>{row.label}</span>
-                <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">
-                  {row.series.map((series) => <span key={series.key} className="block">{series.label}</span>)}
+            {row.series.length === 1 && !row.scope && !row.detail ? <span className="line-clamp-2" title={row.label}>{row.short}</span>
+              : <span className="flex min-w-0 items-center gap-1" title={row.label}>
+                <span className="min-w-0 flex-1">
+                  <span className="line-clamp-2 text-xs leading-4 sm:text-sm sm:leading-5">{row.short}</span>
+                  {row.detail && <span className="block truncate text-xs leading-4 font-semibold">{row.detail}</span>}
                 </span>
+                {row.scope && <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">{row.scope}</span>}
+                {row.series.length > 1 && <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">
+                  {row.series.map((series) => <span key={series.key} className="block">{series.label}</span>)}
+                </span>}
               </span>}
           </th>
           {periods.map(({ label, period }) => <td key={label} className="px-1 sm:px-2">
@@ -368,22 +407,46 @@ function ToolValue({ period, series }: { period: Period; series: Series }) {
     <p className={cn("text-xs leading-4 whitespace-nowrap tabular-nums", low ? "text-text-muted" : "font-semibold text-text-main")}
       title={`${series.label} ${sample(period, series)}`}>
       <span className="sr-only">{series.label} </span>{display(value, series.unit, series.unit === "tokens")}
+      {partialSplit(period, series) && <PartialMark />}
     </p>
   );
+}
+
+/** Visible on every screen size (the sample line under a value is hidden on phones and the comparison cells only
+ * carry it in `title`), so a 실행/검증 value over part of the tickets never reads as the whole period. A one-character
+ * footnote mark (explained above the table) instead of a word, so it fits next to the value in a 320px cell without
+ * cutting the number or running under the 상세 button. */
+function PartialMark() {
+  return <span className="shrink-0 font-normal text-text-muted" title="부분 집계: 단계별 사용량이 없는 티켓은 빠짐">
+    <span aria-hidden="true">*</span><span className="sr-only"> 부분 집계</span>
+  </span>;
 }
 
 function PeriodValue({ period, series, expanded }: { period: Period; series: Series; expanded?: boolean }) {
   const { value, n } = period.values[series.key];
   const count = sample(period, series);
-  const low = series.unit !== "count" && n < 10;
+  // Sums (work_tokens, review_tokens) are not estimates, so a small sample does not dim them.
+  const low = series.unit !== "count" && !(series.metric ?? series.key).endsWith("_tokens") && n < 10;
+  const text = <>{display(value, series.unit)}{series.unit === "tokens" && value !== null && " 토큰"}</>;
+  const tone = low ? "text-text-muted" : "font-semibold text-text-main";
   return (
     <>
-      <p className={cn("tabular-nums", expanded ? "[overflow-wrap:anywhere]" : "truncate", low ? "text-text-muted" : "font-semibold text-text-main")}>
-        {display(value, series.unit)}{series.unit === "tokens" && value !== null && " 토큰"}
-      </p>
+      {expanded ? <p className={cn("tabular-nums [overflow-wrap:anywhere]", tone)}>{text}</p>
+        // Phones get the compact token number (as in the Codex · Claude cells), and the mark wraps under a value that
+        // fills the cell instead of shrinking it, so neither the number nor the mark is cut.
+        : <p className={cn("flex min-w-0 flex-wrap items-baseline tabular-nums", tone)}
+          title={series.unit === "tokens" && value !== null ? `${display(value, series.unit)} 토큰` : undefined}>
+          {series.unit === "tokens" && value !== null
+            ? <><span className="min-w-0 truncate sm:hidden">{display(value, series.unit, true)}</span>
+              <span className="hidden min-w-0 truncate sm:inline">{text}</span></>
+            : <span className="min-w-0 truncate">{text}</span>}
+          {partialSplit(period, series) && <PartialMark />}
+        </p>}
       {count && <p className={cn("text-xs text-text-muted", !expanded && "hidden truncate sm:block")}>{count}</p>}
       {expanded && series.unit === "tokens" && counts(period, series).linked_runs > 0 &&
         <p className="text-xs text-text-muted">사용량 기록 {counts(period, series).token_runs}/{counts(period, series).linked_runs}개</p>}
+      {expanded && (series.metric ?? series.key) === "tokens_per_ticket" && tokenSplit(period, series.tool) &&
+        <p className="text-xs text-text-muted">{tokenSplit(period, series.tool)}</p>}
     </>
   );
 }
