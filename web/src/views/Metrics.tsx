@@ -7,7 +7,7 @@ import { MetricChart } from "./metrics/MetricChart";
 import { MetricsDialog, MetricsStatus, MetricsTable } from "./metrics/MetricsTable";
 import { Method } from "./metrics/Method";
 import { cacheRead, chartsFor, comparisonRowsFor, counts, dateRange, day, display, integer, isPartial, markerDate,
-  overviewChartsFor, production, sample, seriesFor, spreadLine, views, type Chart, type Marker, type Period, type Report, type Series,
+  overviewChartsFor, production, sample, seriesFor, spreadLine, stats, views, type Chart, type Marker, type Period, type Report, type Series,
   type View,
 } from "./metrics/weeklyData";
 
@@ -47,6 +47,8 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
   const [reportError, setReportError] = useState("");
   const [reload, setReload] = useState(0);
   const [overviewIndex, setOverviewIndex] = useState(0);
+  // The statistic shown in each active-time overview chart of the comparison (index into its choices, 0 = 평균).
+  const [overviewStats, setOverviewStats] = useState<Record<string, number>>({});
   const [chartIndex, setChartIndex] = useState(0);
   const [view, setView] = useState<View>("all");
   const charts = useMemo(() => chartsFor(view), [view]);
@@ -175,11 +177,24 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           </p>}
           {/* Rows grow to their content (title, plot, week select, multi-line legend) so a legend never spills over. */}
           <div className="grid min-h-[218px] min-w-0 flex-1 auto-rows-[minmax(min-content,1fr)] gap-3 sm:grid-cols-2">
-            {overviewCharts.map((chart, i) => (
-              <div key={`${view}:${chart.title}`} className={cn("min-h-[218px] min-w-0 flex-col sm:flex", overviewIndex === i ? "flex" : "hidden")}>
-                <WeeklyChart chart={chart} report={report} selected={selected} onMarkerSelect={chooseMarker} />
-              </div>
-            ))}
+            {overviewCharts.map((choices, i) => {
+              const metric = production[i].key;
+              const stat = Math.min(overviewStats[metric] ?? 0, choices.length - 1);
+              const chart = choices[stat];
+              return (
+                <div key={`${view}:${metric}`} className={cn("min-h-[218px] min-w-0 flex-col gap-2 sm:flex", overviewIndex === i ? "flex" : "hidden")}>
+                  {choices.length > 1 && (
+                    <div className="flex shrink-0 flex-wrap gap-1" role="group" aria-label={`${production[i].label} 통계`}>
+                      {stats.map(([key, label], j) => (
+                        <Button key={key} size="sm" variant={stat === j ? "primary" : "secondary"} aria-pressed={stat === j}
+                          onClick={() => setOverviewStats((prev) => ({ ...prev, [metric]: j }))}>{label}</Button>
+                      ))}
+                    </div>
+                  )}
+                  <WeeklyChart key={chart.title} chart={chart} report={report} selected={selected} onMarkerSelect={chooseMarker} />
+                </div>
+              );
+            })}
           </div>
         </>
       )}

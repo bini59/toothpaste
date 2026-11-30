@@ -98,10 +98,11 @@ export function chartsFor(view: View): Chart[] {
   }));
 }
 
-/** The overview chart of each production metric; a split comparison keeps the first (평균 for active time). */
-export function overviewChartsFor(view: View): Chart[] {
+/** The overview charts of each production metric: one chart, or in the comparison the Codex · Claude chart of every
+ * statistic of an active-time metric (평균, p50, p75, p99, in that order), which the overview lets the owner switch between. */
+export function overviewChartsFor(view: View): Chart[][] {
   const all = chartsFor(view);
-  return production.map((base) => all.find((chart) => chart.title === base.label || chart.title.startsWith(`${base.label} · `))!);
+  return production.map((base) => all.filter((chart) => chart.title === base.label || chart.title.startsWith(`${base.label} · `)));
 }
 
 /** The p50 · p75 · p99 line under an active-time mean, for the series' tool. */

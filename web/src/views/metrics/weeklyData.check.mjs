@@ -28,9 +28,15 @@ assert.deepEqual(byTitle(compare, "티켓당 실질 작업 시간 · p99").serie
 assert.deepEqual(byTitle(chartsFor("codex"), "리뷰 한 번 시간").series.map((s) => s.key),
   ["review_minutes_run_mean_codex", "review_minutes_run_p50_codex", "review_minutes_run_p75_codex", "review_minutes_run_p99_codex"]);
 for (const view of ["all", "codex", "claude", "compare"]) assert.equal(overviewChartsFor(view).length, production.length);
-assert.deepEqual(overviewChartsFor("compare").map((chart) => chart.title),
-  ["무개입 프로덕션 도달률", "프로덕션 티켓당 토큰 (캐시 제외)", "티켓당 실질 작업 시간 · 평균", "티켓당 실질 리뷰 시간 · 평균",
-    "작업 실행 한 번 시간 · 평균", "리뷰 한 번 시간 · 평균"]);
+for (const view of ["all", "codex", "claude"]) assert.ok(overviewChartsFor(view).every((choices) => choices.length === 1));
+// The overview comparison offers every statistic of an active-time metric as a Codex · Claude chart.
+assert.deepEqual(overviewChartsFor("compare").map((choices) => choices.map((chart) => chart.title)), [
+  ["무개입 프로덕션 도달률"], ["프로덕션 티켓당 토큰 (캐시 제외)"],
+  ...["티켓당 실질 작업 시간", "티켓당 실질 리뷰 시간", "작업 실행 한 번 시간", "리뷰 한 번 시간"]
+    .map((title) => ["평균", "p50", "p75", "p99"].map((stat) => `${title} · ${stat}`)),
+]);
+assert.deepEqual(overviewChartsFor("compare")[5][3].series.map((s) => [s.key, s.label]),
+  [["review_minutes_run_p99_codex", "Codex"], ["review_minutes_run_p99_claude", "Claude"]]);
 const runRow = comparisonRowsFor("compare").find((row) => row.key === "work_minutes_run_p75");
 assert.deepEqual([runRow.label, runRow.name, runRow.detail], ["작업 실행 한 번 시간 · p75", "작업 실행 한 번 시간", "p75"]);
 assert.equal(comparisonRowsFor("all").find((row) => row.key === "first_review_approval").detail, null);
