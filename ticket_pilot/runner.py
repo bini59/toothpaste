@@ -209,16 +209,29 @@ AUTOMATION_ROLES = {"dispatch": "check", "review": "review", "diff": "check", "c
 
 
 def resolve(conf: dict | None, role: str = "work") -> dict:
-    """Agent settings {tool, model, effort, ultracode}: a repo's agent settings (repo.<name>.agent, ticket work only)
+    """Agent settings {tool, model, effort, ultracode}: repo settings (repo.<name>.agent, ticket work and project chat)
     > the role card (global agents.<role>: work | review | check) > the global agent tool. The first non-empty one
     gives model/effort/ultracode as a whole; an empty tool there falls back to the role card's tool, then the global
     agent (the 설정 page offers the models of that tool). Empty model/effort = the CLI's own config."""
-    st = settings()
+    return resolve_with_sources(conf, role, settings())[0]
+
+
+def resolve_with_sources(conf: dict | None, role: str, st: dict) -> tuple[dict, dict]:
+    """Resolve an explicit settings snapshot and identify the origin of each launch setting."""
     card = (st.get("agents") or {}).get(role) or {}
-    conf = conf if conf and any(conf.values()) else card
-    tool = conf.get("tool") or card.get("tool") or st["agent"]
-    return {"tool": tool, "model": conf.get("model") or None, "effort": conf.get("effort") or None,
-            "ultracode": bool(conf.get("ultracode")) and tool == "claude"}
+    source = "repo" if conf and any(conf.values()) else "role"
+    if source == "role":
+        conf = card
+    if tool := conf.get("tool"):
+        tool_source = source
+    elif tool := card.get("tool"):
+        tool_source = "role"
+    else:
+        tool, tool_source = st["agent"], "global"
+    values = {"tool": tool, "model": conf.get("model") or None, "effort": conf.get("effort") or None,
+              "ultracode": bool(conf.get("ultracode")) and tool == "claude"}
+    sources = {key: source if values[key] else "cli" for key in ("model", "effort", "ultracode")}
+    return values, {"tool": tool_source, **sources}
 
 
 def describe(conf: dict | None, role: str = "work") -> str:
