@@ -82,8 +82,8 @@ READ_ONLY = ("dashboard_port", "asana_keychain_service")
 # auto_setup: false turns off the automatic worktree prep (.env copy + pnpm/yarn/npm install) for this repo
 # dev: {cmd, port} for the 마일스톤 page's dev server (devserver.py); empty = package.json script / framework default
 # depends_on: repos whose production may need this repo's staging change first (diffs.diff_queue -> the diff reviewer)
-REPO_INFO = ("path", "github", "orca_repo_id", "description", "setup", "worktree_base", "agent", "auto_setup", "dev",
-             "depends_on")
+REPO_INFO = ("path", "github", "orca_repo_id", "description", "setup", "worktree_base", "agent", "agent_instructions",
+             "auto_setup", "dev", "depends_on")
 REPO_KEYS = ("checks", "ci", "review", "deploy", "links")
 DEPLOY_KEYS = {"modes", "merge", "train", "staging", "prod", "via", "version", "pr_into_staging", "preview_label",
                "retarget_since", "_note", "_comment"}
@@ -285,6 +285,40 @@ def _text(v):
     return isinstance(v, str) and v.strip() != ""
 
 
+def _agent_conf_errors(path, ag, inherit, *, models=None) -> list[str]:
+    """Validate one repo or role agent card against its effective tool."""
+    if ag is None or ag == {}:
+        return []
+    if not isinstance(ag, dict):
+        return [f"{path}: {{tool, model, effort, ultracode}} 객체여야 해요"]
+
+    err = []
+
+    def need(ok, key, msg):
+        if not ok:
+            err.append(f"{key}: {msg}")
+
+    tool = ag.get("tool") or inherit
+    model = ag.get("model")
+    extra = set(ag) - AGENT_KEYS
+    need(not extra, path, f"알 수 없는 키 {', '.join(sorted(extra))}")
+    need(ag.get("tool") in (None, *AGENTS), f"{path}.tool", f"{', '.join(AGENTS)} 중 하나여야 해요")
+    need(model is None or (isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9._:/\[\]-]+", model) is not None),
+         f"{path}.model", "모델 이름은 영문, 숫자, . _ : / - [ ] 만 써요")
+    levels = ()
+    known = None
+    if tool in AGENTS:
+        catalog = agent_models() if models is None else models
+        known = next((m for m in catalog.get(tool, []) if m["id"] == model), None)
+        pinned = antigravity.pinned_effort(model) if tool == "agy" else None
+        levels = (pinned,) if pinned else (known or {}).get("efforts") or AGENT_EFFORTS[tool]
+    need(ag.get("effort") is None or ag["effort"] in levels, f"{path}.effort",
+         f"{tool}{' ' + model if known else ''}: {', '.join(levels)} 중 하나여야 해요")
+    need(ag.get("ultracode") in (None, True, False), f"{path}.ultracode", "true/false여야 해요")
+    need(not ag.get("ultracode") or tool == "claude", f"{path}.ultracode", "claude에서만 켤 수 있어요")
+    return err
+
+
 def validate(doc: dict, old: dict | None = None, *, con=None) -> list[str]:
     """Problems with doc (empty = valid). Paths are checked on disk only where they are new or changed."""
     err: list[str] = []
@@ -297,31 +331,13 @@ def validate(doc: dict, old: dict | None = None, *, con=None) -> list[str]:
 
     need(_int(st.get("max_active_runs"), 1, 10), "global.max_active_runs", "1~10 사이 정수여야 해요")
     need(st.get("agent") in AGENTS, "global.agent", f"{', '.join(AGENTS)} 중 하나여야 해요")
-
-    def agent_conf(path, ag, inherit):
-        """{tool, model, effort, ultracode} of a repo (repo.<name>.agent) or a role card (global.agents.<role>)."""
-        if ag is not None and not isinstance(ag, dict):
-            err.append(f"{path}: {{tool, model, effort, ultracode}} 객체여야 해요")
-        elif ag:
-            tool = ag.get("tool") or inherit
-            need(not set(ag) - AGENT_KEYS, path, f"알 수 없는 키 {', '.join(sorted(set(ag) - AGENT_KEYS))}")
-            need(ag.get("tool") in (None, *AGENTS), f"{path}.tool", f"{', '.join(AGENTS)} 중 하나여야 해요")
-            need(ag.get("model") is None or (isinstance(ag["model"], str)
-                                             and re.fullmatch(r"[A-Za-z0-9._:/\[\]-]+", ag["model"]) is not None),
-                 f"{path}.model", "모델 이름은 영문, 숫자, . _ : / - [ ] 만 써요")
-            known = next((m for m in agent_models().get(tool, []) if m["id"] == ag.get("model")), None)
-            pinned = antigravity.pinned_effort(ag.get("model")) if tool == "agy" else None
-            levels = (pinned,) if pinned else (known or {}).get("efforts") or AGENT_EFFORTS.get(tool, ())
-            need(ag.get("effort") is None or ag["effort"] in levels, f"{path}.effort",
-                 f"{tool}{' ' + ag['model'] if known else ''}: {', '.join(levels)} 중 하나여야 해요")
-            need(ag.get("ultracode") in (None, True, False), f"{path}.ultracode", "true/false여야 해요")
-            need(not ag.get("ultracode") or tool == "claude", f"{path}.ultracode", "claude에서만 켤 수 있어요")
+    need(isinstance(st.get("agent_instructions"), str), "global.agent_instructions", "문자열이어야 해요")
 
     ags = st.get("agents")
     if isinstance(ags, dict):
         need(not set(ags) - set(AGENT_ROLES), "global.agents", f"{', '.join(AGENT_ROLES)} 만 써요")
         for role in AGENT_ROLES:
-            agent_conf(f"global.agents.{role}", ags.get(role), st.get("agent"))
+            err.extend(_agent_conf_errors(f"global.agents.{role}", ags.get(role), st.get("agent")))
     else:
         err.append("global.agents: {work, review, check} 객체여야 해요")
         ags = {}
@@ -408,7 +424,7 @@ def validate(doc: dict, old: dict | None = None, *, con=None) -> list[str]:
             changed = (oldrepos.get(name) or {}).get("path") != e["path"]
             if changed and not Path(os.path.expanduser(e["path"])).is_dir():
                 err.append(f"{p}.path: 폴더가 없어요 ({e['path']})")
-        for k in ("orca_repo_id", "setup", "worktree_base"):
+        for k in ("orca_repo_id", "setup", "worktree_base", "agent_instructions"):
             need(e.get(k) is None or isinstance(e[k], str), f"{p}.{k}", "문자열이어야 해요")
         need(e.get("auto_setup") in (None, True, False), f"{p}.auto_setup", "true/false여야 해요")
         dv = e.get("dev")
@@ -419,7 +435,7 @@ def validate(doc: dict, old: dict | None = None, *, con=None) -> list[str]:
             need(dv.get("cmd") is None or isinstance(dv["cmd"], str), f"{p}.dev.cmd", "문자열이어야 해요")
             need(dv.get("port") is None or (isinstance(dv["port"], int) and not isinstance(dv["port"], bool)
                                             and 1024 <= dv["port"] <= 65535), f"{p}.dev.port", "1024-65535 사이 숫자여야 해요")
-        agent_conf(f"{p}.agent", e.get("agent"), work_tool)
+        err.extend(_agent_conf_errors(f"{p}.agent", e.get("agent"), work_tool))
         need(e.get("github") is None or (isinstance(e["github"], str) and re.fullmatch(r"[\w.-]+/[\w.-]+", e["github"])),
              f"{p}.github", "owner/name 형식이어야 해요")
         need(e.get("description") is None or isinstance(e["description"], str), f"{p}.description", "문자열이어야 해요")
@@ -889,6 +905,40 @@ def trial_log(rid: int, name: str | None = None) -> str | None:
 
 
 # ---------------------------------------------------------------- dashboard payload
+
+def preview_agents(body) -> dict:
+    """Resolve just the agent settings in a dashboard draft, without saving it or invoking a CLI."""
+    from .runner import resolve_with_sources
+
+    if not isinstance(body, dict) or body.get("agent") not in AGENTS:
+        raise ConfigError(["기본 도구를 확인하세요"])
+    cards, repo = body.get("agents"), body.get("repo_agent")
+    if not isinstance(cards, dict) or not cards.keys() <= set(AGENT_ROLES):
+        raise ConfigError(["전역 역할 카드를 확인하세요"])
+
+    st = {"agent": body["agent"], "agents": cards}
+    # GET /api/config loads the catalog for the editor. Use that cache so typing never launches a CLI.
+    models = {"codex": _models_cache["codex"]}
+    errors = []
+    for role, card in cards.items():
+        errors.extend(_agent_conf_errors(f"global.agents.{role}", card, st["agent"], models=models))
+    if errors:
+        raise ConfigError(errors)
+    work_tool = resolve_with_sources(None, "work", st)[0]["tool"]
+    errors = _agent_conf_errors("repo.agent", repo, work_tool, models=models)
+    if errors:
+        raise ConfigError(errors)
+
+    roles = ("work",) if "repo_agent" in body else AGENT_ROLES
+    result = {}
+    for role in roles:
+        values, sources = resolve_with_sources(repo, role, st)
+        if values["tool"] == "agy" and not values["effort"]:
+            if pinned := antigravity.pinned_effort(values["model"]):
+                values["effort"], sources["effort"] = pinned, "model"
+        result[role] = {"values": values, "sources": sources}
+    return result
+
 
 def api_state() -> dict:
     with _db() as con:

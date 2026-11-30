@@ -53,6 +53,7 @@ DEFAULT_SETTINGS = {
     "agent": "codex",
     # per-role agent cards (TP-168): {work|review|check: {tool, model, effort, ultracode}}; empty = "agent" above
     "agents": {},
+    "agent_instructions": "",  # extra prompt guidance for tp agents, in addition to each CLI's native files
     # local runner (runner.py): new ticket worktrees go to <worktree_root>/<repo>/<ticket>, on <branch_prefix><ticket>
     "worktree_root": "~/tp-work/worktrees",
     "branch_prefix": "tp/",

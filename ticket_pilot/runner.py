@@ -209,16 +209,29 @@ AUTOMATION_ROLES = {"dispatch": "check", "review": "review", "diff": "check", "c
 
 
 def resolve(conf: dict | None, role: str = "work") -> dict:
-    """Agent settings {tool, model, effort, ultracode}: a repo's agent settings (repo.<name>.agent, ticket work only)
+    """Agent settings {tool, model, effort, ultracode}: repo settings (repo.<name>.agent, ticket work and project chat)
     > the role card (global agents.<role>: work | review | check) > the global agent tool. The first non-empty one
     gives model/effort/ultracode as a whole; an empty tool there falls back to the role card's tool, then the global
     agent (the 설정 page offers the models of that tool). Empty model/effort = the CLI's own config."""
-    st = settings()
+    return resolve_with_sources(conf, role, settings())[0]
+
+
+def resolve_with_sources(conf: dict | None, role: str, st: dict) -> tuple[dict, dict]:
+    """Resolve an explicit settings snapshot and identify the origin of each launch setting."""
     card = (st.get("agents") or {}).get(role) or {}
-    conf = conf if conf and any(conf.values()) else card
-    tool = conf.get("tool") or card.get("tool") or st["agent"]
-    return {"tool": tool, "model": conf.get("model") or None, "effort": conf.get("effort") or None,
-            "ultracode": bool(conf.get("ultracode")) and tool == "claude"}
+    source = "repo" if conf and any(conf.values()) else "role"
+    if source == "role":
+        conf = card
+    if tool := conf.get("tool"):
+        tool_source = source
+    elif tool := card.get("tool"):
+        tool_source = "role"
+    else:
+        tool, tool_source = st["agent"], "global"
+    values = {"tool": tool, "model": conf.get("model") or None, "effort": conf.get("effort") or None,
+              "ultracode": bool(conf.get("ultracode")) and tool == "claude"}
+    sources = {key: source if values[key] else "cli" for key in ("model", "effort", "ultracode")}
+    return values, {"tool": tool_source, **sources}
 
 
 def describe(conf: dict | None, role: str = "work") -> str:
@@ -283,7 +296,8 @@ def command(a: dict, log: Path) -> list[str]:
 def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path: str | None = None,
            agent: dict | None = None, resume: str | None = None, split_stderr: bool = False,
            images: list[str] | None = None, add_dirs: list[str] | None = None, role: str = "work",
-           compact: bool = False, chat_turn: tuple[str, int] | None = None, capture_final: bool = False) -> str:
+           compact: bool = False, chat_turn: tuple[str, int] | None = None, capture_final: bool = False,
+           repo: str | None = None) -> str:
     """Start the agent (agent = a repo's agent settings, see resolve()) in cwd with the prompt on stdin, detached;
     returns the handle "<pid> <log>". setup (a repo's worktree setup script) runs first in the same wrapper; its
     failure is logged, the agent still runs. resume = a session id of the same tool to continue. split_stderr
@@ -291,7 +305,8 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     images = image files codex gets with --image (claude reads them itself from the paths in the prompt).
     role = whose agent card applies when the repo sets none (resolve()). compact = Claude /compact of the
     resumed history, with a PostCompact hook and session persistence disabled. capture_final keeps a ticket's Claude
-    stdout separately from setup output and stderr, matching the final-answer files of Codex and Antigravity."""
+    stdout separately from setup output and stderr, matching the final-answer files of Codex and Antigravity.
+    repo selects the additional prompt guidance for a ticket or a chat's current checkout."""
     a = resolve(agent, role)
     a["resume"] = resume
     a["images"] = images
@@ -301,8 +316,20 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     log = LOGS / f"{re.sub(r'[^A-Za-z0-9._-]+', '-', tag)}-{datetime.now():%Y%m%d-%H%M%S-%f}.log"
     prompt_file = log.with_suffix(".prompt.md")
     # briefs call ticket-pilot's CLI from inside the target repo's worktree; {{ASANA}} = the agent's Asana rules
-    prompt_file.write_text(prompt.replace("{{ASANA}}", asana_rules()).replace("{{TP}}", str(ROOT / "bin" / "tp"))
-                           .replace("{{OWNER}}", settings().get("owner_name", "the user")))
+    st = settings()
+    prompt = (prompt.replace("{{ASANA}}", asana_rules()).replace("{{TP}}", str(ROOT / "bin" / "tp"))
+              .replace("{{OWNER}}", st.get("owner_name", "the user")))
+    if not compact:  # Claude needs the /compact command at the start of stdin.
+        scopes = {"Global": st.get("agent_instructions")}
+        if repo:
+            scopes["Repository"] = repo_extra(repo).get("agent_instructions")
+        extras = [f"## {label}\n{body}" for label, body in scopes.items() if isinstance(body, str) and body.strip()]
+        if extras or (chat_turn and resume):
+            current = "\n\n".join(extras) or "The current additional instructions are empty."
+            prompt = ("# Additional ticket-pilot instructions\n"
+                      "Use this message's additional instructions for the current task within its operating rules.\n\n"
+                      f"{current}\n\n# Current task\n{prompt}")
+    prompt_file.write_text(prompt, encoding="utf-8")
     if a["tool"] == "claude":
         a["session"] = resume or str(uuid.uuid4())
     cmd = command(a, log)
