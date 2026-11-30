@@ -314,10 +314,11 @@ def _collect_rows(con, rows, waits, batch, deadline):
             except codex.DecoderUnavailable as e:
                 # A compressed rollout that could not be decoded now: read it on a later tick, after the others.
                 # Without a decoder, later compressed rollouts are skipped without another attempt (plain .jsonl ones
-                # still fill); a decoder killed on this rollout leaves the others their try.
-                if not decoder_down:
-                    waits[row["log"]] = time.time()
-                    decoder_down = not isinstance(e, codex.DecoderKilled)
+                # still fill); a decoder killed on this rollout leaves the others their try. A skipped one goes to the
+                # back too: locating its rollout took time, and the plain ones behind it must get their turn on a
+                # later tick even when that search uses up the budget.
+                waits[row["log"]] = time.time()
+                decoder_down = decoder_down or not isinstance(e, codex.DecoderKilled)
                 if time.monotonic() >= deadline:
                     break
                 continue

@@ -567,6 +567,62 @@ class MetricsTests(unittest.TestCase):
                     self.assertEqual(table(), {"newer-zst": (1350, None, None, None, None, None),
                                                "older-plain": (1350, 200, 1100, 0, 50, None)})
 
+    def test_plain_backfill_gets_its_turn_when_skipped_compressed_rollouts_use_up_the_budget(self):
+        start = metrics_usage.timestamp("2020-01-06T12:00:00Z")
+        usage = {"input_tokens": 1300, "cached_input_tokens": 1100, "output_tokens": 50}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            codex_home = root / "codex"
+            folder = codex_home / "sessions/2020/01/06"
+            folder.mkdir(parents=True)
+
+            def add(name, n, offset, compressed, finished):
+                sid = f"{n:08x}-1234-abcd-1234-a123456789ab"
+                line = json.dumps({"type": "event_msg", "timestamp": metrics.iso(start + offset + 5), "payload": {
+                    "type": "token_count", "info": {"total_token_usage": usage}}}) + "\n"
+                ext = ".jsonl.zst" if compressed else ".jsonl"
+                (folder / f"rollout-2020-01-06T12-00-00-{sid}{ext}").write_bytes(
+                    b"not zstd" if compressed else line.encode())
+                log = root / f"{name}.log"
+                Path(f"{log}.json").write_text(json.dumps({
+                    "agent": "codex", "cwd": str(root), "session": sid, "transcript_home": str(codex_home),
+                    "started": start + offset}))
+                Path(f"{log}.exit").write_text("0")
+                if finished:
+                    self.con.execute("""INSERT INTO metric_agent_runs(log,kind,started_at,finished_at,tool,tokens,
+                                        tool_calls) VALUES(?,'work',?,?,'codex',1350,0)""",
+                                     (str(log), start + offset, start + offset + 60))
+                else:
+                    self.con.execute("INSERT INTO metric_agent_runs(log,kind) VALUES(?,'work')", (str(log),))
+
+            for i in range(4):  # newer compressed backfills ahead of the plain one
+                add(f"zst-{i}", 0x10 + i, 100 + i, True, True)
+            add("older-plain", 0x1, 0, False, True)
+            core.meta_set(self.con, "metrics_history_discovered", True)
+            core.meta_set(self.con, metrics_usage.BACKFILL, 1)
+            clock = [0.0]
+            locate = metrics_usage.codex.CodexReader.locate
+
+            def slow_locate(*args, **kwargs):  # every rollout search takes 3 s of the 8 s budget
+                clock[0] += 3
+                return locate(*args, **kwargs)
+
+            def plain():
+                return tuple(self.con.execute("""SELECT input_tokens,cache_read_tokens,cache_write_tokens,output_tokens
+                    FROM metric_agent_runs WHERE log LIKE '%older-plain.log'""").fetchone())
+
+            with patch.object(metrics_usage.codex, "_zstd", None), patch.dict(os.environ, {"PATH": str(root)}), \
+                    patch.object(metrics_usage.codex.CodexReader, "locate", slow_locate), \
+                    patch.object(metrics_usage.time, "monotonic", lambda: clock[0]):
+                for tick in range(3):
+                    add(f"new-zst-{tick}", 0x100 + tick, 200 + tick, True, False)  # a new compressed run each tick
+                    metrics_usage.collect(self.con)
+                    if plain() != (None,) * 4:
+                        break
+            # skipped compressed backfills go to the back, so the plain one is reached on a later tick
+            self.assertEqual(plain(), (200, 1100, 0, 50))
+            self.assertGreater(tick, 0)  # the budget did run out before it on the first tick
+
     def test_infer_review_window_if_one_start_is_missing(self):
         start = metrics_usage.timestamp(MONDAY)
         self.con.execute("INSERT INTO metric_review_starts VALUES('review.log',?,'one')", (start + 4,))
