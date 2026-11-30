@@ -15,12 +15,15 @@ assert.deepEqual(byTitle(chartsFor("claude"), "PR 생성 → 머지 중앙값").
 const compare = chartsFor("compare");
 assert.equal(compare.length, charts.reduce((n, chart) => n + chart.series.length, 0));
 for (const chart of compare) {
-  if (["errors", "conflict_rework"].includes(chart.series[0].key)) {
+  if (["errors", "conflict_rework", "cd_per_release"].includes(chart.series[0].key)) {
     assert.deepEqual(chart.series.map((s) => [s.key, s.label]), [[chart.series[0].key, chart.series[0].label]]);
     assert.match(chart.series[0].label, /\(전체만\)$/);
     assert.match(chart.title, /\(전체만\)$/);
   } else assert.deepEqual(chart.series.map((s) => s.label), ["Codex", "Claude"]);
 }
+// CI per ticket follows the ticket's tool; CD per release PR has no tool.
+assert.deepEqual(chartsFor("codex").flatMap((c) => c.series.map((s) => s.key)).filter((k) => /^(ci|cd)_/.test(k)),
+  ["ci_per_ticket_codex", "ci_runs_per_ticket_codex", "cd_per_release"]);
 assert.deepEqual(chartsFor("codex").at(-1).series.map((s) => s.key), ["errors", "missing_ws_set_codex", "conflict_rework"]);
 assert.deepEqual(byTitle(compare, "PR 생성 → 머지 중앙값 · milestone").series.map((s) => s.key),
   ["pr_to_merge_milestone_codex", "pr_to_merge_milestone_claude"]);
