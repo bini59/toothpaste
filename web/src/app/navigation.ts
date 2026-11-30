@@ -1,7 +1,7 @@
 import {
   Activity, Armchair, ArrowUpCircle, Brush, ChartNoAxesCombined, CircleHelp, ClipboardList, Flag,
   FolderGit2, GitPullRequest, History as HistoryIcon, Inbox as InboxIcon, LayoutDashboard, ListChecks,
-  Milestone, Minimize2, Package, Rocket, ScrollText, Settings as SettingsIcon, Timer, Workflow,
+  Milestone, Minimize2, Package, Rocket, ScrollText, Settings as SettingsIcon, Timer,
 } from "lucide-react";
 import { ROLES } from "../lib";
 import type { Project } from "../types";
@@ -15,8 +15,7 @@ export const TABS = {
   office: { label: "작업실", icon: Armchair, group: null },
   release: { label: "배포", icon: Rocket, group: null },
   projects: { label: "프로젝트", icon: FolderGit2, group: null },
-  tickets: { label: "전체 티켓", icon: ListChecks, group: "티켓" },
-  map: { label: "관계도", icon: Workflow, group: "티켓" },
+  tickets: { label: "전체 티켓", icon: ListChecks, group: null },
   monitoring: { label: MONITORING, icon: Activity, group: null },
   metrics: { label: "지표", icon: ChartNoAxesCombined, group: MONITORING },
   dispatch: { label: ROLES.dispatch.label, icon: ClipboardList, group: MONITORING },
