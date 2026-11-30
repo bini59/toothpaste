@@ -133,35 +133,8 @@ class StorageTest(unittest.TestCase):
         for (_, message), marker in zip(events[1:], ("TP-91", "settings.json", "TP-121", "TP-184")):
             self.assertIn(marker, message)
         self.assertEqual([row[0] for row in con.execute("SELECT k FROM meta ORDER BY k")],
-                         ["codex_zst_reread", "config_imported", "roots_pinned", "tags_pinned"])
+                         ["config_imported", "roots_pinned", "tags_pinned"])
         self.assertEqual(len(list((self.path.parent / "backups").glob("config-*.json"))), 1)
-
-    def test_codex_runs_without_tokens_are_read_again_once(self):
-        con = self.open_db()
-        self.assertTrue(core.meta_get(con, "codex_zst_reread"))  # a new DB only gets the mark
-        logs = self.path.parent / "logs"
-        logs.mkdir()
-        rows = {"codex": ("codex", None, 5.0), "kept": ("codex", 900, 5.0), "claude": ("claude", None, 5.0),
-                "pending": ("codex", None, None), "gone": ("codex", None, 0.0), "no-meta": ("codex", None, 5.0)}
-        for name, (tool, tokens, finished) in rows.items():
-            if name != "no-meta":
-                (logs / f"{name}.log.json").write_text("{}")
-            con.execute("INSERT INTO metric_agent_runs(log,kind,started_at,finished_at,tool,tokens) VALUES(?,?,?,?,?,?)",
-                        (str(logs / f"{name}.log"), "work", 1.0, finished, tool, tokens))
-        con.execute("DELETE FROM meta WHERE k='codex_zst_reread'")
-        con.commit()
-
-        def finished():
-            return {Path(r[0]).stem.removesuffix(".log"): r[1]
-                    for r in con.execute("SELECT log, finished_at FROM metric_agent_runs")}
-
-        migrations.migrate_schema(con, lambda _: None)
-        self.assertEqual(finished(), {"codex": None, "kept": 5.0, "claude": 5.0, "pending": None, "gone": 0.0,
-                                      "no-meta": 5.0})
-        self.assertTrue(core.meta_get(con, "codex_zst_reread"))
-        con.execute("UPDATE metric_agent_runs SET finished_at=7.0 WHERE finished_at IS NULL")
-        migrations.migrate_schema(con, lambda _: None)  # once per DB
-        self.assertNotIn(None, finished().values())
 
     def test_failed_backfill_rolls_back_added_columns_and_retries(self):
         self.seed_legacy()

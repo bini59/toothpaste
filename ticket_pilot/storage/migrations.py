@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 from contextlib import contextmanager
 
@@ -154,32 +153,14 @@ def migrate_schema(con, refresh_project_map):
             if "actor" not in _cols(con, "events"):
                 con.execute("ALTER TABLE events ADD COLUMN actor TEXT")
     _migrate_projects(con, refresh_project_map)
-    if next(_missing_columns(con), None) is not None:
-        with _write(con):
-            added = set()
-            for table, col, typ in _missing_columns(con):
-                con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
-                added.add((table, col))
-            _backfill(con, added)
-    _reread_codex_metrics(con)
-
-
-def _reread_codex_metrics(con):
-    """TOOTHPASTE-117: Codex 0.171+ compresses finished rollouts (.jsonl.zst), which the metrics reader missed.
-    Once per DB (meta codex_zst_reread): finished Codex runs without tokens go back to pending, so the next
-    `tp tick` (metrics_usage.collect) reads them again. A run whose <log>.json is gone keeps its row as is:
-    collect would otherwise mark it finished_at=0 and drop it from the weekly numbers."""
-    if meta_get(con, "codex_zst_reread"):
+    if next(_missing_columns(con), None) is None:
         return
-    con.commit()
     with _write(con):
-        if meta_get(con, "codex_zst_reread"):
-            return
-        logs = [r[0] for r in con.execute("""SELECT log FROM metric_agent_runs
-                                             WHERE tool='codex' AND tokens IS NULL AND finished_at>0""")]
-        con.executemany("UPDATE metric_agent_runs SET finished_at=NULL WHERE log=?",
-                        [(log,) for log in logs if os.path.isfile(f"{log}.json")])
-        meta_set(con, "codex_zst_reread", now())
+        added = set()
+        for table, col, typ in _missing_columns(con):
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+            added.add((table, col))
+        _backfill(con, added)
 
 
 def _backfill(con, added):

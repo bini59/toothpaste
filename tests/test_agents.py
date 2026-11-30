@@ -164,7 +164,17 @@ class AgentReaderTest(unittest.TestCase):
         meta = {"cwd": str(self.cwd), "started": self.start, "transcript_home": str(self.codex_home)}
         zst = self._zst()
         self.assertEqual(reader.locate(meta, SID), self.rollout)  # .jsonl first when both exist
-        self.rollout.unlink()
+        # ... also when the .jsonl.zst sits in a folder searched earlier (the run's day vs. the resumed day)
+        day = self.codex_home / "sessions" / datetime.fromtimestamp(self.start).strftime("%Y/%m/%d")
+        early = self._zst(day)
+        self.assertEqual(reader.locate(meta, SID), self.rollout)
+        archived_plain = self.codex_home / "archived_sessions" / self.rollout.name
+        archived_plain.parent.mkdir(parents=True)
+        self.rollout.rename(archived_plain)
+        self.assertEqual(reader.locate(meta, SID), archived_plain)
+        archived_plain.unlink()
+        self.assertEqual(reader.locate(meta, SID), early)
+        early.unlink()
         self.assertEqual(reader.locate(meta, SID), zst)  # resumed: found across the date folders
         self.assertEqual(reader.locate({**meta, "started": at("2026-11-20T10:00:00Z")}, SID), zst)
         zst.unlink()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -27,6 +28,11 @@ try:  # Python 3.14+
 except ImportError:
     _zstd = None
     _ZstdError = OSError
+
+
+def can_decode_zst() -> bool:
+    """Whether a .jsonl.zst rollout can be read here (compression.zstd or the zstd CLI)."""
+    return _zstd is not None or shutil.which("zstd") is not None
 
 
 @contextmanager
@@ -62,7 +68,7 @@ class CodexReader:
             return None
         home = Path(meta.get("transcript_home") or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         home = Path(cwd) / home
-        patterns = [f"rollout-*-{session}.jsonl{ext}" for ext in ("", ".zst")]  # a live .jsonl wins
+        patterns = [f"rollout-*-{session}.jsonl{ext}" for ext in ("", ".zst")]
         started = meta.get("started")
         folders = []
         try:
@@ -70,9 +76,10 @@ class CodexReader:
                 start = datetime.fromtimestamp(started)
                 folders = [(home / "sessions" / (start + timedelta(days=offset)).strftime("%Y/%m/%d"), "")
                            for offset in (0, -1, 1)]
-            # A resumed session appends to the rollout of the day it began.
-            for folder, prefix in [*folders, (home / "sessions", "*/*/*/"), (home / "archived_sessions", "")]:
-                for pattern in patterns:
+            # A resumed session appends to the rollout of the day it began. A .jsonl anywhere in the search wins
+            # over a .jsonl.zst, so a missing decoder or a broken archive never hides a readable rollout.
+            for pattern in patterns:
+                for folder, prefix in [*folders, (home / "sessions", "*/*/*/"), (home / "archived_sessions", "")]:
                     if path := next(folder.glob(prefix + pattern), None):
                         return path
             return None

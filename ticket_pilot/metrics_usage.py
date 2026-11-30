@@ -10,7 +10,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from . import chat_usage, runner
-from .agents import SHELL_TOOLS, reader, timestamp  # noqa: F401 (timestamp is imported from here)
+from .agents import SHELL_TOOLS, codex, reader, timestamp  # noqa: F401 (timestamp is imported from here)
 from .core import meta_get, meta_set
 
 LOG_NAME = re.compile(r"(.+)-\d{8}-\d{6}-\d{6}\.log\.json$")
@@ -228,4 +228,47 @@ def collect(con, batch=40, budget=8):
         done += 1
         if done >= batch or time.monotonic() >= deadline:
             break
+    _reread_codex(con, deadline)
     return done
+
+
+REREAD = "codex_zst_reread"
+
+
+def _reread_codex(con, deadline):
+    """TOOTHPASTE-117: Codex 0.171+ compresses finished rollouts (.jsonl.zst), which the reader used to miss.
+    Read finished Codex runs without tokens once more, a few per tick (cursor: meta codex_zst_reread_after).
+    A run is only updated when its tokens are read now; otherwise its row (finish time, counts) stays as is.
+    The pass waits until this host can decode .zst, so installing zstd later still recovers the old runs."""
+    if meta_get(con, REREAD) or not codex.can_decode_zst():
+        return
+    after = meta_get(con, f"{REREAD}_after", "")
+    rows = con.execute("""SELECT * FROM metric_agent_runs WHERE tool='codex' AND tokens IS NULL AND finished_at>0
+                          AND log>? ORDER BY log""", (after,)).fetchall()
+    for row in rows:
+        if time.monotonic() >= deadline:
+            return
+        log = Path(row["log"])
+        meta = _meta(log)
+        start, end = _start(meta), row["finished_at"]
+        found = None
+        if start is not None and end >= start:
+            boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
+            try:
+                tool, tokens, calls, patterns, shares = measure(log, meta, start, end, boundaries, owners)
+                if tool == "codex" and tokens is not None:
+                    found = tokens, calls, patterns, shares
+            except (OSError, ValueError, TypeError, OverflowError):
+                pass
+        with con:
+            if found:
+                tokens, calls, patterns, shares = found
+                con.execute("""UPDATE metric_agent_runs SET tokens=?,tool_calls=?,help_calls=?,dev_calls=?,wait_calls=?
+                               WHERE log=? AND tokens IS NULL""", (tokens, calls, *patterns, str(log)))
+                for gid, used in shares.items():
+                    con.execute("INSERT OR REPLACE INTO metric_review_tokens VALUES(?,?,?,?)",
+                                (str(log), gid, boundaries[owners.index(gid)], used))
+            meta_set(con, f"{REREAD}_after", str(log))
+    with con:
+        con.execute("DELETE FROM meta WHERE k=?", (f"{REREAD}_after",))
+        meta_set(con, REREAD, time.time())
