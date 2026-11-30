@@ -308,8 +308,23 @@ function OverviewValue({ period, series, named }: { period: Period; series: Seri
   );
 }
 
+const PHONE = "(max-width: 639px)";
+
+function usePhone() {
+  const [phone, setPhone] = useState(() => matchMedia(PHONE).matches);
+  useEffect(() => {
+    const query = matchMedia(PHONE);
+    const update = () => setPhone(query.matches);
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  return phone;
+}
+
 function PeriodComparison({ comparison: { before, after, complete }, view }: { comparison: Comparison; view: View }) {
   const comparisonRows = useMemo(() => comparisonRowsFor(view), [view]);
+  // Phones put each tool's value under its name (ToolValue), so a row of two tools needs four lines.
+  const stacked = usePhone() && comparisonRows.some((row) => row.series.length > 1);
   const [detail, setDetail] = useState<(typeof comparisonRows)[number] | null>(null);
   const periods = [{ label: "이전", period: before }, { label: "이후", period: after }];
   return (
@@ -324,8 +339,8 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
         <p className="col-span-2">표본 10개 미만인 비율·평균·중앙값은 흐리게 표시해요.
           {!complete && " 관측한 만큼 양쪽을 비교해요."}</p>
       </div>
-      <MetricsTable label="시점 비교 지표" rows={comparisonRows} rowKey={({ key }) => key} columns={[
-        { label: "지표", className: "w-2/5 px-2 sm:px-3" },
+      <MetricsTable label="시점 비교 지표" rows={comparisonRows} rowKey={({ key }) => key} rowHeight={stacked ? 80 : undefined} columns={[
+        { label: "지표", className: "w-1/3 px-2 sm:w-2/5 sm:px-3" },
         { label: "이전", className: "px-1 sm:px-2" },
         { label: "이후", className: "px-1 sm:px-2" },
         { label: "상세", className: "w-16 px-1 sm:w-20 sm:px-2" },
@@ -356,14 +371,17 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
   );
 }
 
-/** One tool's value in a comparison table cell: the tool name stays visible and the value shortens instead. */
+/** One tool's value in a comparison table cell. On narrow screens the value goes under the tool name so
+ * neither is cut off; wider screens keep both on one line. */
 function ToolValue({ period, series }: { period: Period; series: Series }) {
   const { value, n } = period.values[series.key];
   const low = lowSample(series, n);
   return (
-    <p className="flex min-w-0 items-baseline gap-1 text-xs" title={`${series.label} ${sample(period, series)}`}>
+    <p className="mb-1 flex min-w-0 flex-col text-xs last:mb-0 sm:mb-0 sm:flex-row sm:items-baseline sm:gap-1"
+      title={`${series.label} ${sample(period, series)}`}>
       <span className="shrink-0 text-text-muted">{series.label}</span>
-      <span className={cn("min-w-0 truncate tabular-nums", low ? "text-text-muted" : "font-semibold text-text-main")}>
+      <span className={cn("min-w-0 tabular-nums [overflow-wrap:anywhere] sm:truncate",
+        low ? "text-text-muted" : "font-semibold text-text-main")}>
         {display(value, series.unit, series.unit === "tokens")}
       </span>
     </p>

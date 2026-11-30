@@ -170,28 +170,54 @@ class MetricsTests(unittest.TestCase):
         hour = 3600
         # "unknown" started with an unreadable log and was retried with Codex; "mixed" started with Claude and
         # had its conflict fixed by Codex; "orphan" is a Claude ticket with an exit event no run links to.
-        for gid in ("unknown", "mixed", "orphan"):
+        # "untimed" has a first run without start time or tool, so its Codex retry may not be the first run.
+        # "near" had its conflict fixed by Claude while a separate Codex run started 39 seconds after the event.
+        for gid in ("unknown", "mixed", "orphan", "untimed", "near"):
             self.pr(gid, metrics.iso(start + 10 * hour))
+        log = "/logs/{}-20261116-000000-000000.log".format
         self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,has_ws_set,tool,
                                 tokens) VALUES(?,'work',?,?,?,1,?,?)""", [
-            ("u1.log", "unknown", start, start + 1, None, None),
-            ("u2.log", "unknown", start + hour, start + hour + 1, "codex", 500),
-            ("m1.log", "mixed", start, start + 1, "claude", 100),
-            ("m2.log", "mixed", start + 2 * hour, start + 2 * hour + 1, "codex", 300),
-            ("o1.log", "orphan", start, start + 1, "claude", 50),
+            (log("unknown"), "unknown", start, start + 1, None, None),
+            (log("unknown-rework"), "unknown", start + hour, start + hour + 1, "codex", 500),
+            (log("mixed"), "mixed", start, start + 1, "claude", 100),
+            (log("mixed-conflict"), "mixed", start + 2 * hour, start + 2 * hour + 1, "codex", 300),
+            (log("orphan"), "orphan", start, start + 1, "claude", 50),
+            (log("untimed"), "untimed", None, start + 1, None, None),
+            (log("untimed-rework"), "untimed", start + hour, start + hour + 1, "codex", 500),
+            (log("near"), "near", start, start + 1, "claude", 10),
+            (log("near-conflict"), "near", start + 3 * hour, start + 3 * hour + 1, "claude", 10),
+            (log("near-rework"), "near", start + 3 * hour + 44, start + 3 * hour + 45, "codex", 10),
         ])
         self.event("mixed", "conflict_rework", metrics.iso(start + 2 * hour + 5))
+        self.event("near", "conflict_rework", metrics.iso(start + 3 * hour + 5))
         self.event("orphan", "agent_exit", metrics.iso(start + 3 * hour))
         values = metrics.report(self.con, at=start + 86400)["period"]["values"]
         for key, value, n in (
-            ("intervention_free", 1, 3), ("intervention_free_claude", 1, 2), ("intervention_free_codex", None, 0),
-            ("tokens_per_ticket_claude", 225, 2), ("tokens_per_ticket_codex", None, 0),
-            # The unknown first run keeps "unknown" (500 work tokens) out of Codex: only 전체 counts it.
-            ("work_tokens", 950, 3), ("work_tokens_claude", 450, 2), ("work_tokens_codex", None, 0),
-            ("conflict_rework", 1, 1), ("conflict_rework_codex", 1, 1), ("conflict_rework_claude", 0, 0),
-            ("missing_ws_set", 1, 5), ("missing_ws_set_claude", 0, 2), ("missing_ws_set_codex", 0, 2),
+            ("intervention_free", 1, 5), ("intervention_free_claude", 1, 3), ("intervention_free_codex", None, 0),
+            ("tokens_per_ticket_claude", 160, 3), ("tokens_per_ticket_codex", None, 0),
+            # Unknown first runs keep "unknown" and "untimed" (500 work tokens each) out of Codex: only 전체.
+            ("work_tokens", 1480, 5), ("work_tokens_claude", 480, 3), ("work_tokens_codex", None, 0),
+            ("conflict_rework", 2, 2), ("conflict_rework_codex", 1, 1), ("conflict_rework_claude", 1, 1),
+            ("missing_ws_set", 1, 10), ("missing_ws_set_claude", 0, 4), ("missing_ws_set_codex", 0, 4),
         ):
             self.assertEqual(values[key], {"value": value, "n": n}, key)
+
+    def test_tool_split_ignores_work_runs_after_the_counted_time(self):
+        start = metrics_usage.timestamp(MONDAY)
+        day = 86400
+        self.con.execute("INSERT INTO metric_markers(at,label,kind) VALUES(?,'m','manual')", (start,))
+        # Only an AI review before its production deploy; the first work run comes after (a later rework PR).
+        self.pr("late", metrics.iso(start - day))
+        self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,tool,tokens)
+                               VALUES(?,?,?,?,?,?,?)""", [
+            ("review.log", "review", None, start - 3 * day, start - 2 * day, "claude", 250),
+            ("late.log", "work", "late", start + day, start + day + 1, "codex", 700),
+        ])
+        self.con.execute("INSERT INTO metric_review_tokens VALUES('review.log','late',?,250)", (start - 2 * day,))
+        before = metrics.report(self.con, mark_id=1, days=7, at=start + 7 * day)["comparison"]["before"]["values"]
+        self.assertEqual(before["review_tokens"], {"value": 250, "n": 1})
+        self.assertEqual(before["review_tokens_codex"], {"value": None, "n": 0})
+        self.assertEqual(before["intervention_free_codex"], {"value": None, "n": 0})
 
     def test_missing_ws_set_distinguishes_untracked_history_from_a_measured_zero(self):
         start = metrics_usage.timestamp(MONDAY)

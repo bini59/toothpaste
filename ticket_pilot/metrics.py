@@ -137,20 +137,17 @@ def _records(con, rules):
                               JOIN metric_agent_runs a ON a.log=r.log"""):
         usage[row["ticket_gid"]].append((row["started_at"], row["tool"], row["tokens"], row["stage"]))
     agents = con.execute("SELECT * FROM metric_agent_runs WHERE finished_at>0").fetchall()
-    # A ticket belongs to the tool of its first work run (mixed tickets count once). When that run's tool is
-    # unknown (unreadable log), the ticket stays out of every tool and only counts in the totals.
-    first_tool, work_starts = {}, defaultdict(list)
-    for row in con.execute("""SELECT ticket_gid,started_at,tool FROM metric_agent_runs
-                              WHERE kind='work' AND ticket_gid IS NOT NULL
-                              ORDER BY started_at IS NULL,started_at,rowid"""):
-        first_tool.setdefault(row["ticket_gid"], row["tool"])
-        if row["started_at"] is not None:
-            work_starts[row["ticket_gid"]].append((row["started_at"], row["tool"]))
+    work_runs = defaultdict(list)
+    for row in con.execute("""SELECT ticket_gid,started_at,tool,log FROM metric_agent_runs
+                              WHERE kind='work' AND ticket_gid IS NOT NULL ORDER BY rowid"""):
+        work_runs[row["ticket_gid"]].append((row["started_at"], row["tool"], row["log"]))
+    first_work = {gid: first for gid, runs in work_runs.items() if (first := _first_work(runs))}
     # Run events take the tool of the run they belong to. conflict_rework is written right after relaunch()
-    # registers the conflict run; agent_exit/agent_timeout events left here have no linked run, so no tool.
-    stability = [(at, kind, message, gid, _launched_tool(work_starts.get(gid, ()), at) if kind == "conflict_rework"
+    # registers the conflict run (tag "<key>-conflict"); agent_exit/agent_timeout events left here have no
+    # linked run, so no tool.
+    stability = [(at, kind, message, gid, _conflict_tool(work_runs.get(gid, ()), at) if kind == "conflict_rework"
                   else None) for at, kind, message, gid in stability]
-    return prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool
+    return prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_work
 
 
 def _token_split(splits):
@@ -167,22 +164,44 @@ def _token_split(splits):
 
 
 RELAUNCH_SLACK = 300
+RUN_TAG = re.compile(r"(.+)-\d{8}-\d{6}-\d{6}\.log$")
 
 
-def _launched_tool(starts, at):
-    """Tool of the latest work run started shortly before an event that reports its launch."""
-    tools = [tool for started, tool in starts if at - RELAUNCH_SLACK <= started <= at + 60]
-    return tools[-1] if tools else None
+def _first_work(runs):
+    """(start, tool) of a ticket's first work run, or None when it cannot be told.
+
+    Runs are ordered by start time (registration order on a tie). A run without a start time could be the first
+    one, so a ticket that has one only keeps a tool when that run has the same tool as the first timed run."""
+    timed = sorted((run for run in runs if run[0] is not None), key=lambda run: run[0])
+    if not timed or timed[0][1] is None:
+        return None
+    start, tool, _ = timed[0]
+    return None if any(run[0] is None and run[1] != tool for run in runs) else (start, tool)
+
+
+def _conflict_tool(runs, at):
+    """Tool of the conflict run relaunch() started just before a conflict_rework event (None when none matches)."""
+    tools = [(started, tool) for started, tool, log in runs
+             if started is not None and at - RELAUNCH_SLACK <= started <= at + 60
+             and (match := RUN_TAG.fullmatch(log.rsplit("/", 1)[-1])) and match[1].endswith("-conflict")]
+    return max(tools, key=lambda run: run[0])[1] if tools else None
 
 
 def _values(records, start, observed_end, tool=None):
     """Metric values and sample counts for one period, for every tool (None) or one TOOLS entry.
 
-    Ticket and PR metrics (and ticket errors) follow the tool of the ticket's first work run, run metrics the
-    tool of each run. Items whose tool is unknown only count when tool is None."""
-    prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool = records
-    ours = (lambda gid: True) if tool is None else (lambda gid: gid is not None and first_tool.get(gid) == tool)
-    cohort = {gid: at for gid, at in production.items() if _inside(at, start, observed_end) and ours(gid)}
+    Ticket and PR metrics (and ticket errors) follow the tool of the ticket's first work run, counted only once
+    that run had started by the item's time; run metrics follow the tool of each run. Items whose tool cannot be
+    told (unknown first run or order, no work run yet, unlinked event) only count when tool is None."""
+    prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_work = records
+
+    def ours(gid, at):
+        """The ticket's first work run used the tool and had started by the time the item is counted at."""
+        if tool is None:
+            return True
+        first = first_work.get(gid)
+        return first is not None and first[1] == tool and at is not None and first[0] <= at
+    cohort = {gid: at for gid, at in production.items() if _inside(at, start, observed_end) and ours(gid, at)}
     no_intervention = sum(intervention.get(gid, float("inf")) > at for gid, at in cohort.items())
     ticket_tokens, sources, stage_tokens = [], set(), {}
     linked, measured = 0, 0
@@ -203,26 +222,22 @@ def _values(records, start, observed_end, tool=None):
     values |= _token_split(stage_tokens.values())
 
     first = [verdict == "approve" for at, verdict, gid in first_reviews.values()
-             if _inside(at, start, observed_end) and ours(gid)]
+             if _inside(at, start, observed_end) and ours(gid, at)]
     rounds = defaultdict(int)
     for url, at, rework, gid in reviews:
-        if not ours(gid):
-            continue
-        if _inside(at, start, observed_end):
+        if _inside(at, start, observed_end) and ours(gid, at):
             rounds.setdefault(url, 0)
-        if _inside(rework, start, observed_end):
+        if _inside(rework, start, observed_end) and ours(gid, rework):
             rounds[url] += 1
     values["first_review_approval"] = _sample(first)
     values["rework_rounds"] = _sample(list(rounds.values()))
 
     ready_times, production_times = defaultdict(list), defaultdict(list)
     for p in prs:
-        if not ours(p["ticket_gid"]):
-            continue
-        created, merged, prod, target = p["created_at"], p["merged_at"], p["prod_at"], p["target"]
-        if _inside(merged, start, observed_end) and created is not None and created <= merged:
+        gid, created, merged, prod, target = p["ticket_gid"], p["created_at"], p["merged_at"], p["prod_at"], p["target"]
+        if _inside(merged, start, observed_end) and created is not None and created <= merged and ours(gid, merged):
             ready_times[target].append((merged - created) / 3600)
-        if _inside(prod, start, observed_end) and merged is not None and merged <= prod:
+        if _inside(prod, start, observed_end) and merged is not None and merged <= prod and ours(gid, prod):
             production_times[target].append((prod - merged) / 3600)
     for target in MERGE_TARGETS:
         values[f"pr_to_merge_{target}"] = _sample(ready_times[target], median)
@@ -235,7 +250,7 @@ def _values(records, start, observed_end, tool=None):
         values[key] = _metric(sum(r[key] for r in readable_agents) if readable_agents else None, len(readable_agents))
 
     events = [(kind, message) for at, kind, message, gid, run_tool in stability if _inside(at, start, observed_end)
-              and (tool is None or (ours(gid) if kind == "error" else run_tool == tool))]
+              and (tool is None or (ours(gid, at) if kind == "error" else run_tool == tool))]
     errors = {message for kind, message in events if kind == "error"}
     work = [r for r in finished if r["kind"] == "work"]
     tracked = [r for r in work if r["has_ws_set"] is not None]

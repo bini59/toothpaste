@@ -1,12 +1,12 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { Button, Card } from "../../ui";
 
-const rowHeight = 48;
+const defaultRowHeight = 48;
 const headerHeight = 36;
 
-export function MetricsTable<T>({ label, columns, rows, rowKey, renderRow }: {
+export function MetricsTable<T>({ label, columns, rows, rowKey, renderRow, rowHeight = defaultRowHeight }: {
   label: string; columns: { label: string; className?: string }[]; rows: T[];
-  rowKey: (row: T) => number | string; renderRow: (row: T) => ReactNode;
+  rowKey: (row: T) => number | string; renderRow: (row: T) => ReactNode; rowHeight?: number;
 }) {
   const [offset, setOffset] = useState(0);
   const [perPage, setPerPage] = useState(1);
@@ -19,7 +19,7 @@ export function MetricsTable<T>({ label, columns, rows, rowKey, renderRow }: {
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [rowHeight]);
   const pages = Math.max(1, Math.ceil(rows.length / perPage));
   const page = Math.min(Math.floor(offset / perPage), pages - 1);
   const prev = () => setOffset((page - 1) * perPage);
