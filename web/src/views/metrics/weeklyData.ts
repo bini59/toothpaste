@@ -1,8 +1,11 @@
 type Metric = { value: number | null; n: number };
-export type Period = {
+type Counts = {
+  token_sources: string[]; token_runs: number; linked_runs: number; execution_count: number; work_execution_count: number;
+};
+export type AgentTool = "codex" | "claude";
+export type Period = Counts & {
   start: string; end: string; observed_until: string | null;
-  values: Record<string, Metric>; token_sources: string[]; token_runs: number; linked_runs: number;
-  execution_count: number; work_execution_count: number;
+  values: Record<string, Metric>; tools: Record<AgentTool, Counts>;
 };
 export type Marker = { id: number; at: string; label: string; kind: "version" | "manual" };
 export type Report = {
@@ -11,7 +14,8 @@ export type Report = {
 };
 
 type Unit = "percent" | "tokens" | "hours" | "rounds" | "calls" | "count";
-export type Series = { key: string; label: string; unit: Unit; sample: string; color?: number };
+// `metric` is the report key without the tool suffix; `key` is the value to read (`<metric>_<tool>` for one tool).
+export type Series = { key: string; metric?: string; tool?: AgentTool; label: string; unit: Unit; sample: string };
 export type Chart = { title: string; series: Series[] };
 export const production: Series[] = [
   { key: "intervention_free", label: "무개입 프로덕션 도달률", unit: "percent", sample: "티켓" },
@@ -19,8 +23,8 @@ export const production: Series[] = [
 ];
 const targets = ["milestone", "staging", "main", "기타"];
 function durationSeries(key: string): Series[] {
-  return targets.map((label, color) => ({
-    key: `${key}_${color === 3 ? "other" : label}`, label, unit: "hours", sample: "PR", color,
+  return targets.map((label, i) => ({
+    key: `${key}_${i === 3 ? "other" : label}`, label, unit: "hours", sample: "PR",
   }));
 }
 export const charts: Chart[] = [
@@ -31,16 +35,52 @@ export const charts: Chart[] = [
   { title: "머지 → 프로덕션 중앙값", series: durationSeries("merge_to_prod") },
   { title: "에이전트 실행당 도구 호출", series: [{ key: "tools_per_run", label: "에이전트 실행당 도구 호출", unit: "calls", sample: "실행" }] },
   { title: "반복 패턴", series: [
-    { key: "help_calls", label: "도움말 재조회", unit: "count", sample: "실행", color: 0 },
-    { key: "dev_calls", label: "dev 서버 직접 실행·재시작", unit: "count", sample: "실행", color: 1 },
-    { key: "wait_calls", label: "대기 루프", unit: "count", sample: "실행", color: 2 },
+    { key: "help_calls", label: "도움말 재조회", unit: "count", sample: "실행" },
+    { key: "dev_calls", label: "dev 서버 직접 실행·재시작", unit: "count", sample: "실행" },
+    { key: "wait_calls", label: "대기 루프", unit: "count", sample: "실행" },
   ] },
   { title: "안정성", series: [
-    { key: "errors", label: "고유 오류", unit: "count", sample: "오류 이벤트", color: 0 },
-    { key: "missing_ws_set", label: "ws-set 없이 종료 (확인된 건수)", unit: "count", sample: "", color: 1 },
-    { key: "conflict_rework", label: "충돌 수정 실행", unit: "count", sample: "", color: 2 },
+    { key: "errors", label: "고유 오류", unit: "count", sample: "오류 이벤트" },
+    { key: "missing_ws_set", label: "ws-set 없이 종료 (확인된 건수)", unit: "count", sample: "" },
+    { key: "conflict_rework", label: "충돌 수정 실행", unit: "count", sample: "" },
   ] },
 ];
+
+export const views = [
+  { key: "all", label: "전체" }, { key: "codex", label: "Codex" }, { key: "claude", label: "Claude" }, { key: "compare", label: "비교" },
+] as const;
+export type View = (typeof views)[number]["key"];
+const agentTools: { tool: AgentTool; label: string }[] = [{ tool: "codex", label: "Codex" }, { tool: "claude", label: "Claude" }];
+
+function scoped(series: Series, tool: AgentTool, label = series.label): Series {
+  return { ...series, key: `${series.key}_${tool}`, metric: series.key, tool, label };
+}
+
+/** The series to show for one metric: itself, one tool's values, or Codex and Claude side by side. */
+export function seriesFor(series: Series, view: View): Series[] {
+  if (view === "all") return [series];
+  if (view !== "compare") return [scoped(series, view)];
+  return agentTools.map(({ tool, label }) => scoped(series, tool, label));
+}
+
+/** Charts for a view. The comparison splits multi-line charts so every chart has one Codex and one Claude line. */
+export function chartsFor(view: View): Chart[] {
+  if (view !== "compare") return charts.map((chart) => ({ ...chart, series: chart.series.flatMap((s) => seriesFor(s, view)) }));
+  return charts.flatMap((chart) => chart.series.map((s) => ({
+    title: chart.series.length > 1 ? `${chart.title} · ${s.label}` : chart.title, series: seriesFor(s, view),
+  })));
+}
+
+/** Rows of the marker comparison table; the comparison view puts each metric's Codex and Claude rows together. */
+export function comparisonRowsFor(view: View) {
+  return charts.flatMap((chart) => chart.series.flatMap((base) => {
+    const label = base.unit === "hours" ? `${chart.title} · ${base.label}` : base.label;
+    return seriesFor(base, view).map((series) => ({
+      series, label: view === "compare" ? `${label} · ${series.label}` : label,
+    }));
+  }));
+}
+
 const number = new Intl.NumberFormat("ko", { maximumFractionDigits: 1 });
 const axisNumber = new Intl.NumberFormat("ko", { maximumFractionDigits: 3 });
 export const integer = new Intl.NumberFormat("ko", { maximumFractionDigits: 0 });
@@ -60,21 +100,28 @@ export function display(value: number | null, unit: Unit, axis = false) {
   return format.format(value);
 }
 
-function tokenScope(period: Period) {
-  const { token_sources: sources } = period;
+function tokenScope({ token_sources: sources }: Counts) {
   if (sources.length === 1) return sources[0] === "claude" ? "Claude만" : "Codex만";
   return sources.length ? "Claude · Codex" : "";
 }
 
+/** Sample counts of the period for the series' tool (the whole period without one). */
+export function counts(period: Period, series: Series): Counts {
+  return series.tool ? period.tools[series.tool] : period;
+}
+
 export function sample(period: Period, series: Series) {
   const n = period.values[series.key].n;
-  if (series.key === "tokens_per_ticket") {
-    return `티켓 ${n}/${period.values.intervention_free.n}개${tokenScope(period) ? ` · ${tokenScope(period)}` : ""}`;
+  const metric = series.metric ?? series.key;
+  const scope = counts(period, series);
+  if (metric === "tokens_per_ticket") {
+    const tickets = period.values[series.tool ? `intervention_free_${series.tool}` : "intervention_free"].n;
+    return `티켓 ${n}/${tickets}개${tokenScope(scope) ? ` · ${tokenScope(scope)}` : ""}`;
   }
-  if (series.key === "missing_ws_set" && period.observed_until) {
-    return `ws-set 직접 추적 ${integer.format(n)}/${integer.format(period.work_execution_count)}개`;
+  if (metric === "missing_ws_set" && period.observed_until) {
+    return `ws-set 직접 추적 ${integer.format(n)}/${integer.format(scope.work_execution_count)}개`;
   }
-  if (series.sample === "실행") return `실행 ${integer.format(n)}/${integer.format(period.execution_count)}개`;
+  if (series.sample === "실행") return `실행 ${integer.format(n)}/${integer.format(scope.execution_count)}개`;
   if (!series.sample && period.observed_until) {
     const observed = (Date.parse(period.observed_until) - Date.parse(period.start)) / 86_400_000;
     return `관측 ${observed < 0.1 ? "0.1일 미만" : `${number.format(observed)}일`}`;

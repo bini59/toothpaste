@@ -102,6 +102,21 @@ class MetricsTests(unittest.TestCase):
         ):
             self.assertEqual(values[key], {"value": value, "n": n}, key)
         self.assertEqual(after["token_sources"], ["claude", "codex"])
+        # "main" started with Claude, so its ticket and PR metrics are Claude's; each run keeps its own tool.
+        for key, value, n in (
+            ("intervention_free_claude", 1, 1), ("intervention_free_codex", None, 0),
+            ("tokens_per_ticket_claude", 200, 1), ("tokens_per_ticket_codex", None, 0),
+            ("first_review_approval_claude", 1, 1), ("first_review_approval_codex", None, 0),
+            ("pr_to_merge_main_claude", 14, 1), ("pr_to_merge_main_codex", None, 0),
+            ("tools_per_run_claude", 4, 1), ("tools_per_run_codex", 8, 1),
+            ("dev_calls_claude", 2, 1), ("wait_calls_codex", 1, 1),
+            ("errors_claude", 1, 1), ("errors_codex", 0, 0),
+            ("missing_ws_set_claude", 1, 1), ("missing_ws_set_codex", 0, 1),
+        ):
+            self.assertEqual(values[key], {"value": value, "n": n}, key)
+        self.assertEqual(after["tools"]["claude"], {"token_sources": ["claude", "codex"], "token_runs": 2, "linked_runs": 2,
+                                                    "execution_count": 1, "work_execution_count": 1})
+        self.assertEqual(after["tools"]["codex"]["execution_count"], 1)
         first_week = next(week for week in report["weeks"] if week["start"] == metrics.iso(mark))
         prev_week = next(week for week in report["weeks"] if week["end"] == metrics.iso(mark))
         self.assertEqual(first_week["values"]["first_review_approval"], {"value": 0.5, "n": 2})
