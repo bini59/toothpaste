@@ -38,7 +38,7 @@ import time
 
 from . import runner as R
 from . import devserver, worktree_dev
-from .core import db, dispatch_lock, event, gh_json, now, orca_json, run
+from .core import db, dispatch_lock, event, gh_json, now, orca_json, project_map, run
 from .track import deployed_sha, track_config
 
 WORKSPACES = os.path.expanduser("~/orca/workspaces") + "/"  # legacy: worktrees Orca made before the local runner
@@ -517,11 +517,13 @@ def docker_prune(con, log=print):
 def cleanup_queue() -> list[dict]:
     """Worktrees the agent should judge: PRs not mechanically found in production, but with signs that they may be."""
     con = db()
+    repos = project_map()["repos"]
     out = []
     for c in con.execute("""SELECT c.*, rp.path repo_path, rp.github FROM cleanups c LEFT JOIN repos rp ON rp.name=c.repo
                             WHERE c.status='ambiguous' AND (c.agent_sha IS NULL OR c.agent_sha != c.prod_sha)"""):
         cfg = track_config().get(c["repo"], {})
         out.append({"path": c["path"], "key": c["key"], "repo": c["repo"], "github": c["github"], "repo_path": c["repo_path"],
+                    "repo_instructions": (repos.get(c["repo"]) or {}).get("agent_instructions"),
                     "branch": c["branch"], "prod_branch": cfg.get("prod_branch"), "prod_sha": c["prod_sha"],
                     "prod_note": c["prod_note"], "prs": [p for p in json.loads(c["prs_json"] or "[]") if not p.get("live")]})
     return out

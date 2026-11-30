@@ -179,6 +179,7 @@ def diff_queue(con=None) -> list[dict]:
         d["repo_path"] = rp and rp["path"]
         d["compare_url"] = f"https://github.com/{r['github']}/compare/{r['prod_branch']}...{r['staging_branch']}"
         d["train"] = rules.get(r["repo"], {}).get("train", False)
+        d["repo_instructions"] = (repos.get(r["repo"]) or {}).get("agent_instructions")
         # repo.<name>.depends_on: repos whose production this staging change may need first (prompts/automation_diff.md)
         d["depends_on"] = [{"repo": n, "github": (repos.get(n) or {}).get("github"),
                             "prod_branch": ((rules.get(n) or {}).get("prod") or {}).get("branch")}

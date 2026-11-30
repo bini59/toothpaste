@@ -444,6 +444,7 @@ export interface RepoConf {
   depends_on?: string[] | null;
   /** this repo's ticket agents; empty values = global agent tool / the CLI's own config */
   agent?: AgentConf | null;
+  agent_instructions?: string | null;
   checks: CheckCmd[];
   ci: boolean;
   review: { max_rework_rounds?: number | string | null };
@@ -465,6 +466,7 @@ export type GlobalConf = Record<string, unknown> & {
   agent: string;
   /** per-role agent cards (TP-168); a missing role follows `agent` */
   agents: Partial<Record<"work" | "review" | "check", AgentConf>>;
+  agent_instructions: string;
   worktree_root: string;
   clone_root: string;
   branch_prefix: string;

@@ -176,7 +176,11 @@ class CheckGateTest(unittest.TestCase):
         self.checks(lint="pass", test="running")
         self.assertNotIn("A", self.queue())
         self.checks(lint="pass", test="flaky")
-        q = self.queue()["A"]
+        with mock.patch.object(review, "project_map", return_value={"repos": {"r": {"agent_instructions": "Review r"}}}):
+            queue = self.queue()
+        q = queue["A"]
+        self.assertEqual(q["repo_instructions"], "Review r")
+        self.assertIsNone(queue["B"]["repo_instructions"])
         self.assertEqual([(c["name"], c["status"]) for c in q["checks"]], [("lint", "pass"), ("test", "flaky")])
         self.assertTrue(q["checks"][0]["log_path"].endswith("lint.log"))
 

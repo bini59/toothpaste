@@ -284,7 +284,8 @@ def _dispatch(con, dry_run, log, only):
                 setup, prep = prepare_worktree(repo["repo"], repo["path"], wt["path"])
                 agent = R.repo_extra(repo["repo"]).get("agent")
                 description = R.describe(agent)
-                handle = R.launch(wt["path"], brief, name, setup=setup, repo_path=repo["path"], agent=agent, capture_final=True)
+                handle = R.launch(wt["path"], brief, name, setup=setup, repo_path=repo["path"], agent=agent,
+                                  capture_final=True, repo=repo["repo"])
         except notion.NotionError as e:
             event(con, "error", f"{t['key']}: {e}", t["gid"])
             con.commit()
