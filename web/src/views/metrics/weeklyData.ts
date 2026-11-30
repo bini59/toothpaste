@@ -26,6 +26,8 @@ export const production: Series[] = [
   { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰", unit: "tokens", sample: "티켓" },
   { key: "work_minutes_ticket_mean", label: "티켓당 실질 작업 시간", unit: "minutes", sample: "티켓", spread: "work_minutes_ticket" },
   { key: "review_minutes_ticket_mean", label: "티켓당 실질 리뷰 시간", unit: "minutes", sample: "티켓", spread: "review_minutes_ticket" },
+  { key: "work_minutes_run_mean", label: "작업 실행 한 번 시간", unit: "minutes", sample: "작업 실행", spread: "work_minutes_run" },
+  { key: "review_minutes_run_mean", label: "리뷰 한 번 시간", unit: "minutes", sample: "리뷰", spread: "review_minutes_run" },
 ];
 export const stats = [["mean", "평균"], ["p50", "p50"], ["p75", "p75"], ["p99", "p99"]] as const;
 function spreadSeries(key: string, sample: string): Series[] {
@@ -40,8 +42,6 @@ function durationSeries(key: string): Series[] {
 export const charts: Chart[] = [
   ...production.map((metric) => ({ title: metric.label,
     series: metric.spread ? spreadSeries(metric.spread, metric.sample) : [metric] })),
-  { title: "작업 실행 한 번 시간", series: spreadSeries("work_minutes_run", "작업 실행") },
-  { title: "리뷰 한 번 시간", series: spreadSeries("review_minutes_run", "리뷰") },
   { title: "첫 AI 리뷰 승인율", series: [{ key: "first_review_approval", label: "첫 AI 리뷰 승인율", unit: "percent", sample: "PR" }] },
   { title: "PR당 평균 수정 라운드", series: [{ key: "rework_rounds", label: "PR당 평균 수정 라운드", unit: "rounds", sample: "PR" }] },
   { title: "PR 생성 → 머지 중앙값", series: durationSeries("pr_to_merge") },
@@ -105,14 +105,19 @@ export function spreadLine(period: Period, series: Series) {
 
 /** Rows of the marker comparison table, one per metric; in the comparison view a row holds the Codex and Claude series. */
 export function comparisonRowsFor(view: View) {
-  return charts.flatMap((chart) => chart.series.map((base) => ({
-    key: base.key, series: seriesFor(base, view),
-    label: base.unit === "hours" || base.unit === "minutes" ? `${chart.title} · ${base.label}`
-      : base.totalOnly && view !== "all" ? `${base.label} (전체만)` : base.label,
-    /** Shown on its own line next to the name, so a narrow table never cuts it off. */
-    scope: base.totalOnly && view !== "all" ? "전체만" : null,
-    name: base.unit === "hours" || base.unit === "minutes" ? `${chart.title} · ${base.label}` : base.label,
-  })));
+  return charts.flatMap((chart) => chart.series.map((base) => {
+    const line = base.unit === "hours" || base.unit === "minutes";
+    return {
+      key: base.key, series: seriesFor(base, view),
+      label: line ? `${chart.title} · ${base.label}`
+        : base.totalOnly && view !== "all" ? `${base.label} (전체만)` : base.label,
+      /** Shown on its own line next to the name, so a narrow table never cuts it off. */
+      scope: base.totalOnly && view !== "all" ? "전체만" : null,
+      /** A duration line (평균, p50, milestone…) goes under the chart title on its own line, so a narrow table shows it. */
+      name: line ? chart.title : base.label,
+      detail: line ? base.label : null,
+    };
+  }));
 }
 
 const number = new Intl.NumberFormat("ko", { maximumFractionDigits: 1 });

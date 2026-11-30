@@ -152,7 +152,8 @@ def _active_records(con, agents, first_tool):
 
     A review run that covers several PRs is split at metric_review_starts (inferred from saved reviews for older
     runs, the same windows its tokens are shared by): a ticket's share runs from its review start to the next start
-    or the end of the run. Tickets keep the tool of their first work run (first_tool, as for every other metric)."""
+    or the end of the run. Unlike tokens, the setup before a recorded first review start is nobody's review time.
+    Tickets keep the tool of their first work run (first_tool, as for every other metric)."""
     work, reviews = defaultdict(list), defaultdict(list)
     saved = review_saves(con)
     for r in agents:
@@ -163,7 +164,7 @@ def _active_records(con, agents, first_tool):
         if r["kind"] == "work" and r["ticket_gid"]:
             work[r["ticket_gid"]].append((start, end, r["tool"]))
         elif r["kind"] == "review":
-            boundaries, owners = _review_windows(con, r["log"], start, end, saved)
+            boundaries, owners = _review_windows(con, r["log"], start, end, saved, charge_setup=False)
             for i, gid in enumerate(owners):
                 share_end = boundaries[i + 1] if i + 1 < len(boundaries) else end
                 if share_end > boundaries[i]:

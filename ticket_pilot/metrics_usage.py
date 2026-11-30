@@ -121,8 +121,11 @@ def review_saves(con):
     return by_log, legacy, [row["second"] for row in legacy]
 
 
-def _review_windows(con, log, start, end, saved=None):
-    """Return boundaries and owners. Charge shared setup/teardown to the first/last review."""
+def _review_windows(con, log, start, end, saved=None, charge_setup=True):
+    """Return boundaries and owners. Charge shared setup/teardown to the first/last review.
+
+    With charge_setup=False (review time), a recorded first review start is kept, so the setup before it belongs
+    to no PR; a start inferred from saved reviews has no better bound than the run start either way."""
     starts = [tuple(r) for r in con.execute("""SELECT at,ticket_gid FROM metric_review_starts
                                                WHERE log=? AND at BETWEEN ? AND ? ORDER BY at""", (str(log), start, end))]
     if saved is None:
@@ -150,7 +153,8 @@ def _review_windows(con, log, start, end, saved=None):
     if not starts:
         return [], []
     starts.sort(key=lambda row: row[0])
-    starts[0] = (start, starts[0][1])
+    if charge_setup:
+        starts[0] = (start, starts[0][1])
     boundaries, owners = zip(*starts)
     return boundaries, owners
 

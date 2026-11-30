@@ -29,8 +29,11 @@ assert.deepEqual(byTitle(chartsFor("codex"), "리뷰 한 번 시간").series.map
   ["review_minutes_run_mean_codex", "review_minutes_run_p50_codex", "review_minutes_run_p75_codex", "review_minutes_run_p99_codex"]);
 for (const view of ["all", "codex", "claude", "compare"]) assert.equal(overviewChartsFor(view).length, production.length);
 assert.deepEqual(overviewChartsFor("compare").map((chart) => chart.title),
-  ["무개입 프로덕션 도달률", "프로덕션 티켓당 토큰", "티켓당 실질 작업 시간 · 평균", "티켓당 실질 리뷰 시간 · 평균"]);
-assert.equal(comparisonRowsFor("compare").find((row) => row.key === "work_minutes_run_p75").label, "작업 실행 한 번 시간 · p75");
+  ["무개입 프로덕션 도달률", "프로덕션 티켓당 토큰", "티켓당 실질 작업 시간 · 평균", "티켓당 실질 리뷰 시간 · 평균",
+    "작업 실행 한 번 시간 · 평균", "리뷰 한 번 시간 · 평균"]);
+const runRow = comparisonRowsFor("compare").find((row) => row.key === "work_minutes_run_p75");
+assert.deepEqual([runRow.label, runRow.name, runRow.detail], ["작업 실행 한 번 시간 · p75", "작업 실행 한 번 시간", "p75"]);
+assert.equal(comparisonRowsFor("all").find((row) => row.key === "first_review_approval").detail, null);
 
 // One table row per metric; the comparison row carries both tools so a narrow screen shows them together.
 const rows = comparisonRowsFor("compare");

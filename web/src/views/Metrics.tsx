@@ -172,9 +172,10 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           {(!report.initialized || report.pending > 0) && <p className="shrink-0 text-xs text-text-muted">
             {report.initialized ? `실행 중 또는 집계 대기 ${integer.format(report.pending)}개` : "첫 tick에서 이전 실행의 사용량 집계를 시작해요."}
           </p>}
-          <div className="grid min-h-[218px] min-w-0 flex-1 auto-rows-[minmax(218px,1fr)] gap-3 sm:grid-cols-2">
+          {/* Rows grow to their content (title, plot, week select, multi-line legend) so a legend never spills over. */}
+          <div className="grid min-h-[218px] min-w-0 flex-1 auto-rows-[minmax(min-content,1fr)] gap-3 sm:grid-cols-2">
             {overviewCharts.map((chart, i) => (
-              <div key={`${view}:${chart.title}`} className={cn("min-h-0 min-w-0 flex-col sm:flex", overviewIndex === i ? "flex" : "hidden")}>
+              <div key={`${view}:${chart.title}`} className={cn("min-h-[218px] min-w-0 flex-col sm:flex", overviewIndex === i ? "flex" : "hidden")}>
                 <WeeklyChart chart={chart} report={report} selected={selected} onMarkerSelect={chooseMarker} />
               </div>
             ))}
@@ -326,16 +327,16 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
       ]} renderRow={(row) => (
         <>
           <th scope="row" className="px-2 font-medium sm:px-3">
-            {row.series.length === 1 && !row.scope ? <span className="block truncate" title={row.label}>{row.label}</span>
-              : row.scope ? <span className="flex min-w-0 items-center gap-1" title={row.label}>
-                <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-4 sm:text-sm sm:leading-5">{row.name}</span>
-                <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">{row.scope}</span>
-              </span>
-              : <span className="flex min-w-0 items-center gap-1">
-                <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-4 sm:text-sm sm:leading-5" title={row.label}>{row.label}</span>
-                <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">
-                  {row.series.map((series) => <span key={series.key} className="block">{series.label}</span>)}
+            {row.series.length === 1 && !row.scope && !row.detail ? <span className="block truncate" title={row.label}>{row.label}</span>
+              : <span className="flex min-w-0 items-center gap-1" title={row.label}>
+                <span className="min-w-0 flex-1">
+                  <span className="line-clamp-2 text-xs leading-4 sm:text-sm sm:leading-5">{row.name}</span>
+                  {row.detail && <span className="block truncate text-xs leading-4 font-semibold">{row.detail}</span>}
                 </span>
+                {row.scope && <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">{row.scope}</span>}
+                {row.series.length > 1 && <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">
+                  {row.series.map((series) => <span key={series.key} className="block">{series.label}</span>)}
+                </span>}
               </span>}
           </th>
           {periods.map(({ label, period }) => <td key={label} className="px-1 sm:px-2">
