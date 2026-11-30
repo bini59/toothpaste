@@ -177,6 +177,10 @@ def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owne
     if (adapter := reader(tool)) and (path := adapter.locate(meta, session, subagents=True)):
         usage = adapter.read(path, start, end, on_call=on_call, on_tool=on_tool, subagents=True)
         readable = usage is not None
+        if not readable and path.suffix == ".zst" and not codex.can_decode_zst():
+            # Not this file's fault: the host cannot decode zstd now (missing or broken decoder). Callers keep the
+            # run for a later read instead of treating the session as unreadable for good (TOOTHPASTE-117).
+            raise codex.DecoderUnavailable(f"cannot decode {path}")
     return tool, tokens, len(seen) if readable else None, patterns, shares
 
 
@@ -211,12 +215,19 @@ def collect(con, batch=40, budget=8):
             con.commit()
         elif (end := _end(row, log, start)) is not None:
             boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
+            reread = False
             try:
                 tool, tokens, calls, patterns, shares = measure(log, meta, start, end, boundaries, owners)
+            except codex.DecoderUnavailable:
+                # Record the run like an unreadable one, and (re)open the re-read pass, which waits for a decoder.
+                tool, tokens, calls, patterns, shares = "codex", None, None, (0, 0, 0), dict.fromkeys(owners)
+                reread = True
             except (OSError, ValueError, TypeError, OverflowError):
                 # An unreadable retained log still counts toward coverage and must not hold up newer runs.
                 tool, tokens, calls, patterns, shares = None, None, None, (0, 0, 0), dict.fromkeys(owners)
             with con:
+                if reread:
+                    con.execute("DELETE FROM meta WHERE k IN (?,?)", (REREAD, f"{REREAD}_after"))
                 con.execute("""UPDATE metric_agent_runs SET started_at=?,finished_at=?,tool=?,tokens=?,tool_calls=?,
                                help_calls=?,dev_calls=?,wait_calls=? WHERE log=?""",
                             (start, end, tool, tokens, calls, *patterns, str(log)))
@@ -239,7 +250,9 @@ def _reread_codex(con, deadline):
     """TOOTHPASTE-117: Codex 0.171+ compresses finished rollouts (.jsonl.zst), which the reader used to miss.
     Read finished Codex runs without tokens once more, a few per tick (cursor: meta codex_zst_reread_after).
     A run is only updated when its tokens are read now; otherwise its row (finish time, counts) stays as is.
-    The pass waits until this host can decode .zst, so installing zstd later still recovers the old runs."""
+    The pass waits until this host can decode .zst, so installing or repairing zstd later still recovers the old runs:
+    it stops without moving its cursor when the decoder fails mid-pass, and collect() reopens it for runs that
+    finished while the decoder did not work."""
     if meta_get(con, REREAD) or not codex.can_decode_zst():
         return
     after = meta_get(con, f"{REREAD}_after", "")
@@ -258,6 +271,8 @@ def _reread_codex(con, deadline):
                 tool, tokens, calls, patterns, shares = measure(log, meta, start, end, boundaries, owners)
                 if tool == "codex" and tokens is not None:
                     found = tokens, calls, patterns, shares
+            except codex.DecoderUnavailable:
+                return  # the decoder broke: retry from this run once it works again
             except (OSError, ValueError, TypeError, OverflowError):
                 pass
         with con:

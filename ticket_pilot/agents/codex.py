@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -30,9 +29,24 @@ except ImportError:
     _ZstdError = OSError
 
 
+class DecoderUnavailable(OSError):
+    """A .jsonl.zst rollout could not be read because this host cannot decode zstd at all (not a broken file)."""
+
+
+# "tp\n" as a zstd frame of one raw block: a working decoder prints it back.
+_PROBE = b"\x28\xb5\x2f\xfd\xa0\x03\x00\x00\x00\x19\x00\x00tp\n"
+
+
 def can_decode_zst() -> bool:
-    """Whether a .jsonl.zst rollout can be read here (compression.zstd or the zstd CLI)."""
-    return _zstd is not None or shutil.which("zstd") is not None
+    """Whether a .jsonl.zst rollout can be read here: compression.zstd, or a zstd CLI that really decodes a probe
+    frame. Finding the file is not enough: a zstd whose interpreter or libraries are missing cannot run."""
+    if _zstd is not None:
+        return True
+    try:
+        done = subprocess.run(["zstd", "-dcq"], input=_PROBE, capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and done.stdout == b"tp\n"
 
 
 @contextmanager

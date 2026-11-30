@@ -70,10 +70,10 @@ def zstd_frame(data: bytes) -> bytes:
     return bytes(out)
 
 
-# Stands in for `zstd -dcq -- <path>` on machines without it: decodes zstd_frame() output only.
+# Stands in for `zstd -dcq [-- <path>]` on machines without it: decodes zstd_frame() output only.
 FAKE_ZSTD = """import struct, sys
-assert sys.argv[1:3] == ["-dcq", "--"], sys.argv
-raw = open(sys.argv[3], "rb").read()
+assert sys.argv[1] == "-dcq" and sys.argv[2:3] in ([], ["--"]), sys.argv
+raw = open(sys.argv[3], "rb").read() if sys.argv[2:] else sys.stdin.buffer.read()
 if raw[:5] != b"\\x28\\xb5\\x2f\\xfd\\xa0":
     sys.exit("zstd: unknown header")
 pos, last = 9, 0
@@ -207,6 +207,73 @@ class AgentReaderTest(unittest.TestCase):
         broken = self._fake_zstd(FAKE_ZSTD + "sys.exit('zstd: truncated input')\n")
         with mock.patch.object(codex, "_zstd", None), mock.patch.dict(os.environ, {"PATH": broken}):
             self.assertEqual(self._read_all(zst), (None, [], [], []))
+
+    def _broken_zstd(self):
+        """An executable zstd that cannot run (its interpreter is missing), like one with broken libraries."""
+        bindir = self.root / "broken-bin"
+        bindir.mkdir(exist_ok=True)
+        exe = bindir / "zstd"
+        exe.write_text("#!/nonexistent/interpreter\n", encoding="utf-8")
+        exe.chmod(0o755)
+        return str(bindir)
+
+    def test_codex_decoder_check_runs_the_cli(self):
+        empty = self.root / "empty"
+        empty.mkdir()
+        self.assertEqual(codex._PROBE, zstd_frame(b"tp\n"))
+        with mock.patch.object(codex, "_zstd", None):
+            for path, works in ((str(empty), False), (self._broken_zstd(), False), (self._fake_zstd(), True)):
+                with mock.patch.dict(os.environ, {"PATH": path}):
+                    self.assertIs(codex.can_decode_zst(), works, path)
+                    self.assertEqual(shutil.which("zstd") is not None, path != str(empty))
+            # a zstd that runs but prints something else does not count either
+            with mock.patch.dict(os.environ, {"PATH": self._fake_zstd(FAKE_ZSTD + "print('?')\n")}):
+                self.assertFalse(codex.can_decode_zst())
+
+    def test_codex_metrics_read_again_once_a_broken_decoder_works(self):
+        from ticket_pilot import metrics_usage
+
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        con.executescript(core.SCHEMA)
+        core._migrate(con)
+        core.meta_set(con, "metrics_history_discovered", True)
+        logs = [self._codex_log(name, split_stderr=False) for name in ("first", "second")]
+        expected = metrics_usage.measure(logs[0], metrics_usage._meta(logs[0]), self.start, self.end)[1]
+        self.assertEqual(expected, 1350)
+        self._zst()
+        self.rollout.unlink()  # Codex 0.171+ keeps only the compressed rollout
+
+        def rows():
+            return [tuple(r) for r in con.execute("SELECT finished_at,tokens FROM metric_agent_runs ORDER BY log")]
+
+        def collect(path, log):
+            con.execute("INSERT INTO metric_agent_runs(log,kind,started_at) VALUES(?,'work',?)", (str(log), self.start))
+            with mock.patch.dict(os.environ, {"PATH": path}):
+                metrics_usage.collect(con)
+
+        with mock.patch.object(codex, "_zstd", None):
+            # the decoder is on PATH but cannot run: the run finishes without tokens and the pass stays open
+            collect(self._broken_zstd(), logs[0])
+            self.assertEqual(rows(), [(self.end, None)])
+            self.assertIsNone(core.meta_get(con, metrics_usage.REREAD))
+            # once it works, the next tick reads the tokens and closes the pass
+            with mock.patch.dict(os.environ, {"PATH": self._fake_zstd()}):
+                metrics_usage.collect(con)
+            self.assertEqual(rows(), [(self.end, expected)])
+            self.assertTrue(core.meta_get(con, metrics_usage.REREAD))
+            # a run finished while the decoder is broken again reopens the pass, which picks it up after repair
+            collect(self._broken_zstd(), logs[1])
+            self.assertEqual(rows(), [(self.end, expected), (self.end, None)])
+            self.assertIsNone(core.meta_get(con, metrics_usage.REREAD))
+            # the pass stops on a decoder failure mid-way, without moving its cursor
+            with mock.patch.object(codex, "can_decode_zst", side_effect=[True, False]):
+                metrics_usage._reread_codex(con, float("inf"))
+            self.assertIsNone(core.meta_get(con, f"{metrics_usage.REREAD}_after"))
+            with mock.patch.dict(os.environ, {"PATH": self._fake_zstd()}):
+                metrics_usage.collect(con)
+            self.assertEqual(rows(), [(self.end, expected), (self.end, expected)])
 
     @unittest.skipUnless(codex._zstd or shutil.which("zstd"), "needs Python 3.14+ or the zstd CLI")
     def test_codex_compressed_rollout_with_the_real_decoder(self):
