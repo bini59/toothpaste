@@ -17,6 +17,7 @@ MAX_DAYS = 90
 INTERVENTIONS = ("ws_set_blocked", "reply", "unblock", "review_override", "check_override", "manual_rework")
 MERGE_TARGETS = ("milestone", "staging", "main", "other")
 TOKEN_STAGES = ("work", "review")  # 실행 = work runs (first work, rework, conflict, unblock); 검증 = AI review
+# Agent CLIs a metric can be split by (metric_agent_runs.tool). Each period also reports `<metric>_<tool>`.
 TOOLS = ("codex", "claude")
 
 
@@ -106,7 +107,7 @@ def _records(con, rules):
             if match := re.search(r"PR #(\d+)", message):
                 caps.add((gid, int(match[1]), at))
         else:
-            stability.append((at, kind, message))
+            stability.append((at, kind, message, gid))
     # The old inbox keeps BLOCKED reports even after the workspace comment/status was overwritten.
     for row in con.execute("""SELECT ticket_gid,ts,body FROM notifications WHERE kind='blocked'
                               UNION ALL
@@ -123,10 +124,10 @@ def _records(con, rules):
                               FROM reviews r LEFT JOIN prs p ON p.url=r.pr_url ORDER BY r.id"""):
         at, rework = timestamp(row["created_at"]), timestamp(row["rework_at"])
         if row["source"] is None and not row["manual"] and at is not None:
-            first_reviews.setdefault(row["pr_url"], (at, row["verdict"]))
+            first_reviews.setdefault(row["pr_url"], (at, row["verdict"], row["ticket_gid"]))
         if rework is not None and any((row["ticket_gid"], row["number"], rework + offset) in caps for offset in (0, 1)):
             rework = None
-        reviews.append((row["pr_url"], at, rework))
+        reviews.append((row["pr_url"], at, rework, row["ticket_gid"]))
 
     usage = defaultdict(list)
     for row in con.execute("""SELECT ticket_gid,started_at,tool,tokens,'work' AS stage FROM metric_agent_runs
@@ -136,14 +137,20 @@ def _records(con, rules):
                               JOIN metric_agent_runs a ON a.log=r.log"""):
         usage[row["ticket_gid"]].append((row["started_at"], row["tool"], row["tokens"], row["stage"]))
     agents = con.execute("SELECT * FROM metric_agent_runs WHERE finished_at>0").fetchall()
-    return prs, production, intervention, stability, first_reviews, reviews, usage, agents
-
-
-def _first_work_tool(runs, at):
-    """The tool of the ticket's first measured work run: per-tool views put a ticket under it."""
-    work = sorted((started, tool) for started, tool, _, stage in runs
-                  if stage == "work" and tool and started is not None and started <= at)
-    return work[0][1] if work else None
+    # A ticket belongs to the tool of its first work run (mixed tickets count once). When that run's tool is
+    # unknown (unreadable log), the ticket stays out of every tool and only counts in the totals.
+    first_tool, work_starts = {}, defaultdict(list)
+    for row in con.execute("""SELECT ticket_gid,started_at,tool FROM metric_agent_runs
+                              WHERE kind='work' AND ticket_gid IS NOT NULL
+                              ORDER BY started_at IS NULL,started_at,rowid"""):
+        first_tool.setdefault(row["ticket_gid"], row["tool"])
+        if row["started_at"] is not None:
+            work_starts[row["ticket_gid"]].append((row["started_at"], row["tool"]))
+    # Run events take the tool of the run they belong to. conflict_rework is written right after relaunch()
+    # registers the conflict run; agent_exit/agent_timeout events left here have no linked run, so no tool.
+    stability = [(at, kind, message, gid, _launched_tool(work_starts.get(gid, ()), at) if kind == "conflict_rework"
+                  else None) for at, kind, message, gid in stability]
+    return prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool
 
 
 def _token_split(splits):
@@ -159,10 +166,23 @@ def _token_split(splits):
     return values
 
 
-def _period(records, start, end, observed_until):
-    prs, production, intervention, stability, first_reviews, reviews, usage, agents = records
-    observed_end = min(end, observed_until)
-    cohort = {gid: at for gid, at in production.items() if _inside(at, start, observed_end)}
+RELAUNCH_SLACK = 300
+
+
+def _launched_tool(starts, at):
+    """Tool of the latest work run started shortly before an event that reports its launch."""
+    tools = [tool for started, tool in starts if at - RELAUNCH_SLACK <= started <= at + 60]
+    return tools[-1] if tools else None
+
+
+def _values(records, start, observed_end, tool=None):
+    """Metric values and sample counts for one period, for every tool (None) or one TOOLS entry.
+
+    Ticket and PR metrics (and ticket errors) follow the tool of the ticket's first work run, run metrics the
+    tool of each run. Items whose tool is unknown only count when tool is None."""
+    prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool = records
+    ours = (lambda gid: True) if tool is None else (lambda gid: gid is not None and first_tool.get(gid) == tool)
+    cohort = {gid: at for gid, at in production.items() if _inside(at, start, observed_end) and ours(gid)}
     no_intervention = sum(intervention.get(gid, float("inf")) > at for gid, at in cohort.items())
     ticket_tokens, sources, stage_tokens = [], set(), {}
     linked, measured = 0, 0
@@ -181,13 +201,13 @@ def _period(records, start, end, observed_until):
         "tokens_per_ticket": _sample(ticket_tokens),
     }
     values |= _token_split(stage_tokens.values())
-    for tool in TOOLS:
-        values |= {f"{key}_{tool}": value for key, value in _token_split(
-            split for gid, split in stage_tokens.items() if _first_work_tool(usage[gid], cohort[gid]) == tool).items()}
 
-    first = [verdict == "approve" for at, verdict in first_reviews.values() if _inside(at, start, observed_end)]
+    first = [verdict == "approve" for at, verdict, gid in first_reviews.values()
+             if _inside(at, start, observed_end) and ours(gid)]
     rounds = defaultdict(int)
-    for url, at, rework in reviews:
+    for url, at, rework, gid in reviews:
+        if not ours(gid):
+            continue
         if _inside(at, start, observed_end):
             rounds.setdefault(url, 0)
         if _inside(rework, start, observed_end):
@@ -197,6 +217,8 @@ def _period(records, start, end, observed_until):
 
     ready_times, production_times = defaultdict(list), defaultdict(list)
     for p in prs:
+        if not ours(p["ticket_gid"]):
+            continue
         created, merged, prod, target = p["created_at"], p["merged_at"], p["prod_at"], p["target"]
         if _inside(merged, start, observed_end) and created is not None and created <= merged:
             ready_times[target].append((merged - created) / 3600)
@@ -206,13 +228,14 @@ def _period(records, start, end, observed_until):
         values[f"pr_to_merge_{target}"] = _sample(ready_times[target], median)
         values[f"merge_to_prod_{target}"] = _sample(production_times[target], median)
 
-    finished = [r for r in agents if _inside(r["finished_at"], start, observed_end)]
+    finished = [r for r in agents if _inside(r["finished_at"], start, observed_end) and tool in (None, r["tool"])]
     readable_agents = [r for r in finished if r["tool_calls"] is not None]
     values["tools_per_run"] = _sample([r["tool_calls"] for r in readable_agents])
     for key in ("help_calls", "dev_calls", "wait_calls"):
         values[key] = _metric(sum(r[key] for r in readable_agents) if readable_agents else None, len(readable_agents))
 
-    events = [(kind, message) for at, kind, message in stability if _inside(at, start, observed_end)]
+    events = [(kind, message) for at, kind, message, gid, run_tool in stability if _inside(at, start, observed_end)
+              and (tool is None or (ours(gid) if kind == "error" else run_tool == tool))]
     errors = {message for kind, message in events if kind == "error"}
     work = [r for r in finished if r["kind"] == "work"]
     tracked = [r for r in work if r["has_ws_set"] is not None]
@@ -224,9 +247,19 @@ def _period(records, start, end, observed_until):
                          ("conflict_rework", conflicts, conflicts))
     for key, count, samples in stability_metrics:
         values[key] = _metric(count if start < observed_end else None, samples)
+    return values, {"token_sources": sorted(sources), "token_runs": measured, "linked_runs": linked,
+                    "execution_count": len(finished), "work_execution_count": len(work)}
+
+
+def _period(records, start, end, observed_until):
+    observed_end = min(end, observed_until)
+    values, counts = _values(records, start, observed_end)
+    tools = {}
+    for tool in TOOLS:
+        scoped, tools[tool] = _values(records, start, observed_end, tool)
+        values |= {f"{key}_{tool}": metric for key, metric in scoped.items()}
     return {"start": iso(start), "end": iso(end), "observed_until": iso(observed_end) if start < observed_end else None,
-            "values": values, "token_sources": sorted(sources), "token_runs": measured, "linked_runs": linked,
-            "execution_count": len(finished), "work_execution_count": len(work)}
+            "values": values, **counts, "tools": tools}
 
 
 def report(con, *, mark_id=None, days=DEFAULT_DAYS, at=None, rules=None):
