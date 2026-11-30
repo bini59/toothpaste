@@ -71,6 +71,11 @@
 - **MCP** — [AgentMcp.tsx](../web/src/views/settings/AgentMcp.tsx)는 관리자용 `GET /api/agents/mcp`에서 서버 이름과 연결 방식을 읽고 `POST /api/agents/mcp`로 추가·수정·삭제를 저장한다. [agent_mcp.py](../ticket_pilot/http_api/agent_mcp.py)와 [mcp_config.py](../ticket_pilot/mcp_config.py)가 CLI별 전역·워크스페이스 파일과 Claude Code의 로컬 프로젝트 항목을 찾는다. 조회 때의 파일 버전으로 수정 충돌을 검사하고, 기존 값에 수정 내용을 적용한 다음 CLI 옵션을 검사한다. Codex는 도구별 승인 모드와 출력 한도, 환경변수, OAuth 등 중첩 옵션도 검사한다. 검증이 끝난 파일은 원자적으로 교체한다. [runner.py](../ticket_pilot/runner.py)에서 시작한 작업·리뷰·검사·채팅 프로세스는 각 CLI의 기본 설정 탐색을 사용한다. [test_http_api.py](../tests/test_http_api.py)가 세 CLI의 파일 저장, 권한, 충돌 처리, 응답에 표시되는 필드와 잘못된 Codex 옵션을 거부할 때의 원본 파일 보존을 검증한다.
 - **테스트** — [test_config.py](../tests/test_config.py), [test_agent_instructions.py](../tests/test_agent_instructions.py), [test_onboard.py](../tests/test_onboard.py), [test_notion.py](../tests/test_notion.py), [settings.check.mjs](../web/src/views/settings.check.mjs)
 
+## 에이전트 스킬 관리
+
+- [Skills.tsx](../web/src/views/settings/Skills.tsx)는 전역 설정과 저장소 설정의 스킬 섹션에서 에이전트별 설치 위치, 목록, `SKILL.md` 편집기와 설치 폼을 제공한다. `GET /api/agents/skills`는 에이전트와 선택적 등록 저장소 이름을 받아 목록을 읽고, 위치·이름·활성 상태를 함께 받으면 파일 본문과 리비전을 읽는다. `POST /api/agents/skills`는 설치, 편집, 활성화·비활성화, 삭제를 처리한다. [routes.py](../ticket_pilot/http_api/routes.py)가 두 경로에 호스트 루프백 또는 Docker 관리자 권한을 적용한다.
+- [HTTP 핸들러](../ticket_pilot/http_api/skills.py)는 입력을 검사하고, [skills.py](../ticket_pilot/skills.py)는 에이전트별 전역 경로와 등록된 체크아웃에 있는 스킬 폴더를 관리한다. ZIP은 임시 폴더에 푼 후 설치한다. 저장은 `SKILL.md`의 `content_revision`을 검사하고 본문 파일을 교체한다. 활성화·비활성화와 삭제는 본문과 패키지 전체의 경로·파일 상태를 반영한 `revision`을 검사한다. 지원 폴더를 읽을 수 없으면 상세 조회에서도 본문과 `content_revision`을 반환하고 패키지 `revision`은 `null`로 돌려준다. 활성화·비활성화는 `skills`와 옆의 `skills.disabled` 사이에서 폴더를 이동한다. 심볼릭 링크는 링크 자체만 검사하며, 스킬 폴더가 링크이면 링크 자체를 이동하거나 지울 수 있다. [test_http_api.py](../tests/test_http_api.py)는 두 범위의 작업 흐름, 지원 파일 변경 후 삭제 충돌, 읽을 수 없는 지원 폴더가 있는 스킬의 편집, 경로와 권한 검사를 검증한다.
+
 ## 프로젝트 채팅과 압축
 
 - **수신함** — [Inbox.tsx](../web/src/views/Inbox.tsx)는 `GET /api/chat/inbox`의 읽지 않은 답장과 파이프라인 알림을 함께 표시한다. 막힘 알림에는 티켓 키와 답변 필요 상태를 표시한다. 알림을 열면 `POST /api/notifications/read`로 읽음을 기록한다. [notifications.py](../ticket_pilot/notifications.py)는 조회할 때마다 기존 막힘 알림에도 상세 주소를 만들고, 상세를 열 수 없으면 마일스톤 보드, 원본 티켓, 전체 보드 순으로 가능한 화면에 연결한다.

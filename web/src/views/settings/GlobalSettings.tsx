@@ -20,6 +20,7 @@ import { Block, Check, CheckRow, Key, Row, Section, inputCls, numCls, selectCls 
 import { GitHubConnect } from "./GitHubConnect";
 import { SaveBar } from "./SaveBar";
 import { Sectioned, sectionOf, type SectionDef } from "./Sectioned";
+import { Skills } from "./Skills";
 import { ConfigLoading, useConfig, useConfigDraft } from "./useConfig";
 import { changed, fmt, num, same, text } from "./values";
 
@@ -61,6 +62,7 @@ function ThemeSection({ value, onPick }: { value: string; onPick: (id: string) =
 
 const GLOBAL_SECTIONS: SectionDef[] = [
   ["agents", "에이전트", ["agent", "agents", "agent_instructions", "max_active_runs", "agent_max_min", "agent_asana_write", "review", "check"]],
+  ["skills", "스킬", []],
   ["mcp", "MCP", []],
   ["git", "Git · GitHub", ["git_user", "branch_prefix", "worktree_root", "clone_root", "github_issues"]],
   ["asana", "Asana", ["asana_tag", "milestone_tag", "hidden_projects"]],
@@ -166,6 +168,7 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
             </>)}
           </div>
         )}
+        {shown === "skills" && <Skills />}
         {shown === "mcp" && <AgentMcp repos={repos.filter((r) => !!c.config.repo[r].path).sort()} />}
         {shown === "git" && (
           <div className="flex flex-col gap-4">
