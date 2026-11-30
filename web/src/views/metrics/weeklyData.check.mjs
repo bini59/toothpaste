@@ -15,6 +15,7 @@ for (const chart of compare) {
   if (["errors", "conflict_rework"].includes(chart.series[0].key)) {
     assert.deepEqual(chart.series.map((s) => [s.key, s.label]), [[chart.series[0].key, chart.series[0].label]]);
     assert.match(chart.series[0].label, /\(전체만\)$/);
+    assert.match(chart.title, /\(전체만\)$/);
   } else assert.deepEqual(chart.series.map((s) => s.label), ["Codex", "Claude"]);
 }
 assert.deepEqual(chartsFor("codex").at(-1).series.map((s) => s.key), ["errors", "missing_ws_set_codex", "conflict_rework"]);
@@ -28,6 +29,10 @@ assert.deepEqual(rows[0].series.map((s) => [s.key, s.label]),
   [["intervention_free_codex", "Codex"], ["intervention_free_claude", "Claude"]]);
 assert.equal(new Set(rows.map((row) => row.key)).size, rows.length);
 assert.equal(comparisonRowsFor("all").length, rows.length);
+const conflictRow = rows.find((row) => row.key === "conflict_rework");
+assert.deepEqual([conflictRow.name, conflictRow.scope, conflictRow.label], ["충돌 수정 실행", "전체만", "충돌 수정 실행 (전체만)"]);
+assert.equal(comparisonRowsFor("all").find((row) => row.key === "conflict_rework").scope, null);
+assert.equal(comparisonRowsFor("codex").find((row) => row.key === "errors").scope, "전체만");
 assert.deepEqual(comparisonRowsFor("claude")[0].series.map((s) => s.key), ["intervention_free_claude"]);
 
 // Sample notes read the tool's own counts.

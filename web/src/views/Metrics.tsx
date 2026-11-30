@@ -323,7 +323,11 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
       ]} renderRow={(row) => (
         <>
           <th scope="row" className="px-2 font-medium sm:px-3">
-            {row.series.length === 1 ? <span className="block truncate" title={row.label}>{row.label}</span>
+            {row.series.length === 1 && !row.scope ? <span className="block truncate" title={row.label}>{row.label}</span>
+              : row.scope ? <span className="flex min-w-0 items-center gap-1" title={row.label}>
+                <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-4 sm:text-sm sm:leading-5">{row.name}</span>
+                <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">{row.scope}</span>
+              </span>
               : <span className="flex min-w-0 items-center gap-1">
                 <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-4 sm:text-sm sm:leading-5" title={row.label}>{row.label}</span>
                 <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">

@@ -72,9 +72,12 @@ export function seriesFor(series: Series, view: View): Series[] {
  * (or the total alone for a metric without per-tool values). */
 export function chartsFor(view: View): Chart[] {
   if (view !== "compare") return charts.map((chart) => ({ ...chart, series: chart.series.flatMap((s) => seriesFor(s, view)) }));
-  return charts.flatMap((chart) => chart.series.map((s) => ({
-    title: chart.series.length > 1 ? `${chart.title} · ${s.label}` : chart.title, series: seriesFor(s, view),
-  })));
+  return charts.flatMap((chart) => chart.series.map((s) => {
+    const series = seriesFor(s, view);
+    // A total-only metric shows one line, whose legend name the chart hides, so its title carries the scope.
+    const name = s.totalOnly ? series[0].label : s.label;
+    return { title: chart.series.length > 1 ? `${chart.title} · ${name}` : s.totalOnly ? `${chart.title} (전체만)` : chart.title, series };
+  }));
 }
 
 /** Rows of the marker comparison table, one per metric; in the comparison view a row holds the Codex and Claude series. */
@@ -82,6 +85,9 @@ export function comparisonRowsFor(view: View) {
   return charts.flatMap((chart) => chart.series.map((base) => ({
     key: base.key, series: seriesFor(base, view),
     label: base.unit === "hours" ? `${chart.title} · ${base.label}` : base.totalOnly && view !== "all" ? `${base.label} (전체만)` : base.label,
+    /** Shown on its own line next to the name, so a narrow table never cuts it off. */
+    scope: base.totalOnly && view !== "all" ? "전체만" : null,
+    name: base.unit === "hours" ? `${chart.title} · ${base.label}` : base.label,
   })));
 }
 
