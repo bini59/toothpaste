@@ -25,6 +25,7 @@ class Route:
 
 
 AGENT_LOGIN_403 = "에이전트 로그인은 이 컴퓨터(127.0.0.1)에서만 할 수 있어요 (Docker 모드: TP_ADMINS의 사람만)"
+AGENT_INSTRUCTIONS_403 = "지침 파일은 이 컴퓨터(127.0.0.1) 또는 Docker 관리자만 읽고 편집할 수 있어요"
 AGENT_MCP_403 = "MCP 설정은 이 컴퓨터(127.0.0.1) 또는 Docker 관리자만 관리할 수 있어요."
 LAN_ADMIN_403 = "로컬망 공유 설정과 강제 로그아웃은 이 맥(127.0.0.1)에서만 할 수 있어요"
 MODE_ADMIN_403 = "실행 방식은 이 컴퓨터(127.0.0.1)에서만 바꿀 수 있어요 (Docker 모드: TP_ADMINS의 사람만)"
@@ -45,6 +46,8 @@ ROUTES = {
         "/api/agents/codex/login": Route(connections.get_codex_login, admin_error=AGENT_LOGIN_403),
         "/api/config": Route(settings.get_config),
         "/api/config/history": Route(settings.get_config_history),
+        "/api/config/agent-instruction-file": Route(settings.get_instruction_file, Query.OPTIONAL,
+                                                      admin_error=AGENT_INSTRUCTIONS_403),
         "/api/config/check-log": Route(settings.get_check_log, Query.REQUIRED),
         "/api/config/export": Route(settings.get_export),
         "/api/themes": Route(settings.get_themes),
@@ -95,6 +98,7 @@ ROUTES = {
         "/api/config": Route(settings.post_config),  # changes touching lan_share also require admin
         "/api/config/agent-preview": Route(settings.post_agent_preview),
         "/api/config/import": Route(settings.post_import),
+        "/api/config/agent-instruction-file": Route(settings.post_instruction_file, admin_error=AGENT_INSTRUCTIONS_403),
         "/api/config/check-run": Route(settings.post_check_run),
         "/api/onboard/check-path": Route(settings.post_check_path),
         "/api/onboard/clone": Route(settings.post_clone),
