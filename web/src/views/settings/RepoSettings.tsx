@@ -7,7 +7,7 @@ import { Table } from "../../components/Table";
 import { ago, type Status } from "../../lib";
 import type { CheckCmd, ConfigState, DeployRule, RepoConf, State, TrialRun } from "../../types";
 import { AgentFields } from "./AgentFields";
-import { AgentInstructions } from "./AgentInstructions";
+import { AgentInstructions, type InstructionFileEditor } from "./AgentInstructions";
 import { Block, Check, CheckRow, Key, Row, Section, areaCls, inputCls, numCls, selectCls } from "./Form";
 import { SaveBar } from "./SaveBar";
 import type { SectionDef, SectionGroup } from "./Sectioned";
@@ -355,8 +355,9 @@ export const REPO_SECTIONS: SectionDef[] = [
 ];
 
 /** Provides the selected repo's draft and one section to the project settings layout. */
-export function RepoSettings({ name, c, s, shown, isDefault, onReload, children }: {
+export function RepoSettings({ name, c, s, shown, isDefault, instructionFile, onReload, children }: {
   name: string; c: ConfigState; s: State; shown: string; isDefault: boolean; onReload: () => void;
+  instructionFile: InstructionFileEditor;
   children: (values: Pick<SectionGroup, "draft" | "original">, content: React.ReactNode) => React.ReactNode;
 }) {
   const saved = c.config.repo[name];
@@ -375,7 +376,7 @@ export function RepoSettings({ name, c, s, shown, isDefault, onReload, children 
       {shown === "basics" && <Basics d={d} set={set} info={info} others={Object.keys(c.config.repo).filter((n) => n !== name)} />}
       {shown === "agent" && <div className="flex flex-col gap-4">
         <AgentSection d={d} set={set} c={c} />
-        <AgentInstructions repo={name} value={d.agent_instructions ?? ""}
+        <AgentInstructions repo={name} editor={instructionFile} value={d.agent_instructions ?? ""}
           onChange={(v) => set((x) => void (x.agent_instructions = v || null))} />
       </div>}
       {shown === "checks" && <Checks name={name} d={d} set={set} c={c} onReload={onReload} />}
