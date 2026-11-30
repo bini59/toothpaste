@@ -364,6 +364,44 @@ class MetricsTests(unittest.TestCase):
                 with patch.object(metrics_usage, "measure", side_effect=AssertionError):
                     metrics_usage.collect(self.con)  # once per DB
 
+    def test_backfill_reads_plain_codex_sessions_while_the_decoder_is_down(self):
+        start = metrics_usage.timestamp("2020-01-06T12:00:00Z")
+        usage = {"input_tokens": 1300, "cached_input_tokens": 1100, "output_tokens": 50}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            codex_home = root / "codex"
+            folder = codex_home / "sessions/2020/01/06"
+            folder.mkdir(parents=True)
+            sessions = {"newer-zst": ("a1234567-1234-abcd-1234-a123456789ab", ".jsonl.zst", 120),
+                        "older-plain": ("b1234567-1234-abcd-1234-a123456789ab", ".jsonl", 0)}
+            for name, (sid, ext, offset) in sessions.items():
+                line = json.dumps({"type": "event_msg", "timestamp": metrics.iso(start + offset + 5), "payload": {
+                    "type": "token_count", "info": {"total_token_usage": usage}}}) + "\n"
+                # the .zst holds bytes no decoder can read, like a host without a working zstd
+                (folder / f"rollout-2020-01-06T12-00-00-{sid}{ext}").write_bytes(
+                    b"not zstd" if ext.endswith(".zst") else line.encode())
+                log = root / f"{name}.log"
+                Path(f"{log}.json").write_text(json.dumps({
+                    "agent": "codex", "cwd": str(root), "session": sid, "transcript_home": str(codex_home),
+                    "started": start + offset}))
+                self.con.execute("""INSERT INTO metric_agent_runs(log,kind,started_at,finished_at,tool,tokens,tool_calls)
+                                    VALUES(?,'work',?,?,'codex',1350,0)""", (str(log), start + offset, start + offset + 60))
+            core.meta_set(self.con, "metrics_history_discovered", True)
+            core.meta_set(self.con, metrics_usage.REREAD, 1)
+
+            def table():
+                return {Path(r[0]).stem: tuple(r)[1:] for r in self.con.execute(
+                    """SELECT log,tokens,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,split_unreadable
+                       FROM metric_agent_runs""")}
+
+            with patch.object(metrics_usage.codex, "_zstd", None), \
+                    patch.object(metrics_usage.codex, "can_decode_zst", return_value=False):
+                for _ in range(2):
+                    metrics_usage.collect(self.con)
+                    # the compressed run waits for a decoder; the plain one behind it is filled
+                    self.assertEqual(table(), {"newer-zst": (1350, None, None, None, None, None),
+                                               "older-plain": (1350, 200, 1100, 0, 50, None)})
+
     def test_infer_review_window_if_one_start_is_missing(self):
         start = metrics_usage.timestamp(MONDAY)
         self.con.execute("INSERT INTO metric_review_starts VALUES('review.log',?,'one')", (start + 4,))

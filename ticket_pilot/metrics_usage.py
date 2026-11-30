@@ -140,9 +140,10 @@ def _add(total, counts):
     return tuple(a + b for a, b in zip(total or (0, 0, 0, 0), counts))
 
 
-def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owners=()):
+def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owners=(), decode_zst=True):
     """Read the session's transcripts. Return token counts (input, cache read, cache write, output), numeric tool
-    counts and review token shares (the same 4-tuples)."""
+    counts and review token shares (the same 4-tuples). decode_zst=False: the caller already found the decoder down,
+    so a compressed rollout raises DecoderUnavailable without another attempt (a plain one is still read)."""
     seen = set()
     patterns = [0, 0, 0]
     tokens = None
@@ -179,6 +180,8 @@ def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owne
     tool = tool if isinstance(tool, str) else None
     readable = False
     if (adapter := reader(tool)) and (path := adapter.locate(meta, session, subagents=True)):
+        if path.suffix == ".zst" and not decode_zst:
+            raise codex.DecoderUnavailable(f"cannot decode {path}")
         usage = adapter.read(path, start, end, on_call=on_call, on_tool=on_tool, subagents=True)
         readable = usage is not None
         if not readable and path.suffix == ".zst" and not codex.can_decode_zst():
@@ -262,14 +265,13 @@ def collect(con, batch=40, budget=8):
         meta = _meta(log)
         start = _start(meta)
         if row["finished_at"] is not None:
-            if decoder_down and row["tool"] == "codex":
-                continue
             start, end = row["started_at"], row["finished_at"]
             boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
             try:
-                tokens, shares = measure(log, meta, start, end, boundaries, owners)[1::3]
+                tokens, shares = measure(log, meta, start, end, boundaries, owners, not decoder_down)[1::3]
             except codex.DecoderUnavailable:
                 # A compressed rollout and no working decoder now: read it on a later tick (the same as _reread_codex).
+                # Later compressed rollouts are skipped without another decode attempt; plain .jsonl ones still fill.
                 decoder_down = True
                 continue
             except (OSError, ValueError, TypeError, OverflowError):
