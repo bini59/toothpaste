@@ -7,6 +7,7 @@ import { Table } from "../../components/Table";
 import { ago, type Status } from "../../lib";
 import type { CheckCmd, ConfigState, DeployRule, RepoConf, State, TrialRun } from "../../types";
 import { AgentFields } from "./AgentFields";
+import { AgentPreview } from "./AgentPreview";
 import { Block, Check, CheckRow, Key, Row, Section, areaCls, inputCls, numCls, selectCls } from "./Form";
 import { SaveBar } from "./SaveBar";
 import type { SectionDef, SectionGroup } from "./Sectioned";
@@ -89,9 +90,12 @@ function AgentSection({ d, set, c }: { d: RepoDraft; set: (f: (d: RepoDraft) => 
   const g = c.config.global;
   const work = g.agents?.work?.tool ? { label: "전역 투입 카드", tool: g.agents.work.tool } : { label: "전역 설정", tool: String(g.agent || "codex") };
   return (
-    <Section title="에이전트" desc="새로 투입하는 티켓과 수정·충돌·답장 재실행에 적용돼요. 이미 돌고 있는 에이전트는 그대로 둬요. 비우면 전역 설정 > 에이전트의 투입 카드를 따라요.">
-      <AgentFields a={d.agent || {}} c={c} inherit={work} onChange={(v) => set((x) => void (x.agent = v))} />
-    </Section>
+    <div className="flex flex-col gap-4">
+      <Section title="에이전트" desc="새로 투입하는 티켓과 수정·충돌·답장 재실행에 적용돼요. 이미 돌고 있는 에이전트는 그대로 둬요. 비우면 전역 설정 > 에이전트의 투입 카드를 따라요.">
+        <AgentFields a={d.agent || {}} c={c} inherit={work} onChange={(v) => set((x) => void (x.agent = v))} />
+      </Section>
+      <AgentPreview draft={{ agent: g.agent, agents: g.agents?.work ? { work: g.agents.work } : {}, repo_agent: d.agent ?? null }} />
+    </div>
   );
 }
 

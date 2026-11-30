@@ -93,6 +93,7 @@ ROUTES = {
            for tool in ("claude", "codex", "agy")
            for act in ("login", "login/code", "login/cancel", "token", "apikey", "logout")},
         "/api/config": Route(settings.post_config),  # changes touching lan_share also require admin
+        "/api/config/agent-preview": Route(settings.post_agent_preview),
         "/api/config/import": Route(settings.post_import),
         "/api/config/check-run": Route(settings.post_check_run),
         "/api/onboard/check-path": Route(settings.post_check_path),

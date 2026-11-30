@@ -12,6 +12,7 @@ import { Update } from "../Update";
 import { Accounts, useAgentAccounts } from "./Accounts";
 import { AgentFields } from "./AgentFields";
 import { AgentMcp } from "./AgentMcp";
+import { AgentPreview } from "./AgentPreview";
 import { AsanaConnect } from "./AsanaConnect";
 import { ChangeTable, Errors } from "./ConfigFeedback";
 import { Block, Check, CheckRow, Key, Row, Section, inputCls, numCls, selectCls } from "./Form";
@@ -145,6 +146,7 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
                 </Select>
               </Row>
             </Accounts>
+            <AgentPreview draft={{ agent: d.agent, agents: d.agents || {} }} />
             {role("work", "투입", "티켓 작업 에이전트: 새 티켓, 리뷰 수정, 충돌 해결, 답장 뒤 재실행.", <>
               {numField("동시 실행 수", (g) => g.max_active_runs, (g, v) => void (g.max_active_runs = v as number), "1~10")}
               {numField("에이전트 최대 실행 (분)", (g) => g.agent_max_min, (g, v) => void (g.agent_max_min = v as number), "넘기면 멈추고 막힘으로 보내요 · 0 = 제한 없음")}
