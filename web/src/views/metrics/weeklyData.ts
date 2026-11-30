@@ -144,6 +144,13 @@ const splitMetrics = new Set(["work_tokens", "review_tokens", "work_tokens_per_t
   "review_token_share"]);
 const cohort = (period: Period, tool?: AgentTool) => period.values[tool ? `intervention_free_${tool}` : "intervention_free"]?.n ?? 0;
 
+/** A 실행/검증 value counted over part of the cohort (tickets without one stage's usage drop out), so it is not the
+ * period's total and needs a visible mark wherever the value is shown. */
+export function partialSplit(period: Period, series: Series) {
+  const value = period.values[series.key];
+  return splitMetrics.has(series.metric ?? series.key) && value?.value != null && value.n < cohort(period, series.tool);
+}
+
 export function sample(period: Period, series: Series) {
   const n = period.values[series.key].n;
   const metric = series.metric ?? series.key;
@@ -151,7 +158,7 @@ export function sample(period: Period, series: Series) {
   if (series.unit === "tokens" || splitMetrics.has(metric)) {
     const tickets = cohort(period, series.tool);
     // A split sum or ratio over part of the tickets is not the week's total (단계별 기록이 없는 티켓은 빠짐).
-    const partial = splitMetrics.has(metric) && n < tickets ? " · 부분 집계" : "";
+    const partial = partialSplit(period, series) ? " · 부분 집계" : "";
     return `티켓 ${n}/${tickets}개${partial}${tokenScope(scope) ? ` · ${tokenScope(scope)}` : ""}`;
   }
   if (metric === "missing_ws_set" && period.observed_until) {

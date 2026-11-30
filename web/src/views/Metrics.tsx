@@ -7,7 +7,7 @@ import { MetricChart } from "./metrics/MetricChart";
 import { MetricsDialog, MetricsStatus, MetricsTable } from "./metrics/MetricsTable";
 import { Method } from "./metrics/Method";
 import { cacheRead, chartsFor, comparisonRowsFor, counts, dateRange, day, display, integer, isPartial, markerDate, production,
-  sample, seriesFor, tokenSplit, views, type Chart, type Marker, type Period, type Report, type Series, type View } from "./metrics/weeklyData";
+  partialSplit, sample, seriesFor, tokenSplit, views, type Chart, type Marker, type Period, type Report, type Series, type View } from "./metrics/weeklyData";
 
 const sections = [
   { key: "overview", label: "개요" },
@@ -381,8 +381,15 @@ function ToolValue({ period, series }: { period: Period; series: Series }) {
     <p className={cn("text-xs leading-4 whitespace-nowrap tabular-nums", low ? "text-text-muted" : "font-semibold text-text-main")}
       title={`${series.label} ${sample(period, series)}`}>
       <span className="sr-only">{series.label} </span>{display(value, series.unit, series.unit === "tokens")}
+      {partialSplit(period, series) && <PartialMark />}
     </p>
   );
+}
+
+/** Visible on every screen size (the sample line under a value is hidden on phones and the comparison cells only
+ * carry it in `title`), so a 실행/검증 value over part of the tickets never reads as the whole period. */
+function PartialMark() {
+  return <span className="ml-1 shrink-0 text-xs font-normal text-text-muted" title="부분 집계: 단계별 사용량이 없는 티켓은 빠짐">부분</span>;
 }
 
 function PeriodValue({ period, series, expanded }: { period: Period; series: Series; expanded?: boolean }) {
@@ -390,11 +397,15 @@ function PeriodValue({ period, series, expanded }: { period: Period; series: Ser
   const count = sample(period, series);
   // Sums (work_tokens, review_tokens) are not estimates, so a small sample does not dim them.
   const low = series.unit !== "count" && !(series.metric ?? series.key).endsWith("_tokens") && n < 10;
+  const text = <>{display(value, series.unit)}{series.unit === "tokens" && value !== null && " 토큰"}</>;
+  const tone = low ? "text-text-muted" : "font-semibold text-text-main";
   return (
     <>
-      <p className={cn("tabular-nums", expanded ? "[overflow-wrap:anywhere]" : "truncate", low ? "text-text-muted" : "font-semibold text-text-main")}>
-        {display(value, series.unit)}{series.unit === "tokens" && value !== null && " 토큰"}
-      </p>
+      {expanded ? <p className={cn("tabular-nums [overflow-wrap:anywhere]", tone)}>{text}</p>
+        // The mark sits outside the truncated value, so a long token sum on a phone cuts the number, not the mark.
+        : <p className={cn("flex min-w-0 items-baseline tabular-nums", tone)}>
+          <span className="min-w-0 truncate">{text}</span>{partialSplit(period, series) && <PartialMark />}
+        </p>}
       {count && <p className={cn("text-xs text-text-muted", !expanded && "hidden truncate sm:block")}>{count}</p>}
       {expanded && series.unit === "tokens" && counts(period, series).linked_runs > 0 &&
         <p className="text-xs text-text-muted">사용량 기록 {counts(period, series).token_runs}/{counts(period, series).linked_runs}개</p>}

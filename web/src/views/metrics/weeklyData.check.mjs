@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { charts, chartsFor, comparisonRowsFor, sample, tokenSplit } from "./weeklyData.ts";
+import { charts, chartsFor, comparisonRowsFor, partialSplit, sample, tokenSplit } from "./weeklyData.ts";
 
 const keys = (list) => list.map((chart) => chart.series.map((s) => s.key));
 assert.deepEqual(keys(chartsFor("all")), keys(charts));
@@ -72,4 +72,10 @@ assert.match(sample(partial, totalSplit), /^티켓 1\/2개 · 부분 집계/);
 const share = chartsFor("all").find((c) => c.title === "검증 토큰 비율").series[0];
 assert.match(sample(partial, share), /^티켓 1\/2개 · 부분 집계/);
 assert.match(tokenSplit(partial), /^실행 75% · 검증 25% · 티켓 1\/2개 기준$/);
+// The comparison table marks partial 실행/검증 values next to the number (the sample line is hidden on phones).
+assert.equal(partialSplit(partial, totalSplit), true);
+assert.equal(partialSplit(partial, share), true);
+assert.equal(partialSplit(split, chartsFor("all").find((c) => c.title === "검증 토큰 비율").series[0]), false);
+const perTicket = chartsFor("all").find((c) => c.title === "티켓당 토큰");
+if (perTicket) assert.equal(partialSplit(partial, perTicket.series[0]), false);
 console.log("weekly data checks ok");
