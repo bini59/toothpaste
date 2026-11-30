@@ -137,11 +137,14 @@ def _records(con, rules):
     agents = con.execute("SELECT * FROM metric_agent_runs WHERE finished_at>0").fetchall()
     # A ticket belongs to the tool of its first work run (mixed tickets count once). When that run's tool is
     # unknown (unreadable log) or the runs cannot be ordered, the ticket stays out of every tool (totals only).
+    # Conflict runs are recognised by their log name tag and timed the same way.
     work_runs = defaultdict(list)
     for row in con.execute("""SELECT log,ticket_gid,started_at,tool FROM metric_agent_runs
                               WHERE kind='work' AND ticket_gid IS NOT NULL"""):
+        # The recorded start (unix time) wins; the log name's local launch time only fills in a missing one.
         tag, launched = _launch(row["log"])
-        work_runs[row["ticket_gid"]].append((tag, launched if launched is not None else row["started_at"], row["tool"]))
+        work_runs[row["ticket_gid"]].append((tag, row["started_at"] if row["started_at"] is not None else launched,
+                                             row["tool"]))
     first_tool = {}
     for gid, runs in work_runs.items():
         if all(at is not None for _, at, _ in runs):
@@ -159,14 +162,18 @@ RUN_LOG = re.compile(r"(.+)-(\d{8}-\d{6}-\d{6})\.log$")
 
 
 def _launch(log):
-    """(tag, launch time) from a runner log name ("<tag>-%Y%m%d-%H%M%S-%f.log", host local time), else (None, None)."""
+    """(tag, launch time) from a runner log name ("<tag>-%Y%m%d-%H%M%S-%f.log", host local time), else (None, None).
+
+    The launch time is None when the local time does not name one instant (repeated or skipped by a DST change)."""
     match = RUN_LOG.fullmatch(str(log or "").rsplit("/", 1)[-1])
     if not match:
         return None, None
     try:
-        return match[1], datetime.strptime(match[2], "%Y%m%d-%H%M%S-%f").timestamp()
-    except ValueError:
-        return None, None
+        local = datetime.strptime(match[2], "%Y%m%d-%H%M%S-%f")
+        at = local.timestamp()
+        return match[1], at if local.replace(fold=1).timestamp() == at else None
+    except (ValueError, OverflowError, OSError):
+        return match[1], None
 
 
 def _conflict_tool(runs, at):

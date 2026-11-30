@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -172,6 +173,38 @@ class MetricsTests(unittest.TestCase):
             ("tokens_per_ticket_claude", 175, 2), ("tokens_per_ticket_codex", 700, 1),
             ("conflict_rework", 2, 2), ("conflict_rework_claude", 1, 1), ("conflict_rework_codex", 0, 0),
             ("missing_ws_set", 1, 13), ("missing_ws_set_claude", 0, 4), ("missing_ws_set_codex", 0, 6),
+        ):
+            self.assertEqual(values[key], {"value": value, "n": n}, key)
+
+    def test_dst_fold_uses_recorded_starts_and_drops_ambiguous_log_times(self):
+        with patch.dict(os.environ, {"TZ": "America/New_York"}):
+            time.tzset()
+            self.addCleanup(time.tzset)
+            # New York leaves DST on 2026-11-01: local 01:00-02:00 happens twice (05:00-07:00 UTC).
+            fold = metrics_usage.timestamp("2026-11-01T05:55:00Z")
+
+            def log(tag, at):
+                return f"/logs/{tag}-{datetime.fromtimestamp(at):%Y%m%d-%H%M%S-%f}.log"
+
+            for gid in ("recorded", "ambiguous"):
+                self.pr(gid, "2026-11-02T00:00:00Z")
+            self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,
+                                    has_ws_set,tool,tokens) VALUES(?,'work',?,?,?,1,?,?)""", [
+                # Recorded starts order the runs and find the conflict run even though the names repeat 01:xx.
+                (log("recorded", fold), "recorded", fold, fold + 1, "claude", 100),
+                (log("recorded-rework", fold + 600), "recorded", fold + 600, fold + 601, "codex", 100),
+                (log("recorded-conflict", fold + 900), "recorded", fold + 900, fold + 901, "codex", 100),
+                # Without a recorded start, a log time in the repeated hour cannot order the runs.
+                (log("ambiguous", fold + 600), "ambiguous", None, fold + 601, None, None),
+                (log("ambiguous-rework", fold + 7200), "ambiguous", fold + 7200, fold + 7201, "claude", 100),
+            ])
+            self.event("recorded", "conflict_rework", metrics.iso(fold + 905))
+            self.assertIsNone(metrics._launch(log("ambiguous", fold + 600))[1])
+            self.assertEqual(metrics._launch(log("ambiguous", fold + 7200))[1], fold + 7200)
+            values = metrics.report(self.con, at=metrics_usage.timestamp("2026-11-03T00:00:00Z"))["period"]["values"]
+        for key, value, n in (
+            ("intervention_free", 1, 2), ("intervention_free_claude", 1, 1), ("intervention_free_codex", None, 0),
+            ("conflict_rework", 1, 1), ("conflict_rework_codex", 1, 1), ("conflict_rework_claude", 0, 0),
         ):
             self.assertEqual(values[key], {"value": value, "n": n}, key)
 
