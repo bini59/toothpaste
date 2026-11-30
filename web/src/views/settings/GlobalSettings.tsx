@@ -133,7 +133,7 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
           {c.imported_at && <> · JSON에서 가져온 시각 {fmt(c.imported_at)}</>}
         </p>
       </div>
-      <Sectioned label="설정 목록" defs={GLOBAL_SECTIONS} cur={cur} href={globalHref} d={d} orig={orig}>
+      <Sectioned label="설정 목록" groups={[{ defs: GLOBAL_SECTIONS, draft: d, original: orig }]} cur={cur} shown={shown} href={globalHref}>
         {shown === "agents" && (
           <div className="flex flex-col gap-4">
             <Accounts a={accounts} error={accErr} onRefresh={() => { loadAccounts(); onReload(); }}>
