@@ -1,0 +1,62 @@
+import assert from "node:assert/strict";
+import { charts, chartsFor, comparisonRowsFor, sample, tokenSplit } from "./weeklyData.ts";
+
+const keys = (list) => list.map((chart) => chart.series.map((s) => s.key));
+assert.deepEqual(keys(chartsFor("all")), keys(charts));
+assert.deepEqual(chartsFor("codex")[0].series.map((s) => s.key), ["intervention_free_codex"]);
+assert.deepEqual(chartsFor("claude").find((c) => c.title === "PR 생성 → 머지 중앙값").series.map((s) => s.key),
+  ["pr_to_merge_milestone_claude", "pr_to_merge_staging_claude", "pr_to_merge_main_claude", "pr_to_merge_other_claude"]);
+
+// The comparison gives every chart exactly a Codex and a Claude line, splitting multi-line charts; event metrics
+// without per-tool values keep their total alone.
+const compare = chartsFor("compare");
+assert.equal(compare.length, charts.reduce((n, chart) => n + chart.series.length, 0));
+for (const chart of compare) {
+  if (["errors", "conflict_rework"].includes(chart.series[0].key)) {
+    assert.deepEqual(chart.series.map((s) => [s.key, s.label]), [[chart.series[0].key, chart.series[0].label]]);
+    assert.match(chart.series[0].label, /\(전체만\)$/);
+    assert.match(chart.title, /\(전체만\)$/);
+  } else assert.deepEqual(chart.series.map((s) => s.label), ["Codex", "Claude"]);
+}
+assert.deepEqual(chartsFor("codex").at(-1).series.map((s) => s.key), ["errors", "missing_ws_set_codex", "conflict_rework"]);
+const milestone = compare.find((c) => c.series[0].key === "pr_to_merge_milestone_codex");
+assert.equal(milestone.title, "PR 생성 → 머지 중앙값 · milestone");
+assert.deepEqual(milestone.series.map((s) => s.key), ["pr_to_merge_milestone_codex", "pr_to_merge_milestone_claude"]);
+
+// One table row per metric; the comparison row carries both tools so a narrow screen shows them together.
+const rows = comparisonRowsFor("compare");
+assert.equal(rows[0].label, "무개입 프로덕션 도달률");
+assert.deepEqual(rows[0].series.map((s) => [s.key, s.label]),
+  [["intervention_free_codex", "Codex"], ["intervention_free_claude", "Claude"]]);
+assert.equal(new Set(rows.map((row) => row.key)).size, rows.length);
+assert.equal(comparisonRowsFor("all").length, rows.length);
+const conflictRow = rows.find((row) => row.key === "conflict_rework");
+assert.deepEqual([conflictRow.name, conflictRow.scope, conflictRow.label], ["충돌 수정 실행", "전체만", "충돌 수정 실행 (전체만)"]);
+assert.equal(comparisonRowsFor("all").find((row) => row.key === "conflict_rework").scope, null);
+assert.equal(comparisonRowsFor("codex").find((row) => row.key === "errors").scope, "전체만");
+assert.deepEqual(comparisonRowsFor("claude")[0].series.map((s) => s.key), ["intervention_free_claude"]);
+
+// Sample notes read the tool's own counts.
+const counts = { token_sources: [], token_runs: 0, linked_runs: 0, execution_count: 9, work_execution_count: 9 };
+const period = {
+  start: "2026-11-16T00:00:00Z", end: "2026-11-23T00:00:00Z", observed_until: "2026-11-23T00:00:00Z", ...counts,
+  values: { tokens_per_ticket_codex: { value: 10, n: 1 }, intervention_free_codex: { value: 1, n: 3 },
+    tools_per_run_codex: { value: 4, n: 2 } },
+  tools: { codex: { ...counts, token_sources: ["codex"], execution_count: 2 }, claude: counts },
+};
+const codex = chartsFor("codex");
+assert.equal(sample(period, codex[1].series[0]), "티켓 1/3개 · Codex만");
+assert.equal(sample(period, codex.find((c) => c.series[0].key === "tools_per_run_codex").series[0]), "실행 2/2개");
+// Stacked 실행/검증 bars keep both parts for one tool; the comparison splits them into Codex/Claude lines, never stacked.
+const stacked = chartsFor("claude").find((c) => c.title === "실행/검증 토큰");
+assert.equal(stacked.stacked, true);
+assert.deepEqual(stacked.series.map((s) => s.key), ["work_tokens_claude", "review_tokens_claude"]);
+const work = compare.find((c) => c.title === "실행/검증 토큰 · 실행 토큰");
+assert.equal(work.stacked, undefined);
+assert.deepEqual(work.series.map((s) => s.key), ["work_tokens_codex", "work_tokens_claude"]);
+const split = { ...period, values: { work_tokens: { value: 3, n: 1 }, review_tokens: { value: 1, n: 1 },
+  work_tokens_codex: { value: 1, n: 1 }, review_tokens_codex: { value: 1, n: 1 } } };
+assert.equal(tokenSplit(split), "실행 75% · 검증 25%");
+assert.equal(tokenSplit(split, "codex"), "실행 50% · 검증 50%");
+assert.equal(tokenSplit(split, "claude"), "");
+console.log("weekly data checks ok");
