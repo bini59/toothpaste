@@ -9,7 +9,7 @@ from statistics import mean, median
 
 from . import metrics_ci
 from .core import meta_get
-from .metrics_usage import timestamp
+from .metrics_usage import _review_windows, review_saves, timestamp
 
 UTC = timezone.utc
 WEEKS = 12
@@ -19,6 +19,7 @@ INTERVENTIONS = ("ws_set_blocked", "reply", "unblock", "review_override", "check
 MERGE_TARGETS = ("milestone", "staging", "main", "other")
 # Agent CLIs a metric can be split by (metric_agent_runs.tool). Each period also reports `<metric>_<tool>`.
 TOOLS = ("codex", "claude")
+STATS = ("mean", "p50", "p75", "p99")
 
 
 def iso(at):
@@ -152,7 +153,65 @@ def _records(con, rules):
                               WHERE kind='work' AND ticket_gid IS NOT NULL AND started_at IS NOT NULL
                               ORDER BY started_at,rowid"""):
         first_tool.setdefault(row["ticket_gid"], row["tool"])
-    return prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool
+    active = _active_records(con, agents, first_tool)
+    return prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool, active
+
+
+def _active_records(con, agents, first_tool):
+    """Measured agent time per ticket: work runs and each ticket's share of review runs, as (start, end, tool) spans.
+
+    A review run that covers several PRs is split at metric_review_starts (inferred from saved reviews for older
+    runs, the same windows its tokens are shared by): a ticket's share runs from its review start to the next start
+    or the end of the run. Unlike tokens, the setup before a recorded first review start is nobody's review time.
+    Tickets keep the tool of their first work run (first_tool, as for every other metric)."""
+    work, reviews = defaultdict(list), defaultdict(list)
+    saved = review_saves(con)
+    for r in agents:
+        start, end = r["started_at"], r["finished_at"]
+        # end == start: collect() found no exit or log file to date the end, so the length is unknown.
+        if start is None or end <= start:
+            continue
+        if r["kind"] == "work" and r["ticket_gid"]:
+            work[r["ticket_gid"]].append((start, end, r["tool"]))
+        elif r["kind"] == "review":
+            boundaries, owners = _review_windows(con, r["log"], start, end, saved, charge_setup=False)
+            for i, gid in enumerate(owners):
+                share_end = boundaries[i + 1] if i + 1 < len(boundaries) else end
+                if share_end > boundaries[i]:
+                    reviews[gid].append((boundaries[i], share_end, r["tool"]))
+    return work, reviews, first_tool
+
+
+def _percentile(ordered, q):
+    """Linear interpolation between the closest ranks (numpy's default) over an ascending list."""
+    position = (len(ordered) - 1) * q
+    low = int(position)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+
+
+def _spread(values):
+    ordered = sorted(values)
+    stats = (mean, lambda v: _percentile(v, .5), lambda v: _percentile(v, .75), lambda v: _percentile(v, .99))
+    return {name: _metric(round(reduce(ordered), 3) if ordered else None, len(ordered)) for name, reduce in zip(STATS, stats)}
+
+
+def _active_time(active, cohort, tool=None):
+    """Minutes agents worked on the cohort's tickets before production, per ticket and per run.
+
+    Ticket values follow the tool of the ticket's first work run, run values the tool of each run."""
+    work, reviews, first_tool = active
+    values = {}
+    for kind, spans in (("work", work), ("review", reviews)):
+        tickets, runs = [], []
+        for gid, at in cohort.items():
+            mine = [(start, end, run_tool) for start, end, run_tool in spans.get(gid, ()) if start <= at]
+            if mine and tool in (None, first_tool.get(gid)):
+                tickets.append(sum(end - start for start, end, _ in mine) / 60)
+            runs += [(end - start) / 60 for start, end, run_tool in mine if tool in (None, run_tool)]
+        for scope, sample in (("ticket", tickets), ("run", runs)):
+            values |= {f"{kind}_minutes_{scope}_{name}": metric for name, metric in _spread(sample).items()}
+    return values
 
 
 def _values(records, start, observed_end, tool=None):
@@ -160,9 +219,10 @@ def _values(records, start, observed_end, tool=None):
 
     Ticket and PR metrics follow the tool of the ticket's first work run, run metrics the tool of each run. Items
     whose tool is unknown, and event metrics (errors, conflict_rework), only count when tool is None."""
-    prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool = records
+    prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool, active = records
     ours = (lambda gid: True) if tool is None else (lambda gid: gid is not None and first_tool.get(gid) == tool)
-    cohort = {gid: at for gid, at in production.items() if _inside(at, start, observed_end) and ours(gid)}
+    produced = {gid: at for gid, at in production.items() if _inside(at, start, observed_end)}
+    cohort = {gid: at for gid, at in produced.items() if ours(gid)}
     no_intervention = sum(intervention.get(gid, float("inf")) > at for gid, at in cohort.items())
     ticket_tokens, ticket_cache_reads, sources = [], [], set()
     linked, measured = 0, 0
@@ -226,6 +286,8 @@ def _values(records, start, observed_end, tool=None):
                          ("conflict_rework", conflicts, conflicts))
     for key, count, samples in stability_metrics if tool is None else ():
         values[key] = _metric(count if start < observed_end else None, samples)
+    # Active time takes every produced ticket: run values follow each run's tool, not the ticket's.
+    values |= _active_time(active, produced, tool)
     return values, {"token_sources": sorted(sources), "token_runs": measured, "linked_runs": linked,
                     "execution_count": len(finished), "work_execution_count": len(work)}
 
