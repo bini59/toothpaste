@@ -145,7 +145,7 @@ CREATE TABLE IF NOT EXISTS metric_review_tokens (
   PRIMARY KEY (log, ticket_gid)
 );
 -- metrics_ci.py (TOOTHPASTE-125): finished GitHub Actions runs, one row per attempt; times are unix seconds.
--- pr_number / pr_base: the run's PR (looked up by commit once merged) when the run is not on a ticket branch
+-- pr_number / pr_base: the run's PR (named by GitHub, else looked up: by branch and time, or by merge commit after a merge)
 CREATE TABLE IF NOT EXISTS metric_ci_runs (
   repo TEXT NOT NULL, run_id INTEGER NOT NULL, run_attempt INTEGER NOT NULL,
   workflow TEXT, event TEXT, head_branch TEXT, head_sha TEXT, pr_number INTEGER, pr_base TEXT,

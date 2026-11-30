@@ -1,4 +1,5 @@
 import sqlite3
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -23,10 +24,16 @@ class FakeGitHub:
     def __init__(self, runs, pulls=None, attempts=None, fail=None, merges=None):
         self.runs, self.pulls, self.attempts, self.fail = runs, pulls or {}, attempts or {}, fail
         self.merges = merges or {}
-        self.calls = []
+        self.calls, self.timeouts = [], []
+        self.clock, self.delay = 0.0, 0.0
 
-    def __call__(self, method, path):
+    def monotonic(self):
+        return self.clock
+
+    def __call__(self, method, path, timeout=120):
         self.calls.append(path)
+        self.timeouts.append(timeout)
+        self.clock += self.delay
         if self.fail and (not isinstance(self.fail, tuple) or self.fail[0] in path):
             raise self.fail[1] if isinstance(self.fail, tuple) else self.fail
         if "/actions/runs?" in path:
@@ -60,7 +67,7 @@ class MetricsCiTests(unittest.TestCase):
         self.con.commit()
 
     def collect(self, gh, now=NOW):
-        with patch.object(metrics_ci, "gh_api", gh):
+        with patch.object(metrics_ci, "gh_api", gh), patch.object(metrics_ci.time, "monotonic", gh.monotonic):
             metrics_ci.collect(self.con, now=now, rules=RULES)
 
     def stored(self):
@@ -173,6 +180,72 @@ class MetricsCiTests(unittest.TestCase):
         self.assertEqual(self.stored(), [(1, 1, "deploy", 50, "main"), (2, 1, "test", 50, "main")])
         values = metrics.report(self.con, at=NOW, rules=RULES)["period"]["values"]
         self.assertEqual(values["cd_per_release"], {"value": 6.0, "n": 1})
+
+    def test_ticket_pr_number_wins_over_branch_name(self):
+        # A run of ticket t1's PR #17 into staging from a branch the work record does not know is CI of t1, not CD.
+        self.con.execute("INSERT INTO prs(url,ticket_gid,repo,number,base) VALUES('u17','t1','tp',17,'staging')")
+        self.con.execute("INSERT INTO prs(url,ticket_gid,repo,number,base) VALUES('ums','ms:9','tp',41,'staging')")
+        self.con.commit()
+        runs = [run(1, "renamed", "2026-11-17T00:00:00Z", 6, prs=[(17, "staging")]),
+                run(2, "milestone/9", "2026-11-17T01:00:00Z", 2, sha="ms", prs=[(41, "staging")])]
+        self.collect(FakeGitHub(runs))
+        values = metrics.report(self.con, at=NOW, rules=RULES)["period"]["values"]
+        self.assertEqual(values["ci_per_ticket"], {"value": 6.0, "n": 1})
+        self.assertEqual(values["cd_per_release"], {"value": 2.0, "n": 1})  # the milestone PR stays a release PR
+
+    def test_release_run_after_merge_joins_the_merged_pr_not_a_later_one_with_that_head(self):
+        # release.yml runs on `closed` with the merge commit, which is also the head of the next release PR #62.
+        pulls = [{"number": 62, "head": {"sha": "a0f"}, "merge_commit_sha": None, "base": {"ref": "main"},
+                  "created_at": "2026-11-17T02:00:00Z", "closed_at": None},
+                 {"number": 54, "head": {"sha": "h54"}, "merge_commit_sha": "a0f", "base": {"ref": "main"},
+                  "created_at": "2026-11-16T00:00:00Z", "closed_at": "2026-11-17T00:00:00Z"}]
+        runs = [run(1, "staging", "2026-11-17T00:00:30Z", 4.3, workflow="release", sha="a0f",
+                    created="2026-11-17T00:00:10Z"),
+                run(2, "staging", "2026-11-17T02:01:00Z", 5, sha="a0f", prs=[(62, "main")]),
+                # a direct push to main and a manual release have no release PR: CD runs, but no release
+                run(3, "main", "2026-11-17T03:00:00Z", 2, workflow="deploy", sha="d1", event="push"),
+                run(4, "main", "2026-11-17T04:00:00Z", 3, workflow="release", sha="d1", event="workflow_dispatch")]
+        gh = FakeGitHub(runs, pulls={"staging": pulls},
+                        merges={"d1": [{"number": 7, "merge_commit_sha": "d1", "base": {"ref": "staging"}}]})
+        self.collect(gh)
+        self.assertEqual([r[3] for r in self.stored()], [54, 62, None, None])
+        data = metrics.report(self.con, at=NOW, rules=RULES)["period"]
+        self.assertEqual(data["values"]["cd_per_release"], {"value": 4.65, "n": 2})
+        workflows = {w["workflow"]: w for w in data["ci"]["workflows"]}
+        self.assertEqual((workflows["deploy"]["n"], workflows["deploy"]["kinds"]), (1, ["cd"]))
+
+    def test_late_rerun_of_an_old_run_is_collected(self):
+        first = run(1, "tp/a-1", "2026-11-10T00:00:00Z", 5)
+        gh = FakeGitHub([first])
+        self.collect(gh, timestamp("2026-11-10T01:00:00Z"))
+        # Re-run on 11-23 (13 days after the run was created): same created_at, attempt 2.
+        gh.runs = [run(1, "tp/a-1", "2026-11-23T00:00:00Z", 7, attempt=2, created="2026-11-10T00:00:00Z")]
+        self.collect(gh, timestamp("2026-11-23T01:00:00Z"))
+        self.assertEqual([r[:2] for r in self.stored()], [(1, 1), (1, 2)])
+        self.assertFalse([c for c in gh.calls if "/attempts/" in c])  # attempt 1 was stored already
+
+    def test_time_limit_stops_the_pass_without_failing_and_resumes(self):
+        runs = [run(i, "tp/a-1", "2026-11-17T00:00:00Z", 1) for i in range(1, 351)]
+        gh = FakeGitHub(runs)
+        gh.delay = 12
+        self.collect(gh)
+        self.assertEqual(len(gh.calls), 3)                      # 0 -> 12 -> 24 -> 36 s: no call after the limit
+        self.assertEqual(gh.timeouts, [20, 18, 6])  # the last gets what is left
+        self.assertEqual(core.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
+        self.assertEqual(len(self.stored()), 300)
+        gh.clock = 1000                                         # next tick: a new time limit, the pass goes on
+        self.collect(gh, NOW + 60)
+        self.assertEqual(len(self.stored()), 350)
+
+    def test_time_limit_cut_call_timeout_is_not_a_failure(self):
+        gh = FakeGitHub([], fail=subprocess.TimeoutExpired("gh", 5))
+        gh.clock = 0
+        with patch.object(metrics_ci, "TIME_LIMIT", 5):
+            self.collect(gh)
+        self.assertEqual(core.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
+        self.assertIn("page", core.meta_get(self.con, metrics_ci.STATE + "tp"))
+        with self.assertRaises(subprocess.TimeoutExpired):     # a full-length timeout is a failure
+            self.collect(gh, NOW + metrics_ci.INTERVAL + 1)
 
     def test_no_repos(self):
         self.con.execute("DELETE FROM repos")

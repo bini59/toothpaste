@@ -3,15 +3,19 @@
 `collect()` runs from `tp tick` and stores the finished runs of every registered repo with a GitHub slug in
 metric_ci_runs, once per (run, attempt). `period()` turns them into two separate measures:
 
-- CI, per ticket: every run (failed and re-run attempts included) on a ticket's work branch, summed per ticket.
-- CD, per release PR: runs of PRs into the repo's staging/prod branches from a non-ticket branch (staging -> main,
-  milestone -> staging) and runs on those branches themselves (the workflows after a merge), summed per release PR.
+- CI, per ticket: every run (failed and re-run attempts included) of a ticket's PR (repo + PR number from `prs`) or,
+  failing that, on the ticket's work branch, summed per ticket.
+- CD, per release PR: runs of non-ticket PRs into the repo's staging/prod branches (staging -> main,
+  milestone -> staging), including the workflows after the merge, summed per release PR. A run after a merge belongs
+  to the PR whose merge commit it ran on and whose base is the run's branch; runs on those branches with no such
+  release PR (direct pushes, manual runs, the workflows after a ticket PR merge) count as CD workflow runs only.
 
 A run's time is run_started_at -> updated_at of that attempt (queue time before the start is left out).
 Skipped and cancelled runs are stored (so they are not fetched again) but never counted.
 """
 from __future__ import annotations
 
+import subprocess
 import time
 from collections import defaultdict
 from statistics import mean
@@ -24,9 +28,14 @@ STATUS = "metrics_ci_status"
 STATE = "metrics_ci:"           # + repo name: the paging state of that repo
 INTERVAL = 600                  # seconds between collection passes
 HISTORY = 13 * 7 * 86400        # how far back the first pass reads (the report shows 12 weeks)
-RERUN_WINDOW = 3 * 86400        # every pass re-reads this many days for new attempts of finished runs
+# GitHub allows re-running a run up to 30 days after it was created, and a re-run keeps the run's created_at: every
+# pass re-reads that many days so a late attempt is still found (stored attempts are skipped, not fetched again).
+RERUN_WINDOW = 30 * 86400
 PER_PAGE = 100
 CALLS = 15                      # GitHub API calls per tick; an unfinished pass continues on the next tick
+TIME_LIMIT = 30                 # seconds one tick may spend on GitHub calls (all repos); the rest waits a tick
+CALL_TIMEOUT = 20               # seconds per GitHub call
+CLOSE_SLACK = 600               # a PR's runs created up to this long after it closed (release on `closed`) are its own
 EXCLUDED = ("skipped", "cancelled")
 TOOLS = ("codex", "claude")
 DEFAULT_CD_BRANCHES = ("staging", "main", "master")
@@ -47,52 +56,66 @@ class _Budget(Exception):
 
 
 class _Pass:
-    def __init__(self, con, repo, github, calls):
-        self.con, self.repo, self.github, self.calls = con, repo, github, calls
-        self.pulls = {}
+    def __init__(self, con, repo, github, calls, deadline, cd_branches):
+        self.con, self.repo, self.github, self.calls, self.deadline = con, repo, github, calls, deadline
+        self.cd_branches, self.pulls, self.merges = cd_branches, {}, {}
 
     def api(self, path):
-        if self.calls <= 0:
+        left = self.deadline - time.monotonic()
+        if self.calls <= 0 or left < 1:
             raise _Budget()
         self.calls -= 1
-        return gh_api("GET", path)
+        timeout = min(CALL_TIMEOUT, left)
+        try:
+            return gh_api("GET", path, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if timeout < CALL_TIMEOUT:  # cut short by the tick's time limit: not a failure, go on next tick
+                raise _Budget() from None
+            raise
 
     def stored(self, run_id, attempt):
         return self.con.execute("SELECT 1 FROM metric_ci_runs WHERE repo=? AND run_id=? AND run_attempt=?",
                                 (self.repo, run_id, attempt)).fetchone() is not None
 
     def pull(self, run, ticket_branches):
-        """(number, base) of the run's PR. The run list only names open PRs, so for merged ones:
-        - pull_request runs not on a ticket branch (CD needs the PR's base; CI goes by the branch): the PRs from the
-          run's branch are listed once per branch and pass, the one whose head was the run's commit wins, else the one
-          open when the run was created;
-        - push runs on a CD branch: the PR whose merge commit the run is on."""
-        for pr in run.get("pull_requests") or []:
-            if isinstance(pr, dict) and isinstance(pr.get("number"), int):
-                return pr["number"], (pr.get("base") or {}).get("ref")
+        """(number, base) of the run's PR.
+        - pull_request runs: the PR the run list names (only open PRs are named). For a merged or closed PR, the PRs
+          from the run's branch are listed once per branch and pass (not for ticket branches: CI goes by the branch
+          there); of those open when the run was created (or closed just before: release runs on `closed`), one whose
+          head or merge commit is the run's commit wins, then the one that closed first.
+        - other runs on a CD branch (push, workflow_run, ...): the PR merged into that branch with the run's commit as
+          its merge commit. A direct push or a manual run has none."""
         branch, sha, event = run.get("head_branch"), run.get("head_sha"), str(run.get("event") or "")
+        if event.startswith("pull_request"):
+            listed = [pr for pr in run.get("pull_requests") or []
+                      if isinstance(pr, dict) and isinstance(pr.get("number"), int)]
+            if listed:
+                pr = next((pr for pr in listed if (pr.get("head") or {}).get("sha") == sha), listed[0])
+                return pr["number"], (pr.get("base") or {}).get("ref")
         if not branch or not isinstance(sha, str):
             return None, None
-        if event == "push" and branch in self.cd_branches:
+        if not event.startswith("pull_request"):
+            if branch not in self.cd_branches:
+                return None, None
             if sha not in self.merges:
                 found = self.api(f"repos/{self.github}/commits/{sha}/pulls?per_page=100")
                 self.merges[sha] = [pr for pr in found if isinstance(pr, dict)] if isinstance(found, list) else []
             for pr in self.merges[sha]:
-                if pr.get("merge_commit_sha") == sha:
-                    return pr.get("number"), (pr.get("base") or {}).get("ref")
+                if pr.get("merge_commit_sha") == sha and (pr.get("base") or {}).get("ref") == branch:
+                    return pr.get("number"), branch
             return None, None
-        if not event.startswith("pull_request") or branch in ticket_branches:
+        created = timestamp(run.get("created_at"))
+        if branch in ticket_branches or created is None:
             return None, None
         if branch not in self.pulls:
             owner = self.github.split("/", 1)[0]
             found = self.api(f"repos/{self.github}/pulls?state=all&per_page=100&head={quote(f'{owner}:{branch}')}")
             self.pulls[branch] = [pr for pr in found if isinstance(pr, dict)] if isinstance(found, list) else []
-        created = timestamp(run.get("created_at"))
-        exact = [pr for pr in self.pulls[branch] if (pr.get("head") or {}).get("sha") == sha]
-        during = [pr for pr in self.pulls[branch] if created is not None
-                  and (timestamp(pr.get("created_at")) or float("inf")) <= created
-                  <= (timestamp(pr.get("closed_at")) or float("inf"))]
-        for pr in exact or during[:1]:
+        closed = lambda pr: timestamp(pr.get("closed_at")) or float("inf")  # noqa: E731
+        during = [pr for pr in self.pulls[branch]
+                  if (timestamp(pr.get("created_at")) or 0) <= created <= closed(pr) + CLOSE_SLACK]
+        exact = [pr for pr in during if sha in ((pr.get("head") or {}).get("sha"), pr.get("merge_commit_sha"))]
+        for pr in sorted(exact or during, key=closed)[:1]:
             return pr.get("number"), (pr.get("base") or {}).get("ref")
         return None, None
 
@@ -128,8 +151,9 @@ def _ticket_branches(con, repo):
                                              AND branch NOT LIKE 'milestone/%'""", (repo,))}
 
 
-def _collect_repo(con, repo, github, now, cd_branches):
-    """Go on with the paging pass of one repo for at most CALLS GitHub calls. Raises on API failures."""
+def _collect_repo(con, repo, github, now, cd_branches, deadline):
+    """Go on with the paging pass of one repo for at most CALLS GitHub calls and until `deadline` (monotonic).
+    Raises on API failures."""
     key = STATE + repo
     state = meta_get(con, key) or {}
     if "page" not in state:
@@ -137,8 +161,7 @@ def _collect_repo(con, repo, github, now, cd_branches):
             return
         state = {"page": 1, "started": now, "since": max(now - HISTORY, state.get("next_since", 0)),
                  "open": None}
-    p = _Pass(con, repo, github, CALLS)
-    p.cd_branches, p.merges = cd_branches, {}
+    p = _Pass(con, repo, github, CALLS, deadline, cd_branches)
     branches = _ticket_branches(con, repo)
     try:
         while True:
@@ -152,7 +175,7 @@ def _collect_repo(con, repo, github, now, cd_branches):
                 if created is None:
                     continue
                 oldest = created if oldest is None else min(oldest, created)
-                # A re-run keeps its created_at: re-runs of runs older than the window below are not seen.
+                # A re-run keeps its created_at; RERUN_WINDOW covers every run GitHub still lets you re-run.
                 if created < state["since"]:
                     continue
                 if run.get("status") != "completed":
@@ -178,8 +201,9 @@ def _collect_repo(con, repo, github, now, cd_branches):
 
 
 def collect(con, *, now=None, rules=None):
-    """Called from tp tick, one repo after another, each with its own call budget. A failing repo is retried after
-    INTERVAL and does not hold up the others. The status in meta says which repos failed; the report leaves the
+    """Called from tp tick (with the tick lock held), one repo after another, each with its own call budget and all
+    together within TIME_LIMIT seconds, so a slow GitHub does not hold up the regular tick. A failing repo is retried
+    after INTERVAL and does not hold up the others. The status in meta says which repos failed; the report leaves the
     CI / CD values empty only when GitHub is not connected or every repo failed."""
     now = time.time() if now is None else now
     if rules is None:
@@ -193,12 +217,13 @@ def collect(con, *, now=None, rules=None):
     failed = dict((meta_get(con, STATUS) or {}).get("failed") or {})
     failed = {name: message for name, message in failed.items() if any(row["name"] == name for row in repos)}
     problem = None
+    deadline = time.monotonic() + TIME_LIMIT
     for row in repos:
         name = row["name"]
         if now - (meta_get(con, STATE + name) or {}).get("failed_at", 0) < INTERVAL:
             continue
         try:
-            _collect_repo(con, name, row["github"], now, _cd_branches(name, rules))
+            _collect_repo(con, name, row["github"], now, _cd_branches(name, rules), deadline)
             failed.pop(name, None)
         except GitHubNotConnected:
             with con:
@@ -254,6 +279,9 @@ def records(con, rules):
     for row in con.execute("""SELECT repo,branch,ticket_gid FROM runs WHERE branch IS NOT NULL AND ticket_gid IS NOT NULL
                               AND branch NOT LIKE 'milestone/%' ORDER BY id"""):
         branch_ticket[row["repo"], row["branch"]] = row["ticket_gid"]
+    pr_ticket = {(row["repo"], row["number"]): row["ticket_gid"] for row in con.execute(
+        """SELECT repo,number,ticket_gid FROM prs WHERE ticket_gid IS NOT NULL AND ticket_gid NOT LIKE 'ms:%'
+           AND number IS NOT NULL""")}
     production = {}
     for row in con.execute("SELECT ticket_gid,prod_at FROM prs WHERE ticket_gid IS NOT NULL AND prod_at IS NOT NULL"):
         at = timestamp(row["prod_at"])
@@ -272,29 +300,21 @@ def records(con, rules):
         if start is None or end is None or end < start:
             continue
         minutes = (end - start) / 60
-        repo, branch = row["repo"], row["head_branch"]
+        repo, branch, number, base = row["repo"], row["head_branch"], row["pr_number"], row["pr_base"]
         cd = _cd_branches(repo, rules)
-        gid = branch_ticket.get((repo, branch))
-        if branch in cd or (gid is None and row["pr_base"] in cd):
-            kind = "cd"
-            unit = (repo, "pr", row["pr_number"]) if row["pr_number"] else (repo, "commit", branch, row["head_sha"])
-            releases[unit].append((end, minutes))
-        elif gid is not None:
+        # The ticket's PR first (by repo and number), then the work branch.
+        gid = pr_ticket.get((repo, number)) or branch_ticket.get((repo, branch))
+        if gid is not None and branch not in cd:
             kind = "ci"
             tickets[gid].append((end, minutes))
+        elif branch in cd or base in cd:
+            kind = "cd"
+            if number and base in cd and (repo, number) not in pr_ticket:
+                releases[repo, number].append((end, minutes))
         else:
             kind = None
         runs.append((end, minutes, repo, row["workflow"], kind))
-    # A release.yml run after the merge has no PR in the list: join it to the PR that ran on the same commit.
-    by_commit = {}
-    for row in con.execute("SELECT DISTINCT repo,head_sha,pr_number FROM metric_ci_runs WHERE pr_number IS NOT NULL"):
-        by_commit.setdefault((row["repo"], row["head_sha"]), row["pr_number"])
-    merged = defaultdict(list)
-    for unit, items in releases.items():
-        if unit[1] == "commit" and (number := by_commit.get((unit[0], unit[3]))) is not None:
-            unit = (unit[0], "pr", number)
-        merged[unit] += items
-    return {"status": "ok", "failed": failed, "runs": runs, "tickets": dict(tickets), "releases": dict(merged),
+    return {"status": "ok", "failed": failed, "runs": runs, "tickets": dict(tickets), "releases": dict(releases),
             "production": production, "first_tool": first_tool}
 
 
