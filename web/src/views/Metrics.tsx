@@ -202,7 +202,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           </div>
         </>
       )}
-      {report && section === "ci-cd" && <CiCd report={report} />}
+      {report && section === "ci-cd" && <CiCd report={report} view={view} />}
       {report && section === "comparison" && (
         <>
           <form className="flex shrink-0 flex-wrap items-end gap-x-2 gap-y-1" onSubmit={(event) => {

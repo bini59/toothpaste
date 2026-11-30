@@ -55,10 +55,31 @@ class _Budget(Exception):
     pass
 
 
+def _slim_pr(pr):
+    return {"number": pr.get("number"), "created_at": pr.get("created_at"), "closed_at": pr.get("closed_at"),
+            "merge_commit_sha": pr.get("merge_commit_sha"), "head": {"sha": (pr.get("head") or {}).get("sha")},
+            "base": {"ref": (pr.get("base") or {}).get("ref")}}
+
+
+RUN_FIELDS = ("id", "run_attempt", "path", "name", "event", "status", "conclusion", "head_branch", "head_sha",
+              "created_at", "run_started_at", "updated_at")
+
+
+def _slim_run(run):
+    return {**{k: run.get(k) for k in RUN_FIELDS},
+            "pull_requests": [_slim_pr(pr) for pr in run.get("pull_requests") or [] if isinstance(pr, dict)]}
+
+
 class _Pass:
-    def __init__(self, con, repo, github, calls, deadline, cd_branches):
+    """One repo's share of a tick. `state` is the repo's paging state in meta: the PR lookups of this pass (`pulls`,
+    `merges`) and the current page's run list (`runs`) are kept there, so a pass cut short by the call budget or the
+    time limit goes on next tick from the calls it already finished instead of repeating them."""
+
+    def __init__(self, con, repo, github, calls, deadline, cd_branches, state):
         self.con, self.repo, self.github, self.calls, self.deadline = con, repo, github, calls, deadline
-        self.cd_branches, self.pulls, self.merges = cd_branches, {}, {}
+        self.cd_branches = cd_branches
+        self.pulls, self.merges = state.setdefault("pulls", {}), state.setdefault("merges", {})
+        self.answered = 0           # GitHub calls that returned in this tick
 
     def api(self, path):
         left = self.deadline - time.monotonic()
@@ -67,11 +88,13 @@ class _Pass:
         self.calls -= 1
         timeout = min(CALL_TIMEOUT, left)
         try:
-            return gh_api("GET", path, timeout=timeout)
+            data = gh_api("GET", path, timeout=timeout)
         except subprocess.TimeoutExpired:
             if timeout < CALL_TIMEOUT:  # cut short by the tick's time limit: not a failure, go on next tick
                 raise _Budget() from None
             raise
+        self.answered += 1
+        return data
 
     def stored(self, run_id, attempt):
         return self.con.execute("SELECT 1 FROM metric_ci_runs WHERE repo=? AND run_id=? AND run_attempt=?",
@@ -99,7 +122,7 @@ class _Pass:
                 return None, None
             if sha not in self.merges:
                 found = self.api(f"repos/{self.github}/commits/{sha}/pulls?per_page=100")
-                self.merges[sha] = [pr for pr in found if isinstance(pr, dict)] if isinstance(found, list) else []
+                self.merges[sha] = [_slim_pr(pr) for pr in found if isinstance(pr, dict)] if isinstance(found, list) else []
             for pr in self.merges[sha]:
                 if pr.get("merge_commit_sha") == sha and (pr.get("base") or {}).get("ref") == branch:
                     return pr.get("number"), branch
@@ -110,7 +133,7 @@ class _Pass:
         if branch not in self.pulls:
             owner = self.github.split("/", 1)[0]
             found = self.api(f"repos/{self.github}/pulls?state=all&per_page=100&head={quote(f'{owner}:{branch}')}")
-            self.pulls[branch] = [pr for pr in found if isinstance(pr, dict)] if isinstance(found, list) else []
+            self.pulls[branch] = [_slim_pr(pr) for pr in found if isinstance(pr, dict)] if isinstance(found, list) else []
         closed = lambda pr: timestamp(pr.get("closed_at")) or float("inf")  # noqa: E731
         during = [pr for pr in self.pulls[branch]
                   if (timestamp(pr.get("created_at")) or 0) <= created <= closed(pr) + CLOSE_SLACK]
@@ -153,22 +176,24 @@ def _ticket_branches(con, repo):
 
 def _collect_repo(con, repo, github, now, cd_branches, deadline):
     """Go on with the paging pass of one repo for at most CALLS GitHub calls and until `deadline` (monotonic).
-    Raises on API failures."""
+    Returns how many GitHub calls returned (None when the repo was not due). Raises on API failures."""
     key = STATE + repo
     state = meta_get(con, key) or {}
     if "page" not in state:
         if now - state.get("passed_at", 0) < INTERVAL:
-            return
+            return None
         state = {"page": 1, "started": now, "since": max(now - HISTORY, state.get("next_since", 0)),
                  "open": None}
-    p = _Pass(con, repo, github, CALLS, deadline, cd_branches)
+    p = _Pass(con, repo, github, CALLS, deadline, cd_branches, state)
     branches = _ticket_branches(con, repo)
     try:
         while True:
-            data = p.api(f"repos/{github}/actions/runs?per_page={PER_PAGE}&page={state['page']}")
-            if not isinstance(data, dict) or not isinstance(data.get("workflow_runs", []), list):
-                raise ValueError("GitHub Actions 실행 목록 형식이 아니에요")
-            runs = [run for run in (data.get("workflow_runs") or []) if isinstance(run, dict)]
+            if "runs" not in state:
+                data = p.api(f"repos/{github}/actions/runs?per_page={PER_PAGE}&page={state['page']}")
+                if not isinstance(data, dict) or not isinstance(data.get("workflow_runs", []), list):
+                    raise ValueError("GitHub Actions 실행 목록 형식이 아니에요")
+                state["runs"] = [_slim_run(run) for run in (data.get("workflow_runs") or []) if isinstance(run, dict)]
+            runs = state["runs"]
             oldest = None
             for run in runs:
                 created = timestamp(run.get("created_at"))
@@ -187,12 +212,14 @@ def _collect_repo(con, repo, github, now, cd_branches, deadline):
                     # Next pass: from the oldest run still running, and at least the re-run window back.
                     since = min(state["started"] - RERUN_WINDOW, state["open"] or state["started"])
                     meta_set(con, key, {"passed_at": state["started"], "next_since": since})
-                    return
+                    return p.answered
                 state["page"] += 1
+                del state["runs"]
                 meta_set(con, key, state)
     except _Budget:
         with con:
             meta_set(con, key, state)
+        return p.answered
     except BaseException:
         # Keep the pass where it is; retry this repo after INTERVAL.
         with con:
@@ -218,13 +245,22 @@ def collect(con, *, now=None, rules=None):
     failed = {name: message for name, message in failed.items() if any(row["name"] == name for row in repos)}
     problem = None
     deadline = time.monotonic() + TIME_LIMIT
-    for row in repos:
+    # Start after the repo the time limit stopped last, so one slow repo does not starve the ones after it.
+    names = [row["name"] for row in repos]
+    resume = (meta_get(con, STATUS) or {}).get("resume")
+    first = (names.index(resume) + 1) % len(names) if resume in names else 0
+    resume = None
+    for row in repos[first:] + repos[:first]:
         name = row["name"]
         if now - (meta_get(con, STATE + name) or {}).get("failed_at", 0) < INTERVAL:
             continue
         try:
-            _collect_repo(con, name, row["github"], now, _cd_branches(name, rules), deadline)
-            failed.pop(name, None)
+            answered = _collect_repo(con, name, row["github"], now, _cd_branches(name, rules), deadline)
+            # A failed repo stays marked until GitHub answers it again (a retry cut short by the limit proves nothing).
+            if answered:
+                failed.pop(name, None)
+            if time.monotonic() >= deadline - 1 and resume is None:
+                resume = name
         except GitHubNotConnected:
             with con:
                 meta_set(con, STATUS, {"at": now, "error": "not_connected"})
@@ -232,10 +268,10 @@ def collect(con, *, now=None, rules=None):
         except Exception as e:  # noqa: BLE001 (gh timeouts, unexpected payloads): record, go on, re-raise at the end
             failed[name] = str(e)[:300] or type(e).__name__
             problem = problem or e
-    status = {"at": now, "ok": True, "failed": failed}
+    status = {"at": now, "ok": True, "failed": failed, "resume": resume}
     if len(failed) == len(repos):
         status = {"at": now, "error": "api", "message": "; ".join(f"{k}: {v}" for k, v in failed.items())[:300],
-                  "failed": failed}
+                  "failed": failed, "resume": resume}
     with con:
         meta_set(con, STATUS, status)
     if problem is not None:

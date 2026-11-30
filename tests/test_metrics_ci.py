@@ -26,6 +26,7 @@ class FakeGitHub:
         self.merges = merges or {}
         self.calls, self.timeouts = [], []
         self.clock, self.delay = 0.0, 0.0
+        self.strict = False         # a call slower than its timeout raises TimeoutExpired, as gh_api does
 
     def monotonic(self):
         return self.clock
@@ -33,6 +34,9 @@ class FakeGitHub:
     def __call__(self, method, path, timeout=120):
         self.calls.append(path)
         self.timeouts.append(timeout)
+        if self.strict and self.delay > timeout:
+            self.clock += timeout
+            raise subprocess.TimeoutExpired("gh", timeout)
         self.clock += self.delay
         if self.fail and (not isinstance(self.fail, tuple) or self.fail[0] in path):
             raise self.fail[1] if isinstance(self.fail, tuple) else self.fail
@@ -246,6 +250,53 @@ class MetricsCiTests(unittest.TestCase):
         self.assertIn("page", core.meta_get(self.con, metrics_ci.STATE + "tp"))
         with self.assertRaises(subprocess.TimeoutExpired):     # a full-length timeout is a failure
             self.collect(gh, NOW + metrics_ci.INTERVAL + 1)
+
+    def test_time_limit_keeps_finished_lookups_for_the_next_tick(self):
+        # A merged PR's run, re-run once: run list, PR lookup, earlier attempt, 12 s each. The third call only gets
+        # 6 s; the next tick must not repeat the first two.
+        rerun = run(1, "feature-x", "2026-11-17T01:00:00Z", 5, attempt=2, created="2026-11-17T00:00:00Z")
+        pr = {"number": 7, "created_at": "2026-11-16T00:00:00Z", "closed_at": "2026-11-18T00:00:00Z",
+              "head": {"sha": "s1"}, "base": {"ref": "staging"}, "merge_commit_sha": "m1"}
+        gh = FakeGitHub([rerun], pulls={"feature-x": [pr]},
+                        attempts={(1, 1): run(1, "feature-x", "2026-11-17T00:00:00Z", 3, created="2026-11-17T00:00:00Z")})
+        gh.delay, gh.strict = 12, True
+        self.collect(gh)
+        self.assertEqual(self.stored(), [])
+        self.assertEqual(core.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
+        gh.calls.clear()
+        gh.clock = 1000
+        self.collect(gh, NOW + 60)
+        self.assertEqual(gh.calls, ["repos/o/tp/actions/runs/1/attempts/1"])
+        self.assertEqual(self.stored(), [(1, 1, "test", 7, "staging"), (1, 2, "test", 7, "staging")])
+        self.assertNotIn("page", core.meta_get(self.con, metrics_ci.STATE + "tp"))
+
+    def test_failed_repo_stays_marked_until_github_answers(self):
+        self.con.execute("INSERT INTO repos(name,github) VALUES('aaa','o/aaa')")
+        self.con.commit()
+        gh = FakeGitHub([run(1, "tp/a-1", "2026-11-17T00:00:00Z", 5)], fail=("o/aaa/", RuntimeError("404")))
+        with self.assertRaises(RuntimeError):
+            self.collect(gh)
+        gh.fail, gh.delay, gh.strict = None, 12, True
+        later = NOW + metrics_ci.INTERVAL + 1
+        with patch.object(metrics_ci, "TIME_LIMIT", 11):        # the retry is cut before GitHub answers
+            gh.clock = 1000
+            self.collect(gh, later)
+        self.assertEqual(core.meta_get(self.con, metrics_ci.STATUS)["failed"], {"aaa": "404"})
+        gh.clock = 2000
+        self.collect(gh, later + 60)
+        self.assertEqual(core.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
+
+    def test_time_limit_takes_turns_between_repos(self):
+        self.con.execute("INSERT INTO repos(name,github) VALUES('aaa','o/aaa')")
+        self.con.commit()
+        gh = FakeGitHub([run(i, "tp/a-1", "2026-11-17T00:00:00Z", 1) for i in range(1, 501)])
+        gh.delay = 12
+        self.collect(gh)                                        # aaa uses the whole limit
+        self.assertFalse([c for c in gh.calls if "o/tp/" in c])
+        gh.calls.clear()
+        gh.clock = 1000
+        self.collect(gh, NOW + 60)                              # tp goes first next tick
+        self.assertTrue(gh.calls[0].startswith("repos/o/tp/"))
 
     def test_no_repos(self):
         self.con.execute("DELETE FROM repos")
