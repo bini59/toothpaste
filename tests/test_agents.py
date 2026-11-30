@@ -1,0 +1,257 @@
+"""Per-tool session readers (ticket_pilot/agents): Claude and Codex fixtures, chat turn tokens, answer recovery."""
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest import mock
+
+from ticket_pilot import agents, chat, chat_usage, core, runner
+
+SID = "01a2261a-cd0a-7090-a464-6ac7d72333aa"
+OTHER = "01a22acf-8923-7d83-99f5-8adf0a5de93e"
+MARK = "0123456789abcdef0123456789abcdef"
+
+
+def codex_header(sid=SID):
+    return ("OpenAI Codex v0.172.0\n--------\nworkdir: /w\nmodel: m\nprovider: openai\napproval: never\n"
+            f"sandbox: danger-full-access\nreasoning effort: high\nreasoning summaries: none\nsession id: {sid}\n"
+            f"--------\nuser\nprompt that quotes session id: {OTHER}\n")
+
+
+def at(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+def codex_rows():
+    def tokens(stamp, inp, cached, out):
+        return {"type": "event_msg", "timestamp": stamp, "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"input_tokens": inp, "cached_input_tokens": cached, "output_tokens": out}}}}
+
+    def say(stamp, text, phase="final_answer"):
+        return {"type": "response_item", "timestamp": stamp, "payload": {
+            "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}], "phase": phase}}
+
+    return [
+        {"type": "session_meta", "timestamp": "2026-11-20T10:00:00Z", "payload": {"id": SID}},
+        # first turn, days before the resumed one
+        say("2026-11-20T10:00:05Z", "first answer"),
+        tokens("2026-11-20T10:00:06Z", 1000, 800, 50),
+        # resumed turn: cumulative totals continue
+        {"type": "response_item", "timestamp": "2026-11-25T09:00:01Z", "payload": {"type": "reasoning"}},
+        {"type": "response_item", "timestamp": "2026-11-25T09:00:02Z", "payload": {
+            "type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": '{"cmd": "ls"}'}},
+        tokens("2026-11-25T09:00:03Z", 1600, 1300, 70),
+        tokens("2026-11-25T09:00:03Z", 1600, 1300, 70),  # repeated snapshot
+        {"type": "event_msg", "timestamp": "2026-11-25T09:00:04Z", "payload": {"type": "agent_message", "message": "x"}},
+        say("2026-11-25T09:00:04Z", "progress note", "commentary"),
+        say("2026-11-25T09:00:05Z", "resumed answer"),
+        tokens("2026-11-25T09:00:06Z", 2300, 1900, 100),
+        # a later turn, outside the window
+        say("2026-11-26T09:00:05Z", "later answer"),
+        tokens("2026-11-26T09:00:06Z", 9000, 1900, 900),
+    ]
+
+
+class AgentReaderTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.cwd = self.root / "project"
+        self.cwd.mkdir()
+        self.codex_home = self.root / "codex"
+        folder = self.codex_home / "sessions" / "2026" / "11" / "20"
+        folder.mkdir(parents=True)
+        self.rollout = folder / f"rollout-2026-11-20T10-00-00-{SID}.jsonl"
+        self.rollout.write_text("".join(json.dumps(row) + "\n" for row in codex_rows()), encoding="utf-8")
+        self.start, self.end = at("2026-11-25T09:00:00Z"), at("2026-11-25T09:00:10Z")
+
+    def _codex_log(self, name, *, split_stderr=True, setup=""):
+        log = self.root / f"{name}.log"
+        header = codex_header()
+        if split_stderr:  # chat: stdout is the answer, which may quote another session's id
+            log.write_text(f"Reply about session id: {OTHER}\n", encoding="utf-8")
+            Path(f"{log}.err").write_text(header, encoding="utf-8")
+        else:
+            log.write_text((f"--- worktree setup ({MARK})\n{setup}\n--- agent ({MARK})\n" if setup else "") + header,
+                           encoding="utf-8")
+        Path(f"{log}.json").write_text(json.dumps({
+            "agent": "codex", "session": None, "cwd": str(self.cwd), "started": self.start,
+            "transcript_home": str(self.codex_home)}), encoding="utf-8")
+        exit_file = Path(f"{log}.exit")
+        exit_file.write_text("0\n", encoding="utf-8")
+        os.utime(exit_file, (self.end, self.end))
+        return log
+
+    def test_registry_leaves_other_tools_unread(self):
+        self.assertIsNotNone(agents.reader("claude"))
+        self.assertIsNotNone(agents.reader("codex"))
+        for tool in ("agy", "opencode", None, 3):
+            self.assertIsNone(agents.reader(tool))
+        log = self.root / "agy.log"
+        log.write_text("answer")
+        Path(f"{log}.json").write_text(json.dumps({"agent": "agy", "cwd": str(self.cwd), "started": self.start}))
+        self.assertEqual(runner.turn_usage(f"1 {log}", self.end), (None,) * 5)
+        self.assertEqual(runner.transcript_answer(Path(f"{log}.json").read_text(), end=self.end, log=log), "")
+
+    def test_codex_reader_finds_resumed_session_and_splits_cached_input(self):
+        reader = agents.reader("codex")
+        meta = {"cwd": str(self.cwd), "started": self.start, "transcript_home": str(self.codex_home)}
+        self.assertEqual(reader.locate(meta, SID), self.rollout)
+        self.assertIsNone(reader.locate(meta, "../" + SID[3:]))
+        calls, tools, texts = [], [], []
+        usage = reader.read(self.rollout, self.start, self.end, on_call=lambda t, c: calls.append((t, c)),
+                            on_tool=lambda *a: tools.append(a), on_text=lambda t, s: texts.append(s))
+        # deltas: (600 in, 500 cached, 20 out) and (700 in, 600 cached, 30 out); context = last request's input
+        self.assertEqual(usage, (200, 1100, 0, 50, 700))
+        self.assertEqual([c for _, c in calls], [(100, 500, 0, 20), (100, 600, 0, 30)])
+        self.assertEqual(calls[0][0], at("2026-11-25T09:00:01Z"))  # attributed at the response
+        self.assertEqual(tools, [("c1", "exec_command", {"cmd": "ls"})])
+        self.assertEqual(texts, ["resumed answer"])  # the commentary-phase progress note is not an answer
+        self.assertIsNone(reader.read(self.root / "missing.jsonl", self.start, self.end))
+
+    def test_codex_chat_turn_records_tokens(self):
+        log = self._codex_log("turn")
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        con.executescript(core.SCHEMA)
+        con.execute("INSERT INTO chat_conversations(id) VALUES('c')")
+        con.execute("INSERT INTO chat_messages(conversation_id,role,handle) VALUES('c','assistant',?)", (f"1 {log}",))
+        core._migrate(con)
+        chat._finalize(con, con.execute("SELECT * FROM chat_messages").fetchone())
+        usage = con.execute(f"SELECT {', '.join(chat_usage.FIELDS)}, context_tokens, claude_session_id "
+                            "FROM chat_messages").fetchone()
+        self.assertEqual(tuple(usage), (200, 1100, 0, 50, 700, None))
+        self.assertEqual(con.execute("SELECT session FROM chat_conversations").fetchone()[0], SID)
+
+    def test_codex_answer_recovered_without_last_file(self):
+        log = self._codex_log("ticket", split_stderr=False)
+        self.assertFalse(Path(f"{log}.last").exists())
+        self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "resumed answer")
+        metadata = Path(f"{log}.json").read_text()
+        self.assertEqual(runner.transcript_answer(metadata, end=self.end, log=log), "resumed answer")
+        self.assertEqual(runner.transcript_answer(metadata, end=self.end), "")  # no session id without the log
+        linked = self.rollout.with_name("linked.jsonl")
+        self.rollout.rename(linked)
+        self.rollout.symlink_to(linked)  # a symlinked rollout is not shown in ticket history
+        self.assertEqual(runner.transcript_answer(metadata, end=self.end, log=log), "")
+        Path(f"{log}.last").write_text("saved final")
+        self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "saved final")
+
+    def test_codex_session_id_only_from_cli_header(self):
+        def sid(log):
+            return runner.log_session(log, json.loads(Path(f"{log}.json").read_text()))
+
+        self.assertEqual(sid(self._codex_log("chat")), ("codex", SID))  # not the id quoted on stdout
+        # setup output longer than any fixed read window, quoting an id of its own
+        log = self._codex_log("setup", split_stderr=False, setup=f"session id: {OTHER}\n" + "npm ci\n" * 5000)
+        self.assertEqual(sid(log), ("codex", SID))
+        self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "resumed answer")
+        for text in (f"session id: {OTHER}\n",  # no header at all
+                     f"--- worktree setup ({MARK})\n{codex_header(OTHER)}",  # setup never reached the agent marker
+                     f"OpenAI Codex v1\n--------\nmodel: m\n--------\nuser\nsession id: {OTHER}\n"):
+            log.write_text(text)
+            self.assertEqual(sid(log), ("codex", None))
+            self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "")
+        log.write_text(f"warning: deprecated flag\n{codex_header()}")  # stderr lines before the header
+        self.assertEqual(sid(log), ("codex", SID))
+
+    def test_codex_setup_markers_carry_the_launch_token(self):
+        def sid(log):
+            return runner.log_session(log, json.loads(Path(f"{log}.json").read_text()))
+
+        log = self._codex_log("legacy", split_stderr=False)
+        # logs from before the token: where setup ends is ambiguous, so neither session nor answer is recovered
+        for text in (f"--- worktree setup\nsetup-ok--- agent\n{codex_header()}",
+                     f"--- worktree setup\n{codex_header(OTHER)}--- agent\n{codex_header()}",
+                     f"--- worktree setup\nStarting --- agent\n{codex_header(OTHER)}--- agent\n{codex_header()}"):
+            log.write_text(text)
+            self.assertEqual(sid(log), ("codex", None))
+            self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "")
+        # the wrapper puts both markers on lines of their own with this launch's token, which setup never sees
+        mark = MARK
+        for setup in ("printf setup-ok", "printf setup-bad; exit 3", 'printf "%s" "$TP_MARK"',
+                      f"echo Starting --- agent; echo '--- agent'; echo '--- agent ({'f' * 32})'; "
+                      + "echo npm install progress; " * 220 + f"printf '{codex_header(OTHER)}'"):
+            out = subprocess.run(["sh", "-c", runner.SETUP_WRAPPER + 'printf "%s" "$HEADER"'], check=True,
+                                 capture_output=True, text=True,
+                                 env={**os.environ, "TP_SETUP": setup, "TP_MARK": mark,
+                                      "HEADER": codex_header()}).stdout
+            self.assertTrue(out.startswith(f"--- worktree setup ({mark})\n"), out[:80])
+            self.assertIn(f"\n--- agent ({mark})\nOpenAI Codex", out)
+            self.assertNotIn(f"{mark}{mark}", out)  # setup could not read the token
+            if "exit 3" in setup:
+                self.assertIn("setup-bad\n--- worktree setup failed (3)", out)
+            log.write_text(out)
+            self.assertEqual(sid(log), ("codex", SID))
+            self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "resumed answer")
+            self.assertEqual(runner.agent_output(out), codex_header())
+        # a log with the token but no marker yet (setup still running) has no session
+        log.write_text(f"--- worktree setup ({mark})\n--- agent\n{codex_header(OTHER)}")
+        self.assertEqual(sid(log), ("codex", None))
+
+    def test_codex_interrupted_commentary_is_not_an_answer(self):
+        log = self._codex_log("stopped", split_stderr=False)
+        exit_at = at("2026-11-25T09:00:04.5Z")  # stopped after the progress note, before the final answer
+        os.utime(Path(f"{log}.exit"), (exit_at, exit_at))
+        self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "")
+        # rollouts older than the phase field: the latest assistant message, as before
+        rows = codex_rows()
+        for row in rows:
+            row.get("payload", {}).pop("phase", None)
+        self.rollout.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "progress note")
+
+    def test_claude_reader_matches_previous_transcript_totals(self):
+        config = self.root / "claude"
+        folder = config / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(self.cwd))
+        folder.mkdir(parents=True)
+
+        def response(second, ident, usage, text=None, **extra):
+            content = [{"type": "text", "text": text}] if text else []
+            return {"type": "assistant", "timestamp": f"2026-11-25T09:00:{second:02}Z", **extra,
+                    "message": {"id": ident, "content": content, "usage": dict(zip(chat_usage.FIELDS, usage))}}
+
+        (folder / "s-1.jsonl").write_text("".join(json.dumps(row) + "\n" for row in [
+            response(1, "one", (20, 90, 40, 1)), response(1, "one", (20, 90, 40, 10), "partial"),
+            response(2, "two", (30, 170, 5, 15), "done"),
+            response(3, "side", (2000, 0, 0, 15), "side", isSidechain=True),
+            response(30, "late", (5000, 0, 0, 10), "late"),
+        ]))
+        reader = agents.reader("claude")
+        meta = {"cwd": str(self.cwd), "transcript_home": str(config)}
+        path = reader.locate(meta, "s-1")
+        self.assertEqual(path, folder / "s-1.jsonl")
+        self.assertIsNone(reader.locate(meta, "../s-1"))
+        texts = []
+        self.assertEqual(reader.read(path, self.start, self.end, on_text=lambda t, s: texts.append(s)),
+                         (50, 260, 45, 25, 205))
+        self.assertEqual(texts, ["partial", "done"])
+        self.assertEqual(reader.read(path, self.start, self.end, subagents=True), (2050, 260, 45, 40, 2000))
+        self.assertIsNone(reader.read(path, self.end, self.end + 5))
+        with mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(config)):
+            self.assertEqual(reader.locate({"cwd": str(self.cwd)}, "s-1"), path)
+        tool = {"type": "assistant", "timestamp": "2026-11-25T09:00:40Z",
+                "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]}}
+        with path.open("a") as f:
+            f.write(json.dumps(tool) + "\n")
+        tools = []
+        self.assertEqual(reader.read(path, self.end + 25, None, on_tool=lambda *a: tools.append(a[0])), (None,) * 5)
+        self.assertEqual(tools, ["t1"])
+        # only the subagent files remain: found with subagents, not without
+        (folder / "s-1" / "subagents").mkdir(parents=True)
+        (folder / "s-1" / "subagents" / "agent-a.jsonl").write_text(json.dumps(response(2, "sub", (1, 0, 0, 1))) + "\n")
+        path.unlink()
+        self.assertIsNone(reader.locate(meta, "s-1"))
+        self.assertEqual(reader.read(reader.locate(meta, "s-1", subagents=True), self.start, self.end, subagents=True),
+                         (1, 0, 0, 1, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

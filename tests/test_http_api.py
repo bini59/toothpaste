@@ -1137,6 +1137,47 @@ class DashboardHTTPTest(unittest.TestCase):
             data = self.history("legacy")[1]
             self.assertEqual([r["text"] for r in data["timeline"] if r["category"] == "message"], [reason])
 
+    def test_ticket_history_recovers_codex_final_answer_only(self):
+        logs = self.root / "agents"
+        logs.mkdir()
+        codex_home = self.root / "codex"
+        start = datetime.fromisoformat("2026-11-01T00:00:00Z").timestamp()
+        reason = "agent exited (code 1) without marking the PR ready"
+        self.con.executemany("INSERT INTO tickets(gid,key,repo_override,stage) VALUES (?,?,'dashboard','blocked')",
+                             [("done", "T-1"), ("stopped", "T-2")])
+
+        def saved_run(gid, sid, records):
+            log = logs / f"{gid}.log"
+            # setup output quotes another id; the CLI header follows the wrapper's agent marker
+            mark = "0123456789abcdef"
+            log.write_text(f"--- worktree setup ({mark})\nsession id: {'f' * 8}-0000-0000-0000-{'0' * 12}\n" + "x\n" * 12000
+                           + f"--- agent ({mark})\nOpenAI Codex v0.172.0\n--------\nmodel: m\nsession id: {sid}\n--------\n")
+            Path(f"{log}.json").write_text(json.dumps({"agent": "codex", "cwd": str(self.root), "session": None,
+                                                       "started": start, "transcript_home": str(codex_home)}))
+            folder = codex_home / "sessions" / "2026" / "11" / "01"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"rollout-2026-11-01T00-00-00-{sid}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+                {"type": "session_meta", "timestamp": "2026-11-01T00:00:00Z", "payload": {"id": sid}},
+                *({"type": "response_item", "timestamp": f"2026-11-01T00:00:0{i + 1}Z", "payload": {
+                    "type": "message", "role": "assistant", "phase": phase,
+                    "content": [{"type": "output_text", "text": text}]}} for i, (phase, text) in enumerate(records))]))
+            core.event(self.con, "agent_exit", "job: BLOCKED: mixed log", gid)
+            exit_event = self.con.execute("SELECT last_insert_rowid()").fetchone()[0]
+            notifications.blocked(self.con, gid, f"BLOCKED: mixed log\n({reason}; log {log})", "dashboard")
+            self.con.execute("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,exit_event,started_at,finished_at)
+                                VALUES (?,'work',?,?,?,?)""", (str(log), gid, exit_event, start, start + 5))
+
+        saved_run("done", "01a22acf-8923-7d83-99f5-8adf0a5de93e",
+                  [("commentary", "Checking the schema"), ("final_answer", "Which table?")])
+        saved_run("stopped", "01a22acf-8923-7d83-99f5-8adf0a5de93f", [("commentary", "Checking the schema")])
+        self.con.commit()
+        with mock.patch.object(runner, "LOGS", logs):
+            for gid, text in (("done", f"Which table?\n{reason}"), ("stopped", reason)):
+                code, data = self.history(gid)
+                self.assertEqual(code, 200)
+                self.assertEqual([r["text"] for r in data["timeline"] if r["category"] == "message"], [text])
+                self.assertNotIn("Checking the schema", json.dumps(data))
+
     def test_callbacks_static_assets_and_downloads(self):
         dist = self.root / "web" / "dist"
         self.assertEqual(self.call("GET", "/")[0], 503)
