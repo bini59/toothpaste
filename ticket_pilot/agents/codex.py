@@ -30,7 +30,8 @@ except ImportError:
 
 
 class DecoderUnavailable(OSError):
-    """A .jsonl.zst rollout could not be read because this host cannot run a zstd decoder (not a broken file)."""
+    """A .jsonl.zst rollout could not be read because this host cannot run a zstd decoder or the decoder was stopped
+    by a signal (not a broken file)."""
 
 
 # Exit codes of a program that never ran: 126 cannot execute, 127 not found (e.g. the loader misses a library).
@@ -40,7 +41,8 @@ _NOT_RUN = (126, 127)
 @contextmanager
 def _lines(path):
     """Byte lines of a rollout. A .zst rollout is read with compression.zstd (Python 3.14+), else streamed through
-    `zstd -dc`. DecoderUnavailable when zstd is missing or cannot run; another OSError when the file is broken."""
+    `zstd -dc`. DecoderUnavailable when zstd is missing, cannot run or is killed by a signal; another OSError when
+    zstd exits with an error (the file is broken)."""
     if path.suffix != ".zst":
         with path.open("rb") as f:
             yield f
@@ -56,7 +58,8 @@ def _lines(path):
         try:
             yield proc.stdout
             proc.stdout.close()
-            if (code := proc.wait()) in _NOT_RUN:
+            if (code := proc.wait()) in _NOT_RUN or code < 0:
+                # A signal (OOM kill, shutdown, a timeout wrapper) says nothing about the file: read it again later.
                 raise DecoderUnavailable(f"zstd exited {code}")
             if code != 0:
                 raise OSError(f"zstd exited {code}")

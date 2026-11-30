@@ -227,10 +227,12 @@ class AgentReaderTest(unittest.TestCase):
             broken = self._fake_zstd(FAKE_ZSTD + "sys.exit('zstd: truncated input')\n")
             with mock.patch.dict(os.environ, {"PATH": broken}):
                 self.assertEqual(self._read_all(zst), (None, [], [], []))
-            # zstd ran and crashed on the file (a signal): also the file's problem, not retried forever
-            crashed = self._fake_zstd(FAKE_ZSTD + "import os, signal; os.kill(os.getpid(), signal.SIGSEGV)\n")
-            with mock.patch.dict(os.environ, {"PATH": crashed}):
-                self.assertEqual(self._read_all(zst), (None, [], [], []))
+            # zstd stopped by a signal (OOM kill, shutdown) after printing every line: says nothing about the file,
+            # so the caller reads it again later
+            for sig in ("SIGKILL", "SIGTERM", "SIGSEGV"):
+                killed = self._fake_zstd(FAKE_ZSTD + f"import os, signal; os.kill(os.getpid(), signal.{sig})\n")
+                with mock.patch.dict(os.environ, {"PATH": killed}), self.assertRaises(codex.DecoderUnavailable):
+                    self._read_all(zst)
 
     def test_codex_metrics_wait_for_a_decoder(self):
         from ticket_pilot import metrics_usage
@@ -252,14 +254,61 @@ class AgentReaderTest(unittest.TestCase):
         def rows():
             return [tuple(r) for r in con.execute("SELECT finished_at,tokens FROM metric_agent_runs ORDER BY log")]
 
+        killed = self._fake_zstd(FAKE_ZSTD + "import os, signal; os.kill(os.getpid(), signal.SIGKILL)\n")
         with mock.patch.object(codex, "_zstd", None):
-            for path in (self._broken_zstd(), str(self.root)):  # cannot run, not installed
+            for path in (self._broken_zstd(), str(self.root), killed):  # cannot run, not installed, killed
                 with mock.patch.dict(os.environ, {"PATH": path}):
                     self.assertEqual(metrics_usage.collect(con, batch=1), 0)
                 self.assertEqual(rows(), [(None, None), (None, None)])  # left for a later tick
             with mock.patch.dict(os.environ, {"PATH": self._fake_zstd()}):
                 self.assertEqual(metrics_usage.collect(con), 2)
             self.assertEqual(rows(), [(self.end, expected), (self.end, expected)])
+
+    def test_codex_runs_waiting_for_a_decoder_do_not_hold_up_others(self):
+        """A failing decoder can use up a tick's budget (budget=0 here). Waiting runs go after readable ones, the
+        one tried longest ago first, so every run gets its turn on a later tick."""
+        from ticket_pilot import metrics_usage
+
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        con.executescript(core.SCHEMA)
+        core._migrate(con)
+        core.meta_set(con, "metrics_history_discovered", True)
+        plain_home = self.root / "plain-codex"
+        shutil.copytree(self.codex_home, plain_home)
+        self._zst()
+        self.rollout.unlink()  # newer runs: only the compressed rollout
+        logs = {name: self._codex_log(name, split_stderr=False) for name in ("newest", "newer", "plain")}
+        meta = json.loads(Path(f"{logs['plain']}.json").read_text())
+        Path(f"{logs['plain']}.json").write_text(json.dumps({**meta, "transcript_home": str(plain_home)}))
+        for n, name in enumerate(("plain", "newer", "newest")):
+            con.execute("INSERT INTO metric_agent_runs(log,kind,started_at) VALUES(?,'work',?)",
+                        (str(logs[name]), self.start - 10 + n))
+
+        def tokens():
+            return {Path(r[0]).stem: r[1] for r in con.execute(
+                "SELECT log,tokens FROM metric_agent_runs WHERE finished_at IS NOT NULL")}
+
+        tried = []
+        measure = metrics_usage.measure
+
+        def spy(log, *a):
+            tried.append(log.stem)
+            return measure(log, *a)
+
+        lib_missing = self._fake_zstd("import sys; sys.exit(127)\n")
+        with mock.patch.object(codex, "_zstd", None), mock.patch.object(metrics_usage, "measure", spy), \
+                mock.patch.dict(os.environ, {"PATH": lib_missing}):
+            for _ in range(5):
+                metrics_usage.collect(con, budget=0)
+        self.assertEqual(tried, ["newest", "newer", "plain", "newest", "newer"])
+        self.assertEqual(tokens(), {"plain": 1350})
+        self.assertEqual(set(core.meta_get(con, metrics_usage.DECODER_WAITS)), {str(logs["newest"]), str(logs["newer"])})
+        with mock.patch.object(codex, "_zstd", None), mock.patch.dict(os.environ, {"PATH": self._fake_zstd()}):
+            self.assertEqual(metrics_usage.collect(con), 2)
+        self.assertEqual(tokens(), {"plain": 1350, "newest": 1350, "newer": 1350})
+        self.assertEqual(core.meta_get(con, metrics_usage.DECODER_WAITS), {})
 
     @unittest.skipUnless(codex._zstd or shutil.which("zstd"), "needs Python 3.14+ or the zstd CLI")
     def test_codex_compressed_rollout_with_the_real_decoder(self):

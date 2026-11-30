@@ -199,8 +199,28 @@ def collect(con, batch=40, budget=8):
     _discover_history(con)
     _backfill_codex(con)
     deadline = time.monotonic() + budget
+    # Runs that waited for a zstd decoder go last, the one tried longest ago first. A slow failing decoder can use up
+    # the budget, so it must not keep readable runs, or the other waiting runs, from their turn (TOOTHPASTE-117).
+    waits = meta_get(con, DECODER_WAITS) or {}
+    before = dict(waits)
+    rows = con.execute("SELECT * FROM metric_agent_runs WHERE finished_at IS NULL").fetchall()
+    rows.sort(key=lambda r: (r["log"] in waits, waits.get(r["log"], 0), -(r["started_at"] or 0)))
+    try:
+        done = _collect_rows(con, rows, waits, batch, deadline)
+    finally:
+        pending = {r["log"] for r in con.execute("SELECT log FROM metric_agent_runs WHERE finished_at IS NULL")}
+        if (waits := {log: at for log, at in waits.items() if log in pending}) != before:
+            with con:
+                meta_set(con, DECODER_WAITS, waits)
+    return done
+
+
+DECODER_WAITS = "codex_decoder_waits"
+
+
+def _collect_rows(con, rows, waits, batch, deadline):
     done = 0
-    for row in con.execute("SELECT * FROM metric_agent_runs WHERE finished_at IS NULL ORDER BY started_at DESC").fetchall():
+    for row in rows:
         log = Path(row["log"])
         meta = _meta(log)
         start = _start(meta)
@@ -215,8 +235,9 @@ def collect(con, batch=40, budget=8):
             try:
                 tool, tokens, calls, patterns, shares = measure(log, meta, start, end, boundaries, owners)
             except codex.DecoderUnavailable:
-                # zstd is missing or cannot run here: keep finished_at empty so a later tick reads the run again.
-                # It does not count toward the batch, so waiting runs never hold up newer ones (TOOTHPASTE-117).
+                # zstd is missing, cannot run or was killed: keep finished_at empty so a later tick reads the run
+                # again, after the others. It does not count toward the batch (TOOTHPASTE-117).
+                waits[row["log"]] = time.time()
                 if time.monotonic() >= deadline:
                     break
                 continue
