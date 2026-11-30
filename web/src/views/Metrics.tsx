@@ -6,7 +6,7 @@ import { ChatCompactions } from "./ChatCompactions";
 import { MetricChart } from "./metrics/MetricChart";
 import { MetricsDialog, MetricsStatus, MetricsTable } from "./metrics/MetricsTable";
 import { Method } from "./metrics/Method";
-import { charts, dateRange, day, display, integer, isPartial, markerDate, production, sample,
+import { charts, dateRange, day, display, integer, isPartial, markerDate, production, sample, tokenSplit,
   type Chart, type Marker, type Period, type Report, type Series } from "./metrics/weeklyData";
 
 const sections = [
@@ -153,6 +153,9 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
                 <p className="mt-1 text-xs text-text-muted">{sample(report.period, s)}
                   {s.unit === "tokens" && report.period.linked_runs > 0 && ` · 사용량 기록 ${report.period.token_runs}/${report.period.linked_runs}개`}
                 </p>
+                {s.unit === "tokens" && tokenSplit(report.period) && <p className="mt-1 text-xs text-text-muted">
+                  {tokenSplit(report.period)}
+                </p>}
               </Card>
             ))}
           </div>
@@ -259,7 +262,14 @@ function WeeklyChart({ chart, report, selected, onMarkerSelect }: {
     tick: day(week.start),
     label: `${dateRange(week.start, week.end)}${isPartial(week) ? " · 관측 중" : ""}`,
     values: chart.series.map((s) => week.values[s.key].value),
-    notes: chart.series.map((s) => sample(week, s)),
+    notes: chart.series.map((s, i) => {
+      const note = sample(week, s);
+      if (!chart.stacked) return note;
+      // Each part's share of the stacked total in that week.
+      const values = chart.series.map((part) => week.values[part.key].value ?? 0);
+      const total = values.reduce((sum, v) => sum + v, 0);
+      return total ? `${note} · ${display(values[i] / total, "percent")}` : note;
+    }),
   })), [weeks, chart]);
   const markerLines = useMemo(() => markers.map((m) => ({
     id: m.id, at: Date.parse(m.at), label: m.label, date: day(m.at), details: markerLabel(m),
@@ -269,7 +279,7 @@ function WeeklyChart({ chart, report, selected, onMarkerSelect }: {
   })), [chart]);
   const axis = useMemo(() => (value: number) => display(value, unit, true), [unit]);
   return <MetricChart title={chart.title} start={start} end={end} points={points} series={series}
-    axis={axis} percent={unit === "percent"} integerTicks={unit === "count"} markers={markerLines}
+    axis={axis} percent={unit === "percent"} integerTicks={unit === "count"} stacked={chart.stacked} markers={markerLines}
     selectedMarker={selected} onMarkerSelect={onMarkerSelect} periodLabel="주간 값" />;
 }
 
@@ -319,7 +329,8 @@ function PeriodComparison({ comparison: { before, after, complete } }: { compari
 function PeriodValue({ period, series, expanded }: { period: Period; series: Series; expanded?: boolean }) {
   const { value, n } = period.values[series.key];
   const count = sample(period, series);
-  const low = series.unit !== "count" && n < 10;
+  // Sums (work_tokens, review_tokens) are not estimates, so a small sample does not dim them.
+  const low = series.unit !== "count" && !series.key.endsWith("_tokens") && n < 10;
   return (
     <>
       <p className={cn("tabular-nums", expanded ? "[overflow-wrap:anywhere]" : "truncate", low ? "text-text-muted" : "font-semibold text-text-main")}>
@@ -328,6 +339,8 @@ function PeriodValue({ period, series, expanded }: { period: Period; series: Ser
       {count && <p className={cn("text-xs text-text-muted", !expanded && "hidden truncate sm:block")}>{count}</p>}
       {expanded && series.unit === "tokens" && period.linked_runs > 0 &&
         <p className="text-xs text-text-muted">사용량 기록 {period.token_runs}/{period.linked_runs}개</p>}
+      {expanded && series.unit === "tokens" && tokenSplit(period) &&
+        <p className="text-xs text-text-muted">{tokenSplit(period)}</p>}
     </>
   );
 }

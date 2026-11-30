@@ -16,6 +16,8 @@ DEFAULT_DAYS = 14
 MAX_DAYS = 90
 INTERVENTIONS = ("ws_set_blocked", "reply", "unblock", "review_override", "check_override", "manual_rework")
 MERGE_TARGETS = ("milestone", "staging", "main", "other")
+TOKEN_STAGES = ("work", "review")  # 실행 = work runs (first work, rework, conflict, unblock); 검증 = AI review
+TOOLS = ("codex", "claude")
 
 
 def iso(at):
@@ -127,13 +129,34 @@ def _records(con, rules):
         reviews.append((row["pr_url"], at, rework))
 
     usage = defaultdict(list)
-    for row in con.execute("""SELECT ticket_gid,started_at,tool,tokens FROM metric_agent_runs WHERE kind='work'
+    for row in con.execute("""SELECT ticket_gid,started_at,tool,tokens,'work' AS stage FROM metric_agent_runs
+                              WHERE kind='work'
                               UNION ALL
-                              SELECT r.ticket_gid,r.started_at,a.tool,r.tokens FROM metric_review_tokens r
+                              SELECT r.ticket_gid,r.started_at,a.tool,r.tokens,'review' FROM metric_review_tokens r
                               JOIN metric_agent_runs a ON a.log=r.log"""):
-        usage[row["ticket_gid"]].append((row["started_at"], row["tool"], row["tokens"]))
+        usage[row["ticket_gid"]].append((row["started_at"], row["tool"], row["tokens"], row["stage"]))
     agents = con.execute("SELECT * FROM metric_agent_runs WHERE finished_at>0").fetchall()
     return prs, production, intervention, stability, first_reviews, reviews, usage, agents
+
+
+def _first_work_tool(runs, at):
+    """The tool of the ticket's first measured work run: per-tool views put a ticket under it."""
+    work = sorted((started, tool) for started, tool, _, stage in runs
+                  if stage == "work" and tool and started is not None and started <= at)
+    return work[0][1] if work else None
+
+
+def _token_split(splits):
+    """Execution (work runs) and verification (AI review shares) tokens of tickets with readable usage."""
+    splits = list(splits)
+    n = len(splits)
+    totals = [sum(split[i] for split in splits) for i in range(len(TOKEN_STAGES))]
+    values = {}
+    for stage, total in zip(TOKEN_STAGES, totals):
+        values[f"{stage}_tokens"] = _metric(total if n else None, n)
+        values[f"{stage}_tokens_per_ticket"] = _metric(round(total / n, 3) if n else None, n)
+    values["review_token_share"] = _metric(round(totals[1] / sum(totals), 4) if sum(totals) else None, n)
+    return values
 
 
 def _period(records, start, end, observed_until):
@@ -141,20 +164,26 @@ def _period(records, start, end, observed_until):
     observed_end = min(end, observed_until)
     cohort = {gid: at for gid, at in production.items() if _inside(at, start, observed_end)}
     no_intervention = sum(intervention.get(gid, float("inf")) > at for gid, at in cohort.items())
-    ticket_tokens, sources = [], set()
+    ticket_tokens, sources, stage_tokens = [], set(), {}
     linked, measured = 0, 0
     for gid, at in cohort.items():
-        runs = [(tool, tokens) for started, tool, tokens in usage.get(gid, ()) if started is None or started <= at]
-        readable = [(tool, tokens) for tool, tokens in runs if tokens is not None]
+        runs = [run for run in usage.get(gid, ()) if run[0] is None or run[0] <= at]
+        readable = [run for run in runs if run[2] is not None]
         linked += len(runs)
         measured += len(readable)
         if readable:
-            ticket_tokens.append(sum(tokens for _, tokens in readable))
-            sources.update(tool for tool, _ in readable if tool)
+            ticket_tokens.append(sum(tokens for _, _, tokens, _ in readable))
+            sources.update(tool for _, tool, _, _ in readable if tool)
+            stage_tokens[gid] = tuple(sum(tokens for _, _, tokens, kind in readable if kind == stage)
+                                      for stage in TOKEN_STAGES)
     values = {
         "intervention_free": _metric(no_intervention / len(cohort) if cohort else None, len(cohort)),
         "tokens_per_ticket": _sample(ticket_tokens),
     }
+    values |= _token_split(stage_tokens.values())
+    for tool in TOOLS:
+        values |= {f"{key}_{tool}": value for key, value in _token_split(
+            split for gid, split in stage_tokens.items() if _first_work_tool(usage[gid], cohort[gid]) == tool).items()}
 
     first = [verdict == "approve" for at, verdict in first_reviews.values() if _inside(at, start, observed_end)]
     rounds = defaultdict(int)
