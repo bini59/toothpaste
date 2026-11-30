@@ -130,23 +130,24 @@ def _records(con, rules):
         reviews.append((row["pr_url"], at, rework, row["ticket_gid"]))
 
     usage = defaultdict(list)
-    for row in con.execute("""SELECT ticket_gid,started_at,tool,tokens,'work' AS stage FROM metric_agent_runs
+    for row in con.execute("""SELECT ticket_gid,started_at,log,tool,tokens,'work' AS stage FROM metric_agent_runs
                               WHERE kind='work'
                               UNION ALL
-                              SELECT r.ticket_gid,r.started_at,a.tool,r.tokens,'review' FROM metric_review_tokens r
+                              SELECT r.ticket_gid,r.started_at,r.log,a.tool,r.tokens,'review' FROM metric_review_tokens r
                               JOIN metric_agent_runs a ON a.log=r.log"""):
-        usage[row["ticket_gid"]].append((row["started_at"], row["tool"], row["tokens"], row["stage"]))
+        usage[row["ticket_gid"]].append((_run_start(row["started_at"], row["log"]), row["tool"], row["tokens"],
+                                         row["stage"]))
     agents = con.execute("SELECT * FROM metric_agent_runs WHERE finished_at>0").fetchall()
     work_runs = defaultdict(list)
     for row in con.execute("""SELECT ticket_gid,started_at,tool,log FROM metric_agent_runs
                               WHERE kind='work' AND ticket_gid IS NOT NULL ORDER BY rowid"""):
-        work_runs[row["ticket_gid"]].append((row["started_at"], row["tool"], row["log"]))
+        work_runs[row["ticket_gid"]].append((_run_start(row["started_at"], row["log"]), row["tool"], row["log"]))
     first_work = {gid: first for gid, runs in work_runs.items() if (first := _first_work(runs))}
     # Run events take the tool of the run they belong to. conflict_rework is written right after relaunch()
     # registers the conflict run (tag "<key>-conflict"); agent_exit/agent_timeout events left here have no
     # linked run, so no tool.
-    stability = [(at, kind, message, gid, _conflict_tool(work_runs.get(gid, ()), at) if kind == "conflict_rework"
-                  else None) for at, kind, message, gid in stability]
+    conflict_tools = _conflict_tools(work_runs, stability)
+    stability = [(at, kind, message, gid, conflict_tools.get(i)) for i, (at, kind, message, gid) in enumerate(stability)]
     return prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_work
 
 
@@ -164,14 +165,29 @@ def _token_split(splits):
 
 
 RELAUNCH_SLACK = 300
-RUN_TAG = re.compile(r"(.+)-\d{8}-\d{6}-\d{6}\.log$")
+RUN_TAG = re.compile(r"(.+)-(\d{8}-\d{6}-\d{6})\.log$")
+
+
+def _run_start(started, log):
+    """started_at, or the local time runner.run_detached() put in the log name when the summary had none.
+
+    A run whose summary never had a start time still has a known place in the ticket's run order."""
+    if started is not None:
+        return started
+    if match := RUN_TAG.fullmatch((log or "").rsplit("/", 1)[-1]):
+        try:
+            return datetime.strptime(match[2], "%Y%m%d-%H%M%S-%f").timestamp()
+        except (ValueError, OverflowError, OSError):
+            pass
+    return None
 
 
 def _first_work(runs):
     """(start, tool) of a ticket's first work run, or None when it cannot be told.
 
-    Runs are ordered by start time (registration order on a tie). A run without a start time could be the first
-    one, so a ticket that has one only keeps a tool when that run has the same tool as the first timed run."""
+    Runs are ordered by start time (registration order on a tie; see _run_start). A run without any start time
+    could be the first one, so a ticket that has one only keeps a tool when that run has the same tool as the
+    first timed run."""
     timed = sorted((run for run in runs if run[0] is not None), key=lambda run: run[0])
     if not timed or timed[0][1] is None:
         return None
@@ -179,12 +195,24 @@ def _first_work(runs):
     return None if any(run[0] is None and run[1] != tool for run in runs) else (start, tool)
 
 
-def _conflict_tool(runs, at):
-    """Tool of the conflict run relaunch() started just before a conflict_rework event (None when none matches)."""
-    tools = [(started, tool) for started, tool, log in runs
-             if started is not None and at - RELAUNCH_SLACK <= started <= at + 60
-             and (match := RUN_TAG.fullmatch(log.rsplit("/", 1)[-1])) and match[1].endswith("-conflict")]
-    return max(tools, key=lambda run: run[0])[1] if tools else None
+def _conflict_tools(work_runs, stability):
+    """{stability index: tool} for conflict_rework events, each linked to its own conflict run.
+
+    relaunch() registers the conflict run (tag "<key>-conflict") right before the event, so an event takes the
+    latest run not yet taken that started by then; a run started up to a minute after it (clock skew) only when
+    none did. Events are matched in time order, so two conflict fixes of one ticket never share a run."""
+    taken, tools = set(), {}
+    order = sorted((at, i) for i, (at, kind, _, _) in enumerate(stability) if kind == "conflict_rework")
+    for at, i in order:
+        gid = stability[i][3]
+        runs = [(started, n) for n, (started, _, log) in enumerate(work_runs.get(gid, ()))
+                if (gid, n) not in taken and started is not None and at - RELAUNCH_SLACK <= started <= at + 60
+                and (match := RUN_TAG.fullmatch(log.rsplit("/", 1)[-1])) and match[1].endswith("-conflict")]
+        before = [run for run in runs if run[0] <= at]
+        if pick := max(before) if before else min(runs, default=None):
+            taken.add((gid, pick[1]))
+            tools[i] = work_runs[gid][pick[1]][1]
+    return tools
 
 
 def _values(records, start, observed_end, tool=None):

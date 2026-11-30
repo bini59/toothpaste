@@ -3,6 +3,9 @@ import { Button, Card } from "../../ui";
 
 const defaultRowHeight = 48;
 const headerHeight = 36;
+// Page buttons (h-8) + py-1 + border-t. The card always has room for the header, one row and this bar
+// (plus its own 1px borders), so a tall row is never drawn under the page buttons on short screens.
+const navHeight = 41;
 
 export function MetricsTable<T>({ label, columns, rows, rowKey, renderRow, rowHeight = defaultRowHeight }: {
   label: string; columns: { label: string; className?: string }[]; rows: T[];
@@ -26,7 +29,7 @@ export function MetricsTable<T>({ label, columns, rows, rowKey, renderRow, rowHe
   const next = () => setOffset((page + 1) * perPage);
 
   return (
-    <Card className="flex min-h-[126px] min-w-0 flex-1 flex-col">
+    <Card className="flex min-w-0 flex-1 flex-col" style={{ minHeight: headerHeight + rowHeight + navHeight + 2 }}>
       <div ref={host} className="min-h-0 flex-1">
         <table aria-label={label} className="w-full table-fixed text-left text-sm tabular-nums">
           <thead className="bg-grey-50 text-xs text-text-muted">
@@ -40,7 +43,8 @@ export function MetricsTable<T>({ label, columns, rows, rowKey, renderRow, rowHe
           </tbody>
         </table>
       </div>
-      <nav aria-label={`${label} 페이지`} className="flex shrink-0 items-center justify-between gap-2 border-t border-border px-2 py-1 sm:px-3">
+      <nav aria-label={`${label} 페이지`} style={{ minHeight: navHeight }}
+        className="flex shrink-0 items-center justify-between gap-2 border-t border-border px-2 py-1 sm:px-3">
         <Button size="sm" variant="secondary" onClick={prev} disabled={page === 0} aria-label="이전 페이지">이전</Button>
         <span className="text-center text-xs tabular-nums text-text-muted" aria-live="polite">
           {page + 1} / {pages} 페이지 · {rows.length.toLocaleString("ko-KR")}개

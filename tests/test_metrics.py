@@ -3,12 +3,18 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
 from ticket_pilot import chat_usage, core, metrics, metrics_usage, update
 
 MONDAY = "2026-11-16T00:00:00Z"
+
+
+def local_log(tag, at):
+    """Log path runner.run_detached() writes for a run started at `at` (local time in the name)."""
+    return f"/logs/{tag}-{datetime.fromtimestamp(at):%Y%m%d-%H%M%S-%f}.log"
 
 
 class MetricsTests(unittest.TestCase):
@@ -170,9 +176,10 @@ class MetricsTests(unittest.TestCase):
         hour = 3600
         # "unknown" started with an unreadable log and was retried with Codex; "mixed" started with Claude and
         # had its conflict fixed by Codex; "orphan" is a Claude ticket with an exit event no run links to.
-        # "untimed" has a first run without start time or tool, so its Codex retry may not be the first run.
+        # "untimed" has a first run without start time or tool (its log name has no time either), so its Codex
+        # retry may not be the first run. "named" has the same run but the log name dates it first.
         # "near" had its conflict fixed by Claude while a separate Codex run started 39 seconds after the event.
-        for gid in ("unknown", "mixed", "orphan", "untimed", "near"):
+        for gid in ("unknown", "mixed", "orphan", "untimed", "named", "near"):
             self.pr(gid, metrics.iso(start + 10 * hour))
         log = "/logs/{}-20261116-000000-000000.log".format
         self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,has_ws_set,tool,
@@ -182,8 +189,10 @@ class MetricsTests(unittest.TestCase):
             (log("mixed"), "mixed", start, start + 1, "claude", 100),
             (log("mixed-conflict"), "mixed", start + 2 * hour, start + 2 * hour + 1, "codex", 300),
             (log("orphan"), "orphan", start, start + 1, "claude", 50),
-            (log("untimed"), "untimed", None, start + 1, None, None),
+            ("/logs/untimed.log", "untimed", None, start + 1, None, None),
             (log("untimed-rework"), "untimed", start + hour, start + hour + 1, "codex", 500),
+            (local_log("named", start), "named", None, start + 1, None, None),
+            (log("named-rework"), "named", start + hour, start + hour + 1, "codex", 500),
             (log("near"), "near", start, start + 1, "claude", 10),
             (log("near-conflict"), "near", start + 3 * hour, start + 3 * hour + 1, "claude", 10),
             (log("near-rework"), "near", start + 3 * hour + 44, start + 3 * hour + 45, "codex", 10),
@@ -193,14 +202,42 @@ class MetricsTests(unittest.TestCase):
         self.event("orphan", "agent_exit", metrics.iso(start + 3 * hour))
         values = metrics.report(self.con, at=start + 86400)["period"]["values"]
         for key, value, n in (
-            ("intervention_free", 1, 5), ("intervention_free_claude", 1, 3), ("intervention_free_codex", None, 0),
+            ("intervention_free", 1, 6), ("intervention_free_claude", 1, 3), ("intervention_free_codex", None, 0),
             ("tokens_per_ticket_claude", 160, 3), ("tokens_per_ticket_codex", None, 0),
-            # Unknown first runs keep "unknown" and "untimed" (500 work tokens each) out of Codex: only 전체.
-            ("work_tokens", 1480, 5), ("work_tokens_claude", 480, 3), ("work_tokens_codex", None, 0),
+            # Unknown first runs keep "unknown", "untimed" and "named" (500 work tokens each) out of Codex: only 전체.
+            ("work_tokens", 1980, 6), ("work_tokens_claude", 480, 3), ("work_tokens_codex", None, 0),
             ("conflict_rework", 2, 2), ("conflict_rework_codex", 1, 1), ("conflict_rework_claude", 1, 1),
-            ("missing_ws_set", 1, 10), ("missing_ws_set_claude", 0, 4), ("missing_ws_set_codex", 0, 4),
+            ("missing_ws_set", 1, 12), ("missing_ws_set_claude", 0, 4), ("missing_ws_set_codex", 0, 5),
         ):
             self.assertEqual(values[key], {"value": value, "n": n}, key)
+
+    def test_tool_split_keeps_counted_tickets_when_a_later_rework_lacks_its_start_time(self):
+        start = metrics_usage.timestamp(MONDAY)
+        day = 86400
+        # A Codex ticket deployed on the first day; its rework the next day left no summary start or tool, but
+        # the runner put its start in the log name, so it cannot be the ticket's first run.
+        self.pr("done", metrics.iso(start + 2 * 3600))
+        self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,tool,tokens)
+                               VALUES(?,'work','done',?,?,?,?)""", [
+            (local_log("done", start), start, start + 1, "codex", 500),
+            (local_log("done-rework", start + day), None, None, None, None),
+        ])
+        values = metrics.report(self.con, at=start + 3 * day)["period"]["values"]
+        self.assertEqual(values["work_tokens_codex"], {"value": 500, "n": 1})
+        self.assertEqual(values["intervention_free_codex"], {"value": 1, "n": 1})
+
+    def test_conflict_events_each_take_their_own_conflict_run(self):
+        start = metrics_usage.timestamp(MONDAY)
+        self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,tool)
+                               VALUES(?,'work','t',?,?,?)""", [
+            (local_log("t-conflict", start), start, start + 1, "claude"),
+            (local_log("t-conflict", start + 59), start + 59, start + 60, "codex"),
+        ])
+        self.event("t", "conflict_rework", metrics.iso(start + 1))
+        self.event("t", "conflict_rework", metrics.iso(start + 60))
+        values = metrics.report(self.con, at=start + 86400)["period"]["values"]
+        self.assertEqual(values["conflict_rework_claude"], {"value": 1, "n": 1})
+        self.assertEqual(values["conflict_rework_codex"], {"value": 1, "n": 1})
 
     def test_tool_split_ignores_work_runs_after_the_counted_time(self):
         start = metrics_usage.timestamp(MONDAY)
