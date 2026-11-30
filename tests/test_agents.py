@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from datetime import datetime
@@ -158,6 +159,26 @@ class AgentReaderTest(unittest.TestCase):
             self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "")
         log.write_text(f"warning: deprecated flag\n{codex_header()}")  # stderr lines before the header
         self.assertEqual(sid(log), ("codex", SID))
+
+    def test_codex_session_after_setup_output_without_final_newline(self):
+        def sid(log):
+            return runner.log_session(log, json.loads(Path(f"{log}.json").read_text()))
+
+        # logs written before the marker began with a newline: "setup-ok--- agent" on one line
+        log = self._codex_log("glued", split_stderr=False, setup="setup-ok")
+        self.assertIn("setup-ok--- agent\n", log.read_text())
+        self.assertEqual(sid(log), ("codex", SID))
+        self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "resumed answer")
+        # the wrapper now puts both markers on lines of their own, even after a failing setup
+        for setup in ("printf setup-ok", "printf setup-bad; exit 3"):
+            out = subprocess.run(["sh", "-c", runner.SETUP_WRAPPER + 'printf "%s" "$HEADER"'], check=True,
+                                 capture_output=True, text=True,
+                                 env={**os.environ, "TP_SETUP": setup, "HEADER": codex_header()}).stdout
+            self.assertIn("\n--- agent\nOpenAI Codex", out)
+            if "exit 3" in setup:
+                self.assertIn("setup-bad\n--- worktree setup failed (3)", out)
+            log.write_text(out)
+            self.assertEqual(sid(log), ("codex", SID))
 
     def test_codex_interrupted_commentary_is_not_an_answer(self):
         log = self._codex_log("stopped", split_stderr=False)

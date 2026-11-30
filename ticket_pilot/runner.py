@@ -321,8 +321,7 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     if capture_final and a["tool"] == "claude" and not compact:
         invoke = '"$@" < "$TP_PROMPT" > "$TP_FINAL_ANSWER"; code=$?; cat "$TP_FINAL_ANSWER"; echo "$code" > "$TP_EXIT"'
         final_env["TP_FINAL_ANSWER"] = f"{log}.last"
-    script = ('if [ -n "$TP_SETUP" ]; then echo "--- worktree setup"; sh -c "$TP_SETUP" < /dev/null '
-              '|| echo "--- worktree setup failed ($?), starting the agent anyway"; echo "--- agent"; fi; ' + invoke)
+    script = SETUP_WRAPPER + invoke
     # TP_AGENT marks the agent's processes for `tp asana` (asana_write.py); the PAT stays with tp (keychain).
     # gh_env: gh and https git push use tp's GitHub token (TP-112); without one they fail instead of using the owner's login
     parent_env = {k: v for k, v in os.environ.items()
@@ -461,6 +460,13 @@ def log_session(log: Path, meta: dict) -> tuple[str | None, str | None]:
     return meta.get("agent"), sid
 
 
+# Runs a repo's worktree setup before the agent in the same log. The markers start with a newline because setup
+# output need not end with one, and codex_header_session finds the Codex header on the line after "--- agent".
+SETUP_WRAPPER = ('if [ -n "$TP_SETUP" ]; then echo "--- worktree setup"; sh -c "$TP_SETUP" < /dev/null '
+                 '|| printf \'\\n--- worktree setup failed (%s), starting the agent anyway\\n\' "$?"; '
+                 'printf \'\\n--- agent\\n\'; fi; ')
+
+
 def codex_header_session(log: Path) -> str | None:
     """The session id in the header `codex exec` prints on stderr: <log>.err when stderr was split (the log is
     then the answer, never searched), else the log after the worktree setup output. Only the first header block
@@ -471,8 +477,9 @@ def codex_header_session(log: Path) -> str | None:
         with open(err if err.exists() else log, errors="replace") as fh:
             first = fh.readline()
             if first.rstrip("\n") == "--- worktree setup":
-                for line in fh:  # the wrapper's marker, printed after setup however long its output was
-                    if line.rstrip("\n") == "--- agent":
+                for line in fh:  # the wrapper's marker, printed after setup however long its output was; logs from
+                    # before the marker began with a newline have it glued to setup output without one ("ok--- agent")
+                    if line.rstrip("\n").endswith("--- agent"):
                         break
                 else:
                     return None
