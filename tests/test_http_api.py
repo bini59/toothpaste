@@ -104,6 +104,64 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/chat/compactions?")[:2], (200, {"rows": []}))
         self.assertEqual(self.call("GET", "/api/onboard/clone?id=bad")[:2], (404, {"error": "not found"}))
 
+    def test_agent_preview_uses_drafts_without_writing_settings(self):
+        path = "/api/config/agent-preview"
+        draft = {"agent": "codex", "agents": {
+            "work": {"tool": "claude", "model": "opus", "effort": "high", "ultracode": True},
+            "review": {"model": "review-model"},
+        }}
+        before = config.current(self.con)
+        history = config.history(con=self.con)
+        code, data, _ = self.call("POST", path, draft)
+        self.assertEqual(code, 200)
+        self.assertEqual(data, {
+            "work": {"values": {"tool": "claude", "model": "opus", "effort": "high", "ultracode": True},
+                     "sources": dict.fromkeys(("tool", "model", "effort", "ultracode"), "role")},
+            "review": {"values": {"tool": "codex", "model": "review-model", "effort": None, "ultracode": False},
+                       "sources": {"tool": "global", "model": "role", "effort": "cli", "ultracode": "cli"}},
+            "check": {"values": {"tool": "codex", "model": None, "effort": None, "ultracode": False},
+                      "sources": {"tool": "global", "model": "cli", "effort": "cli", "ultracode": "cli"}},
+        })
+        for empty in (None, {}, {"model": None, "ultracode": False}):
+            with self.subTest(empty=empty):
+                self.assertEqual(self.call("POST", path, {**draft, "repo_agent": empty})[:2],
+                                 (200, {"work": data["work"]}))
+        code, override, _ = self.call("POST", path, {**draft, "repo_agent": {"effort": "low"}})
+        self.assertEqual((code, override), (200, {
+            "work": {"values": {"tool": "claude", "model": None, "effort": "low", "ultracode": False},
+                     "sources": {"tool": "role", "model": "cli", "effort": "repo", "ultracode": "cli"}},
+        }))
+        self.assertEqual(config.current(self.con), before)
+        self.assertEqual(config.history(con=self.con), history)
+
+    def test_agent_preview_rejects_malformed_drafts(self):
+        path = "/api/config/agent-preview"
+        cases = [[], {"agent": "missing", "agents": {}}, {"agent": "codex", "agents": []},
+                 {"agent": "codex", "agents": {"work": {"model": []}}},
+                 {"agent": "codex", "agents": {}, "repo_agent": "claude"}]
+        for body in cases:
+            with self.subTest(body=body):
+                code, data, _ = self.call("POST", path, body)
+                self.assertEqual(code, 400)
+                self.assertTrue(data["errors"])
+
+    def test_agent_preview_validates_the_inherited_tool_and_reports_model_effort(self):
+        path = "/api/config/agent-preview"
+        with mock.patch.object(config, "agent_models", side_effect=AssertionError("preview invoked the catalog loader")):
+            code, data, _ = self.call("POST", path, {
+                "agent": "agy", "agents": {"work": {"model": "gemini-4-neon-high"}},
+            })
+            self.assertEqual(code, 200)
+            self.assertEqual(data["work"]["values"]["effort"], "high")
+            self.assertEqual(data["work"]["sources"]["effort"], "model")
+
+            for agent, card, field in (("codex", {"ultracode": True}, "ultracode"),
+                                       ("claude", {"effort": "ultra"}, "effort")):
+                with self.subTest(agent=agent):
+                    code, data, _ = self.call("POST", path, {"agent": agent, "agents": {"work": card}})
+                    self.assertEqual(code, 400)
+                    self.assertIn(f"global.agents.work.{field}", data["errors"][0])
+
     def history(self, gid="gh:example/dashboard#1", project="demo"):
         return self.call("GET", "/api/tickets/history?" + urlencode({"project": project, "ticket": gid}))[:2]
 
