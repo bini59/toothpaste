@@ -5,7 +5,7 @@ from functools import partial
 from typing import Callable
 from urllib.parse import urlsplit
 
-from . import chat, connections, operations, settings, tickets
+from . import chat, connections, operations, settings, skills, tickets
 
 
 class Query(Enum):
@@ -28,6 +28,7 @@ AGENT_LOGIN_403 = "에이전트 로그인은 이 컴퓨터(127.0.0.1)에서만 �
 LAN_ADMIN_403 = "로컬망 공유 설정과 강제 로그아웃은 이 맥(127.0.0.1)에서만 할 수 있어요"
 MODE_ADMIN_403 = "실행 방식은 이 컴퓨터(127.0.0.1)에서만 바꿀 수 있어요 (Docker 모드: TP_ADMINS의 사람만)"
 NOTION_ADMIN_403 = "Notion 계정 연결은 이 컴퓨터 또는 Docker 관리자만 할 수 있어요"
+SKILLS_ADMIN_403 = "스킬 관리는 이 컴퓨터(127.0.0.1) 또는 Docker 관리자만 할 수 있어요"
 
 # By default, an API request needs a session (or a host-mode loopback peer).
 # Public paths still pass the network and Origin checks. The Docker probe runs before those checks.
@@ -40,6 +41,7 @@ ROUTES = {
         "/api/asana/status": Route(connections.get_asana_status),
         "/api/agents/accounts": Route(connections.get_accounts),  # account names are redacted for members
         "/api/agents/usage": Route(connections.get_agent_usage),
+        "/api/agents/skills": Route(skills.get_skills, Query.OPTIONAL, admin_error=SKILLS_ADMIN_403),
         "/api/agents/codex/login": Route(connections.get_codex_login, admin_error=AGENT_LOGIN_403),
         "/api/config": Route(settings.get_config),
         "/api/config/history": Route(settings.get_config_history),
@@ -84,6 +86,7 @@ ROUTES = {
         "/api/github/disconnect": Route(connections.post_github_disconnect),
         "/api/asana/token": Route(connections.post_asana_token),
         "/api/asana/disconnect": Route(connections.post_asana_disconnect),
+        "/api/agents/skills": Route(skills.post_skills, admin_error=SKILLS_ADMIN_403),
         # Keep the admin check even for tool/action combinations that answer 404 after authorization.
         **{f"/api/agents/{tool}/{act}": Route(partial(connections.post_agent_login, tool=tool, act=act),
                                              admin_error=AGENT_LOGIN_403)

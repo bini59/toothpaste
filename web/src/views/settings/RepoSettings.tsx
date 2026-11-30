@@ -10,6 +10,7 @@ import { AgentFields } from "./AgentFields";
 import { Block, Check, CheckRow, Key, Row, Section, areaCls, inputCls, numCls, selectCls } from "./Form";
 import { SaveBar } from "./SaveBar";
 import type { SectionDef, SectionGroup } from "./Sectioned";
+import { Skills } from "./Skills";
 import { useConfigDraft } from "./useConfig";
 import { num, same, text } from "./values";
 
@@ -348,6 +349,7 @@ function Deploy({ d, set, c, s }: { d: RepoDraft; set: (f: (d: RepoDraft) => voi
 export const REPO_SECTIONS: SectionDef[] = [
   ["basics", "기본", ["path", "github", "description", "worktree_base", "auto_setup", "setup", "dev", "depends_on"]],
   ["agent", "에이전트", ["agent"]],
+  ["skills", "스킬", []],
   ["checks", "검사", ["checks", "ci"]],
   ["review", "리뷰", ["review"]],
   ["deploy", "배포", ["deploy"]],
@@ -373,6 +375,7 @@ export function RepoSettings({ name, c, s, shown, isDefault, onReload, children 
       </div>
       {shown === "basics" && <Basics d={d} set={set} info={info} others={Object.keys(c.config.repo).filter((n) => n !== name)} />}
       {shown === "agent" && <AgentSection d={d} set={set} c={c} />}
+      {shown === "skills" && <Skills repo={name} />}
       {shown === "checks" && <Checks name={name} d={d} set={set} c={c} onReload={onReload} />}
       {shown === "review" && <Review d={d} set={set} c={c} info={info} />}
       {shown === "deploy" && <Deploy d={d} set={set} c={c} s={s} />}

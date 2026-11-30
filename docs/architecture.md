@@ -68,6 +68,11 @@
 - **처리** — [config.py](../ticket_pilot/config.py)가 `tp config`와 대시보드의 설정 검증, 저장, 변경 이력을 공유한다. [core.py](../ticket_pilot/core.py)가 DB에서 설정을 읽고 기본값과 합친다. 설정 저장과 레거시 설정 이관은 [storage/settings_backup.py](../ticket_pilot/storage/settings_backup.py)로 같은 형식의 백업을 남긴다. [onboard.py](../ticket_pilot/onboard.py)가 저장소 탐색과 복제를 처리한다.
 - **테스트** — [test_config.py](../tests/test_config.py), [test_onboard.py](../tests/test_onboard.py), [test_notion.py](../tests/test_notion.py), [settings.check.mjs](../web/src/views/settings.check.mjs)
 
+## 에이전트 스킬 관리
+
+- [Skills.tsx](../web/src/views/settings/Skills.tsx)는 전역 설정과 저장소 설정의 스킬 섹션에서 에이전트별 설치 위치, 목록, `SKILL.md` 편집기와 설치 폼을 제공한다. `GET /api/agents/skills`는 에이전트와 선택적 등록 저장소 이름을 받아 목록을 읽고, 위치·이름·활성 상태를 함께 받으면 파일 본문과 리비전을 읽는다. `POST /api/agents/skills`는 설치, 편집, 활성화·비활성화, 삭제를 처리한다. [routes.py](../ticket_pilot/http_api/routes.py)가 두 경로에 호스트 루프백 또는 Docker 관리자 권한을 적용한다.
+- [HTTP 핸들러](../ticket_pilot/http_api/skills.py)는 입력을 검사하고, [skills.py](../ticket_pilot/skills.py)는 에이전트별 전역 경로 또는 등록된 체크아웃에 있는 일반 스킬 폴더만 관리한다. ZIP은 임시 폴더에 푼 후 설치한다. 저장은 읽을 때 받은 리비전을 비교하고 파일을 교체하며, 활성화·비활성화는 `skills`와 옆의 `skills.disabled` 사이에서 폴더를 이동한다. [test_http_api.py](../tests/test_http_api.py)는 두 범위의 작업 흐름, 경로와 권한 검사를 검증한다.
+
 ## 프로젝트 채팅과 압축
 
 - **수신함** — [Inbox.tsx](../web/src/views/Inbox.tsx)는 `GET /api/chat/inbox`의 읽지 않은 답장과 파이프라인 알림을 함께 표시한다. 막힘 알림에는 티켓 키와 답변 필요 상태를 표시한다. 알림을 열면 `POST /api/notifications/read`로 읽음을 기록한다. [notifications.py](../ticket_pilot/notifications.py)는 조회할 때마다 기존 막힘 알림에도 상세 주소를 만들고, 상세를 열 수 없으면 마일스톤 보드, 원본 티켓, 전체 보드 순으로 가능한 화면에 연결한다.

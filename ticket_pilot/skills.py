@@ -1,0 +1,290 @@
+"""Manage standalone agent skill packages in the dashboard's execution environment."""
+
+import base64
+import binascii
+import hashlib
+import io
+import os
+import re
+import shutil
+import stat
+import tempfile
+import threading
+import zipfile
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+
+from .core import project_map
+
+MAX_MARKDOWN = 256 * 1024
+MAX_PACKAGE = 10 * 1024 * 1024
+MAX_FILES = 256
+LOCK = threading.Lock()
+
+
+class SkillError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+def _directory(path: Path, *, create: bool = False) -> bool:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        if create:
+            path.mkdir(exist_ok=True)
+            return _directory(path)
+        return False
+    if not stat.S_ISDIR(mode):
+        raise SkillError(f"{path}: 일반 폴더를 사용해 주세요", 409)
+    return True
+
+
+@dataclass(frozen=True)
+class Location:
+    key: str
+    base: Path
+    parent: str
+    shared: bool = False
+
+    @property
+    def active(self) -> Path:
+        return self.base / self.parent / "skills"
+
+    def folder(self, enabled: bool, *, create: bool = False) -> Path | None:
+        root = self.active if enabled else self.active.with_name("skills.disabled")
+        path = self.base
+        for part in root.relative_to(self.base).parts:
+            path /= part
+            if not _directory(path, create=create):
+                return None
+        return path
+
+
+def _config_location(key: str, env: str, home: Path) -> Location:
+    path = Path(os.environ.get(env) or home / f".{key}").expanduser().resolve()
+    anchor = Path(path.anchor)
+    return Location(key, anchor, str(path.relative_to(anchor)))
+
+
+def _locations(agent: str, repo: str | None) -> list[Location]:
+    if agent not in ("codex", "claude", "agy"):
+        raise SkillError("에이전트를 선택해 주세요")
+    if repo is not None:
+        config = project_map()["repos"].get(repo, {})
+        path = config.get("path")
+        if not path:
+            raise SkillError("등록된 저장소를 선택해 주세요", 404)
+        base = Path(path).expanduser().resolve()
+        if not base.is_dir():
+            raise SkillError("등록된 저장소의 체크아웃 폴더를 찾을 수 없어요", 404)
+        if agent == "claude":
+            return [Location("claude", base, ".claude")]
+        shared = Location("agents", base, ".agents", shared=True)
+        if agent == "agy":
+            return [shared, Location("agent", base, ".agent")]
+        return [shared, Location("codex", base, ".codex")]
+
+    home = Path.home().resolve()
+    if agent == "claude":
+        return [_config_location("claude", "CLAUDE_CONFIG_DIR", home)]
+    if agent == "codex":
+        return [Location("agents", home, ".agents"), _config_location("codex", "CODEX_HOME", home)]
+    return [
+        Location("config", home, ".gemini/config"),
+        Location("cli", home, ".gemini/antigravity-cli"),
+        Location("gemini", home, ".gemini"),
+    ]
+
+
+def _name(value: str) -> bool:
+    return bool(value and not value.startswith(".") and not re.search(r"[/\\\x00-\x1f\x7f\ud800-\udfff]", value)
+                and len(value.encode()) <= 255)
+
+
+def _exists(path: Path) -> bool:
+    return os.path.lexists(path)
+
+
+def _markdown(content: bytes) -> str:
+    if len(content) > MAX_MARKDOWN:
+        raise SkillError("SKILL.md는 256KB까지 저장할 수 있어요", 413)
+    try:
+        return content.decode("utf-8")
+    except UnicodeError:
+        raise SkillError("SKILL.md는 UTF-8 파일이어야 해요") from None
+
+
+def _read(path: Path) -> tuple[str, str, int]:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise SkillError("스킬 파일을 찾을 수 없어요", 404) from None
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise SkillError("SKILL.md는 일반 파일이어야 해요", 409)
+        data = file.read(MAX_MARKDOWN + 1)
+    revision = hashlib.sha256(data).hexdigest()
+    return _markdown(data), revision, stat.S_IMODE(info.st_mode) & 0o777
+
+
+def _location(locations: list[Location], key: str) -> Location:
+    for location in locations:
+        if location.key == key:
+            return location
+    raise SkillError("스킬 위치를 선택해 주세요")
+
+
+def _package(location: Location, name: str, enabled: bool) -> Path:
+    if not _name(name):
+        raise SkillError("스킬 폴더 이름을 확인해 주세요")
+    root = location.folder(enabled)
+    if root is None or not _directory(root / name):
+        raise SkillError("스킬을 찾을 수 없어요. 목록을 다시 불러와 주세요", 404)
+    return root / name
+
+
+def list_skills(agent: str, repo: str | None) -> dict:
+    locations, items = [], []
+    with LOCK:
+        for location in _locations(agent, repo):
+            entry = {"id": location.key, "path": str(location.active), "shared": location.shared}
+            locations.append(entry)
+            try:
+                for enabled in (True, False):
+                    root = location.folder(enabled)
+                    if root is None:
+                        continue
+                    for child in sorted(root.iterdir(), key=lambda p: p.name.casefold()):
+                        if (not _name(child.name) or child.is_symlink() or not child.is_dir()
+                                or (child / "SKILL.md").is_symlink() or not (child / "SKILL.md").is_file()):
+                            continue
+                        items.append({"location": location.key, "name": child.name, "enabled": enabled})
+            except (SkillError, OSError) as error:
+                entry["error"] = str(error)
+    return {"locations": locations, "skills": items}
+
+
+def read_skill(agent: str, repo: str | None, key: str, name: str, enabled: bool) -> dict:
+    with LOCK:
+        location = _location(_locations(agent, repo), key)
+        package = _package(location, name, enabled)
+        content, revision, _ = _read(package / "SKILL.md")
+        return {"content": content, "revision": revision, "path": str(package / "SKILL.md")}
+
+
+def _content(value) -> bytes:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise SkillError("SKILL.md 내용을 입력해 주세요")
+    try:
+        data = value.encode("utf-8")
+    except UnicodeError:
+        raise SkillError("SKILL.md는 UTF-8 파일이어야 해요") from None
+    _markdown(data)
+    return data
+
+
+def _unpack(encoded, package: Path):
+    if not isinstance(encoded, str) or len(encoded) > 4 * ((MAX_PACKAGE + 2) // 3):
+        raise SkillError("ZIP 파일은 10MB까지 설치할 수 있어요", 413)
+    try:
+        data = base64.b64decode(encoded, validate=True)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            files = archive.infolist()
+            if (len(data) > MAX_PACKAGE or len(files) > MAX_FILES
+                    or sum(item.file_size for item in files) > MAX_PACKAGE):
+                raise SkillError("ZIP은 압축을 풀었을 때 10MB, 256개 항목까지 설치할 수 있어요", 413)
+            entries = {}
+            for item in files:
+                parts = tuple(item.orig_filename.removesuffix("/").split("/"))
+                mode = item.external_attr >> 16
+                if (any(not part or part in (".", "..") or part.casefold() == ".git"
+                        or re.search(r"[:\\\x00-\x1f\x7f]", part) for part in parts)
+                        or stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR)
+                        or parts in entries):
+                    raise SkillError("ZIP에 사용할 수 없는 경로 또는 파일이 있어요")
+                entries[parts] = item
+
+            if ("SKILL.md",) not in entries:
+                wrappers = {parts[0] for parts in entries}
+                if len(wrappers) != 1:
+                    raise SkillError("ZIP 하나에 SKILL.md가 있는 스킬 폴더 하나를 넣어 주세요")
+                entries = {parts[1:]: item for parts, item in entries.items() if len(parts) > 1}
+            manifest = entries.get(("SKILL.md",))
+            if not manifest or manifest.is_dir():
+                raise SkillError("ZIP에 SKILL.md 파일을 넣어 주세요")
+            if manifest.file_size > MAX_MARKDOWN:
+                raise SkillError("SKILL.md는 256KB까지 저장할 수 있어요", 413)
+            _content(_markdown(archive.read(manifest)))
+            for parts, item in entries.items():
+                dest = package.joinpath(*parts)
+                if item.is_dir():
+                    dest.mkdir(parents=True, exist_ok=True)
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(item) as source, dest.open("xb") as target:
+                    shutil.copyfileobj(source, target)
+                if (item.external_attr >> 16) & stat.S_IXUSR:
+                    dest.chmod(0o755)
+    except (binascii.Error, zipfile.BadZipFile, zlib.error, RuntimeError, ValueError, FileExistsError, NotADirectoryError) as error:
+        raise SkillError("ZIP 구조를 읽을 수 없어요") from error
+
+
+def _install(location: Location, name: str, body: dict):
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) or len(name) > 64:
+        raise SkillError("스킬 이름은 영문 소문자·숫자·하이픈으로 64자까지 입력해 주세요")
+    for enabled in (True, False):
+        root = location.folder(enabled)
+        if root is not None and _exists(root / name):
+            raise SkillError("같은 이름의 스킬 폴더가 이미 있어요", 409)
+    root = location.folder(True, create=True)
+    with tempfile.TemporaryDirectory(prefix=".tp-skill-", dir=root.parent) as tmp:
+        package = Path(tmp) / name
+        package.mkdir()
+        if "archive" in body:
+            _unpack(body["archive"], package)
+        else:
+            (package / "SKILL.md").write_bytes(_content(body.get("content")))
+        package.rename(root / name)
+
+
+def _save(path: Path, data: bytes, mode: int):
+    file = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".tp-skill-", delete=False)
+    tmp = Path(file.name)
+    try:
+        with file:
+            file.write(data)
+            os.fchmod(file.fileno(), mode)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def change_skill(agent: str, repo: str | None, key: str, name: str, body: dict):
+    action = body.get("action")
+    with LOCK:
+        location = _location(_locations(agent, repo), key)
+        if action == "install":
+            _install(location, name, body)
+            return
+        enabled = body.get("enabled")
+        if type(enabled) is not bool or action not in ("save", "toggle", "delete"):
+            raise SkillError("스킬 작업과 상태를 확인해 주세요")
+        package = _package(location, name, enabled)
+        manifest = package / "SKILL.md"
+        _, revision, mode = _read(manifest)
+        if body.get("revision") != revision:
+            raise SkillError("스킬 내용이 변경됐어요. 다시 열어 주세요", 409)
+        if action == "save":
+            _save(manifest, _content(body.get("content")), mode)
+        elif action == "delete":
+            shutil.rmtree(package)
+        else:
+            root = location.folder(not enabled, create=True)
+            destination = root / name
+            if _exists(destination):
+                raise SkillError("옮길 위치에 같은 이름의 스킬 폴더가 이미 있어요", 409)
+            package.rename(destination)
