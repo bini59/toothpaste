@@ -443,6 +443,22 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
     프로젝트 채팅은 같은 레포와 도구를 쓰는 동안 Antigravity 대화 ID로 이어집니다. [Google 계정의 모델 이용 조건](https://antigravity.google/docs/models) · [Gemini API의 Neon 이용 조건](https://aistudio.google.com/docs/pricing#gemini-4-neon)
   - 연결 해제는 tp에 저장한 Gemini API 키는 대시보드에서, Google 계정은 `agy`의 `/logout`으로, 직접 설정한 API 키는 `modelProvider` 설정을 제거해요.
     터미널에서 변경한 뒤 **다시 확인**을 누르면 바로 반영돼요.
+- **MCP 서버**는 **설정 → MCP**에서 관리해요. 호스트의 로컬 대시보드 또는 Docker 관리자가 Codex, Claude Code, Antigravity를 선택해
+  서버를 추가·수정·삭제할 수 있어요. 저장하면 CLI가 쓰는 파일에 바로 기록돼요. 전역 설정은 그 CLI의 다음 티켓 작업, 리뷰, 검사,
+  프로젝트 채팅 실행에 적용돼요.
+  - 레포를 선택하면 등록된 체크아웃의 MCP 설정을 편집해요. 그 체크아웃에서 시작하는 채팅과 CLI 실행에 적용돼요.
+    Claude Code의 **이 컴퓨터에서만** 설정은 같은 레포의 연결된 워크트리에도 적용돼요.
+    공유 설정을 티켓 작업에 쓰려면 해당 브랜치에 설정 파일이 있어야 해요.
+    AI 리뷰와 검사 자동화는 tp 설치 경로에서 시작해요.
+  - **서버 추가**에서 이름과 해당 CLI의 서버 설정을 JSON으로 입력해요. 명령을 실행하는 서버는 `command`와 `args`를 사용해요.
+    원격 서버에는 Codex의 `url`, Claude Code의 `type`과 `url`, Antigravity의 `serverUrl`을 사용해요.
+    **수정**에는 바꿀 속성만 넣고, 지울 속성의 값에는 `null`을 입력해요. 객체 안의 속성도 같은 방식으로 수정하고, 배열은 새 값으로 교체해요.
+    Codex 도구별 승인 모드나 OAuth 등의 옵션이 잘못되면 저장 창에 오류가 표시되고 파일은 바뀌지 않아요.
+    목록에는 이름과 연결 방식이 표시돼요.
+    터미널에서도 파일을 변경했다면 **다시 불러오기**를 눌러 최신 내용을 확인하세요.
+  - Git에 포함될 수 있는 레포 설정에는 환경변수 참조 등 CLI가 지원하는 비밀 값 참조 방식을 사용하세요.
+    워크스페이스 신뢰, 프로젝트 서버 승인과 MCP 로그인은 CLI에서 처리해요.
+    [Codex MCP](https://developers.openai.com/codex/mcp/) · [Claude Code MCP](https://code.claude.com/docs/en/mcp) · [Antigravity MCP](https://antigravity.google/docs/mcp)
 - **사이드바 사용량**에는 설치와 인증이 확인된 에이전트만 표시돼요. 로그아웃하면 이전에 조회한 값이 있어도 해당 행이 사라지고, 연결된 도구가 없으면 영역도 접혀요.
   데스크톱 사이드바나 모바일 메뉴를 펼치면, 유효한 리셋 시각이 있는 Claude·Codex 한도 막대 아래에 브라우저 시간대 기준으로 `18:30 리셋`(오늘) 또는 `11/29 18:30 리셋`(다른 날)이 표시돼요.
   접힌 데스크톱 사이드바에서는 사용량 줄에 마우스를 올려 리셋 시각을 확인할 수 있어요.
