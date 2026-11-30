@@ -108,7 +108,7 @@ class DashboardHTTPTest(unittest.TestCase):
                 self.assertEqual(code, 200)
                 self.assertEqual(detail["content"], original)
                 changed = original + "Then stop.\n"
-                saved = {"method": "POST", "action": "save", "revision": detail["revision"], **installed}
+                saved = {"method": "POST", "action": "save", "revision": detail["content_revision"], **installed}
                 self.assertEqual(self.skill(scope, **saved, content=changed)[0], 200)
                 self.assertEqual(self.skill(scope, **saved, content=original)[0], 409)
                 self.assertEqual(reference.read_text(), "support")
@@ -154,6 +154,7 @@ class DashboardHTTPTest(unittest.TestCase):
                 code, detail = self.skill(scope, **target)
                 self.assertEqual(code, 200)
                 change()
+                self.assertEqual(self.skill(scope, **target)[1]["content_revision"], detail["content_revision"])
                 code, response = self.skill(scope, method="POST", action="delete", revision=detail["revision"], **target)
                 self.assertEqual(code, 409, response)
                 self.assertEqual(reference.read_text(), "edited")
@@ -167,6 +168,44 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertEqual(self.skill(scope, method="POST", action="delete", revision=detail["revision"], **target)[0], 200)
         self.assertFalse(package.exists())
         self.assertEqual(external_file.read_text(), "outside the package")
+
+    def test_skill_edit_with_unreadable_support_directory(self):
+        scope = {"agent": "claude", "repo": "dashboard"}
+        target = {"location": "claude", "name": "demo", "enabled": True}
+        package = self.root / ".claude" / "skills" / "demo"
+        references = package / "references"
+        references.mkdir(parents=True)
+        manifest = package / "SKILL.md"
+        manifest.write_text("# Demo\n")
+        support = references / "keep.txt"
+        support.write_text("support")
+        code, original = self.skill(scope, **target)
+        self.assertEqual(code, 200, original)
+        self.assertIsNotNone(original["revision"])
+
+        references.chmod(0o000)
+        self.addCleanup(references.chmod, 0o700)
+        try:
+            with os.scandir(references):
+                self.skipTest("The test process can read directories with mode 000")
+        except PermissionError:
+            pass
+
+        self.assertIn(target, self.skill(scope)[1]["skills"])
+        code, detail = self.skill(scope, **target)
+        self.assertEqual(code, 200, detail)
+        self.assertEqual(detail["content"], "# Demo\n")
+        self.assertEqual(detail["content_revision"], original["content_revision"])
+        self.assertIsNone(detail["revision"])
+        save = {"method": "POST", "action": "save", "revision": detail["content_revision"], **target}
+        self.assertEqual(self.skill(scope, content="# Edited\n", **save)[0], 200)
+        self.assertEqual(self.skill(scope, content="# Stale\n", **save)[0], 409)
+        for action in ("toggle", "delete"):
+            with self.subTest(action=action):
+                self.assertEqual(self.skill(scope, method="POST", action=action, revision=original["revision"], **target)[0], 409)
+        self.assertEqual(manifest.read_text(), "# Edited\n")
+        references.chmod(0o700)
+        self.assertEqual(support.read_text(), "support")
 
     def test_skill_zip_install_and_path_validation(self):
         scope = {"agent": "claude", "repo": "dashboard"}
@@ -218,7 +257,8 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertTrue(detail["linked"])
         self.assertIsNone(detail["content"])
         change = {**linked, "method": "POST", "revision": detail["revision"]}
-        self.assertEqual(self.skill(scope, action="save", content=markdown.decode(), **change)[0], 409)
+        self.assertEqual(self.skill(scope, action="save", content=markdown.decode(),
+                                    **{**change, "revision": detail["content_revision"]})[0], 409)
         self.assertEqual(self.skill(scope, action="toggle", **change)[0], 200)
         self.assertTrue((active.with_name("skills.disabled") / "dir-link").is_symlink())
         self.assertEqual(self.skill(scope, action="delete", **{**change, "enabled": False})[0], 200)

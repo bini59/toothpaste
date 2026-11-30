@@ -12,7 +12,7 @@ import tempfile
 import threading
 import zipfile
 import zlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 from .core import project_map
@@ -174,6 +174,9 @@ def _package(location: Location, name: str, enabled: bool, *, nested: bool) -> P
 
 
 def _package_revision(package: Path, info: os.stat_result, manifest_revision: str) -> str:
+    if stat.S_ISLNK(info.st_mode):
+        return manifest_revision
+
     def raise_walk_error(error):
         raise error
 
@@ -192,14 +195,12 @@ def _package_revision(package: Path, info: os.stat_result, manifest_revision: st
     return revision.hexdigest()
 
 
-def _read_package(package: Path) -> Snapshot:
-    info = package.lstat()
+def _read_manifest(package: Path, info: os.stat_result) -> Snapshot:
     if stat.S_ISLNK(info.st_mode):
         return Snapshot(_revision(info, os.fsencode(os.readlink(package))), linked=True)
     if not stat.S_ISDIR(info.st_mode):
         raise SkillError("스킬 폴더를 찾을 수 없어요", 404)
-    snapshot = _read(package / "SKILL.md")
-    return replace(snapshot, revision=_package_revision(package, info, snapshot.revision))
+    return _read(package / "SKILL.md")
 
 
 def _inventory(root: Path, *, nested: bool):
@@ -241,8 +242,15 @@ def read_skill(agent: str, repo: str | None, key: str, name: str, enabled: bool)
     with LOCK:
         location = _location(_locations(agent, repo), key)
         package = _package(location, name, enabled, nested=agent == "codex")
-        snapshot = _read_package(package)
-        return {"content": snapshot.content, "revision": snapshot.revision, "path": str(package / "SKILL.md"),
+        info = package.lstat()
+        snapshot = _read_manifest(package, info)
+        try:
+            revision = _package_revision(package, info, snapshot.revision)
+        except OSError:
+            # The editor can still use the manifest when the package cannot be scanned.
+            revision = None
+        return {"content": snapshot.content, "content_revision": snapshot.revision,
+                "revision": revision, "path": str(package / "SKILL.md"),
                 "linked": snapshot.linked, "content_error": snapshot.error}
 
 
@@ -358,8 +366,10 @@ def change_skill(agent: str, repo: str | None, key: str, name: str, body: dict):
         if type(enabled) is not bool or action not in ("save", "toggle", "delete"):
             raise SkillError("스킬 작업과 상태를 확인해 주세요")
         package = _package(location, name, enabled, nested=agent == "codex")
-        snapshot = _read_package(package)
-        if body.get("revision") != snapshot.revision:
+        info = package.lstat()
+        snapshot = _read_manifest(package, info)
+        revision = snapshot.revision if action == "save" else _package_revision(package, info, snapshot.revision)
+        if body.get("revision") != revision:
             raise SkillError("스킬 내용이 변경됐어요. 다시 열어 주세요", 409)
         if action == "save":
             if snapshot.linked:

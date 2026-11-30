@@ -20,7 +20,14 @@ type Scope = { agent: string; repo?: string };
 type Location = { id: string; path: string; shared: boolean; error?: string };
 type Skill = { location: string; name: string; enabled: boolean; linked?: boolean };
 type Inventory = { locations: Location[]; skills: Skill[] };
-type Detail = { content: string | null; revision: string; path: string; linked: boolean; content_error: string | null };
+type Detail = {
+  content: string | null;
+  content_revision: string;
+  revision: string | null;
+  path: string;
+  linked: boolean;
+  content_error: string | null;
+};
 
 const skillKey = ({ location, name, enabled }: Skill) => JSON.stringify([location, name, enabled]);
 
@@ -137,11 +144,12 @@ function SkillEditor({ scope, skill, onClose, onChanged, onEditing }: {
   }, [endpoint, reload]);
 
   const change = async (action: "save" | "toggle" | "delete") => {
-    if (!detail) return;
+    const revision = action === "save" ? detail?.content_revision : detail?.revision;
+    if (!revision) return;
     setBusy(action);
     setError("");
     try {
-      await post(API, { ...scope, ...skill, action, revision: detail.revision, ...(action === "save" && { content }) });
+      await post(API, { ...scope, ...skill, action, revision, ...(action === "save" && { content }) });
       onChanged(action);
       if (action === "save") setReload((r) => r + 1);
     } catch (e) {
@@ -152,6 +160,7 @@ function SkillEditor({ scope, skill, onClose, onChanged, onEditing }: {
   };
   const linked = detail?.linked;
   const dirty = !!detail && !linked && content !== (detail.content ?? "");
+  const packageUnavailable = detail?.revision === null;
   useEffect(() => {
     onEditing(dirty);
     return () => onEditing(false);
@@ -170,13 +179,14 @@ function SkillEditor({ scope, skill, onClose, onChanged, onEditing }: {
             <span>SKILL.md 내용</span>
             <textarea value={content} onChange={(e) => setContent(e.target.value)} className={editorCls} disabled={!!busy} spellCheck={false} />
           </label>}
+          {packageUnavailable && <ErrorMessage message="스킬 폴더 전체를 읽을 수 없어 활성 상태를 바꾸거나 삭제할 수 없어요." />}
           <fieldset disabled={!!busy} className="flex flex-wrap items-start gap-2">
             {!linked && <Button size="sm" disabled={!dirty || !content.trim()} loading={busy === "save"} onClick={() => void change("save")}>내용 저장</Button>}
             {dirty && <Button size="sm" variant="secondary" onClick={() => setContent(detail.content ?? "")}>편집 취소</Button>}
-            <Button size="sm" variant="secondary" disabled={dirty} loading={busy === "toggle"} onClick={() => void change("toggle")}>
+            <Button size="sm" variant="secondary" disabled={dirty || packageUnavailable} loading={busy === "toggle"} onClick={() => void change("toggle")}>
               {skill.enabled ? "비활성화" : "활성화"}
             </Button>
-            <ConfirmButton size="sm" variant="secondary" disabled={dirty} confirmLabel="스킬 삭제"
+            <ConfirmButton size="sm" variant="secondary" disabled={dirty || packageUnavailable} confirmLabel="스킬 삭제"
               onConfirm={() => void change("delete")} message={linked
                 ? `${skill.name} 스킬을 연결하는 심볼릭 링크를 삭제해요.`
                 : `${skill.name} 스킬 폴더와 포함된 파일을 삭제해요.`}>
@@ -184,7 +194,7 @@ function SkillEditor({ scope, skill, onClose, onChanged, onEditing }: {
             </ConfirmButton>
           </fieldset>
         </div>}
-        {error && <Button className="mt-3" size="sm" variant="secondary" onClick={() => setReload((r) => r + 1)}>내용 다시 불러오기</Button>}
+        {(error || (packageUnavailable && !dirty)) && <Button className="mt-3" size="sm" variant="secondary" disabled={!!busy} onClick={() => setReload((r) => r + 1)}>내용 다시 불러오기</Button>}
       </Block>
     </Section>
   );
