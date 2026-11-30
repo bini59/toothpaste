@@ -2,7 +2,12 @@
 // Static, since the editors need the whole dashboard state to render. `npm run check` (plain JS: tsc has no node types)
 import { readFileSync } from "node:fs";
 
-for (const [file, name] of [["GlobalSettings.tsx", "GLOBAL_SECTIONS"], ["RepoSettings.tsx", "REPO_SECTIONS"]]) {
+for (const [file, name] of [
+  ["GlobalSettings.tsx", "GLOBAL_SECTIONS"],
+  ["ProjectSettings.tsx", "PROJECT_SECTIONS"],
+  ["ProjectSettings.tsx", "DANGER_SECTIONS"],
+  ["RepoSettings.tsx", "REPO_SECTIONS"],
+]) {
   const src = readFileSync(new URL(`./settings/${file}`, import.meta.url), "utf8");
   const body = src.match(new RegExp(`const ${name}: SectionDef\\[\\] = \\[([\\s\\S]*?)\\n\\];`))?.[1] ?? "";
   const keys = [...body.matchAll(/^\s*\["(\w+)"/gm)].map((match) => match[1]);

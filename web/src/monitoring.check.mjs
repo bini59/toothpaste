@@ -34,7 +34,9 @@ try {
   const blocked = parseHash(projectHref("demo", "blocked", gid));
   assert.equal(blocked.tab, "projects");
   assert.deepEqual(parseProjectSub(blocked.sub), { id: "demo", section: "blocked", conv: gid, part: "" });
-  assert.equal(parseHash("#projects/demo/settings/repo/deploy").scrollScope, "#projects/demo/settings");
+  assert.deepEqual(parseProjectSub(parseHash("#projects/demo/settings/repo/history").sub), {
+    id: "demo", section: "settings", conv: "repo", part: "history",
+  });
   const projects = [{ id: "demo", unsorted: false, repos: [{ name: "demo-repo" }] }];
   assert.equal(routeReplacement(parseHash("#projects/demo-repo/settings"), projects), "#projects/demo/settings/demo-repo");
   assert.equal(routeReplacement(parseHash("#projects/demo-repo/chat/c1"), projects), "#projects/demo/chat/c1");

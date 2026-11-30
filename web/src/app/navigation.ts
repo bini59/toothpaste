@@ -47,9 +47,7 @@ export function parseHash(hash: string) {
   const view = key === tab && segments[0] ? `${tab}/${segments[0]}` : tab;
   const rawSub = segments.join("/");
   const sub = tab === "projects" ? rawSub : decodeSegment(rawSub);
-  // A repo's settings sit below the project's own. Keep scroll when switching repo settings sections.
-  const scrollScope = hash.split("/").slice(0, 3).join("/");
-  return { hash, tab, sub, view, scrollScope };
+  return { hash, tab, sub, view };
 }
 
 function decodeSegment(segment: string) {
