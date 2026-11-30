@@ -11,6 +11,7 @@ import { NotionAccounts } from "../NotionSource";
 import { Update } from "../Update";
 import { Accounts, useAgentAccounts } from "./Accounts";
 import { AgentFields } from "./AgentFields";
+import { AgentMcp } from "./AgentMcp";
 import { AgentPreview } from "./AgentPreview";
 import { AsanaConnect } from "./AsanaConnect";
 import { ChangeTable, Errors } from "./ConfigFeedback";
@@ -59,6 +60,7 @@ function ThemeSection({ value, onPick }: { value: string; onPick: (id: string) =
 
 const GLOBAL_SECTIONS: SectionDef[] = [
   ["agents", "에이전트", ["agent", "agents", "max_active_runs", "agent_max_min", "agent_asana_write", "review", "check"]],
+  ["mcp", "MCP", []],
   ["git", "Git · GitHub", ["git_user", "branch_prefix", "worktree_root", "clone_root", "github_issues"]],
   ["asana", "Asana", ["asana_tag", "milestone_tag", "hidden_projects"]],
   ["notion", "Notion", []],
@@ -160,6 +162,7 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
             </>)}
           </div>
         )}
+        {shown === "mcp" && <AgentMcp repos={repos.filter((r) => !!c.config.repo[r].path).sort()} />}
         {shown === "git" && (
           <div className="flex flex-col gap-4">
             <GitHubConnect />
