@@ -2,7 +2,6 @@ import json
 import os
 import sqlite3
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -252,7 +251,7 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual([tuple(r) for r in shares], [("one", 40), ("two", 60)])
         self.assertIsNone(metrics_usage.DEV.search("which vite; npx vite build"))
 
-    def test_codex_runs_without_tokens_are_read_again_and_kept_when_unreadable(self):
+    def test_codex_runs_without_tokens_are_read_again_once(self):
         session = "b1234567-1234-abcd-1234-a123456789ab"
         start = metrics_usage.timestamp("2020-01-06T12:00:00Z")
         with tempfile.TemporaryDirectory() as tmp:
@@ -263,45 +262,40 @@ class MetricsTests(unittest.TestCase):
             (folder / f"rollout-2020-01-06T12-00-00-{session}.jsonl").write_text(json.dumps(
                 {"type": "event_msg", "timestamp": metrics.iso(start + 5), "payload": {"type": "token_count", "info": {
                     "total_token_usage": {"input_tokens": 30, "cached_input_tokens": 10, "output_tokens": 4}}}}) + "\n")
-            rows = {"found": ("codex", True, session), "no-start": ("codex", False, session),
-                    "no-rollout": ("codex", True, "c1234567-1234-abcd-1234-a123456789ab"),
-                    "claude": ("claude", True, session)}
-            for name, (tool, started, sid) in rows.items():
+            rows = {"found": ("codex", True, session, 60, None),
+                    "no-rollout": ("codex", True, "c1234567-1234-abcd-1234-a123456789ab", 60, None),
+                    "no-start": ("codex", False, session, 60, None),  # metadata gone: keep its finish time
+                    "missing": ("codex", True, session, 0, None),  # recorded as a missing execution
+                    "has-tokens": ("codex", True, session, 60, 9),
+                    "claude": ("claude", True, session, 60, None)}
+            for name, (tool, started, sid, finished, tokens) in rows.items():
                 log = root / f"{name}.log"
+                log.write_text("")
+                Path(f"{log}.exit").write_text("0\n")
+                os.utime(f"{log}.exit", (start + 60, start + 60))
                 Path(f"{log}.json").write_text(json.dumps({
                     "agent": tool, "cwd": str(root), "session": sid, "transcript_home": str(codex_home),
                     **({"started": start} if started else {})}))
-                self.con.execute("""INSERT INTO metric_agent_runs(log,kind,started_at,finished_at,tool,tool_calls)
-                                    VALUES(?,'work',?,?,?,2)""", (str(log), start, start + 60, tool))
+                self.con.execute("""INSERT INTO metric_agent_runs(log,kind,started_at,finished_at,tool,tokens,tool_calls,
+                                    help_calls) VALUES(?,'work',?,?,?,?,2,1)""",
+                                 (str(log), start, finished and start + finished, tool, tokens))
             core.meta_set(self.con, "metrics_history_discovered", True)
 
             def table():
                 return {Path(r[0]).stem: tuple(r)[1:] for r in self.con.execute(
-                    "SELECT log,finished_at,tokens,tool_calls FROM metric_agent_runs")}
+                    "SELECT log,started_at,finished_at,tokens,tool_calls,help_calls FROM metric_agent_runs")}
 
             before = table()
-            with patch.object(metrics_usage.codex, "can_decode_zst", return_value=False):
-                metrics_usage.collect(self.con)  # no decoder yet: wait, do not mark the pass done
-            self.assertEqual(table(), before)
-            self.assertIsNone(core.meta_get(self.con, metrics_usage.REREAD))
-            with patch.object(metrics_usage.codex, "can_decode_zst", return_value=True):
-                metrics_usage._reread_codex(self.con, 0)  # out of time: nothing read, resumes on a later tick
-                self.assertIsNone(core.meta_get(self.con, metrics_usage.REREAD))
-
-            def slow_check():
-                time.sleep(0.3)
-                return True
-
-            with patch.object(metrics_usage.codex, "can_decode_zst", side_effect=slow_check):
-                # a decoder check slower than the time left does not use it up: the runs are still read
-                metrics_usage._reread_codex(self.con, time.monotonic() + 0.2)
-            with patch.object(metrics_usage.codex, "can_decode_zst", return_value=True):
-                self.assertTrue(core.meta_get(self.con, metrics_usage.REREAD))
-                self.assertIsNone(core.meta_get(self.con, f"{metrics_usage.REREAD}_after"))
-                # only the run read now changes; the others keep their finish time and counts
-                self.assertEqual(table(), {**before, "found": (start + 60, 34, 0)})
-                with patch.object(metrics_usage, "measure", side_effect=AssertionError):
-                    metrics_usage.collect(self.con)  # once per DB
+            metrics_usage._backfill_codex(self.con)
+            # only finished_at of finished Codex runs without tokens is cleared
+            self.assertEqual(table(), {**before, "found": (start, None, None, 2, 1), "no-rollout": (start, None, None, 2, 1)})
+            metrics_usage.collect(self.con)
+            self.assertEqual(table(), {**before, "found": (start, start + 60, 34, 0, 0),
+                                       "no-rollout": (start, start + 60, None, None, 0)})
+            self.assertTrue(core.meta_get(self.con, metrics_usage.BACKFILL))
+            self.con.execute("UPDATE metric_agent_runs SET tokens=NULL WHERE log LIKE '%found.log'")
+            with patch.object(metrics_usage, "measure", side_effect=AssertionError):
+                metrics_usage.collect(self.con)  # once per DB
 
     def test_infer_review_window_if_one_start_is_missing(self):
         start = metrics_usage.timestamp(MONDAY)

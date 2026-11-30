@@ -30,33 +30,17 @@ except ImportError:
 
 
 class DecoderUnavailable(OSError):
-    """A .jsonl.zst rollout could not be read because this host cannot decode zstd at all (not a broken file)."""
+    """A .jsonl.zst rollout could not be read because this host cannot run a zstd decoder (not a broken file)."""
 
 
-# "tp\n" as a zstd frame of one raw block: a working decoder prints it back.
-_PROBE = b"\x28\xb5\x2f\xfd\xa0\x03\x00\x00\x00\x19\x00\x00tp\n"
-
-
-# A working zstd decodes the probe in milliseconds. Keep the wait well under the metrics tick budget (8s).
-PROBE_TIMEOUT = 3
-
-
-def can_decode_zst() -> bool:
-    """Whether a .jsonl.zst rollout can be read here: compression.zstd, or a zstd CLI that really decodes a probe
-    frame. Finding the file is not enough: a zstd whose interpreter or libraries are missing cannot run."""
-    if _zstd is not None:
-        return True
-    try:
-        done = subprocess.run(["zstd", "-dcq"], input=_PROBE, capture_output=True, timeout=PROBE_TIMEOUT)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return done.returncode == 0 and done.stdout == b"tp\n"
+# Exit codes of a program that never ran: 126 cannot execute, 127 not found (e.g. the loader misses a library).
+_NOT_RUN = (126, 127)
 
 
 @contextmanager
 def _lines(path):
     """Byte lines of a rollout. A .zst rollout is read with compression.zstd (Python 3.14+), else streamed through
-    `zstd -dc`. Without either, or when decompression fails, this raises OSError (the session is unreadable)."""
+    `zstd -dc`. DecoderUnavailable when zstd is missing or cannot run; another OSError when the file is broken."""
     if path.suffix != ".zst":
         with path.open("rb") as f:
             yield f
@@ -64,14 +48,18 @@ def _lines(path):
         with _zstd.open(path, "rb") as f:
             yield f
     else:
-        # FileNotFoundError (an OSError) when zstd is not installed
-        proc = subprocess.Popen(["zstd", "-dcq", "--", str(path)], stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            proc = subprocess.Popen(["zstd", "-dcq", "--", str(path)], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError as e:  # not installed, not executable, missing interpreter
+            raise DecoderUnavailable(f"zstd: {e}") from e
         try:
             yield proc.stdout
             proc.stdout.close()
-            if proc.wait() != 0:
-                raise OSError(f"zstd exited {proc.returncode}")
+            if (code := proc.wait()) in _NOT_RUN:
+                raise DecoderUnavailable(f"zstd exited {code}")
+            if code != 0:
+                raise OSError(f"zstd exited {code}")
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -173,6 +161,8 @@ class CodexReader:
                                              and block.get("type") == "output_text" and isinstance(block.get("text"), str))
                             if text:
                                 on_text(at, text)
+        except DecoderUnavailable:
+            raise  # the caller retries later (metrics_usage.collect); runner's callers treat it as any OSError
         except (OSError, EOFError, _ZstdError):
             return None
         for fn, args in held or ():
