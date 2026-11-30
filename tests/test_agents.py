@@ -2,8 +2,11 @@
 import json
 import os
 import re
+import shutil
 import sqlite3
+import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime
@@ -11,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from ticket_pilot import agents, chat, chat_usage, core, runner
+from ticket_pilot.agents import codex
 
 SID = "01a2261a-cd0a-7090-a464-6ac7d72333aa"
 OTHER = "01a22acf-8923-7d83-99f5-8adf0a5de93e"
@@ -55,6 +59,30 @@ def codex_rows():
         say("2026-11-26T09:00:05Z", "later answer"),
         tokens("2026-11-26T09:00:06Z", 9000, 1900, 900),
     ]
+
+
+def zstd_frame(data: bytes) -> bytes:
+    """A valid zstd frame made of raw (stored) blocks: real decoders read it, no compressor needed."""
+    out = bytearray(b"\x28\xb5\x2f\xfd\xa0" + struct.pack("<I", len(data)))  # single segment, 4-byte size
+    chunks = [data[i:i + (1 << 17)] for i in range(0, len(data), 1 << 17)] or [b""]
+    for n, chunk in enumerate(chunks):
+        out += (len(chunk) << 3 | (n == len(chunks) - 1)).to_bytes(3, "little") + chunk
+    return bytes(out)
+
+
+# Stands in for `zstd -dcq -- <path>` on machines without it: decodes zstd_frame() output only.
+FAKE_ZSTD = """import struct, sys
+assert sys.argv[1:3] == ["-dcq", "--"], sys.argv
+raw = open(sys.argv[3], "rb").read()
+if raw[:5] != b"\\x28\\xb5\\x2f\\xfd\\xa0":
+    sys.exit("zstd: unknown header")
+pos, last = 9, 0
+while not last:
+    head = int.from_bytes(raw[pos:pos + 3], "little")
+    last, size = head & 1, head >> 3
+    sys.stdout.buffer.write(raw[pos + 3:pos + 3 + size])
+    pos += 3 + size
+"""
 
 
 class AgentReaderTest(unittest.TestCase):
@@ -114,6 +142,68 @@ class AgentReaderTest(unittest.TestCase):
         self.assertEqual(tools, [("c1", "exec_command", {"cmd": "ls"})])
         self.assertEqual(texts, ["resumed answer"])  # the commentary-phase progress note is not an answer
         self.assertIsNone(reader.read(self.root / "missing.jsonl", self.start, self.end))
+
+    def _zst(self, folder=None):
+        folder = folder or self.rollout.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{self.rollout.name}.zst"
+        path.write_bytes(zstd_frame("".join(json.dumps(row) + "\n" for row in codex_rows()).encode()))
+        return path
+
+    def _fake_zstd(self, script=FAKE_ZSTD):
+        bindir = self.root / "bin"
+        bindir.mkdir(exist_ok=True)
+        (bindir / "zstd.py").write_text(script, encoding="utf-8")
+        exe = bindir / "zstd"
+        exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{bindir / "zstd.py"}" "$@"\n', encoding="utf-8")
+        exe.chmod(0o755)
+        return str(bindir)
+
+    def test_codex_locates_compressed_rollouts_and_prefers_plain(self):
+        reader = agents.reader("codex")
+        meta = {"cwd": str(self.cwd), "started": self.start, "transcript_home": str(self.codex_home)}
+        zst = self._zst()
+        self.assertEqual(reader.locate(meta, SID), self.rollout)  # .jsonl first when both exist
+        self.rollout.unlink()
+        self.assertEqual(reader.locate(meta, SID), zst)  # resumed: found across the date folders
+        self.assertEqual(reader.locate({**meta, "started": at("2026-11-20T10:00:00Z")}, SID), zst)
+        zst.unlink()
+        archived = self._zst(self.codex_home / "archived_sessions")
+        self.assertEqual(reader.locate(meta, SID), archived)
+        archived.unlink()
+        self.assertIsNone(reader.locate(meta, SID))
+
+    def _read_all(self, path):
+        calls, tools, texts = [], [], []
+        usage = agents.reader("codex").read(path, self.start, self.end, on_call=lambda t, c: calls.append((t, c)),
+                                            on_tool=lambda *a: tools.append(a), on_text=lambda t, s: texts.append(s))
+        return usage, calls, tools, texts
+
+    def test_codex_compressed_rollout_reads_like_plain_through_zstd_cli(self):
+        zst = self._zst()
+        plain = self._read_all(self.rollout)
+        self.assertEqual(plain[0], (200, 1100, 0, 50, 700))
+        with mock.patch.object(codex, "_zstd", None), mock.patch.dict(os.environ, {"PATH": self._fake_zstd()}):
+            self.assertEqual(self._read_all(zst), plain)
+
+    def test_codex_compressed_rollout_skipped_without_a_decoder(self):
+        zst = self._zst()
+        empty = self.root / "empty"
+        empty.mkdir()
+        with mock.patch.object(codex, "_zstd", None), mock.patch.dict(os.environ, {"PATH": str(empty)}):
+            self.assertIsNone(agents.reader("codex").read(zst, self.start, self.end))
+        # a failing zstd (corrupt file) is unreadable too, not a partial total
+        # zstd fails after printing every line (truncated file): no callbacks, so callers keep no partial total
+        broken = self._fake_zstd(FAKE_ZSTD + "sys.exit('zstd: truncated input')\n")
+        with mock.patch.object(codex, "_zstd", None), mock.patch.dict(os.environ, {"PATH": broken}):
+            self.assertEqual(self._read_all(zst), (None, [], [], []))
+
+    @unittest.skipUnless(codex._zstd or shutil.which("zstd"), "needs Python 3.14+ or the zstd CLI")
+    def test_codex_compressed_rollout_with_the_real_decoder(self):
+        self.assertEqual(self._read_all(self._zst()), self._read_all(self.rollout))
+        if codex._zstd and shutil.which("zstd"):  # also the CLI fallback on 3.14+
+            with mock.patch.object(codex, "_zstd", None):
+                self.assertEqual(self._read_all(self._zst()), self._read_all(self.rollout))
 
     def test_codex_chat_turn_records_tokens(self):
         log = self._codex_log("turn")
