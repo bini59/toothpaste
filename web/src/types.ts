@@ -626,7 +626,7 @@ export interface InboxNotification {
   ticket_gid: string | null;
   title: string;
   body: string;
-  /** a dashboard hash (#milestones/<parent gid>, #projects/<id>/board) or a URL */
+  /** a dashboard hash (including #projects/<id>/blocked/<ticket gid>) or a URL */
   href: string;
   /** review alerts: the PR */
   pr_url?: string;

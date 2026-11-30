@@ -126,8 +126,8 @@ class H(BaseHTTPRequestHandler):
             # Keep the actor through dispatch, event writes and the response flush.
             set_actor(None)
 
-    def query(self):
-        return parse_qs(urlsplit(self.path).query)
+    def query(self, *, keep_blank_values=False):
+        return parse_qs(urlsplit(self.path).query, keep_blank_values=keep_blank_values)
 
     def _dispatch(self, *args):
         route = routes.match(self.command, self.path)

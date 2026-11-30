@@ -1,6 +1,8 @@
 """Notion milestone settings, dispatch and verified completion against the local HTTP fixture."""
 import json
 from unittest import mock
+from urllib.parse import urlencode
+from urllib.request import urlopen
 
 from test_notion import DOCS_DB, HOME_DB, MEMBER, OWNER, TEAM_DB, NotionDashboard, uid
 from test_ticket_write import command
@@ -675,6 +677,46 @@ class NotionMilestones(NotionDashboard):
         cli.main(["sync"])
         self.assertEqual(self.ticket(self.gid)["stage"], "queued")
         self.assertIsNone(self.ticket(self.gid)["milestone_error"])
+
+    def test_ticket_history_keeps_changed_milestone_errors_after_sync_resolves_them(self):
+        stamp = "2026-11-29T12:00:00+00:00"
+        later = "2026-11-29T12:10:00+00:00"
+        path = "/api/tickets/history?" + urlencode({"project": "example", "ticket": self.gid})
+
+        def history():
+            with urlopen(self.origin + path, timeout=5) as response:
+                data = json.load(response)
+            return data, [r for r in data["timeline"] if r["kind"] == "configuration"]
+
+        self.child["properties"]["출시"] = relation(self.parent["id"], uid(301))
+        with mock.patch("ticket_pilot.ticket_sync.now", return_value=stamp), \
+                mock.patch("ticket_pilot.storage.records.now", return_value=stamp):
+            pipeline.sync()
+        data, errors = history()
+        self.assertEqual(data["ticket"]["stage"], "milestone_error")
+        [first] = errors
+        self.assertIn("마일스톤이 2개", first["text"])
+        self.assertEqual(first["at"], stamp)
+        self.assertEqual(data["current_block"]["record_id"], first["id"])
+
+        self.child["properties"]["출시"] = relation(self.parent["id"], uid(301), uid(303))
+        with mock.patch("ticket_pilot.storage.records.now", return_value=later):
+            pipeline.sync()
+            pipeline.sync()
+        data, errors = history()
+        first_again, second = errors
+        self.assertEqual(first_again, first)
+        self.assertIn("마일스톤이 3개", second["text"])
+        self.assertEqual(second["at"], later)
+        self.assertEqual(data["current_block"]["record_id"], second["id"])
+
+        self.child["properties"]["출시"] = relation(self.parent["id"])
+        pipeline.sync()
+        data, retained = history()
+        self.assertEqual(data["ticket"]["stage"], "queued")
+        self.assertIsNone(data["current_block"])
+        self.assertEqual(retained, errors)
+        self.assertIsNone(pipeline.latest_run(self.con, self.gid))
 
     def test_sync_during_dispatch_does_not_start_on_the_old_branch(self):
         cli.main(["sync"])

@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { FolderGit2, LayoutDashboard, List, MessageSquare, Milestone, Plus, Settings as SettingsIcon, Star } from "lucide-react";
+import { CircleAlert, FolderGit2, LayoutDashboard, List, MessageSquare, Milestone, Plus, Settings as SettingsIcon, Star } from "lucide-react";
 import { Badge, Button, Card, cn } from "../ui";
-import { SECTIONS, parseProjectSub, projectHref, type ProjectSection } from "../app/navigation";
-import { ago, type Index } from "../lib";
+import { SECTIONS, parseProjectSub, projectHref, projectOfRepo, type ProjectSection } from "../app/navigation";
+import { ago, blockedTickets, reposFor, type Index } from "../lib";
 import type { Project, State } from "../types";
+import { BlockedTickets } from "./BlockedTickets";
 import { Board, type BoardActions } from "./Board";
 import { List as MilestoneList } from "./Milestones";
 import { Onboard } from "./Onboard";
@@ -42,10 +43,26 @@ function StarButton({ id, label, on, onStar, className }: { id: string; label: s
 }
 
 type Props = {
-  s: State; I: Index; sub: string; onChanged: () => void; actions: BoardActions;
+  s: State; I: Index; sub: string; onChanged: () => Promise<void>; actions: BoardActions;
   /** /api/projects, loaded by App (the sidebar lists the starred projects too) */
   list: Project[] | null; error: string; onReload: () => Promise<unknown>; starred: string[]; onStar: (id: string) => void;
 };
+
+function blockedSettingsHref(project: Project, projects: Project[], s: State, I: Index, gid: string) {
+  const ticket = s.tickets.find((t) => t.gid === gid);
+  if (ticket?.staging_config_error) {
+    const override = s.repos.find((r) => r.name === ticket.repo_override)?.name;
+    const mapped = reposFor(s, ticket.project_gid);
+    const repo = ticket.stage === "needs_staging"
+      ? override ?? (mapped.length === 1 ? mapped[0].repo : null)
+      : I.runBy[gid]?.at(-1)?.repo;
+    if (repo) {
+      const owner = project.repos.some((r) => r.name === repo) ? project : projectOfRepo(projects, repo);
+      if (owner) return projectHref(owner.id, "settings", repo, "deploy");
+    }
+  }
+  return projectHref(project.id, "settings");
+}
 
 export function Projects({ s, I, sub, onChanged, actions, list, error, onReload: load, starred, onStar }: Props) {
   const { id, section, conv, part } = parseProjectSub(sub);
@@ -106,27 +123,30 @@ export function Projects({ s, I, sub, onChanged, actions, list, error, onReload:
     );
   }
 
-  const tab = (k: ProjectSection, Icon: typeof MessageSquare) => (
+  const blocked = blockedTickets(s, I, cur);
+  const full = section === "chat" || section === "blocked";
+  const tab = (k: ProjectSection, Icon: typeof MessageSquare, label: string = SECTIONS[k]) => (
     <a href={projectHref(cur.id, k)} aria-current={section === k ? "page" : undefined}
-      className={cn("-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 pb-2 text-sm transition-colors",
+      className={cn("-mb-px inline-flex items-center gap-1.5 whitespace-nowrap border-b-2 px-2 pb-2 text-sm transition-colors sm:px-3",
         section === k ? "border-primary font-semibold text-primary-700" : "border-transparent text-text-muted hover:text-text-main")}>
-      <Icon className="h-4 w-4" /> {SECTIONS[k]}
+      <Icon className="h-4 w-4" aria-hidden /> {label}
     </a>
   );
   // 설정: the repo whose settings show below the project's own (#projects/<id>/settings/<repo>), default repo first
   const repo = cur.repos.find((r) => r.name === conv)?.name ?? cur.repo;
   const small = [cur.description, cur.repos.map((r) => r.name).join(", "), cur.path].filter(Boolean);
   return (
-    <div className={cn("min-w-0", section === "chat" ? "flex min-h-0 flex-1 flex-col" : "space-y-4")}>
+    <div className={cn("min-w-0", full ? "flex min-h-0 flex-1 flex-col" : "space-y-4")}>
       {/* one line: name + star + tabs; description and repos stay as small print (full text in the tooltip) */}
-      <div className={cn("flex flex-wrap items-end gap-x-4 gap-y-1 border-b border-border", section === "chat" && "px-4 pt-4 sm:px-6")}>
+      <div className={cn("flex flex-wrap items-end gap-x-4 gap-y-1 border-b border-border", full && "px-4 pt-4 sm:px-6")}>
         <div className="flex min-w-0 items-center gap-1 pb-2">
           <h1 className="truncate text-lg font-bold text-text-main">{cur.name}</h1>
           <SourceBadge p={cur} />
           <StarButton id={cur.id} label={cur.name} on={starred.includes(cur.id)} onStar={onStar} />
         </div>
-        <nav className="flex gap-1">
+        <nav aria-label="프로젝트 메뉴" className="flex flex-wrap gap-1">
           {tab("chat", MessageSquare)}
+          {blocked.length > 0 && tab("blocked", CircleAlert, `막힘 ${blocked.length}`)}
           {tab("board", LayoutDashboard)}
           {tab("milestones", Milestone)}
           {tab("tickets", List)}
@@ -167,11 +187,13 @@ export function Projects({ s, I, sub, onChanged, actions, list, error, onReload:
           )}
         </div>
       ) : section === "board" ? (
-        <Board s={s} I={I} project={cur} {...actions} />
+        <Board s={s} I={I} project={cur} projects={list} {...actions} />
       ) : section === "milestones" ? (
         <MilestoneList s={s} I={I} project={cur} />
       ) : section === "tickets" ? (
         <Tickets s={s} I={I} project={cur} />
+      ) : section === "blocked" ? (
+        <BlockedTickets key={cur.id} project={cur} tickets={blocked} gid={conv} settingsHref={blockedSettingsHref(cur, list, s, I, conv)} onChanged={onChanged} />
       ) : (
         <ProjectChat key={cur.id} project={cur} conv={conv} onChanged={load} />
       )}

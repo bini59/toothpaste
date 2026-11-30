@@ -33,6 +33,25 @@
 - **브리프** — [briefs.py](../ticket_pilot/briefs.py)는 투입·마일스톤·재작업·충돌 브리프를 티켓 고유 ID별로 저장한다. 리뷰 대기열, 재작업, 답변 후 재시도는 같은 ID로 원래 브리프를 찾는다. 기존 파일은 티켓 키와 소스 링크가 일치할 때 사용한다.
 - **테스트** — [test_pr_tracking.py](../tests/test_pr_tracking.py), [test_checks.py](../tests/test_checks.py), [test_rework_cap.py](../tests/test_rework_cap.py), [test_milestone.py](../tests/test_milestone.py)
 
+## 프로젝트 티켓 작업 기록 API
+
+`GET /api/tickets/history?project=<프로젝트 ID>&ticket=<티켓 gid>`는 일반 대시보드 세션을 사용한다. 쿼리 값은 URL 인코딩한다. 예를 들어 GitHub 티켓의 `#`은 `%23`으로 보낸다. 프로젝트는 `GET /api/projects`의 `id`, 티켓은 `GET /api/state`의 `gid`를 사용한다. 출처 프로젝트 연결이 우선하고, 연결이 없는 티켓은 보드와 같은 레포 소속 규칙을 적용한다. 인증이 필요한 환경에서 세션이 없으면 `401`, 필수 쿼리가 누락되거나 비어 있거나 중복되면 `400`, 대시보드에 표시되는 티켓을 찾을 수 없거나 해당 프로젝트의 소속이 아니면 `404`를 반환한다.
+
+- **응답** — `project`, `ticket` (`gid`, `key`, `name`, `url`, `stage`), `current_block`, `timeline`을 반환한다. `timeline`은 오래된 기록부터 정렬된다. 시각을 알 수 없는 기록의 `at`은 `null`이며 목록 앞에 온다. 저장된 기록이 없으면 `timeline`은 `[]`이다.
+- **타임라인 항목** — 모든 항목에 티켓 내에서 고유한 문자열 `id`, ISO 8601 시각 또는 `null`인 `at`, `category`, `kind`, 사용자용 `text` 또는 `null`, `actor` 또는 `null`, 그리고 종류별 `data` 객체가 있다. `category`는 `message`(지시, 에이전트 메시지, 질문, 답장), `result`(워크트리, 에이전트 실행, PR, 검사, 리뷰), `system`(설정 오류, 답장 취소, 재실행 등) 중 하나다. `kind`는 `instruction`, `agent_message`, `workspace_memo`, `block`, `reply`, `run`, `execution`, `pr`, `check`, `review`, `configuration`, `reply_cancelled`, `unblock` 및 기존 시스템 이벤트 이름이다. `block`의 `data.cause`는 연결된 시스템 이벤트 이름 또는 `null`이다. `reply`, `reply_cancelled`, `unblock`의 `data.block_id`로 해당 질문을 찾을 수 있다. 과거 기록의 연결을 확인할 수 없으면 값은 `null`이다.
+- **현재 막힘** — `current_block`은 막힘이나 설정 확인이 필요한 단계의 `{record_id, reply_pending, configuration_error, can_reply}` 객체이며, 그 밖의 단계에서는 `null`이다. 이동할 때 `record_id`와 같은 `timeline[].id`를 찾는다. 남아 있는 질문이나 설정 오류가 없으면 `record_id`는 `null`이다. 항목 ID 전체를 불투명한 문자열로 사용한다. 답장과 답장 취소는 기존 `POST /api/reply`에 같은 티켓 `gid`와 답장 텍스트 또는 빈 문자열을 보내고, 재실행은 기존 투입 점검이 처리한다. 새 질문이 대기 중인 답장을 대체하면 이전 답장과 취소를 타임라인에 남긴다.
+- **답장과 재실행** — [pipeline.py](../ticket_pilot/pipeline.py) 및 [review.py](../ticket_pilot/review.py)는 답장 본문과 질문 연결을 기존 이벤트 ID에 연결된 `ticket_history_event_details`에 저장한다. 마일스톤 PR의 원격 커밋은 fetch마다 고유한 임시 Git ref에 가져와 SHA를 확정하고 ref를 삭제한다. 이후 SQLite 쓰기 잠금 아래 최신 답장과 실행을 다시 확인한다. 유효한 재실행은 기존 에이전트를 중단하고 확정한 SHA로 워크트리를 fast-forward한 뒤 새 에이전트를 시작한다. [notifications.py](../ticket_pilot/notifications.py)가 질문 원문을 보존한다.
+- **저장과 조회** — [ticket_history.py](../ticket_pilot/ticket_history.py)가 저장된 브리프의 티켓 본문, 티켓 메모, 티켓에 연결된 실행·PR·검사·리뷰, 막힘 알림과 이벤트를 읽는다. 연결된 막힘 알림과 원인 이벤트는 한 항목이 된다. 실행 기록은 전용 최종 메시지 파일과 종료 코드를 읽는다. 최종 메시지 파일이 없는 Claude 실행은 메트릭 종료 시각, `.exit` 파일 시각 또는 연결된 종료 이벤트 시각을 기준으로 [runner.py](../ticket_pilot/runner.py)에서 세션의 assistant 텍스트를 복구한다. 세션이나 종료 근거가 없으면 저장된 종료 사유나 실행 결과를 표시한다. 혼합 로그, 명령, 런타임 환경, 검사 로그가 포함된 자동 검사 리뷰 본문은 조회하지 않는다. [test_http_api.py](../tests/test_http_api.py)가 세션과 프로젝트 범위, 원격 갱신 중 답장 변경, 과거 기록과 응답 필드를 HTTP로 검증한다.
+- **설정 오류 이력** — [pipeline.py](../ticket_pilot/pipeline.py)가 단계 재계산에서 설정 오류의 발생·변경·해소를 이벤트로 저장한다. [ticket_sync.py](../ticket_pilot/ticket_sync.py)는 원본 동기화 전의 오류를, [config.py](../ticket_pilot/config.py)는 설정 저장 전후의 오류를 같은 방식으로 기록한다. 상세는 해소 뒤에도 오류 본문과 기록 시각을 표시한다. 같은 시각이면 작업 지시와 워크트리 생성이 막힘보다 먼저 표시되고, 이벤트끼리는 삽입 순서가 유지된다. [test_notion_milestone.py](../tests/test_notion_milestone.py)와 [test_http_api.py](../tests/test_http_api.py)가 설정 오류 변경, 재발, 해소 후 조회와 동률 정렬을 검증한다.
+
+| 결과 `kind` | `data` |
+| --- | --- |
+| `run` | `repo`, `worktree`, `status`, `origin`, `workspace_status` |
+| `execution` | `run_id`, `finished_at`, `exit_code`, `tool`, `workspace_signal` (`true`, `false`, `null`). 실행 시각은 항목의 `at`에 있다. 별도 실행 메시지는 `agent_message` 항목의 `data.execution_id`로 연결된다. |
+| `pr` | `url`, `repo`, `run_id`, `number`, `status`, `base`, `is_draft`, `head_sha`, `updated_at`, `merged_at` |
+| `check` | `pr_url`, `head_sha`, `status`, `exit_code`, `duration_s`, `attempt`. 검사 이름은 항목의 `text`에 있다. |
+| `review` | `pr_url`, `head_sha`, `verdict`, `source`, `comment_url`, `rework_at`, `body`. 리뷰 요약은 항목의 `text`에 있다. |
+
 ## 마일스톤과 배포
 
 - **화면·API** — [Milestones.tsx](../web/src/views/Milestones.tsx)의 작업 완료는 `POST /api/milestone-done`을 사용한다. [Release.tsx](../web/src/views/Release.tsx)는 `GET /api/state`의 배포 상태를 표시하고 `POST /api/deploy`, `POST /api/deploy-cancel`, `POST /api/release-hold`로 요청을 보낸다.
@@ -51,10 +70,17 @@
 
 ## 프로젝트 채팅과 압축
 
+- **수신함** — [Inbox.tsx](../web/src/views/Inbox.tsx)는 `GET /api/chat/inbox`의 읽지 않은 답장과 파이프라인 알림을 함께 표시한다. 막힘 알림에는 티켓 키와 답변 필요 상태를 표시한다. 알림을 열면 `POST /api/notifications/read`로 읽음을 기록한다. [notifications.py](../ticket_pilot/notifications.py)는 조회할 때마다 기존 막힘 알림에도 상세 주소를 만들고, 상세를 열 수 없으면 마일스톤 보드, 원본 티켓, 전체 보드 순으로 가능한 화면에 연결한다.
 - **화면·API** — [ProjectChat.tsx](../web/src/views/ProjectChat.tsx)가 해시에서 선택한 대화에 맞춰 [ConversationList.tsx](../web/src/views/chat/ConversationList.tsx)와 [ChatThread.tsx](../web/src/views/chat/ChatThread.tsx)를 배치한다. [Composer.tsx](../web/src/views/chat/Composer.tsx)는 입력·첨부·미리보기를, [Messages.tsx](../web/src/views/chat/Messages.tsx)는 메시지 렌더링과 스크롤을 담당한다. 채팅·도움말·배포 화면은 [markdown.tsx](../web/src/components/markdown.tsx)의 렌더링 규칙을 공유한다. 모니터링 → 지표의 채팅 압축 탭은 [ChatCompactions.tsx](../web/src/views/ChatCompactions.tsx)에서 `GET /api/chat/compactions`를 읽는다.
 - **채팅 상태** — [useChat.ts](../web/src/views/chat/useChat.ts)가 대화 목록과 메시지를 [pollChat.ts](../web/src/views/chat/pollChat.ts)로 갱신하고, 화면에 표시된 대화의 읽음 처리와 전송 상태를 관리한다. [api.ts](../web/src/views/chat/api.ts)와 [types.ts](../web/src/views/chat/types.ts)에 `/api/chat/conversations`, `/api/chat/messages`, `/api/chat/read`, 새 대화와 전송 등 프로젝트 채팅의 요청과 응답을 모아 둔다.
 - **처리** — [chat.py](../ticket_pilot/chat.py)가 대화, 첨부, 에이전트 세션과 응답을 관리한다. `tp tick`에서 호출되는 `compact_idle()`은 압축 대상을 고르고, `_finalize_compaction()`은 요약을 다음 세션에 전달할 수 있게 저장한다. [chat_usage.py](../ticket_pilot/chat_usage.py)가 사용량을 집계하고, `chat.compaction_report()`가 압축 이력을 제공한다.
 - **테스트** — [test_chat_attach.py](../tests/test_chat_attach.py)에서 첨부와 압축 후 세션 인계를, [test_chat_unread.py](../tests/test_chat_unread.py)에서 읽음 상태를, [test_chat_usage.py](../tests/test_chat_usage.py)에서 사용량을, [pollChat.check.mjs](../web/src/views/chat/pollChat.check.mjs)에서 폴링 주기와 요청·타이머 정리를 확인한다.
+
+## 프로젝트 막힘
+
+- [Projects.tsx](../web/src/views/Projects.tsx)는 [lib.ts](../web/src/lib.ts)의 `inProject`, `onBoard`, `BLOCKED_COLUMN`으로 프로젝트 보드의 막힘 티켓을 세고 [BlockedTickets.tsx](../web/src/views/BlockedTickets.tsx)에 넘긴다. 전체·프로젝트·마일스톤 보드의 [TicketCard.tsx](../web/src/components/TicketCard.tsx)는 `inProject`로 첫 소속 프로젝트를 고르고 [navigation.ts](../web/src/app/navigation.ts)의 `blockedTicketHref`로 `#projects/<project id>/blocked/<ticket gid>`를 만든다. 프로젝트 목록을 불러오지 못했거나 소속 프로젝트를 찾을 수 없으면 카드를 펼쳐 사유를 확인하고 기존 답장·취소를 사용할 수 있다. 수신함은 [ticket_history.py](../ticket_pilot/ticket_history.py)의 상세 조회와 같은 소속·공개 범위 검사로 프로젝트를 정해 같은 주소를 사용한다. 각 ID는 별도의 URL 세그먼트로 인코딩한다.
+- 막힘 상세는 `GET /api/tickets/history?project=<id>&ticket=<gid>`에서 티켓과 기록을 읽는다. [Timeline.tsx](../web/src/views/blocked/Timeline.tsx)는 [Messages.tsx](../web/src/views/chat/Messages.tsx)의 말풍선과 마크다운 컴포넌트를 공유하고 `current_block.record_id`의 기록으로 이동한다. 보드 상태에서 빠진 티켓도 기록 API가 프로젝트 소속을 확인해 상세를 제공한다.
+- 상세에서 프로젝트 ID, 대상 기록의 `record_id`와 답장 본문 또는 빈 문자열을 `POST /api/reply`로 보낸다. [tickets.py](../ticket_pilot/http_api/tickets.py)는 한 쓰기 트랜잭션에서 새 답장에는 현재 막힘 ID와 답장 가능 여부를 확인하고, 취소에는 대기 답장이 연결된 막힘 ID를 확인한다. 연결 정보가 없는 예전 답장은 답장 기록 ID로 취소한다. [pipeline.py](../ticket_pilot/pipeline.py)의 답장 처리에 같은 연결을 전달하며 대상이 바뀌면 409를 반환한다. 보드 상태와 상세 기록을 각각 15초마다 조회하며 답장이나 취소 시도 직후 두 응답을 다시 읽는다. [test_http_api.py](../tests/test_http_api.py)와 [blockedTickets.check.mjs](../web/src/views/blockedTickets.check.mjs)는 질문이 바뀌었을 때의 보호 동작과 설정 오류 중 대기 답장 취소를 검증한다.
 
 ## 지표
 
@@ -73,8 +99,9 @@
 
 - **호출 경로** — `tp setup`의 [setup.py](../ticket_pilot/setup.py), `tp update`의 [update.py](../ticket_pilot/update.py), `POST /api/lan/share`의 [connections.py](../ticket_pilot/http_api/connections.py), `tp mode host`의 [mode.py](../ticket_pilot/mode.py), `tp migrate`의 [migrate.py](../ticket_pilot/migrate.py)가 [launchd/install.sh](../launchd/install.sh)를 실행한다. Linux에서는 이 스크립트가 [systemd/install.sh](../systemd/install.sh)로 넘긴다.
 - **처리** — 각 설치 스크립트가 Python과 서비스 경로를 선택하고 사용자 서비스를 등록·재시작한다. 두 스크립트가 읽는 [service-install.sh](../scripts/service-install.sh)는 [core.py](../ticket_pilot/core.py)의 `settings()`로 `dashboard_port`와 `lan_share`를 읽고, 각 플랫폼의 템플릿을 렌더링하고, 루프백 주소의 `/api/state` 응답을 기다린다.
+- **설치 위치 이동** — [migrate.py](../ticket_pilot/migrate.py)는 DB 경로 치환을 미리 보여 주고 적용할 때 일반 테이블은 `rowid`로, 막힘 기록 상세 같은 `WITHOUT ROWID` 테이블은 선언된 기본 키로 각 행을 찾는다.
 - **운영** — 공개 저장소의 [release.yml](../.github/workflows/release.yml)이 GitHub Release와 웹 자산, Docker 이미지를 발행한다. 호스트는 `tp update`로 릴리스를 적용한다. 별도의 레거시 설치 저장소에서 쓰는 `deploy.yml`은 호스트의 `tp update --to <sha>`를 호출한다. Docker에서는 [compose.yaml](../docker/compose.yaml)의 `tp run`이 `tp-data` 볼륨의 DB를 쓰고, 호스트의 [docker_update_manager.py](../ticket_pilot/docker_update_manager.py)가 배포 이미지를 교체한다.
-- **테스트** — [test_install.py](../tests/test_install.py), [test_setup.py](../tests/test_setup.py), [test_update.py](../tests/test_update.py), [test_mode.py](../tests/test_mode.py), [test_lan.py](../tests/test_lan.py)
+- **테스트** — [test_install.py](../tests/test_install.py), [test_setup.py](../tests/test_setup.py), [test_update.py](../tests/test_update.py), [test_mode.py](../tests/test_mode.py), [test_lan.py](../tests/test_lan.py), [test_migrate.py](../tests/test_migrate.py)
 
 ## PR에서 코드 지도 갱신
 

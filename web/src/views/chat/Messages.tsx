@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Bot, FileText } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
@@ -11,7 +11,7 @@ import type { ChatAttachment, ChatMessage, ChatThread, Draft } from "./types";
 
 /** Messages are Markdown (GFM; a single newline is a line break, as typed). Raw HTML is not rendered: react-markdown
  * shows it as text, and its default urlTransform drops javascript: links. */
-function Body({ text }: { text: string }) {
+export function MessageBody({ text }: { text: string }) {
   return (
     <div data-md className="min-w-0 break-words [&>:first-child]:mt-0 [&>:last-child]:mb-0">
       <Markdown remarkPlugins={[remarkGfm, remarkBreaks]} components={md}>{text}</Markdown>
@@ -38,10 +38,26 @@ function Attachments({ items }: { items: ChatAttachment[] }) {
   );
 }
 
-function UserBubble({ text, attachments = [] }: { text: string; attachments?: ChatAttachment[] }) {
+type BubbleProps = { text: string; attachments?: ChatAttachment[]; children?: ReactNode };
+
+export function UserBubble({ text, attachments = [], children }: BubbleProps) {
   return (
     <div className="flex justify-end">
-      <div className="min-w-0 max-w-[85%] rounded-lg bg-primary-50 px-3 py-2 text-text-main"><Attachments items={attachments} /><Body text={text} /></div>
+      <div className="min-w-0 max-w-[85%] rounded-lg bg-primary-50 px-3 py-2 text-text-main">
+        <Attachments items={attachments} />
+        <MessageBody text={text} />
+        {children}
+      </div>
+    </div>
+  );
+}
+
+export function AgentBubble({ text, attachments = [], children, failed }: BubbleProps & { failed?: boolean }) {
+  return (
+    <div className={cn("max-w-[85%] rounded-lg border bg-surface px-3 py-2 text-text-main", failed ? "border-danger-200" : "border-border")}>
+      <Attachments items={attachments} />
+      <MessageBody text={text} />
+      {children}
     </div>
   );
 }
@@ -84,11 +100,9 @@ function Message({ message: m, log }: { message: ChatMessage; log?: string }) {
       )}
     </div>
   ) : (
-    <div className={cn("max-w-[85%] rounded-lg border bg-surface px-3 py-2 text-text-main", m.failed ? "border-danger-200" : "border-border")}>
-      <Attachments items={m.attachments} />
-      <Body text={m.text} />
+    <AgentBubble text={m.text} attachments={m.attachments} failed={m.failed}>
       <p className="mt-1 text-[11px] text-text-muted">{m.agent ?? "agent"} · {ago(m.finished_at ?? m.ts)}{m.failed && <span className="text-danger-700"> · 중단됨</span>}</p>
-    </div>
+    </AgentBubble>
   );
 }
 

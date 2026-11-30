@@ -212,14 +212,15 @@ def settings() -> dict:
     return json.loads(json.dumps(config()["settings"]))  # callers may mutate their copy
 
 
-def repo_rules(name: str | None = None):
+def repo_rules(name: str | None = None, *, config=None):
     """Per-repo deploy rules (settings -> deploy.repos, see `tp config get global`), normalized.
 
     staging: {branch, pipeline} or None   prod: {branch, pipeline|workflow|release, ecs?, smoke?}
     via: branch between staging and prod (e.g. main) or None; target = via or prod.branch (where ticket code lands first)
     """
     out = {}
-    for n, r in settings().get("deploy", {}).get("repos", {}).items():
+    st = settings() if config is None else config["settings"]
+    for n, r in st.get("deploy", {}).get("repos", {}).items():
         r = dict(r)
         r.setdefault("staging", None)
         r.setdefault("via", None)
@@ -235,10 +236,10 @@ def train_repos() -> list[str]:
     return [n for n, r in repo_rules().items() if r["train"]]
 
 
-def feature_base(repo: str | None) -> str | None:
+def feature_base(repo: str | None, *, rules=None) -> str | None:
     """Branch ticket worktrees branch from and ticket PRs target, or None for the GitHub default branch.
     Train repos always use their staging branch; other repos opt in with `pr_into_staging: true` (e.g. main + dev)."""
-    rr = repo_rules(repo) if repo else None
+    rr = (repo_rules(repo) if rules is None else rules.get(repo)) if repo else None
     if not rr or not rr["staging"] or not (rr["train"] or rr.get("pr_into_staging")):
         return None
     return rr["staging"]["branch"]

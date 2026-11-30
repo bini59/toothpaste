@@ -7,8 +7,8 @@ import re
 from pathlib import Path
 
 from .core import (
-    ROOT, db, dispatch_lock, event,
-    meta_get, meta_set, now, project_map, repo_rules, repos_for_project, run, settings,
+    ROOT, db, dispatch_lock, effective_config, event,
+    meta_get, meta_set, now, project_map, read_config, repo_rules, repos_for_project, run, settings,
     feature_base,
 )
 from . import runner as R
@@ -21,6 +21,7 @@ from .dispatch import chosen_repo, dispatch, resume_staging_error
 from .pr_tracking import VIOLATION, latest_run, legacy, repo_paths, run_pr
 from .review import escalate_rework, max_rework_rounds, resolve_conflict, review_overridden, review_queue, rework, unblock
 from .runner import repo_extra
+from .storage.records import preserve_pending_reply
 from .ticket_sync import ISSUE_LABEL, field, issue_ref, issue_repos, sync
 
 ACTIVE_STAGES = ("dispatched", "in_progress")
@@ -182,14 +183,52 @@ def unmet_deps(con, t) -> list[dict]:
 
 
 DONE_STAGES = ("done", "closed")
+BLOCKED_STAGES = ("blocked", "milestone_error", "needs_staging")
+
+
+def configuration_error(con, t, *, rules=None):
+    stage = t["stage"]
+    if stage == "needs_staging" or (stage == "blocked" and (M.notion_milestone(t) or M.github_milestone(t))):
+        if rules is None:
+            rules = repo_rules(config=effective_config(read_config(con)))
+    if stage == "needs_staging":
+        if t["repo_override"] and not t["gid"].startswith("notion:"):
+            return M.staging_config_error(t, t["repo_override"], rules=rules)
+        if repo := chosen_repo(con, t):
+            return M.staging_config_error(t, repo["repo"], rules=rules)
+    if stage == "blocked":
+        return (t["milestone_error"] or resume_staging_error(con, t, rules=rules)
+                or (notion_tickets.retry_error(con, t) if t["project_gid"] else None))
+    if stage == "milestone_error":
+        return t["milestone_error"]
+
+
+def _record_configuration_error(con, t, *, rules=None):
+    error = configuration_error(con, t, rules=rules)
+    previous = con.execute("""SELECT d.detail FROM events e LEFT JOIN ticket_history_event_details d ON d.event_id=e.id
+                              WHERE e.ticket_gid=? AND e.kind='configuration' ORDER BY e.id DESC LIMIT 1""",
+                           (t["gid"],)).fetchone()
+    if error != (previous["detail"] if previous else None):
+        change = "configuration error" if error else "configuration error cleared"
+        event(con, "configuration", f"{t['key']}: {change}", t["gid"], detail=error)
+
+
+def record_configuration_errors(con, *, rules=None):
+    """Record configuration details while the inputs and the current stage are still available."""
+    for t in con.execute("SELECT * FROM tickets WHERE stage IN (?,?,?)", BLOCKED_STAGES).fetchall():
+        _record_configuration_error(con, t, rules=rules)
 
 
 def restage(con, *, ticket_gid=None):
+    if not con.in_transaction:
+        con.execute("BEGIN IMMEDIATE")
     tickets = (con.execute("SELECT * FROM tickets").fetchall() if ticket_gid is None
                else con.execute("SELECT * FROM tickets WHERE gid=?", (ticket_gid,)).fetchall())
     for t in tickets:
         s = compute_stage(con, t)
         done = s in DONE_STAGES
+        if t["stage"] in BLOCKED_STAGES and s not in BLOCKED_STAGES:
+            _record_configuration_error(con, t)
         if s != t["stage"] or done != bool(t["done_at"]):
             # done_at: kept while the ticket stays done/closed, cleared when it is reopened
             con.execute("UPDATE tickets SET stage=?, done_at=? WHERE gid=?",
@@ -199,6 +238,8 @@ def restage(con, *, ticket_gid=None):
                 notion_stages.enqueue(con, t, s)
             if t["stage"] is not None and s != "open":
                 event(con, "stage", f"{t['key']}: {t['stage']} -> {s}", t["gid"])
+        if t["stage"] in BLOCKED_STAGES or s in BLOCKED_STAGES:
+            _record_configuration_error(con, dict(t) | {"stage": s})
 
 
 def prepare_worktree(repo: str, repo_path: str, wt_path: str) -> tuple[str | None, str]:
@@ -290,13 +331,17 @@ def triage_list(mark=True) -> list[dict]:
 
 def assign(ticket_ref: str, repo: str | None):
     con = db()
-    t = find_ticket(con, ticket_ref)
-    if repo and not con.execute("SELECT 1 FROM repos WHERE name=?", (repo,)).fetchone():
-        raise SystemExit(f"unknown repo {repo}")
-    con.execute("UPDATE tickets SET repo_override=? WHERE gid=?", (repo, t["gid"]))
-    event(con, "assign", f"{t['key']} -> {repo}", t["gid"])
-    restage(con)
-    con.commit()
+    with con:
+        if not con.in_transaction:
+            con.execute("BEGIN IMMEDIATE")
+        t = find_ticket(con, ticket_ref)
+        if repo and not con.execute("SELECT 1 FROM repos WHERE name=?", (repo,)).fetchone():
+            raise SystemExit(f"unknown repo {repo}")
+        if t["stage"] == "needs_staging":
+            _record_configuration_error(con, t)
+        con.execute("UPDATE tickets SET repo_override=? WHERE gid=?", (repo, t["gid"]))
+        event(con, "assign", f"{t['key']} -> {repo}", t["gid"])
+        restage(con)
 
 
 def set_skip(ticket_ref: str, skip: bool):
@@ -308,16 +353,25 @@ def set_skip(ticket_ref: str, skip: bool):
     con.commit()
 
 
-def request_reply(ticket_ref: str, text: str):
+def request_reply(ticket_ref: str, text: str, *, db=lambda: db()):
+    """Allow the project detail handler to validate and write on the same connection."""
     con = db()
-    t = find_ticket(con, ticket_ref)
-    if t["stage"] != "blocked":
-        raise SystemExit(f"{t['key']} is not blocked")
-    con.execute("UPDATE tickets SET reply=? WHERE gid=?", (text.strip() or None, t["gid"]))
-    if text.strip():
-        N.read_blocked(con, t["gid"])
-    event(con, "reply", f"{t['key']}: BLOCKED {'answered' if text.strip() else 'answer cleared'}", t["gid"])
-    con.commit()
+    with con:
+        if not con.in_transaction:
+            con.execute("BEGIN IMMEDIATE")
+        t = find_ticket(con, ticket_ref)
+        if t["stage"] != "blocked":
+            raise SystemExit(f"{t['key']} is not blocked")
+        answer = text.strip() or None
+        if answer == t["reply"]:
+            return
+        block_id = N.preserve_block(con, latest_run(con, t["gid"]))
+        preserve_pending_reply(con, t, block_id)
+        con.execute("UPDATE tickets SET reply=? WHERE gid=?", (answer, t["gid"]))
+        if answer:
+            N.read_blocked(con, t["gid"])
+        event(con, "reply", f"{t['key']}: BLOCKED {'answered' if answer else 'answer cleared'}", t["gid"],
+              detail=answer, block_id=block_id)
 
 
 # stages with a live, unmerged run that the owner can throw away from the dashboard
@@ -337,9 +391,12 @@ def drop(ticket_ref: str):
         R.stop(r["terminal"])
     elif legacy(r) and r["worktree_path"]:
         run(["orca", "terminal", "close", "--worktree", f"path:{r['worktree_path']}", "--all", "--json"], timeout=60, check=False)
+    block_id = N.preserve_block(con, r)
+    preserve_pending_reply(con, t, block_id)
     con.execute("UPDATE runs SET state='abandoned', updated_at=? WHERE id=?", (now(), r["id"]))
     con.execute("UPDATE tickets SET skip=1, reply=NULL, approve_requested_at=NULL WHERE gid=?", (t["gid"],))
     N.read_blocked(con, t["gid"])
-    event(con, "abandoned", f"{t['key']}: the owner dropped the {t['stage']} run ({r['worktree_name']})", t["gid"])
+    event(con, "abandoned", f"{t['key']}: the owner dropped the {t['stage']} run ({r['worktree_name']})", t["gid"],
+          block_id=block_id)
     restage(con)
     con.commit()

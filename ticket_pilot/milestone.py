@@ -88,9 +88,9 @@ def in_milestone(t) -> bool:
     return bool(t["parent_gid"]) and "in_milestone" in t.keys() and bool(t["in_milestone"])
 
 
-def staging_of(repo: str | None, *, notion: bool = False) -> str | None:
+def staging_of(repo: str | None, *, notion: bool = False, rules=None) -> str | None:
     """Notion milestones need an approvable staging branch before production. Asana also uses the feature base."""
-    rr = repo_rules(repo) if repo else None
+    rr = (repo_rules(repo) if rules is None else rules.get(repo)) if repo else None
     if rr and rr["staging"] and "staging" in rr["modes"]:
         stg = rr["staging"]["branch"]
         feature = not notion and (rr["train"] or rr.get("pr_into_staging"))
@@ -141,13 +141,13 @@ def on_milestone_branch(t, base: str | None) -> bool:
     return t["gid"].startswith(("notion:", "gh:")) and (base or "").startswith(PREFIX)
 
 
-def staging_config_error(t, repo: str) -> str | None:
-    if github_milestone(t) and not staging_of(repo):
+def staging_config_error(t, repo: str, *, rules=None) -> str | None:
+    if github_milestone(t) and not staging_of(repo, rules=rules):
         return f"GitHub 마일스톤을 진행하려면 {repo}의 배포 설정에서 staging 머지를 설정하세요."
-    if notion_milestone(t) and not staging_of(repo, notion=True):
+    if notion_milestone(t) and not staging_of(repo, notion=True, rules=rules):
         return (f"Notion 마일스톤에는 staging 머지가 필요해요. 프로젝트 → 설정 → 레포별 설정 → {repo} → 배포에서 "
                 "‘staging 브랜치 사용’을 켜고 중간·prod 브랜치와 다른 staging 브랜치를 지정한 뒤, ‘배포 방식’에서 staging을 선택하세요.")
-    if (in_milestone(t) or is_ms(t["gid"])) and feature_base(repo) and not staging_of(repo):
+    if (in_milestone(t) or is_ms(t["gid"])) and feature_base(repo, rules=rules) and not staging_of(repo, rules=rules):
         return f"마일스톤 브랜치의 작업을 계속하려면 {repo}의 배포 설정에서 staging 머지를 설정하세요."
     return None
 

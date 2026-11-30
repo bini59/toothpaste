@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
+import { projectHref } from "../app/navigation";
 import { Button, Card } from "../ui";
 import { Select } from "../components/Select";
 import { TicketCard } from "../components/TicketCard";
 import { BOARD, DONE_KEEP_DAYS, byDue, inProject, isOverdue, onBoard, openTickets, staleDone, type Index } from "../lib";
-import { projectHref } from "./Projects";
 import type { Project, State, Ticket } from "../types";
 
 export interface BoardActions {
@@ -17,6 +17,7 @@ export interface BoardActions {
 interface Props extends BoardActions {
   s: State;
   I: Index;
+  projects: Project[] | null;
   /** 프로젝트 page: only this project's tickets (inProject), no project filter; cards show their repo */
   project?: Project;
 }
@@ -25,7 +26,7 @@ interface Props extends BoardActions {
 const first = (t: { stage: string }) => (t.stage === "conflict" ? 2 : t.stage === "rework" ? 1 : 0);
 const projOf = (t: Ticket) => t.project_name || "(없음)";
 
-export function Board({ s, I, project, onAssign, onSkip, onApprove, onOverride, onReply, onDrop }: Props) {
+export function Board({ s, I, project, projects, ...actions }: Props) {
   const [proj, setProj] = useState(() => localStorage.getItem("tp.board.proj") || "");
   const splitKey = project ? "tp.repoboard.split" : "tp.board.split"; // the project boards keep #board's toggle untouched
   const [split, setSplit] = useState(() => localStorage.getItem(splitKey) === "1");
@@ -61,7 +62,7 @@ export function Board({ s, I, project, onAssign, onSkip, onApprove, onOverride, 
             </h3>
             <div className="flex flex-col gap-2">
               {items.length ? (
-                items.map((t) => <TicketCard key={t.gid} t={t} s={s} I={I} repoBadge={!!project} onAssign={onAssign} onSkip={onSkip} onApprove={onApprove} onOverride={onOverride} onReply={onReply} onDrop={onDrop} />)
+                items.map((t) => <TicketCard key={t.gid} t={t} s={s} I={I} projects={projects} repoBadge={!!project} {...actions} />)
               ) : (
                 <p className="p-5 text-center text-sm text-text-muted">없음</p>
               )}

@@ -93,10 +93,10 @@ def build_brief(con, t, repo: dict) -> str:
     return render_agent_brief(tpl, t)
 
 
-def resume_staging_error(con, t):
+def resume_staging_error(con, t, *, rules=None):
     """A retry uses the existing worktree's repo even if the project mapping has changed."""
     if (M.notion_milestone(t) or M.github_milestone(t)) and (r := latest_run(con, t["gid"])):
-        return M.staging_config_error(t, r["repo"])
+        return M.staging_config_error(t, r["repo"], rules=rules)
     return None
 
 
@@ -190,13 +190,14 @@ def _dispatch(con, dry_run, log, only):
     # no agent starts without tp's own GitHub token (TP-112); escalation to the owner and triage still run.
     # The error event is written once per disconnect, not every precheck.
     gh_ok = dry_run or github_token() is not None
-    if not gh_ok and (cands or answered):
-        log(f"dispatch: {GitHubNotConnected()}")
-        if not meta_get(con, "github_missing_logged"):
-            event(con, "error", f"dispatch: {GitHubNotConnected()}")
-            meta_set(con, "github_missing_logged", True)
-    elif not dry_run and gh_ok and meta_get(con, "github_missing_logged"):
-        meta_set(con, "github_missing_logged", False)
+    with con:
+        if not gh_ok and (cands or answered):
+            log(f"dispatch: {GitHubNotConnected()}")
+            if not meta_get(con, "github_missing_logged"):
+                event(con, "error", f"dispatch: {GitHubNotConnected()}")
+                meta_set(con, "github_missing_logged", True)
+        elif not dry_run and gh_ok and meta_get(con, "github_missing_logged"):
+            meta_set(con, "github_missing_logged", False)
 
     def retry_error(t):
         return notion_tickets.retry_error(con, t) or resume_staging_error(con, t)
@@ -283,7 +284,7 @@ def _dispatch(con, dry_run, log, only):
                 setup, prep = prepare_worktree(repo["repo"], repo["path"], wt["path"])
                 agent = R.repo_extra(repo["repo"]).get("agent")
                 description = R.describe(agent)
-                handle = R.launch(wt["path"], brief, name, setup=setup, repo_path=repo["path"], agent=agent)
+                handle = R.launch(wt["path"], brief, name, setup=setup, repo_path=repo["path"], agent=agent, capture_final=True)
         except notion.NotionError as e:
             event(con, "error", f"{t['key']}: {e}", t["gid"])
             con.commit()
