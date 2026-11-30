@@ -23,6 +23,7 @@ type Row = { id: string; label: string; count: boolean; sample: string; pick: (c
 
 function statusText(ci: CiPeriod | undefined) {
   if (!ci || ci.status === "pending") return "아직 GitHub Actions 실행을 받아 오지 않았어요. tick이 10분마다 가져와요.";
+  if (ci.status === "no_repos") return "GitHub 레포가 연결된 레포가 없어 CI / CD 시간을 비워 뒀어요.";
   if (ci.status === "not_connected") return "GitHub를 연결하지 않아 CI / CD 시간을 비워 뒀어요. 설정에서 GitHub를 연결하세요.";
   return `GitHub Actions 실행을 가져오지 못해 CI / CD 시간을 비워 뒀어요.${ci.message ? ` ${ci.message}` : ""}`;
 }
@@ -60,6 +61,9 @@ export function CiCd({ report }: { report: Report }) {
         CI는 프로덕션에 도달한 주의 티켓별 합계, CD는 마지막 실행이 끝난 주의 릴리스 PR별 합계예요.
         표는 {dateRange(report.period.start, report.period.end)} 값이에요.
       </p>
+      {!!ci.failed?.length && <p role="status" className="shrink-0 text-xs text-warning-700">
+        최근 수집에서 GitHub 호출이 실패한 레포는 이전에 받은 실행까지만 들어 있어요: {ci.failed.join(", ")}
+      </p>}
       <Card className="shrink-0 overflow-x-auto">
         <table aria-label="CI / CD 시간 통계" className="w-full min-w-[34rem] text-left text-sm tabular-nums">
           <thead className="whitespace-nowrap bg-grey-50 text-xs text-text-muted">

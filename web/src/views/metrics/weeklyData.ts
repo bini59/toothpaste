@@ -2,8 +2,9 @@ type Metric = { value: number | null; n: number };
 export type CiStats = { mean: number | null; p50: number | null; p75: number | null; p99: number | null; n: number };
 export type CiWorkflow = CiStats & { repo: string; workflow: string; kinds: ("ci" | "cd")[] };
 // GitHub Actions times in minutes. status is "ok", or why the values are empty
-// ("pending" before the first collection, "not_connected" without GitHub, "api" after a failed GitHub call).
-export type CiPeriod = { status: string; message: string | null; measures: Record<string, CiStats>; workflows: CiWorkflow[] };
+// ("pending" before the first collection, "not_connected" without GitHub, "no_repos" without a repo with a GitHub
+// slug, "api" when every repo failed); failed = repos whose last GitHub call failed while others worked.
+export type CiPeriod = { status: string; message: string | null; failed?: string[]; measures: Record<string, CiStats>; workflows: CiWorkflow[] };
 export type Period = {
   start: string; end: string; observed_until: string | null;
   values: Record<string, Metric>; token_sources: string[]; token_runs: number; linked_runs: number;

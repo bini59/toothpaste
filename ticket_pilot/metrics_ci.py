@@ -62,15 +62,26 @@ class _Pass:
                                 (self.repo, run_id, attempt)).fetchone() is not None
 
     def pull(self, run, ticket_branches):
-        """(number, base) of the run's PR. The run list only names open PRs, so for merged ones the PRs from the
-        run's branch are listed (once per branch and pass): the one whose head was the run's commit, else the one
-        open when the run was created. Only for runs not on a ticket branch: CD needs the PR's base, CI goes by
-        the branch."""
+        """(number, base) of the run's PR. The run list only names open PRs, so for merged ones:
+        - pull_request runs not on a ticket branch (CD needs the PR's base; CI goes by the branch): the PRs from the
+          run's branch are listed once per branch and pass, the one whose head was the run's commit wins, else the one
+          open when the run was created;
+        - push runs on a CD branch: the PR whose merge commit the run is on."""
         for pr in run.get("pull_requests") or []:
             if isinstance(pr, dict) and isinstance(pr.get("number"), int):
                 return pr["number"], (pr.get("base") or {}).get("ref")
-        branch, sha = run.get("head_branch"), run.get("head_sha")
-        if not str(run.get("event") or "").startswith("pull_request") or not branch or branch in ticket_branches:
+        branch, sha, event = run.get("head_branch"), run.get("head_sha"), str(run.get("event") or "")
+        if not branch or not isinstance(sha, str):
+            return None, None
+        if event == "push" and branch in self.cd_branches:
+            if sha not in self.merges:
+                found = self.api(f"repos/{self.github}/commits/{sha}/pulls?per_page=100")
+                self.merges[sha] = [pr for pr in found if isinstance(pr, dict)] if isinstance(found, list) else []
+            for pr in self.merges[sha]:
+                if pr.get("merge_commit_sha") == sha:
+                    return pr.get("number"), (pr.get("base") or {}).get("ref")
+            return None, None
+        if not event.startswith("pull_request") or branch in ticket_branches:
             return None, None
         if branch not in self.pulls:
             owner = self.github.split("/", 1)[0]
@@ -86,23 +97,30 @@ class _Pass:
         return None, None
 
     def save(self, run, ticket_branches):
+        """Store one finished run and the earlier attempts of a re-run. Every GitHub call happens outside a
+        transaction, and each attempt is committed on its own (earlier ones first), so a call budget that runs out
+        midway keeps what was stored and the next tick goes on from there."""
         run_id, attempt = run.get("id"), run.get("run_attempt") or 1
-        if not isinstance(run_id, int) or self.stored(run_id, attempt):
+        if not isinstance(run_id, int) or not isinstance(attempt, int) or self.stored(run_id, attempt):
             return
         number, base = self.pull(run, ticket_branches)
-        self.con.execute("""INSERT OR IGNORE INTO metric_ci_runs(repo,run_id,run_attempt,workflow,event,head_branch,
-                              head_sha,pr_number,pr_base,run_started_at,updated_at,conclusion)
-                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-                         (self.repo, run_id, attempt, _workflow(run), run.get("event"), run.get("head_branch"),
-                          run.get("head_sha"), number, base, timestamp(run.get("run_started_at")),
-                          timestamp(run.get("updated_at")), run.get("conclusion")))
         # Earlier attempts of a re-run are no longer in the list; fetch the ones not stored yet.
         for earlier in range(1, attempt):
             if not self.stored(run_id, earlier):
                 old = self.api(f"repos/{self.github}/actions/runs/{run_id}/attempts/{earlier}")
                 if isinstance(old, dict) and old.get("status") == "completed":
-                    old = {**old, "id": run_id, "run_attempt": earlier}
-                    self.save(old, ticket_branches)
+                    self._insert({**old, "id": run_id, "run_attempt": earlier}, number, base)
+        self._insert(run, number, base)
+
+    def _insert(self, run, number, base):
+        with self.con:
+            self.con.execute("""INSERT OR IGNORE INTO metric_ci_runs(repo,run_id,run_attempt,workflow,event,
+                                  head_branch,head_sha,pr_number,pr_base,run_started_at,updated_at,conclusion)
+                                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                             (self.repo, run["id"], run["run_attempt"], _workflow(run), run.get("event"),
+                              run.get("head_branch"), run.get("head_sha"), number, base,
+                              timestamp(run.get("run_started_at")), timestamp(run.get("updated_at")),
+                              run.get("conclusion")))
 
 
 def _ticket_branches(con, repo):
@@ -110,20 +128,23 @@ def _ticket_branches(con, repo):
                                              AND branch NOT LIKE 'milestone/%'""", (repo,))}
 
 
-def _collect_repo(con, repo, github, calls, now):
-    """One step of the paging pass for one repo. Returns the calls left. Raises on API failures."""
+def _collect_repo(con, repo, github, now, cd_branches):
+    """Go on with the paging pass of one repo for at most CALLS GitHub calls. Raises on API failures."""
     key = STATE + repo
     state = meta_get(con, key) or {}
     if "page" not in state:
         if now - state.get("passed_at", 0) < INTERVAL:
-            return calls
+            return
         state = {"page": 1, "started": now, "since": max(now - HISTORY, state.get("next_since", 0)),
                  "open": None}
-    p = _Pass(con, repo, github, calls)
+    p = _Pass(con, repo, github, CALLS)
+    p.cd_branches, p.merges = cd_branches, {}
     branches = _ticket_branches(con, repo)
     try:
         while True:
             data = p.api(f"repos/{github}/actions/runs?per_page={PER_PAGE}&page={state['page']}")
+            if not isinstance(data, dict) or not isinstance(data.get("workflow_runs", []), list):
+                raise ValueError("GitHub Actions 실행 목록 형식이 아니에요")
             runs = [run for run in (data.get("workflow_runs") or []) if isinstance(run, dict)]
             oldest = None
             for run in runs:
@@ -131,54 +152,69 @@ def _collect_repo(con, repo, github, calls, now):
                 if created is None:
                     continue
                 oldest = created if oldest is None else min(oldest, created)
+                # A re-run keeps its created_at: re-runs of runs older than the window below are not seen.
                 if created < state["since"]:
                     continue
                 if run.get("status") != "completed":
                     state["open"] = created if state["open"] is None else min(state["open"], created)
                     continue
-                # One commit per run: a page cut short by the call budget skips the saved runs next time.
-                with con:
-                    p.save(run, branches)
+                p.save(run, branches)
             with con:
                 if len(runs) < PER_PAGE or oldest is None or oldest < state["since"]:
                     # Next pass: from the oldest run still running, and at least the re-run window back.
                     since = min(state["started"] - RERUN_WINDOW, state["open"] or state["started"])
                     meta_set(con, key, {"passed_at": state["started"], "next_since": since})
-                    return p.calls
+                    return
                 state["page"] += 1
                 meta_set(con, key, state)
     except _Budget:
         with con:
             meta_set(con, key, state)
-        return 0
+    except BaseException:
+        # Keep the pass where it is; retry this repo after INTERVAL.
+        with con:
+            meta_set(con, key, {**state, "failed_at": now})
+        raise
 
 
-def collect(con, *, now=None):
-    """Called from tp tick. Any failure is kept in meta (the report then leaves only these values empty)."""
+def collect(con, *, now=None, rules=None):
+    """Called from tp tick, one repo after another, each with its own call budget. A failing repo is retried after
+    INTERVAL and does not hold up the others. The status in meta says which repos failed; the report leaves the
+    CI / CD values empty only when GitHub is not connected or every repo failed."""
     now = time.time() if now is None else now
-    status = meta_get(con, STATUS) or {}
+    if rules is None:
+        from .core import repo_rules
+        rules = repo_rules()
     repos = con.execute("SELECT name,github FROM repos WHERE github IS NOT NULL AND github!='' ORDER BY name").fetchall()
     if not repos:
-        return
-    busy = any("page" in (meta_get(con, STATE + row["name"]) or {}) for row in repos)
-    if status.get("error") and not busy and now - status.get("at", 0) < INTERVAL:
-        return
-    calls = CALLS
-    try:
-        for row in repos:
-            calls = _collect_repo(con, row["name"], row["github"], calls, now)
-            if calls <= 0:
-                break
-    except GitHubNotConnected:
         with con:
-            meta_set(con, STATUS, {"at": now, "error": "not_connected"})
+            meta_set(con, STATUS, {"at": now, "error": "no_repos"})
         return
-    except (RuntimeError, ValueError, OSError) as e:
-        with con:
-            meta_set(con, STATUS, {"at": now, "error": "api", "message": str(e)[:300]})
-        raise
+    failed = dict((meta_get(con, STATUS) or {}).get("failed") or {})
+    failed = {name: message for name, message in failed.items() if any(row["name"] == name for row in repos)}
+    problem = None
+    for row in repos:
+        name = row["name"]
+        if now - (meta_get(con, STATE + name) or {}).get("failed_at", 0) < INTERVAL:
+            continue
+        try:
+            _collect_repo(con, name, row["github"], now, _cd_branches(name, rules))
+            failed.pop(name, None)
+        except GitHubNotConnected:
+            with con:
+                meta_set(con, STATUS, {"at": now, "error": "not_connected"})
+            return
+        except Exception as e:  # noqa: BLE001 (gh timeouts, unexpected payloads): record, go on, re-raise at the end
+            failed[name] = str(e)[:300] or type(e).__name__
+            problem = problem or e
+    status = {"at": now, "ok": True, "failed": failed}
+    if len(failed) == len(repos):
+        status = {"at": now, "error": "api", "message": "; ".join(f"{k}: {v}" for k, v in failed.items())[:300],
+                  "failed": failed}
     with con:
-        meta_set(con, STATUS, {"at": now, "ok": True})
+        meta_set(con, STATUS, status)
+    if problem is not None:
+        raise problem
 
 
 # ---------------------------------------------------------------- report
@@ -213,6 +249,7 @@ def records(con, rules):
     status = meta_get(con, STATUS) or {}
     if not status.get("ok"):
         return {"status": status.get("error") or "pending", "message": status.get("message")}
+    failed = sorted(status.get("failed") or {})
     branch_ticket = {}
     for row in con.execute("""SELECT repo,branch,ticket_gid FROM runs WHERE branch IS NOT NULL AND ticket_gid IS NOT NULL
                               AND branch NOT LIKE 'milestone/%' ORDER BY id"""):
@@ -257,7 +294,7 @@ def records(con, rules):
         if unit[1] == "commit" and (number := by_commit.get((unit[0], unit[3]))) is not None:
             unit = (unit[0], "pr", number)
         merged[unit] += items
-    return {"status": "ok", "runs": runs, "tickets": dict(tickets), "releases": dict(merged),
+    return {"status": "ok", "failed": failed, "runs": runs, "tickets": dict(tickets), "releases": dict(merged),
             "production": production, "first_tool": first_tool}
 
 
@@ -268,7 +305,8 @@ def period(data, start, end):
     keys += [f"{key}_{tool}" for key in keys[:2] for tool in TOOLS]
     if data["status"] != "ok":
         values = {key: {"value": None, "n": 0} for key in keys}
-        return values, {"status": data["status"], "message": data.get("message"), "measures": {}, "workflows": []}
+        return values, {"status": data["status"], "message": data.get("message"), "failed": [], "measures": {},
+                        "workflows": []}
     samples = {key: [] for key in keys}
     for gid, items in data["tickets"].items():
         at = data["production"].get(gid)
@@ -290,6 +328,6 @@ def period(data, start, end):
                 kinds[repo, workflow].add(kind)
     measures = {key: stats(values) for key, values in samples.items()}
     values = {key: {"value": measure["mean"], "n": measure["n"]} for key, measure in measures.items()}
-    return values, {"status": "ok", "message": None, "measures": measures,
+    return values, {"status": "ok", "message": None, "failed": data.get("failed", []), "measures": measures,
                     "workflows": [{"repo": repo, "workflow": workflow, "kinds": sorted(kinds[repo, workflow]),
                                    **stats(items)} for (repo, workflow), items in sorted(workflows.items())]}

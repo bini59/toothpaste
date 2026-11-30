@@ -20,18 +20,21 @@ def run(run_id, branch, start, minutes, *, workflow="test", attempt=1, conclusio
 
 
 class FakeGitHub:
-    def __init__(self, runs, pulls=None, attempts=None, fail=None):
+    def __init__(self, runs, pulls=None, attempts=None, fail=None, merges=None):
         self.runs, self.pulls, self.attempts, self.fail = runs, pulls or {}, attempts or {}, fail
+        self.merges = merges or {}
         self.calls = []
 
     def __call__(self, method, path):
         self.calls.append(path)
-        if self.fail:
-            raise self.fail
+        if self.fail and (not isinstance(self.fail, tuple) or self.fail[0] in path):
+            raise self.fail[1] if isinstance(self.fail, tuple) else self.fail
         if "/actions/runs?" in path:
             page = int(path.rsplit("page=", 1)[1])
             size = metrics_ci.PER_PAGE
             return {"workflow_runs": self.runs[(page - 1) * size:page * size]}
+        if "/commits/" in path:
+            return self.merges.get(path.split("/commits/")[1].split("/")[0], [])
         if "/pulls?" in path:
             return self.pulls.get(path.rsplit("%3A", 1)[1], [])
         if "/attempts/" in path:
@@ -58,7 +61,7 @@ class MetricsCiTests(unittest.TestCase):
 
     def collect(self, gh, now=NOW):
         with patch.object(metrics_ci, "gh_api", gh):
-            metrics_ci.collect(self.con, now=now)
+            metrics_ci.collect(self.con, now=now, rules=RULES)
 
     def stored(self):
         return [tuple(r) for r in self.con.execute(
@@ -145,6 +148,36 @@ class MetricsCiTests(unittest.TestCase):
         weeks = metrics.report(self.con, at=NOW, rules=RULES)["weeks"]
         self.assertEqual(weeks[-1]["values"]["ci_per_ticket"]["n"], 2)
         self.assertEqual(weeks[-2]["values"]["ci_per_ticket"]["n"], 0)
+
+    def test_one_failing_repo_does_not_hold_up_the_others(self):
+        self.con.execute("INSERT INTO repos(name,github) VALUES('aaa','o/aaa')")
+        self.con.commit()
+        gh = FakeGitHub([run(1, "tp/a-1", "2026-11-17T00:00:00Z", 5)], fail=("o/aaa/", RuntimeError("404")))
+        with self.assertRaises(RuntimeError):
+            self.collect(gh)
+        self.assertEqual(len(self.stored()), 1)
+        status = core.meta_get(self.con, metrics_ci.STATUS)
+        self.assertEqual((status["ok"], status["failed"]), (True, {"aaa": "404"}))
+        period = metrics.report(self.con, at=NOW, rules=RULES)["period"]
+        self.assertEqual((period["ci"]["status"], period["ci"]["failed"]), ("ok", ["aaa"]))
+        # The failing repo waits INTERVAL before the next try.
+        gh.calls.clear()
+        self.collect(gh, NOW + 60)
+        self.assertFalse([c for c in gh.calls if "o/aaa/" in c])
+
+    def test_push_run_after_a_merge_joins_its_pr(self):
+        runs = [run(1, "main", "2026-11-17T00:00:00Z", 4, workflow="deploy", sha="m1", event="push"),
+                run(2, "staging", "2026-11-16T23:00:00Z", 2, sha="h1", prs=[(50, "main")])]
+        self.collect(FakeGitHub(runs, merges={"m1": [{"number": 7, "merge_commit_sha": "x"},
+                                                     {"number": 50, "merge_commit_sha": "m1", "base": {"ref": "main"}}]}))
+        self.assertEqual(self.stored(), [(1, 1, "deploy", 50, "main"), (2, 1, "test", 50, "main")])
+        values = metrics.report(self.con, at=NOW, rules=RULES)["period"]["values"]
+        self.assertEqual(values["cd_per_release"], {"value": 6.0, "n": 1})
+
+    def test_no_repos(self):
+        self.con.execute("DELETE FROM repos")
+        self.collect(FakeGitHub([]))
+        self.assertEqual(metrics.report(self.con, at=NOW, rules=RULES)["period"]["ci"]["status"], "no_repos")
 
     def test_stats(self):
         self.assertEqual(metrics_ci.stats([]), {"mean": None, "p50": None, "p75": None, "p99": None, "n": 0})
