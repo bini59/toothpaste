@@ -251,6 +251,43 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual([tuple(r) for r in shares], [("one", 40), ("two", 60)])
         self.assertIsNone(metrics_usage.DEV.search("which vite; npx vite build"))
 
+    def test_active_time_per_ticket_and_run_split_by_tool(self):
+        monday = metrics_usage.timestamp(MONDAY)
+        minute = 60
+        prod = monday + 1000 * minute
+        self.pr("a", metrics.iso(prod))
+        self.pr("b", metrics.iso(prod))
+        self.pr("late", metrics.iso(monday + 8 * 86400))  # next week: outside the last week's cohort
+        self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,tool)
+                                VALUES(?,?,?,?,?,?)""", [
+            ("a1", "work", "a", monday, monday + 10 * minute, "codex"),
+            ("a2", "work", "a", monday + 100 * minute, monday + 130 * minute, "claude"),
+            ("a3", "work", "a", prod + minute, prod + 50 * minute, "codex"),  # started after production
+            ("b1", "work", "b", monday + 5 * minute, monday + 25 * minute, "claude"),
+            ("pending", "work", "b", monday + 6 * minute, None, "claude"),
+            ("review.log", "review", None, monday + 200 * minute, monday + 212 * minute, "codex"),
+        ])
+        self.con.executemany("INSERT INTO metric_review_starts VALUES('review.log',?,?)",
+                             [(monday + 202 * minute, "a"), (monday + 205 * minute, "b"), (monday + 208 * minute, "a")])
+        week = metrics.report(self.con, at=monday + 6 * 86400)["weeks"][-1]["values"]
+        # a: 10 + 30 minutes of work; review share 200..205 and 208..212 (the run's setup goes to the first review)
+        self.assertEqual(week["work_minutes_ticket_mean"], {"value": 30.0, "n": 2})
+        self.assertEqual(week["work_minutes_ticket_p50"], {"value": 30.0, "n": 2})
+        self.assertEqual(week["work_minutes_ticket_p99"], {"value": 39.8, "n": 2})
+        self.assertEqual(week["work_minutes_ticket_mean_codex"], {"value": 40.0, "n": 1})
+        self.assertEqual(week["work_minutes_ticket_mean_claude"], {"value": 20.0, "n": 1})
+        self.assertEqual(week["work_minutes_run_p50"], {"value": 20.0, "n": 3})
+        self.assertEqual(week["work_minutes_run_p75"], {"value": 25.0, "n": 3})
+        self.assertEqual(week["work_minutes_run_mean_codex"], {"value": 10.0, "n": 1})
+        self.assertEqual(week["work_minutes_run_mean_claude"], {"value": 25.0, "n": 2})
+        self.assertEqual(week["review_minutes_ticket_mean"], {"value": 6.0, "n": 2})
+        self.assertEqual(week["review_minutes_ticket_mean_codex"], {"value": 9.0, "n": 1})
+        self.assertEqual(week["review_minutes_ticket_mean_claude"], {"value": 3.0, "n": 1})
+        self.assertEqual(week["review_minutes_run_mean"], {"value": 4.0, "n": 3})
+        self.assertEqual(week["review_minutes_run_mean_codex"], {"value": 4.0, "n": 3})
+        self.assertEqual(week["review_minutes_run_mean_claude"], {"value": None, "n": 0})
+        self.assertEqual(metrics._spread([5.0])["p99"], {"value": 5.0, "n": 1})
+
     def test_infer_review_window_if_one_start_is_missing(self):
         start = metrics_usage.timestamp(MONDAY)
         self.con.execute("INSERT INTO metric_review_starts VALUES('review.log',?,'one')", (start + 4,))

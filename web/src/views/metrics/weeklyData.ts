@@ -10,13 +10,20 @@ export type Report = {
   comparison: { before: Period; after: Period; complete: boolean } | null;
 };
 
-type Unit = "percent" | "tokens" | "hours" | "rounds" | "calls" | "count";
-export type Series = { key: string; label: string; unit: Unit; sample: string; color?: number };
+type Unit = "percent" | "tokens" | "hours" | "minutes" | "rounds" | "calls" | "count";
+// `spread` names an active-time metric reported as `<spread>_mean|p50|p75|p99`.
+export type Series = { key: string; label: string; unit: Unit; sample: string; color?: number; spread?: string };
 export type Chart = { title: string; series: Series[] };
 export const production: Series[] = [
   { key: "intervention_free", label: "무개입 프로덕션 도달률", unit: "percent", sample: "티켓" },
   { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰", unit: "tokens", sample: "티켓" },
+  { key: "work_minutes_ticket_mean", label: "티켓당 실질 작업 시간", unit: "minutes", sample: "티켓", spread: "work_minutes_ticket" },
+  { key: "review_minutes_ticket_mean", label: "티켓당 실질 리뷰 시간", unit: "minutes", sample: "티켓", spread: "review_minutes_ticket" },
 ];
+export const stats = [["mean", "평균"], ["p50", "p50"], ["p75", "p75"], ["p99", "p99"]] as const;
+function spreadSeries(key: string, sample: string): Series[] {
+  return stats.map(([stat, label], color) => ({ key: `${key}_${stat}`, label, unit: "minutes", sample, color }));
+}
 const targets = ["milestone", "staging", "main", "기타"];
 function durationSeries(key: string): Series[] {
   return targets.map((label, color) => ({
@@ -24,7 +31,10 @@ function durationSeries(key: string): Series[] {
   }));
 }
 export const charts: Chart[] = [
-  ...production.map((metric) => ({ title: metric.label, series: [metric] })),
+  ...production.map((metric) => ({ title: metric.label,
+    series: metric.spread ? spreadSeries(metric.spread, metric.sample) : [metric] })),
+  { title: "작업 실행 한 번 시간", series: spreadSeries("work_minutes_run", "작업 실행") },
+  { title: "리뷰 한 번 시간", series: spreadSeries("review_minutes_run", "리뷰") },
   { title: "첫 AI 리뷰 승인율", series: [{ key: "first_review_approval", label: "첫 AI 리뷰 승인율", unit: "percent", sample: "PR" }] },
   { title: "PR당 평균 수정 라운드", series: [{ key: "rework_rounds", label: "PR당 평균 수정 라운드", unit: "rounds", sample: "PR" }] },
   { title: "PR 생성 → 머지 중앙값", series: durationSeries("pr_to_merge") },
@@ -56,6 +66,7 @@ export function display(value: number | null, unit: Unit, axis = false) {
   const format = axis ? axisNumber : number;
   if (unit === "percent") return `${format.format(value * 100)}%`;
   if (unit === "hours") return `${format.format(value)}시간`;
+  if (unit === "minutes") return `${format.format(value)}분`;
   if (unit === "tokens") return (axis ? compact : integer).format(value);
   return format.format(value);
 }

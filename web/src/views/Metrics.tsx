@@ -6,7 +6,7 @@ import { ChatCompactions } from "./ChatCompactions";
 import { MetricChart } from "./metrics/MetricChart";
 import { MetricsDialog, MetricsStatus, MetricsTable } from "./metrics/MetricsTable";
 import { Method } from "./metrics/Method";
-import { charts, dateRange, day, display, integer, isPartial, markerDate, production, sample,
+import { charts, dateRange, day, display, integer, isPartial, markerDate, production, sample, stats,
   type Chart, type Marker, type Period, type Report, type Series } from "./metrics/weeklyData";
 
 const sections = [
@@ -18,7 +18,7 @@ const sections = [
 type Section = (typeof sections)[number]["key"];
 type Comparison = NonNullable<Report["comparison"]>;
 const comparisonRows = charts.flatMap((chart) => chart.series.map((series) => ({
-  series, label: series.unit === "hours" ? `${chart.title} · ${series.label}` : series.label,
+  series, label: series.unit === "hours" || series.unit === "minutes" ? `${chart.title} · ${series.label}` : series.label,
 })));
 
 export function Metrics({ sub }: { sub: string }) {
@@ -145,10 +145,13 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           <div className="grid shrink-0 gap-3 sm:grid-cols-2">
             {production.map((s, i) => (
               <Card key={s.key} className={cn("min-w-0 p-3 sm:block sm:p-4", overviewIndex !== i && "hidden")}>
-                <h2 className="text-sm font-semibold text-text-muted">{s.label}</h2>
+                <h2 className="text-sm font-semibold text-text-muted">{s.label}{s.spread && " · 평균"}</h2>
                 <p className="mt-1 text-2xl font-bold tabular-nums text-text-main">{display(report.period.values[s.key].value, s.unit)}
                   {s.unit === "tokens" && <span className="ml-1 text-xs font-medium text-text-muted">토큰</span>}
                 </p>
+                {s.spread && <p className="mt-1 text-xs tabular-nums text-text-main">
+                  {stats.slice(1).map(([stat, label]) => `${label} ${display(report.period.values[`${s.spread}_${stat}`].value, s.unit)}`).join(" · ")}
+                </p>}
                 <p className="mt-1 text-xs text-text-muted">{dateRange(report.period.start, report.period.end)}</p>
                 <p className="mt-1 text-xs text-text-muted">{sample(report.period, s)}
                   {s.unit === "tokens" && report.period.linked_runs > 0 && ` · 사용량 기록 ${report.period.token_runs}/${report.period.linked_runs}개`}
