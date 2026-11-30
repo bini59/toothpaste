@@ -136,28 +136,44 @@ def _records(con, rules):
         usage[row["ticket_gid"]].append((row["started_at"], row["tool"], row["tokens"]))
     agents = con.execute("SELECT * FROM metric_agent_runs WHERE finished_at>0").fetchall()
     # A ticket belongs to the tool of its first work run (mixed tickets count once). When that run's tool is
-    # unknown (unreadable log), the ticket stays out of every tool and only counts in the totals.
-    first_tool, work_starts = {}, defaultdict(list)
-    for row in con.execute("""SELECT ticket_gid,started_at,tool FROM metric_agent_runs
-                              WHERE kind='work' AND ticket_gid IS NOT NULL
-                              ORDER BY started_at IS NULL,started_at,rowid"""):
-        first_tool.setdefault(row["ticket_gid"], row["tool"])
-        if row["started_at"] is not None:
-            work_starts[row["ticket_gid"]].append((row["started_at"], row["tool"]))
-    # Run events take the tool of the run they belong to. conflict_rework is written right after relaunch()
-    # registers the conflict run; agent_exit/agent_timeout events left here have no linked run, so no tool.
-    stability = [(at, kind, message, gid, _launched_tool(work_starts.get(gid, ()), at) if kind == "conflict_rework"
+    # unknown (unreadable log) or the runs cannot be ordered, the ticket stays out of every tool (totals only).
+    work_runs = defaultdict(list)
+    for row in con.execute("""SELECT log,ticket_gid,started_at,tool FROM metric_agent_runs
+                              WHERE kind='work' AND ticket_gid IS NOT NULL"""):
+        tag, launched = _launch(row["log"])
+        work_runs[row["ticket_gid"]].append((tag, launched if launched is not None else row["started_at"], row["tool"]))
+    first_tool = {}
+    for gid, runs in work_runs.items():
+        if all(at is not None for _, at, _ in runs):
+            first_tool[gid] = min(runs, key=lambda run: run[1])[2]
+    # conflict_rework is written right after relaunch() starts the "<ticket>-conflict" run, so the event takes the
+    # tool of the one such run launched just before it; agent_exit/agent_timeout events left here have no linked
+    # run. Events whose run cannot be identified only count in the totals.
+    stability = [(at, kind, message, gid, _conflict_tool(work_runs.get(gid, ()), at) if kind == "conflict_rework"
                   else None) for at, kind, message, gid in stability]
     return prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool
 
 
 RELAUNCH_SLACK = 300
+RUN_LOG = re.compile(r"(.+)-(\d{8}-\d{6}-\d{6})\.log$")
 
 
-def _launched_tool(starts, at):
-    """Tool of the latest work run started shortly before an event that reports its launch."""
-    tools = [tool for started, tool in starts if at - RELAUNCH_SLACK <= started <= at + 60]
-    return tools[-1] if tools else None
+def _launch(log):
+    """(tag, launch time) from a runner log name ("<tag>-%Y%m%d-%H%M%S-%f.log", host local time), else (None, None)."""
+    match = RUN_LOG.fullmatch(str(log or "").rsplit("/", 1)[-1])
+    if not match:
+        return None, None
+    try:
+        return match[1], datetime.strptime(match[2], "%Y%m%d-%H%M%S-%f").timestamp()
+    except ValueError:
+        return None, None
+
+
+def _conflict_tool(runs, at):
+    """Tool of the single conflict run launched shortly before a conflict_rework event, else None."""
+    tools = [tool for tag, launched, tool in runs
+             if tag and tag.endswith("-conflict") and launched is not None and at - RELAUNCH_SLACK <= launched <= at + 1]
+    return tools[0] if len(tools) == 1 else None
 
 
 def _values(records, start, observed_end, tool=None):

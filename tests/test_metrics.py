@@ -3,6 +3,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -133,26 +134,44 @@ class MetricsTests(unittest.TestCase):
     def test_tool_split_uses_first_work_run_for_tickets_and_each_run_for_run_events(self):
         start = metrics_usage.timestamp(MONDAY)
         hour = 3600
-        # "unknown" started with an unreadable log and was retried with Codex; "mixed" started with Claude and
-        # had its conflict fixed by Codex; "orphan" is a Claude ticket with an exit event no run links to.
-        for gid in ("unknown", "mixed", "orphan"):
+
+        def log(tag, at):
+            return f"/logs/{tag}-{datetime.fromtimestamp(at):%Y%m%d-%H%M%S-%f}.log"
+
+        # "unknown" started with an unreadable log and was retried with Codex; "nostart" started with Claude but its
+        # metadata (start time, tool) is unreadable, and its log name has no launch time either, so the runs cannot be
+        # ordered; "late" has the same unreadable first run, but the log name still orders it before the Codex retry.
+        # "mixed" started with Codex and had its conflict fixed by Claude while a separate Codex run started 39s after
+        # the event; "two" has two conflict runs around one event; "orphan" is a Claude ticket with an exit event no
+        # run links to.
+        for gid in ("unknown", "nostart", "late", "mixed", "two", "orphan"):
             self.pr(gid, metrics.iso(start + 10 * hour))
+        event_at = start + 2 * hour + 5
         self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,has_ws_set,tool,
                                 tokens) VALUES(?,'work',?,?,?,1,?,?)""", [
             ("u1.log", "unknown", start, start + 1, None, None),
             ("u2.log", "unknown", start + hour, start + hour + 1, "codex", 500),
-            ("m1.log", "mixed", start, start + 1, "claude", 100),
-            ("m2.log", "mixed", start + 2 * hour, start + 2 * hour + 1, "codex", 300),
+            ("n1.log", "nostart", None, start + 1, None, None),
+            ("n2.log", "nostart", start + hour, start + hour + 1, "codex", 400),
+            (log("late", start), "late", None, start + 1, None, None),
+            (log("late-rework", start + hour), "late", start + hour, start + hour + 1, "codex", 400),
+            (log("mixed", start), "mixed", start, start + 1, "codex", 100),
+            (log("mixed-conflict", event_at - 1), "mixed", event_at - 1, event_at, "claude", 300),
+            (log("mixed-rework", event_at + 39), "mixed", event_at + 39, event_at + 40, "codex", 300),
+            (log("two", start), "two", start, start + 1, "claude", 100),
+            (log("two-conflict", event_at - 100), "two", event_at - 100, event_at - 99, "codex", 100),
+            (log("two-conflict", event_at - 1), "two", event_at - 1, event_at, "claude", 100),
             ("o1.log", "orphan", start, start + 1, "claude", 50),
         ])
-        self.event("mixed", "conflict_rework", metrics.iso(start + 2 * hour + 5))
+        self.event("mixed", "conflict_rework", metrics.iso(event_at))
+        self.event("two", "conflict_rework", metrics.iso(event_at))
         self.event("orphan", "agent_exit", metrics.iso(start + 3 * hour))
         values = metrics.report(self.con, at=start + 86400)["period"]["values"]
         for key, value, n in (
-            ("intervention_free", 1, 3), ("intervention_free_claude", 1, 2), ("intervention_free_codex", None, 0),
-            ("tokens_per_ticket_claude", 225, 2), ("tokens_per_ticket_codex", None, 0),
-            ("conflict_rework", 1, 1), ("conflict_rework_codex", 1, 1), ("conflict_rework_claude", 0, 0),
-            ("missing_ws_set", 1, 5), ("missing_ws_set_claude", 0, 2), ("missing_ws_set_codex", 0, 2),
+            ("intervention_free", 1, 6), ("intervention_free_claude", 1, 2), ("intervention_free_codex", 1, 1),
+            ("tokens_per_ticket_claude", 175, 2), ("tokens_per_ticket_codex", 700, 1),
+            ("conflict_rework", 2, 2), ("conflict_rework_claude", 1, 1), ("conflict_rework_codex", 0, 0),
+            ("missing_ws_set", 1, 13), ("missing_ws_set_claude", 0, 4), ("missing_ws_set_codex", 0, 6),
         ):
             self.assertEqual(values[key], {"value": value, "n": n}, key)
 

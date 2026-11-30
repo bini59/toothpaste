@@ -322,7 +322,15 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
         { label: "상세", className: "w-16 px-1 sm:w-20 sm:px-2" },
       ]} renderRow={(row) => (
         <>
-          <th scope="row" className="px-2 font-medium sm:px-3"><span className="block truncate" title={row.label}>{row.label}</span></th>
+          <th scope="row" className="px-2 font-medium sm:px-3">
+            {row.series.length === 1 ? <span className="block truncate" title={row.label}>{row.label}</span>
+              : <span className="flex min-w-0 items-center gap-1">
+                <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-4 sm:text-sm sm:leading-5" title={row.label}>{row.label}</span>
+                <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">
+                  {row.series.map((series) => <span key={series.key} className="block">{series.label}</span>)}
+                </span>
+              </span>}
+          </th>
           {periods.map(({ label, period }) => <td key={label} className="px-1 sm:px-2">
             {row.series.length === 1 ? <PeriodValue period={period} series={row.series[0]} />
               : row.series.map((series) => <ToolValue key={series.key} period={period} series={series} />)}
@@ -347,16 +355,15 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
   );
 }
 
-/** One tool's value in a comparison table cell: the tool name stays visible and the value shortens instead. */
+/** One tool's value in a comparison table cell, on the line of its tool name in the row header (the values keep
+ * the whole cell width, so both tools stay readable side by side on a phone). */
 function ToolValue({ period, series }: { period: Period; series: Series }) {
   const { value, n } = period.values[series.key];
   const low = series.unit !== "count" && n < 10;
   return (
-    <p className="flex min-w-0 items-baseline gap-1 text-xs" title={`${series.label} ${sample(period, series)}`}>
-      <span className="shrink-0 text-text-muted">{series.label}</span>
-      <span className={cn("min-w-0 truncate tabular-nums", low ? "text-text-muted" : "font-semibold text-text-main")}>
-        {display(value, series.unit, series.unit === "tokens")}
-      </span>
+    <p className={cn("text-xs leading-4 whitespace-nowrap tabular-nums", low ? "text-text-muted" : "font-semibold text-text-main")}
+      title={`${series.label} ${sample(period, series)}`}>
+      <span className="sr-only">{series.label} </span>{display(value, series.unit, series.unit === "tokens")}
     </p>
   );
 }
