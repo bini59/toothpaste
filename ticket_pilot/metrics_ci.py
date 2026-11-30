@@ -81,7 +81,10 @@ class _Pass:
         self.pulls, self.merges = state.setdefault("pulls", {}), state.setdefault("merges", {})
         self.answered = 0           # GitHub calls that returned in this tick
 
-    def api(self, path):
+    def api(self, path, gone=None):
+        """One GitHub call within the budget. With `gone` (HTTP statuses), a missing resource (a run deleted since
+        the list was read, a commit no longer in the repo) returns None instead of raising, so one deleted run does
+        not stop the repo's pass on every tick."""
         left = self.deadline - time.monotonic()
         if self.calls <= 0 or left < 1:
             raise _Budget()
@@ -93,6 +96,10 @@ class _Pass:
             if timeout < CALL_TIMEOUT:  # cut short by the tick's time limit: not a failure, go on next tick
                 raise _Budget() from None
             raise
+        except RuntimeError as e:
+            if not gone or not any(f"(HTTP {code})" in str(e) for code in gone):
+                raise
+            data = None
         self.answered += 1
         return data
 
@@ -121,7 +128,7 @@ class _Pass:
             if branch not in self.cd_branches:
                 return None, None
             if sha not in self.merges:
-                found = self.api(f"repos/{self.github}/commits/{sha}/pulls?per_page=100")
+                found = self.api(f"repos/{self.github}/commits/{sha}/pulls?per_page=100", gone=(404, 410, 422))
                 self.merges[sha] = [_slim_pr(pr) for pr in found if isinstance(pr, dict)] if isinstance(found, list) else []
             for pr in self.merges[sha]:
                 if pr.get("merge_commit_sha") == sha and (pr.get("base") or {}).get("ref") == branch:
@@ -150,10 +157,14 @@ class _Pass:
         if not isinstance(run_id, int) or not isinstance(attempt, int) or self.stored(run_id, attempt):
             return
         number, base = self.pull(run, ticket_branches)
-        # Earlier attempts of a re-run are no longer in the list; fetch the ones not stored yet.
+        # Earlier attempts of a re-run are no longer in the list; fetch the ones not stored yet. An attempt GitHub no
+        # longer has means the run was deleted after the list was read (attempts are only deleted with their run):
+        # leave the whole run out and go on with the next one.
         for earlier in range(1, attempt):
             if not self.stored(run_id, earlier):
-                old = self.api(f"repos/{self.github}/actions/runs/{run_id}/attempts/{earlier}")
+                old = self.api(f"repos/{self.github}/actions/runs/{run_id}/attempts/{earlier}", gone=(404, 410))
+                if old is None:
+                    return
                 if isinstance(old, dict) and old.get("status") == "completed":
                     self._insert({**old, "id": run_id, "run_attempt": earlier}, number, base)
         self._insert(run, number, base)

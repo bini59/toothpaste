@@ -50,6 +50,8 @@ class FakeGitHub:
             return self.pulls.get(path.rsplit("%3A", 1)[1], [])
         if "/attempts/" in path:
             run_id, n = path.split("/actions/runs/")[1].split("/attempts/")
+            if (int(run_id), int(n)) not in self.attempts:
+                raise RuntimeError("gh api -X GET... failed (1): gh: Not Found (HTTP 404)")
             return self.attempts[int(run_id), int(n)]
         raise AssertionError(path)
 
@@ -269,6 +271,38 @@ class MetricsCiTests(unittest.TestCase):
         self.assertEqual(gh.calls, ["repos/o/tp/actions/runs/1/attempts/1"])
         self.assertEqual(self.stored(), [(1, 1, "test", 7, "staging"), (1, 2, "test", 7, "staging")])
         self.assertNotIn("page", core.meta_get(self.con, metrics_ci.STATE + "tp"))
+
+    def test_deleted_run_is_skipped_and_the_pass_goes_on(self):
+        # The run list was read while run 1 existed; run 1 is deleted before its earlier attempt is fetched.
+        deleted = run(1, "tp/a-1", "2026-11-17T01:00:00Z", 5, attempt=2, created="2026-11-17T00:00:00Z")
+        gh = FakeGitHub([deleted, run(2, "tp/a-2", "2026-11-17T00:00:00Z", 4)])
+        self.collect(gh)
+        self.assertEqual(self.stored(), [(2, 1, "test", None, None)])
+        self.assertEqual(core.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
+        state = core.meta_get(self.con, metrics_ci.STATE + "tp")
+        self.assertNotIn("page", state)
+        self.assertNotIn("failed_at", state)
+        # Next pass: the run list no longer has run 1, and nothing calls its attempts again.
+        gh.runs = [run(2, "tp/a-2", "2026-11-17T00:00:00Z", 4), run(3, "tp/a-1", "2026-11-19T00:00:00Z", 6)]
+        gh.calls.clear()
+        self.collect(gh, NOW + metrics_ci.INTERVAL + 1)
+        self.assertEqual([r[0] for r in self.stored()], [2, 3])
+        self.assertFalse([c for c in gh.calls if "/attempts/" in c])
+
+    def test_missing_merge_commit_is_a_run_without_release_pr(self):
+        push = run(1, "main", "2026-11-17T00:00:00Z", 5, event="push", sha="gone")
+        gh = FakeGitHub([push, run(2, "tp/a-1", "2026-11-17T00:00:00Z", 4)],
+                        fail=("/commits/", RuntimeError("gh api -X GET... failed (1): gh: No commit found (HTTP 422)")))
+        self.collect(gh)
+        self.assertEqual(self.stored(), [(1, 1, "test", None, None), (2, 1, "test", None, None)])
+        self.assertEqual(core.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
+
+    def test_other_api_errors_still_fail_the_repo(self):
+        gh = FakeGitHub([run(1, "tp/a-1", "2026-11-17T01:00:00Z", 5, attempt=2, created="2026-11-17T00:00:00Z")],
+                        fail=("/attempts/", RuntimeError("gh: Server Error (HTTP 502)")))
+        with self.assertRaises(RuntimeError):
+            self.collect(gh)
+        self.assertIn("failed_at", core.meta_get(self.con, metrics_ci.STATE + "tp"))
 
     def test_failed_repo_stays_marked_until_github_answers(self):
         self.con.execute("INSERT INTO repos(name,github) VALUES('aaa','o/aaa')")
