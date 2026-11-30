@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -286,7 +287,15 @@ class MetricsTests(unittest.TestCase):
             with patch.object(metrics_usage.codex, "can_decode_zst", return_value=True):
                 metrics_usage._reread_codex(self.con, 0)  # out of time: nothing read, resumes on a later tick
                 self.assertIsNone(core.meta_get(self.con, metrics_usage.REREAD))
-                metrics_usage.collect(self.con)
+
+            def slow_check():
+                time.sleep(0.3)
+                return True
+
+            with patch.object(metrics_usage.codex, "can_decode_zst", side_effect=slow_check):
+                # a decoder check slower than the time left does not use it up: the runs are still read
+                metrics_usage._reread_codex(self.con, time.monotonic() + 0.2)
+            with patch.object(metrics_usage.codex, "can_decode_zst", return_value=True):
                 self.assertTrue(core.meta_get(self.con, metrics_usage.REREAD))
                 self.assertIsNone(core.meta_get(self.con, f"{metrics_usage.REREAD}_after"))
                 # only the run read now changes; the others keep their finish time and counts

@@ -253,8 +253,14 @@ def _reread_codex(con, deadline):
     The pass waits until this host can decode .zst, so installing or repairing zstd later still recovers the old runs:
     it stops without moving its cursor when the decoder fails mid-pass, and collect() reopens it for runs that
     finished while the decoder did not work."""
-    if meta_get(con, REREAD) or not codex.can_decode_zst():
+    if meta_get(con, REREAD) or time.monotonic() >= deadline:
         return
+    # The decoder check may take a few seconds (a slow host). It does not use up the pass's time, or a check as slow as
+    # the tick budget would leave no time to read a single run on any tick.
+    checked = time.monotonic()
+    if not codex.can_decode_zst():
+        return
+    deadline += time.monotonic() - checked
     after = meta_get(con, f"{REREAD}_after", "")
     rows = con.execute("""SELECT * FROM metric_agent_runs WHERE tool='codex' AND tokens IS NULL AND finished_at>0
                           AND log>? ORDER BY log""", (after,)).fetchall()

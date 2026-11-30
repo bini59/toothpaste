@@ -37,13 +37,17 @@ class DecoderUnavailable(OSError):
 _PROBE = b"\x28\xb5\x2f\xfd\xa0\x03\x00\x00\x00\x19\x00\x00tp\n"
 
 
+# A working zstd decodes the probe in milliseconds. Keep the wait well under the metrics tick budget (8s).
+PROBE_TIMEOUT = 3
+
+
 def can_decode_zst() -> bool:
     """Whether a .jsonl.zst rollout can be read here: compression.zstd, or a zstd CLI that really decodes a probe
     frame. Finding the file is not enough: a zstd whose interpreter or libraries are missing cannot run."""
     if _zstd is not None:
         return True
     try:
-        done = subprocess.run(["zstd", "-dcq"], input=_PROBE, capture_output=True, timeout=10)
+        done = subprocess.run(["zstd", "-dcq"], input=_PROBE, capture_output=True, timeout=PROBE_TIMEOUT)
     except (OSError, subprocess.SubprocessError):
         return False
     return done.returncode == 0 and done.stdout == b"tp\n"
