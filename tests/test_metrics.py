@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -77,12 +78,17 @@ class MetricsTests(unittest.TestCase):
         exit_event = self.event("main", "agent_exit", MONDAY)
         self.event("main2", "agent_timeout", MONDAY)
         self.con.execute("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,has_ws_set,exit_event,
-                            tool,tokens,tool_calls,help_calls,dev_calls,wait_calls)
-                            VALUES('work.log','work','main',?,?,0,?,'claude',130,4,1,2,0),
-                                  ('after.log','work','main',?,?,1,NULL,'codex',900,8,0,1,1)""",
+                            tool,tokens,tool_calls,help_calls,dev_calls,wait_calls,
+                            input_tokens,cache_read_tokens,cache_write_tokens,output_tokens)
+                            VALUES('work.log','work','main',?,?,0,?,'claude',3130,4,1,2,0,5,3000,100,25),
+                                  ('after.log','work','main',?,?,1,NULL,'codex',900,8,0,1,1,800,0,0,100)""",
                          (mark, mark + 1, exit_event, mark + day, mark + day))
+        # Measured before the token split and the session file is gone: only the total, left out of the token metrics
+        self.con.execute("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,tool,tokens)
+                            VALUES('legacy.log','work','main',?,'claude',99999)""", (mark,))
         self.con.execute("INSERT INTO metric_agent_runs(log,kind,tool) VALUES('review.log','review','codex')")
-        self.con.execute("INSERT INTO metric_review_tokens VALUES('review.log','main',?,70)", (mark,))
+        self.con.execute("INSERT INTO metric_review_tokens VALUES('review.log','main',?,570)", (mark,))
+        self.con.execute("INSERT INTO metric_review_token_split VALUES('review.log','main',50,500,0,20)")
         rules = {"repo": {"staging": {"branch": "preprod"}}}
         report = metrics.report(self.con, mark_id=1, at=mark + 20 * day, rules=rules)
         before, after = report["comparison"]["before"], report["comparison"]["after"]
@@ -98,14 +104,16 @@ class MetricsTests(unittest.TestCase):
             ("merge_to_prod_staging", 12, 1), ("merge_to_prod_main", 4, 2),
             ("tools_per_run", 6, 2), ("help_calls", 1, 2), ("dev_calls", 3, 2), ("wait_calls", 1, 2),
             ("errors", 2, 3), ("missing_ws_set", 2, 2), ("conflict_rework", 1, 1),
-            ("tokens_per_ticket", 200, 1),
+            ("tokens_per_ticket", 200, 1), ("cache_read_per_ticket", 3500, 1),
         ):
             self.assertEqual(values[key], {"value": value, "n": n}, key)
         self.assertEqual(after["token_sources"], ["claude", "codex"])
+        self.assertEqual((after["token_runs"], after["linked_runs"]), (2, 3))
         # "main" started with Claude, so its ticket and PR metrics are Claude's; each run keeps its own tool.
         for key, value, n in (
             ("intervention_free_claude", 1, 1), ("intervention_free_codex", None, 0),
             ("tokens_per_ticket_claude", 200, 1), ("tokens_per_ticket_codex", None, 0),
+            ("cache_read_per_ticket_claude", 3500, 1), ("cache_read_per_ticket_codex", None, 0),
             ("first_review_approval_claude", 1, 1), ("first_review_approval_codex", None, 0),
             ("pr_to_merge_main_claude", 14, 1), ("pr_to_merge_main_codex", None, 0),
             ("tools_per_run_claude", 4, 1), ("tools_per_run_codex", 8, 1),
@@ -113,7 +121,7 @@ class MetricsTests(unittest.TestCase):
             ("missing_ws_set_claude", 1, 1), ("missing_ws_set_codex", 0, 1),
         ):
             self.assertEqual(values[key], {"value": value, "n": n}, key)
-        self.assertEqual(after["tools"]["claude"], {"token_sources": ["claude", "codex"], "token_runs": 2, "linked_runs": 2,
+        self.assertEqual(after["tools"]["claude"], {"token_sources": ["claude", "codex"], "token_runs": 2, "linked_runs": 3,
                                                     "execution_count": 1, "work_execution_count": 1})
         self.assertEqual(after["tools"]["codex"]["execution_count"], 1)
         first_week = next(week for week in report["weeks"] if week["start"] == metrics.iso(mark))
@@ -137,8 +145,10 @@ class MetricsTests(unittest.TestCase):
         # conflict fixed by Claude; "orphan" is a Claude ticket with an exit event no run links to.
         for gid in ("unknown", "nostart", "mixed", "orphan"):
             self.pr(gid, metrics.iso(start + 10 * hour))
+        # Token metrics read the split columns (TOOTHPASTE-123): all of `tokens` is input here, so the values stay.
         self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,has_ws_set,tool,
-                                tokens) VALUES(?,'work',?,?,?,?,?,?)""", [
+                                tokens,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens)
+                                VALUES(?,'work',?,?,?,?,?,?7,?7,0,0,0)""", [
             ("u1.log", "unknown", start, start + 1, 1, None, None),
             ("u2.log", "unknown", start + hour, start + hour + 1, 1, "codex", 500),
             ("n1.log", "nostart", None, start + 1, 1, "claude", 400),
@@ -281,23 +291,167 @@ class MetricsTests(unittest.TestCase):
             self.con.executemany("INSERT INTO metric_review_starts VALUES(?,?,?)", [
                 (str(review), start + 2, "one"), (str(review), start + 20, "two"),
             ])
+            split = "input_tokens,cache_read_tokens,cache_write_tokens,output_tokens"
+            expected_rows = [
+                (str(work), start + 60, "claude", 158, 3, 1, 1, 2, 30, 60, 51, 17),
+                (str(review), start + 60, "codex", 100, 1, 1, 1, 1, 59, 21, 0, 20),
+            ]
+            expected_shares = [("one", 40, 13, 21, 0, 6), ("two", 60, 46, 0, 0, 14)]
+
+            def stored():
+                rows = self.con.execute(f"""SELECT log,finished_at,tool,tokens,tool_calls,help_calls,dev_calls,wait_calls,
+                                            {split} FROM metric_agent_runs ORDER BY kind DESC""").fetchall()
+                shares = self.con.execute(f"""SELECT r.ticket_gid,r.tokens,{split} FROM metric_review_tokens r
+                                              LEFT JOIN metric_review_token_split USING (log,ticket_gid)
+                                              ORDER BY r.ticket_gid""").fetchall()
+                return [tuple(r) for r in rows], [tuple(r) for r in shares]
+
+            def backfill():
+                # Rows measured before the split columns existed: totals only
+                self.con.execute(f"UPDATE metric_agent_runs SET ({split})=(NULL,NULL,NULL,NULL)")
+                self.con.execute("DELETE FROM metric_review_token_split")
+                self.con.execute("UPDATE metric_agent_runs SET split_unreadable=NULL")
+
             with patch.object(metrics_usage.runner, "LOGS", logs):
                 self.assertEqual(metrics_usage.collect(self.con), 2)
+                self.assertEqual(stored(), (expected_rows, expected_shares))
+                backfill()
+                self.assertEqual(metrics_usage.collect(self.con), 2)
+                self.assertEqual(stored(), (expected_rows, expected_shares))
+                # A share whose re-read total differs from the earlier one (another window) keeps it, without a split
+                backfill()
+                self.con.execute("UPDATE metric_review_tokens SET tokens=41 WHERE ticket_gid='one'")
+                self.assertEqual(metrics_usage.collect(self.con), 2)
+                self.assertEqual(stored(), (expected_rows, [("one", 41, None, None, None, None), expected_shares[1]]))
+                self.con.execute("UPDATE metric_review_tokens SET tokens=40 WHERE ticket_gid='one'")
                 self.assertEqual(metrics_usage.measure(
                     work, metrics_usage._meta(work), start, start + 60, (start, start + 20), ("one", "two"),
-                ), ("claude", 158, 3, [1, 1, 2], {"one": 104, "two": 54}))
+                ), ("claude", (30, 60, 51, 17), 3, [1, 1, 2], {"one": (17, 43, 32, 12), "two": (13, 17, 19, 5)}))
                 claude.unlink()
-                self.assertEqual(metrics_usage.measure(work, metrics_usage._meta(work), start, start + 60)[1:3], (155, 3))
+                self.assertEqual(metrics_usage.measure(work, metrics_usage._meta(work), start, start + 60)[1:3],
+                                 ((30, 60, 51, 14), 3))
                 codex.unlink()
+                Path(f"{review}.json").unlink()
+                Path(f"{review}.exit").unlink()
                 self.assertEqual(metrics_usage.collect(self.con), 0)
-            rows = self.con.execute("""SELECT log,tool,tokens,tool_calls,help_calls,dev_calls,wait_calls
-                                       FROM metric_agent_runs ORDER BY kind DESC""").fetchall()
-            self.assertEqual([tuple(r) for r in rows], [
-                (str(work), "claude", 158, 3, 1, 1, 2), (str(review), "codex", 100, 1, 1, 1, 1),
-            ])
-            shares = self.con.execute("SELECT ticket_gid,tokens FROM metric_review_tokens ORDER BY ticket_gid").fetchall()
-            self.assertEqual([tuple(r) for r in shares], [("one", 40), ("two", 60)])
+                # The parent transcript gone (only the subagent's left, 155 of 158) and the review's session and
+                # runner files gone: the re-read keeps the earlier totals without a split, once
+                backfill()
+                self.assertEqual(metrics_usage.collect(self.con), 2)
+                self.assertEqual(metrics_usage.collect(self.con), 0)
+            rows, shares = stored()
+            self.assertEqual(rows, [(str(work), start + 60, "claude", 158, 3, 1, 1, 2, None, None, None, None),
+                                    (str(review), start + 60, "codex", 100, 1, 1, 1, 1, None, None, None, None)])
+            self.assertEqual(shares, [("one", 40, None, None, None, None), ("two", 60, None, None, None, None)])
+            self.assertEqual([r[0] for r in self.con.execute("SELECT split_unreadable FROM metric_agent_runs")], [1, 1])
         self.assertIsNone(metrics_usage.DEV.search("which vite; npx vite build"))
+
+    def test_migration_adds_the_token_split_without_touching_measured_runs(self):
+        columns = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
+        for column in columns + ("split_unreadable",):
+            self.con.execute(f"ALTER TABLE metric_agent_runs DROP COLUMN {column}")
+        self.con.execute("INSERT INTO metric_agent_runs(log,kind,started_at,finished_at,tokens) VALUES('a','work',4,5,100)")
+        core._migrate(self.con)
+        row = self.con.execute("SELECT * FROM metric_agent_runs").fetchone()
+        self.assertEqual((row["finished_at"], row["tokens"], row["input_tokens"], row["split_unreadable"]), (5, 100, None, None))
+        # Rollback: the code from before the split still writes both tables the way it did
+        self.con.execute("INSERT OR REPLACE INTO metric_review_tokens VALUES(?,?,?,?)", ("a", "one", 4, 100))
+        self.con.execute("""UPDATE metric_agent_runs SET started_at=?,finished_at=?,tool=?,tokens=?,tool_calls=?,
+                            help_calls=?,dev_calls=?,wait_calls=? WHERE log=?""", (4, 5, "codex", 100, 1, 0, 0, 0, "a"))
+        # A stale split (a sum other than the share's total) is not used
+        self.con.execute("INSERT INTO metric_review_token_split VALUES('a','one',1,1,1,1)")
+        self.assertEqual(metrics._records(self.con, {})[6]["one"], [(4, "codex", None, None)])
+        self.con.execute("UPDATE metric_review_token_split SET input_tokens=97")
+        self.assertEqual(metrics._records(self.con, {})[6]["one"], [(4, "codex", 99, 1)])
+
+    def test_codex_runs_without_tokens_are_read_again_and_kept_when_unreadable(self):
+        session = "b1234567-1234-abcd-1234-a123456789ab"
+        start = metrics_usage.timestamp("2020-01-06T12:00:00Z")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            codex_home = root / "codex"
+            folder = codex_home / "sessions/2020/01/06"
+            folder.mkdir(parents=True)
+            (folder / f"rollout-2020-01-06T12-00-00-{session}.jsonl").write_text(json.dumps(
+                {"type": "event_msg", "timestamp": metrics.iso(start + 5), "payload": {"type": "token_count", "info": {
+                    "total_token_usage": {"input_tokens": 30, "cached_input_tokens": 10, "output_tokens": 4}}}}) + "\n")
+            rows = {"found": ("codex", True, session), "no-start": ("codex", False, session),
+                    "no-rollout": ("codex", True, "c1234567-1234-abcd-1234-a123456789ab"),
+                    "claude": ("claude", True, session)}
+            for name, (tool, started, sid) in rows.items():
+                log = root / f"{name}.log"
+                Path(f"{log}.json").write_text(json.dumps({
+                    "agent": tool, "cwd": str(root), "session": sid, "transcript_home": str(codex_home),
+                    **({"started": start} if started else {})}))
+                self.con.execute("""INSERT INTO metric_agent_runs(log,kind,started_at,finished_at,tool,tool_calls)
+                                    VALUES(?,'work',?,?,?,2)""", (str(log), start, start + 60, tool))
+            core.meta_set(self.con, "metrics_history_discovered", True)
+
+            def table():
+                return {Path(r[0]).stem: tuple(r)[1:] for r in self.con.execute(
+                    "SELECT log,finished_at,tokens,tool_calls FROM metric_agent_runs")}
+
+            before = table()
+            with patch.object(metrics_usage.codex, "can_decode_zst", return_value=False):
+                metrics_usage.collect(self.con)  # no decoder yet: wait, do not mark the pass done
+            self.assertEqual(table(), before)
+            self.assertIsNone(core.meta_get(self.con, metrics_usage.REREAD))
+            with patch.object(metrics_usage.codex, "can_decode_zst", return_value=True):
+                metrics_usage._reread_codex(self.con, 0)  # out of time: nothing read, resumes on a later tick
+                self.assertIsNone(core.meta_get(self.con, metrics_usage.REREAD))
+
+            def slow_check():
+                time.sleep(0.3)
+                return True
+
+            with patch.object(metrics_usage.codex, "can_decode_zst", side_effect=slow_check):
+                # a decoder check slower than the time left does not use it up: the runs are still read
+                metrics_usage._reread_codex(self.con, time.monotonic() + 0.2)
+            with patch.object(metrics_usage.codex, "can_decode_zst", return_value=True):
+                self.assertTrue(core.meta_get(self.con, metrics_usage.REREAD))
+                self.assertIsNone(core.meta_get(self.con, f"{metrics_usage.REREAD}_after"))
+                # only the run read now changes; the others keep their finish time and counts
+                self.assertEqual(table(), {**before, "found": (start + 60, 34, 0)})
+                with patch.object(metrics_usage, "measure", side_effect=AssertionError):
+                    metrics_usage.collect(self.con)  # once per DB
+
+    def test_backfill_reads_plain_codex_sessions_while_the_decoder_is_down(self):
+        start = metrics_usage.timestamp("2020-01-06T12:00:00Z")
+        usage = {"input_tokens": 1300, "cached_input_tokens": 1100, "output_tokens": 50}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            codex_home = root / "codex"
+            folder = codex_home / "sessions/2020/01/06"
+            folder.mkdir(parents=True)
+            sessions = {"newer-zst": ("a1234567-1234-abcd-1234-a123456789ab", ".jsonl.zst", 120),
+                        "older-plain": ("b1234567-1234-abcd-1234-a123456789ab", ".jsonl", 0)}
+            for name, (sid, ext, offset) in sessions.items():
+                line = json.dumps({"type": "event_msg", "timestamp": metrics.iso(start + offset + 5), "payload": {
+                    "type": "token_count", "info": {"total_token_usage": usage}}}) + "\n"
+                # the .zst holds bytes no decoder can read, like a host without a working zstd
+                (folder / f"rollout-2020-01-06T12-00-00-{sid}{ext}").write_bytes(
+                    b"not zstd" if ext.endswith(".zst") else line.encode())
+                log = root / f"{name}.log"
+                Path(f"{log}.json").write_text(json.dumps({
+                    "agent": "codex", "cwd": str(root), "session": sid, "transcript_home": str(codex_home),
+                    "started": start + offset}))
+                self.con.execute("""INSERT INTO metric_agent_runs(log,kind,started_at,finished_at,tool,tokens,tool_calls)
+                                    VALUES(?,'work',?,?,'codex',1350,0)""", (str(log), start + offset, start + offset + 60))
+            core.meta_set(self.con, "metrics_history_discovered", True)
+            core.meta_set(self.con, metrics_usage.REREAD, 1)
+
+            def table():
+                return {Path(r[0]).stem: tuple(r)[1:] for r in self.con.execute(
+                    """SELECT log,tokens,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,split_unreadable
+                       FROM metric_agent_runs""")}
+
+            with patch.object(metrics_usage.codex, "_zstd", None), \
+                    patch.object(metrics_usage.codex, "can_decode_zst", return_value=False):
+                for _ in range(2):
+                    metrics_usage.collect(self.con)
+                    # the compressed run waits for a decoder; the plain one behind it is filled
+                    self.assertEqual(table(), {"newer-zst": (1350, None, None, None, None, None),
+                                               "older-plain": (1350, 200, 1100, 0, 50, None)})
 
     def test_infer_review_window_if_one_start_is_missing(self):
         start = metrics_usage.timestamp(MONDAY)
