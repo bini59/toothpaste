@@ -7,10 +7,17 @@ assert.deepEqual(chartsFor("codex")[0].series.map((s) => s.key), ["intervention_
 assert.deepEqual(chartsFor("claude")[4].series.map((s) => s.key),
   ["pr_to_merge_milestone_claude", "pr_to_merge_staging_claude", "pr_to_merge_main_claude", "pr_to_merge_other_claude"]);
 
-// The comparison gives every chart exactly a Codex and a Claude line, splitting multi-line charts.
+// The comparison gives every chart exactly a Codex and a Claude line, splitting multi-line charts; event metrics
+// without per-tool values keep their total alone.
 const compare = chartsFor("compare");
 assert.equal(compare.length, charts.reduce((n, chart) => n + chart.series.length, 0));
-for (const chart of compare) assert.deepEqual(chart.series.map((s) => s.label), ["Codex", "Claude"]);
+for (const chart of compare) {
+  if (["errors", "conflict_rework"].includes(chart.series[0].key)) {
+    assert.deepEqual(chart.series.map((s) => [s.key, s.label]), [[chart.series[0].key, chart.series[0].label]]);
+    assert.match(chart.series[0].label, /\(전체만\)$/);
+  } else assert.deepEqual(chart.series.map((s) => s.label), ["Codex", "Claude"]);
+}
+assert.deepEqual(chartsFor("codex").at(-1).series.map((s) => s.key), ["errors", "missing_ws_set_codex", "conflict_rework"]);
 assert.equal(compare[4].title, "PR 생성 → 머지 중앙값 · milestone");
 assert.deepEqual(compare[4].series.map((s) => s.key), ["pr_to_merge_milestone_codex", "pr_to_merge_milestone_claude"]);
 

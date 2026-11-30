@@ -15,7 +15,10 @@ export type Report = {
 
 type Unit = "percent" | "tokens" | "hours" | "rounds" | "calls" | "count";
 // `metric` is the report key without the tool suffix; `key` is the value to read (`<metric>_<tool>` for one tool).
-export type Series = { key: string; metric?: string; tool?: AgentTool; label: string; unit: Unit; sample: string };
+// `totalOnly` metrics come from events not tied to a run, so the report has no per-tool values for them.
+export type Series = {
+  key: string; metric?: string; tool?: AgentTool; label: string; unit: Unit; sample: string; totalOnly?: boolean;
+};
 export type Chart = { title: string; series: Series[] };
 export const production: Series[] = [
   { key: "intervention_free", label: "무개입 프로덕션 도달률", unit: "percent", sample: "티켓" },
@@ -40,9 +43,9 @@ export const charts: Chart[] = [
     { key: "wait_calls", label: "대기 루프", unit: "count", sample: "실행" },
   ] },
   { title: "안정성", series: [
-    { key: "errors", label: "고유 오류", unit: "count", sample: "오류 이벤트" },
+    { key: "errors", label: "고유 오류", unit: "count", sample: "오류 이벤트", totalOnly: true },
     { key: "missing_ws_set", label: "ws-set 없이 종료 (확인된 건수)", unit: "count", sample: "" },
-    { key: "conflict_rework", label: "충돌 수정 실행", unit: "count", sample: "" },
+    { key: "conflict_rework", label: "충돌 수정 실행", unit: "count", sample: "", totalOnly: true },
   ] },
 ];
 
@@ -56,14 +59,17 @@ function scoped(series: Series, tool: AgentTool, label = series.label): Series {
   return { ...series, key: `${series.key}_${tool}`, metric: series.key, tool, label };
 }
 
-/** The series to show for one metric: itself, one tool's values, or Codex and Claude side by side. */
+/** The series to show for one metric: itself, one tool's values, or Codex and Claude side by side.
+ * Metrics without per-tool values keep their total, marked as such, in every view. */
 export function seriesFor(series: Series, view: View): Series[] {
   if (view === "all") return [series];
+  if (series.totalOnly) return [{ ...series, label: `${series.label} (전체만)` }];
   if (view !== "compare") return [scoped(series, view)];
   return agentTools.map(({ tool, label }) => scoped(series, tool, label));
 }
 
-/** Charts for a view. The comparison splits multi-line charts so every chart has one Codex and one Claude line. */
+/** Charts for a view. The comparison splits multi-line charts so every chart has one Codex and one Claude line
+ * (or the total alone for a metric without per-tool values). */
 export function chartsFor(view: View): Chart[] {
   if (view !== "compare") return charts.map((chart) => ({ ...chart, series: chart.series.flatMap((s) => seriesFor(s, view)) }));
   return charts.flatMap((chart) => chart.series.map((s) => ({
@@ -74,7 +80,8 @@ export function chartsFor(view: View): Chart[] {
 /** Rows of the marker comparison table, one per metric; in the comparison view a row holds the Codex and Claude series. */
 export function comparisonRowsFor(view: View) {
   return charts.flatMap((chart) => chart.series.map((base) => ({
-    key: base.key, label: base.unit === "hours" ? `${chart.title} · ${base.label}` : base.label, series: seriesFor(base, view),
+    key: base.key, series: seriesFor(base, view),
+    label: base.unit === "hours" ? `${chart.title} · ${base.label}` : base.totalOnly && view !== "all" ? `${base.label} (전체만)` : base.label,
   })));
 }
 

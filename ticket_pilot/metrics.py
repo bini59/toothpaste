@@ -106,7 +106,7 @@ def _records(con, rules):
             if match := re.search(r"PR #(\d+)", message):
                 caps.add((gid, int(match[1]), at))
         else:
-            stability.append((at, kind, message, gid))
+            stability.append((at, kind, message))
     # The old inbox keeps BLOCKED reports even after the workspace comment/status was overwritten.
     for row in con.execute("""SELECT ticket_gid,ts,body FROM notifications WHERE kind='blocked'
                               UNION ALL
@@ -135,59 +135,21 @@ def _records(con, rules):
                               JOIN metric_agent_runs a ON a.log=r.log"""):
         usage[row["ticket_gid"]].append((row["started_at"], row["tool"], row["tokens"]))
     agents = con.execute("SELECT * FROM metric_agent_runs WHERE finished_at>0").fetchall()
-    # A ticket belongs to the tool of its first work run (mixed tickets count once). When that run's tool is
-    # unknown (unreadable log) or the runs cannot be ordered, the ticket stays out of every tool (totals only).
-    # Conflict runs are recognised by their log name tag and timed the same way.
-    work_runs = defaultdict(list)
-    for row in con.execute("""SELECT log,ticket_gid,started_at,tool FROM metric_agent_runs
-                              WHERE kind='work' AND ticket_gid IS NOT NULL"""):
-        # The recorded start (unix time) wins; the log name's local launch time only fills in a missing one.
-        tag, launched = _launch(row["log"])
-        work_runs[row["ticket_gid"]].append((tag, row["started_at"] if row["started_at"] is not None else launched,
-                                             row["tool"]))
+    # A ticket belongs to the tool of its first work run with a recorded start (mixed tickets count once). When that
+    # run's tool is unknown (unreadable log), the ticket only counts in the totals.
     first_tool = {}
-    for gid, runs in work_runs.items():
-        if all(at is not None for _, at, _ in runs):
-            first_tool[gid] = min(runs, key=lambda run: run[1])[2]
-    # conflict_rework is written right after relaunch() starts the "<ticket>-conflict" run, so the event takes the
-    # tool of the one such run launched just before it; agent_exit/agent_timeout events left here have no linked
-    # run. Events whose run cannot be identified only count in the totals.
-    stability = [(at, kind, message, gid, _conflict_tool(work_runs.get(gid, ()), at) if kind == "conflict_rework"
-                  else None) for at, kind, message, gid in stability]
+    for row in con.execute("""SELECT ticket_gid,tool FROM metric_agent_runs
+                              WHERE kind='work' AND ticket_gid IS NOT NULL AND started_at IS NOT NULL
+                              ORDER BY started_at,rowid"""):
+        first_tool.setdefault(row["ticket_gid"], row["tool"])
     return prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool
-
-
-RELAUNCH_SLACK = 300
-RUN_LOG = re.compile(r"(.+)-(\d{8}-\d{6}-\d{6})\.log$")
-
-
-def _launch(log):
-    """(tag, launch time) from a runner log name ("<tag>-%Y%m%d-%H%M%S-%f.log", host local time), else (None, None).
-
-    The launch time is None when the local time does not name one instant (repeated or skipped by a DST change)."""
-    match = RUN_LOG.fullmatch(str(log or "").rsplit("/", 1)[-1])
-    if not match:
-        return None, None
-    try:
-        local = datetime.strptime(match[2], "%Y%m%d-%H%M%S-%f")
-        at = local.timestamp()
-        return match[1], at if local.replace(fold=1).timestamp() == at else None
-    except (ValueError, OverflowError, OSError):
-        return match[1], None
-
-
-def _conflict_tool(runs, at):
-    """Tool of the single conflict run launched shortly before a conflict_rework event, else None."""
-    tools = [tool for tag, launched, tool in runs
-             if tag and tag.endswith("-conflict") and launched is not None and at - RELAUNCH_SLACK <= launched <= at + 1]
-    return tools[0] if len(tools) == 1 else None
 
 
 def _values(records, start, observed_end, tool=None):
     """Metric values and sample counts for one period, for every tool (None) or one TOOLS entry.
 
-    Ticket and PR metrics (and ticket errors) follow the tool of the ticket's first work run, run metrics the
-    tool of each run. Items whose tool is unknown only count when tool is None."""
+    Ticket and PR metrics follow the tool of the ticket's first work run, run metrics the tool of each run. Items
+    whose tool is unknown, and event metrics (errors, conflict_rework), only count when tool is None."""
     prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool = records
     ours = (lambda gid: True) if tool is None else (lambda gid: gid is not None and first_tool.get(gid) == tool)
     cohort = {gid: at for gid, at in production.items() if _inside(at, start, observed_end) and ours(gid)}
@@ -239,8 +201,8 @@ def _values(records, start, observed_end, tool=None):
     for key in ("help_calls", "dev_calls", "wait_calls"):
         values[key] = _metric(sum(r[key] for r in readable_agents) if readable_agents else None, len(readable_agents))
 
-    events = [(kind, message) for at, kind, message, gid, run_tool in stability if _inside(at, start, observed_end)
-              and (tool is None or (ours(gid) if kind == "error" else run_tool == tool))]
+    # Events (errors, conflict reworks, exits no run links to) are not tied to a run, so they only count in the totals.
+    events = [(kind, message) for at, kind, message in stability if tool is None and _inside(at, start, observed_end)]
     errors = {message for kind, message in events if kind == "error"}
     work = [r for r in finished if r["kind"] == "work"]
     tracked = [r for r in work if r["has_ws_set"] is not None]
@@ -250,7 +212,7 @@ def _values(records, start, observed_end, tool=None):
     conflicts = sum(kind == "conflict_rework" for kind, _ in events)
     stability_metrics = (("errors", len(errors), sum(kind == "error" for kind, _ in events)),
                          ("conflict_rework", conflicts, conflicts))
-    for key, count, samples in stability_metrics:
+    for key, count, samples in stability_metrics if tool is None else ():
         values[key] = _metric(count if start < observed_end else None, samples)
     return values, {"token_sources": sorted(sources), "token_runs": measured, "linked_runs": linked,
                     "execution_count": len(finished), "work_execution_count": len(work)}

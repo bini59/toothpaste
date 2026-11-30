@@ -2,9 +2,7 @@ import json
 import os
 import sqlite3
 import tempfile
-import time
 import unittest
-from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -112,7 +110,6 @@ class MetricsTests(unittest.TestCase):
             ("pr_to_merge_main_claude", 14, 1), ("pr_to_merge_main_codex", None, 0),
             ("tools_per_run_claude", 4, 1), ("tools_per_run_codex", 8, 1),
             ("dev_calls_claude", 2, 1), ("wait_calls_codex", 1, 1),
-            ("errors_claude", 1, 1), ("errors_codex", 0, 0),
             ("missing_ws_set_claude", 1, 1), ("missing_ws_set_codex", 0, 1),
         ):
             self.assertEqual(values[key], {"value": value, "n": n}, key)
@@ -132,81 +129,39 @@ class MetricsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             metrics.report(self.con, days=0)
 
-    def test_tool_split_uses_first_work_run_for_tickets_and_each_run_for_run_events(self):
+    def test_tool_split_uses_first_recorded_work_run_and_keeps_events_in_totals(self):
         start = metrics_usage.timestamp(MONDAY)
         hour = 3600
-
-        def log(tag, at):
-            return f"/logs/{tag}-{datetime.fromtimestamp(at):%Y%m%d-%H%M%S-%f}.log"
-
-        # "unknown" started with an unreadable log and was retried with Codex; "nostart" started with Claude but its
-        # metadata (start time, tool) is unreadable, and its log name has no launch time either, so the runs cannot be
-        # ordered; "late" has the same unreadable first run, but the log name still orders it before the Codex retry.
-        # "mixed" started with Codex and had its conflict fixed by Claude while a separate Codex run started 39s after
-        # the event; "two" has two conflict runs around one event; "orphan" is a Claude ticket with an exit event no
-        # run links to.
-        for gid in ("unknown", "nostart", "late", "mixed", "two", "orphan"):
+        # "unknown" started with an unreadable log and was retried with Codex: totals only. "nostart" has a first run
+        # without a recorded start, so its first recorded run (Codex) decides. "mixed" started with Codex and had its
+        # conflict fixed by Claude; "orphan" is a Claude ticket with an exit event no run links to.
+        for gid in ("unknown", "nostart", "mixed", "orphan"):
             self.pr(gid, metrics.iso(start + 10 * hour))
-        event_at = start + 2 * hour + 5
         self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,has_ws_set,tool,
-                                tokens) VALUES(?,'work',?,?,?,1,?,?)""", [
-            ("u1.log", "unknown", start, start + 1, None, None),
-            ("u2.log", "unknown", start + hour, start + hour + 1, "codex", 500),
-            ("n1.log", "nostart", None, start + 1, None, None),
-            ("n2.log", "nostart", start + hour, start + hour + 1, "codex", 400),
-            (log("late", start), "late", None, start + 1, None, None),
-            (log("late-rework", start + hour), "late", start + hour, start + hour + 1, "codex", 400),
-            (log("mixed", start), "mixed", start, start + 1, "codex", 100),
-            (log("mixed-conflict", event_at - 1), "mixed", event_at - 1, event_at, "claude", 300),
-            (log("mixed-rework", event_at + 39), "mixed", event_at + 39, event_at + 40, "codex", 300),
-            (log("two", start), "two", start, start + 1, "claude", 100),
-            (log("two-conflict", event_at - 100), "two", event_at - 100, event_at - 99, "codex", 100),
-            (log("two-conflict", event_at - 1), "two", event_at - 1, event_at, "claude", 100),
-            ("o1.log", "orphan", start, start + 1, "claude", 50),
+                                tokens) VALUES(?,'work',?,?,?,?,?,?)""", [
+            ("u1.log", "unknown", start, start + 1, 1, None, None),
+            ("u2.log", "unknown", start + hour, start + hour + 1, 1, "codex", 500),
+            ("n1.log", "nostart", None, start + 1, 1, "claude", 400),
+            ("n2.log", "nostart", start + hour, start + hour + 1, 1, "codex", 400),
+            ("m1.log", "mixed", start, start + 1, 1, "codex", 100),
+            ("m2-conflict.log", "mixed", start + 2 * hour, start + 2 * hour + 1, 0, "claude", 300),
+            ("o1.log", "orphan", start, start + 1, 1, "claude", 50),
         ])
-        self.event("mixed", "conflict_rework", metrics.iso(event_at))
-        self.event("two", "conflict_rework", metrics.iso(event_at))
+        self.event("mixed", "conflict_rework", metrics.iso(start + 2 * hour + 5))
+        self.event("mixed", "error", metrics.iso(start + 2 * hour + 6), "boom")
         self.event("orphan", "agent_exit", metrics.iso(start + 3 * hour))
         values = metrics.report(self.con, at=start + 86400)["period"]["values"]
         for key, value, n in (
-            ("intervention_free", 1, 6), ("intervention_free_claude", 1, 2), ("intervention_free_codex", 1, 1),
-            ("tokens_per_ticket_claude", 175, 2), ("tokens_per_ticket_codex", 700, 1),
-            ("conflict_rework", 2, 2), ("conflict_rework_claude", 1, 1), ("conflict_rework_codex", 0, 0),
-            ("missing_ws_set", 1, 13), ("missing_ws_set_claude", 0, 4), ("missing_ws_set_codex", 0, 6),
+            ("intervention_free", 1, 4), ("intervention_free_claude", 1, 1), ("intervention_free_codex", 1, 2),
+            ("tokens_per_ticket_claude", 50, 1), ("tokens_per_ticket_codex", 600, 2),
+            ("conflict_rework", 1, 1), ("errors", 1, 1),
+            # Tracked runs split by their own tool; the exit event no run links to only counts in the totals.
+            ("missing_ws_set", 2, 7), ("missing_ws_set_claude", 1, 3), ("missing_ws_set_codex", 0, 3),
         ):
             self.assertEqual(values[key], {"value": value, "n": n}, key)
-
-    def test_dst_fold_uses_recorded_starts_and_drops_ambiguous_log_times(self):
-        with patch.dict(os.environ, {"TZ": "America/New_York"}):
-            time.tzset()
-            self.addCleanup(time.tzset)
-            # New York leaves DST on 2026-11-01: local 01:00-02:00 happens twice (05:00-07:00 UTC).
-            fold = metrics_usage.timestamp("2026-11-01T05:55:00Z")
-
-            def log(tag, at):
-                return f"/logs/{tag}-{datetime.fromtimestamp(at):%Y%m%d-%H%M%S-%f}.log"
-
-            for gid in ("recorded", "ambiguous"):
-                self.pr(gid, "2026-11-02T00:00:00Z")
-            self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,
-                                    has_ws_set,tool,tokens) VALUES(?,'work',?,?,?,1,?,?)""", [
-                # Recorded starts order the runs and find the conflict run even though the names repeat 01:xx.
-                (log("recorded", fold), "recorded", fold, fold + 1, "claude", 100),
-                (log("recorded-rework", fold + 600), "recorded", fold + 600, fold + 601, "codex", 100),
-                (log("recorded-conflict", fold + 900), "recorded", fold + 900, fold + 901, "codex", 100),
-                # Without a recorded start, a log time in the repeated hour cannot order the runs.
-                (log("ambiguous", fold + 600), "ambiguous", None, fold + 601, None, None),
-                (log("ambiguous-rework", fold + 7200), "ambiguous", fold + 7200, fold + 7201, "claude", 100),
-            ])
-            self.event("recorded", "conflict_rework", metrics.iso(fold + 905))
-            self.assertIsNone(metrics._launch(log("ambiguous", fold + 600))[1])
-            self.assertEqual(metrics._launch(log("ambiguous", fold + 7200))[1], fold + 7200)
-            values = metrics.report(self.con, at=metrics_usage.timestamp("2026-11-03T00:00:00Z"))["period"]["values"]
-        for key, value, n in (
-            ("intervention_free", 1, 2), ("intervention_free_claude", 1, 1), ("intervention_free_codex", None, 0),
-            ("conflict_rework", 1, 1), ("conflict_rework_codex", 1, 1), ("conflict_rework_claude", 0, 0),
-        ):
-            self.assertEqual(values[key], {"value": value, "n": n}, key)
+        for tool in metrics.TOOLS:
+            self.assertNotIn(f"conflict_rework_{tool}", values)
+            self.assertNotIn(f"errors_{tool}", values)
 
     def test_missing_ws_set_distinguishes_untracked_history_from_a_measured_zero(self):
         start = metrics_usage.timestamp(MONDAY)
