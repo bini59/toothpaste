@@ -135,6 +135,8 @@ class DashboardHTTPTest(unittest.TestCase):
             with zipfile.ZipFile(buffer, "w") as archive:
                 archive.writestr("example/SKILL.md", markdown)
                 archive.writestr(extra, b"support")
+                archive.writestr("__MACOSX/example/._SKILL.md", b"Finder metadata")
+                archive.writestr("example/.DS_Store", b"Finder metadata")
             return base64.b64encode(buffer.getvalue()).decode()
 
         executable = zipfile.ZipInfo("example/scripts/check.sh")
@@ -145,6 +147,7 @@ class DashboardHTTPTest(unittest.TestCase):
         script = active / "example" / "scripts" / "check.sh"
         self.assertEqual(script.read_bytes(), b"support")
         self.assertTrue(script.stat().st_mode & stat.S_IXUSR)
+        self.assertFalse((active / "example" / ".DS_Store").exists())
 
         symlink = zipfile.ZipInfo("example/link")
         symlink.create_system = 3
@@ -164,13 +167,51 @@ class DashboardHTTPTest(unittest.TestCase):
         (active / "dir-link").symlink_to(other, target_is_directory=True)
         (active / "file-link").mkdir()
         (active / "file-link" / "SKILL.md").symlink_to(other / "SKILL.md")
-        for name in ("dir-link", "file-link"):
-            self.assertEqual(self.skill(scope, location="claude", name=name, enabled=True)[0], 409)
+        self.assertEqual(self.skill(scope, location="claude", name="file-link", enabled=True)[0], 409)
+        linked = {"location": "claude", "name": "dir-link", "enabled": True}
+        self.assertIn({**linked, "linked": True}, self.skill(scope)[1]["skills"])
+        code, detail = self.skill(scope, **linked)
+        self.assertEqual(code, 200)
+        self.assertTrue(detail["linked"])
+        self.assertIsNone(detail["content"])
+        change = {**linked, "method": "POST", "revision": detail["revision"]}
+        self.assertEqual(self.skill(scope, action="save", content=markdown.decode(), **change)[0], 409)
+        self.assertEqual(self.skill(scope, action="toggle", **change)[0], 200)
+        self.assertTrue((active.with_name("skills.disabled") / "dir-link").is_symlink())
+        self.assertEqual(self.skill(scope, action="delete", **{**change, "enabled": False})[0], 200)
         self.assertEqual([skill["name"] for skill in self.skill(scope)[1]["skills"]], ["example"])
         (self.root / ".agents").symlink_to(other, target_is_directory=True)
         self.assertEqual(self.skill({"agent": "codex", "repo": "dashboard"}, name="unsafe", content=markdown.decode(),
                                     **{**target, "location": "agents"})[0], 409)
         self.assertEqual(list(other.iterdir()), [other / "SKILL.md"])
+
+    def test_codex_nested_skills_and_invalid_content(self):
+        scope = {"agent": "codex", "repo": "dashboard"}
+        target = {"location": "agents", "name": "demo"}
+        valid = "---\nname: demo\ndescription: >-\n  Do a task\n---\nInstructions\n"
+        self.assertEqual(self.skill(scope, method="POST", action="install", content="# Missing metadata", **target)[0], 400)
+        self.assertEqual(self.skill(scope, method="POST", action="install", content=valid, **target)[0], 200)
+        direct = {**target, "enabled": True}
+        first = self.skill(scope, **direct)[1]
+        self.assertEqual(self.skill(scope, method="POST", action="delete", revision=first["revision"], **direct)[0], 200)
+        self.assertEqual(self.skill(scope, method="POST", action="install", content=valid, **target)[0], 200)
+        self.assertEqual(self.skill(scope, method="POST", action="delete", revision=first["revision"], **direct)[0], 409)
+
+        active = self.root / ".agents" / "skills"
+        group = active / "group"
+        group.mkdir()
+        (active / "demo").rename(group / "demo")
+        nested = {**direct, "name": "group/demo"}
+        self.assertIn(nested, self.skill(scope)[1]["skills"])
+        (group / "demo" / "SKILL.md").write_bytes(b"\xffbroken")
+        code, detail = self.skill(scope, **nested)
+        self.assertEqual(code, 200)
+        self.assertIn("UTF-8", detail["content_error"])
+        self.assertEqual(self.skill(scope, method="POST", action="toggle", revision=detail["revision"], **nested)[0], 200)
+        self.assertFalse((group / "demo").exists())
+        self.assertTrue((active.with_name("skills.disabled") / "group" / "demo" / "SKILL.md").is_file())
+        self.assertEqual(self.skill(scope, method="POST", action="delete", revision=detail["revision"],
+                                    **{**nested, "enabled": False})[0], 200)
 
     def test_skill_routes_require_docker_admin(self):
         path = "/api/agents/skills"

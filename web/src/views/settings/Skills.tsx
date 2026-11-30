@@ -18,9 +18,9 @@ const editorCls = cn(areaCls, "min-h-48 resize-y font-mono");
 
 type Scope = { agent: string; repo?: string };
 type Location = { id: string; path: string; shared: boolean; error?: string };
-type Skill = { location: string; name: string; enabled: boolean };
+type Skill = { location: string; name: string; enabled: boolean; linked?: boolean };
 type Inventory = { locations: Location[]; skills: Skill[] };
-type Detail = { content: string; revision: string; path: string };
+type Detail = { content: string | null; revision: string; path: string; linked: boolean; content_error: string | null };
 
 const skillKey = ({ location, name, enabled }: Skill) => JSON.stringify([location, name, enabled]);
 
@@ -96,7 +96,8 @@ function InstallSkill({ scope, locations, onCancel, onInstalled }: {
           </Row>
           {!file && <label className="block space-y-2 py-4 text-sm font-semibold text-text-main">
             <span>SKILL.md 내용</span>
-            <textarea className={editorCls} value={content} required onChange={(e) => setContent(e.target.value)} spellCheck={false} />
+            <textarea className={editorCls} value={content} required onChange={(e) => setContent(e.target.value)} spellCheck={false}
+              placeholder={`---\nname: ${name || "my-skill"}\ndescription: 스킬을 사용할 상황\n---\n\n스킬 지침을 적으세요.`} />
           </label>}
         </fieldset>
         <div className="space-y-3 pb-3">
@@ -111,8 +112,9 @@ function InstallSkill({ scope, locations, onCancel, onInstalled }: {
   );
 }
 
-function SkillEditor({ scope, skill, onClose, onChanged }: {
-  scope: Scope; skill: Skill; onClose: () => void; onChanged: (action: "save" | "toggle" | "delete") => void;
+function SkillEditor({ scope, skill, onClose, onChanged, onEditing }: {
+  scope: Scope; skill: Skill; onClose: () => void; onEditing: (dirty: boolean) => void;
+  onChanged: (action: "save" | "toggle" | "delete") => void;
 }) {
   const endpoint = url(scope, skill);
   const [detail, setDetail] = useState<Detail>();
@@ -127,7 +129,7 @@ function SkillEditor({ scope, skill, onClose, onChanged }: {
     getJson<Detail>(endpoint, controller.signal).then((result) => {
       if (controller.signal.aborted) return;
       setDetail(result);
-      setContent(result.content);
+      setContent(result.content ?? "");
     }, (e: Error) => {
       if (!controller.signal.aborted) setError(e.message);
     });
@@ -148,27 +150,36 @@ function SkillEditor({ scope, skill, onClose, onChanged }: {
       setBusy("");
     }
   };
-  const dirty = !!detail && content !== detail.content;
+  const linked = detail?.linked;
+  const dirty = !!detail && !linked && content !== (detail.content ?? "");
+  useEffect(() => {
+    onEditing(dirty);
+    return () => onEditing(false);
+  }, [dirty, onEditing]);
+
   return (
     <Section title={skill.name} desc={<span className="break-all font-mono">{detail?.path}</span>} aside={
-      <Button size="sm" variant="secondary" onClick={onClose} disabled={!!busy}>닫기</Button>
+      <Button size="sm" variant="secondary" onClick={onClose} disabled={!!busy || dirty}>닫기</Button>
     }>
       <Block>
         {error && <ErrorMessage message={error} />}
         {!detail && !error && <p role="status" className="text-sm text-text-muted">스킬을 불러오는 중이에요…</p>}
         {detail && <div className="space-y-3">
-          <label className="block space-y-2 text-sm font-semibold text-text-main">
+          {detail.content_error && <ErrorMessage message={detail.content_error} />}
+          {linked ? <p className="text-sm text-text-muted">심볼릭 링크로 설치된 스킬이에요. 내용은 원본 폴더에서 관리할 수 있어요.</p> : <label className="block space-y-2 text-sm font-semibold text-text-main">
             <span>SKILL.md 내용</span>
             <textarea value={content} onChange={(e) => setContent(e.target.value)} className={editorCls} disabled={!!busy} spellCheck={false} />
-          </label>
+          </label>}
           <fieldset disabled={!!busy} className="flex flex-wrap items-start gap-2">
-            <Button size="sm" disabled={!dirty || !content.trim()} loading={busy === "save"} onClick={() => void change("save")}>내용 저장</Button>
-            {dirty && <Button size="sm" variant="secondary" onClick={() => setContent(detail.content)}>편집 취소</Button>}
+            {!linked && <Button size="sm" disabled={!dirty || !content.trim()} loading={busy === "save"} onClick={() => void change("save")}>내용 저장</Button>}
+            {dirty && <Button size="sm" variant="secondary" onClick={() => setContent(detail.content ?? "")}>편집 취소</Button>}
             <Button size="sm" variant="secondary" disabled={dirty} loading={busy === "toggle"} onClick={() => void change("toggle")}>
               {skill.enabled ? "비활성화" : "활성화"}
             </Button>
             <ConfirmButton size="sm" variant="secondary" disabled={dirty} confirmLabel="스킬 삭제"
-              onConfirm={() => void change("delete")} message={`${skill.name} 스킬 폴더와 포함된 파일을 삭제해요.`}>
+              onConfirm={() => void change("delete")} message={linked
+                ? `${skill.name} 스킬을 연결하는 심볼릭 링크를 삭제해요.`
+                : `${skill.name} 스킬 폴더와 포함된 파일을 삭제해요.`}>
               삭제
             </ConfirmButton>
           </fieldset>
@@ -179,7 +190,9 @@ function SkillEditor({ scope, skill, onClose, onChanged }: {
   );
 }
 
-function SkillInventory({ scope }: { scope: Scope }) {
+function SkillInventory({ scope, editing, onEditing }: {
+  scope: Scope; editing: boolean; onEditing: (dirty: boolean) => void;
+}) {
   const endpoint = url(scope);
   const [inventory, setInventory] = useState<Inventory>();
   const [selected, setSelected] = useState<Skill>();
@@ -208,7 +221,7 @@ function SkillInventory({ scope }: { scope: Scope }) {
   return (
     <>
       <div className="flex flex-wrap gap-2">
-        <Button size="sm" disabled={!locations.length} onClick={() => { setSelected(undefined); setNotice(""); setInstalling(true); }}>
+        <Button size="sm" disabled={editing || !locations.length} onClick={() => { setSelected(undefined); setNotice(""); setInstalling(true); }}>
           <Plus className="h-4 w-4" aria-hidden /> 스킬 설치
         </Button>
         <Button size="sm" variant="secondary" onClick={() => setReload((r) => r + 1)}>
@@ -221,17 +234,17 @@ function SkillInventory({ scope }: { scope: Scope }) {
       {inventory?.locations.map((location) => location.error && <ErrorMessage key={location.id} message={location.error} />)}
       {installing && !!locations.length && <InstallSkill scope={scope} locations={locations} onCancel={() => setInstalling(false)} onInstalled={onInstalled} />}
       {!!inventory?.skills.length && (
-        <Section title="설치된 스킬">
+        <Section title="설치된 스킬" desc="활성 상태는 설치 위치를 기준으로 표시해요.">
           <ul className="divide-y divide-border">
             {inventory.skills.map((skill) => {
               const location = inventory.locations.find((item) => item.id === skill.location);
               return <li key={skillKey(skill)}>
-                <button type="button" aria-pressed={!!selected && skillKey(skill) === skillKey(selected)}
-                  className="flex w-full items-center justify-between gap-3 rounded-lg px-2 py-3 text-left hover:bg-primary-50 aria-pressed:bg-primary-50"
+                <button type="button" aria-pressed={!!selected && skillKey(skill) === skillKey(selected)} disabled={editing}
+                  className="flex w-full items-center justify-between gap-3 rounded-lg px-2 py-3 text-left enabled:hover:bg-primary-50 aria-pressed:bg-primary-50 disabled:cursor-not-allowed"
                   onClick={() => showSkill(skill)}>
                   <span className="min-w-0">
                     <span className="block truncate text-sm font-semibold text-text-main" title={skill.name}>{skill.name}</span>
-                    <span className="block break-all text-xs text-text-muted">{location?.path}{location?.shared ? " · Codex와 Antigravity 공용" : ""}</span>
+                    <span className="block break-all text-xs text-text-muted">{location?.path}{location?.shared ? " · Codex와 Antigravity 공용" : ""}{skill.linked ? " · 심볼릭 링크" : ""}</span>
                   </span>
                   <Badge className="shrink-0" status={skill.enabled ? "success" : "draft"}>{skill.enabled ? "활성" : "비활성"}</Badge>
                 </button>
@@ -241,7 +254,7 @@ function SkillInventory({ scope }: { scope: Scope }) {
         </Section>
       )}
       {inventory?.skills.length === 0 && !installing && <p className="text-sm text-text-muted">설치된 스킬이 없어요.</p>}
-      {selected && <SkillEditor key={skillKey(selected)} scope={scope} skill={selected} onClose={() => setSelected(undefined)}
+      {selected && <SkillEditor key={skillKey(selected)} scope={scope} skill={selected} onClose={() => setSelected(undefined)} onEditing={onEditing}
         onChanged={(action) => {
           if (action === "save") {
             setNotice("스킬 내용을 저장했어요.");
@@ -257,18 +270,19 @@ function SkillInventory({ scope }: { scope: Scope }) {
 
 export function Skills({ repo }: { repo?: string }) {
   const [agent, setAgent] = useState<string>(AGENTS[0][0]);
+  const [editing, setEditing] = useState(false);
   return (
     <div className="space-y-4">
       <Section title={repo ? "저장소 스킬" : "전역 스킬"} desc={repo
         ? "등록된 체크아웃의 스킬을 관리해요. 새 티켓 워크트리에는 기준 브랜치에 반영된 스킬이 들어가요."
         : "대시보드가 실행되는 환경에서 여러 저장소에 걸쳐 사용하는 스킬을 관리해요."}>
         <Row label="에이전트">
-          <Select aria-label="에이전트" className="w-full sm:w-60" value={agent} onChange={(e) => setAgent(e.target.value)}>
+          <Select aria-label="에이전트" className="w-full sm:w-60" value={agent} disabled={editing} onChange={(e) => setAgent(e.target.value)}>
             {AGENTS.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </Select>
         </Row>
       </Section>
-      <SkillInventory key={agent} scope={{ agent, repo }} />
+      <SkillInventory key={agent} scope={{ agent, repo }} editing={editing} onEditing={setEditing} />
     </div>
   );
 }

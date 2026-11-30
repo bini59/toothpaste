@@ -71,7 +71,7 @@
 ## 에이전트 스킬 관리
 
 - [Skills.tsx](../web/src/views/settings/Skills.tsx)는 전역 설정과 저장소 설정의 스킬 섹션에서 에이전트별 설치 위치, 목록, `SKILL.md` 편집기와 설치 폼을 제공한다. `GET /api/agents/skills`는 에이전트와 선택적 등록 저장소 이름을 받아 목록을 읽고, 위치·이름·활성 상태를 함께 받으면 파일 본문과 리비전을 읽는다. `POST /api/agents/skills`는 설치, 편집, 활성화·비활성화, 삭제를 처리한다. [routes.py](../ticket_pilot/http_api/routes.py)가 두 경로에 호스트 루프백 또는 Docker 관리자 권한을 적용한다.
-- [HTTP 핸들러](../ticket_pilot/http_api/skills.py)는 입력을 검사하고, [skills.py](../ticket_pilot/skills.py)는 에이전트별 전역 경로 또는 등록된 체크아웃에 있는 일반 스킬 폴더만 관리한다. ZIP은 임시 폴더에 푼 후 설치한다. 저장은 읽을 때 받은 리비전을 비교하고 파일을 교체하며, 활성화·비활성화는 `skills`와 옆의 `skills.disabled` 사이에서 폴더를 이동한다. [test_http_api.py](../tests/test_http_api.py)는 두 범위의 작업 흐름, 경로와 권한 검사를 검증한다.
+- [HTTP 핸들러](../ticket_pilot/http_api/skills.py)는 입력을 검사하고, [skills.py](../ticket_pilot/skills.py)는 에이전트별 전역 경로와 등록된 체크아웃에 있는 스킬 폴더를 관리한다. ZIP은 임시 폴더에 푼 후 설치한다. 저장은 읽을 때 받은 리비전을 비교하고 파일을 교체하며, 활성화·비활성화는 `skills`와 옆의 `skills.disabled` 사이에서 폴더를 이동한다. 심볼릭 링크에서는 링크 자체를 이동하거나 지울 수 있다. [test_http_api.py](../tests/test_http_api.py)는 두 범위의 작업 흐름, 경로와 권한 검사를 검증한다.
 
 ## 프로젝트 채팅과 압축
 
