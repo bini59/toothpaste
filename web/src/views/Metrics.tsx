@@ -7,8 +7,8 @@ import { CiCd } from "./metrics/CiCd";
 import { MetricChart } from "./metrics/MetricChart";
 import { MetricsDialog, MetricsStatus, MetricsTable } from "./metrics/MetricsTable";
 import { Method } from "./metrics/Method";
-import { charts, dateRange, day, display, integer, isPartial, markerDate, production, sample,
-  type Chart, type Marker, type Period, type Report, type Series } from "./metrics/weeklyData";
+import { chartsFor, comparisonRowsFor, counts, dateRange, day, display, integer, isPartial, markerDate, production, sample,
+  seriesFor, views, type Chart, type Marker, type Period, type Report, type Series, type View } from "./metrics/weeklyData";
 
 const sections = [
   { key: "overview", label: "개요" },
@@ -19,9 +19,6 @@ const sections = [
 ] as const;
 type Section = (typeof sections)[number]["key"];
 type Comparison = NonNullable<Report["comparison"]>;
-const comparisonRows = charts.flatMap((chart) => chart.series.map((series) => ({
-  series, label: series.unit === "hours" ? `${chart.title} · ${series.label}` : series.label,
-})));
 
 export function Metrics({ sub }: { sub: string }) {
   const section = sections.find((item) => item.key === sub)?.key ?? "overview";
@@ -51,6 +48,9 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
   const [reload, setReload] = useState(0);
   const [overviewIndex, setOverviewIndex] = useState(0);
   const [chartIndex, setChartIndex] = useState(0);
+  const [view, setView] = useState<View>("all");
+  const charts = useMemo(() => chartsFor(view), [view]);
+  const chart = charts[Math.min(chartIndex, charts.length - 1)];
   const [selected, setSelected] = useState<number | null>(null);
   const [days, setDays] = useState("14");
   const [appliedDays, setAppliedDays] = useState(14);
@@ -80,6 +80,14 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
     }).catch((err: Error) => { if (current) setResult({ request, error: err.message }); });
     return () => { current = false; };
   }, [section, query, request, activeResult]);
+
+  function changeView(next: View) {
+    // Keep the same metric open in the weekly select when the comparison splits or joins charts.
+    const metric = chart.series[0].metric ?? chart.series[0].key;
+    const nextCharts = chartsFor(next);
+    setChartIndex(Math.max(0, nextCharts.findIndex((c) => c.series.some((s) => (s.metric ?? s.key) === metric))));
+    setView(next);
+  }
 
   function refresh() {
     setReportError("");
@@ -124,6 +132,12 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
 
   return (
     <>
+      <div role="group" aria-label="에이전트 도구" className="flex shrink-0 flex-wrap gap-1">
+        {views.map(({ key, label }) => (
+          <Button key={key} size="sm" variant={view === key ? "primary" : "secondary"} aria-pressed={view === key}
+            onClick={() => changeView(key)}>{label}</Button>
+        ))}
+      </div>
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
         <p className="text-xs font-medium text-text-muted sm:text-sm">
           {section === "comparison" ? "시점 전후 비교 · UTC" : "최근 12주 · UTC 월요일 시작"}
@@ -145,16 +159,13 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
             {production.map((s, i) => <option key={s.key} value={i}>{s.label}</option>)}
           </Select>
           <div className="grid shrink-0 gap-3 sm:grid-cols-2">
-            {production.map((s, i) => (
-              <Card key={s.key} className={cn("min-w-0 p-3 sm:block sm:p-4", overviewIndex !== i && "hidden")}>
-                <h2 className="text-sm font-semibold text-text-muted">{s.label}</h2>
-                <p className="mt-1 text-2xl font-bold tabular-nums text-text-main">{display(report.period.values[s.key].value, s.unit)}
-                  {s.unit === "tokens" && <span className="ml-1 text-xs font-medium text-text-muted">토큰</span>}
-                </p>
+            {production.map((base, i) => (
+              <Card key={base.key} className={cn("min-w-0 p-3 sm:block sm:p-4", overviewIndex !== i && "hidden")}>
+                <h2 className="text-sm font-semibold text-text-muted">{base.label}</h2>
+                <div className="flex flex-wrap gap-x-6">
+                  {seriesFor(base, view).map((s) => <OverviewValue key={s.key} period={report.period} series={s} named={view === "compare"} />)}
+                </div>
                 <p className="mt-1 text-xs text-text-muted">{dateRange(report.period.start, report.period.end)}</p>
-                <p className="mt-1 text-xs text-text-muted">{sample(report.period, s)}
-                  {s.unit === "tokens" && report.period.linked_runs > 0 && ` · 사용량 기록 ${report.period.token_runs}/${report.period.linked_runs}개`}
-                </p>
               </Card>
             ))}
           </div>
@@ -163,7 +174,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           </p>}
           <div className="grid min-h-[218px] min-w-0 flex-1 gap-3 sm:grid-cols-2">
             {charts.slice(0, production.length).map((chart, i) => (
-              <div key={chart.title} className={cn("min-h-0 min-w-0 flex-col sm:flex", overviewIndex === i ? "flex" : "hidden")}>
+              <div key={`${view}:${chart.title}`} className={cn("min-h-0 min-w-0 flex-col sm:flex", overviewIndex === i ? "flex" : "hidden")}>
                 <WeeklyChart chart={chart} report={report} selected={selected} onMarkerSelect={chooseMarker} />
               </div>
             ))}
@@ -173,7 +184,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
       {report && section === "weekly" && (
         <>
           <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <Select aria-label="주간 추이 지표" size="sm" className="w-full sm:max-w-64" value={chartIndex}
+            <Select aria-label="주간 추이 지표" size="sm" className="w-full sm:max-w-64" value={charts.indexOf(chart)}
               onChange={(e) => setChartIndex(Number(e.target.value))}>
               {charts.map((chart, i) => <option key={chart.title} value={i}>{chart.title}</option>)}
             </Select>
@@ -183,11 +194,11 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
             </div>
             {markerDetails}
           </div>
-          {charts[chartIndex].series.some((s) => s.key === "missing_ws_set") && (
+          {chart.series.some((s) => (s.metric ?? s.key) === "missing_ws_set") && (
             <p className="shrink-0 text-xs text-text-muted">과거 실행은 종료·시간 초과 이벤트가 남은 누락만 확인할 수 있어요.</p>
           )}
           <div className="flex min-h-[218px] min-w-0 flex-1 flex-col">
-            <WeeklyChart key={chartIndex} chart={charts[chartIndex]} report={report} selected={selected} onMarkerSelect={chooseMarker} />
+            <WeeklyChart key={`${view}:${chart.title}`} chart={chart} report={report} selected={selected} onMarkerSelect={chooseMarker} />
           </div>
         </>
       )}
@@ -210,7 +221,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           </form>
           {selected === null ? <MetricsStatus text={report.markers.length ? "비교할 시점을 선택하세요."
             : "시점 기록 버튼 또는 tp mark로 비교할 시점을 추가하세요."} />
-            : activeResult?.comparison ? <PeriodComparison key={request} comparison={activeResult.comparison} />
+            : activeResult?.comparison ? <PeriodComparison key={`${request}:${view}`} comparison={activeResult.comparison} view={view} />
             : <MetricsStatus error={!!activeResult?.error}
                 text={activeResult?.error ? `비교를 불러오지 못했어요. ${activeResult.error}` : "비교를 불러오는 중…"} />}
         </>
@@ -276,7 +287,23 @@ function WeeklyChart({ chart, report, selected, onMarkerSelect }: {
     selectedMarker={selected} onMarkerSelect={onMarkerSelect} periodLabel="주간 값" />;
 }
 
-function PeriodComparison({ comparison: { before, after, complete } }: { comparison: Comparison }) {
+function OverviewValue({ period, series, named }: { period: Period; series: Series; named: boolean }) {
+  const scope = counts(period, series);
+  return (
+    <div className="mt-1 min-w-0">
+      {named && <p className="text-xs font-semibold text-text-main">{series.label}</p>}
+      <p className="text-2xl font-bold tabular-nums text-text-main">{display(period.values[series.key].value, series.unit)}
+        {series.unit === "tokens" && <span className="ml-1 text-xs font-medium text-text-muted">토큰</span>}
+      </p>
+      <p className="mt-1 text-xs text-text-muted">{sample(period, series)}
+        {series.unit === "tokens" && scope.linked_runs > 0 && ` · 사용량 기록 ${scope.token_runs}/${scope.linked_runs}개`}
+      </p>
+    </div>
+  );
+}
+
+function PeriodComparison({ comparison: { before, after, complete }, view }: { comparison: Comparison; view: View }) {
+  const comparisonRows = useMemo(() => comparisonRowsFor(view), [view]);
   const [detail, setDetail] = useState<(typeof comparisonRows)[number] | null>(null);
   const periods = [{ label: "이전", period: before }, { label: "이후", period: after }];
   return (
@@ -291,16 +318,29 @@ function PeriodComparison({ comparison: { before, after, complete } }: { compari
         <p className="col-span-2">표본 10개 미만인 비율·평균·중앙값은 흐리게 표시해요.
           {!complete && " 관측한 만큼 양쪽을 비교해요."}</p>
       </div>
-      <MetricsTable label="시점 비교 지표" rows={comparisonRows} rowKey={({ series }) => series.key} columns={[
+      <MetricsTable label="시점 비교 지표" rows={comparisonRows} rowKey={({ key }) => key} columns={[
         { label: "지표", className: "w-2/5 px-2 sm:px-3" },
         { label: "이전", className: "px-1 sm:px-2" },
         { label: "이후", className: "px-1 sm:px-2" },
         { label: "상세", className: "w-16 px-1 sm:w-20 sm:px-2" },
       ]} renderRow={(row) => (
         <>
-          <th scope="row" className="px-2 font-medium sm:px-3"><span className="block truncate" title={row.label}>{row.label}</span></th>
+          <th scope="row" className="px-2 font-medium sm:px-3">
+            {row.series.length === 1 && !row.scope ? <span className="block truncate" title={row.label}>{row.label}</span>
+              : row.scope ? <span className="flex min-w-0 items-center gap-1" title={row.label}>
+                <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-4 sm:text-sm sm:leading-5">{row.name}</span>
+                <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">{row.scope}</span>
+              </span>
+              : <span className="flex min-w-0 items-center gap-1">
+                <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-4 sm:text-sm sm:leading-5" title={row.label}>{row.label}</span>
+                <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">
+                  {row.series.map((series) => <span key={series.key} className="block">{series.label}</span>)}
+                </span>
+              </span>}
+          </th>
           {periods.map(({ label, period }) => <td key={label} className="px-1 sm:px-2">
-            <PeriodValue period={period} series={row.series} />
+            {row.series.length === 1 ? <PeriodValue period={period} series={row.series[0]} />
+              : row.series.map((series) => <ToolValue key={series.key} period={period} series={series} />)}
           </td>)}
           <td className="px-1 sm:px-2">
             <Button size="sm" variant="secondary" aria-label={`${row.label} 자세히`} onClick={() => setDetail(row)}>상세</Button>
@@ -308,14 +348,30 @@ function PeriodComparison({ comparison: { before, after, complete } }: { compari
         </>
       )} />
       {detail && <MetricsDialog title={detail.label} onClose={() => setDetail(null)}>
-        <dl className="grid grid-cols-2 gap-3 text-sm">
-          {periods.map(({ label, period }) => <div key={label} className="min-w-0">
-            <dt className="mb-1 font-semibold">{label}{label === "이후" && !complete && " · 관측 중"}</dt>
-            <dd><PeriodValue period={period} series={detail.series} expanded /></dd>
-          </div>)}
-        </dl>
+        {detail.series.map((series) => <section key={series.key} className="mb-3 last:mb-0">
+          {detail.series.length > 1 && <h3 className="mb-1 text-sm font-bold">{series.label}</h3>}
+          <dl className="grid grid-cols-2 gap-3 text-sm">
+            {periods.map(({ label, period }) => <div key={label} className="min-w-0">
+              <dt className="mb-1 font-semibold">{label}{label === "이후" && !complete && " · 관측 중"}</dt>
+              <dd><PeriodValue period={period} series={series} expanded /></dd>
+            </div>)}
+          </dl>
+        </section>)}
       </MetricsDialog>}
     </>
+  );
+}
+
+/** One tool's value in a comparison table cell, on the line of its tool name in the row header (the values keep
+ * the whole cell width, so both tools stay readable side by side on a phone). */
+function ToolValue({ period, series }: { period: Period; series: Series }) {
+  const { value, n } = period.values[series.key];
+  const low = series.unit !== "count" && n < 10;
+  return (
+    <p className={cn("text-xs leading-4 whitespace-nowrap tabular-nums", low ? "text-text-muted" : "font-semibold text-text-main")}
+      title={`${series.label} ${sample(period, series)}`}>
+      <span className="sr-only">{series.label} </span>{display(value, series.unit, series.unit === "tokens")}
+    </p>
   );
 }
 
@@ -329,8 +385,8 @@ function PeriodValue({ period, series, expanded }: { period: Period; series: Ser
         {display(value, series.unit)}{series.unit === "tokens" && value !== null && " 토큰"}
       </p>
       {count && <p className={cn("text-xs text-text-muted", !expanded && "hidden truncate sm:block")}>{count}</p>}
-      {expanded && series.unit === "tokens" && period.linked_runs > 0 &&
-        <p className="text-xs text-text-muted">사용량 기록 {period.token_runs}/{period.linked_runs}개</p>}
+      {expanded && series.unit === "tokens" && counts(period, series).linked_runs > 0 &&
+        <p className="text-xs text-text-muted">사용량 기록 {counts(period, series).token_runs}/{counts(period, series).linked_runs}개</p>}
     </>
   );
 }

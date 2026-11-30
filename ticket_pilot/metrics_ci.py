@@ -289,8 +289,8 @@ def records(con, rules):
             production[row["ticket_gid"]] = at
     first_tool = {}
     for row in con.execute("""SELECT ticket_gid,tool FROM metric_agent_runs WHERE kind='work' AND ticket_gid IS NOT NULL
-                              AND started_at IS NOT NULL ORDER BY started_at DESC"""):
-        first_tool[row["ticket_gid"]] = row["tool"]
+                              AND started_at IS NOT NULL ORDER BY started_at,rowid"""):
+        first_tool.setdefault(row["ticket_gid"], row["tool"])
 
     runs, tickets, releases = [], defaultdict(list), defaultdict(list)
     placeholders = ",".join("?" for _ in EXCLUDED)
