@@ -14,10 +14,14 @@ for (const chart of compare) assert.deepEqual(chart.series.map((s) => s.label), 
 assert.equal(compare[4].title, "PR 생성 → 머지 중앙값 · milestone");
 assert.deepEqual(compare[4].series.map((s) => s.key), ["pr_to_merge_milestone_codex", "pr_to_merge_milestone_claude"]);
 
+// One table row per metric; the comparison row carries both tools so a narrow screen shows them together.
 const rows = comparisonRowsFor("compare");
-assert.deepEqual(rows.slice(0, 2).map((row) => row.label), ["무개입 프로덕션 도달률 · Codex", "무개입 프로덕션 도달률 · Claude"]);
-assert.equal(new Set(rows.map((row) => row.series.key)).size, rows.length);
-assert.equal(comparisonRowsFor("all").length * 2, rows.length);
+assert.equal(rows[0].label, "무개입 프로덕션 도달률");
+assert.deepEqual(rows[0].series.map((s) => [s.key, s.label]),
+  [["intervention_free_codex", "Codex"], ["intervention_free_claude", "Claude"]]);
+assert.equal(new Set(rows.map((row) => row.key)).size, rows.length);
+assert.equal(comparisonRowsFor("all").length, rows.length);
+assert.deepEqual(comparisonRowsFor("claude")[0].series.map((s) => s.key), ["intervention_free_claude"]);
 
 // Sample notes read the tool's own counts.
 const counts = { token_sources: [], token_runs: 0, linked_runs: 0, execution_count: 9, work_execution_count: 9 };

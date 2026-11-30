@@ -71,14 +71,11 @@ export function chartsFor(view: View): Chart[] {
   })));
 }
 
-/** Rows of the marker comparison table; the comparison view puts each metric's Codex and Claude rows together. */
+/** Rows of the marker comparison table, one per metric; in the comparison view a row holds the Codex and Claude series. */
 export function comparisonRowsFor(view: View) {
-  return charts.flatMap((chart) => chart.series.flatMap((base) => {
-    const label = base.unit === "hours" ? `${chart.title} · ${base.label}` : base.label;
-    return seriesFor(base, view).map((series) => ({
-      series, label: view === "compare" ? `${label} · ${series.label}` : label,
-    }));
-  }));
+  return charts.flatMap((chart) => chart.series.map((base) => ({
+    key: base.key, label: base.unit === "hours" ? `${chart.title} · ${base.label}` : base.label, series: seriesFor(base, view),
+  })));
 }
 
 const number = new Intl.NumberFormat("ko", { maximumFractionDigits: 1 });

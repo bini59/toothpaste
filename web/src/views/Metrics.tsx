@@ -315,7 +315,7 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
         <p className="col-span-2">표본 10개 미만인 비율·평균·중앙값은 흐리게 표시해요.
           {!complete && " 관측한 만큼 양쪽을 비교해요."}</p>
       </div>
-      <MetricsTable label="시점 비교 지표" rows={comparisonRows} rowKey={({ series }) => series.key} columns={[
+      <MetricsTable label="시점 비교 지표" rows={comparisonRows} rowKey={({ key }) => key} columns={[
         { label: "지표", className: "w-2/5 px-2 sm:px-3" },
         { label: "이전", className: "px-1 sm:px-2" },
         { label: "이후", className: "px-1 sm:px-2" },
@@ -324,7 +324,8 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
         <>
           <th scope="row" className="px-2 font-medium sm:px-3"><span className="block truncate" title={row.label}>{row.label}</span></th>
           {periods.map(({ label, period }) => <td key={label} className="px-1 sm:px-2">
-            <PeriodValue period={period} series={row.series} />
+            {row.series.length === 1 ? <PeriodValue period={period} series={row.series[0]} />
+              : row.series.map((series) => <ToolValue key={series.key} period={period} series={series} />)}
           </td>)}
           <td className="px-1 sm:px-2">
             <Button size="sm" variant="secondary" aria-label={`${row.label} 자세히`} onClick={() => setDetail(row)}>상세</Button>
@@ -332,14 +333,31 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
         </>
       )} />
       {detail && <MetricsDialog title={detail.label} onClose={() => setDetail(null)}>
-        <dl className="grid grid-cols-2 gap-3 text-sm">
-          {periods.map(({ label, period }) => <div key={label} className="min-w-0">
-            <dt className="mb-1 font-semibold">{label}{label === "이후" && !complete && " · 관측 중"}</dt>
-            <dd><PeriodValue period={period} series={detail.series} expanded /></dd>
-          </div>)}
-        </dl>
+        {detail.series.map((series) => <section key={series.key} className="mb-3 last:mb-0">
+          {detail.series.length > 1 && <h3 className="mb-1 text-sm font-bold">{series.label}</h3>}
+          <dl className="grid grid-cols-2 gap-3 text-sm">
+            {periods.map(({ label, period }) => <div key={label} className="min-w-0">
+              <dt className="mb-1 font-semibold">{label}{label === "이후" && !complete && " · 관측 중"}</dt>
+              <dd><PeriodValue period={period} series={series} expanded /></dd>
+            </div>)}
+          </dl>
+        </section>)}
       </MetricsDialog>}
     </>
+  );
+}
+
+/** One tool's value in a comparison table cell: the tool name stays visible and the value shortens instead. */
+function ToolValue({ period, series }: { period: Period; series: Series }) {
+  const { value, n } = period.values[series.key];
+  const low = series.unit !== "count" && n < 10;
+  return (
+    <p className="flex min-w-0 items-baseline gap-1 text-xs" title={`${series.label} ${sample(period, series)}`}>
+      <span className="shrink-0 text-text-muted">{series.label}</span>
+      <span className={cn("min-w-0 truncate tabular-nums", low ? "text-text-muted" : "font-semibold text-text-main")}>
+        {display(value, series.unit, series.unit === "tokens")}
+      </span>
+    </p>
   );
 }
 

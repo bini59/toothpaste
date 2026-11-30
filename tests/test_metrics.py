@@ -130,6 +130,32 @@ class MetricsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             metrics.report(self.con, days=0)
 
+    def test_tool_split_uses_first_work_run_for_tickets_and_each_run_for_run_events(self):
+        start = metrics_usage.timestamp(MONDAY)
+        hour = 3600
+        # "unknown" started with an unreadable log and was retried with Codex; "mixed" started with Claude and
+        # had its conflict fixed by Codex; "orphan" is a Claude ticket with an exit event no run links to.
+        for gid in ("unknown", "mixed", "orphan"):
+            self.pr(gid, metrics.iso(start + 10 * hour))
+        self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,has_ws_set,tool,
+                                tokens) VALUES(?,'work',?,?,?,1,?,?)""", [
+            ("u1.log", "unknown", start, start + 1, None, None),
+            ("u2.log", "unknown", start + hour, start + hour + 1, "codex", 500),
+            ("m1.log", "mixed", start, start + 1, "claude", 100),
+            ("m2.log", "mixed", start + 2 * hour, start + 2 * hour + 1, "codex", 300),
+            ("o1.log", "orphan", start, start + 1, "claude", 50),
+        ])
+        self.event("mixed", "conflict_rework", metrics.iso(start + 2 * hour + 5))
+        self.event("orphan", "agent_exit", metrics.iso(start + 3 * hour))
+        values = metrics.report(self.con, at=start + 86400)["period"]["values"]
+        for key, value, n in (
+            ("intervention_free", 1, 3), ("intervention_free_claude", 1, 2), ("intervention_free_codex", None, 0),
+            ("tokens_per_ticket_claude", 225, 2), ("tokens_per_ticket_codex", None, 0),
+            ("conflict_rework", 1, 1), ("conflict_rework_codex", 1, 1), ("conflict_rework_claude", 0, 0),
+            ("missing_ws_set", 1, 5), ("missing_ws_set_claude", 0, 2), ("missing_ws_set_codex", 0, 2),
+        ):
+            self.assertEqual(values[key], {"value": value, "n": n}, key)
+
     def test_missing_ws_set_distinguishes_untracked_history_from_a_measured_zero(self):
         start = metrics_usage.timestamp(MONDAY)
         week = 7 * 86400

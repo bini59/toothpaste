@@ -135,21 +135,38 @@ def _records(con, rules):
                               JOIN metric_agent_runs a ON a.log=r.log"""):
         usage[row["ticket_gid"]].append((row["started_at"], row["tool"], row["tokens"]))
     agents = con.execute("SELECT * FROM metric_agent_runs WHERE finished_at>0").fetchall()
-    # A ticket belongs to the tool of its first work run whose tool is known (mixed tickets count once).
-    first_tool = {}
-    for row in con.execute("""SELECT ticket_gid,tool FROM metric_agent_runs
-                              WHERE kind='work' AND ticket_gid IS NOT NULL AND tool IS NOT NULL
+    # A ticket belongs to the tool of its first work run (mixed tickets count once). When that run's tool is
+    # unknown (unreadable log), the ticket stays out of every tool and only counts in the totals.
+    first_tool, work_starts = {}, defaultdict(list)
+    for row in con.execute("""SELECT ticket_gid,started_at,tool FROM metric_agent_runs
+                              WHERE kind='work' AND ticket_gid IS NOT NULL
                               ORDER BY started_at IS NULL,started_at,rowid"""):
         first_tool.setdefault(row["ticket_gid"], row["tool"])
+        if row["started_at"] is not None:
+            work_starts[row["ticket_gid"]].append((row["started_at"], row["tool"]))
+    # Run events take the tool of the run they belong to. conflict_rework is written right after relaunch()
+    # registers the conflict run; agent_exit/agent_timeout events left here have no linked run, so no tool.
+    stability = [(at, kind, message, gid, _launched_tool(work_starts.get(gid, ()), at) if kind == "conflict_rework"
+                  else None) for at, kind, message, gid in stability]
     return prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool
+
+
+RELAUNCH_SLACK = 300
+
+
+def _launched_tool(starts, at):
+    """Tool of the latest work run started shortly before an event that reports its launch."""
+    tools = [tool for started, tool in starts if at - RELAUNCH_SLACK <= started <= at + 60]
+    return tools[-1] if tools else None
 
 
 def _values(records, start, observed_end, tool=None):
     """Metric values and sample counts for one period, for every tool (None) or one TOOLS entry.
 
-    Ticket and PR metrics follow the tool of the ticket's first work run, run metrics the tool of each run."""
+    Ticket and PR metrics (and ticket errors) follow the tool of the ticket's first work run, run metrics the
+    tool of each run. Items whose tool is unknown only count when tool is None."""
     prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool = records
-    ours = (lambda gid: True) if tool is None else (lambda gid: first_tool.get(gid) == tool)
+    ours = (lambda gid: True) if tool is None else (lambda gid: gid is not None and first_tool.get(gid) == tool)
     cohort = {gid: at for gid, at in production.items() if _inside(at, start, observed_end) and ours(gid)}
     no_intervention = sum(intervention.get(gid, float("inf")) > at for gid, at in cohort.items())
     ticket_tokens, sources = [], set()
@@ -199,7 +216,8 @@ def _values(records, start, observed_end, tool=None):
     for key in ("help_calls", "dev_calls", "wait_calls"):
         values[key] = _metric(sum(r[key] for r in readable_agents) if readable_agents else None, len(readable_agents))
 
-    events = [(kind, message) for at, kind, message, gid in stability if _inside(at, start, observed_end) and ours(gid)]
+    events = [(kind, message) for at, kind, message, gid, run_tool in stability if _inside(at, start, observed_end)
+              and (tool is None or (ours(gid) if kind == "error" else run_tool == tool))]
     errors = {message for kind, message in events if kind == "error"}
     work = [r for r in finished if r["kind"] == "work"]
     tracked = [r for r in work if r["has_ws_set"] is not None]
