@@ -273,21 +273,23 @@ def collect(con, batch=40, budget=8):
     _discover_history(con)
     _backfill_codex(con)
     deadline = time.monotonic() + budget
-    # Runs that waited for a zstd decoder go last, the one tried longest ago first. A slow failing decoder can use up
-    # the budget, so it must not keep readable runs, or the other waiting runs, from their turn (TOOTHPASTE-117).
+    # Runs whose zstd decoder failed (unmeasured runs and split backfills alike) go last, the one tried longest ago
+    # first. A decoder that keeps failing on one rollout, or a slow one that uses up the budget, must not keep readable
+    # runs, or the other waiting runs, from their turn (TOOTHPASTE-117).
     waits = meta_get(con, DECODER_WAITS) or {}
     before = dict(waits)
     # TOOTHPASTE-123 backfill: executions measured before the token split (a total without input_tokens) are read
     # again over the same window, after the executions that were never measured.
-    rows = con.execute("""SELECT * FROM metric_agent_runs WHERE finished_at IS NULL
-                            OR (finished_at>0 AND started_at IS NOT NULL AND tokens IS NOT NULL
-                                AND input_tokens IS NULL AND split_unreadable IS NULL)""").fetchall()
-    rows.sort(key=lambda r: (r["finished_at"] is not None, r["log"] in waits, waits.get(r["log"], 0),
+    query = """SELECT * FROM metric_agent_runs WHERE finished_at IS NULL
+                 OR (finished_at>0 AND started_at IS NOT NULL AND tokens IS NOT NULL
+                     AND input_tokens IS NULL AND split_unreadable IS NULL)"""
+    rows = con.execute(query).fetchall()
+    rows.sort(key=lambda r: (r["log"] in waits, waits.get(r["log"], 0), r["finished_at"] is not None,
                              -(r["started_at"] or 0)))
     try:
         done = _collect_rows(con, rows, waits, batch, deadline)
     finally:
-        pending = {r["log"] for r in con.execute("SELECT log FROM metric_agent_runs WHERE finished_at IS NULL")}
+        pending = {r["log"] for r in con.execute(query)}
         if (waits := {log: at for log, at in waits.items() if log in pending}) != before:
             with con:
                 meta_set(con, DECODER_WAITS, waits)
@@ -309,10 +311,15 @@ def _collect_rows(con, rows, waits, batch, deadline):
             boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
             try:
                 tokens, shares = measure(log, meta, start, end, boundaries, owners, not decoder_down)[1::3]
-            except codex.DecoderUnavailable:
-                # A compressed rollout and no working decoder now: read it on a later tick.
-                # Later compressed rollouts are skipped without another decode attempt; plain .jsonl ones still fill.
-                decoder_down = True
+            except codex.DecoderUnavailable as e:
+                # A compressed rollout that could not be decoded now: read it on a later tick, after the others.
+                # Without a decoder, later compressed rollouts are skipped without another attempt (plain .jsonl ones
+                # still fill); a decoder killed on this rollout leaves the others their try.
+                if not decoder_down:
+                    waits[row["log"]] = time.time()
+                    decoder_down = not isinstance(e, codex.DecoderKilled)
+                if time.monotonic() >= deadline:
+                    break
                 continue
             except (OSError, ValueError, TypeError, OverflowError):
                 tokens, shares = None, {}
@@ -328,11 +335,13 @@ def _collect_rows(con, rows, waits, batch, deadline):
             boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
             try:
                 tool, tokens, calls, patterns, shares = measure(log, meta, start, end, boundaries, owners)
-            except codex.DecoderUnavailable:
+            except codex.DecoderUnavailable as e:
                 # zstd is missing, cannot run or was killed: keep finished_at empty so a later tick reads the run
                 # again, after the others. It does not count toward the batch (TOOTHPASTE-117).
                 waits[row["log"]] = time.time()
-                decoder_down = True  # the split backfill below skips compressed rollouts this tick
+                # Without a decoder the split backfill skips compressed rollouts this tick; a kill on this rollout does
+                # not stop the others.
+                decoder_down = decoder_down or not isinstance(e, codex.DecoderKilled)
                 if time.monotonic() >= deadline:
                     break
                 continue

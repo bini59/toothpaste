@@ -34,6 +34,11 @@ class DecoderUnavailable(OSError):
     by a signal (not a broken file)."""
 
 
+class DecoderKilled(DecoderUnavailable):
+    """The zstd decoder ran but was stopped by a signal while reading one rollout. The decoder itself works, so other
+    rollouts are still worth a try (TOOTHPASTE-117)."""
+
+
 # Exit codes of a program that never ran: 126 cannot execute, 127 not found (e.g. the loader misses a library).
 _NOT_RUN = (126, 127)
 
@@ -60,7 +65,7 @@ def _lines(path):
             proc.stdout.close()
             if (code := proc.wait()) in _NOT_RUN or code < 0:
                 # A signal (OOM kill, shutdown, a timeout wrapper) says nothing about the file: read it again later.
-                raise DecoderUnavailable(f"zstd exited {code}")
+                raise (DecoderKilled if code < 0 else DecoderUnavailable)(f"zstd exited {code}")
             if code != 0:
                 raise OSError(f"zstd exited {code}")
         finally:
