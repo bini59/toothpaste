@@ -29,11 +29,14 @@ assert.deepEqual(byTitle(chartsFor("codex"), "리뷰 한 번 시간").series.map
   ["review_minutes_run_mean_codex", "review_minutes_run_p50_codex", "review_minutes_run_p75_codex", "review_minutes_run_p99_codex"]);
 for (const view of ["all", "codex", "claude", "compare"]) assert.equal(overviewChartsFor(view).length, production.length);
 assert.deepEqual(overviewChartsFor("compare").map((chart) => chart.title),
-  ["무개입 프로덕션 도달률", "프로덕션 티켓당 토큰", "티켓당 실질 작업 시간 · 평균", "티켓당 실질 리뷰 시간 · 평균",
+  ["무개입 프로덕션 도달률", "프로덕션 티켓당 토큰 (캐시 제외)", "티켓당 실질 작업 시간 · 평균", "티켓당 실질 리뷰 시간 · 평균",
     "작업 실행 한 번 시간 · 평균", "리뷰 한 번 시간 · 평균"]);
 const runRow = comparisonRowsFor("compare").find((row) => row.key === "work_minutes_run_p75");
 assert.deepEqual([runRow.label, runRow.name, runRow.detail], ["작업 실행 한 번 시간 · p75", "작업 실행 한 번 시간", "p75"]);
 assert.equal(comparisonRowsFor("all").find((row) => row.key === "first_review_approval").detail, null);
+const milestoneChart = compare.find((c) => c.series[0].key === "pr_to_merge_milestone_codex");
+assert.equal(milestoneChart.title, "PR 생성 → 머지 중앙값 · milestone");
+assert.deepEqual(milestoneChart.series.map((s) => s.key), ["pr_to_merge_milestone_codex", "pr_to_merge_milestone_claude"]);
 
 // One table row per metric; the comparison row carries both tools so a narrow screen shows them together.
 const rows = comparisonRowsFor("compare");
@@ -58,6 +61,11 @@ const period = {
 };
 const codex = chartsFor("codex");
 assert.equal(sample(period, codex[1].series[0]), "티켓 1/3개 · Codex만");
+// Cache reads have their own chart, split by tool like the cache-excluded tokens, with the same ticket note.
+assert.deepEqual(codex[2].series.map((s) => s.key), ["cache_read_per_ticket_codex"]);
+period.values.cache_read_per_ticket_codex = { value: 300, n: 1 };
+assert.equal(sample(period, codex[2].series[0]), "티켓 1/3개 · Codex만");
+assert.equal(comparisonRowsFor("compare").find((row) => row.key === "cache_read_per_ticket").short, "티켓당 캐시 읽기");
 assert.equal(sample(period, codex.find((c) => c.series[0].key === "tools_per_run_codex").series[0]), "실행 2/2개");
 const spreadValues = { work_minutes_ticket_p50_claude: { value: 12, n: 2 }, work_minutes_ticket_p75_claude: { value: 30, n: 2 },
   work_minutes_ticket_p99_claude: { value: null, n: 0 } };

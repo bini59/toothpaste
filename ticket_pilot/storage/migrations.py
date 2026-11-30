@@ -11,6 +11,7 @@ from .schema import PROJECT_TABLES
 
 
 UNSORTED = "unsorted"
+TOKEN_COLUMNS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
 
 
 def project_slug(name, gid=None) -> str:
@@ -81,6 +82,11 @@ _COLUMNS = {
     # TP-91: conversations belong to a project (several repos), not a repo
     # TP-103: read_id = the last assistant message the owner saw (unread = finished replies after it)
     "chat_conversations": {"project_id": "TEXT", "read_id": "INTEGER"},
+    # TOOTHPASTE-123: metric token totals split into input / cache read / cache write / output (tokens = the sum).
+    # Executions measured before the split are read again by metrics_usage.collect; split_unreadable = 1 once that
+    # re-read found no session file or a different total (the row keeps its earlier total only). Review shares keep
+    # their four columns (the old code inserts positionally); their split is the new metric_review_token_split table
+    "metric_agent_runs": dict.fromkeys(TOKEN_COLUMNS, "INTEGER") | {"split_unreadable": "INTEGER"},
     # deploy.py (배포 page): mode NULL = the weekday train. state_json = resumable step state, lock_until = tick claim
     "releases": {"mode": "TEXT", "ticket_gid": "TEXT", "step": "TEXT", "state_json": "TEXT", "version": "TEXT",
                  "requested_at": "TEXT", "lock_until": "TEXT"},

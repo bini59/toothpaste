@@ -17,18 +17,23 @@ type Unit = "percent" | "tokens" | "hours" | "minutes" | "rounds" | "calls" | "c
 // `metric` is the report key without the tool suffix; `key` is the value to read (`<metric>_<tool>` for one tool).
 // `totalOnly` metrics come from events not tied to a run, so the report has no per-tool values for them.
 // `spread` names an active-time metric reported as `<spread>_mean|p50|p75|p99` (plus `_<tool>` for one tool).
+// `short` is the name for the narrow comparison table, keeping the part that tells similar rows apart.
 export type Series = {
-  key: string; metric?: string; tool?: AgentTool; label: string; unit: Unit; sample: string; totalOnly?: boolean; spread?: string;
+  key: string; metric?: string; tool?: AgentTool; label: string; short?: string; unit: Unit; sample: string; totalOnly?: boolean;
+  spread?: string;
 };
 export type Chart = { title: string; series: Series[] };
 export const production: Series[] = [
   { key: "intervention_free", label: "무개입 프로덕션 도달률", unit: "percent", sample: "티켓" },
-  { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰", unit: "tokens", sample: "티켓" },
+  { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰 (캐시 제외)", short: "티켓당 토큰 (캐시 제외)", unit: "tokens", sample: "티켓" },
   { key: "work_minutes_ticket_mean", label: "티켓당 실질 작업 시간", unit: "minutes", sample: "티켓", spread: "work_minutes_ticket" },
   { key: "review_minutes_ticket_mean", label: "티켓당 실질 리뷰 시간", unit: "minutes", sample: "티켓", spread: "review_minutes_ticket" },
   { key: "work_minutes_run_mean", label: "작업 실행 한 번 시간", unit: "minutes", sample: "작업 실행", spread: "work_minutes_run" },
   { key: "review_minutes_run_mean", label: "리뷰 한 번 시간", unit: "minutes", sample: "리뷰", spread: "review_minutes_run" },
 ];
+export const cacheRead: Series = {
+  key: "cache_read_per_ticket", label: "프로덕션 티켓당 캐시 읽기 토큰", short: "티켓당 캐시 읽기", unit: "tokens", sample: "티켓",
+};
 export const stats = [["mean", "평균"], ["p50", "p50"], ["p75", "p75"], ["p99", "p99"]] as const;
 function spreadSeries(key: string, sample: string): Series[] {
   return stats.map(([stat, label]) => ({ key: `${key}_${stat}`, label, unit: "minutes", sample }));
@@ -40,8 +45,11 @@ function durationSeries(key: string): Series[] {
   }));
 }
 export const charts: Chart[] = [
-  ...production.map((metric) => ({ title: metric.label,
-    series: metric.spread ? spreadSeries(metric.spread, metric.sample) : [metric] })),
+  ...production.flatMap((metric) => [
+    { title: metric.label, series: metric.spread ? spreadSeries(metric.spread, metric.sample) : [metric] },
+    // A separate chart next to the tokens: cache reads are 20~40x the cache-excluded tokens and would flatten that line.
+    ...(metric.key === "tokens_per_ticket" ? [{ title: cacheRead.label, series: [cacheRead] }] : []),
+  ]),
   { title: "첫 AI 리뷰 승인율", series: [{ key: "first_review_approval", label: "첫 AI 리뷰 승인율", unit: "percent", sample: "PR" }] },
   { title: "PR당 평균 수정 라운드", series: [{ key: "rework_rounds", label: "PR당 평균 수정 라운드", unit: "rounds", sample: "PR" }] },
   { title: "PR 생성 → 머지 중앙값", series: durationSeries("pr_to_merge") },
@@ -116,6 +124,8 @@ export function comparisonRowsFor(view: View) {
       /** A duration line (평균, p50, milestone…) goes under the chart title on its own line, so a narrow table shows it. */
       name: line ? chart.title : base.label,
       detail: line ? base.label : null,
+      /** The name in the narrow table column (up to two lines). */
+      short: base.short ?? (line ? chart.title : base.label),
     };
   }));
 }
@@ -154,7 +164,7 @@ export function sample(period: Period, series: Series) {
   const n = period.values[series.key].n;
   const metric = series.metric ?? series.key;
   const scope = counts(period, series);
-  if (metric === "tokens_per_ticket") {
+  if (series.unit === "tokens") {
     const tickets = period.values[series.tool ? `intervention_free_${series.tool}` : "intervention_free"].n;
     return `티켓 ${n}/${tickets}개${tokenScope(scope) ? ` · ${tokenScope(scope)}` : ""}`;
   }

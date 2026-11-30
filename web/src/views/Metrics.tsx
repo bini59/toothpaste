@@ -6,8 +6,9 @@ import { ChatCompactions } from "./ChatCompactions";
 import { MetricChart } from "./metrics/MetricChart";
 import { MetricsDialog, MetricsStatus, MetricsTable } from "./metrics/MetricsTable";
 import { Method } from "./metrics/Method";
-import { chartsFor, comparisonRowsFor, counts, dateRange, day, display, integer, isPartial, markerDate, overviewChartsFor,
-  production, sample, seriesFor, spreadLine, views, type Chart, type Marker, type Period, type Report, type Series, type View,
+import { cacheRead, chartsFor, comparisonRowsFor, counts, dateRange, day, display, integer, isPartial, markerDate,
+  overviewChartsFor, production, sample, seriesFor, spreadLine, views, type Chart, type Marker, type Period, type Report, type Series,
+  type View,
 } from "./metrics/weeklyData";
 
 const sections = [
@@ -296,6 +297,10 @@ function OverviewValue({ period, series, named }: { period: Period; series: Seri
         {series.unit === "tokens" && <span className="ml-1 text-xs font-medium text-text-muted">토큰</span>}
       </p>
       {series.spread && <p className="mt-1 text-xs tabular-nums text-text-main">{spreadLine(period, series)}</p>}
+      {series.unit === "tokens" && <p className="mt-1 text-xs text-text-muted">
+        {cacheRead.label.replace("프로덕션 티켓당 ", "")} {display(
+          period.values[series.tool ? `${cacheRead.key}_${series.tool}` : cacheRead.key].value, cacheRead.unit)} (따로 집계)
+      </p>}
       <p className="mt-1 text-xs text-text-muted">{sample(period, series)}
         {series.unit === "tokens" && scope.linked_runs > 0 && ` · 사용량 기록 ${scope.token_runs}/${scope.linked_runs}개`}
       </p>
@@ -327,10 +332,10 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
       ]} renderRow={(row) => (
         <>
           <th scope="row" className="px-2 font-medium sm:px-3">
-            {row.series.length === 1 && !row.scope && !row.detail ? <span className="block truncate" title={row.label}>{row.label}</span>
+            {row.series.length === 1 && !row.scope && !row.detail ? <span className="line-clamp-2" title={row.label}>{row.short}</span>
               : <span className="flex min-w-0 items-center gap-1" title={row.label}>
                 <span className="min-w-0 flex-1">
-                  <span className="line-clamp-2 text-xs leading-4 sm:text-sm sm:leading-5">{row.name}</span>
+                  <span className="line-clamp-2 text-xs leading-4 sm:text-sm sm:leading-5">{row.short}</span>
                   {row.detail && <span className="block truncate text-xs leading-4 font-semibold">{row.detail}</span>}
                 </span>
                 {row.scope && <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">{row.scope}</span>}
