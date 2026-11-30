@@ -17,9 +17,7 @@ export function useHashNavigation(projects: Project[] | null, onNavigate: () => 
       if (next.view !== last.view) recordView(next.view);
       setRoute(next);
       onNavigate();
-      if (!(next.scrollScope === last.scrollScope && last.scrollScope.endsWith("/settings"))) {
-        window.scrollTo(0, 0);
-      }
+      window.scrollTo(0, 0);
       last = next;
     };
     window.addEventListener("hashchange", onHashChange);

@@ -1,12 +1,17 @@
 """Dashboard routing through real HTTP requests against a temporary database."""
+import base64
 import http.client
+import io
 import json
 import os
 import queue
+import stat
 import subprocess
 import tempfile
 import threading
+import tomllib
 import unittest
+import zipfile
 from contextlib import closing
 from datetime import datetime
 from http.server import ThreadingHTTPServer
@@ -15,7 +20,7 @@ from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import urlencode
 
-from ticket_pilot import chat, config, core, dispatch, notifications, pipeline, pr_tracking, review, runner, server, ticket_history
+from ticket_pilot import chat, config, core, dispatch, mcp_config, notifications, pipeline, pr_tracking, review, runner, server, ticket_history
 from ticket_pilot.briefs import write_brief
 from ticket_pilot.http_api import operations
 from ticket_pilot.storage import connection
@@ -65,6 +70,249 @@ class DashboardHTTPTest(unittest.TestCase):
             data = json.loads(raw) if response.getheader("Content-Type", "").startswith("application/json") else raw
             return response.status, data, dict(response.getheaders())
 
+    def skill(self, scope, *, method="GET", **values):
+        path = "/api/agents/skills"
+        if method == "POST":
+            return self.call(method, path, {**scope, **values})[:2]
+        query = {**scope, **values}
+        if "enabled" in query:
+            query["enabled"] = str(query["enabled"]).lower()
+        return self.call(method, f"{path}?{urlencode(query)}")[:2]
+
+    def test_skills_global_and_repository_lifecycle(self):
+        home = self.root / "home"
+        home.mkdir()
+        claude_config = home / "accounts" / "claude"
+        self.enterContext(mock.patch.dict(os.environ, HOME=str(home), CLAUDE_CONFIG_DIR=str(claude_config)))
+        original = "---\nname: demo\ndescription: 예제 스킬\n---\nDo the first step.\n"
+        for scope, active, location in (
+            ({"agent": "codex"}, home / ".agents" / "skills", "agents"),
+            ({"agent": "claude"}, claude_config / "skills", "claude"),
+            ({"agent": "agy"}, home / ".gemini" / "config" / "skills", "config"),
+            ({"agent": "codex", "repo": "dashboard"}, self.root / ".agents" / "skills", "agents"),
+            ({"agent": "claude", "repo": "dashboard"}, self.root / ".claude" / "skills", "claude"),
+            ({"agent": "agy", "repo": "dashboard"}, self.root / ".agent" / "skills", "agent"),
+        ):
+            with self.subTest(scope=scope):
+                target = {"name": "demo", "location": location}
+                installed = {**target, "enabled": True}
+                disabled = {**target, "enabled": False}
+                self.assertEqual(self.skill(scope, method="POST", action="install", content=original, **target)[0], 200)
+                package = active / "demo"
+                self.assertEqual((package / "SKILL.md").read_text(), original)
+                reference = package / "reference.txt"
+                reference.write_text("support")
+                self.assertIn(installed, self.skill(scope)[1]["skills"])
+                if scope == {"agent": "codex", "repo": "dashboard"}:
+                    self.assertIn(installed, self.skill({"agent": "agy", "repo": "dashboard"})[1]["skills"])
+                code, detail = self.skill(scope, **installed)
+                self.assertEqual(code, 200)
+                self.assertEqual(detail["content"], original)
+                changed = original + "Then stop.\n"
+                saved = {"method": "POST", "action": "save", "revision": detail["content_revision"], **installed}
+                self.assertEqual(self.skill(scope, **saved, content=changed)[0], 200)
+                self.assertEqual(self.skill(scope, **saved, content=original)[0], 409)
+                self.assertEqual(reference.read_text(), "support")
+                current = self.skill(scope, **installed)[1]
+                self.assertEqual(current["content"], changed)
+                self.assertEqual(self.skill(scope, method="POST", action="toggle", revision=current["revision"], **installed)[0], 200)
+                self.assertFalse(package.exists())
+                self.assertIn(disabled, self.skill(scope)[1]["skills"])
+                self.assertEqual(self.skill(scope, method="POST", action="install", content=original, **target)[0], 409)
+                parked = active.with_name("skills.disabled") / "demo"
+                self.assertEqual((parked / "reference.txt").read_text(), "support")
+                self.assertEqual(self.skill(scope, method="POST", action="toggle", revision=current["revision"], **disabled)[0], 200)
+                self.assertEqual(reference.read_text(), "support")
+                self.assertEqual(self.skill(scope, method="POST", action="delete", revision=current["revision"], **installed)[0], 200)
+                self.assertFalse(package.exists())
+
+    def test_skill_delete_rejects_stale_support_files(self):
+        scope = {"agent": "claude", "repo": "dashboard"}
+        target = {"location": "claude", "name": "demo", "enabled": True}
+        package = self.root / ".claude" / "skills" / "demo"
+        references = package / "references"
+        references.mkdir(parents=True)
+        manifest = package / "SKILL.md"
+        manifest.write_text("# Demo\n")
+        reference = references / "checks.txt"
+        reference.write_text("before")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (references / "linked").symlink_to(outside, target_is_directory=True)
+
+        def edit_reference():
+            info = reference.stat()
+            reference.write_text("edited")
+            os.utime(reference, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+        added = references / "new.txt"
+        for action, change, added_exists in (
+            ("edit", edit_reference, False),
+            ("add", lambda: added.write_text("new"), True),
+            ("remove", added.unlink, False),
+        ):
+            with self.subTest(action=action):
+                code, detail = self.skill(scope, **target)
+                self.assertEqual(code, 200)
+                change()
+                self.assertEqual(self.skill(scope, **target)[1]["content_revision"], detail["content_revision"])
+                code, response = self.skill(scope, method="POST", action="delete", revision=detail["revision"], **target)
+                self.assertEqual(code, 409, response)
+                self.assertEqual(reference.read_text(), "edited")
+                self.assertEqual(manifest.read_text(), "# Demo\n")
+                self.assertEqual(added.exists(), added_exists)
+
+        code, detail = self.skill(scope, **target)
+        self.assertEqual(code, 200)
+        external_file = outside / "keep.txt"
+        external_file.write_text("outside the package")
+        self.assertEqual(self.skill(scope, method="POST", action="delete", revision=detail["revision"], **target)[0], 200)
+        self.assertFalse(package.exists())
+        self.assertEqual(external_file.read_text(), "outside the package")
+
+    def test_skill_edit_with_unreadable_support_directory(self):
+        scope = {"agent": "claude", "repo": "dashboard"}
+        target = {"location": "claude", "name": "demo", "enabled": True}
+        package = self.root / ".claude" / "skills" / "demo"
+        references = package / "references"
+        references.mkdir(parents=True)
+        manifest = package / "SKILL.md"
+        manifest.write_text("# Demo\n")
+        support = references / "keep.txt"
+        support.write_text("support")
+        code, original = self.skill(scope, **target)
+        self.assertEqual(code, 200, original)
+        self.assertIsNotNone(original["revision"])
+
+        references.chmod(0o000)
+        self.addCleanup(references.chmod, 0o700)
+        try:
+            with os.scandir(references):
+                self.skipTest("The test process can read directories with mode 000")
+        except PermissionError:
+            pass
+
+        self.assertIn(target, self.skill(scope)[1]["skills"])
+        code, detail = self.skill(scope, **target)
+        self.assertEqual(code, 200, detail)
+        self.assertEqual(detail["content"], "# Demo\n")
+        self.assertEqual(detail["content_revision"], original["content_revision"])
+        self.assertIsNone(detail["revision"])
+        save = {"method": "POST", "action": "save", "revision": detail["content_revision"], **target}
+        self.assertEqual(self.skill(scope, content="# Edited\n", **save)[0], 200)
+        self.assertEqual(self.skill(scope, content="# Stale\n", **save)[0], 409)
+        for action in ("toggle", "delete"):
+            with self.subTest(action=action):
+                self.assertEqual(self.skill(scope, method="POST", action=action, revision=original["revision"], **target)[0], 409)
+        self.assertEqual(manifest.read_text(), "# Edited\n")
+        references.chmod(0o700)
+        self.assertEqual(support.read_text(), "support")
+
+    def test_skill_zip_install_and_path_validation(self):
+        scope = {"agent": "claude", "repo": "dashboard"}
+        target = {"method": "POST", "action": "install", "location": "claude"}
+        markdown = b"---\nname: example\ndescription: Sample\n---\nInstructions\n"
+
+        def zipped(extra):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as archive:
+                archive.writestr("example/SKILL.md", markdown)
+                archive.writestr(extra, b"support")
+                archive.writestr("__MACOSX/example/._SKILL.md", b"Finder metadata")
+                archive.writestr("example/.DS_Store", b"Finder metadata")
+            return base64.b64encode(buffer.getvalue()).decode()
+
+        executable = zipfile.ZipInfo("example/scripts/check.sh")
+        executable.create_system = 3
+        executable.external_attr = (stat.S_IFREG | 0o755) << 16
+        self.assertEqual(self.skill(scope, name="example", archive=zipped(executable), **target)[0], 200)
+        active = self.root / ".claude" / "skills"
+        script = active / "example" / "scripts" / "check.sh"
+        self.assertEqual(script.read_bytes(), b"support")
+        self.assertTrue(script.stat().st_mode & stat.S_IXUSR)
+        self.assertFalse((active / "example" / ".DS_Store").exists())
+
+        symlink = zipfile.ZipInfo("example/link")
+        symlink.create_system = 3
+        symlink.external_attr = (stat.S_IFLNK | 0o777) << 16
+        for invalid in ("example/../escape", "/absolute", "example/.Git/config", symlink):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.skill(scope, name="unsafe", archive=zipped(invalid), **target)[0], 400)
+                self.assertFalse((active / "unsafe").exists())
+        self.assertEqual(self.skill(scope, name="../escape", content=markdown.decode(), **target)[0], 400)
+        self.assertEqual(self.skill(scope, location="claude", name="../example", enabled=True)[0], 400)
+        self.assertEqual(self.skill({**scope, "repo": "unknown"})[0], 404)
+        self.assertEqual(self.skill(scope, location="arbitrary", name="example", enabled=True)[0], 400)
+
+        other = self.root / "outside"
+        other.mkdir()
+        (other / "SKILL.md").write_bytes(markdown)
+        (active / "dir-link").symlink_to(other, target_is_directory=True)
+        (active / "file-link").mkdir()
+        (active / "file-link" / "SKILL.md").symlink_to(other / "SKILL.md")
+        self.assertEqual(self.skill(scope, location="claude", name="file-link", enabled=True)[0], 409)
+        linked = {"location": "claude", "name": "dir-link", "enabled": True}
+        self.assertIn({**linked, "linked": True}, self.skill(scope)[1]["skills"])
+        code, detail = self.skill(scope, **linked)
+        self.assertEqual(code, 200)
+        self.assertTrue(detail["linked"])
+        self.assertIsNone(detail["content"])
+        change = {**linked, "method": "POST", "revision": detail["revision"]}
+        self.assertEqual(self.skill(scope, action="save", content=markdown.decode(),
+                                    **{**change, "revision": detail["content_revision"]})[0], 409)
+        self.assertEqual(self.skill(scope, action="toggle", **change)[0], 200)
+        self.assertTrue((active.with_name("skills.disabled") / "dir-link").is_symlink())
+        self.assertEqual(self.skill(scope, action="delete", **{**change, "enabled": False})[0], 200)
+        self.assertEqual([skill["name"] for skill in self.skill(scope)[1]["skills"]], ["example"])
+        (self.root / ".agents").symlink_to(other, target_is_directory=True)
+        self.assertEqual(self.skill({"agent": "codex", "repo": "dashboard"}, name="unsafe", content=markdown.decode(),
+                                    **{**target, "location": "agents"})[0], 409)
+        self.assertEqual(list(other.iterdir()), [other / "SKILL.md"])
+
+    def test_codex_nested_skills_and_invalid_content(self):
+        scope = {"agent": "codex", "repo": "dashboard"}
+        target = {"location": "agents", "name": "demo"}
+        valid = "---\nname: demo\ndescription: >-\n  Do a task\n---\nInstructions\n"
+        self.assertEqual(self.skill(scope, method="POST", action="install", content="# Missing metadata", **target)[0], 400)
+        self.assertEqual(self.skill(scope, method="POST", action="install", content=valid, **target)[0], 200)
+        direct = {**target, "enabled": True}
+        first = self.skill(scope, **direct)[1]
+        self.assertEqual(self.skill(scope, method="POST", action="delete", revision=first["revision"], **direct)[0], 200)
+        self.assertEqual(self.skill(scope, method="POST", action="install", content=valid, **target)[0], 200)
+        self.assertEqual(self.skill(scope, method="POST", action="delete", revision=first["revision"], **direct)[0], 409)
+
+        active = self.root / ".agents" / "skills"
+        group = active / "group"
+        group.mkdir()
+        (active / "demo").rename(group / "demo")
+        nested = {**direct, "name": "group/demo"}
+        self.assertIn(nested, self.skill(scope)[1]["skills"])
+        (group / "demo" / "SKILL.md").write_bytes(b"\xffbroken")
+        code, detail = self.skill(scope, **nested)
+        self.assertEqual(code, 200)
+        self.assertIn("UTF-8", detail["content_error"])
+        self.assertEqual(self.skill(scope, method="POST", action="toggle", revision=detail["revision"], **nested)[0], 200)
+        self.assertFalse((group / "demo").exists())
+        self.assertTrue((active.with_name("skills.disabled") / "group" / "demo" / "SKILL.md").is_file())
+        self.assertEqual(self.skill(scope, method="POST", action="delete", revision=detail["revision"],
+                                    **{**nested, "enabled": False})[0], 200)
+
+    def test_skill_routes_require_docker_admin(self):
+        path = "/api/agents/skills"
+        body = {"agent": "claude", "repo": "dashboard", "location": "claude", "name": "hello",
+                "action": "install", "content": "# Hello"}
+        headers = {"Origin": f"http://127.0.0.1:{self.srv.server_port}"}
+        with mock.patch.dict(os.environ, TP_MODE="docker", TP_ADMINS="owner"), \
+             mock.patch.object(server.DU, "maintenance", return_value=False):
+            self.assertEqual(self.call("GET", f"{path}?agent=claude&repo=dashboard")[0], 401)
+            with mock.patch.object(server.L, "session_login", return_value="member"):
+                self.assertEqual(self.call("GET", f"{path}?agent=claude&repo=dashboard")[0], 403)
+                self.assertEqual(self.call("POST", path, body, **headers)[0], 403)
+            self.assertFalse((self.root / ".claude").exists())
+            with mock.patch.object(server.L, "session_login", return_value="owner"):
+                self.assertEqual(self.call("POST", path, body, **headers)[0], 200)
+                self.assertEqual(self.call("GET", f"{path}?agent=claude&repo=dashboard")[0], 200)
+
     def test_chat_projects_tickets_and_monitoring(self):
         code, data, _ = self.call("GET", "/api/projects")
         self.assertEqual(code, 200)
@@ -103,6 +351,255 @@ class DashboardHTTPTest(unittest.TestCase):
                 self.assertEqual(self.call(method, path)[:2], (404, {"error": "not found"}))
         self.assertEqual(self.call("GET", "/api/chat/compactions?")[:2], (200, {"rows": []}))
         self.assertEqual(self.call("GET", "/api/onboard/clone?id=bad")[:2], (404, {"error": "not found"}))
+
+    def test_mcp_crud_uses_native_files_and_hides_values(self):
+        profile = self.root / "profile"
+        codex = self.root / "codex"
+        claude = self.root / "claude"
+        fixtures = (
+            ("codex", "", codex / "config.toml", "mcp_servers", {"url": "https://example.test/mcp"}),
+            ("claude", "", claude / ".claude.json", "mcpServers", {"type": "http", "url": "https://example.test/mcp"}),
+            ("agy", "", profile / ".gemini/config/mcp_config.json", "mcpServers", {"serverUrl": "https://example.test/mcp"}),
+            ("codex", "dashboard", self.root / ".codex/config.toml", "mcp_servers", {"url": "https://example.test/mcp"}),
+            ("claude", "dashboard", self.root / ".mcp.json", "mcpServers", {"type": "http", "url": "https://example.test/mcp"}),
+            ("agy", "dashboard", self.root / ".agents/mcp_config.json", "mcpServers", {"serverUrl": "https://example.test/mcp"}),
+        )
+        self.enterContext(mock.patch.dict(os.environ, CODEX_HOME=str(codex), CLAUDE_CONFIG_DIR=str(claude)))
+        self.enterContext(mock.patch.object(Path, "home", return_value=profile))
+        for tool, repo, path, key, replacement in fixtures:
+            with self.subTest(tool=tool, repo=repo):
+                other = {"command": "existing", "env": {"FIXTURE": "private-value"}}
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if tool == "codex":
+                    path.write_text('# keep this comment\nmodel = "model"\n'
+                                    'mcp_servers."other" = { command = "existing", env = { FIXTURE = "private-value" } }\n'
+                                    "[profile]\nnotes = '''\n[mcp_servers.not_a_header]\n'''\n")
+                    parse = tomllib.loads
+                else:
+                    path.write_text(json.dumps({"unrelated": {"keep": True}, key: {"other": other}}))
+                    parse = json.loads
+                original = parse(path.read_text())
+                url = "/api/agents/mcp?" + urlencode({"tool": tool, "repo": repo})
+                code, listed, headers = self.call("GET", url)
+                self.assertEqual((code, headers["Cache-Control"]), (200, "no-store"))
+                self.assertEqual(listed["path"], str(path.resolve()))
+                self.assertEqual([entry["name"] for entry in listed["servers"]], ["other"])
+                self.assertNotIn("private-value", json.dumps(listed))
+                req = {"tool": tool, "repo": repo, "name": "demo", "revision": listed["revision"],
+                       "action": "add", "patch": {"command": "fixture", "args": ["one argument", "--flag"]}}
+                code, added, _ = self.call("POST", "/api/agents/mcp", req)
+                self.assertEqual(code, 200, added)
+                self.assertEqual(self.call("POST", "/api/agents/mcp", req)[0], 409)
+                self.assertEqual(parse(path.read_text())[key]["demo"], req["patch"])
+                req.update(action="edit", revision=added["revision"], patch={"command": None, "args": None, **replacement})
+                code, edited, _ = self.call("POST", "/api/agents/mcp", req)
+                self.assertEqual(code, 200, edited)
+                self.assertEqual(parse(path.read_text())[key]["demo"], replacement)
+                self.assertNotIn("example.test", json.dumps(edited))
+                req.update(action="remove", revision=edited["revision"])
+                self.assertEqual(self.call("POST", "/api/agents/mcp", req)[0], 200)
+                self.assertEqual(parse(path.read_text()), original)
+                if tool == "codex":
+                    self.assertTrue(path.read_text().startswith('# keep this comment\nmodel = "model"\n'))
+
+    def test_mcp_rejects_members_invalid_input_and_external_file_changes(self):
+        path = self.root / ".mcp.json"
+        url = "/api/agents/mcp?tool=claude&repo=dashboard"
+        code, empty, _ = self.call("GET", url)
+        self.assertEqual(code, 200)
+        req = {"tool": "claude", "repo": "dashboard", "action": "add", "name": "demo",
+               "revision": empty["revision"], "patch": {"command": "fixture"}}
+        with mock.patch.dict(os.environ, TP_MODE="docker", TP_ADMINS="admin"), \
+             mock.patch.object(server.L, "session_login", return_value="member"):
+            self.assertEqual(self.call("GET", url)[0], 403)
+            self.assertEqual(self.call("POST", "/api/agents/mcp", req, Origin="http://dashboard.test",
+                                       Host="dashboard.test")[0], 403)
+        self.assertEqual(self.call("POST", "/api/agents/mcp", {**req, "patch": {"url": "file:///etc/passwd"}})[0], 400)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.call("POST", "/api/agents/mcp", req)[0], 200)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        _, listed, _ = self.call("GET", url)
+        content = b'{"mcpServers":{"demo":{"command":"new"}}}'
+        path.write_bytes(content)
+        self.assertEqual(self.call("POST", "/api/agents/mcp", {**req, "action": "remove", "revision": listed["revision"]})[0], 409)
+        self.assertEqual(path.read_bytes(), content)
+        self.assertEqual(self.call("GET", "/api/agents/mcp?tool=claude&repo=unknown")[0], 404)
+        path.unlink()
+        path.symlink_to(self.root.parent / "mcp-outside-repo")
+        self.assertEqual(self.call("GET", url)[0], 400)
+
+    def test_mcp_malformed_config_is_never_replaced(self):
+        path = self.root / ".codex/config.toml"
+        path.parent.mkdir()
+        original = b"[broken"
+        path.write_bytes(original)
+        url = "/api/agents/mcp?tool=codex&repo=dashboard"
+        self.assertEqual(self.call("GET", url)[0], 400)
+        req = {"tool": "codex", "repo": "dashboard", "action": "add", "name": "demo",
+               "revision": mcp_config._revision(path.resolve(), ("mcp_servers",), original),
+               "patch": {"command": "fixture"}}
+        self.assertEqual(self.call("POST", "/api/agents/mcp", req)[0], 400)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_mcp_claude_local_edits_default_cli_scope(self):
+        profile = self.root / ".claude.json"
+        self.enterContext(mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(self.root)))
+        doc = {"mcpServers": {"global": {"command": "global"}},
+               "projects": {str(self.root.resolve()): {"mcpServers": {"local": {
+                   "command": "local", "env": {"KEEP": "private", "REMOVE": "old"}}},
+                                                     "hasTrustDialogAccepted": True}}}
+        profile.write_text(json.dumps(doc))
+        _, local, _ = self.call("GET", "/api/agents/mcp?tool=claude&repo=dashboard&claude_local=1")
+        self.assertEqual([entry["name"] for entry in local["servers"]], ["local"])
+        _, glob, _ = self.call("GET", "/api/agents/mcp?tool=claude")
+        self.assertEqual([entry["name"] for entry in glob["servers"]], ["global"])
+        req = {"tool": "claude", "repo": "dashboard", "claude_local": True, "name": "local",
+               "action": "edit", "revision": local["revision"],
+               "patch": {"args": ["--example"], "env": {"NEW": "example", "REMOVE": None}}}
+        self.assertEqual(self.call("POST", "/api/agents/mcp", {**req, "revision": glob["revision"]})[0], 409)
+        self.assertEqual(self.call("POST", "/api/agents/mcp", req)[0], 200)
+        doc["projects"][str(self.root.resolve())]["mcpServers"]["local"].update(
+            args=["--example"], env={"KEEP": "private", "NEW": "example"})
+        self.assertEqual(json.loads(profile.read_text()), doc)
+
+    def test_mcp_native_transport_and_optional_field_validation(self):
+        code, agy, _ = self.call("GET", "/api/agents/mcp?tool=agy&repo=dashboard")
+        self.assertEqual(code, 200)
+        req = {"tool": "agy", "repo": "dashboard", "name": "remote", "action": "add",
+               "revision": agy["revision"], "patch": {"url": "https://example.test/mcp"}}
+        self.assertEqual(self.call("POST", "/api/agents/mcp", {**req, "patch": {"serverUrl": "wss://example.test/mcp"}})[0], 400)
+        _, added, _ = self.call("POST", "/api/agents/mcp", req)
+        req.update(action="edit", revision=added["revision"], patch={"disabled": True})
+        self.assertEqual(self.call("POST", "/api/agents/mcp", req)[1]["servers"][0]["enabled"], False)
+        code, codex, _ = self.call("GET", "/api/agents/mcp?tool=codex&repo=dashboard")
+        self.assertEqual(code, 200)
+        req.update(tool="codex", action="add", revision=codex["revision"],
+                   patch={"command": "fixture", "enabled_tools": "read_only"})
+        self.assertEqual(self.call("POST", "/api/agents/mcp", req)[0], 400)
+
+    def test_mcp_rejects_invalid_codex_options_without_replacing_config(self):
+        profile = self.root / "codex"
+        self.enterContext(mock.patch.dict(os.environ, CODEX_HOME=str(profile)))
+        invalid = (
+            ("tools", {"tools": {"example": "bad"}}),
+            ("approval_mode", {"tools": {"example": {"approval_mode": "bad"}}}),
+            ("output_token_limit", {"tools": {"example": {"output_token_limit": 0}}}),
+            ("output_token_limit", {"tools": {"example": {"output_token_limit": True}}}),
+            ("default_tools_approval_mode", {"default_tools_approval_mode": "bad"}),
+            ("env_vars", {"env_vars": [{"source": "local"}]}),
+            ("env_vars", {"env_vars": [{"name": "MCP_TEST", "source": "bad"}]}),
+            ("env_vars", {"env_vars": [{"name": "MCP_TEST", "extra": True}]}),
+            ("oauth.client_id", {"command": None, "url": "https://example.test/mcp",
+                                 "oauth": {"client_id": False}}),
+            ("oauth.callback_port", {"command": None, "url": "https://example.test/mcp",
+                                     "oauth": {"callback_port": 65536}}),
+            ("oauth.client_secret", {"command": None, "url": "https://example.test/mcp",
+                                     "oauth": {"client_secret": "fixture"}}),
+            ("omit_tools_from", {"omit_tools_from": ["bad"]}),
+            ("startup_readiness", {"startup_readiness": "bad"}),
+            ("tool_input_schema_max_bytes", {"tool_input_schema_max_bytes": 0}),
+            ("http_headers", {"http_headers": {"X-Test": "fixture"}}),
+            ("저장할 수 없어요", {"future_option": {"limit": 2**63}}),
+        )
+        original = b'# keep this comment\n[mcp_servers.demo]\ncommand = "fixture"\n'
+        for repo, path in (("", profile / "config.toml"), ("dashboard", self.root / ".codex/config.toml")):
+            path.parent.mkdir()
+            url = "/api/agents/mcp?" + urlencode({"tool": "codex", "repo": repo})
+            for field, patch in invalid:
+                with self.subTest(repo=repo, field=field, patch=patch):
+                    path.write_bytes(original)
+                    code, listed, _ = self.call("GET", url)
+                    self.assertEqual(code, 200)
+                    req = {"tool": "codex", "repo": repo, "action": "edit", "name": "demo",
+                           "revision": listed["revision"], "patch": patch}
+                    code, response, _ = self.call("POST", "/api/agents/mcp", req)
+                    self.assertEqual(code, 400, response)
+                    self.assertIn(field, response["error"])
+                    self.assertEqual(path.read_bytes(), original)
+
+    def test_mcp_saves_valid_codex_options_and_preserves_nested_patch_semantics(self):
+        profile = self.root / "codex"
+        self.enterContext(mock.patch.dict(os.environ, CODEX_HOME=str(profile)))
+        code, listed, _ = self.call("GET", "/api/agents/mcp?tool=codex")
+        self.assertEqual(code, 200)
+        patch = {"url": "https://example.test/mcp", "enabled": False,
+                 "oauth": {"client_id": "fixture", "callback_port": 4567},
+                 "default_tools_approval_mode": "auto",
+                 "tools": {"example": {"approval_mode": "prompt", "output_token_limit": 100},
+                           "remove": {"approval_mode": "writes"}}}
+        req = {"tool": "codex", "repo": "", "action": "add", "name": "demo",
+               "revision": listed["revision"], "patch": patch}
+        path = profile / "config.toml"
+        invalid = {**patch, "tools": {"example": "bad"}}
+        self.assertEqual(self.call("POST", "/api/agents/mcp", {**req, "patch": invalid})[0], 400)
+        self.assertFalse(path.exists())
+        code, added, _ = self.call("POST", "/api/agents/mcp", req)
+        self.assertEqual(code, 200, added)
+        self.assertEqual(tomllib.loads(path.read_text())["mcp_servers"]["demo"], patch)
+        req.update(action="edit", revision=added["revision"],
+                   patch={"tools": {"example": {"output_token_limit": 200}, "remove": None}})
+        code, edited, _ = self.call("POST", "/api/agents/mcp", req)
+        self.assertEqual(code, 200, edited)
+        expected = {**patch, "tools": {"example": {"approval_mode": "prompt", "output_token_limit": 200}}}
+        self.assertEqual(tomllib.loads(path.read_text())["mcp_servers"]["demo"], expected)
+
+    def test_agent_preview_uses_drafts_without_writing_settings(self):
+        path = "/api/config/agent-preview"
+        draft = {"agent": "codex", "agents": {
+            "work": {"tool": "claude", "model": "opus", "effort": "high", "ultracode": True},
+            "review": {"model": "review-model"},
+        }}
+        before = config.current(self.con)
+        history = config.history(con=self.con)
+        code, data, _ = self.call("POST", path, draft)
+        self.assertEqual(code, 200)
+        self.assertEqual(data, {
+            "work": {"values": {"tool": "claude", "model": "opus", "effort": "high", "ultracode": True},
+                     "sources": dict.fromkeys(("tool", "model", "effort", "ultracode"), "role")},
+            "review": {"values": {"tool": "codex", "model": "review-model", "effort": None, "ultracode": False},
+                       "sources": {"tool": "global", "model": "role", "effort": "cli", "ultracode": "cli"}},
+            "check": {"values": {"tool": "codex", "model": None, "effort": None, "ultracode": False},
+                      "sources": {"tool": "global", "model": "cli", "effort": "cli", "ultracode": "cli"}},
+        })
+        for empty in (None, {}, {"model": None, "ultracode": False}):
+            with self.subTest(empty=empty):
+                self.assertEqual(self.call("POST", path, {**draft, "repo_agent": empty})[:2],
+                                 (200, {"work": data["work"]}))
+        code, override, _ = self.call("POST", path, {**draft, "repo_agent": {"effort": "low"}})
+        self.assertEqual((code, override), (200, {
+            "work": {"values": {"tool": "claude", "model": None, "effort": "low", "ultracode": False},
+                     "sources": {"tool": "role", "model": "cli", "effort": "repo", "ultracode": "cli"}},
+        }))
+        self.assertEqual(config.current(self.con), before)
+        self.assertEqual(config.history(con=self.con), history)
+
+    def test_agent_preview_rejects_malformed_drafts(self):
+        path = "/api/config/agent-preview"
+        cases = [[], {"agent": "missing", "agents": {}}, {"agent": "codex", "agents": []},
+                 {"agent": "codex", "agents": {"work": {"model": []}}},
+                 {"agent": "codex", "agents": {}, "repo_agent": "claude"}]
+        for body in cases:
+            with self.subTest(body=body):
+                code, data, _ = self.call("POST", path, body)
+                self.assertEqual(code, 400)
+                self.assertTrue(data["errors"])
+
+    def test_agent_preview_validates_the_inherited_tool_and_reports_model_effort(self):
+        path = "/api/config/agent-preview"
+        with mock.patch.object(config, "agent_models", side_effect=AssertionError("preview invoked the catalog loader")):
+            code, data, _ = self.call("POST", path, {
+                "agent": "agy", "agents": {"work": {"model": "gemini-4-neon-high"}},
+            })
+            self.assertEqual(code, 200)
+            self.assertEqual(data["work"]["values"]["effort"], "high")
+            self.assertEqual(data["work"]["sources"]["effort"], "model")
+
+            for agent, card, field in (("codex", {"ultracode": True}, "ultracode"),
+                                       ("claude", {"effort": "ultra"}, "effort")):
+                with self.subTest(agent=agent):
+                    code, data, _ = self.call("POST", path, {"agent": agent, "agents": {"work": card}})
+                    self.assertEqual(code, 400)
+                    self.assertIn(f"global.agents.work.{field}", data["errors"][0])
 
     def history(self, gid="gh:example/dashboard#1", project="demo"):
         return self.call("GET", "/api/tickets/history?" + urlencode({"project": project, "ticket": gid}))[:2]
@@ -639,6 +1136,47 @@ class DashboardHTTPTest(unittest.TestCase):
             message_transcript.unlink()
             data = self.history("legacy")[1]
             self.assertEqual([r["text"] for r in data["timeline"] if r["category"] == "message"], [reason])
+
+    def test_ticket_history_recovers_codex_final_answer_only(self):
+        logs = self.root / "agents"
+        logs.mkdir()
+        codex_home = self.root / "codex"
+        start = datetime.fromisoformat("2026-11-01T00:00:00Z").timestamp()
+        reason = "agent exited (code 1) without marking the PR ready"
+        self.con.executemany("INSERT INTO tickets(gid,key,repo_override,stage) VALUES (?,?,'dashboard','blocked')",
+                             [("done", "T-1"), ("stopped", "T-2")])
+
+        def saved_run(gid, sid, records):
+            log = logs / f"{gid}.log"
+            # setup output quotes another id; the CLI header follows the wrapper's agent marker
+            mark = "0123456789abcdef"
+            log.write_text(f"--- worktree setup ({mark})\nsession id: {'f' * 8}-0000-0000-0000-{'0' * 12}\n" + "x\n" * 12000
+                           + f"--- agent ({mark})\nOpenAI Codex v0.172.0\n--------\nmodel: m\nsession id: {sid}\n--------\n")
+            Path(f"{log}.json").write_text(json.dumps({"agent": "codex", "cwd": str(self.root), "session": None,
+                                                       "started": start, "transcript_home": str(codex_home)}))
+            folder = codex_home / "sessions" / "2026" / "11" / "01"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"rollout-2026-11-01T00-00-00-{sid}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+                {"type": "session_meta", "timestamp": "2026-11-01T00:00:00Z", "payload": {"id": sid}},
+                *({"type": "response_item", "timestamp": f"2026-11-01T00:00:0{i + 1}Z", "payload": {
+                    "type": "message", "role": "assistant", "phase": phase,
+                    "content": [{"type": "output_text", "text": text}]}} for i, (phase, text) in enumerate(records))]))
+            core.event(self.con, "agent_exit", "job: BLOCKED: mixed log", gid)
+            exit_event = self.con.execute("SELECT last_insert_rowid()").fetchone()[0]
+            notifications.blocked(self.con, gid, f"BLOCKED: mixed log\n({reason}; log {log})", "dashboard")
+            self.con.execute("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,exit_event,started_at,finished_at)
+                                VALUES (?,'work',?,?,?,?)""", (str(log), gid, exit_event, start, start + 5))
+
+        saved_run("done", "01a22acf-8923-7d83-99f5-8adf0a5de93e",
+                  [("commentary", "Checking the schema"), ("final_answer", "Which table?")])
+        saved_run("stopped", "01a22acf-8923-7d83-99f5-8adf0a5de93f", [("commentary", "Checking the schema")])
+        self.con.commit()
+        with mock.patch.object(runner, "LOGS", logs):
+            for gid, text in (("done", f"Which table?\n{reason}"), ("stopped", reason)):
+                code, data = self.history(gid)
+                self.assertEqual(code, 200)
+                self.assertEqual([r["text"] for r in data["timeline"] if r["category"] == "message"], [text])
+                self.assertNotIn("Checking the schema", json.dumps(data))
 
     def test_callbacks_static_assets_and_downloads(self):
         dist = self.root / "web" / "dist"

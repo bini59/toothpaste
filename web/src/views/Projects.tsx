@@ -10,7 +10,6 @@ import { List as MilestoneList } from "./Milestones";
 import { Onboard } from "./Onboard";
 import { ProjectChat } from "./ProjectChat";
 import { ProjectSettings } from "./settings/ProjectSettings";
-import { RepoSettings } from "./settings/RepoSettings";
 import { SOURCE_LABEL } from "./settings/projectFields";
 import { Tickets } from "./Tickets";
 
@@ -72,7 +71,14 @@ export function Projects({ s, I, sub, onChanged, actions, list, error, onReload:
   if (!list) return <p className="text-sm text-text-muted">{error ? `프로젝트를 불러오지 못했어요: ${error}` : "불러오는 중…"}</p>;
 
   // 프로젝트 추가 wizard (TP-93): a new project, or only its 레포 step for an existing project / 미분류
-  const saved = async (pid: string) => { await load(); setAdding(""); onChanged(); location.hash = projectHref(pid, "settings"); };
+  const saved = async (pid: string) => {
+    await load();
+    setAdding("");
+    onChanged();
+    location.hash = adding === "repo" && cur && !cur.unsorted
+      ? projectHref(pid, "settings", conv || cur.repo || "project", "repos")
+      : projectHref(pid, "settings");
+  };
   if (adding === "repo" || (!cur && (adding === "project" || !list.length))) {
     return (
       <Onboard projectId={adding === "repo" ? cur?.id ?? "unsorted" : undefined}
@@ -132,8 +138,6 @@ export function Projects({ s, I, sub, onChanged, actions, list, error, onReload:
       <Icon className="h-4 w-4" aria-hidden /> {label}
     </a>
   );
-  // 설정: the repo whose settings show below the project's own (#projects/<id>/settings/<repo>), default repo first
-  const repo = cur.repos.find((r) => r.name === conv)?.name ?? cur.repo;
   const small = [cur.description, cur.repos.map((r) => r.name).join(", "), cur.path].filter(Boolean);
   return (
     <div className={cn("min-w-0", full ? "flex min-h-0 flex-1 flex-col" : "space-y-4")}>
@@ -159,33 +163,8 @@ export function Projects({ s, I, sub, onChanged, actions, list, error, onReload:
         </p>
       </div>
       {section === "settings" ? (
-        <div className="space-y-6">
-          {cur.unsorted ? (
-            <p className="text-sm text-text-muted">어느 프로젝트에도 속하지 않은 레포예요. 새 프로젝트를 만들거나 기존 프로젝트 설정에서 레포를 추가하면 여기서 빠져요.</p>
-          ) : (
-            <>
-              <div className="flex justify-end">
-                <Button size="sm" variant="secondary" onClick={() => setAdding("repo")}><Plus className="h-4 w-4" /> 새 레포 등록</Button>
-              </div>
-              <ProjectSettings id={cur.id} onChanged={() => { load(); onChanged(); }} onDeleted={() => { location.hash = "#projects"; }} />
-            </>
-          )}
-          {repo && (
-            <section className="space-y-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-base font-bold text-text-main">레포별 설정</h2>
-                {cur.repos.map((r) => (
-                  <a key={r.name} href={projectHref(cur.id, "settings", r.name, part)} aria-current={r.name === repo ? "page" : undefined}
-                    className={cn("rounded-lg border px-2.5 py-1 font-mono text-xs transition-colors",
-                      r.name === repo ? "border-primary bg-primary-50 text-primary-700" : "border-border text-text-muted hover:text-text-main")}>
-                    {r.name}{r.default && " (기본)"}
-                  </a>
-                ))}
-              </div>
-              <RepoSettings name={repo} s={s} section={part} href={(k) => projectHref(cur.id, "settings", repo, k)} onChanged={() => { load(); onChanged(); }} />
-            </section>
-          )}
-        </div>
+        <ProjectSettings project={cur} s={s} repoParam={conv} part={part} onRegister={() => setAdding("repo")}
+          onChanged={() => { load(); onChanged(); }} onDeleted={() => { location.hash = "#projects"; }} />
       ) : section === "board" ? (
         <Board s={s} I={I} project={cur} projects={list} {...actions} />
       ) : section === "milestones" ? (

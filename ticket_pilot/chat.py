@@ -376,7 +376,7 @@ def stop(ident: str) -> None:
                          (ident,)).fetchall():
         R.stop(r["handle"])
         _, end = R.window(r["handle"])
-        usage = R.claude_turn_usage(r["handle"], end)
+        usage = R.turn_usage(r["handle"], end)
         con.execute(f"UPDATE chat_messages SET text=?, failed=1, finished_at=?, {_USAGE_UPDATE} WHERE id=? AND text IS NULL",
                     (R.last_message(r["handle"], REPLY_LIMIT) or "(중단했어요)", now(), *usage, r["id"]))
     con.commit()
@@ -457,7 +457,8 @@ def send(ident: str, text: str, files: list | None = None) -> int:
     dirs = [r["path"] for r in p["repos"][1:] if r["path_ok"]]
     try:
         handle = R.launch(p["path"], msg if resume else prompt(p, msg), f"chat-{p['id']}-{ident}", agent=agent,
-                          resume=resume, split_stderr=True, images=images, add_dirs=dirs, chat_turn=(ident, turn))
+                          resume=resume, split_stderr=True, images=images, add_dirs=dirs, chat_turn=(ident, turn),
+                          repo=p["repo"])
     except Exception as e:  # noqa: BLE001
         con.execute("UPDATE chat_messages SET text=?, failed=1, finished_at=? WHERE id=?",
                     (f"(에이전트를 시작하지 못했어요: {e})", now(), turn))
@@ -494,7 +495,7 @@ def _finalize(con, row) -> None:
             reply += f"\n\n```\n{err}\n```"
     _, end = R.window(row["handle"])
     finished_at = _finished_at(end)
-    usage = R.claude_turn_usage(row["handle"], end)
+    usage = R.turn_usage(row["handle"], end)
     agent, sid = R.session(row["handle"])
     finished = con.execute(f"""UPDATE chat_messages SET text=?, failed=?, finished_at=?, claude_session_id=?, {_USAGE_UPDATE}
                                WHERE id=? AND text IS NULL""",

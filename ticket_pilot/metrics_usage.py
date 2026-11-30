@@ -7,10 +7,10 @@ import os
 import re
 import time
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import chat_usage, runner
+from .agents import SHELL_TOOLS, reader, timestamp  # noqa: F401 (timestamp is imported from here)
 from .core import meta_get, meta_set
 
 LOG_NAME = re.compile(r"(.+)-\d{8}-\d{6}-\d{6}\.log\.json$")
@@ -22,18 +22,7 @@ DEV = re.compile(SHELL_START + r"(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|st
                  r"(?:next|nuxt|astro)\s+dev\b|python(?:3)?\s+(?:-m\s+http\.server|manage\.py\s+runserver)\b|"
                  r"(?:uvicorn|gunicorn)\s+\w|flask\s+run\b|docker\s+compose\s+(?:up|restart)\b)")
 WAIT = re.compile(SHELL_START + r"(?:sleep\s+(?:\d|\$)|for\s+\w+\s+in\s+\$\(\s*seq\b|until\s+)")
-SHELL_TOOLS = {"bash", "exec_command", "run_command", "shell", "terminal"}
-CODEX_TOOL_ITEMS = {"function_call", "custom_tool_call", "local_shell_call", "web_search_call",
-                    "image_generation_call", "mcp_tool_call"}
 SCRIPT_CMD = re.compile(r"""["']?cmd["']?\s*:\s*(?:String\.raw\s*)?(?P<q>["'`])(?P<body>(?:\\.|(?!(?P=q))[\s\S])*)(?P=q)""")
-
-
-def timestamp(value) -> float | None:
-    try:
-        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return (stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)).timestamp()
-    except (AttributeError, ValueError, OverflowError, OSError):
-        return None
 
 
 def _meta(log: Path) -> dict:
@@ -147,69 +136,6 @@ def _review_windows(con, log, start, end):
     return boundaries, owners
 
 
-def _codex_log(meta, session):
-    if not isinstance(session, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", session):
-        return None
-    home = Path(meta.get("transcript_home") or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    home = Path(meta["cwd"]) / home
-    start = datetime.fromtimestamp(meta["started"])
-    pattern = f"rollout-*-{session}.jsonl"
-    for offset in (0, -1, 1):
-        day = start + timedelta(days=offset)
-        folder = home / "sessions" / day.strftime("%Y/%m/%d")
-        if path := next(folder.glob(pattern), None):
-            return path
-    return next((home / "archived_sessions").glob(pattern), None)
-
-
-def _read_codex(path, start, end, on_call, on_tool):
-    """Codex's cumulative input includes cached input. Take deltas to ignore repeated snapshots."""
-    previous = (0, 0)
-    readable = False
-    response_at = None
-    try:
-        with path.open("rb") as f:
-            for line in f:
-                row = chat_usage._json(line)
-                at = timestamp(row.get("timestamp"))
-                if at is None or at > end:
-                    continue
-                payload = chat_usage._object(row.get("payload"))
-                kind = payload.get("type")
-                if row.get("type") == "session_meta":
-                    readable = True
-                elif row.get("type") == "event_msg" and kind == "token_count":
-                    info = chat_usage._object(payload.get("info"))
-                    usage = chat_usage._object(info.get("total_token_usage"))
-                    counts = tuple(usage.get(k) for k in ("input_tokens", "output_tokens"))
-                    if not usage or any(type(n) is not int or n < 0 for n in counts):
-                        continue
-                    readable = True
-                    delta = tuple(max(0, n - old) for n, old in zip(counts, previous))
-                    previous = tuple(map(max, zip(counts, previous)))
-                    if any(delta):
-                        # The snapshot often follows tool execution. Attribute the request at its response,
-                        # before a review-start tool call can advance the ticket boundary.
-                        used_at = at if response_at is None else response_at
-                        if used_at >= start:
-                            on_call(used_at, delta)
-                        response_at = None
-                elif row.get("type") == "response_item" and isinstance(kind, str):
-                    is_tool = kind in CODEX_TOOL_ITEMS
-                    if response_at is None and (is_tool or kind == "reasoning" or payload.get("role") == "assistant"):
-                        response_at = at
-                    if is_tool and at >= start:
-                        readable = True
-                        name = payload.get("name")
-                        args = payload.get("arguments", payload.get("input"))
-                        if isinstance(args, str) and isinstance(name, str) and name.lower().rsplit(".", 1)[-1] in SHELL_TOOLS:
-                            args = chat_usage._json(args)
-                        on_tool(payload.get("call_id") or payload.get("id"), name, args)
-    except OSError:
-        return False
-    return readable
-
-
 def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owners=()):
     """Read the session's transcripts. Return tokens, numeric tool counts and review token shares."""
     seen = set()
@@ -248,13 +174,9 @@ def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owne
     tool, session = runner.log_session(log, meta)
     tool = tool if isinstance(tool, str) else None
     readable = False
-    if tool == "claude" and isinstance(session, str) and isinstance(meta.get("cwd"), str):
-        usage = chat_usage.transcript(meta["cwd"], session, start, end, on_call=on_call, on_tool=on_tool,
-                                      config_dir=meta.get("transcript_home"), include_subagents=True)
-        readable = usage[0] is not None or bool(seen)
-    elif (tool == "codex" and isinstance(meta.get("cwd"), str) and session
-          and (path := _codex_log(meta, session))):
-        readable = _read_codex(path, start, end, on_call, on_tool)
+    if (adapter := reader(tool)) and (path := adapter.locate(meta, session, subagents=True)):
+        usage = adapter.read(path, start, end, on_call=on_call, on_tool=on_tool, subagents=True)
+        readable = usage is not None
     return tool, tokens, len(seen) if readable else None, patterns, shares
 
 

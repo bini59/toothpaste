@@ -76,7 +76,7 @@ def old_repo_rules(st):
 
 # settings added after the pre-TP-49 files (local runner, milestones): an imported file without them reads the code defaults
 RUNNER_KEYS = ("asana_enabled", "worktree_root", "clone_root", "branch_prefix", "agent_max_min", "milestone_tag", "agent_asana_write",
-               "owner_name", "lan_share", "theme", "agents", "update")
+               "owner_name", "lan_share", "theme", "agents", "agent_instructions", "update")
 
 
 def tp91(pm):
@@ -242,16 +242,34 @@ class ConfigTest(unittest.TestCase):
         from ticket_pilot import diffs as F
         self.imported()
         G.set_path("repo.site.depends_on", ["shop"])
+        G.set_path("repo.site.agent_instructions", "site 검사 지침")
         self.assertEqual(G.get("repo.site")["depends_on"], ["shop"])
         con = core._config_con()
         con.execute("""INSERT INTO staging_diffs(repo, github, prod_branch, staging_branch, staging_head, ahead, verdict)
                        VALUES ('site','o/site','main','staging','abc',2,'ready'), ('shop','o/shop','production','main','d',1,'ready')""")
-        q = {d["repo"]: d["depends_on"] for d in F.diff_queue(con)}
-        self.assertEqual(q, {"site": [{"repo": "shop", "github": "o/shop", "prod_branch": "production"}], "shop": []})
+        queue = {d["repo"]: d for d in F.diff_queue(con)}
+        self.assertEqual(queue["site"]["depends_on"], [{"repo": "shop", "github": "o/shop", "prod_branch": "production"}])
+        self.assertEqual(queue["shop"]["depends_on"], [])
+        self.assertEqual(queue["site"]["repo_instructions"], "site 검사 지침")
+        self.assertIsNone(queue["shop"]["repo_instructions"])
         self.assertEqual(G.get("global.github_issues"), {"shop": "ZS"})
         G.set_path("global.github_issues", {})
         G.set_path("repo.shop", None)  # deleting a repo drops it from the others' depends_on
         self.assertIsNone(G.get("repo.site")["depends_on"])
+
+    def test_agent_instructions_are_validated_and_saved_at_each_scope(self):
+        self.imported()
+        self.assertEqual(G.get("global.agent_instructions"), "")
+        self.assertIsNone(G.get("repo.site.agent_instructions"))
+        G.set_path("global.agent_instructions", "전역 지침\n둘째 줄")
+        G.set_path("repo.site.agent_instructions", "site 지침")
+        for path in ("global.agent_instructions", "repo.site.agent_instructions"):
+            with self.subTest(path=path), self.assertRaises(G.ConfigError):
+                G.set_path(path, {"work": "wrong shape"})
+        exported = G.export()
+        self.assertEqual(exported["settings"]["agent_instructions"], "전역 지침\n둘째 줄")
+        self.assertEqual(exported["project_map"]["repos"]["site"]["agent_instructions"], "site 지침")
+        self.assertIsNone(G.get("repo.shop.agent_instructions"))
 
     def test_dashboard_cannot_change_restart_values(self):
         self.imported()

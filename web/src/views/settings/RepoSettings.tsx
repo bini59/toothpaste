@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { ArrowDown, ArrowUp, Play, Plus, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, Play, Plus, Trash2, X } from "lucide-react";
 import { Badge, Button, Input, cn } from "../../ui";
 import { ConfigError, postConfig } from "../../api";
 import { Select } from "../../components/Select";
@@ -7,10 +7,13 @@ import { Table } from "../../components/Table";
 import { ago, type Status } from "../../lib";
 import type { CheckCmd, ConfigState, DeployRule, RepoConf, State, TrialRun } from "../../types";
 import { AgentFields } from "./AgentFields";
-import { Block, Check, CheckRow, Key, Row, Section, areaCls, boxCls, inputCls, numCls, selectCls } from "./Form";
+import { AgentInstructions, type InstructionFileEditor } from "./AgentInstructions";
+import { AgentPreview } from "./AgentPreview";
+import { Block, Check, CheckRow, Key, Row, Section, areaCls, inputCls, numCls, selectCls } from "./Form";
 import { SaveBar } from "./SaveBar";
-import { Sectioned, sectionOf, type SectionDef } from "./Sectioned";
-import { ConfigLoading, useConfig, useConfigDraft } from "./useConfig";
+import type { SectionDef, SectionGroup } from "./Sectioned";
+import { Skills } from "./Skills";
+import { useConfigDraft } from "./useConfig";
 import { num, same, text } from "./values";
 
 const TRIAL: Record<TrialRun["status"], [string, Status]> = {
@@ -21,12 +24,13 @@ const TRIAL: Record<TrialRun["status"], [string, Status]> = {
 };
 const RESULT: Record<string, Status> = { pass: "success", flaky: "warning", fail: "danger", timeout: "danger", error: "warning" };
 
-// Project settings own the links. A project rename must not make the repo draft dirty.
-const noLinks = ({ links: _links, ...rest }: RepoConf) => rest;
-type RepoDraft = ReturnType<typeof noLinks>;
+// Project settings own the links. The server omits depends_on when the last dependency is removed.
+const toRepoDraft = ({ links: _links, depends_on, ...rest }: RepoConf) => ({ ...rest, depends_on: depends_on ?? null });
+type RepoDraft = ReturnType<typeof toRepoDraft>;
 
 function Basics({ d, set, info, others }: { d: RepoDraft; set: (f: (d: RepoDraft) => void) => void; info?: ConfigState["repo_info"][string]; others: string[] }) {
   const deps = d.depends_on ?? [];
+  const available = others.filter((name) => !deps.includes(name));
   const field = (k: "path" | "github" | "worktree_base" | "description", label: string, desc?: React.ReactNode) => (
     <Row label={label} desc={desc}>
       <Input className={inputCls} value={text(d[k])} onChange={(e) => set((x) => void (x[k] = e.target.value || null))} />
@@ -52,19 +56,27 @@ function Basics({ d, set, info, others }: { d: RepoDraft; set: (f: (d: RepoDraft
         <Input className={numCls} inputMode="numeric" value={d.dev?.port ? String(d.dev.port) : ""}
           onChange={(e) => set((x) => void (x.dev = devOf({ ...x.dev, port: Number(e.target.value.replace(/\D/g, "")) || null })))} />
       </Row>
-      <Row label="의존 레포" desc={<>이 레포의 staging 변경이 나가려면 먼저 프로덕션에 있어야 할 수 있는 레포. staging 변경 요약이 그 레포의 프로덕션 브랜치를 확인해요 · <Key k="depends_on" /></>}>
-        <div className="flex min-h-9 flex-wrap items-center gap-x-4 gap-y-1">
-          {others.length ? others.map((n) => (
-            <label key={n} className="flex cursor-pointer items-center gap-1.5 text-sm">
-              <input type="checkbox" className={cn(boxCls, "cursor-pointer")} checked={deps.includes(n)}
-                onChange={(e) => set((x) => {
-                  const v = (x.depends_on ?? []).filter((r) => r !== n).concat(e.target.checked ? [n] : []);
-                  x.depends_on = v.length ? v : null;
-                })} />
-              {n}
-            </label>
-          )) : <span className="text-sm text-text-muted">다른 레포가 없어요</span>}
-        </div>
+      <Row group label="의존 레포" desc={<>이 레포의 staging 변경이 나가려면 먼저 프로덕션에 있어야 할 수 있는 레포. staging 변경 요약이 그 레포의 프로덕션 브랜치를 확인해요 · <Key k="depends_on" /></>}>
+        {deps.length > 0 && <ul className="mb-2 flex flex-wrap gap-2">
+          {deps.map((name) => (
+            <li key={name} className="min-w-0">
+              <Button size="sm" variant="secondary" className="max-w-full rounded-full" aria-label={`의존 레포 ${name} 제거`}
+                onClick={() => set((x) => {
+                  const remaining = (x.depends_on ?? []).filter((repo) => repo !== name);
+                  x.depends_on = remaining.length ? remaining : null;
+                })}>
+                <span className="truncate">{name}</span><X className="h-4 w-4 shrink-0" aria-hidden />
+              </Button>
+            </li>
+          ))}
+        </ul>}
+        <Select className="h-9 w-full sm:max-w-72" value="" disabled={!available.length} aria-label="의존 레포 추가" onChange={(e) => {
+          const name = e.target.value;
+          if (name) set((x) => { x.depends_on = [...(x.depends_on ?? []), name]; });
+        }}>
+          <option value="">{available.length ? "의존 레포 추가…" : "추가할 의존 레포가 없어요"}</option>
+          {available.map((name) => <option key={name} value={name}>{name}</option>)}
+        </Select>
       </Row>
     </Section>
   );
@@ -80,9 +92,12 @@ function AgentSection({ d, set, c }: { d: RepoDraft; set: (f: (d: RepoDraft) => 
   const g = c.config.global;
   const work = g.agents?.work?.tool ? { label: "전역 투입 카드", tool: g.agents.work.tool } : { label: "전역 설정", tool: String(g.agent || "codex") };
   return (
-    <Section title="에이전트" desc="새로 투입하는 티켓과 수정·충돌·답장 재실행에 적용돼요. 이미 돌고 있는 에이전트는 그대로 둬요. 비우면 전역 설정 > 에이전트의 투입 카드를 따라요.">
-      <AgentFields a={d.agent || {}} c={c} inherit={work} onChange={(v) => set((x) => void (x.agent = v))} />
-    </Section>
+    <div className="flex flex-col gap-4">
+      <Section title="에이전트" desc="새로 투입하는 티켓과 수정·충돌·답장 재실행에 적용돼요. 이미 돌고 있는 에이전트는 그대로 둬요. 비우면 전역 설정 > 에이전트의 투입 카드를 따라요.">
+        <AgentFields a={d.agent || {}} c={c} inherit={work} onChange={(v) => set((x) => void (x.agent = v))} />
+      </Section>
+      <AgentPreview draft={{ agent: g.agent, agents: g.agents?.work ? { work: g.agents.work } : {}, repo_agent: d.agent ?? null }} />
+    </div>
   );
 }
 
@@ -336,42 +351,47 @@ function Deploy({ d, set, c, s }: { d: RepoDraft; set: (f: (d: RepoDraft) => voi
   );
 }
 
-const REPO_SECTIONS: SectionDef[] = [
+export const REPO_SECTIONS: SectionDef[] = [
   ["basics", "기본", ["path", "github", "description", "worktree_base", "auto_setup", "setup", "dev", "depends_on"]],
-  ["agent", "에이전트", ["agent"]],
+  ["agent", "에이전트", ["agent", "agent_instructions"]],
+  ["skills", "스킬", []],
   ["checks", "검사", ["checks", "ci"]],
   ["review", "리뷰", ["review"]],
   ["deploy", "배포", ["deploy"]],
 ];
 
-function RepoEditor({ name, c, s, section, href, onReload }: { name: string; c: ConfigState; s: State; section: string; href: (section: string) => string; onReload: () => void }) {
+/** Provides the selected repo's draft and one section to the project settings layout. */
+export function RepoSettings({ name, c, s, shown, isDefault, instructionFile, onReload, children }: {
+  name: string; c: ConfigState; s: State; shown: string; isDefault: boolean; onReload: () => void;
+  instructionFile: InstructionFileEditor;
+  children: (values: Pick<SectionGroup, "draft" | "original">, content: React.ReactNode) => React.ReactNode;
+}) {
   const saved = c.config.repo[name];
-  const orig = useMemo(() => noLinks(saved), [saved]);
+  const orig = useMemo(() => toRepoDraft(saved), [saved]);
   const { draft: d, edit: set, reset } = useConfigDraft(orig);
   const info = c.repo_info[name];
-  const cur = sectionOf(REPO_SECTIONS, section), shown = cur || REPO_SECTIONS[0][0];
-  return (
-    <div>
-      <p className="mb-3 text-right text-xs">
+  const content = REPO_SECTIONS.some(([key]) => key === shown) && (
+    <>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-xs">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="truncate font-mono text-text-main" title={name}>{name}</span>
+          {isDefault && <Badge className="shrink-0">기본 레포</Badge>}
+        </div>
         <a href={`#history/${encodeURIComponent(name)}`} className="font-semibold text-primary-700 hover:underline">이 저장소의 변경 이력 보기</a>
-      </p>
-      <Sectioned label="레포 설정 목록" defs={REPO_SECTIONS} cur={cur} href={href} d={d} orig={orig}>
-        {shown === "basics" && <Basics d={d} set={set} info={info} others={Object.keys(c.config.repo).filter((n) => n !== name)} />}
-        {shown === "agent" && <AgentSection d={d} set={set} c={c} />}
-        {shown === "checks" && <Checks name={name} d={d} set={set} c={c} onReload={onReload} />}
-        {shown === "review" && <Review d={d} set={set} c={c} info={info} />}
-        {shown === "deploy" && <Deploy d={d} set={set} c={c} s={s} />}
-      </Sectioned>
+      </div>
+      {shown === "basics" && <Basics d={d} set={set} info={info} others={Object.keys(c.config.repo).filter((n) => n !== name)} />}
+      {shown === "agent" && <div className="flex flex-col gap-4">
+        <AgentSection d={d} set={set} c={c} />
+        <AgentInstructions repo={name} editor={instructionFile} value={d.agent_instructions ?? ""}
+          onChange={(v) => set((x) => void (x.agent_instructions = v || null))} />
+      </div>}
+      {shown === "skills" && <Skills repo={name} />}
+      {shown === "checks" && <Checks name={name} d={d} set={set} c={c} onReload={onReload} />}
+      {shown === "review" && <Review d={d} set={set} c={c} info={info} />}
+      {shown === "deploy" && <Deploy d={d} set={set} c={c} s={s} />}
       <SaveBar dirty={!same(d, orig)} onReset={reset} onSaved={onReload}
         run={(dry) => postConfig("/api/config", { scope: `repo.${name}`, value: d, dry_run: dry })} />
-    </div>
+    </>
   );
-}
-
-/** 프로젝트 > <repo> > 설정; `section` is the open section, `href` the address of a section ("" = the section list) */
-export function RepoSettings({ name, s, section, href, onChanged }: { name: string; s: State; section: string; href: (section: string) => string; onChanged: () => void }) {
-  const { c, error, load } = useConfig();
-  if (!c) return <ConfigLoading error={error} />;
-  if (!c.config.repo[name]) return <p className="text-sm text-text-muted">설정에 없는 레포예요: {name}</p>;
-  return <RepoEditor key={name} name={name} c={c} s={s} section={section} href={href} onReload={() => { load(); onChanged(); }} />;
+  return children({ draft: d, original: orig }, content);
 }

@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from subprocess import TimeoutExpired
 
-from . import antigravity, chat_usage
+from . import agents, antigravity, chat_usage
 from .asana_write import rules as asana_rules
 from .core import DATA, ROOT, feature_base, gh_env, project_map, run, settings
 
@@ -36,7 +36,8 @@ LOGS = DATA / "agents"
 CODEX = ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust"]
 CLAUDE = ["claude", "-p", "--dangerously-skip-permissions"]
 HANDLE = re.compile(r"^(\d+) (/.+\.log)$")
-SESSION = re.compile(r"session id: ([0-9a-f-]{36})", re.I)
+SESSION = re.compile(r"session id: ([0-9a-f-]{36})\s*", re.I)
+CODEX_HEADER = re.compile(r"OpenAI Codex v\S+")
 # folders never searched for .env files to copy into a new worktree
 ENV_SKIP_DIRS = {"node_modules", ".git", "dist", "build", ".next", ".turbo", ".venv", "venv", "vendor", "coverage", ".cache"}
 ENV_MAX_DEPTH = 3
@@ -209,16 +210,29 @@ AUTOMATION_ROLES = {"dispatch": "check", "review": "review", "diff": "check", "c
 
 
 def resolve(conf: dict | None, role: str = "work") -> dict:
-    """Agent settings {tool, model, effort, ultracode}: a repo's agent settings (repo.<name>.agent, ticket work only)
+    """Agent settings {tool, model, effort, ultracode}: repo settings (repo.<name>.agent, ticket work and project chat)
     > the role card (global agents.<role>: work | review | check) > the global agent tool. The first non-empty one
     gives model/effort/ultracode as a whole; an empty tool there falls back to the role card's tool, then the global
     agent (the 설정 page offers the models of that tool). Empty model/effort = the CLI's own config."""
-    st = settings()
+    return resolve_with_sources(conf, role, settings())[0]
+
+
+def resolve_with_sources(conf: dict | None, role: str, st: dict) -> tuple[dict, dict]:
+    """Resolve an explicit settings snapshot and identify the origin of each launch setting."""
     card = (st.get("agents") or {}).get(role) or {}
-    conf = conf if conf and any(conf.values()) else card
-    tool = conf.get("tool") or card.get("tool") or st["agent"]
-    return {"tool": tool, "model": conf.get("model") or None, "effort": conf.get("effort") or None,
-            "ultracode": bool(conf.get("ultracode")) and tool == "claude"}
+    source = "repo" if conf and any(conf.values()) else "role"
+    if source == "role":
+        conf = card
+    if tool := conf.get("tool"):
+        tool_source = source
+    elif tool := card.get("tool"):
+        tool_source = "role"
+    else:
+        tool, tool_source = st["agent"], "global"
+    values = {"tool": tool, "model": conf.get("model") or None, "effort": conf.get("effort") or None,
+              "ultracode": bool(conf.get("ultracode")) and tool == "claude"}
+    sources = {key: source if values[key] else "cli" for key in ("model", "effort", "ultracode")}
+    return values, {"tool": tool_source, **sources}
 
 
 def describe(conf: dict | None, role: str = "work") -> str:
@@ -283,7 +297,8 @@ def command(a: dict, log: Path) -> list[str]:
 def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path: str | None = None,
            agent: dict | None = None, resume: str | None = None, split_stderr: bool = False,
            images: list[str] | None = None, add_dirs: list[str] | None = None, role: str = "work",
-           compact: bool = False, chat_turn: tuple[str, int] | None = None, capture_final: bool = False) -> str:
+           compact: bool = False, chat_turn: tuple[str, int] | None = None, capture_final: bool = False,
+           repo: str | None = None) -> str:
     """Start the agent (agent = a repo's agent settings, see resolve()) in cwd with the prompt on stdin, detached;
     returns the handle "<pid> <log>". setup (a repo's worktree setup script) runs first in the same wrapper; its
     failure is logged, the agent still runs. resume = a session id of the same tool to continue. split_stderr
@@ -291,7 +306,8 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     images = image files codex gets with --image (claude reads them itself from the paths in the prompt).
     role = whose agent card applies when the repo sets none (resolve()). compact = Claude /compact of the
     resumed history, with a PostCompact hook and session persistence disabled. capture_final keeps a ticket's Claude
-    stdout separately from setup output and stderr, matching the final-answer files of Codex and Antigravity."""
+    stdout separately from setup output and stderr, matching the final-answer files of Codex and Antigravity.
+    repo selects the additional prompt guidance for a ticket or a chat's current checkout."""
     a = resolve(agent, role)
     a["resume"] = resume
     a["images"] = images
@@ -301,8 +317,20 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     log = LOGS / f"{re.sub(r'[^A-Za-z0-9._-]+', '-', tag)}-{datetime.now():%Y%m%d-%H%M%S-%f}.log"
     prompt_file = log.with_suffix(".prompt.md")
     # briefs call ticket-pilot's CLI from inside the target repo's worktree; {{ASANA}} = the agent's Asana rules
-    prompt_file.write_text(prompt.replace("{{ASANA}}", asana_rules()).replace("{{TP}}", str(ROOT / "bin" / "tp"))
-                           .replace("{{OWNER}}", settings().get("owner_name", "the user")))
+    st = settings()
+    prompt = (prompt.replace("{{ASANA}}", asana_rules()).replace("{{TP}}", str(ROOT / "bin" / "tp"))
+              .replace("{{OWNER}}", st.get("owner_name", "the user")))
+    if not compact:  # Claude needs the /compact command at the start of stdin.
+        scopes = {"Global": st.get("agent_instructions")}
+        if repo:
+            scopes["Repository"] = repo_extra(repo).get("agent_instructions")
+        extras = [f"## {label}\n{body}" for label, body in scopes.items() if isinstance(body, str) and body.strip()]
+        if extras or (chat_turn and resume):
+            current = "\n\n".join(extras) or "The current additional instructions are empty."
+            prompt = ("# Additional ticket-pilot instructions\n"
+                      "Use this message's additional instructions for the current task within its operating rules.\n\n"
+                      f"{current}\n\n# Current task\n{prompt}")
+    prompt_file.write_text(prompt, encoding="utf-8")
     if a["tool"] == "claude":
         a["session"] = resume or str(uuid.uuid4())
     cmd = command(a, log)
@@ -320,14 +348,14 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     if capture_final and a["tool"] == "claude" and not compact:
         invoke = '"$@" < "$TP_PROMPT" > "$TP_FINAL_ANSWER"; code=$?; cat "$TP_FINAL_ANSWER"; echo "$code" > "$TP_EXIT"'
         final_env["TP_FINAL_ANSWER"] = f"{log}.last"
-    script = ('if [ -n "$TP_SETUP" ]; then echo "--- worktree setup"; sh -c "$TP_SETUP" < /dev/null '
-              '|| echo "--- worktree setup failed ($?), starting the agent anyway"; echo "--- agent"; fi; ' + invoke)
+    script = SETUP_WRAPPER + invoke
     # TP_AGENT marks the agent's processes for `tp asana` (asana_write.py); the PAT stays with tp (keychain).
     # gh_env: gh and https git push use tp's GitHub token (TP-112); without one they fail instead of using the owner's login
     parent_env = {k: v for k, v in os.environ.items()
                   if k not in ("ASANA_PAT", "TP_CHAT_ID", "TP_CHAT_TURN_ID", "TP_REVIEW_LOG")}
     env = gh_env({**parent_env, **final_env, "TP_PROMPT": str(prompt_file),
-                  "TP_EXIT": f"{log}.exit", "TP_SETUP": setup or "", "TP_BIN": str(ROOT / "bin" / "tp"),
+                  "TP_EXIT": f"{log}.exit", "TP_SETUP": setup or "", "TP_MARK": uuid.uuid4().hex,
+                  "TP_BIN": str(ROOT / "bin" / "tp"),
                   "PATH": agent_path(), "TP_AGENT": tag}, required=False)
     from .accounts import agent_env  # accounts imports this module
     env.update(agent_env(a["tool"]))  # tp's Claude token / API key, only without the CLI's own login (TP-179)
@@ -455,16 +483,69 @@ def log_session(log: Path, meta: dict) -> tuple[str | None, str | None]:
         except OSError:
             pass
         return "agy", sid if isinstance(sid, str) and antigravity.CONVERSATION.fullmatch(sid) else None
-    for f in ((log, Path(f"{log}.err")) if not sid and log else ()):  # codex prints it in its header (stderr)
-        try:
-            with open(f, errors="replace") as fh:
-                m = SESSION.search(fh.read(20000))
-        except OSError:
-            continue
-        if m:
-            sid = m.group(1)
-            break
+    if not sid and log and meta.get("agent") == "codex":
+        sid = codex_header_session(log)
     return meta.get("agent"), sid
+
+
+# Runs a repo's worktree setup before the agent in the same log. Both markers carry TP_MARK, a random token per
+# launch that setup never sees (unset before it runs), so setup output cannot end setup early by printing a line
+# like "--- agent". The agent marker starts with a newline because setup output need not end with one.
+SETUP_WRAPPER = ('tp_mark=$TP_MARK; unset TP_MARK; if [ -n "$TP_SETUP" ]; then '
+                 'echo "--- worktree setup ($tp_mark)"; sh -c "$TP_SETUP" < /dev/null '
+                 '|| printf \'\\n--- worktree setup failed (%s), starting the agent anyway\\n\' "$?"; '
+                 'printf \'\\n--- agent (%s)\\n\' "$tp_mark"; fi; ')
+SETUP_START = re.compile(r"--- worktree setup(?: \(([0-9a-f]{16,})\))?")
+
+
+def agent_output(text: str) -> str:
+    """The part of a ticket log after the worktree setup output (all of it when setup did not run)."""
+    first, _, _ = text.partition("\n")
+    if (m := SETUP_START.fullmatch(first)) and m.group(1):  # the marker with this launch's token, not a look-alike
+        _, found, after = text.partition(f"\n--- agent ({m.group(1)})\n")
+        return after if found else text
+    return text.rpartition("--- agent\n")[2]
+
+
+def codex_header_session(log: Path) -> str | None:
+    """The session id in the header `codex exec` prints on stderr: <log>.err when stderr was split (the log is
+    then the answer, never searched), else the log after the worktree setup output. Only the first header block
+    counts ("OpenAI Codex v..." then "--------", "key: value" lines, "--------"), so an id quoted in setup output,
+    the prompt, or the answer is never taken for the execution's own. A log whose setup marker has no launch token
+    (written before it existed) gives None: its setup output may hold another Codex session's header."""
+    err = Path(f"{log}.err")
+    try:
+        with open(err if err.exists() else log, errors="replace") as fh:
+            first = fh.readline()
+            if not (m := SETUP_START.fullmatch(first.rstrip("\n"))):
+                return _codex_header_from(fh, first)
+            if not m.group(1):  # logs from before the token: setup end is ambiguous, so no recovery (None)
+                return None
+            end = f"--- agent ({m.group(1)})"  # the setup ends only at the marker carrying this launch's token
+            while line := fh.readline():
+                if line.rstrip("\n") == end:
+                    return _codex_header_from(fh, fh.readline())
+    except OSError:
+        pass
+    return None
+
+
+def _codex_header_from(fh, first: str) -> str | None:
+    """The session id of the Codex header block starting at the line `first` (stderr warnings may precede it: the
+    header is the first "OpenAI Codex" line within 200 lines) and continuing in fh."""
+    for _ in range(200):
+        if not first or CODEX_HEADER.match(first):
+            break
+        first = fh.readline()
+    if not first or not CODEX_HEADER.match(first) or fh.readline().rstrip("\n") != "--------":
+        return None
+    for _ in range(50):
+        line = fh.readline().rstrip("\n")
+        if not line or line == "--------":
+            return None
+        if m := SESSION.fullmatch(line):
+            return m.group(1)
+    return None
 
 
 def resume_cmd(handle: str | None) -> str | None:
@@ -502,20 +583,24 @@ def compacted_usage(handle: str | None) -> tuple:
     return chat_usage.compaction(log) if log else (None,) * 5
 
 
-def claude_turn_usage(handle: str | None, end: float | None) -> tuple:
+def turn_usage(handle: str | None, end: float | None) -> tuple:
+    """Tokens of a launched execution's own window in its tool's session (agents.reader); all None without one."""
     _, log = _parts(handle)
     if log:
         try:
             meta = json.loads(Path(f"{log}.json").read_text())
-            if meta["agent"] == "claude" and meta["session"]:
-                return chat_usage.transcript(meta["cwd"], meta["session"], meta["started"], end)
-        except (OSError, ValueError, TypeError, KeyError):
+            tool, sid = log_session(log, meta)
+            if ((adapter := agents.reader(tool)) and sid and type(meta.get("started")) in (int, float)
+                    and (path := adapter.locate(meta, sid))):
+                return adapter.read(path, meta["started"], end) or (None,) * 5
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
             pass
     return (None,) * 5
 
 
-def claude_transcript_answer(metadata: str, *, end: float) -> str:
-    """Recover the latest assistant text in the execution's saved Claude session."""
+def transcript_answer(metadata: str, *, end: float, log: str | Path | None = None) -> str:
+    """Recover the latest assistant text in the execution's saved session (Claude, Codex; agents.reader).
+    log lets a Codex execution find its session id in its output when the metadata has none."""
     answer, newest = "", 0
 
     def on_text(at, text):
@@ -525,10 +610,11 @@ def claude_transcript_answer(metadata: str, *, end: float) -> str:
 
     try:
         meta = json.loads(metadata)
-        if (meta.get("agent") == "claude" and meta.get("session")
-                and type(meta.get("started")) in (int, float) and 0 < meta["started"]):
-            chat_usage.transcript(meta["cwd"], meta["session"], meta["started"], end,
-                                  on_text=on_text, config_dir=meta.get("transcript_home"))
+        tool, sid = log_session(Path(log), meta) if log else (meta.get("agent"), meta.get("session"))
+        if ((adapter := agents.reader(tool)) and sid
+                and type(meta.get("started")) in (int, float) and 0 < meta["started"]
+                and (path := adapter.locate(meta, sid))):
+            adapter.read(path, meta["started"], end, on_text=on_text)
     except (OSError, TypeError, ValueError, KeyError, AttributeError, RuntimeError, OverflowError):
         pass
     return answer.strip()
@@ -537,7 +623,7 @@ def claude_transcript_answer(metadata: str, *, end: float) -> str:
 def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = False, end: float | None = None) -> str:
     """Read the agent's final message, keeping the end where the question usually is.
 
-    With final_only, use the dedicated output file or Claude assistant text within the execution window.
+    With final_only, use the dedicated output file or the session's assistant text within the execution window.
     """
     _, log = _parts(handle)
     if not log:
@@ -549,7 +635,7 @@ def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = Fa
         except OSError:
             continue
         if f == log:
-            text = text.rpartition("--- agent\n")[2].strip()
+            text = agent_output(text).strip()
         if text:
             return text if len(text) <= limit else "…" + text[-limit:]
     if final_only:
@@ -558,7 +644,7 @@ def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = Fa
         if end is None:
             return ""
         try:
-            text = claude_transcript_answer(Path(f"{log}.json").read_text(), end=end)
+            text = transcript_answer(Path(f"{log}.json").read_text(), end=end, log=log)
         except (OSError, UnicodeError):
             return ""
         if text:

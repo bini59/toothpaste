@@ -267,7 +267,7 @@ def detail(con, project, gid):
         end = min((at for at in (row.get("finished_at"), row.get("exit_at")) if at and at > 0), default=None)
         end = end or exit_times.get(row.get("exit_event")) or (exit_times.get(cause["id"]) if cause else None)
         if end and (metadata := _sidecar(log, ".json")):
-            return runner.claude_transcript_answer(metadata[0], end=end)[:RETAINED_TEXT_LIMIT]
+            return runner.transcript_answer(metadata[0], end=end, log=log)[:RETAINED_TEXT_LIMIT]
 
     exit_logs = {row["exit_event"]: log for log, row in executions.items() if row.get("exit_event") is not None}
     latest_block = next(reversed(blocks.values()), None)

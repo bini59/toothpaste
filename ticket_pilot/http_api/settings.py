@@ -2,7 +2,7 @@
 import json
 from contextlib import closing
 
-from .. import chat, config, guide, lan, notion, notion_tickets, notifications, onboard, release, themes
+from .. import agent_instructions, chat, config, guide, lan, notion, notion_tickets, notifications, onboard, release, themes
 from ..core import db, project_map, settings
 from . import Forbidden
 
@@ -13,6 +13,34 @@ def get_config(req):
 
 def get_config_history(req):
     return req._send(200, {"rows": config.history(limit=5000)})
+
+
+def _instruction_file(req, fn, *args):
+    try:
+        result = fn(*args)
+    except agent_instructions.FileError as e:
+        return req._send(e.status, {"error": str(e)})
+    except OSError:
+        return req._send(400, {"error": "지침 파일에 접근할 수 없어요. 경로와 권한을 확인해 주세요"})
+    return req._send(200, result)
+
+
+def get_instruction_file(req):
+    query = req.query(keep_blank_values=True)
+    repo, name = query.get("repo", [None])[0], query.get("file", [None])[0]
+    if name is None:
+        return _instruction_file(req, lambda: {"files": agent_instructions.files(repo)})
+    return _instruction_file(req, agent_instructions.document, repo, name)
+
+
+def post_instruction_file(req, body):
+    if not isinstance(body, dict):
+        return req._send(400, {"error": "지침 파일 요청을 확인해 주세요"})
+    repo = body.get("repo")
+    if ((repo is not None and not isinstance(repo, str)) or
+            not all(isinstance(body.get(k), str) for k in ("file", "content", "revision"))):
+        return req._send(400, {"error": "지침 파일 요청을 확인해 주세요"})
+    return _instruction_file(req, agent_instructions.save, repo, body["file"], body["content"], body["revision"])
 
 
 def get_themes(req):
@@ -73,6 +101,10 @@ def post_config(req, body):
         return _change_config(req, config.update_many, body, items=body["updates"], dashboard=True)
     return _change_config(req, config.update, body, scope=body["scope"], value=body.get("value"),
                           create=bool(body.get("create")), dashboard=True)
+
+
+def post_agent_preview(req, body):
+    return req._send(200, config.preview_agents(body))
 
 
 def post_import(req, body):
