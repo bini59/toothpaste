@@ -109,6 +109,21 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual(values[key], {"value": value, "n": n}, key)
         self.assertEqual(after["token_sources"], ["claude", "codex"])
         self.assertEqual((after["token_runs"], after["linked_runs"]), (2, 3))
+        # "main" started with Claude, so its ticket and PR metrics are Claude's; each run keeps its own tool.
+        for key, value, n in (
+            ("intervention_free_claude", 1, 1), ("intervention_free_codex", None, 0),
+            ("tokens_per_ticket_claude", 200, 1), ("tokens_per_ticket_codex", None, 0),
+            ("cache_read_per_ticket_claude", 3500, 1), ("cache_read_per_ticket_codex", None, 0),
+            ("first_review_approval_claude", 1, 1), ("first_review_approval_codex", None, 0),
+            ("pr_to_merge_main_claude", 14, 1), ("pr_to_merge_main_codex", None, 0),
+            ("tools_per_run_claude", 4, 1), ("tools_per_run_codex", 8, 1),
+            ("dev_calls_claude", 2, 1), ("wait_calls_codex", 1, 1),
+            ("missing_ws_set_claude", 1, 1), ("missing_ws_set_codex", 0, 1),
+        ):
+            self.assertEqual(values[key], {"value": value, "n": n}, key)
+        self.assertEqual(after["tools"]["claude"], {"token_sources": ["claude", "codex"], "token_runs": 2, "linked_runs": 3,
+                                                    "execution_count": 1, "work_execution_count": 1})
+        self.assertEqual(after["tools"]["codex"]["execution_count"], 1)
         first_week = next(week for week in report["weeks"] if week["start"] == metrics.iso(mark))
         prev_week = next(week for week in report["weeks"] if week["end"] == metrics.iso(mark))
         self.assertEqual(first_week["values"]["first_review_approval"], {"value": 0.5, "n": 2})
@@ -121,6 +136,42 @@ class MetricsTests(unittest.TestCase):
         self.assertIsNone(metrics.report(self.con, mark_id=1, at=mark)["comparison"]["after"]["values"]["errors"]["value"])
         with self.assertRaises(ValueError):
             metrics.report(self.con, days=0)
+
+    def test_tool_split_uses_first_recorded_work_run_and_keeps_events_in_totals(self):
+        start = metrics_usage.timestamp(MONDAY)
+        hour = 3600
+        # "unknown" started with an unreadable log and was retried with Codex: totals only. "nostart" has a first run
+        # without a recorded start, so its first recorded run (Codex) decides. "mixed" started with Codex and had its
+        # conflict fixed by Claude; "orphan" is a Claude ticket with an exit event no run links to.
+        for gid in ("unknown", "nostart", "mixed", "orphan"):
+            self.pr(gid, metrics.iso(start + 10 * hour))
+        # Token metrics read the split columns (TOOTHPASTE-123): all of `tokens` is input here, so the values stay.
+        self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,has_ws_set,tool,
+                                tokens,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens)
+                                VALUES(?,'work',?,?,?,?,?,?7,?7,0,0,0)""", [
+            ("u1.log", "unknown", start, start + 1, 1, None, None),
+            ("u2.log", "unknown", start + hour, start + hour + 1, 1, "codex", 500),
+            ("n1.log", "nostart", None, start + 1, 1, "claude", 400),
+            ("n2.log", "nostart", start + hour, start + hour + 1, 1, "codex", 400),
+            ("m1.log", "mixed", start, start + 1, 1, "codex", 100),
+            ("m2-conflict.log", "mixed", start + 2 * hour, start + 2 * hour + 1, 0, "claude", 300),
+            ("o1.log", "orphan", start, start + 1, 1, "claude", 50),
+        ])
+        self.event("mixed", "conflict_rework", metrics.iso(start + 2 * hour + 5))
+        self.event("mixed", "error", metrics.iso(start + 2 * hour + 6), "boom")
+        self.event("orphan", "agent_exit", metrics.iso(start + 3 * hour))
+        values = metrics.report(self.con, at=start + 86400)["period"]["values"]
+        for key, value, n in (
+            ("intervention_free", 1, 4), ("intervention_free_claude", 1, 1), ("intervention_free_codex", 1, 2),
+            ("tokens_per_ticket_claude", 50, 1), ("tokens_per_ticket_codex", 600, 2),
+            ("conflict_rework", 1, 1), ("errors", 1, 1),
+            # Tracked runs split by their own tool; the exit event no run links to only counts in the totals.
+            ("missing_ws_set", 2, 7), ("missing_ws_set_claude", 1, 3), ("missing_ws_set_codex", 0, 3),
+        ):
+            self.assertEqual(values[key], {"value": value, "n": n}, key)
+        for tool in metrics.TOOLS:
+            self.assertNotIn(f"conflict_rework_{tool}", values)
+            self.assertNotIn(f"errors_{tool}", values)
 
     def test_missing_ws_set_distinguishes_untracked_history_from_a_measured_zero(self):
         start = metrics_usage.timestamp(MONDAY)
