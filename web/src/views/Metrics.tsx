@@ -6,8 +6,10 @@ import { ChatCompactions } from "./ChatCompactions";
 import { MetricChart } from "./metrics/MetricChart";
 import { MetricsDialog, MetricsStatus, MetricsTable } from "./metrics/MetricsTable";
 import { Method } from "./metrics/Method";
-import { cacheRead, chartsFor, comparisonRowsFor, counts, dateRange, day, display, integer, isPartial, markerDate, production,
-  partialSplit, sample, seriesFor, tokenSplit, views, type Chart, type Marker, type Period, type Report, type Series, type View } from "./metrics/weeklyData";
+import { cacheRead, chartsFor, comparisonRowsFor, counts, dateRange, day, display, integer, isPartial, markerDate,
+  overviewChartsFor, partialSplit, production, sample, seriesFor, spreadLine, stats, tokenSplit, views, type Chart, type Marker, type Period,
+  type Report, type Series, type View,
+} from "./metrics/weeklyData";
 
 const sections = [
   { key: "overview", label: "개요" },
@@ -45,10 +47,13 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
   const [reportError, setReportError] = useState("");
   const [reload, setReload] = useState(0);
   const [overviewIndex, setOverviewIndex] = useState(0);
+  // The statistic shown in each active-time overview chart of the comparison (index into its choices, 0 = 평균).
+  const [overviewStats, setOverviewStats] = useState<Record<string, number>>({});
   const [chartIndex, setChartIndex] = useState(0);
   const [view, setView] = useState<View>("all");
   const charts = useMemo(() => chartsFor(view), [view]);
   const chart = charts[Math.min(chartIndex, charts.length - 1)];
+  const overviewCharts = useMemo(() => overviewChartsFor(view), [view]);
   const [selected, setSelected] = useState<number | null>(null);
   const [days, setDays] = useState("14");
   const [appliedDays, setAppliedDays] = useState(14);
@@ -159,7 +164,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           <div className="grid shrink-0 gap-3 sm:grid-cols-2">
             {production.map((base, i) => (
               <Card key={base.key} className={cn("min-w-0 p-3 sm:block sm:p-4", overviewIndex !== i && "hidden")}>
-                <h2 className="text-sm font-semibold text-text-muted">{base.label}</h2>
+                <h2 className="text-sm font-semibold text-text-muted">{base.label}{base.spread && " · 평균"}</h2>
                 <div className="flex flex-wrap gap-x-6">
                   {seriesFor(base, view).map((s) => <OverviewValue key={s.key} period={report.period} series={s} named={view === "compare"} />)}
                 </div>
@@ -170,12 +175,26 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           {(!report.initialized || report.pending > 0) && <p className="shrink-0 text-xs text-text-muted">
             {report.initialized ? `실행 중 또는 집계 대기 ${integer.format(report.pending)}개` : "첫 tick에서 이전 실행의 사용량 집계를 시작해요."}
           </p>}
-          <div className="grid min-h-[218px] min-w-0 flex-1 gap-3 sm:grid-cols-2">
-            {charts.slice(0, production.length).map((chart, i) => (
-              <div key={`${view}:${chart.title}`} className={cn("min-h-0 min-w-0 flex-col sm:flex", overviewIndex === i ? "flex" : "hidden")}>
-                <WeeklyChart chart={chart} report={report} selected={selected} onMarkerSelect={chooseMarker} />
-              </div>
-            ))}
+          {/* Rows grow to their content (title, plot, week select, multi-line legend) so a legend never spills over. */}
+          <div className="grid min-h-[218px] min-w-0 flex-1 auto-rows-[minmax(min-content,1fr)] gap-3 sm:grid-cols-2">
+            {overviewCharts.map((choices, i) => {
+              const metric = production[i].key;
+              const stat = Math.min(overviewStats[metric] ?? 0, choices.length - 1);
+              const chart = choices[stat];
+              return (
+                <div key={`${view}:${metric}`} className={cn("min-h-[218px] min-w-0 flex-col gap-2 sm:flex", overviewIndex === i ? "flex" : "hidden")}>
+                  {choices.length > 1 && (
+                    <div className="flex shrink-0 flex-wrap gap-1" role="group" aria-label={`${production[i].label} 통계`}>
+                      {stats.map(([key, label], j) => (
+                        <Button key={key} size="sm" variant={stat === j ? "primary" : "secondary"} aria-pressed={stat === j}
+                          onClick={() => setOverviewStats((prev) => ({ ...prev, [metric]: j }))}>{label}</Button>
+                      ))}
+                    </div>
+                  )}
+                  <WeeklyChart key={chart.title} chart={chart} report={report} selected={selected} onMarkerSelect={chooseMarker} />
+                </div>
+              );
+            })}
           </div>
         </>
       )}
@@ -299,6 +318,7 @@ function OverviewValue({ period, series, named }: { period: Period; series: Seri
       <p className="text-2xl font-bold tabular-nums text-text-main">{display(period.values[series.key].value, series.unit)}
         {series.unit === "tokens" && <span className="ml-1 text-xs font-medium text-text-muted">토큰</span>}
       </p>
+      {series.spread && <p className="mt-1 text-xs tabular-nums text-text-main">{spreadLine(period, series)}</p>}
       {series.unit === "tokens" && <p className="mt-1 text-xs text-text-muted">
         {cacheRead.label.replace("프로덕션 티켓당 ", "")} {display(
           period.values[series.tool ? `${cacheRead.key}_${series.tool}` : cacheRead.key].value, cacheRead.unit)} (따로 집계)
@@ -336,16 +356,16 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
       ]} renderRow={(row) => (
         <>
           <th scope="row" className="px-2 font-medium sm:px-3">
-            {row.series.length === 1 && !row.scope ? <span className="line-clamp-2" title={row.label}>{row.short}</span>
-              : row.scope ? <span className="flex min-w-0 items-center gap-1" title={row.label}>
-                <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-4 sm:text-sm sm:leading-5">{row.name}</span>
-                <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">{row.scope}</span>
-              </span>
-              : <span className="flex min-w-0 items-center gap-1">
-                <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-4 sm:text-sm sm:leading-5" title={row.label}>{row.short}</span>
-                <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">
-                  {row.series.map((series) => <span key={series.key} className="block">{series.label}</span>)}
+            {row.series.length === 1 && !row.scope && !row.detail ? <span className="line-clamp-2" title={row.label}>{row.short}</span>
+              : <span className="flex min-w-0 items-center gap-1" title={row.label}>
+                <span className="min-w-0 flex-1">
+                  <span className="line-clamp-2 text-xs leading-4 sm:text-sm sm:leading-5">{row.short}</span>
+                  {row.detail && <span className="block truncate text-xs leading-4 font-semibold">{row.detail}</span>}
                 </span>
+                {row.scope && <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">{row.scope}</span>}
+                {row.series.length > 1 && <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">
+                  {row.series.map((series) => <span key={series.key} className="block">{series.label}</span>)}
+                </span>}
               </span>}
           </th>
           {periods.map(({ label, period }) => <td key={label} className="px-1 sm:px-2">

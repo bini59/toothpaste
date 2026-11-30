@@ -412,6 +412,60 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual([r[0] for r in self.con.execute("SELECT split_unreadable FROM metric_agent_runs")], [1, 1])
         self.assertIsNone(metrics_usage.DEV.search("which vite; npx vite build"))
 
+    def test_active_time_per_ticket_and_run_split_by_tool(self):
+        monday = metrics_usage.timestamp(MONDAY)
+        minute = 60
+        prod = monday + 1000 * minute
+        self.pr("a", metrics.iso(prod))
+        self.pr("b", metrics.iso(prod))
+        self.pr("late", metrics.iso(monday + 8 * 86400))  # next week: outside the last week's cohort
+        self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,tool)
+                                VALUES(?,?,?,?,?,?)""", [
+            ("a1", "work", "a", monday, monday + 10 * minute, "codex"),
+            ("a2", "work", "a", monday + 100 * minute, monday + 130 * minute, "claude"),
+            ("a3", "work", "a", prod + minute, prod + 50 * minute, "codex"),  # started after production
+            ("b1", "work", "b", monday + 5 * minute, monday + 25 * minute, "claude"),
+            ("pending", "work", "b", monday + 6 * minute, None, "claude"),
+            ("undated-end", "work", "b", monday + 7 * minute, monday + 7 * minute, None),
+            ("review.log", "review", None, monday + 200 * minute, monday + 212 * minute, "codex"),
+        ])
+        self.con.executemany("INSERT INTO metric_review_starts VALUES('review.log',?,?)",
+                             [(monday + 202 * minute, "a"), (monday + 205 * minute, "b"), (monday + 208 * minute, "a")])
+        week = metrics.report(self.con, at=monday + 6 * 86400)["weeks"][-1]["values"]
+        # a: 10 + 30 minutes of work; review share 202..205 and 208..212 (the setup before 202 is nobody's)
+        self.assertEqual(week["work_minutes_ticket_mean"], {"value": 30.0, "n": 2})
+        self.assertEqual(week["work_minutes_ticket_p50"], {"value": 30.0, "n": 2})
+        self.assertEqual(week["work_minutes_ticket_p99"], {"value": 39.8, "n": 2})
+        self.assertEqual(week["work_minutes_ticket_mean_codex"], {"value": 40.0, "n": 1})
+        self.assertEqual(week["work_minutes_ticket_mean_claude"], {"value": 20.0, "n": 1})
+        self.assertEqual(week["work_minutes_run_p50"], {"value": 20.0, "n": 3})
+        self.assertEqual(week["work_minutes_run_p75"], {"value": 25.0, "n": 3})
+        self.assertEqual(week["work_minutes_run_mean_codex"], {"value": 10.0, "n": 1})
+        self.assertEqual(week["work_minutes_run_mean_claude"], {"value": 25.0, "n": 2})
+        self.assertEqual(week["review_minutes_ticket_mean"], {"value": 5.0, "n": 2})
+        self.assertEqual(week["review_minutes_ticket_mean_codex"], {"value": 7.0, "n": 1})
+        self.assertEqual(week["review_minutes_ticket_mean_claude"], {"value": 3.0, "n": 1})
+        self.assertEqual(week["review_minutes_run_mean"], {"value": 3.333, "n": 3})
+        self.assertEqual(week["review_minutes_run_mean_codex"], {"value": 3.333, "n": 3})
+        self.assertEqual(week["review_minutes_run_mean_claude"], {"value": None, "n": 0})
+        self.assertEqual(metrics._spread([5.0])["p99"], {"value": 5.0, "n": 1})
+
+    def test_review_time_starts_at_the_first_recorded_review(self):
+        monday = metrics_usage.timestamp(MONDAY)
+        minute = 60
+        for gid in ("a", "b"):
+            self.pr(gid, metrics.iso(monday + 1000 * minute))
+        self.con.execute("""INSERT INTO metric_agent_runs(log,kind,started_at,finished_at,tool)
+                            VALUES('review.log','review',?,?,'codex')""", (monday, monday + 20 * minute))
+        self.con.executemany("INSERT INTO metric_review_starts VALUES('review.log',?,?)",
+                             [(monday + 10 * minute, "a"), (monday + 15 * minute, "b")])
+        week = metrics.report(self.con, at=monday + 6 * 86400)["weeks"][-1]["values"]
+        self.assertEqual(week["review_minutes_ticket_mean"], {"value": 5.0, "n": 2})
+        self.assertEqual(week["review_minutes_ticket_p99"], {"value": 5.0, "n": 2})
+        self.assertEqual(week["review_minutes_run_mean"], {"value": 5.0, "n": 2})
+        # Tokens still charge the shared setup to the first review.
+        self.assertEqual(metrics_usage._review_windows(self.con, "review.log", monday, monday + 20 * minute)[0][0], monday)
+
     def test_migration_adds_the_token_split_without_touching_measured_runs(self):
         columns = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
         for column in columns + ("split_unreadable",):
@@ -527,6 +581,19 @@ class MetricsTests(unittest.TestCase):
         ])
         bounds, owners = metrics_usage._review_windows(self.con, "review.log", start, start + 60)
         self.assertEqual(list(zip(bounds, owners)), [(start, "one"), (start + 10, "two")])
+        saved = metrics_usage.review_saves(self.con)
+        self.assertEqual(metrics_usage._review_windows(self.con, "review.log", start, start + 60, saved), (bounds, owners))
+
+    def test_legacy_review_windows_match_with_preloaded_saves(self):
+        start = metrics_usage.timestamp(MONDAY)
+        self.con.executemany("INSERT INTO reviews(ticket_gid,created_at) VALUES(?,?)", [
+            ("before", metrics.iso(start - 5)), ("one", metrics.iso(start + 9)), ("two", metrics.iso(start + 50)),
+            ("after", metrics.iso(start + 61)),
+        ])
+        expected = ((start, start + 10), ("one", "two"))
+        self.assertEqual(metrics_usage._review_windows(self.con, "old.log", start, start + 60), expected)
+        saved = metrics_usage.review_saves(self.con)
+        self.assertEqual(metrics_usage._review_windows(self.con, "old.log", start, start + 60, saved), expected)
 
 
 if __name__ == "__main__":

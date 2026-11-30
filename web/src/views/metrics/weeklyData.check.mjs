@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { charts, chartsFor, comparisonRowsFor, partialSplit, sample, tokenSplit } from "./weeklyData.ts";
+import {
+  charts, chartsFor, comparisonRowsFor, overviewChartsFor, partialSplit, production, sample, seriesFor, spreadLine, tokenSplit,
+} from "./weeklyData.ts";
 
 const keys = (list) => list.map((chart) => chart.series.map((s) => s.key));
 assert.deepEqual(keys(chartsFor("all")), keys(charts));
 assert.deepEqual(chartsFor("codex")[0].series.map((s) => s.key), ["intervention_free_codex"]);
-assert.deepEqual(chartsFor("claude").find((c) => c.title === "PR 생성 → 머지 중앙값").series.map((s) => s.key),
+const byTitle = (list, title) => list.find((chart) => chart.title === title);
+assert.deepEqual(byTitle(chartsFor("claude"), "PR 생성 → 머지 중앙값").series.map((s) => s.key),
   ["pr_to_merge_milestone_claude", "pr_to_merge_staging_claude", "pr_to_merge_main_claude", "pr_to_merge_other_claude"]);
 
 // The comparison gives every chart exactly a Codex and a Claude line, splitting multi-line charts; event metrics
@@ -19,6 +22,26 @@ for (const chart of compare) {
   } else assert.deepEqual(chart.series.map((s) => s.label), ["Codex", "Claude"]);
 }
 assert.deepEqual(chartsFor("codex").at(-1).series.map((s) => s.key), ["errors", "missing_ws_set_codex", "conflict_rework"]);
+assert.deepEqual(byTitle(compare, "PR 생성 → 머지 중앙값 · milestone").series.map((s) => s.key),
+  ["pr_to_merge_milestone_codex", "pr_to_merge_milestone_claude"]);
+// Active time splits into one chart per statistic; the overview keeps one chart per production metric (평균 for active time).
+assert.deepEqual(byTitle(compare, "티켓당 실질 작업 시간 · p99").series.map((s) => s.key),
+  ["work_minutes_ticket_p99_codex", "work_minutes_ticket_p99_claude"]);
+assert.deepEqual(byTitle(chartsFor("codex"), "리뷰 한 번 시간").series.map((s) => s.key),
+  ["review_minutes_run_mean_codex", "review_minutes_run_p50_codex", "review_minutes_run_p75_codex", "review_minutes_run_p99_codex"]);
+for (const view of ["all", "codex", "claude", "compare"]) assert.equal(overviewChartsFor(view).length, production.length);
+for (const view of ["all", "codex", "claude"]) assert.ok(overviewChartsFor(view).every((choices) => choices.length === 1));
+// The overview comparison offers every statistic of an active-time metric as a Codex · Claude chart.
+assert.deepEqual(overviewChartsFor("compare").map((choices) => choices.map((chart) => chart.title)), [
+  ["무개입 프로덕션 도달률"], ["프로덕션 티켓당 토큰 (캐시 제외)"],
+  ...["티켓당 실질 작업 시간", "티켓당 실질 리뷰 시간", "작업 실행 한 번 시간", "리뷰 한 번 시간"]
+    .map((title) => ["평균", "p50", "p75", "p99"].map((stat) => `${title} · ${stat}`)),
+]);
+assert.deepEqual(overviewChartsFor("compare")[5][3].series.map((s) => [s.key, s.label]),
+  [["review_minutes_run_p99_codex", "Codex"], ["review_minutes_run_p99_claude", "Claude"]]);
+const runRow = comparisonRowsFor("compare").find((row) => row.key === "work_minutes_run_p75");
+assert.deepEqual([runRow.label, runRow.name, runRow.detail], ["작업 실행 한 번 시간 · p75", "작업 실행 한 번 시간", "p75"]);
+assert.equal(comparisonRowsFor("all").find((row) => row.key === "first_review_approval").detail, null);
 const milestoneChart = compare.find((c) => c.series[0].key === "pr_to_merge_milestone_codex");
 assert.equal(milestoneChart.title, "PR 생성 → 머지 중앙값 · milestone");
 assert.deepEqual(milestoneChart.series.map((s) => s.key), ["pr_to_merge_milestone_codex", "pr_to_merge_milestone_claude"]);
@@ -78,4 +101,8 @@ assert.equal(partialSplit(partial, share), true);
 assert.equal(partialSplit(split, chartsFor("all").find((c) => c.title === "검증 토큰 비율").series[0]), false);
 const perTicket = chartsFor("all").find((c) => c.title === "티켓당 토큰");
 if (perTicket) assert.equal(partialSplit(partial, perTicket.series[0]), false);
+const spreadValues = { work_minutes_ticket_p50_claude: { value: 12, n: 2 }, work_minutes_ticket_p75_claude: { value: 30, n: 2 },
+  work_minutes_ticket_p99_claude: { value: null, n: 0 } };
+const claudeWork = seriesFor(production[2], "claude")[0];
+assert.equal(spreadLine({ ...period, values: spreadValues }, claudeWork), "p50 12분 · p75 30분 · p99 —");
 console.log("weekly data checks ok");
