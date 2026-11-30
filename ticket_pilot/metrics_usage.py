@@ -136,8 +136,13 @@ def _review_windows(con, log, start, end):
     return boundaries, owners
 
 
+def _add(total, counts):
+    return tuple(a + b for a, b in zip(total or (0, 0, 0, 0), counts))
+
+
 def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owners=()):
-    """Read the session's transcripts. Return tokens, numeric tool counts and review token shares."""
+    """Read the session's transcripts. Return token counts (input, cache read, cache write, output), numeric tool
+    counts and review token shares (the same 4-tuples)."""
     seen = set()
     patterns = [0, 0, 0]
     tokens = None
@@ -145,11 +150,10 @@ def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owne
 
     def on_call(at, counts):
         nonlocal tokens
-        used = sum(counts)
-        tokens = (tokens or 0) + used
+        tokens = _add(tokens, counts)
         if owners:
             owner = owners[max(0, bisect.bisect_right(boundaries, at) - 1)]
-            shares[owner] = (shares[owner] or 0) + used
+            shares[owner] = _add(shares[owner], counts)
 
     def on_tool(ident, name, args):
         if isinstance(ident, str):
@@ -180,6 +184,14 @@ def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owne
     return tool, tokens, len(seen) if readable else None, patterns, shares
 
 
+def _total(counts):
+    return None if counts is None else sum(counts)
+
+
+def _split(counts):
+    return (None,) * 4 if counts is None else counts
+
+
 def _end(row, log, start):
     handle = row["handle"]
     if handle and runner.running(handle):
@@ -203,6 +215,10 @@ def collect(con, batch=40, budget=8):
         log = Path(row["log"])
         meta = _meta(log)
         start = _start(meta)
+        # TOOTHPASTE-123 backfill: an execution measured before the token split is read again
+        remeasure = row["tokens"] is not None
+        if start is None and remeasure and row["started_at"]:
+            start = row["started_at"]
         if start is None:
             if row["handle"] and runner.running(row["handle"]):
                 continue
@@ -217,12 +233,19 @@ def collect(con, batch=40, budget=8):
                 # An unreadable retained log still counts toward coverage and must not hold up newer runs.
                 tool, tokens, calls, patterns, shares = None, None, None, (0, 0, 0), dict.fromkeys(owners)
             with con:
-                con.execute("""UPDATE metric_agent_runs SET started_at=?,finished_at=?,tool=?,tokens=?,tool_calls=?,
-                               help_calls=?,dev_calls=?,wait_calls=? WHERE log=?""",
-                            (start, end, tool, tokens, calls, *patterns, str(log)))
-                for gid, used in shares.items():
-                    con.execute("INSERT OR REPLACE INTO metric_review_tokens VALUES(?,?,?,?)",
-                                (str(log), gid, boundaries[owners.index(gid)], used))
+                if remeasure and tokens is None:
+                    # The session file is gone: keep the earlier total, tool counts and review shares.
+                    con.execute("UPDATE metric_agent_runs SET finished_at=? WHERE log=?", (end, str(log)))
+                else:
+                    con.execute("""UPDATE metric_agent_runs SET started_at=?,finished_at=?,tool=?,tokens=?,tool_calls=?,
+                                   help_calls=?,dev_calls=?,wait_calls=?,input_tokens=?,cache_read_tokens=?,
+                                   cache_write_tokens=?,output_tokens=? WHERE log=?""",
+                                (start, end, tool, _total(tokens), calls, *patterns, *_split(tokens), str(log)))
+                    for gid, used in shares.items():
+                        con.execute("""INSERT OR REPLACE INTO metric_review_tokens(log,ticket_gid,started_at,tokens,
+                                       input_tokens,cache_read_tokens,cache_write_tokens,output_tokens)
+                                       VALUES(?,?,?,?,?,?,?,?)""",
+                                    (str(log), gid, boundaries[owners.index(gid)], _total(used), *_split(used)))
         else:
             continue
         done += 1

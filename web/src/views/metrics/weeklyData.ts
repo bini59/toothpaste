@@ -15,8 +15,9 @@ export type Series = { key: string; label: string; unit: Unit; sample: string; c
 export type Chart = { title: string; series: Series[] };
 export const production: Series[] = [
   { key: "intervention_free", label: "무개입 프로덕션 도달률", unit: "percent", sample: "티켓" },
-  { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰", unit: "tokens", sample: "티켓" },
+  { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰 (캐시 제외)", unit: "tokens", sample: "티켓" },
 ];
+export const cacheRead: Series = { key: "cache_read_per_ticket", label: "프로덕션 티켓당 캐시 읽기 토큰", unit: "tokens", sample: "티켓" };
 const targets = ["milestone", "staging", "main", "기타"];
 function durationSeries(key: string): Series[] {
   return targets.map((label, color) => ({
@@ -25,6 +26,8 @@ function durationSeries(key: string): Series[] {
 }
 export const charts: Chart[] = [
   ...production.map((metric) => ({ title: metric.label, series: [metric] })),
+  // A separate chart: cache reads are 20~40x the cache-excluded tokens and would flatten that line.
+  { title: cacheRead.label, series: [cacheRead] },
   { title: "첫 AI 리뷰 승인율", series: [{ key: "first_review_approval", label: "첫 AI 리뷰 승인율", unit: "percent", sample: "PR" }] },
   { title: "PR당 평균 수정 라운드", series: [{ key: "rework_rounds", label: "PR당 평균 수정 라운드", unit: "rounds", sample: "PR" }] },
   { title: "PR 생성 → 머지 중앙값", series: durationSeries("pr_to_merge") },
@@ -68,7 +71,7 @@ function tokenScope(period: Period) {
 
 export function sample(period: Period, series: Series) {
   const n = period.values[series.key].n;
-  if (series.key === "tokens_per_ticket") {
+  if (series.unit === "tokens") {
     return `티켓 ${n}/${period.values.intervention_free.n}개${tokenScope(period) ? ` · ${tokenScope(period)}` : ""}`;
   }
   if (series.key === "missing_ws_set" && period.observed_until) {

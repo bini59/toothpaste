@@ -77,12 +77,18 @@ class MetricsTests(unittest.TestCase):
         exit_event = self.event("main", "agent_exit", MONDAY)
         self.event("main2", "agent_timeout", MONDAY)
         self.con.execute("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,has_ws_set,exit_event,
-                            tool,tokens,tool_calls,help_calls,dev_calls,wait_calls)
-                            VALUES('work.log','work','main',?,?,0,?,'claude',130,4,1,2,0),
-                                  ('after.log','work','main',?,?,1,NULL,'codex',900,8,0,1,1)""",
+                            tool,tokens,tool_calls,help_calls,dev_calls,wait_calls,
+                            input_tokens,cache_read_tokens,cache_write_tokens,output_tokens)
+                            VALUES('work.log','work','main',?,?,0,?,'claude',3130,4,1,2,0,5,3000,100,25),
+                                  ('after.log','work','main',?,?,1,NULL,'codex',900,8,0,1,1,800,0,0,100)""",
                          (mark, mark + 1, exit_event, mark + day, mark + day))
+        # Measured before the token split and the session file is gone: only the total, left out of the token metrics
+        self.con.execute("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,tool,tokens)
+                            VALUES('legacy.log','work','main',?,'claude',99999)""", (mark,))
         self.con.execute("INSERT INTO metric_agent_runs(log,kind,tool) VALUES('review.log','review','codex')")
-        self.con.execute("INSERT INTO metric_review_tokens VALUES('review.log','main',?,70)", (mark,))
+        self.con.execute("""INSERT INTO metric_review_tokens(log,ticket_gid,started_at,tokens,input_tokens,
+                            cache_read_tokens,cache_write_tokens,output_tokens) VALUES('review.log','main',?,570,50,500,0,20)""",
+                         (mark,))
         rules = {"repo": {"staging": {"branch": "preprod"}}}
         report = metrics.report(self.con, mark_id=1, at=mark + 20 * day, rules=rules)
         before, after = report["comparison"]["before"], report["comparison"]["after"]
@@ -98,10 +104,11 @@ class MetricsTests(unittest.TestCase):
             ("merge_to_prod_staging", 12, 1), ("merge_to_prod_main", 4, 2),
             ("tools_per_run", 6, 2), ("help_calls", 1, 2), ("dev_calls", 3, 2), ("wait_calls", 1, 2),
             ("errors", 2, 3), ("missing_ws_set", 2, 2), ("conflict_rework", 1, 1),
-            ("tokens_per_ticket", 200, 1),
+            ("tokens_per_ticket", 200, 1), ("cache_read_per_ticket", 3500, 1),
         ):
             self.assertEqual(values[key], {"value": value, "n": n}, key)
         self.assertEqual(after["token_sources"], ["claude", "codex"])
+        self.assertEqual((after["token_runs"], after["linked_runs"]), (2, 3))
         first_week = next(week for week in report["weeks"] if week["start"] == metrics.iso(mark))
         prev_week = next(week for week in report["weeks"] if week["end"] == metrics.iso(mark))
         self.assertEqual(first_week["values"]["first_review_approval"], {"value": 0.5, "n": 2})
@@ -233,23 +240,64 @@ class MetricsTests(unittest.TestCase):
             self.con.executemany("INSERT INTO metric_review_starts VALUES(?,?,?)", [
                 (str(review), start + 2, "one"), (str(review), start + 20, "two"),
             ])
+            split = "input_tokens,cache_read_tokens,cache_write_tokens,output_tokens"
+            expected_rows = [
+                (str(work), start + 60, "claude", 158, 3, 1, 1, 2, 30, 60, 51, 17),
+                (str(review), start + 60, "codex", 100, 1, 1, 1, 1, 59, 21, 0, 20),
+            ]
+            expected_shares = [("one", 40, 13, 21, 0, 6), ("two", 60, 46, 0, 0, 14)]
+
+            def stored():
+                rows = self.con.execute(f"""SELECT log,finished_at,tool,tokens,tool_calls,help_calls,dev_calls,wait_calls,
+                                            {split} FROM metric_agent_runs ORDER BY kind DESC""").fetchall()
+                shares = self.con.execute(f"""SELECT ticket_gid,tokens,{split} FROM metric_review_tokens
+                                              ORDER BY ticket_gid""").fetchall()
+                return [tuple(r) for r in rows], [tuple(r) for r in shares]
+
+            def backfill():
+                # What the migration does once the split columns are added to a DB measured before them
+                self.con.execute(f"UPDATE metric_agent_runs SET finished_at=NULL,({split})=(NULL,NULL,NULL,NULL)")
+                self.con.execute(f"UPDATE metric_review_tokens SET ({split})=(NULL,NULL,NULL,NULL)")
+
             with patch.object(metrics_usage.runner, "LOGS", logs):
                 self.assertEqual(metrics_usage.collect(self.con), 2)
+                self.assertEqual(stored(), (expected_rows, expected_shares))
+                backfill()
+                self.assertEqual(metrics_usage.collect(self.con), 2)
+                self.assertEqual(stored(), (expected_rows, expected_shares))
                 self.assertEqual(metrics_usage.measure(
                     work, metrics_usage._meta(work), start, start + 60, (start, start + 20), ("one", "two"),
-                ), ("claude", 158, 3, [1, 1, 2], {"one": 104, "two": 54}))
+                ), ("claude", (30, 60, 51, 17), 3, [1, 1, 2], {"one": (17, 43, 32, 12), "two": (13, 17, 19, 5)}))
                 claude.unlink()
-                self.assertEqual(metrics_usage.measure(work, metrics_usage._meta(work), start, start + 60)[1:3], (155, 3))
+                self.assertEqual(metrics_usage.measure(work, metrics_usage._meta(work), start, start + 60)[1:3],
+                                 ((30, 60, 51, 14), 3))
                 codex.unlink()
+                Path(f"{review}.json").unlink()
                 self.assertEqual(metrics_usage.collect(self.con), 0)
-            rows = self.con.execute("""SELECT log,tool,tokens,tool_calls,help_calls,dev_calls,wait_calls
-                                       FROM metric_agent_runs ORDER BY kind DESC""").fetchall()
-            self.assertEqual([tuple(r) for r in rows], [
-                (str(work), "claude", 158, 3, 1, 1, 2), (str(review), "codex", 100, 1, 1, 1, 1),
-            ])
-            shares = self.con.execute("SELECT ticket_gid,tokens FROM metric_review_tokens ORDER BY ticket_gid").fetchall()
-            self.assertEqual([tuple(r) for r in shares], [("one", 40), ("two", 60)])
+                # Session files gone (and the review's runner metadata): the re-read keeps the earlier totals
+                backfill()
+                self.assertEqual(metrics_usage.collect(self.con), 2)
+            rows, shares = stored()
+            self.assertEqual(rows, [(str(work), start + 60, "claude", 155, 3, 1, 1, 2, 30, 60, 51, 14),
+                                    (str(review), start + 60, "codex", 100, 1, 1, 1, 1, None, None, None, None)])
+            self.assertEqual(shares, [("one", 40, None, None, None, None), ("two", 60, None, None, None, None)])
         self.assertIsNone(metrics_usage.DEV.search("which vite; npx vite build"))
+
+    def test_migration_queues_measured_runs_for_the_token_split(self):
+        for table in ("metric_agent_runs", "metric_review_tokens"):
+            for column in ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens"):
+                self.con.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+        self.con.executemany("INSERT INTO metric_agent_runs(log,kind,finished_at,tokens) VALUES(?,'work',?,?)", [
+            ("measured.log", 5, 100), ("unreadable.log", 5, None), ("missing.log", 0, None), ("pending.log", None, None),
+        ])
+        core._migrate(self.con)
+        core._migrate(self.con)  # once: the columns mark the migration
+        self.assertEqual(dict(self.con.execute("SELECT log,finished_at FROM metric_agent_runs").fetchall()), {
+            "measured.log": None, "unreadable.log": 5, "missing.log": 0, "pending.log": None,
+        })
+        self.con.execute("UPDATE metric_agent_runs SET finished_at=6 WHERE log='measured.log'")
+        core._migrate(self.con)
+        self.assertEqual(self.con.execute("SELECT finished_at FROM metric_agent_runs WHERE log='measured.log'").fetchone()[0], 6)
 
     def test_infer_review_window_if_one_start_is_missing(self):
         start = metrics_usage.timestamp(MONDAY)

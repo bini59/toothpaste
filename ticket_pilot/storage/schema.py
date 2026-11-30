@@ -133,7 +133,9 @@ CREATE TABLE IF NOT EXISTS metric_agent_runs (
   log TEXT PRIMARY KEY, handle TEXT, kind TEXT NOT NULL, ticket_gid TEXT,
   started_at REAL, finished_at REAL, has_ws_set INTEGER, exit_event INTEGER,
   tool TEXT, tokens INTEGER, tool_calls INTEGER,
-  help_calls INTEGER, dev_calls INTEGER, wait_calls INTEGER
+  help_calls INTEGER, dev_calls INTEGER, wait_calls INTEGER,
+  -- TOOTHPASTE-123: tokens split (tokens = their sum). Cache-excluded (new work) = input + cache_write + output
+  input_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, output_tokens INTEGER
 );
 CREATE INDEX IF NOT EXISTS metric_agent_pending ON metric_agent_runs(finished_at,started_at DESC);
 CREATE TABLE IF NOT EXISTS metric_review_starts (
@@ -142,6 +144,7 @@ CREATE TABLE IF NOT EXISTS metric_review_starts (
 );
 CREATE TABLE IF NOT EXISTS metric_review_tokens (
   log TEXT NOT NULL, ticket_gid TEXT NOT NULL, started_at REAL NOT NULL, tokens INTEGER,
+  input_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, output_tokens INTEGER,
   PRIMARY KEY (log, ticket_gid)
 );
 -- TP-105 수신함 alerts the owner has to look at (events is the log): kind review | ms_ready; read_at NULL = unread

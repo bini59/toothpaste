@@ -11,6 +11,7 @@ from .schema import PROJECT_TABLES
 
 
 UNSORTED = "unsorted"
+TOKEN_COLUMNS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
 
 
 def project_slug(name, gid=None) -> str:
@@ -82,6 +83,9 @@ _COLUMNS = {
     # TP-103: read_id = the last assistant message the owner saw (unread = finished replies after it)
     "chat_conversations": {"project_id": "TEXT", "read_id": "INTEGER"},
     # deploy.py (배포 page): mode NULL = the weekday train. state_json = resumable step state, lock_until = tick claim
+    # TOOTHPASTE-123: metric token totals split into input / cache read / cache write / output (tokens = the sum)
+    "metric_agent_runs": dict.fromkeys(TOKEN_COLUMNS, "INTEGER"),
+    "metric_review_tokens": dict.fromkeys(TOKEN_COLUMNS, "INTEGER"),
     "releases": {"mode": "TEXT", "ticket_gid": "TEXT", "step": "TEXT", "state_json": "TEXT", "version": "TEXT",
                  "requested_at": "TEXT", "lock_until": "TEXT"},
 }
@@ -173,6 +177,10 @@ def _backfill(con, added):
         # existing conversations start read up to their last finished message (a turn running now still counts once done)
         con.execute("""UPDATE chat_conversations SET read_id=COALESCE((SELECT MAX(id) FROM chat_messages
                          WHERE conversation_id=chat_conversations.id AND text IS NOT NULL), 0)""")
+    if ("metric_agent_runs", "input_tokens") in added:
+        # One-time re-read of finished executions to fill the split. metrics_usage.collect keeps the old total (and
+        # the rest of the row) when the session file is gone.
+        con.execute("UPDATE metric_agent_runs SET finished_at=NULL WHERE finished_at>0 AND tokens IS NOT NULL")
     if ("tickets", "done_at") in added:  # prs.prod_at / merged_at may have just been added too
         # finished tickets: their PR's production / merge time, else the Asana change, else the migration time
         con.execute("""UPDATE tickets SET done_at=COALESCE(

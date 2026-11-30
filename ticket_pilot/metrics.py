@@ -127,11 +127,18 @@ def _records(con, rules):
         reviews.append((row["pr_url"], at, rework))
 
     usage = defaultdict(list)
-    for row in con.execute("""SELECT ticket_gid,started_at,tool,tokens FROM metric_agent_runs WHERE kind='work'
-                              UNION ALL
-                              SELECT r.ticket_gid,r.started_at,a.tool,r.tokens FROM metric_review_tokens r
-                              JOIN metric_agent_runs a ON a.log=r.log"""):
-        usage[row["ticket_gid"]].append((row["started_at"], row["tool"], row["tokens"]))
+    # Cache reads re-count the whole conversation on every API call (96~98% of the total), so the token metric is the
+    # newly processed part: input + cache write + output. Executions measured before the split (session file gone)
+    # only have the total and are left out of both token metrics.
+    split = """CASE WHEN {p}input_tokens IS NULL THEN NULL
+                    ELSE {p}input_tokens+{p}cache_write_tokens+{p}output_tokens END AS fresh,
+               {p}cache_read_tokens AS cache_read"""
+    for row in con.execute(f"""SELECT ticket_gid,started_at,tool,{split.format(p='')} FROM metric_agent_runs
+                               WHERE kind='work'
+                               UNION ALL
+                               SELECT r.ticket_gid,r.started_at,a.tool,{split.format(p='r.')} FROM metric_review_tokens r
+                               JOIN metric_agent_runs a ON a.log=r.log"""):
+        usage[row["ticket_gid"]].append((row["started_at"], row["tool"], row["fresh"], row["cache_read"]))
     agents = con.execute("SELECT * FROM metric_agent_runs WHERE finished_at>0").fetchall()
     return prs, production, intervention, stability, first_reviews, reviews, usage, agents
 
@@ -141,19 +148,21 @@ def _period(records, start, end, observed_until):
     observed_end = min(end, observed_until)
     cohort = {gid: at for gid, at in production.items() if _inside(at, start, observed_end)}
     no_intervention = sum(intervention.get(gid, float("inf")) > at for gid, at in cohort.items())
-    ticket_tokens, sources = [], set()
+    ticket_tokens, ticket_cache_reads, sources = [], [], set()
     linked, measured = 0, 0
     for gid, at in cohort.items():
-        runs = [(tool, tokens) for started, tool, tokens in usage.get(gid, ()) if started is None or started <= at]
-        readable = [(tool, tokens) for tool, tokens in runs if tokens is not None]
+        runs = [run[1:] for run in usage.get(gid, ()) if run[0] is None or run[0] <= at]
+        readable = [run for run in runs if run[1] is not None]
         linked += len(runs)
         measured += len(readable)
         if readable:
-            ticket_tokens.append(sum(tokens for _, tokens in readable))
-            sources.update(tool for tool, _ in readable if tool)
+            ticket_tokens.append(sum(fresh for _, fresh, _ in readable))
+            ticket_cache_reads.append(sum(cache_read for _, _, cache_read in readable))
+            sources.update(tool for tool, _, _ in readable if tool)
     values = {
         "intervention_free": _metric(no_intervention / len(cohort) if cohort else None, len(cohort)),
         "tokens_per_ticket": _sample(ticket_tokens),
+        "cache_read_per_ticket": _sample(ticket_cache_reads),
     }
 
     first = [verdict == "approve" for at, verdict in first_reviews.values() if _inside(at, start, observed_end)]

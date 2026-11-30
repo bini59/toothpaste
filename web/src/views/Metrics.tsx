@@ -6,7 +6,7 @@ import { ChatCompactions } from "./ChatCompactions";
 import { MetricChart } from "./metrics/MetricChart";
 import { MetricsDialog, MetricsStatus, MetricsTable } from "./metrics/MetricsTable";
 import { Method } from "./metrics/Method";
-import { charts, dateRange, day, display, integer, isPartial, markerDate, production, sample,
+import { cacheRead, charts, dateRange, day, display, integer, isPartial, markerDate, production, sample,
   type Chart, type Marker, type Period, type Report, type Series } from "./metrics/weeklyData";
 
 const sections = [
@@ -149,6 +149,9 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
                 <p className="mt-1 text-2xl font-bold tabular-nums text-text-main">{display(report.period.values[s.key].value, s.unit)}
                   {s.unit === "tokens" && <span className="ml-1 text-xs font-medium text-text-muted">토큰</span>}
                 </p>
+                {s.unit === "tokens" && <p className="mt-1 text-xs text-text-muted">
+                  {cacheRead.label.replace("프로덕션 티켓당 ", "")} {display(report.period.values[cacheRead.key].value, cacheRead.unit)} (따로 집계)
+                </p>}
                 <p className="mt-1 text-xs text-text-muted">{dateRange(report.period.start, report.period.end)}</p>
                 <p className="mt-1 text-xs text-text-muted">{sample(report.period, s)}
                   {s.unit === "tokens" && report.period.linked_runs > 0 && ` · 사용량 기록 ${report.period.token_runs}/${report.period.linked_runs}개`}
