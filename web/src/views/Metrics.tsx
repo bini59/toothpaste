@@ -162,7 +162,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           {(!report.initialized || report.pending > 0) && <p className="shrink-0 text-xs text-text-muted">
             {report.initialized ? `실행 중 또는 집계 대기 ${integer.format(report.pending)}개` : "첫 tick에서 이전 실행의 사용량 집계를 시작해요."}
           </p>}
-          <div className="grid min-h-[218px] min-w-0 flex-1 gap-3 sm:grid-cols-2">
+          <div className="grid min-h-[218px] min-w-0 flex-1 auto-rows-[minmax(218px,1fr)] gap-3 sm:grid-cols-2">
             {charts.slice(0, production.length).map((chart, i) => (
               <div key={chart.title} className={cn("min-h-0 min-w-0 flex-col sm:flex", overviewIndex === i ? "flex" : "hidden")}>
                 <WeeklyChart chart={chart} report={report} selected={selected} onMarkerSelect={chooseMarker} />

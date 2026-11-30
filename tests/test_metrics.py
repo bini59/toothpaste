@@ -265,6 +265,7 @@ class MetricsTests(unittest.TestCase):
             ("a3", "work", "a", prod + minute, prod + 50 * minute, "codex"),  # started after production
             ("b1", "work", "b", monday + 5 * minute, monday + 25 * minute, "claude"),
             ("pending", "work", "b", monday + 6 * minute, None, "claude"),
+            ("undated-end", "work", "b", monday + 7 * minute, monday + 7 * minute, None),
             ("review.log", "review", None, monday + 200 * minute, monday + 212 * minute, "codex"),
         ])
         self.con.executemany("INSERT INTO metric_review_starts VALUES('review.log',?,?)",
@@ -296,6 +297,19 @@ class MetricsTests(unittest.TestCase):
         ])
         bounds, owners = metrics_usage._review_windows(self.con, "review.log", start, start + 60)
         self.assertEqual(list(zip(bounds, owners)), [(start, "one"), (start + 10, "two")])
+        saved = metrics_usage.review_saves(self.con)
+        self.assertEqual(metrics_usage._review_windows(self.con, "review.log", start, start + 60, saved), (bounds, owners))
+
+    def test_legacy_review_windows_match_with_preloaded_saves(self):
+        start = metrics_usage.timestamp(MONDAY)
+        self.con.executemany("INSERT INTO reviews(ticket_gid,created_at) VALUES(?,?)", [
+            ("before", metrics.iso(start - 5)), ("one", metrics.iso(start + 9)), ("two", metrics.iso(start + 50)),
+            ("after", metrics.iso(start + 61)),
+        ])
+        expected = ((start, start + 10), ("one", "two"))
+        self.assertEqual(metrics_usage._review_windows(self.con, "old.log", start, start + 60), expected)
+        saved = metrics_usage.review_saves(self.con)
+        self.assertEqual(metrics_usage._review_windows(self.con, "old.log", start, start + 60, saved), expected)
 
 
 if __name__ == "__main__":

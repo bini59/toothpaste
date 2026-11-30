@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from statistics import mean, median
 
 from .core import meta_get
-from .metrics_usage import _review_windows, timestamp
+from .metrics_usage import _review_windows, review_saves, timestamp
 
 UTC = timezone.utc
 WEEKS = 12
@@ -147,14 +147,16 @@ def _active_records(con, agents):
     or the end of the run. A ticket belongs to the tool of its first work run; when that run's tool is unknown or the
     runs cannot be ordered, the ticket only counts in the totals."""
     work, reviews = defaultdict(list), defaultdict(list)
+    saved = review_saves(con)
     for r in agents:
         start, end = r["started_at"], r["finished_at"]
-        if start is None or end < start:
+        # end == start: collect() found no exit or log file to date the end, so the length is unknown.
+        if start is None or end <= start:
             continue
         if r["kind"] == "work" and r["ticket_gid"]:
             work[r["ticket_gid"]].append((start, end, r["tool"]))
         elif r["kind"] == "review":
-            boundaries, owners = _review_windows(con, r["log"], start, end)
+            boundaries, owners = _review_windows(con, r["log"], start, end, saved)
             for i, gid in enumerate(owners):
                 share_end = boundaries[i + 1] if i + 1 < len(boundaries) else end
                 if share_end > boundaries[i]:

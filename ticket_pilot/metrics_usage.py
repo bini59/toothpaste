@@ -107,17 +107,36 @@ def _discover_history(con):
         meta_set(con, "metrics_history_discovered", True)
 
 
-def _review_windows(con, log, start, end):
+LEGACY_SAVES = """SELECT created_at,ticket_gid,CAST(strftime('%s',created_at) AS INTEGER) AS second FROM reviews
+                  WHERE agent_log IS NULL AND source IS NULL AND NOT COALESCE(manual,0) AND ticket_gid IS NOT NULL"""
+
+
+def review_saves(con):
+    """All saved reviews at once, for callers that compute many windows:
+    ({agent_log: rows}, legacy rows ordered by second, their seconds)."""
+    by_log = defaultdict(list)
+    for row in con.execute("SELECT agent_log,created_at,ticket_gid FROM reviews WHERE agent_log IS NOT NULL ORDER BY id"):
+        by_log[row["agent_log"]].append(row)
+    legacy = con.execute(f"{LEGACY_SAVES} AND second IS NOT NULL ORDER BY second,id").fetchall()
+    return by_log, legacy, [row["second"] for row in legacy]
+
+
+def _review_windows(con, log, start, end, saved=None):
     """Return boundaries and owners. Charge shared setup/teardown to the first/last review."""
     starts = [tuple(r) for r in con.execute("""SELECT at,ticket_gid FROM metric_review_starts
                                                WHERE log=? AND at BETWEEN ? AND ? ORDER BY at""", (str(log), start, end))]
-    saves = con.execute("SELECT created_at,ticket_gid FROM reviews WHERE agent_log=? ORDER BY id", (str(log),)).fetchall()
+    if saved is None:
+        saves = con.execute("SELECT created_at,ticket_gid FROM reviews WHERE agent_log=? ORDER BY id", (str(log),)).fetchall()
+    else:
+        saves = saved[0].get(str(log), [])
     if not (starts or saves):
         # Older automations saved reviews in order. The saved second (inclusive) ends that PR's share.
-        saves = con.execute("""SELECT created_at,ticket_gid FROM reviews
-                               WHERE agent_log IS NULL AND source IS NULL AND NOT COALESCE(manual,0)
-                                 AND ticket_gid IS NOT NULL AND CAST(strftime('%s',created_at) AS INTEGER) BETWEEN ? AND ?
-                               ORDER BY strftime('%s',created_at),id""", (int(start), int(end))).fetchall()
+        if saved is None:
+            saves = con.execute(f"{LEGACY_SAVES} AND second BETWEEN ? AND ? ORDER BY second,id",
+                                (int(start), int(end))).fetchall()
+        else:
+            _, legacy, seconds = saved
+            saves = legacy[bisect.bisect_left(seconds, int(start)):bisect.bisect_right(seconds, int(end))]
     previous_save = start
     for save in saves:
         at = timestamp(save["created_at"])
