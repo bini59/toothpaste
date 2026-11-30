@@ -16,15 +16,20 @@ export type Report = {
 type Unit = "percent" | "tokens" | "hours" | "rounds" | "calls" | "count";
 // `metric` is the report key without the tool suffix; `key` is the value to read (`<metric>_<tool>` for one tool).
 // `totalOnly` metrics come from events not tied to a run, so the report has no per-tool values for them.
+// `short` is the name for the narrow comparison table, keeping the part that tells similar rows apart.
 export type Series = {
-  key: string; metric?: string; tool?: AgentTool; label: string; unit: Unit; sample: string; totalOnly?: boolean; color?: number;
+  key: string; metric?: string; tool?: AgentTool; label: string; short?: string; unit: Unit; sample: string; totalOnly?: boolean;
+  color?: number;
 };
 // stacked: bars whose series add up (실행 + 검증 = 전체 토큰). The comparison view splits them into Codex/Claude lines.
 export type Chart = { title: string; series: Series[]; stacked?: boolean };
 export const production: Series[] = [
   { key: "intervention_free", label: "무개입 프로덕션 도달률", unit: "percent", sample: "티켓" },
-  { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰", unit: "tokens", sample: "티켓" },
+  { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰 (캐시 제외)", short: "티켓당 토큰 (캐시 제외)", unit: "tokens", sample: "티켓" },
 ];
+export const cacheRead: Series = {
+  key: "cache_read_per_ticket", label: "프로덕션 티켓당 캐시 읽기 토큰", short: "티켓당 캐시 읽기", unit: "tokens", sample: "티켓",
+};
 const targets = ["milestone", "staging", "main", "기타"];
 function durationSeries(key: string): Series[] {
   return targets.map((label, i) => ({
@@ -33,6 +38,8 @@ function durationSeries(key: string): Series[] {
 }
 export const charts: Chart[] = [
   ...production.map((metric) => ({ title: metric.label, series: [metric] })),
+  // A separate chart: cache reads are 20~40x the cache-excluded tokens and would flatten that line.
+  { title: cacheRead.label, series: [cacheRead] },
   { title: "실행/검증 토큰", stacked: true, series: [
     { key: "work_tokens", label: "실행 토큰", unit: "tokens", sample: "티켓", color: 0 },
     { key: "review_tokens", label: "검증 토큰", unit: "tokens", sample: "티켓", color: 1 },
@@ -98,6 +105,8 @@ export function comparisonRowsFor(view: View) {
     /** Shown on its own line next to the name, so a narrow table never cuts it off. */
     scope: base.totalOnly && view !== "all" ? "전체만" : null,
     name: base.unit === "hours" ? `${chart.title} · ${base.label}` : base.label,
+    /** The name in the narrow table column (up to two lines). */
+    short: base.short ?? (base.unit === "hours" ? `${chart.title} · ${base.label}` : base.label),
   })));
 }
 
@@ -134,7 +143,7 @@ export function sample(period: Period, series: Series) {
   const n = period.values[series.key].n;
   const metric = series.metric ?? series.key;
   const scope = counts(period, series);
-  if (metric === "tokens_per_ticket") {
+  if (series.unit === "tokens") {
     const tickets = period.values[series.tool ? `intervention_free_${series.tool}` : "intervention_free"].n;
     return `티켓 ${n}/${tickets}개${tokenScope(scope) ? ` · ${tokenScope(scope)}` : ""}`;
   }

@@ -130,12 +130,22 @@ def _records(con, rules):
         reviews.append((row["pr_url"], at, rework, row["ticket_gid"]))
 
     usage = defaultdict(list)
-    for row in con.execute("""SELECT ticket_gid,started_at,tool,tokens,'work' AS stage FROM metric_agent_runs
-                              WHERE kind='work'
-                              UNION ALL
-                              SELECT r.ticket_gid,r.started_at,a.tool,r.tokens,'review' FROM metric_review_tokens r
-                              JOIN metric_agent_runs a ON a.log=r.log"""):
-        usage[row["ticket_gid"]].append((row["started_at"], row["tool"], row["tokens"], row["stage"]))
+    # Cache reads re-count the whole conversation on every API call (96~98% of the total), so the token metric is the
+    # newly processed part: input + cache write + output. Executions measured before the split (session file gone)
+    # only have the total and are left out of both token metrics.
+    split = """CASE WHEN {p}input_tokens IS NULL THEN NULL
+                    ELSE {p}input_tokens+{p}cache_write_tokens+{p}output_tokens END AS fresh,
+               {p}cache_read_tokens AS cache_read"""
+    for row in con.execute(f"""SELECT ticket_gid,started_at,tool,{split.format(p='')},'work' AS stage
+                               FROM metric_agent_runs WHERE kind='work'
+                               UNION ALL
+                               SELECT r.ticket_gid,r.started_at,a.tool,{split.format(p='s.')},'review'
+                               FROM metric_review_tokens r
+                               JOIN metric_agent_runs a ON a.log=r.log
+                               LEFT JOIN metric_review_token_split s ON s.log=r.log AND s.ticket_gid=r.ticket_gid
+                                 AND s.input_tokens+s.cache_read_tokens+s.cache_write_tokens+s.output_tokens=r.tokens"""):
+        usage[row["ticket_gid"]].append(
+            (row["started_at"], row["tool"], row["fresh"], row["cache_read"], row["stage"]))
     agents = con.execute("SELECT * FROM metric_agent_runs WHERE finished_at>0").fetchall()
     # A ticket belongs to the tool of its first work run with a recorded start (mixed tickets count once). When that
     # run's tool is unknown (unreadable log), the ticket only counts in the totals.
@@ -148,7 +158,8 @@ def _records(con, rules):
 
 
 def _token_split(splits):
-    """Execution (work runs) and verification (AI review shares) tokens of tickets with readable usage.
+    """Execution (work runs) and verification (AI review shares) tokens of tickets with readable usage, cache reads
+    excluded like `tokens_per_ticket`.
 
     Keys are plain metric names, so a per-tool view can report the same values as `<key>_<tool>`."""
     splits = list(splits)
@@ -171,21 +182,23 @@ def _values(records, start, observed_end, tool=None):
     ours = (lambda gid: True) if tool is None else (lambda gid: gid is not None and first_tool.get(gid) == tool)
     cohort = {gid: at for gid, at in production.items() if _inside(at, start, observed_end) and ours(gid)}
     no_intervention = sum(intervention.get(gid, float("inf")) > at for gid, at in cohort.items())
-    ticket_tokens, sources, stage_tokens = [], set(), {}
+    ticket_tokens, ticket_cache_reads, sources, stage_tokens = [], [], set(), {}
     linked, measured = 0, 0
     for gid, at in cohort.items():
-        runs = [run for run in usage.get(gid, ()) if run[0] is None or run[0] <= at]
-        readable = [run for run in runs if run[2] is not None]
+        runs = [run[1:] for run in usage.get(gid, ()) if run[0] is None or run[0] <= at]
+        readable = [run for run in runs if run[1] is not None]
         linked += len(runs)
         measured += len(readable)
         if readable:
-            ticket_tokens.append(sum(tokens for _, _, tokens, _ in readable))
-            sources.update(tool for _, tool, _, _ in readable if tool)
-            stage_tokens[gid] = tuple(sum(tokens for _, _, tokens, kind in readable if kind == stage)
+            ticket_tokens.append(sum(fresh for _, fresh, _, _ in readable))
+            ticket_cache_reads.append(sum(cache_read for _, _, cache_read, _ in readable))
+            sources.update(tool for tool, _, _, _ in readable if tool)
+            stage_tokens[gid] = tuple(sum(fresh for _, fresh, _, kind in readable if kind == stage)
                                       for stage in TOKEN_STAGES)
     values = {
         "intervention_free": _metric(no_intervention / len(cohort) if cohort else None, len(cohort)),
         "tokens_per_ticket": _sample(ticket_tokens),
+        "cache_read_per_ticket": _sample(ticket_cache_reads),
     }
     values |= _token_split(stage_tokens.values())
 

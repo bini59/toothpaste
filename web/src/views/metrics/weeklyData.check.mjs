@@ -19,9 +19,9 @@ for (const chart of compare) {
   } else assert.deepEqual(chart.series.map((s) => s.label), ["Codex", "Claude"]);
 }
 assert.deepEqual(chartsFor("codex").at(-1).series.map((s) => s.key), ["errors", "missing_ws_set_codex", "conflict_rework"]);
-const milestone = compare.find((c) => c.series[0].key === "pr_to_merge_milestone_codex");
-assert.equal(milestone.title, "PR 생성 → 머지 중앙값 · milestone");
-assert.deepEqual(milestone.series.map((s) => s.key), ["pr_to_merge_milestone_codex", "pr_to_merge_milestone_claude"]);
+const milestoneChart = compare.find((c) => c.series[0].key === "pr_to_merge_milestone_codex");
+assert.equal(milestoneChart.title, "PR 생성 → 머지 중앙값 · milestone");
+assert.deepEqual(milestoneChart.series.map((s) => s.key), ["pr_to_merge_milestone_codex", "pr_to_merge_milestone_claude"]);
 
 // One table row per metric; the comparison row carries both tools so a narrow screen shows them together.
 const rows = comparisonRowsFor("compare");
@@ -46,6 +46,11 @@ const period = {
 };
 const codex = chartsFor("codex");
 assert.equal(sample(period, codex[1].series[0]), "티켓 1/3개 · Codex만");
+// Cache reads have their own chart, split by tool like the cache-excluded tokens, with the same ticket note.
+assert.deepEqual(codex[2].series.map((s) => s.key), ["cache_read_per_ticket_codex"]);
+period.values.cache_read_per_ticket_codex = { value: 300, n: 1 };
+assert.equal(sample(period, codex[2].series[0]), "티켓 1/3개 · Codex만");
+assert.equal(comparisonRowsFor("compare").find((row) => row.key === "cache_read_per_ticket").short, "티켓당 캐시 읽기");
 assert.equal(sample(period, codex.find((c) => c.series[0].key === "tools_per_run_codex").series[0]), "실행 2/2개");
 // Stacked 실행/검증 bars keep both parts for one tool; the comparison splits them into Codex/Claude lines, never stacked.
 const stacked = chartsFor("claude").find((c) => c.title === "실행/검증 토큰");
