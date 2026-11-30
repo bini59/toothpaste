@@ -6,6 +6,7 @@ import queue
 import subprocess
 import tempfile
 import threading
+import tomllib
 import unittest
 from contextlib import closing
 from datetime import datetime
@@ -15,7 +16,7 @@ from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import urlencode
 
-from ticket_pilot import chat, config, core, dispatch, notifications, pipeline, pr_tracking, review, runner, server, ticket_history
+from ticket_pilot import chat, config, core, dispatch, mcp_config, notifications, pipeline, pr_tracking, review, runner, server, ticket_history
 from ticket_pilot.briefs import write_brief
 from ticket_pilot.http_api import operations
 from ticket_pilot.storage import connection
@@ -103,6 +104,131 @@ class DashboardHTTPTest(unittest.TestCase):
                 self.assertEqual(self.call(method, path)[:2], (404, {"error": "not found"}))
         self.assertEqual(self.call("GET", "/api/chat/compactions?")[:2], (200, {"rows": []}))
         self.assertEqual(self.call("GET", "/api/onboard/clone?id=bad")[:2], (404, {"error": "not found"}))
+
+    def test_mcp_crud_uses_native_files_and_hides_values(self):
+        profile = self.root / "profile"
+        codex = self.root / "codex"
+        claude = self.root / "claude"
+        fixtures = (
+            ("codex", "", codex / "config.toml", "mcp_servers", {"url": "https://example.test/mcp"}),
+            ("claude", "", claude / ".claude.json", "mcpServers", {"type": "http", "url": "https://example.test/mcp"}),
+            ("agy", "", profile / ".gemini/config/mcp_config.json", "mcpServers", {"serverUrl": "https://example.test/mcp"}),
+            ("codex", "dashboard", self.root / ".codex/config.toml", "mcp_servers", {"url": "https://example.test/mcp"}),
+            ("claude", "dashboard", self.root / ".mcp.json", "mcpServers", {"type": "http", "url": "https://example.test/mcp"}),
+            ("agy", "dashboard", self.root / ".agents/mcp_config.json", "mcpServers", {"serverUrl": "https://example.test/mcp"}),
+        )
+        self.enterContext(mock.patch.dict(os.environ, CODEX_HOME=str(codex), CLAUDE_CONFIG_DIR=str(claude)))
+        self.enterContext(mock.patch.object(Path, "home", return_value=profile))
+        for tool, repo, path, key, replacement in fixtures:
+            with self.subTest(tool=tool, repo=repo):
+                other = {"command": "existing", "env": {"FIXTURE": "private-value"}}
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if tool == "codex":
+                    path.write_text('# keep this comment\nmodel = "model"\n'
+                                    'mcp_servers."other" = { command = "existing", env = { FIXTURE = "private-value" } }\n'
+                                    "[profile]\nnotes = '''\n[mcp_servers.not_a_header]\n'''\n")
+                    parse = tomllib.loads
+                else:
+                    path.write_text(json.dumps({"unrelated": {"keep": True}, key: {"other": other}}))
+                    parse = json.loads
+                original = parse(path.read_text())
+                url = "/api/agents/mcp?" + urlencode({"tool": tool, "repo": repo})
+                code, listed, headers = self.call("GET", url)
+                self.assertEqual((code, headers["Cache-Control"]), (200, "no-store"))
+                self.assertEqual(listed["path"], str(path))
+                self.assertEqual([entry["name"] for entry in listed["servers"]], ["other"])
+                self.assertNotIn("private-value", json.dumps(listed))
+                req = {"tool": tool, "repo": repo, "name": "demo", "revision": listed["revision"],
+                       "action": "add", "patch": {"command": "fixture", "args": ["one argument", "--flag"]}}
+                code, added, _ = self.call("POST", "/api/agents/mcp", req)
+                self.assertEqual(code, 200, added)
+                self.assertEqual(self.call("POST", "/api/agents/mcp", req)[0], 409)
+                self.assertEqual(parse(path.read_text())[key]["demo"], req["patch"])
+                req.update(action="edit", revision=added["revision"], patch={"command": None, "args": None, **replacement})
+                code, edited, _ = self.call("POST", "/api/agents/mcp", req)
+                self.assertEqual(code, 200, edited)
+                self.assertEqual(parse(path.read_text())[key]["demo"], replacement)
+                self.assertNotIn("example.test", json.dumps(edited))
+                req.update(action="remove", revision=edited["revision"])
+                self.assertEqual(self.call("POST", "/api/agents/mcp", req)[0], 200)
+                self.assertEqual(parse(path.read_text()), original)
+                if tool == "codex":
+                    self.assertTrue(path.read_text().startswith('# keep this comment\nmodel = "model"\n'))
+
+    def test_mcp_rejects_members_invalid_input_and_external_file_changes(self):
+        path = self.root / ".mcp.json"
+        url = "/api/agents/mcp?tool=claude&repo=dashboard"
+        code, empty, _ = self.call("GET", url)
+        self.assertEqual(code, 200)
+        req = {"tool": "claude", "repo": "dashboard", "action": "add", "name": "demo",
+               "revision": empty["revision"], "patch": {"command": "fixture"}}
+        with mock.patch.dict(os.environ, TP_MODE="docker", TP_ADMINS="admin"), \
+             mock.patch.object(server.L, "session_login", return_value="member"):
+            self.assertEqual(self.call("GET", url)[0], 403)
+            self.assertEqual(self.call("POST", "/api/agents/mcp", req, Origin="http://dashboard.test",
+                                       Host="dashboard.test")[0], 403)
+        self.assertEqual(self.call("POST", "/api/agents/mcp", {**req, "patch": {"url": "file:///etc/passwd"}})[0], 400)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.call("POST", "/api/agents/mcp", req)[0], 200)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        _, listed, _ = self.call("GET", url)
+        content = b'{"mcpServers":{"demo":{"command":"new"}}}'
+        path.write_bytes(content)
+        self.assertEqual(self.call("POST", "/api/agents/mcp", {**req, "action": "remove", "revision": listed["revision"]})[0], 409)
+        self.assertEqual(path.read_bytes(), content)
+        self.assertEqual(self.call("GET", "/api/agents/mcp?tool=claude&repo=unknown")[0], 404)
+        path.unlink()
+        path.symlink_to(self.root.parent / "mcp-outside-repo")
+        self.assertEqual(self.call("GET", url)[0], 400)
+
+    def test_mcp_malformed_config_is_never_replaced(self):
+        path = self.root / ".codex/config.toml"
+        path.parent.mkdir()
+        original = b"[broken"
+        path.write_bytes(original)
+        url = "/api/agents/mcp?tool=codex&repo=dashboard"
+        self.assertEqual(self.call("GET", url)[0], 400)
+        req = {"tool": "codex", "repo": "dashboard", "action": "add", "name": "demo",
+               "revision": mcp_config._revision(path.resolve(), ("mcp_servers",), original),
+               "patch": {"command": "fixture"}}
+        self.assertEqual(self.call("POST", "/api/agents/mcp", req)[0], 400)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_mcp_claude_local_edits_default_cli_scope(self):
+        profile = self.root / ".claude.json"
+        self.enterContext(mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(self.root)))
+        doc = {"mcpServers": {"global": {"command": "global"}},
+               "projects": {str(self.root.resolve()): {"mcpServers": {"local": {
+                   "command": "local", "env": {"KEEP": "private", "REMOVE": "old"}}},
+                                                     "hasTrustDialogAccepted": True}}}
+        profile.write_text(json.dumps(doc))
+        _, local, _ = self.call("GET", "/api/agents/mcp?tool=claude&repo=dashboard&claude_local=1")
+        self.assertEqual([entry["name"] for entry in local["servers"]], ["local"])
+        _, glob, _ = self.call("GET", "/api/agents/mcp?tool=claude")
+        self.assertEqual([entry["name"] for entry in glob["servers"]], ["global"])
+        req = {"tool": "claude", "repo": "dashboard", "claude_local": True, "name": "local",
+               "action": "edit", "revision": local["revision"],
+               "patch": {"args": ["--example"], "env": {"NEW": "example", "REMOVE": None}}}
+        self.assertEqual(self.call("POST", "/api/agents/mcp", {**req, "revision": glob["revision"]})[0], 409)
+        self.assertEqual(self.call("POST", "/api/agents/mcp", req)[0], 200)
+        doc["projects"][str(self.root.resolve())]["mcpServers"]["local"].update(
+            args=["--example"], env={"KEEP": "private", "NEW": "example"})
+        self.assertEqual(json.loads(profile.read_text()), doc)
+
+    def test_mcp_native_transport_and_optional_field_validation(self):
+        code, agy, _ = self.call("GET", "/api/agents/mcp?tool=agy&repo=dashboard")
+        self.assertEqual(code, 200)
+        req = {"tool": "agy", "repo": "dashboard", "name": "remote", "action": "add",
+               "revision": agy["revision"], "patch": {"url": "https://example.test/mcp"}}
+        self.assertEqual(self.call("POST", "/api/agents/mcp", {**req, "patch": {"serverUrl": "wss://example.test/mcp"}})[0], 400)
+        _, added, _ = self.call("POST", "/api/agents/mcp", req)
+        req.update(action="edit", revision=added["revision"], patch={"disabled": True})
+        self.assertEqual(self.call("POST", "/api/agents/mcp", req)[1]["servers"][0]["enabled"], False)
+        code, codex, _ = self.call("GET", "/api/agents/mcp?tool=codex&repo=dashboard")
+        self.assertEqual(code, 200)
+        req.update(tool="codex", action="add", revision=codex["revision"],
+                   patch={"command": "fixture", "enabled_tools": "read_only"})
+        self.assertEqual(self.call("POST", "/api/agents/mcp", req)[0], 400)
 
     def history(self, gid="gh:example/dashboard#1", project="demo"):
         return self.call("GET", "/api/tickets/history?" + urlencode({"project": project, "ticket": gid}))[:2]
