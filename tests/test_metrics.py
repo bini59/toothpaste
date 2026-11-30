@@ -173,6 +173,36 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(empty["review_token_share"], {"value": None, "n": 0})
         self.assertEqual(empty["work_tokens"], {"value": None, "n": 0})
 
+    def test_token_split_leaves_out_tickets_with_one_stage_unreadable(self):
+        start = metrics_usage.timestamp(MONDAY)
+        day = 86400
+        for gid in ("ok", "noreview", "nowork"):
+            self.pr(gid, metrics.iso(start + 3 * day))
+        self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,tool,tokens,
+                               input_tokens,cache_read_tokens,cache_write_tokens,output_tokens)
+                               VALUES(?,?,?,?,?,?,?7,?8,?9,0,0)""", [
+            ("ok.log", "work", "ok", start, start + 1, "codex", 600, 600, 0),
+            ("nr.log", "work", "noreview", start, start + 1, "codex", 600, 600, 0),
+            ("nw.log", "work", "nowork", start, start + 1, "claude", 500, None, None),  # measured before the split
+            ("review.log", "review", None, start, start + 2 * day, "codex", 900, 900, 0),
+        ])
+        self.con.executemany("INSERT INTO metric_review_tokens VALUES('review.log',?,?,?)",
+                             [("ok", start + 2 * day, 200), ("noreview", start + 2 * day, 3200),
+                              ("nowork", start + 2 * day, 300)])
+        # noreview's share has no split: its verification tokens are unknown, not 0.
+        self.con.executemany("INSERT INTO metric_review_token_split VALUES('review.log',?,?,?,?,?)",
+                             [("ok", 200, 0, 0, 0), ("nowork", 300, 0, 0, 0)])
+        values = metrics.report(self.con, at=start + 5 * day)["weeks"][-1]["values"]
+        expected = {
+            "work_tokens": (600, 1), "review_tokens": (200, 1), "review_token_share": (0.25, 1),
+            "review_tokens_codex": (200, 1), "review_token_share_codex": (0.25, 1),
+            "work_tokens_claude": (None, 0), "review_token_share_claude": (None, 0),
+            # The cache-excluded total still averages every ticket with some readable usage.
+            "tokens_per_ticket": (round((800 + 600 + 300) / 3, 3), 3),
+        }
+        for key, (value, n) in expected.items():
+            self.assertEqual(values[key], {"value": value, "n": n}, key)
+
     def test_tool_split_uses_first_recorded_work_run_and_keeps_events_in_totals(self):
         start = metrics_usage.timestamp(MONDAY)
         hour = 3600

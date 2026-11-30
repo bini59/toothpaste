@@ -64,4 +64,12 @@ const split = { ...period, values: { work_tokens: { value: 3, n: 1 }, review_tok
 assert.equal(tokenSplit(split), "실행 75% · 검증 25%");
 assert.equal(tokenSplit(split, "codex"), "실행 50% · 검증 50%");
 assert.equal(tokenSplit(split, "claude"), "");
+// A ticket without one stage's usage drops out of the split: the sums and ratio say they cover part of the cohort.
+const partial = { ...period, values: { ...period.values, intervention_free: { value: 1, n: 2 }, work_tokens: { value: 600, n: 1 }, review_tokens: { value: 200, n: 1 },
+  review_token_share: { value: 0.25, n: 1 } } };
+const totalSplit = chartsFor("all").find((c) => c.title === "실행/검증 토큰").series[1];
+assert.match(sample(partial, totalSplit), /^티켓 1\/2개 · 부분 집계/);
+const share = chartsFor("all").find((c) => c.title === "검증 토큰 비율").series[0];
+assert.match(sample(partial, share), /^티켓 1\/2개 · 부분 집계/);
+assert.match(tokenSplit(partial), /^실행 75% · 검증 25% · 티켓 1\/2개 기준$/);
 console.log("weekly data checks ok");

@@ -158,8 +158,8 @@ def _records(con, rules):
 
 
 def _token_split(splits):
-    """Execution (work runs) and verification (AI review shares) tokens of tickets with readable usage, cache reads
-    excluded like `tokens_per_ticket`.
+    """Execution (work runs) and verification (AI review shares) tokens of tickets whose linked runs are all readable,
+    cache reads excluded like `tokens_per_ticket`.
 
     Keys are plain metric names, so a per-tool view can report the same values as `<key>_<tool>`."""
     splits = list(splits)
@@ -193,6 +193,9 @@ def _values(records, start, observed_end, tool=None):
             ticket_tokens.append(sum(fresh for _, fresh, _, _ in readable))
             ticket_cache_reads.append(sum(cache_read for _, _, cache_read, _ in readable))
             sources.update(tool for tool, _, _, _ in readable if tool)
+        # The 실행/검증 split only takes tickets whose every linked run is readable: with one stage's usage unknown, its
+        # sum would read as a measured 0 (and the other stage as 100%). Those tickets drop out of the split's n.
+        if readable and len(readable) == len(runs):
             stage_tokens[gid] = tuple(sum(fresh for _, fresh, _, kind in readable if kind == stage)
                                       for stage in TOKEN_STAGES)
     values = {

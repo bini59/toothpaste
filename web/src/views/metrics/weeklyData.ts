@@ -139,13 +139,20 @@ export function counts(period: Period, series: Series): Counts {
   return series.tool ? period.tools[series.tool] : period;
 }
 
+/** 실행/검증 metrics: only tickets whose every linked run has readable usage count, so n can be below the cohort. */
+const splitMetrics = new Set(["work_tokens", "review_tokens", "work_tokens_per_ticket", "review_tokens_per_ticket",
+  "review_token_share"]);
+const cohort = (period: Period, tool?: AgentTool) => period.values[tool ? `intervention_free_${tool}` : "intervention_free"]?.n ?? 0;
+
 export function sample(period: Period, series: Series) {
   const n = period.values[series.key].n;
   const metric = series.metric ?? series.key;
   const scope = counts(period, series);
-  if (series.unit === "tokens") {
-    const tickets = period.values[series.tool ? `intervention_free_${series.tool}` : "intervention_free"].n;
-    return `티켓 ${n}/${tickets}개${tokenScope(scope) ? ` · ${tokenScope(scope)}` : ""}`;
+  if (series.unit === "tokens" || splitMetrics.has(metric)) {
+    const tickets = cohort(period, series.tool);
+    // A split sum or ratio over part of the tickets is not the week's total (단계별 기록이 없는 티켓은 빠짐).
+    const partial = splitMetrics.has(metric) && n < tickets ? " · 부분 집계" : "";
+    return `티켓 ${n}/${tickets}개${partial}${tokenScope(scope) ? ` · ${tokenScope(scope)}` : ""}`;
   }
   if (metric === "missing_ws_set" && period.observed_until) {
     return `ws-set 직접 추적 ${integer.format(n)}/${integer.format(scope.work_execution_count)}개`;
@@ -164,7 +171,9 @@ export function tokenSplit(period: Period, tool?: AgentTool) {
   const work = period.values[`work_tokens${suffix}`], review = period.values[`review_tokens${suffix}`];
   const total = (work?.value ?? 0) + (review?.value ?? 0);
   if (!total) return "";
-  return `실행 ${display(work.value! / total, "percent")} · 검증 ${display(review.value! / total, "percent")}`;
+  const tickets = cohort(period, tool);
+  const partial = work.n < tickets ? ` · 티켓 ${work.n}/${tickets}개 기준` : "";
+  return `실행 ${display(work.value! / total, "percent")} · 검증 ${display(review.value! / total, "percent")}${partial}`;
 }
 
 export const dateRange = (start: string, end: string) => `${start.slice(0, 10)} ~ ${end.slice(0, 10)} UTC`;

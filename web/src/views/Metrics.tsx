@@ -271,13 +271,13 @@ function WeeklyChart({ chart, report, selected, onMarkerSelect }: {
     label: `${dateRange(week.start, week.end)}${isPartial(week) ? " · 관측 중" : ""}`,
     values: chart.series.map((s) => week.values[s.key].value),
     notes: chart.series.map((s, i) => {
-      const note = sample(week, s);
-      if (!chart.stacked) return note;
-      // Each part's share of the stacked total in that week.
+      if (!chart.stacked) return sample(week, s);
+      // Each part's share of the stacked total in that week; the sample, the same tickets for both parts, goes below once.
       const values = chart.series.map((part) => week.values[part.key].value ?? 0);
       const total = values.reduce((sum, v) => sum + v, 0);
-      return total ? `${note} · ${display(values[i] / total, "percent")}` : note;
+      return total ? display(values[i] / total, "percent") : "";
     }),
+    footnote: chart.stacked ? sample(week, chart.series[0]) : undefined,
   })), [weeks, chart]);
   const markerLines = useMemo(() => markers.map((m) => ({
     id: m.id, at: Date.parse(m.at), label: m.label, date: day(m.at), details: markerLabel(m),

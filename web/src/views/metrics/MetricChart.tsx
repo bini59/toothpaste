@@ -4,7 +4,10 @@ import { Select } from "../../components/Select";
 import { useThemeVersion } from "../../theme/theme";
 import { Button, Card, cn } from "../../ui";
 
-export type ChartPoint = { at: number; tick: string; label: string; values: (number | null)[]; notes?: string[] };
+export type ChartPoint = { at: number; tick: string; label: string; values: (number | null)[]; notes?: string[];
+  /** One line below the legend for what all series share (the sample of stacked parts). */
+  footnote?: string;
+};
 type ChartSeries = { label: string; format: (value: number | null) => string };
 type MarkerLine = { id: number; at: number; label: string; date: string; details: string };
 const colors = ["primary", "secondary", "success-700", "warning-700"];
@@ -200,7 +203,8 @@ export function MetricChart({ title, points, series, start, end, axis, percent, 
     start, theme]);
 
   return (
-    <Card className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 p-3 sm:p-4">
+    // No min-h-0: a legend that wraps grows the card (the page scrolls) instead of spilling out of it.
+    <Card className="flex min-w-0 flex-1 flex-col gap-2 p-3 sm:p-4">
       <h3 className="text-sm font-bold text-text-main">{title}</h3>
       {!plotFailed && !!markers?.length && markerLayout && onMarkerSelect && (
         <div role="group" aria-label="차트 시점" className="relative max-h-16 shrink-0 overflow-y-auto"
@@ -243,6 +247,7 @@ export function MetricChart({ title, points, series, start, end, axis, percent, 
               </li>
             ))}
           </ul>
+          {point.footnote && <p className="mt-1 text-xs text-text-muted">{point.footnote}</p>}
         </div>
       )}
     </Card>
