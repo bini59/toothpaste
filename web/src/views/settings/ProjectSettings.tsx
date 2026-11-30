@@ -8,6 +8,7 @@ import { Select } from "../../components/Select";
 import { Table } from "../../components/Table";
 import type { ConfigState, Project, ProjectConf, ProjectSource, State } from "../../types";
 import { emptyNotion, notionError, NotionSource } from "../NotionSource";
+import { useInstructionFileEditor } from "./AgentInstructions";
 import { Errors } from "./ConfigFeedback";
 import { Block, Check, Key, Row, Section, inputCls, selectCls } from "./Form";
 import { History } from "./History";
@@ -51,6 +52,7 @@ function ProjectEditor({ project, c, s, repoParam, part, onReload, onRegister, o
   const projectSection = unsorted ? "" : sectionOf(PROJECT_SECTIONS, part) || sectionOf(DANGER_SECTIONS, part);
   const cur = projectSection || repoSection;
   const shown = cur || (repo && (requestedRepo || unsorted) ? "basics" : unsorted ? "" : "general");
+  const instructionFile = useInstructionFileEditor(!!repo && shown === "agent", repo);
   const href = (key: string) => projectHref(id, "settings", key ? repo ?? "project" : requestedRepo, key);
   const saveError = d.source === "notion" ? notionError(d.notion ?? emptyNotion) : "";
   // Asana projects another tp project already links are not offered again
@@ -188,7 +190,8 @@ function ProjectEditor({ project, c, s, repoParam, part, onReload, onRegister, o
     <div className="space-y-4">
       {unsorted && <p className="text-sm text-text-muted">어느 프로젝트에도 속하지 않은 레포예요. 새 프로젝트를 만들거나 기존 프로젝트 설정에서 레포를 추가하면 여기서 빠져요.</p>}
       {repo ? (
-        <RepoSettings key={repo} name={repo} c={c} s={s} shown={shown} isDefault={repo === defaultRepo} onReload={onReload}>
+        <RepoSettings key={repo} name={repo} c={c} s={s} shown={shown} isDefault={repo === defaultRepo}
+          instructionFile={instructionFile} onReload={onReload}>
           {render}
         </RepoSettings>
       ) : render()}

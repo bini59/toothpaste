@@ -46,6 +46,7 @@ def review_queue(con=None) -> list[dict]:
                         AND NOT (v.rework_at IS NOT NULL
                                  AND v.id=(SELECT max(id) FROM reviews WHERE pr_url=p.url)))
     """).fetchall()
+    repos = project_map()["repos"]
     out = []
     for p in rows:
         cs = K.check_state(con, p)
@@ -61,6 +62,7 @@ def review_queue(con=None) -> list[dict]:
             "pr_url": p["url"], "github": p["github"], "number": p["number"], "title": p["title"],
             "head_sha": p["head_sha"], "ticket": p["key"], "ticket_title": p["tname"], "asana_url": p["turl"],
             "worktree_path": p["worktree_path"], "repo_path": p["repo_path"],
+            "repo_instructions": (repos.get(p["repo"]) or {}).get("agent_instructions"),
             "brief_file": str(brief) if brief else None,
             "round": rounds + 1,  # 1 = first review; later rounds review the diff since previous_review.head_sha
             "previous_review": dict(prev) if prev else None,
@@ -418,6 +420,6 @@ def relaunch(con, r, brief: str, tag: str, *, ticket=None, before_relaunch=None)
         run([*git, "merge", "-q", "--ff-only", head], timeout=10, check=False)
     rp = con.execute("SELECT path FROM repos WHERE name=?", (r["repo"],)).fetchone()
     handle = R.launch(r["worktree_path"], brief, tag, repo_path=rp["path"] if rp else None,
-                      agent=R.repo_extra(r["repo"]).get("agent"), capture_final=True)
+                      agent=R.repo_extra(r["repo"]).get("agent"), capture_final=True, repo=r["repo"])
     MU.register(con, handle, "work", r["ticket_gid"], track_ws_set=True)
     return handle

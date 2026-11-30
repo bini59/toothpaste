@@ -457,7 +457,8 @@ def send(ident: str, text: str, files: list | None = None) -> int:
     dirs = [r["path"] for r in p["repos"][1:] if r["path_ok"]]
     try:
         handle = R.launch(p["path"], msg if resume else prompt(p, msg), f"chat-{p['id']}-{ident}", agent=agent,
-                          resume=resume, split_stderr=True, images=images, add_dirs=dirs, chat_turn=(ident, turn))
+                          resume=resume, split_stderr=True, images=images, add_dirs=dirs, chat_turn=(ident, turn),
+                          repo=p["repo"])
     except Exception as e:  # noqa: BLE001
         con.execute("UPDATE chat_messages SET text=?, failed=1, finished_at=? WHERE id=?",
                     (f"(에이전트를 시작하지 못했어요: {e})", now(), turn))

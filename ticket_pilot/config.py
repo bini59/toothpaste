@@ -82,8 +82,8 @@ READ_ONLY = ("dashboard_port", "asana_keychain_service")
 # auto_setup: false turns off the automatic worktree prep (.env copy + pnpm/yarn/npm install) for this repo
 # dev: {cmd, port} for the 마일스톤 page's dev server (devserver.py); empty = package.json script / framework default
 # depends_on: repos whose production may need this repo's staging change first (diffs.diff_queue -> the diff reviewer)
-REPO_INFO = ("path", "github", "orca_repo_id", "description", "setup", "worktree_base", "agent", "auto_setup", "dev",
-             "depends_on")
+REPO_INFO = ("path", "github", "orca_repo_id", "description", "setup", "worktree_base", "agent", "agent_instructions",
+             "auto_setup", "dev", "depends_on")
 REPO_KEYS = ("checks", "ci", "review", "deploy", "links")
 DEPLOY_KEYS = {"modes", "merge", "train", "staging", "prod", "via", "version", "pr_into_staging", "preview_label",
                "retarget_since", "_note", "_comment"}
@@ -331,6 +331,7 @@ def validate(doc: dict, old: dict | None = None, *, con=None) -> list[str]:
 
     need(_int(st.get("max_active_runs"), 1, 10), "global.max_active_runs", "1~10 사이 정수여야 해요")
     need(st.get("agent") in AGENTS, "global.agent", f"{', '.join(AGENTS)} 중 하나여야 해요")
+    need(isinstance(st.get("agent_instructions"), str), "global.agent_instructions", "문자열이어야 해요")
 
     ags = st.get("agents")
     if isinstance(ags, dict):
@@ -423,7 +424,7 @@ def validate(doc: dict, old: dict | None = None, *, con=None) -> list[str]:
             changed = (oldrepos.get(name) or {}).get("path") != e["path"]
             if changed and not Path(os.path.expanduser(e["path"])).is_dir():
                 err.append(f"{p}.path: 폴더가 없어요 ({e['path']})")
-        for k in ("orca_repo_id", "setup", "worktree_base"):
+        for k in ("orca_repo_id", "setup", "worktree_base", "agent_instructions"):
             need(e.get(k) is None or isinstance(e[k], str), f"{p}.{k}", "문자열이어야 해요")
         need(e.get("auto_setup") in (None, True, False), f"{p}.auto_setup", "true/false여야 해요")
         dv = e.get("dev")
