@@ -169,16 +169,33 @@ class AgentReaderTest(unittest.TestCase):
         self.assertIn("setup-ok--- agent\n", log.read_text())
         self.assertEqual(sid(log), ("codex", SID))
         self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "resumed answer")
-        # the wrapper now puts both markers on lines of their own, even after a failing setup
-        for setup in ("printf setup-ok", "printf setup-bad; exit 3"):
+        # older logs whose setup output also ends a line with "--- agent" before a long install: the wrapper's marker
+        # further on still counts
+        progress = "Starting --- agent\n" + "npm install progress\n" * 220
+        log.write_text(f"--- worktree setup\n{progress}--- agent\n{codex_header()}")
+        self.assertEqual(sid(log), ("codex", SID))
+        self.assertEqual(runner.agent_output(log.read_text()), codex_header())
+        # the wrapper puts both markers on lines of their own with this launch's token, which setup never sees
+        mark = "0123456789abcdef0123456789abcdef"
+        for setup in ("printf setup-ok", "printf setup-bad; exit 3", 'printf "%s" "$TP_MARK"',
+                      f"echo Starting --- agent; echo '--- agent'; echo '--- agent ({'f' * 32})'; "
+                      + "echo npm install progress; " * 220 + f"printf '{codex_header(OTHER)}'"):
             out = subprocess.run(["sh", "-c", runner.SETUP_WRAPPER + 'printf "%s" "$HEADER"'], check=True,
                                  capture_output=True, text=True,
-                                 env={**os.environ, "TP_SETUP": setup, "HEADER": codex_header()}).stdout
-            self.assertIn("\n--- agent\nOpenAI Codex", out)
+                                 env={**os.environ, "TP_SETUP": setup, "TP_MARK": mark,
+                                      "HEADER": codex_header()}).stdout
+            self.assertTrue(out.startswith(f"--- worktree setup ({mark})\n"), out[:80])
+            self.assertIn(f"\n--- agent ({mark})\nOpenAI Codex", out)
+            self.assertNotIn(f"{mark}{mark}", out)  # setup could not read the token
             if "exit 3" in setup:
                 self.assertIn("setup-bad\n--- worktree setup failed (3)", out)
             log.write_text(out)
             self.assertEqual(sid(log), ("codex", SID))
+            self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "resumed answer")
+            self.assertEqual(runner.agent_output(out), codex_header())
+        # a log with the token but no marker yet (setup still running) has no session
+        log.write_text(f"--- worktree setup ({mark})\n--- agent\n{codex_header(OTHER)}")
+        self.assertEqual(sid(log), ("codex", None))
 
     def test_codex_interrupted_commentary_is_not_an_answer(self):
         log = self._codex_log("stopped", split_stderr=False)

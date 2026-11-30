@@ -327,7 +327,8 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     parent_env = {k: v for k, v in os.environ.items()
                   if k not in ("ASANA_PAT", "TP_CHAT_ID", "TP_CHAT_TURN_ID", "TP_REVIEW_LOG")}
     env = gh_env({**parent_env, **final_env, "TP_PROMPT": str(prompt_file),
-                  "TP_EXIT": f"{log}.exit", "TP_SETUP": setup or "", "TP_BIN": str(ROOT / "bin" / "tp"),
+                  "TP_EXIT": f"{log}.exit", "TP_SETUP": setup or "", "TP_MARK": uuid.uuid4().hex,
+                  "TP_BIN": str(ROOT / "bin" / "tp"),
                   "PATH": agent_path(), "TP_AGENT": tag}, required=False)
     from .accounts import agent_env  # accounts imports this module
     env.update(agent_env(a["tool"]))  # tp's Claude token / API key, only without the CLI's own login (TP-179)
@@ -460,11 +461,23 @@ def log_session(log: Path, meta: dict) -> tuple[str | None, str | None]:
     return meta.get("agent"), sid
 
 
-# Runs a repo's worktree setup before the agent in the same log. The markers start with a newline because setup
-# output need not end with one, and codex_header_session finds the Codex header on the line after "--- agent".
-SETUP_WRAPPER = ('if [ -n "$TP_SETUP" ]; then echo "--- worktree setup"; sh -c "$TP_SETUP" < /dev/null '
+# Runs a repo's worktree setup before the agent in the same log. Both markers carry TP_MARK, a random token per
+# launch that setup never sees (unset before it runs), so setup output cannot end setup early by printing a line
+# like "--- agent". The agent marker starts with a newline because setup output need not end with one.
+SETUP_WRAPPER = ('tp_mark=$TP_MARK; unset TP_MARK; if [ -n "$TP_SETUP" ]; then '
+                 'echo "--- worktree setup ($tp_mark)"; sh -c "$TP_SETUP" < /dev/null '
                  '|| printf \'\\n--- worktree setup failed (%s), starting the agent anyway\\n\' "$?"; '
-                 'printf \'\\n--- agent\\n\'; fi; ')
+                 'printf \'\\n--- agent (%s)\\n\' "$tp_mark"; fi; ')
+SETUP_START = re.compile(r"--- worktree setup(?: \(([0-9a-f]{16,})\))?")
+
+
+def agent_output(text: str) -> str:
+    """The part of a ticket log after the worktree setup output (all of it when setup did not run)."""
+    first, _, _ = text.partition("\n")
+    if (m := SETUP_START.fullmatch(first)) and m.group(1):  # the marker with this launch's token, not a look-alike
+        _, found, after = text.partition(f"\n--- agent ({m.group(1)})\n")
+        return after if found else text
+    return text.rpartition("--- agent\n")[2]
 
 
 def codex_header_session(log: Path) -> str | None:
@@ -476,29 +489,42 @@ def codex_header_session(log: Path) -> str | None:
     try:
         with open(err if err.exists() else log, errors="replace") as fh:
             first = fh.readline()
-            if first.rstrip("\n") == "--- worktree setup":
-                for line in fh:  # the wrapper's marker, printed after setup however long its output was; logs from
-                    # before the marker began with a newline have it glued to setup output without one ("ok--- agent")
-                    if line.rstrip("\n").endswith("--- agent"):
-                        break
-                else:
-                    return None
-                first = fh.readline()
-            # stderr warnings may precede the header; it is the first "OpenAI Codex" line
-            for _ in range(200):
-                if not first or CODEX_HEADER.match(first):
-                    break
-                first = fh.readline()
-            if not first or not CODEX_HEADER.match(first) or fh.readline().rstrip("\n") != "--------":
+            if not (m := SETUP_START.fullmatch(first.rstrip("\n"))):
+                return _codex_header_from(fh, first)
+            if m.group(1):  # the setup ends only at the marker carrying this launch's token
+                end = f"--- agent ({m.group(1)})"
+                while line := fh.readline():
+                    if line.rstrip("\n") == end:
+                        return _codex_header_from(fh, fh.readline())
                 return None
-            for _ in range(50):
-                line = fh.readline().rstrip("\n")
-                if not line or line == "--------":
-                    return None
-                if m := SESSION.fullmatch(line):
-                    return m.group(1)
+            # Logs from before the token: "--- agent" may be glued to setup output without a newline ("ok--- agent"),
+            # and setup output may itself end a line with "--- agent". Try every such line, not only the first.
+            while line := fh.readline():
+                if line.rstrip("\n").endswith("--- agent"):
+                    resume_at = fh.tell()
+                    if sid := _codex_header_from(fh, fh.readline()):
+                        return sid
+                    fh.seek(resume_at)
     except OSError:
         pass
+    return None
+
+
+def _codex_header_from(fh, first: str) -> str | None:
+    """The session id of the Codex header block starting at the line `first` (stderr warnings may precede it: the
+    header is the first "OpenAI Codex" line within 200 lines) and continuing in fh."""
+    for _ in range(200):
+        if not first or CODEX_HEADER.match(first):
+            break
+        first = fh.readline()
+    if not first or not CODEX_HEADER.match(first) or fh.readline().rstrip("\n") != "--------":
+        return None
+    for _ in range(50):
+        line = fh.readline().rstrip("\n")
+        if not line or line == "--------":
+            return None
+        if m := SESSION.fullmatch(line):
+            return m.group(1)
     return None
 
 
@@ -589,7 +615,7 @@ def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = Fa
         except OSError:
             continue
         if f == log:
-            text = text.rpartition("--- agent\n")[2].strip()
+            text = agent_output(text).strip()
         if text:
             return text if len(text) <= limit else "…" + text[-limit:]
     if final_only:
