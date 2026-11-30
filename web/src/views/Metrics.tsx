@@ -8,8 +8,8 @@ import { MetricChart } from "./metrics/MetricChart";
 import { MetricsDialog, MetricsStatus, MetricsTable } from "./metrics/MetricsTable";
 import { Method } from "./metrics/Method";
 import { cacheRead, chartsFor, comparisonRowsFor, counts, dateRange, day, display, integer, isPartial, markerDate,
-  overviewChartsFor, production, sample, seriesFor, spreadLine, stats, views, type Chart, type Marker, type Period, type Report, type Series,
-  type View,
+  overviewChartsFor, partialSplit, production, sample, seriesFor, spreadLine, stats, tokenSplit, views, type Chart, type Marker, type Period,
+  type Report, type Series, type View,
 } from "./metrics/weeklyData";
 
 const sections = [
@@ -292,7 +292,14 @@ function WeeklyChart({ chart, report, selected, onMarkerSelect }: {
     tick: day(week.start),
     label: `${dateRange(week.start, week.end)}${isPartial(week) ? " · 관측 중" : ""}`,
     values: chart.series.map((s) => week.values[s.key].value),
-    notes: chart.series.map((s) => sample(week, s)),
+    notes: chart.series.map((s, i) => {
+      if (!chart.stacked) return sample(week, s);
+      // Each part's share of the stacked total in that week; the sample, the same tickets for both parts, goes below once.
+      const values = chart.series.map((part) => week.values[part.key].value ?? 0);
+      const total = values.reduce((sum, v) => sum + v, 0);
+      return total ? display(values[i] / total, "percent") : "";
+    }),
+    footnote: chart.stacked ? sample(week, chart.series[0]) : undefined,
   })), [weeks, chart]);
   const markerLines = useMemo(() => markers.map((m) => ({
     id: m.id, at: Date.parse(m.at), label: m.label, date: day(m.at), details: markerLabel(m),
@@ -302,7 +309,7 @@ function WeeklyChart({ chart, report, selected, onMarkerSelect }: {
   })), [chart]);
   const axis = useMemo(() => (value: number) => display(value, unit, true), [unit]);
   return <MetricChart title={chart.title} start={start} end={end} points={points} series={series}
-    axis={axis} percent={unit === "percent"} integerTicks={unit === "count"} markers={markerLines}
+    axis={axis} percent={unit === "percent"} integerTicks={unit === "count"} stacked={chart.stacked} markers={markerLines}
     selectedMarker={selected} onMarkerSelect={onMarkerSelect} periodLabel="주간 값" />;
 }
 
@@ -322,6 +329,8 @@ function OverviewValue({ period, series, named }: { period: Period; series: Seri
       <p className="mt-1 text-xs text-text-muted">{sample(period, series)}
         {series.unit === "tokens" && scope.linked_runs > 0 && ` · 사용량 기록 ${scope.token_runs}/${scope.linked_runs}개`}
       </p>
+      {(series.metric ?? series.key) === "tokens_per_ticket" && tokenSplit(period, series.tool) &&
+        <p className="mt-1 text-xs text-text-muted">{tokenSplit(period, series.tool)}</p>}
     </div>
   );
 }
@@ -330,6 +339,8 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
   const comparisonRows = useMemo(() => comparisonRowsFor(view), [view]);
   const [detail, setDetail] = useState<(typeof comparisonRows)[number] | null>(null);
   const periods = [{ label: "이전", period: before }, { label: "이후", period: after }];
+  const partial = comparisonRows.some((row) => row.series.some((series) =>
+    periods.some(({ period }) => partialSplit(period, series))));
   return (
     <>
       <div className="grid shrink-0 grid-cols-2 gap-2 text-xs text-text-muted">
@@ -340,7 +351,8 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
           </Card>
         ))}
         <p className="col-span-2">표본 10개 미만인 비율·평균·중앙값은 흐리게 표시해요.
-          {!complete && " 관측한 만큼 양쪽을 비교해요."}</p>
+          {!complete && " 관측한 만큼 양쪽을 비교해요."}
+          {partial && " 값 옆 *는 부분 집계예요(단계별 사용량이 없는 티켓은 빠짐)."}</p>
       </div>
       <MetricsTable label="시점 비교 지표" rows={comparisonRows} rowKey={({ key }) => key} columns={[
         { label: "지표", className: "w-2/5 px-2 sm:px-3" },
@@ -395,22 +407,46 @@ function ToolValue({ period, series }: { period: Period; series: Series }) {
     <p className={cn("text-xs leading-4 whitespace-nowrap tabular-nums", low ? "text-text-muted" : "font-semibold text-text-main")}
       title={`${series.label} ${sample(period, series)}`}>
       <span className="sr-only">{series.label} </span>{display(value, series.unit, series.unit === "tokens")}
+      {partialSplit(period, series) && <PartialMark />}
     </p>
   );
+}
+
+/** Visible on every screen size (the sample line under a value is hidden on phones and the comparison cells only
+ * carry it in `title`), so a 실행/검증 value over part of the tickets never reads as the whole period. A one-character
+ * footnote mark (explained above the table) instead of a word, so it fits next to the value in a 320px cell without
+ * cutting the number or running under the 상세 button. */
+function PartialMark() {
+  return <span className="shrink-0 font-normal text-text-muted" title="부분 집계: 단계별 사용량이 없는 티켓은 빠짐">
+    <span aria-hidden="true">*</span><span className="sr-only"> 부분 집계</span>
+  </span>;
 }
 
 function PeriodValue({ period, series, expanded }: { period: Period; series: Series; expanded?: boolean }) {
   const { value, n } = period.values[series.key];
   const count = sample(period, series);
-  const low = series.unit !== "count" && n < 10;
+  // Sums (work_tokens, review_tokens) are not estimates, so a small sample does not dim them.
+  const low = series.unit !== "count" && !(series.metric ?? series.key).endsWith("_tokens") && n < 10;
+  const text = <>{display(value, series.unit)}{series.unit === "tokens" && value !== null && " 토큰"}</>;
+  const tone = low ? "text-text-muted" : "font-semibold text-text-main";
   return (
     <>
-      <p className={cn("tabular-nums", expanded ? "[overflow-wrap:anywhere]" : "truncate", low ? "text-text-muted" : "font-semibold text-text-main")}>
-        {display(value, series.unit)}{series.unit === "tokens" && value !== null && " 토큰"}
-      </p>
+      {expanded ? <p className={cn("tabular-nums [overflow-wrap:anywhere]", tone)}>{text}</p>
+        // Phones get the compact token number (as in the Codex · Claude cells), and the mark wraps under a value that
+        // fills the cell instead of shrinking it, so neither the number nor the mark is cut.
+        : <p className={cn("flex min-w-0 flex-wrap items-baseline tabular-nums", tone)}
+          title={series.unit === "tokens" && value !== null ? `${display(value, series.unit)} 토큰` : undefined}>
+          {series.unit === "tokens" && value !== null
+            ? <><span className="min-w-0 truncate sm:hidden">{display(value, series.unit, true)}</span>
+              <span className="hidden min-w-0 truncate sm:inline">{text}</span></>
+            : <span className="min-w-0 truncate">{text}</span>}
+          {partialSplit(period, series) && <PartialMark />}
+        </p>}
       {count && <p className={cn("text-xs text-text-muted", !expanded && "hidden truncate sm:block")}>{count}</p>}
       {expanded && series.unit === "tokens" && counts(period, series).linked_runs > 0 &&
         <p className="text-xs text-text-muted">사용량 기록 {counts(period, series).token_runs}/{counts(period, series).linked_runs}개</p>}
+      {expanded && (series.metric ?? series.key) === "tokens_per_ticket" && tokenSplit(period, series.tool) &&
+        <p className="text-xs text-text-muted">{tokenSplit(period, series.tool)}</p>}
     </>
   );
 }

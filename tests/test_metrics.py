@@ -137,6 +137,72 @@ class MetricsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             metrics.report(self.con, days=0)
 
+    def test_tokens_split_into_execution_and_verification(self):
+        start = metrics_usage.timestamp(MONDAY)
+        day = 86400
+        self.pr("c", metrics.iso(start + 3 * day))
+        self.pr("x", metrics.iso(start + 3 * day))
+        self.pr("none", metrics.iso(start + 3 * day))
+        # Token metrics count input + cache write + output (TOOTHPASTE-123): all of `tokens` is input here, so the
+        # values stay; cache reads are left out of both stages.
+        self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,tool,tokens,
+                               input_tokens,cache_read_tokens,cache_write_tokens,output_tokens)
+                               VALUES(?,?,?,?,?,?,?7,?7,0,0,0)""", [
+            ("c1.log", "work", "c", start, start + 1, "claude", 300),
+            ("c2.log", "work", "c", start + day, start + day, "codex", 100),  # rework with the other tool
+            ("x1.log", "work", "x", start, start + 1, "codex", 500),
+            ("late.log", "work", "x", start + 4 * day, start + 4 * day, "codex", 9999),  # after production
+            ("none.log", "work", "none", start, start + 1, "claude", None),
+            ("review.log", "review", None, start, start + 2 * day, "codex", 400),
+        ])
+        self.con.executemany("INSERT INTO metric_review_tokens VALUES('review.log',?,?,?)",
+                             [("c", start + 2 * day, 1100), ("x", start + 2 * day, 0)])
+        self.con.executemany("INSERT INTO metric_review_token_split VALUES('review.log',?,?,?,?,?)",
+                             [("c", 60, 1000, 10, 30), ("x", 0, 0, 0, 0)])
+        values = metrics.report(self.con, at=start + 5 * day)["weeks"][-1]["values"]
+        expected = {
+            "work_tokens": (900, 2), "review_tokens": (100, 2), "review_token_share": (0.1, 2),
+            "work_tokens_per_ticket": (450, 2), "review_tokens_per_ticket": (50, 2), "tokens_per_ticket": (500, 2),
+            # Per tool, a ticket counts under the tool of its first work run (c: Claude, even its Codex rework).
+            "work_tokens_claude": (400, 1), "review_tokens_claude": (100, 1), "review_token_share_claude": (0.2, 1),
+            "work_tokens_codex": (500, 1), "review_tokens_codex": (0, 1), "review_token_share_codex": (0.0, 1),
+        }
+        for key, (value, n) in expected.items():
+            self.assertEqual(values[key], {"value": value, "n": n}, key)
+        empty = metrics.report(self.con, at=start + 5 * day)["weeks"][0]["values"]
+        self.assertEqual(empty["review_token_share"], {"value": None, "n": 0})
+        self.assertEqual(empty["work_tokens"], {"value": None, "n": 0})
+
+    def test_token_split_leaves_out_tickets_with_one_stage_unreadable(self):
+        start = metrics_usage.timestamp(MONDAY)
+        day = 86400
+        for gid in ("ok", "noreview", "nowork"):
+            self.pr(gid, metrics.iso(start + 3 * day))
+        self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,tool,tokens,
+                               input_tokens,cache_read_tokens,cache_write_tokens,output_tokens)
+                               VALUES(?,?,?,?,?,?,?7,?8,?9,0,0)""", [
+            ("ok.log", "work", "ok", start, start + 1, "codex", 600, 600, 0),
+            ("nr.log", "work", "noreview", start, start + 1, "codex", 600, 600, 0),
+            ("nw.log", "work", "nowork", start, start + 1, "claude", 500, None, None),  # measured before the split
+            ("review.log", "review", None, start, start + 2 * day, "codex", 900, 900, 0),
+        ])
+        self.con.executemany("INSERT INTO metric_review_tokens VALUES('review.log',?,?,?)",
+                             [("ok", start + 2 * day, 200), ("noreview", start + 2 * day, 3200),
+                              ("nowork", start + 2 * day, 300)])
+        # noreview's share has no split: its verification tokens are unknown, not 0.
+        self.con.executemany("INSERT INTO metric_review_token_split VALUES('review.log',?,?,?,?,?)",
+                             [("ok", 200, 0, 0, 0), ("nowork", 300, 0, 0, 0)])
+        values = metrics.report(self.con, at=start + 5 * day)["weeks"][-1]["values"]
+        expected = {
+            "work_tokens": (600, 1), "review_tokens": (200, 1), "review_token_share": (0.25, 1),
+            "review_tokens_codex": (200, 1), "review_token_share_codex": (0.25, 1),
+            "work_tokens_claude": (None, 0), "review_token_share_claude": (None, 0),
+            # The cache-excluded total still averages every ticket with some readable usage.
+            "tokens_per_ticket": (round((800 + 600 + 300) / 3, 3), 3),
+        }
+        for key, (value, n) in expected.items():
+            self.assertEqual(values[key], {"value": value, "n": n}, key)
+
     def test_tool_split_uses_first_recorded_work_run_and_keeps_events_in_totals(self):
         start = metrics_usage.timestamp(MONDAY)
         hour = 3600
@@ -414,9 +480,9 @@ class MetricsTests(unittest.TestCase):
                             help_calls=?,dev_calls=?,wait_calls=? WHERE log=?""", (4, 5, "codex", 100, 1, 0, 0, 0, "a"))
         # A stale split (a sum other than the share's total) is not used
         self.con.execute("INSERT INTO metric_review_token_split VALUES('a','one',1,1,1,1)")
-        self.assertEqual(metrics._records(self.con, {})[6]["one"], [(4, "codex", None, None)])
+        self.assertEqual(metrics._records(self.con, {})[6]["one"], [(4, "codex", None, None, "review")])
         self.con.execute("UPDATE metric_review_token_split SET input_tokens=97")
-        self.assertEqual(metrics._records(self.con, {})[6]["one"], [(4, "codex", 99, 1)])
+        self.assertEqual(metrics._records(self.con, {})[6]["one"], [(4, "codex", 99, 1, "review")])
 
     def test_codex_runs_without_tokens_are_read_again_and_kept_when_unreadable(self):
         session = "b1234567-1234-abcd-1234-a123456789ab"

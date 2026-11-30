@@ -17,6 +17,7 @@ DEFAULT_DAYS = 14
 MAX_DAYS = 90
 INTERVENTIONS = ("ws_set_blocked", "reply", "unblock", "review_override", "check_override", "manual_rework")
 MERGE_TARGETS = ("milestone", "staging", "main", "other")
+TOKEN_STAGES = ("work", "review")  # 실행 = work runs (first work, rework, conflict, unblock); 검증 = AI review
 # Agent CLIs a metric can be split by (metric_agent_runs.tool). Each period also reports `<metric>_<tool>`.
 TOOLS = ("codex", "claude")
 STATS = ("mean", "p50", "p75", "p99")
@@ -137,14 +138,16 @@ def _records(con, rules):
     split = """CASE WHEN {p}input_tokens IS NULL THEN NULL
                     ELSE {p}input_tokens+{p}cache_write_tokens+{p}output_tokens END AS fresh,
                {p}cache_read_tokens AS cache_read"""
-    for row in con.execute(f"""SELECT ticket_gid,started_at,tool,{split.format(p='')} FROM metric_agent_runs
-                               WHERE kind='work'
+    for row in con.execute(f"""SELECT ticket_gid,started_at,tool,{split.format(p='')},'work' AS stage
+                               FROM metric_agent_runs WHERE kind='work'
                                UNION ALL
-                               SELECT r.ticket_gid,r.started_at,a.tool,{split.format(p='s.')} FROM metric_review_tokens r
+                               SELECT r.ticket_gid,r.started_at,a.tool,{split.format(p='s.')},'review'
+                               FROM metric_review_tokens r
                                JOIN metric_agent_runs a ON a.log=r.log
                                LEFT JOIN metric_review_token_split s ON s.log=r.log AND s.ticket_gid=r.ticket_gid
                                  AND s.input_tokens+s.cache_read_tokens+s.cache_write_tokens+s.output_tokens=r.tokens"""):
-        usage[row["ticket_gid"]].append((row["started_at"], row["tool"], row["fresh"], row["cache_read"]))
+        usage[row["ticket_gid"]].append(
+            (row["started_at"], row["tool"], row["fresh"], row["cache_read"], row["stage"]))
     agents = con.execute("SELECT * FROM metric_agent_runs WHERE finished_at>0").fetchall()
     # A ticket belongs to the tool of its first work run with a recorded start (mixed tickets count once). When that
     # run's tool is unknown (unreadable log), the ticket only counts in the totals.
@@ -214,6 +217,22 @@ def _active_time(active, cohort, tool=None):
     return values
 
 
+def _token_split(splits):
+    """Execution (work runs) and verification (AI review shares) tokens of tickets whose linked runs are all readable,
+    cache reads excluded like `tokens_per_ticket`.
+
+    Keys are plain metric names, so a per-tool view can report the same values as `<key>_<tool>`."""
+    splits = list(splits)
+    n = len(splits)
+    totals = [sum(split[i] for split in splits) for i in range(len(TOKEN_STAGES))]
+    values = {}
+    for stage, total in zip(TOKEN_STAGES, totals):
+        values[f"{stage}_tokens"] = _metric(total if n else None, n)
+        values[f"{stage}_tokens_per_ticket"] = _metric(round(total / n, 3) if n else None, n)
+    values["review_token_share"] = _metric(round(totals[1] / sum(totals), 4) if sum(totals) else None, n)
+    return values
+
+
 def _values(records, start, observed_end, tool=None):
     """Metric values and sample counts for one period, for every tool (None) or one TOOLS entry.
 
@@ -224,7 +243,7 @@ def _values(records, start, observed_end, tool=None):
     produced = {gid: at for gid, at in production.items() if _inside(at, start, observed_end)}
     cohort = {gid: at for gid, at in produced.items() if ours(gid)}
     no_intervention = sum(intervention.get(gid, float("inf")) > at for gid, at in cohort.items())
-    ticket_tokens, ticket_cache_reads, sources = [], [], set()
+    ticket_tokens, ticket_cache_reads, sources, stage_tokens = [], [], set(), {}
     linked, measured = 0, 0
     for gid, at in cohort.items():
         runs = [run[1:] for run in usage.get(gid, ()) if run[0] is None or run[0] <= at]
@@ -232,14 +251,20 @@ def _values(records, start, observed_end, tool=None):
         linked += len(runs)
         measured += len(readable)
         if readable:
-            ticket_tokens.append(sum(fresh for _, fresh, _ in readable))
-            ticket_cache_reads.append(sum(cache_read for _, _, cache_read in readable))
-            sources.update(tool for tool, _, _ in readable if tool)
+            ticket_tokens.append(sum(fresh for _, fresh, _, _ in readable))
+            ticket_cache_reads.append(sum(cache_read for _, _, cache_read, _ in readable))
+            sources.update(tool for tool, _, _, _ in readable if tool)
+        # The 실행/검증 split only takes tickets whose every linked run is readable: with one stage's usage unknown, its
+        # sum would read as a measured 0 (and the other stage as 100%). Those tickets drop out of the split's n.
+        if readable and len(readable) == len(runs):
+            stage_tokens[gid] = tuple(sum(fresh for _, fresh, _, kind in readable if kind == stage)
+                                      for stage in TOKEN_STAGES)
     values = {
         "intervention_free": _metric(no_intervention / len(cohort) if cohort else None, len(cohort)),
         "tokens_per_ticket": _sample(ticket_tokens),
         "cache_read_per_ticket": _sample(ticket_cache_reads),
     }
+    values |= _token_split(stage_tokens.values())
 
     first = [verdict == "approve" for at, verdict, gid in first_reviews.values()
              if _inside(at, start, observed_end) and ours(gid)]

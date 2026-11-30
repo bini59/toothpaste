@@ -26,9 +26,10 @@ type Unit = "percent" | "tokens" | "hours" | "minutes" | "rounds" | "calls" | "c
 // `short` is the name for the narrow comparison table, keeping the part that tells similar rows apart.
 export type Series = {
   key: string; metric?: string; tool?: AgentTool; label: string; short?: string; unit: Unit; sample: string; totalOnly?: boolean;
-  spread?: string;
+  color?: number; spread?: string;
 };
-export type Chart = { title: string; series: Series[] };
+// stacked: bars whose series add up (실행 + 검증 = 전체 토큰). The comparison view splits them into Codex/Claude lines.
+export type Chart = { title: string; series: Series[]; stacked?: boolean };
 export const production: Series[] = [
   { key: "intervention_free", label: "무개입 프로덕션 도달률", unit: "percent", sample: "티켓" },
   { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰 (캐시 제외)", short: "티켓당 토큰 (캐시 제외)", unit: "tokens", sample: "티켓" },
@@ -50,11 +51,23 @@ function durationSeries(key: string): Series[] {
     key: `${key}_${i === 3 ? "other" : label}`, label, unit: "hours", sample: "PR",
   }));
 }
+// The cache-excluded ticket tokens split into 실행 (work sessions) and 검증 (AI review), shown after the token charts.
+const tokenSplitCharts: Chart[] = [
+  { title: "실행/검증 토큰", stacked: true, series: [
+    { key: "work_tokens", label: "실행 토큰", unit: "tokens", sample: "티켓", color: 0 },
+    { key: "review_tokens", label: "검증 토큰", unit: "tokens", sample: "티켓", color: 1 },
+  ] },
+  { title: "검증 토큰 비율", series: [{ key: "review_token_share", label: "검증 토큰 비율", unit: "percent", sample: "티켓" }] },
+  { title: "티켓당 실행/검증 토큰", stacked: true, series: [
+    { key: "work_tokens_per_ticket", label: "티켓당 실행 토큰", unit: "tokens", sample: "티켓", color: 0 },
+    { key: "review_tokens_per_ticket", label: "티켓당 검증 토큰", unit: "tokens", sample: "티켓", color: 1 },
+  ] },
+];
 export const charts: Chart[] = [
   ...production.flatMap((metric) => [
     { title: metric.label, series: metric.spread ? spreadSeries(metric.spread, metric.sample) : [metric] },
     // A separate chart next to the tokens: cache reads are 20~40x the cache-excluded tokens and would flatten that line.
-    ...(metric.key === "tokens_per_ticket" ? [{ title: cacheRead.label, series: [cacheRead] }] : []),
+    ...(metric.key === "tokens_per_ticket" ? [{ title: cacheRead.label, series: [cacheRead] }, ...tokenSplitCharts] : []),
   ]),
   { title: "첫 AI 리뷰 승인율", series: [{ key: "first_review_approval", label: "첫 AI 리뷰 승인율", unit: "percent", sample: "PR" }] },
   { title: "PR당 평균 수정 라운드", series: [{ key: "rework_rounds", label: "PR당 평균 수정 라운드", unit: "rounds", sample: "PR" }] },
@@ -170,13 +183,27 @@ export function counts(period: Period, series: Series): Counts {
   return series.tool ? period.tools[series.tool] : period;
 }
 
+/** 실행/검증 metrics: only tickets whose every linked run has readable usage count, so n can be below the cohort. */
+const splitMetrics = new Set(["work_tokens", "review_tokens", "work_tokens_per_ticket", "review_tokens_per_ticket",
+  "review_token_share"]);
+const cohort = (period: Period, tool?: AgentTool) => period.values[tool ? `intervention_free_${tool}` : "intervention_free"]?.n ?? 0;
+
+/** A 실행/검증 value counted over part of the cohort (tickets without one stage's usage drop out), so it is not the
+ * period's total and needs a visible mark wherever the value is shown. */
+export function partialSplit(period: Period, series: Series) {
+  const value = period.values[series.key];
+  return splitMetrics.has(series.metric ?? series.key) && value?.value != null && value.n < cohort(period, series.tool);
+}
+
 export function sample(period: Period, series: Series) {
   const n = period.values[series.key]?.n ?? 0;
   const metric = series.metric ?? series.key;
   const scope = counts(period, series);
-  if (series.unit === "tokens") {
-    const tickets = period.values[series.tool ? `intervention_free_${series.tool}` : "intervention_free"].n;
-    return `티켓 ${n}/${tickets}개${tokenScope(scope) ? ` · ${tokenScope(scope)}` : ""}`;
+  if (series.unit === "tokens" || splitMetrics.has(metric)) {
+    const tickets = cohort(period, series.tool);
+    // A split sum or ratio over part of the tickets is not the week's total (단계별 기록이 없는 티켓은 빠짐).
+    const partial = partialSplit(period, series) ? " · 부분 집계" : "";
+    return `티켓 ${n}/${tickets}개${partial}${tokenScope(scope) ? ` · ${tokenScope(scope)}` : ""}`;
   }
   if (metric === "missing_ws_set" && period.observed_until) {
     return `ws-set 직접 추적 ${integer.format(n)}/${integer.format(scope.work_execution_count)}개`;
@@ -187,6 +214,17 @@ export function sample(period: Period, series: Series) {
     return `관측 ${observed < 0.1 ? "0.1일 미만" : `${number.format(observed)}일`}`;
   }
   return series.sample ? `${series.sample} ${integer.format(n)}개` : "";
+}
+
+/** "실행 70% · 검증 30%" for one period (one tool's tickets with `tool`), or "" without readable tokens. */
+export function tokenSplit(period: Period, tool?: AgentTool) {
+  const suffix = tool ? `_${tool}` : "";
+  const work = period.values[`work_tokens${suffix}`], review = period.values[`review_tokens${suffix}`];
+  const total = (work?.value ?? 0) + (review?.value ?? 0);
+  if (!total) return "";
+  const tickets = cohort(period, tool);
+  const partial = work.n < tickets ? ` · 티켓 ${work.n}/${tickets}개 기준` : "";
+  return `실행 ${display(work.value! / total, "percent")} · 검증 ${display(review.value! / total, "percent")}${partial}`;
 }
 
 export const dateRange = (start: string, end: string) => `${start.slice(0, 10)} ~ ${end.slice(0, 10)} UTC`;

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { charts, chartsFor, comparisonRowsFor, overviewChartsFor, production, sample, seriesFor, spreadLine } from "./weeklyData.ts";
+import {
+  charts, chartsFor, comparisonRowsFor, overviewChartsFor, partialSplit, production, sample, seriesFor, spreadLine, tokenSplit,
+} from "./weeklyData.ts";
 
 const keys = (list) => list.map((chart) => chart.series.map((s) => s.key));
 assert.deepEqual(keys(chartsFor("all")), keys(charts));
@@ -76,6 +78,32 @@ period.values.cache_read_per_ticket_codex = { value: 300, n: 1 };
 assert.equal(sample(period, codex[2].series[0]), "티켓 1/3개 · Codex만");
 assert.equal(comparisonRowsFor("compare").find((row) => row.key === "cache_read_per_ticket").short, "티켓당 캐시 읽기");
 assert.equal(sample(period, codex.find((c) => c.series[0].key === "tools_per_run_codex").series[0]), "실행 2/2개");
+// Stacked 실행/검증 bars keep both parts for one tool; the comparison splits them into Codex/Claude lines, never stacked.
+const stacked = chartsFor("claude").find((c) => c.title === "실행/검증 토큰");
+assert.equal(stacked.stacked, true);
+assert.deepEqual(stacked.series.map((s) => s.key), ["work_tokens_claude", "review_tokens_claude"]);
+const work = compare.find((c) => c.title === "실행/검증 토큰 · 실행 토큰");
+assert.equal(work.stacked, undefined);
+assert.deepEqual(work.series.map((s) => s.key), ["work_tokens_codex", "work_tokens_claude"]);
+const split = { ...period, values: { work_tokens: { value: 3, n: 1 }, review_tokens: { value: 1, n: 1 },
+  work_tokens_codex: { value: 1, n: 1 }, review_tokens_codex: { value: 1, n: 1 } } };
+assert.equal(tokenSplit(split), "실행 75% · 검증 25%");
+assert.equal(tokenSplit(split, "codex"), "실행 50% · 검증 50%");
+assert.equal(tokenSplit(split, "claude"), "");
+// A ticket without one stage's usage drops out of the split: the sums and ratio say they cover part of the cohort.
+const partial = { ...period, values: { ...period.values, intervention_free: { value: 1, n: 2 }, work_tokens: { value: 600, n: 1 }, review_tokens: { value: 200, n: 1 },
+  review_token_share: { value: 0.25, n: 1 } } };
+const totalSplit = chartsFor("all").find((c) => c.title === "실행/검증 토큰").series[1];
+assert.match(sample(partial, totalSplit), /^티켓 1\/2개 · 부분 집계/);
+const share = chartsFor("all").find((c) => c.title === "검증 토큰 비율").series[0];
+assert.match(sample(partial, share), /^티켓 1\/2개 · 부분 집계/);
+assert.match(tokenSplit(partial), /^실행 75% · 검증 25% · 티켓 1\/2개 기준$/);
+// The comparison table marks partial 실행/검증 values next to the number (the sample line is hidden on phones).
+assert.equal(partialSplit(partial, totalSplit), true);
+assert.equal(partialSplit(partial, share), true);
+assert.equal(partialSplit(split, chartsFor("all").find((c) => c.title === "검증 토큰 비율").series[0]), false);
+const perTicket = chartsFor("all").find((c) => c.title === "티켓당 토큰");
+if (perTicket) assert.equal(partialSplit(partial, perTicket.series[0]), false);
 const spreadValues = { work_minutes_ticket_p50_claude: { value: 12, n: 2 }, work_minutes_ticket_p75_claude: { value: 30, n: 2 },
   work_minutes_ticket_p99_claude: { value: null, n: 0 } };
 const claudeWork = seriesFor(production[2], "claude")[0];
