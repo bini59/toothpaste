@@ -98,7 +98,7 @@
 
 ## 대시보드 탐색과 모니터링
 
-- [navigation.ts](../web/src/app/navigation.ts)가 탭·검색·모니터링 목록과 프로젝트 하위 탭 주소를 정의한다. 기존 채팅 압축, 저장소 이름 기반 프로젝트, 설정 이력 링크도 여기서 해석한다. [useNavigation.ts](../web/src/app/useNavigation.ts)는 해시가 바뀌면 화면 위로 이동하며 `POST /api/view`와 Cmd/Ctrl+K를 처리한다. [Sidebar.tsx](../web/src/ui/Sidebar.tsx)는 데스크톱 메뉴와 모바일 메뉴에 모니터링 링크를 표시한다.
+- [navigation.ts](../web/src/app/navigation.ts)가 탭·검색·모니터링 목록과 프로젝트 하위 탭 주소를 정의한다. 기존 채팅 압축, 저장소 이름 기반 프로젝트, 설정 이력 링크도 여기서 해석하고, 없어진 탭 주소(예: 관계도였던 `#map`)는 보드로 보낸다. [useNavigation.ts](../web/src/app/useNavigation.ts)는 해시가 바뀌면 화면 위로 이동하며 `POST /api/view`와 Cmd/Ctrl+K를 처리한다. [Sidebar.tsx](../web/src/ui/Sidebar.tsx)는 데스크톱 메뉴와 모바일 메뉴에 모니터링 링크를 표시한다.
 - [useDashboardData.ts](../web/src/app/useDashboardData.ts)는 `GET /api/state`를 60초마다(작업실은 15초) 읽고 `POST /api/refresh` 뒤 다시 조회한다. `GET /api/projects`와 읽지 않은 브라우저 알림은 15초마다 확인하고, [UsageCard.tsx](../web/src/components/UsageCard.tsx)의 사용량은 60초마다 또는 창에 포커스가 돌아올 때 갱신한다. [usePolling.ts](../web/src/app/usePolling.ts)는 조회에 30초 제한을 두고 갱신 타이머와 진행 중인 요청을 정리한다.
 - `#monitoring`의 [Monitoring.tsx](../web/src/views/Monitoring.tsx)에서 각 상세 화면의 기존 해시 주소로 이동한다. [useMonitoringData.ts](../web/src/views/useMonitoringData.ts)는 자동화 로그와 리뷰 화면에서 사용하는 `GET /api/events`와 `GET /api/reviews` 응답을 개별적으로 불러온다.
 - `npm run check`는 [monitoring.check.mjs](../web/src/monitoring.check.mjs)의 탐색 검사와 [usage-card.check.mjs](../web/src/components/usage-card.check.mjs)의 한도 초기화 시각 검사를 실행한다.

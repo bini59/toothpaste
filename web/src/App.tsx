@@ -18,7 +18,6 @@ import { Monitoring } from "./views/Monitoring";
 import { Office } from "./views/Office";
 import { Projects } from "./views/Projects";
 import { Release } from "./views/Release";
-import { RepoMap } from "./views/RepoMap";
 import { Reviews } from "./views/Reviews";
 import { Settings } from "./views/Settings";
 import { SystemJobs } from "./views/SystemJobs";
@@ -121,7 +120,7 @@ export default function App({ me }: { me: LanMe }) {
     leaf("office"),
     { ...leaf("release"), label: nReady ? `배포 · ${nReady}` : "배포" },
     { label: "프로젝트", items: projectItems },
-    { label: "티켓", items: [leaf("tickets"), leaf("map")] },
+    leaf("tickets"),
     // until the first project exists (afterwards 설정 and the ⌘K palette still open it)
     ...(projects && !projects.length || tab === "start" ? [leaf("start")] : []),
     // only when tp tick saw a newer release (or while on the page, so it stays after updating)
@@ -214,8 +213,6 @@ export default function App({ me }: { me: LanMe }) {
             <Release s={s} onHold={onHold} onDeploy={onDeploy} onCancelDeploy={onCancelDeploy} />
           ) : tab === "tickets" ? (
             <Tickets s={s} />
-          ) : tab === "map" ? (
-            <RepoMap s={s} />
           ) : tab === "settings" ? (
             <Settings sub={sub} onChanged={() => { load(); loadProjects(); void loadUsage(); }} />
           ) : tab === "projects" ? (
