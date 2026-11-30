@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from subprocess import TimeoutExpired
 
-from . import antigravity, chat_usage
+from . import agents, antigravity, chat_usage
 from .asana_write import rules as asana_rules
 from .core import DATA, ROOT, feature_base, gh_env, project_map, run, settings
 
@@ -502,20 +502,24 @@ def compacted_usage(handle: str | None) -> tuple:
     return chat_usage.compaction(log) if log else (None,) * 5
 
 
-def claude_turn_usage(handle: str | None, end: float | None) -> tuple:
+def turn_usage(handle: str | None, end: float | None) -> tuple:
+    """Tokens of a launched execution's own window in its tool's session (agents.reader); all None without one."""
     _, log = _parts(handle)
     if log:
         try:
             meta = json.loads(Path(f"{log}.json").read_text())
-            if meta["agent"] == "claude" and meta["session"]:
-                return chat_usage.transcript(meta["cwd"], meta["session"], meta["started"], end)
-        except (OSError, ValueError, TypeError, KeyError):
+            tool, sid = log_session(log, meta)
+            if ((adapter := agents.reader(tool)) and sid and type(meta.get("started")) in (int, float)
+                    and (path := adapter.locate(meta, sid))):
+                return adapter.read(path, meta["started"], end) or (None,) * 5
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
             pass
     return (None,) * 5
 
 
-def claude_transcript_answer(metadata: str, *, end: float) -> str:
-    """Recover the latest assistant text in the execution's saved Claude session."""
+def transcript_answer(metadata: str, *, end: float, log: str | Path | None = None) -> str:
+    """Recover the latest assistant text in the execution's saved session (Claude, Codex; agents.reader).
+    log lets a Codex execution find its session id in its output when the metadata has none."""
     answer, newest = "", 0
 
     def on_text(at, text):
@@ -525,10 +529,11 @@ def claude_transcript_answer(metadata: str, *, end: float) -> str:
 
     try:
         meta = json.loads(metadata)
-        if (meta.get("agent") == "claude" and meta.get("session")
-                and type(meta.get("started")) in (int, float) and 0 < meta["started"]):
-            chat_usage.transcript(meta["cwd"], meta["session"], meta["started"], end,
-                                  on_text=on_text, config_dir=meta.get("transcript_home"))
+        tool, sid = log_session(Path(log), meta) if log else (meta.get("agent"), meta.get("session"))
+        if ((adapter := agents.reader(tool)) and sid
+                and type(meta.get("started")) in (int, float) and 0 < meta["started"]
+                and (path := adapter.locate(meta, sid))):
+            adapter.read(path, meta["started"], end, on_text=on_text)
     except (OSError, TypeError, ValueError, KeyError, AttributeError, RuntimeError, OverflowError):
         pass
     return answer.strip()
@@ -537,7 +542,7 @@ def claude_transcript_answer(metadata: str, *, end: float) -> str:
 def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = False, end: float | None = None) -> str:
     """Read the agent's final message, keeping the end where the question usually is.
 
-    With final_only, use the dedicated output file or Claude assistant text within the execution window.
+    With final_only, use the dedicated output file or the session's assistant text within the execution window.
     """
     _, log = _parts(handle)
     if not log:
@@ -558,7 +563,7 @@ def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = Fa
         if end is None:
             return ""
         try:
-            text = claude_transcript_answer(Path(f"{log}.json").read_text(), end=end)
+            text = transcript_answer(Path(f"{log}.json").read_text(), end=end, log=log)
         except (OSError, UnicodeError):
             return ""
         if text:

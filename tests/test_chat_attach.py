@@ -331,7 +331,7 @@ class AttachTest(unittest.TestCase):
             with mock.patch.object(CH.R, "agent_state", return_value=(False, code)), \
                  mock.patch.object(CH.R, "last_message", return_value="answer"), \
                  mock.patch.object(CH.R, "session", return_value=("claude", session)), \
-                 mock.patch.object(CH.R, "claude_turn_usage", return_value=(context, 0, 0, 5, context)):
+                 mock.patch.object(CH.R, "turn_usage", return_value=(context, 0, 0, 5, context)):
                 return CH.messages(self.id)["conversation"]["session"]
 
         failed = CH.send(self.id, "first attempt")
