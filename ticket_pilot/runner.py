@@ -484,27 +484,20 @@ def codex_header_session(log: Path) -> str | None:
     """The session id in the header `codex exec` prints on stderr: <log>.err when stderr was split (the log is
     then the answer, never searched), else the log after the worktree setup output. Only the first header block
     counts ("OpenAI Codex v..." then "--------", "key: value" lines, "--------"), so an id quoted in setup output,
-    the prompt, or the answer is never taken for the execution's own."""
+    the prompt, or the answer is never taken for the execution's own. A log whose setup marker has no launch token
+    (written before it existed) gives None: its setup output may hold another Codex session's header."""
     err = Path(f"{log}.err")
     try:
         with open(err if err.exists() else log, errors="replace") as fh:
             first = fh.readline()
             if not (m := SETUP_START.fullmatch(first.rstrip("\n"))):
                 return _codex_header_from(fh, first)
-            if m.group(1):  # the setup ends only at the marker carrying this launch's token
-                end = f"--- agent ({m.group(1)})"
-                while line := fh.readline():
-                    if line.rstrip("\n") == end:
-                        return _codex_header_from(fh, fh.readline())
+            if not m.group(1):  # logs from before the token: setup end is ambiguous, so no recovery (None)
                 return None
-            # Logs from before the token: "--- agent" may be glued to setup output without a newline ("ok--- agent"),
-            # and setup output may itself end a line with "--- agent". Try every such line, not only the first.
+            end = f"--- agent ({m.group(1)})"  # the setup ends only at the marker carrying this launch's token
             while line := fh.readline():
-                if line.rstrip("\n").endswith("--- agent"):
-                    resume_at = fh.tell()
-                    if sid := _codex_header_from(fh, fh.readline()):
-                        return sid
-                    fh.seek(resume_at)
+                if line.rstrip("\n") == end:
+                    return _codex_header_from(fh, fh.readline())
     except OSError:
         pass
     return None

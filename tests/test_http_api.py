@@ -652,8 +652,9 @@ class DashboardHTTPTest(unittest.TestCase):
         def saved_run(gid, sid, records):
             log = logs / f"{gid}.log"
             # setup output quotes another id; the CLI header follows the wrapper's agent marker
-            log.write_text(f"--- worktree setup\nsession id: {'f' * 8}-0000-0000-0000-{'0' * 12}\n" + "x\n" * 12000
-                           + f"--- agent\nOpenAI Codex v0.172.0\n--------\nmodel: m\nsession id: {sid}\n--------\n")
+            mark = "0123456789abcdef"
+            log.write_text(f"--- worktree setup ({mark})\nsession id: {'f' * 8}-0000-0000-0000-{'0' * 12}\n" + "x\n" * 12000
+                           + f"--- agent ({mark})\nOpenAI Codex v0.172.0\n--------\nmodel: m\nsession id: {sid}\n--------\n")
             Path(f"{log}.json").write_text(json.dumps({"agent": "codex", "cwd": str(self.root), "session": None,
                                                        "started": start, "transcript_home": str(codex_home)}))
             folder = codex_home / "sessions" / "2026" / "11" / "01"

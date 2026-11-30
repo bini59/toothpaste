@@ -14,6 +14,7 @@ from ticket_pilot import agents, chat, chat_usage, core, runner
 
 SID = "01a2261a-cd0a-7090-a464-6ac7d72333aa"
 OTHER = "01a22acf-8923-7d83-99f5-8adf0a5de93e"
+MARK = "0123456789abcdef0123456789abcdef"
 
 
 def codex_header(sid=SID):
@@ -77,7 +78,8 @@ class AgentReaderTest(unittest.TestCase):
             log.write_text(f"Reply about session id: {OTHER}\n", encoding="utf-8")
             Path(f"{log}.err").write_text(header, encoding="utf-8")
         else:
-            log.write_text((f"--- worktree setup\n{setup}--- agent\n" if setup else "") + header, encoding="utf-8")
+            log.write_text((f"--- worktree setup ({MARK})\n{setup}\n--- agent ({MARK})\n" if setup else "") + header,
+                           encoding="utf-8")
         Path(f"{log}.json").write_text(json.dumps({
             "agent": "codex", "session": None, "cwd": str(self.cwd), "started": self.start,
             "transcript_home": str(self.codex_home)}), encoding="utf-8")
@@ -152,7 +154,7 @@ class AgentReaderTest(unittest.TestCase):
         self.assertEqual(sid(log), ("codex", SID))
         self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "resumed answer")
         for text in (f"session id: {OTHER}\n",  # no header at all
-                     f"--- worktree setup\n{codex_header(OTHER)}",  # setup never reached the agent marker
+                     f"--- worktree setup ({MARK})\n{codex_header(OTHER)}",  # setup never reached the agent marker
                      f"OpenAI Codex v1\n--------\nmodel: m\n--------\nuser\nsession id: {OTHER}\n"):
             log.write_text(text)
             self.assertEqual(sid(log), ("codex", None))
@@ -160,23 +162,20 @@ class AgentReaderTest(unittest.TestCase):
         log.write_text(f"warning: deprecated flag\n{codex_header()}")  # stderr lines before the header
         self.assertEqual(sid(log), ("codex", SID))
 
-    def test_codex_session_after_setup_output_without_final_newline(self):
+    def test_codex_setup_markers_carry_the_launch_token(self):
         def sid(log):
             return runner.log_session(log, json.loads(Path(f"{log}.json").read_text()))
 
-        # logs written before the marker began with a newline: "setup-ok--- agent" on one line
-        log = self._codex_log("glued", split_stderr=False, setup="setup-ok")
-        self.assertIn("setup-ok--- agent\n", log.read_text())
-        self.assertEqual(sid(log), ("codex", SID))
-        self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "resumed answer")
-        # older logs whose setup output also ends a line with "--- agent" before a long install: the wrapper's marker
-        # further on still counts
-        progress = "Starting --- agent\n" + "npm install progress\n" * 220
-        log.write_text(f"--- worktree setup\n{progress}--- agent\n{codex_header()}")
-        self.assertEqual(sid(log), ("codex", SID))
-        self.assertEqual(runner.agent_output(log.read_text()), codex_header())
+        log = self._codex_log("legacy", split_stderr=False)
+        # logs from before the token: where setup ends is ambiguous, so neither session nor answer is recovered
+        for text in (f"--- worktree setup\nsetup-ok--- agent\n{codex_header()}",
+                     f"--- worktree setup\n{codex_header(OTHER)}--- agent\n{codex_header()}",
+                     f"--- worktree setup\nStarting --- agent\n{codex_header(OTHER)}--- agent\n{codex_header()}"):
+            log.write_text(text)
+            self.assertEqual(sid(log), ("codex", None))
+            self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "")
         # the wrapper puts both markers on lines of their own with this launch's token, which setup never sees
-        mark = "0123456789abcdef0123456789abcdef"
+        mark = MARK
         for setup in ("printf setup-ok", "printf setup-bad; exit 3", 'printf "%s" "$TP_MARK"',
                       f"echo Starting --- agent; echo '--- agent'; echo '--- agent ({'f' * 32})'; "
                       + "echo npm install progress; " * 220 + f"printf '{codex_header(OTHER)}'"):
