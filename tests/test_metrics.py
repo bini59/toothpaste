@@ -115,6 +115,34 @@ class MetricsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             metrics.report(self.con, days=0)
 
+    def test_tokens_split_into_execution_and_verification(self):
+        start = metrics_usage.timestamp(MONDAY)
+        day = 86400
+        self.pr("c", metrics.iso(start + 3 * day))
+        self.pr("x", metrics.iso(start + 3 * day))
+        self.pr("none", metrics.iso(start + 3 * day))
+        self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,tool,tokens)
+                               VALUES(?,?,?,?,?,?,?)""", [
+            ("c1.log", "work", "c", start, start + 1, "claude", 300),
+            ("c2.log", "work", "c", start + day, start + day, "codex", 100),  # rework with the other tool
+            ("x1.log", "work", "x", start, start + 1, "codex", 500),
+            ("late.log", "work", "x", start + 4 * day, start + 4 * day, "codex", 9999),  # after production
+            ("none.log", "work", "none", start, start + 1, "claude", None),
+            ("review.log", "review", None, start, start + 2 * day, "codex", 400),
+        ])
+        self.con.executemany("INSERT INTO metric_review_tokens VALUES('review.log',?,?,?)",
+                             [("c", start + 2 * day, 100), ("x", start + 2 * day, 0)])
+        values = metrics.report(self.con, at=start + 5 * day)["weeks"][-1]["values"]
+        expected = {
+            "work_tokens": (900, 2), "review_tokens": (100, 2), "review_token_share": (0.1, 2),
+            "work_tokens_per_ticket": (450, 2), "review_tokens_per_ticket": (50, 2), "tokens_per_ticket": (500, 2),
+        }
+        for key, (value, n) in expected.items():
+            self.assertEqual(values[key], {"value": value, "n": n}, key)
+        empty = metrics.report(self.con, at=start + 5 * day)["weeks"][0]["values"]
+        self.assertEqual(empty["review_token_share"], {"value": None, "n": 0})
+        self.assertEqual(empty["work_tokens"], {"value": None, "n": 0})
+
     def test_missing_ws_set_distinguishes_untracked_history_from_a_measured_zero(self):
         start = metrics_usage.timestamp(MONDAY)
         week = 7 * 86400

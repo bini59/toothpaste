@@ -12,7 +12,8 @@ export type Report = {
 
 type Unit = "percent" | "tokens" | "hours" | "rounds" | "calls" | "count";
 export type Series = { key: string; label: string; unit: Unit; sample: string; color?: number };
-export type Chart = { title: string; series: Series[] };
+// stacked: bars whose series add up (실행 + 검증 = 전체 토큰).
+export type Chart = { title: string; series: Series[]; stacked?: boolean };
 export const production: Series[] = [
   { key: "intervention_free", label: "무개입 프로덕션 도달률", unit: "percent", sample: "티켓" },
   { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰", unit: "tokens", sample: "티켓" },
@@ -25,6 +26,15 @@ function durationSeries(key: string): Series[] {
 }
 export const charts: Chart[] = [
   ...production.map((metric) => ({ title: metric.label, series: [metric] })),
+  { title: "실행/검증 토큰", stacked: true, series: [
+    { key: "work_tokens", label: "실행 토큰", unit: "tokens", sample: "티켓", color: 0 },
+    { key: "review_tokens", label: "검증 토큰", unit: "tokens", sample: "티켓", color: 1 },
+  ] },
+  { title: "검증 토큰 비율", series: [{ key: "review_token_share", label: "검증 토큰 비율", unit: "percent", sample: "티켓" }] },
+  { title: "티켓당 실행/검증 토큰", stacked: true, series: [
+    { key: "work_tokens_per_ticket", label: "티켓당 실행 토큰", unit: "tokens", sample: "티켓", color: 0 },
+    { key: "review_tokens_per_ticket", label: "티켓당 검증 토큰", unit: "tokens", sample: "티켓", color: 1 },
+  ] },
   { title: "첫 AI 리뷰 승인율", series: [{ key: "first_review_approval", label: "첫 AI 리뷰 승인율", unit: "percent", sample: "PR" }] },
   { title: "PR당 평균 수정 라운드", series: [{ key: "rework_rounds", label: "PR당 평균 수정 라운드", unit: "rounds", sample: "PR" }] },
   { title: "PR 생성 → 머지 중앙값", series: durationSeries("pr_to_merge") },
@@ -80,6 +90,14 @@ export function sample(period: Period, series: Series) {
     return `관측 ${observed < 0.1 ? "0.1일 미만" : `${number.format(observed)}일`}`;
   }
   return series.sample ? `${series.sample} ${integer.format(n)}개` : "";
+}
+
+/** "실행 70% · 검증 30%" for one period, or "" without readable tokens. */
+export function tokenSplit(period: Period) {
+  const { work_tokens: work, review_tokens: review } = period.values;
+  const total = (work?.value ?? 0) + (review?.value ?? 0);
+  if (!total) return "";
+  return `실행 ${display(work.value! / total, "percent")} · 검증 ${display(review.value! / total, "percent")}`;
 }
 
 export const dateRange = (start: string, end: string) => `${start.slice(0, 10)} ~ ${end.slice(0, 10)} UTC`;
