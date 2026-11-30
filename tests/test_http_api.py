@@ -382,7 +382,7 @@ class DashboardHTTPTest(unittest.TestCase):
                 url = "/api/agents/mcp?" + urlencode({"tool": tool, "repo": repo})
                 code, listed, headers = self.call("GET", url)
                 self.assertEqual((code, headers["Cache-Control"]), (200, "no-store"))
-                self.assertEqual(listed["path"], str(path))
+                self.assertEqual(listed["path"], str(path.resolve()))
                 self.assertEqual([entry["name"] for entry in listed["servers"]], ["other"])
                 self.assertNotIn("private-value", json.dumps(listed))
                 req = {"tool": tool, "repo": repo, "name": "demo", "revision": listed["revision"],
