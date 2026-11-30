@@ -15,6 +15,10 @@ export function Method() {
         한 도구 호출에서 <code>tp screenshot --help</code> 또는 <code>tp guide</code>, dev 서버 직접 실행·재시작,
         <code>sleep</code>·<code>for … in $(seq …)</code>·<code>until</code>을 각각 최대 한 번 셉니다.
         오류는 기간 안의 같은 메시지를 하나로 묶고, 충돌 수정 실행도 집계합니다.</p>
+      <p>CI / CD 시간은 tick이 10분마다 받아 온 GitHub Actions 실행의 시작(<code>run_started_at</code>)부터 종료까지이며 대기열 시간은 빼고,
+        건너뜀·취소된 실행은 제외합니다. 티켓당 CI는 티켓 작업 브랜치와 그 PR의 실행(실패·재실행 포함)을 더해 첫 프로덕션 확인 주에 세고,
+        티켓의 첫 작업 실행 도구로 Codex / Claude 값도 냅니다. 릴리스 PR당 CD는 배포 설정의 staging·프로덕션 브랜치로 가는 티켓 외 PR과
+        그 브랜치의 머지 뒤 워크플로를 PR마다 더해 마지막 실행이 끝난 주에 셉니다. GitHub를 연결하지 않았거나 API가 실패하면 이 값만 비웁니다.</p>
       <p><code>ws-set</code> 누락은 직접 추적한 작업 실행과 과거 종료·시간 초과 이벤트에서 확인한 건수를 더합니다.
         확인할 수 있는 기록이 없는 기간은 비워 두며, 직접 추적한 실행 수를 전체 작업 실행 수와 함께 표시합니다.</p>
     </div>

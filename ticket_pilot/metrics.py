@@ -7,6 +7,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from statistics import mean, median
 
+from . import metrics_ci
 from .core import meta_get
 from .metrics_usage import timestamp
 
@@ -136,7 +137,7 @@ def _records(con, rules):
     return prs, production, intervention, stability, first_reviews, reviews, usage, agents
 
 
-def _period(records, start, end, observed_until):
+def _period(records, start, end, observed_until, ci=None):
     prs, production, intervention, stability, first_reviews, reviews, usage, agents = records
     observed_end = min(end, observed_until)
     cohort = {gid: at for gid, at in production.items() if _inside(at, start, observed_end)}
@@ -195,8 +196,10 @@ def _period(records, start, end, observed_until):
                          ("conflict_rework", conflicts, conflicts))
     for key, count, samples in stability_metrics:
         values[key] = _metric(count if start < observed_end else None, samples)
+    ci_values, ci = metrics_ci.period(ci or {"status": "pending"}, start, observed_end)
+    values |= ci_values
     return {"start": iso(start), "end": iso(end), "observed_until": iso(observed_end) if start < observed_end else None,
-            "values": values, "token_sources": sorted(sources), "token_runs": measured, "linked_runs": linked,
+            "values": values, "ci": ci, "token_sources": sorted(sources), "token_runs": measured, "linked_runs": linked,
             "execution_count": len(finished), "work_execution_count": len(work)}
 
 
@@ -211,6 +214,7 @@ def report(con, *, mark_id=None, days=DEFAULT_DAYS, at=None, rules=None):
     if mark_id is not None and marker is None:
         raise ValueError("시점을 찾을 수 없어요")
     records = _records(con, rules or {})
+    ci = metrics_ci.records(con, rules or {})
     weeks = [(start + timedelta(weeks=i)).timestamp() for i in range(WEEKS + 1)]
     comparison = None
     if marker:
@@ -221,10 +225,11 @@ def report(con, *, mark_id=None, days=DEFAULT_DAYS, at=None, rules=None):
             elapsed = max(0, at - after[0])
             before = (before[1] - elapsed, before[1])
             after = (after[0], after[0] + elapsed)
-        comparison = {"before": _period(records, *before, at), "after": _period(records, *after, at), "complete": complete}
+        comparison = {"before": _period(records, *before, at, ci), "after": _period(records, *after, at, ci),
+                      "complete": complete}
     return {
-        "period": _period(records, weeks[0], at, at),
-        "weeks": [_period(records, lo, hi, at) for lo, hi in zip(weeks, weeks[1:])],
+        "period": _period(records, weeks[0], at, at, ci),
+        "weeks": [_period(records, lo, hi, at, ci) for lo, hi in zip(weeks, weeks[1:])],
         "markers": [row | {"at": iso(row["at"])} for row in markers],
         "comparison": comparison,
         "pending": con.execute("SELECT count(*) FROM metric_agent_runs WHERE finished_at IS NULL").fetchone()[0],

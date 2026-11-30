@@ -1,8 +1,13 @@
 type Metric = { value: number | null; n: number };
+export type CiStats = { mean: number | null; p50: number | null; p75: number | null; p99: number | null; n: number };
+export type CiWorkflow = CiStats & { repo: string; workflow: string; kinds: ("ci" | "cd")[] };
+// GitHub Actions times in minutes. status is "ok", or why the values are empty
+// ("pending" before the first collection, "not_connected" without GitHub, "api" after a failed GitHub call).
+export type CiPeriod = { status: string; message: string | null; measures: Record<string, CiStats>; workflows: CiWorkflow[] };
 export type Period = {
   start: string; end: string; observed_until: string | null;
   values: Record<string, Metric>; token_sources: string[]; token_runs: number; linked_runs: number;
-  execution_count: number; work_execution_count: number;
+  execution_count: number; work_execution_count: number; ci?: CiPeriod;
 };
 export type Marker = { id: number; at: string; label: string; kind: "version" | "manual" };
 export type Report = {
@@ -10,7 +15,7 @@ export type Report = {
   comparison: { before: Period; after: Period; complete: boolean } | null;
 };
 
-type Unit = "percent" | "tokens" | "hours" | "rounds" | "calls" | "count";
+type Unit = "percent" | "tokens" | "hours" | "minutes" | "rounds" | "calls" | "count";
 export type Series = { key: string; label: string; unit: Unit; sample: string; color?: number };
 export type Chart = { title: string; series: Series[] };
 export const production: Series[] = [
@@ -35,6 +40,9 @@ export const charts: Chart[] = [
     { key: "dev_calls", label: "dev 서버 직접 실행·재시작", unit: "count", sample: "실행", color: 1 },
     { key: "wait_calls", label: "대기 루프", unit: "count", sample: "실행", color: 2 },
   ] },
+  { title: "티켓당 CI 시간", series: [{ key: "ci_per_ticket", label: "티켓당 CI 시간", unit: "minutes", sample: "티켓" }] },
+  { title: "티켓당 CI 실행 횟수", series: [{ key: "ci_runs_per_ticket", label: "티켓당 CI 실행 횟수", unit: "rounds", sample: "티켓" }] },
+  { title: "릴리스 PR당 CD 시간", series: [{ key: "cd_per_release", label: "릴리스 PR당 CD 시간", unit: "minutes", sample: "릴리스 PR" }] },
   { title: "안정성", series: [
     { key: "errors", label: "고유 오류", unit: "count", sample: "오류 이벤트", color: 0 },
     { key: "missing_ws_set", label: "ws-set 없이 종료 (확인된 건수)", unit: "count", sample: "", color: 1 },
@@ -56,6 +64,7 @@ export function display(value: number | null, unit: Unit, axis = false) {
   const format = axis ? axisNumber : number;
   if (unit === "percent") return `${format.format(value * 100)}%`;
   if (unit === "hours") return `${format.format(value)}시간`;
+  if (unit === "minutes") return `${format.format(value)}분`;
   if (unit === "tokens") return (axis ? compact : integer).format(value);
   return format.format(value);
 }
@@ -67,7 +76,7 @@ function tokenScope(period: Period) {
 }
 
 export function sample(period: Period, series: Series) {
-  const n = period.values[series.key].n;
+  const n = period.values[series.key]?.n ?? 0;
   if (series.key === "tokens_per_ticket") {
     return `티켓 ${n}/${period.values.intervention_free.n}개${tokenScope(period) ? ` · ${tokenScope(period)}` : ""}`;
   }

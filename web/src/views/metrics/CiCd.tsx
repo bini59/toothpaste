@@ -1,0 +1,116 @@
+import { useMemo, useState } from "react";
+import { Select } from "../../components/Select";
+import { Card } from "../../ui";
+import { MetricChart } from "./MetricChart";
+import { MetricsStatus } from "./MetricsTable";
+import { dateRange, day, display, integer, isPartial, type CiPeriod, type CiStats, type Period, type Report } from "./weeklyData";
+
+const measures = [
+  { key: "ci_per_ticket", label: "티켓당 CI 시간", count: false, sample: "티켓" },
+  { key: "ci_per_ticket_codex", label: "티켓당 CI 시간 · Codex", count: false, sample: "티켓" },
+  { key: "ci_per_ticket_claude", label: "티켓당 CI 시간 · Claude", count: false, sample: "티켓" },
+  { key: "ci_runs_per_ticket", label: "티켓당 CI 실행 횟수", count: true, sample: "티켓" },
+  { key: "ci_runs_per_ticket_codex", label: "티켓당 CI 실행 횟수 · Codex", count: true, sample: "티켓" },
+  { key: "ci_runs_per_ticket_claude", label: "티켓당 CI 실행 횟수 · Claude", count: true, sample: "티켓" },
+  { key: "cd_per_release", label: "릴리스 PR당 CD 시간", count: false, sample: "릴리스 PR" },
+];
+const stats = [
+  { key: "mean", label: "평균" }, { key: "p50", label: "p50" }, { key: "p75", label: "p75" }, { key: "p99", label: "p99" },
+] as const;
+const kindLabel = { ci: "CI", cd: "CD" };
+
+type Row = { id: string; label: string; count: boolean; sample: string; pick: (ci: CiPeriod | undefined) => CiStats | undefined };
+
+function statusText(ci: CiPeriod | undefined) {
+  if (!ci || ci.status === "pending") return "아직 GitHub Actions 실행을 받아 오지 않았어요. tick이 10분마다 가져와요.";
+  if (ci.status === "not_connected") return "GitHub를 연결하지 않아 CI / CD 시간을 비워 뒀어요. 설정에서 GitHub를 연결하세요.";
+  return `GitHub Actions 실행을 가져오지 못해 CI / CD 시간을 비워 뒀어요.${ci.message ? ` ${ci.message}` : ""}`;
+}
+
+export function CiCd({ report }: { report: Report }) {
+  const ci = report.period.ci;
+  const [chosen, setChosen] = useState("ci_per_ticket");
+  const rows = useMemo<Row[]>(() => {
+    const repos = new Set(ci?.workflows.map((w) => w.repo));
+    const workflows = new Map<string, Row>();
+    for (const period of [report.period, ...report.weeks]) {
+      for (const w of period.ci?.workflows ?? []) {
+        const id = `workflow:${w.repo}/${w.workflow}`;
+        const kinds = [...w.kinds].sort().reverse().map((k) => kindLabel[k]).join("·");
+        if (!workflows.has(id)) workflows.set(id, {
+          id, label: `${repos.size > 1 ? `${w.repo} · ` : ""}${w.workflow}${kinds ? ` (${kinds})` : ""}`,
+          count: false, sample: "실행",
+          pick: (p) => p?.workflows.find((x) => x.repo === w.repo && x.workflow === w.workflow),
+        });
+      }
+    }
+    return [
+      ...measures.map((m) => ({ id: m.key, label: m.label, count: m.count, sample: m.sample,
+        pick: (p: CiPeriod | undefined) => p?.measures[m.key] })),
+      ...[...workflows.values()].sort((a, b) => a.label.localeCompare(b.label)),
+    ];
+  }, [report, ci]);
+  const row = rows.find((r) => r.id === chosen) ?? rows[0];
+
+  if (ci?.status !== "ok") return <MetricsStatus text={statusText(ci)} />;
+  return (
+    <>
+      <p className="shrink-0 text-xs text-text-muted">
+        GitHub Actions 실행 시간(시작 → 종료, 대기열 제외)이에요. 건너뜀·취소된 실행은 빼고, 재실행과 실패는 포함해요.
+        CI는 프로덕션에 도달한 주의 티켓별 합계, CD는 마지막 실행이 끝난 주의 릴리스 PR별 합계예요.
+        표는 {dateRange(report.period.start, report.period.end)} 값이에요.
+      </p>
+      <Card className="shrink-0 overflow-x-auto">
+        <table aria-label="CI / CD 시간 통계" className="w-full min-w-[34rem] text-left text-sm tabular-nums">
+          <thead className="whitespace-nowrap bg-grey-50 text-xs text-text-muted">
+            <tr className="h-9">
+              <th scope="col" className="px-2 sm:px-3">지표</th>
+              {stats.map((s) => <th key={s.key} scope="col" className="px-2">{s.label}</th>)}
+              <th scope="col" className="px-2">표본</th>
+            </tr>
+          </thead>
+          <tbody className="text-text-main">
+            {rows.map((r) => {
+              const value = r.pick(ci);
+              return (
+                <tr key={r.id} className="h-10 border-t border-border">
+                  <th scope="row" className="px-2 font-medium sm:px-3">{r.label}</th>
+                  {stats.map((s) => <td key={s.key} className="whitespace-nowrap px-2">{show(value?.[s.key] ?? null, r.count)}</td>)}
+                  <td className="whitespace-nowrap px-2 text-text-muted">{r.sample} {integer.format(value?.n ?? 0)}개</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </Card>
+      <Select aria-label="CI / CD 주간 추이" size="sm" className="w-full shrink-0 sm:max-w-80" value={row.id}
+        onChange={(e) => setChosen(e.target.value)}>
+        {rows.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
+      </Select>
+      <div className="flex min-h-[218px] min-w-0 flex-1 flex-col">
+        <CiChart key={row.id} row={row} weeks={report.weeks} />
+      </div>
+    </>
+  );
+}
+
+function show(value: number | null, count: boolean) {
+  return count ? display(value, "rounds") + (value === null ? "" : "회") : display(value, "minutes");
+}
+
+function CiChart({ row, weeks }: { row: Row; weeks: Period[] }) {
+  const points = useMemo(() => weeks.map((week) => {
+    const value = row.pick(week.ci);
+    return {
+      at: (Date.parse(week.start) + Date.parse(week.observed_until ?? week.end)) / 2,
+      tick: day(week.start),
+      label: `${dateRange(week.start, week.end)}${isPartial(week) ? " · 관측 중" : ""}`,
+      values: stats.map((s) => value?.[s.key] ?? null),
+      notes: stats.map(() => `${row.sample} ${integer.format(value?.n ?? 0)}개`),
+    };
+  }), [weeks, row]);
+  const series = useMemo(() => stats.map((s) => ({ label: s.label, format: (v: number | null) => show(v, row.count) })), [row]);
+  return <MetricChart title={row.label} start={Date.parse(weeks[0].start)} end={Date.parse(weeks[weeks.length - 1].end)}
+    points={points} series={series} axis={(v) => display(v, row.count ? "rounds" : "minutes", true)}
+    periodLabel="주간 값" />;
+}

@@ -144,6 +144,14 @@ CREATE TABLE IF NOT EXISTS metric_review_tokens (
   log TEXT NOT NULL, ticket_gid TEXT NOT NULL, started_at REAL NOT NULL, tokens INTEGER,
   PRIMARY KEY (log, ticket_gid)
 );
+-- metrics_ci.py (TOOTHPASTE-125): finished GitHub Actions runs, one row per attempt; times are unix seconds.
+-- pr_number / pr_base: the run's PR (looked up by commit once merged) when the run is not on a ticket branch
+CREATE TABLE IF NOT EXISTS metric_ci_runs (
+  repo TEXT NOT NULL, run_id INTEGER NOT NULL, run_attempt INTEGER NOT NULL,
+  workflow TEXT, event TEXT, head_branch TEXT, head_sha TEXT, pr_number INTEGER, pr_base TEXT,
+  run_started_at REAL, updated_at REAL, conclusion TEXT,
+  PRIMARY KEY (repo, run_id, run_attempt)
+);
 -- TP-105 수신함 alerts the owner has to look at (events is the log): kind review | ms_ready; read_at NULL = unread
 CREATE TABLE IF NOT EXISTS notifications (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

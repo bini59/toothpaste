@@ -3,6 +3,7 @@ import { getJson, postJson } from "../api";
 import { Select } from "../components/Select";
 import { Button, Card, Input, cn } from "../ui";
 import { ChatCompactions } from "./ChatCompactions";
+import { CiCd } from "./metrics/CiCd";
 import { MetricChart } from "./metrics/MetricChart";
 import { MetricsDialog, MetricsStatus, MetricsTable } from "./metrics/MetricsTable";
 import { Method } from "./metrics/Method";
@@ -13,6 +14,7 @@ const sections = [
   { key: "overview", label: "개요" },
   { key: "weekly", label: "주간 추이" },
   { key: "comparison", label: "시점 비교" },
+  { key: "ci-cd", label: "CI / CD" },
   { key: "chat-compactions", label: "채팅 압축" },
 ] as const;
 type Section = (typeof sections)[number]["key"];
@@ -26,7 +28,7 @@ export function Metrics({ sub }: { sub: string }) {
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
       <h1 className="shrink-0 text-xl font-bold text-text-main sm:text-2xl">지표</h1>
-      <nav aria-label="지표 탭" className="grid shrink-0 grid-cols-4 border-b border-border sm:flex sm:gap-2">
+      <nav aria-label="지표 탭" className="grid shrink-0 grid-cols-5 border-b border-border sm:flex sm:gap-2">
         {sections.map(({ key, label }) => (
           <a key={key} href={key === "overview" ? "#metrics" : `#metrics/${key}`}
             aria-current={key === section ? "page" : undefined}
@@ -189,6 +191,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           </div>
         </>
       )}
+      {report && section === "ci-cd" && <CiCd report={report} />}
       {report && section === "comparison" && (
         <>
           <form className="flex shrink-0 flex-wrap items-end gap-x-2 gap-y-1" onSubmit={(event) => {
