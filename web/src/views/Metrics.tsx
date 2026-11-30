@@ -336,6 +336,8 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
   const comparisonRows = useMemo(() => comparisonRowsFor(view), [view]);
   const [detail, setDetail] = useState<(typeof comparisonRows)[number] | null>(null);
   const periods = [{ label: "이전", period: before }, { label: "이후", period: after }];
+  const partial = comparisonRows.some((row) => row.series.some((series) =>
+    periods.some(({ period }) => partialSplit(period, series))));
   return (
     <>
       <div className="grid shrink-0 grid-cols-2 gap-2 text-xs text-text-muted">
@@ -346,7 +348,8 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
           </Card>
         ))}
         <p className="col-span-2">표본 10개 미만인 비율·평균·중앙값은 흐리게 표시해요.
-          {!complete && " 관측한 만큼 양쪽을 비교해요."}</p>
+          {!complete && " 관측한 만큼 양쪽을 비교해요."}
+          {partial && " 값 옆 *는 부분 집계예요(단계별 사용량이 없는 티켓은 빠짐)."}</p>
       </div>
       <MetricsTable label="시점 비교 지표" rows={comparisonRows} rowKey={({ key }) => key} columns={[
         { label: "지표", className: "w-2/5 px-2 sm:px-3" },
@@ -407,9 +410,13 @@ function ToolValue({ period, series }: { period: Period; series: Series }) {
 }
 
 /** Visible on every screen size (the sample line under a value is hidden on phones and the comparison cells only
- * carry it in `title`), so a 실행/검증 value over part of the tickets never reads as the whole period. */
+ * carry it in `title`), so a 실행/검증 value over part of the tickets never reads as the whole period. A one-character
+ * footnote mark (explained above the table) instead of a word, so it fits next to the value in a 320px cell without
+ * cutting the number or running under the 상세 button. */
 function PartialMark() {
-  return <span className="ml-1 shrink-0 text-xs font-normal text-text-muted" title="부분 집계: 단계별 사용량이 없는 티켓은 빠짐">부분</span>;
+  return <span className="shrink-0 font-normal text-text-muted" title="부분 집계: 단계별 사용량이 없는 티켓은 빠짐">
+    <span aria-hidden="true">*</span><span className="sr-only"> 부분 집계</span>
+  </span>;
 }
 
 function PeriodValue({ period, series, expanded }: { period: Period; series: Series; expanded?: boolean }) {
@@ -422,9 +429,15 @@ function PeriodValue({ period, series, expanded }: { period: Period; series: Ser
   return (
     <>
       {expanded ? <p className={cn("tabular-nums [overflow-wrap:anywhere]", tone)}>{text}</p>
-        // The mark sits outside the truncated value, so a long token sum on a phone cuts the number, not the mark.
-        : <p className={cn("flex min-w-0 items-baseline tabular-nums", tone)}>
-          <span className="min-w-0 truncate">{text}</span>{partialSplit(period, series) && <PartialMark />}
+        // Phones get the compact token number (as in the Codex · Claude cells), and the mark wraps under a value that
+        // fills the cell instead of shrinking it, so neither the number nor the mark is cut.
+        : <p className={cn("flex min-w-0 flex-wrap items-baseline tabular-nums", tone)}
+          title={series.unit === "tokens" && value !== null ? `${display(value, series.unit)} 토큰` : undefined}>
+          {series.unit === "tokens" && value !== null
+            ? <><span className="min-w-0 truncate sm:hidden">{display(value, series.unit, true)}</span>
+              <span className="hidden min-w-0 truncate sm:inline">{text}</span></>
+            : <span className="min-w-0 truncate">{text}</span>}
+          {partialSplit(period, series) && <PartialMark />}
         </p>}
       {count && <p className={cn("text-xs text-text-muted", !expanded && "hidden truncate sm:block")}>{count}</p>}
       {expanded && series.unit === "tokens" && counts(period, series).linked_runs > 0 &&
