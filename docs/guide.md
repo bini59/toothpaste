@@ -423,6 +423,9 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
   같은 설정 화면에서 메뉴를 옮겼다 돌아오면 초안을 이어서 편집할 수 있어요. 프로젝트 설정에서는 레포를 바꿔도 각 레포의 초안을 유지해요.
   편집기는 선택 목록에 나오는 기본 지침 파일을 다뤄요. 파일을 읽는 순서는 CLI마다 달라요. [Codex](https://developers.openai.com/codex/guides/agents-md) · [Claude](https://code.claude.com/docs/en/memory) · [Antigravity](https://antigravity.google/docs/rules-workflows)
   카드를 비우면 기본 도구를 따라요. 맨 위 **활성 계정**은 Claude, Codex, Antigravity의 설치, 버전, 로그인 방식(CLI 로그인, tp 토큰, API 키), 계정을 보여 주고, 로그인하지 않은 도구는 고를 수 없어요.
+- **적용 설정 미리보기**는 **전역 설정 → 에이전트**에서 투입·리뷰·검사를, **프로젝트 → 설정 → 레포별 설정 → 에이전트**에서 선택한 레포의 티켓 작업과 프로젝트 채팅을 보여 줘요.
+  저장 전에도 현재 편집값으로 설정과 출처를 확인할 수 있어요. 레포에서 모델이나 추론 강도만 정하면 도구는 전역 투입 카드나 기본 도구를 따르고, 나머지 빈 항목은 CLI 설정을 따라요.
+  **CLI 설정 따름**은 실행 시 CLI에 맡기는 항목이에요. Antigravity 모델이 추론 강도를 지정하면 **모델 고정값**으로 표시돼요.
 - **에이전트 로그인**(활성 계정, 시작하기에서 같은 화면): 이 컴퓨터(127.0.0.1)에서만, Docker 모드에서는 `TP_ADMINS`만 할 수 있어요.
   - **codex**: 로그인을 누르면 코드와 주소가 나와요. 주소를 열어 코드를 넣으면 자동으로 끝나요(15분 안). 로그아웃은 `codex logout`과 같아요.
   - **claude**: 로그인을 누르면 Claude 로그인 주소가 나와요(`claude setup-token`, Claude 구독 필요). 브라우저에서 받은 코드를 붙여넣으면 1년짜리 토큰을 tp에 저장해요.

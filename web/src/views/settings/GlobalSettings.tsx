@@ -12,6 +12,7 @@ import { Update } from "../Update";
 import { Accounts, useAgentAccounts } from "./Accounts";
 import { AgentFields } from "./AgentFields";
 import { AgentInstructions, useInstructionFileEditor } from "./AgentInstructions";
+import { AgentPreview } from "./AgentPreview";
 import { AsanaConnect } from "./AsanaConnect";
 import { ChangeTable, Errors } from "./ConfigFeedback";
 import { Block, Check, CheckRow, Key, Row, Section, inputCls, numCls, selectCls } from "./Form";
@@ -145,6 +146,7 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
                 </Select>
               </Row>
             </Accounts>
+            <AgentPreview draft={{ agent: d.agent, agents: d.agents || {} }} />
             <AgentInstructions editor={instructionFile} value={d.agent_instructions ?? ""}
               onChange={(v) => set((x) => void (x.agent_instructions = v))} />
             {role("work", "투입", "티켓 작업 에이전트: 새 티켓, 리뷰 수정, 충돌 해결, 답장 뒤 재실행.", <>

@@ -103,6 +103,10 @@ def post_config(req, body):
                           create=bool(body.get("create")), dashboard=True)
 
 
+def post_agent_preview(req, body):
+    return req._send(200, config.preview_agents(body))
+
+
 def post_import(req, body):
     return _change_config(req, config.import_doc, body, doc=config._read_doc(json.dumps(body.get("doc"))))
 
