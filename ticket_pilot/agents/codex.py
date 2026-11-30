@@ -95,6 +95,8 @@ class CodexReader:
                                     args = _json(args)
                                 on_tool(payload.get("call_id") or payload.get("id"), name, args)
                         elif (on_text and kind == "message" and payload.get("role") == "assistant" and at >= start
+                              # progress notes are phase "commentary"; sessions older than the field have none
+                              and payload.get("phase") in (None, "final_answer")
                               and isinstance(content := payload.get("content"), list)):
                             text = "\n".join(block["text"] for block in content if isinstance(block, dict)
                                              and block.get("type") == "output_text" and isinstance(block.get("text"), str))

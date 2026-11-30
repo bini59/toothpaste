@@ -166,7 +166,7 @@ class MetricsTests(unittest.TestCase):
 
             def log_record(tag, agent, cwd, directory, *, has_session=True):
                 log = logs / f"{tag}-20200106-120000-000000.log"
-                log.write_text(f"session id: {session}\n")
+                log.write_text(f"OpenAI Codex v0.172.0\n--------\nsession id: {session}\n--------\n")
                 Path(f"{log}.json").write_text(json.dumps({
                     "agent": agent, "cwd": str(cwd), "started": start,
                     "session": session if has_session else None, "transcript_home": str(directory),

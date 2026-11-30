@@ -36,7 +36,8 @@ LOGS = DATA / "agents"
 CODEX = ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust"]
 CLAUDE = ["claude", "-p", "--dangerously-skip-permissions"]
 HANDLE = re.compile(r"^(\d+) (/.+\.log)$")
-SESSION = re.compile(r"session id: ([0-9a-f-]{36})", re.I)
+SESSION = re.compile(r"session id: ([0-9a-f-]{36})\s*", re.I)
+CODEX_HEADER = re.compile(r"OpenAI Codex v\S+")
 # folders never searched for .env files to copy into a new worktree
 ENV_SKIP_DIRS = {"node_modules", ".git", "dist", "build", ".next", ".turbo", ".venv", "venv", "vendor", "coverage", ".cache"}
 ENV_MAX_DEPTH = 3
@@ -455,16 +456,43 @@ def log_session(log: Path, meta: dict) -> tuple[str | None, str | None]:
         except OSError:
             pass
         return "agy", sid if isinstance(sid, str) and antigravity.CONVERSATION.fullmatch(sid) else None
-    for f in ((log, Path(f"{log}.err")) if not sid and log else ()):  # codex prints it in its header (stderr)
-        try:
-            with open(f, errors="replace") as fh:
-                m = SESSION.search(fh.read(20000))
-        except OSError:
-            continue
-        if m:
-            sid = m.group(1)
-            break
+    if not sid and log and meta.get("agent") == "codex":
+        sid = codex_header_session(log)
     return meta.get("agent"), sid
+
+
+def codex_header_session(log: Path) -> str | None:
+    """The session id in the header `codex exec` prints on stderr: <log>.err when stderr was split (the log is
+    then the answer, never searched), else the log after the worktree setup output. Only the first header block
+    counts ("OpenAI Codex v..." then "--------", "key: value" lines, "--------"), so an id quoted in setup output,
+    the prompt, or the answer is never taken for the execution's own."""
+    err = Path(f"{log}.err")
+    try:
+        with open(err if err.exists() else log, errors="replace") as fh:
+            first = fh.readline()
+            if first.rstrip("\n") == "--- worktree setup":
+                for line in fh:  # the wrapper's marker, printed after setup however long its output was
+                    if line.rstrip("\n") == "--- agent":
+                        break
+                else:
+                    return None
+                first = fh.readline()
+            # stderr warnings may precede the header; it is the first "OpenAI Codex" line
+            for _ in range(200):
+                if not first or CODEX_HEADER.match(first):
+                    break
+                first = fh.readline()
+            if not first or not CODEX_HEADER.match(first) or fh.readline().rstrip("\n") != "--------":
+                return None
+            for _ in range(50):
+                line = fh.readline().rstrip("\n")
+                if not line or line == "--------":
+                    return None
+                if m := SESSION.fullmatch(line):
+                    return m.group(1)
+    except OSError:
+        pass
+    return None
 
 
 def resume_cmd(handle: str | None) -> str | None:

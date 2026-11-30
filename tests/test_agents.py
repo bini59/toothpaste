@@ -12,6 +12,13 @@ from unittest import mock
 from ticket_pilot import agents, chat, chat_usage, core, runner
 
 SID = "01a2261a-cd0a-7090-a464-6ac7d72333aa"
+OTHER = "01a22acf-8923-7d83-99f5-8adf0a5de93e"
+
+
+def codex_header(sid=SID):
+    return ("OpenAI Codex v0.172.0\n--------\nworkdir: /w\nmodel: m\nprovider: openai\napproval: never\n"
+            f"sandbox: danger-full-access\nreasoning effort: high\nreasoning summaries: none\nsession id: {sid}\n"
+            f"--------\nuser\nprompt that quotes session id: {OTHER}\n")
 
 
 def at(text):
@@ -23,9 +30,9 @@ def codex_rows():
         return {"type": "event_msg", "timestamp": stamp, "payload": {"type": "token_count", "info": {
             "total_token_usage": {"input_tokens": inp, "cached_input_tokens": cached, "output_tokens": out}}}}
 
-    def say(stamp, text):
+    def say(stamp, text, phase="final_answer"):
         return {"type": "response_item", "timestamp": stamp, "payload": {
-            "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}}
+            "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}], "phase": phase}}
 
     return [
         {"type": "session_meta", "timestamp": "2026-11-20T10:00:00Z", "payload": {"id": SID}},
@@ -39,6 +46,7 @@ def codex_rows():
         tokens("2026-11-25T09:00:03Z", 1600, 1300, 70),
         tokens("2026-11-25T09:00:03Z", 1600, 1300, 70),  # repeated snapshot
         {"type": "event_msg", "timestamp": "2026-11-25T09:00:04Z", "payload": {"type": "agent_message", "message": "x"}},
+        say("2026-11-25T09:00:04Z", "progress note", "commentary"),
         say("2026-11-25T09:00:05Z", "resumed answer"),
         tokens("2026-11-25T09:00:06Z", 2300, 1900, 100),
         # a later turn, outside the window
@@ -61,12 +69,14 @@ class AgentReaderTest(unittest.TestCase):
         self.rollout.write_text("".join(json.dumps(row) + "\n" for row in codex_rows()), encoding="utf-8")
         self.start, self.end = at("2026-11-25T09:00:00Z"), at("2026-11-25T09:00:10Z")
 
-    def _codex_log(self, name, *, split_stderr=True):
+    def _codex_log(self, name, *, split_stderr=True, setup=""):
         log = self.root / f"{name}.log"
-        header = f"OpenAI Codex\nsession id: {SID}\n"
-        log.write_text("Reply" if split_stderr else header, encoding="utf-8")
-        if split_stderr:
+        header = codex_header()
+        if split_stderr:  # chat: stdout is the answer, which may quote another session's id
+            log.write_text(f"Reply about session id: {OTHER}\n", encoding="utf-8")
             Path(f"{log}.err").write_text(header, encoding="utf-8")
+        else:
+            log.write_text((f"--- worktree setup\n{setup}--- agent\n" if setup else "") + header, encoding="utf-8")
         Path(f"{log}.json").write_text(json.dumps({
             "agent": "codex", "session": None, "cwd": str(self.cwd), "started": self.start,
             "transcript_home": str(self.codex_home)}), encoding="utf-8")
@@ -99,7 +109,7 @@ class AgentReaderTest(unittest.TestCase):
         self.assertEqual([c for _, c in calls], [(100, 500, 0, 20), (100, 600, 0, 30)])
         self.assertEqual(calls[0][0], at("2026-11-25T09:00:01Z"))  # attributed at the response
         self.assertEqual(tools, [("c1", "exec_command", {"cmd": "ls"})])
-        self.assertEqual(texts, ["resumed answer"])
+        self.assertEqual(texts, ["resumed answer"])  # the commentary-phase progress note is not an answer
         self.assertIsNone(reader.read(self.root / "missing.jsonl", self.start, self.end))
 
     def test_codex_chat_turn_records_tokens(self):
@@ -130,6 +140,36 @@ class AgentReaderTest(unittest.TestCase):
         self.assertEqual(runner.transcript_answer(metadata, end=self.end, log=log), "")
         Path(f"{log}.last").write_text("saved final")
         self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "saved final")
+
+    def test_codex_session_id_only_from_cli_header(self):
+        def sid(log):
+            return runner.log_session(log, json.loads(Path(f"{log}.json").read_text()))
+
+        self.assertEqual(sid(self._codex_log("chat")), ("codex", SID))  # not the id quoted on stdout
+        # setup output longer than any fixed read window, quoting an id of its own
+        log = self._codex_log("setup", split_stderr=False, setup=f"session id: {OTHER}\n" + "npm ci\n" * 5000)
+        self.assertEqual(sid(log), ("codex", SID))
+        self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "resumed answer")
+        for text in (f"session id: {OTHER}\n",  # no header at all
+                     f"--- worktree setup\n{codex_header(OTHER)}",  # setup never reached the agent marker
+                     f"OpenAI Codex v1\n--------\nmodel: m\n--------\nuser\nsession id: {OTHER}\n"):
+            log.write_text(text)
+            self.assertEqual(sid(log), ("codex", None))
+            self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "")
+        log.write_text(f"warning: deprecated flag\n{codex_header()}")  # stderr lines before the header
+        self.assertEqual(sid(log), ("codex", SID))
+
+    def test_codex_interrupted_commentary_is_not_an_answer(self):
+        log = self._codex_log("stopped", split_stderr=False)
+        exit_at = at("2026-11-25T09:00:04.5Z")  # stopped after the progress note, before the final answer
+        os.utime(Path(f"{log}.exit"), (exit_at, exit_at))
+        self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "")
+        # rollouts older than the phase field: the latest assistant message, as before
+        rows = codex_rows()
+        for row in rows:
+            row.get("payload", {}).pop("phase", None)
+        self.rollout.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "progress note")
 
     def test_claude_reader_matches_previous_transcript_totals(self):
         config = self.root / "claude"
