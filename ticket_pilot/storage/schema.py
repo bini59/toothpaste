@@ -134,8 +134,10 @@ CREATE TABLE IF NOT EXISTS metric_agent_runs (
   started_at REAL, finished_at REAL, has_ws_set INTEGER, exit_event INTEGER,
   tool TEXT, tokens INTEGER, tool_calls INTEGER,
   help_calls INTEGER, dev_calls INTEGER, wait_calls INTEGER,
-  -- TOOTHPASTE-123: tokens split (tokens = their sum). Cache-excluded (new work) = input + cache_write + output
-  input_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, output_tokens INTEGER
+  -- TOOTHPASTE-123: tokens split (tokens = their sum). Cache-excluded (new work) = input + cache_write + output.
+  -- split_unreadable = 1: measured before the split and its session file was gone when collect read it again
+  input_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, output_tokens INTEGER,
+  split_unreadable INTEGER
 );
 CREATE INDEX IF NOT EXISTS metric_agent_pending ON metric_agent_runs(finished_at,started_at DESC);
 CREATE TABLE IF NOT EXISTS metric_review_starts (

@@ -192,6 +192,13 @@ def _split(counts):
     return (None,) * 4 if counts is None else counts
 
 
+def _save_shares(con, log, boundaries, owners, shares):
+    for gid, used in shares.items():
+        con.execute("""INSERT OR REPLACE INTO metric_review_tokens(log,ticket_gid,started_at,tokens,
+                       input_tokens,cache_read_tokens,cache_write_tokens,output_tokens) VALUES(?,?,?,?,?,?,?,?)""",
+                    (str(log), gid, boundaries[owners.index(gid)], _total(used), *_split(used)))
+
+
 def _end(row, log, start):
     handle = row["handle"]
     if handle and runner.running(handle):
@@ -211,15 +218,33 @@ def collect(con, batch=40, budget=8):
     _discover_history(con)
     deadline = time.monotonic() + budget
     done = 0
-    for row in con.execute("SELECT * FROM metric_agent_runs WHERE finished_at IS NULL ORDER BY started_at DESC").fetchall():
+    # TOOTHPASTE-123 backfill: executions measured before the token split (a total without input_tokens) are read
+    # again over the same window, after the executions that were never measured.
+    for row in con.execute("""SELECT * FROM metric_agent_runs WHERE finished_at IS NULL
+                                OR (finished_at>0 AND started_at IS NOT NULL AND tokens IS NOT NULL
+                                    AND input_tokens IS NULL AND split_unreadable IS NULL)
+                              ORDER BY finished_at IS NOT NULL, started_at DESC""").fetchall():
         log = Path(row["log"])
         meta = _meta(log)
         start = _start(meta)
-        # TOOTHPASTE-123 backfill: an execution measured before the token split is read again
-        remeasure = row["tokens"] is not None
-        if start is None and remeasure and row["started_at"]:
-            start = row["started_at"]
-        if start is None:
+        if row["finished_at"] is not None:
+            start, end = row["started_at"], row["finished_at"]
+            boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
+            try:
+                tokens, shares = measure(log, meta, start, end, boundaries, owners)[1::3]
+            except (OSError, ValueError, TypeError, OverflowError):
+                tokens = None
+            with con:
+                if tokens is None:
+                    # The session file is gone: keep the earlier total, tool counts and review shares.
+                    con.execute("UPDATE metric_agent_runs SET split_unreadable=1 WHERE log=?", (str(log),))
+                else:
+                    # Tool counts stay as measured. Only the totals (and shares) are replaced by the split.
+                    con.execute("""UPDATE metric_agent_runs SET tokens=?,input_tokens=?,cache_read_tokens=?,
+                                   cache_write_tokens=?,output_tokens=? WHERE log=?""",
+                                (_total(tokens), *tokens, str(log)))
+                    _save_shares(con, log, boundaries, owners, shares)
+        elif start is None:
             if row["handle"] and runner.running(row["handle"]):
                 continue
             # Retain a coverage entry for the missing execution. It has no usable weekly timestamp.
@@ -233,19 +258,11 @@ def collect(con, batch=40, budget=8):
                 # An unreadable retained log still counts toward coverage and must not hold up newer runs.
                 tool, tokens, calls, patterns, shares = None, None, None, (0, 0, 0), dict.fromkeys(owners)
             with con:
-                if remeasure and tokens is None:
-                    # The session file is gone: keep the earlier total, tool counts and review shares.
-                    con.execute("UPDATE metric_agent_runs SET finished_at=? WHERE log=?", (end, str(log)))
-                else:
-                    con.execute("""UPDATE metric_agent_runs SET started_at=?,finished_at=?,tool=?,tokens=?,tool_calls=?,
-                                   help_calls=?,dev_calls=?,wait_calls=?,input_tokens=?,cache_read_tokens=?,
-                                   cache_write_tokens=?,output_tokens=? WHERE log=?""",
-                                (start, end, tool, _total(tokens), calls, *patterns, *_split(tokens), str(log)))
-                    for gid, used in shares.items():
-                        con.execute("""INSERT OR REPLACE INTO metric_review_tokens(log,ticket_gid,started_at,tokens,
-                                       input_tokens,cache_read_tokens,cache_write_tokens,output_tokens)
-                                       VALUES(?,?,?,?,?,?,?,?)""",
-                                    (str(log), gid, boundaries[owners.index(gid)], _total(used), *_split(used)))
+                con.execute("""UPDATE metric_agent_runs SET started_at=?,finished_at=?,tool=?,tokens=?,tool_calls=?,
+                               help_calls=?,dev_calls=?,wait_calls=?,input_tokens=?,cache_read_tokens=?,
+                               cache_write_tokens=?,output_tokens=? WHERE log=?""",
+                            (start, end, tool, _total(tokens), calls, *patterns, *_split(tokens), str(log)))
+                _save_shares(con, log, boundaries, owners, shares)
         else:
             continue
         done += 1

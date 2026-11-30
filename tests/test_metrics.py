@@ -255,8 +255,8 @@ class MetricsTests(unittest.TestCase):
                 return [tuple(r) for r in rows], [tuple(r) for r in shares]
 
             def backfill():
-                # What the migration does once the split columns are added to a DB measured before them
-                self.con.execute(f"UPDATE metric_agent_runs SET finished_at=NULL,({split})=(NULL,NULL,NULL,NULL)")
+                # Rows measured before the split columns existed: totals only
+                self.con.execute(f"UPDATE metric_agent_runs SET ({split})=(NULL,NULL,NULL,NULL)")
                 self.con.execute(f"UPDATE metric_review_tokens SET ({split})=(NULL,NULL,NULL,NULL)")
 
             with patch.object(metrics_usage.runner, "LOGS", logs):
@@ -273,31 +273,28 @@ class MetricsTests(unittest.TestCase):
                                  ((30, 60, 51, 14), 3))
                 codex.unlink()
                 Path(f"{review}.json").unlink()
+                Path(f"{review}.exit").unlink()
                 self.assertEqual(metrics_usage.collect(self.con), 0)
-                # Session files gone (and the review's runner metadata): the re-read keeps the earlier totals
+                # Session files gone (and the review's runner files): the re-read keeps the earlier totals, once
                 backfill()
                 self.assertEqual(metrics_usage.collect(self.con), 2)
+                self.assertEqual(metrics_usage.collect(self.con), 0)
             rows, shares = stored()
             self.assertEqual(rows, [(str(work), start + 60, "claude", 155, 3, 1, 1, 2, 30, 60, 51, 14),
                                     (str(review), start + 60, "codex", 100, 1, 1, 1, 1, None, None, None, None)])
             self.assertEqual(shares, [("one", 40, None, None, None, None), ("two", 60, None, None, None, None)])
         self.assertIsNone(metrics_usage.DEV.search("which vite; npx vite build"))
 
-    def test_migration_queues_measured_runs_for_the_token_split(self):
-        for table in ("metric_agent_runs", "metric_review_tokens"):
-            for column in ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens"):
+    def test_migration_adds_the_token_split_without_touching_measured_runs(self):
+        columns = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
+        for table, extra in (("metric_agent_runs", ("split_unreadable",)), ("metric_review_tokens", ())):
+            for column in columns + extra:
                 self.con.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
-        self.con.executemany("INSERT INTO metric_agent_runs(log,kind,finished_at,tokens) VALUES(?,'work',?,?)", [
-            ("measured.log", 5, 100), ("unreadable.log", 5, None), ("missing.log", 0, None), ("pending.log", None, None),
-        ])
+        self.con.execute("INSERT INTO metric_agent_runs(log,kind,started_at,finished_at,tokens) VALUES('a','work',4,5,100)")
         core._migrate(self.con)
-        core._migrate(self.con)  # once: the columns mark the migration
-        self.assertEqual(dict(self.con.execute("SELECT log,finished_at FROM metric_agent_runs").fetchall()), {
-            "measured.log": None, "unreadable.log": 5, "missing.log": 0, "pending.log": None,
-        })
-        self.con.execute("UPDATE metric_agent_runs SET finished_at=6 WHERE log='measured.log'")
-        core._migrate(self.con)
-        self.assertEqual(self.con.execute("SELECT finished_at FROM metric_agent_runs WHERE log='measured.log'").fetchone()[0], 6)
+        row = self.con.execute("SELECT * FROM metric_agent_runs").fetchone()
+        self.assertEqual((row["finished_at"], row["tokens"], row["input_tokens"], row["split_unreadable"]), (5, 100, None, None))
+        self.assertTrue(set(columns) <= {r[1] for r in self.con.execute("PRAGMA table_info(metric_review_tokens)")})
 
     def test_infer_review_window_if_one_start_is_missing(self):
         start = metrics_usage.timestamp(MONDAY)
