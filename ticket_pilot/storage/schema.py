@@ -148,6 +148,14 @@ CREATE TABLE IF NOT EXISTS metric_review_tokens (
   log TEXT NOT NULL, ticket_gid TEXT NOT NULL, started_at REAL NOT NULL, tokens INTEGER,
   PRIMARY KEY (log, ticket_gid)
 );
+-- metrics_ci.py (TOOTHPASTE-125): finished GitHub Actions runs, one row per attempt; times are unix seconds.
+-- pr_number / pr_base: the run's PR (named by GitHub, else looked up: by branch and time, or by merge commit after a merge)
+CREATE TABLE IF NOT EXISTS metric_ci_runs (
+  repo TEXT NOT NULL, run_id INTEGER NOT NULL, run_attempt INTEGER NOT NULL,
+  workflow TEXT, event TEXT, head_branch TEXT, head_sha TEXT, pr_number INTEGER, pr_base TEXT,
+  run_started_at REAL, updated_at REAL, conclusion TEXT,
+  PRIMARY KEY (repo, run_id, run_attempt)
+);
 -- TOOTHPASTE-123: the split of a metric_review_tokens share (tokens = their sum). A separate table, not more columns:
 -- the code from before the split inserts four positional values into metric_review_tokens and still works after a
 -- rollback. A row whose sum differs from the share's tokens is stale and not used.

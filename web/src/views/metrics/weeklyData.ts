@@ -1,11 +1,17 @@
 type Metric = { value: number | null; n: number };
+export type CiStats = { mean: number | null; p50: number | null; p75: number | null; p99: number | null; n: number };
+export type CiWorkflow = CiStats & { repo: string; workflow: string; kinds: ("ci" | "cd")[] };
+// GitHub Actions times in minutes. status is "ok", or why the values are empty
+// ("pending" before the first collection, "not_connected" without GitHub, "no_repos" without a repo with a GitHub
+// slug, "api" when every repo failed); failed = repos whose last GitHub call failed while others worked.
+export type CiPeriod = { status: string; message: string | null; failed?: string[]; measures: Record<string, CiStats>; workflows: CiWorkflow[] };
 type Counts = {
   token_sources: string[]; token_runs: number; linked_runs: number; execution_count: number; work_execution_count: number;
 };
 export type AgentTool = "codex" | "claude";
 export type Period = Counts & {
   start: string; end: string; observed_until: string | null;
-  values: Record<string, Metric>; tools: Record<AgentTool, Counts>;
+  values: Record<string, Metric>; tools: Record<AgentTool, Counts>; ci?: CiPeriod;
 };
 export type Marker = { id: number; at: string; label: string; kind: "version" | "manual" };
 export type Report = {
@@ -60,6 +66,9 @@ export const charts: Chart[] = [
     { key: "dev_calls", label: "dev 서버 직접 실행·재시작", unit: "count", sample: "실행" },
     { key: "wait_calls", label: "대기 루프", unit: "count", sample: "실행" },
   ] },
+  { title: "티켓당 CI 시간", series: [{ key: "ci_per_ticket", label: "티켓당 CI 시간", unit: "minutes", sample: "티켓" }] },
+  { title: "티켓당 CI 실행 횟수", series: [{ key: "ci_runs_per_ticket", label: "티켓당 CI 실행 횟수", unit: "rounds", sample: "티켓" }] },
+  { title: "릴리스 PR당 CD 시간", series: [{ key: "cd_per_release", label: "릴리스 PR당 CD 시간", unit: "minutes", sample: "릴리스 PR", totalOnly: true }] },
   { title: "안정성", series: [
     { key: "errors", label: "고유 오류", unit: "count", sample: "오류 이벤트", totalOnly: true },
     { key: "missing_ws_set", label: "ws-set 없이 종료 (확인된 건수)", unit: "count", sample: "" },
@@ -162,7 +171,7 @@ export function counts(period: Period, series: Series): Counts {
 }
 
 export function sample(period: Period, series: Series) {
-  const n = period.values[series.key].n;
+  const n = period.values[series.key]?.n ?? 0;
   const metric = series.metric ?? series.key;
   const scope = counts(period, series);
   if (series.unit === "tokens") {

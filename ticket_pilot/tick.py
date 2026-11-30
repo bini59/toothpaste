@@ -9,7 +9,7 @@ import sys
 import threading
 from datetime import datetime, timezone
 
-from . import automation, chat, metrics_usage, notion_stages, runner, update
+from . import automation, chat, metrics_ci, metrics_usage, notion_stages, runner, update
 from .core import DATA, ROOT, db, docker, event, meta_get, meta_set
 
 
@@ -97,6 +97,11 @@ def _after_automations(con):
     except Exception as e:  # a missing or malformed transcript must not stop regular automation
         con.rollback()
         print(f"metrics: {e}", file=sys.stderr, flush=True)
+    try:
+        metrics_ci.collect(con)
+    except Exception as e:  # GitHub Actions times stay empty on the metrics page; nothing else depends on them
+        con.rollback()
+        print(f"metrics (GitHub Actions): {e}", file=sys.stderr, flush=True)
 
 
 def run_loop(stop: threading.Event, spawn, every: float = 60.0):
