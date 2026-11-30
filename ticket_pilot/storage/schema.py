@@ -133,7 +133,11 @@ CREATE TABLE IF NOT EXISTS metric_agent_runs (
   log TEXT PRIMARY KEY, handle TEXT, kind TEXT NOT NULL, ticket_gid TEXT,
   started_at REAL, finished_at REAL, has_ws_set INTEGER, exit_event INTEGER,
   tool TEXT, tokens INTEGER, tool_calls INTEGER,
-  help_calls INTEGER, dev_calls INTEGER, wait_calls INTEGER
+  help_calls INTEGER, dev_calls INTEGER, wait_calls INTEGER,
+  -- TOOTHPASTE-123: tokens split (tokens = their sum). Cache-excluded (new work) = input + cache_write + output.
+  -- split_unreadable = 1: measured before the split and its re-read found no session file or another total (no commas here: SQLite DROP COLUMN)
+  input_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, output_tokens INTEGER,
+  split_unreadable INTEGER
 );
 CREATE INDEX IF NOT EXISTS metric_agent_pending ON metric_agent_runs(finished_at,started_at DESC);
 CREATE TABLE IF NOT EXISTS metric_review_starts (
@@ -151,6 +155,15 @@ CREATE TABLE IF NOT EXISTS metric_ci_runs (
   workflow TEXT, event TEXT, head_branch TEXT, head_sha TEXT, pr_number INTEGER, pr_base TEXT,
   run_started_at REAL, updated_at REAL, conclusion TEXT,
   PRIMARY KEY (repo, run_id, run_attempt)
+);
+-- TOOTHPASTE-123: the split of a metric_review_tokens share (tokens = their sum). A separate table, not more columns:
+-- the code from before the split inserts four positional values into metric_review_tokens and still works after a
+-- rollback. A row whose sum differs from the share's tokens is stale and not used.
+CREATE TABLE IF NOT EXISTS metric_review_token_split (
+  log TEXT NOT NULL, ticket_gid TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL,
+  output_tokens INTEGER NOT NULL,
+  PRIMARY KEY (log, ticket_gid)
 );
 -- TP-105 수신함 alerts the owner has to look at (events is the log): kind review | ms_ready; read_at NULL = unread
 CREATE TABLE IF NOT EXISTS notifications (

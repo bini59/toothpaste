@@ -7,8 +7,8 @@ import { CiCd } from "./metrics/CiCd";
 import { MetricChart } from "./metrics/MetricChart";
 import { MetricsDialog, MetricsStatus, MetricsTable } from "./metrics/MetricsTable";
 import { Method } from "./metrics/Method";
-import { chartsFor, comparisonRowsFor, counts, dateRange, day, display, integer, isPartial, markerDate, production, sample,
-  seriesFor, views, type Chart, type Marker, type Period, type Report, type Series, type View } from "./metrics/weeklyData";
+import { cacheRead, chartsFor, comparisonRowsFor, counts, dateRange, day, display, integer, isPartial, markerDate, production,
+  sample, seriesFor, views, type Chart, type Marker, type Period, type Report, type Series, type View } from "./metrics/weeklyData";
 
 const sections = [
   { key: "overview", label: "개요" },
@@ -295,6 +295,10 @@ function OverviewValue({ period, series, named }: { period: Period; series: Seri
       <p className="text-2xl font-bold tabular-nums text-text-main">{display(period.values[series.key].value, series.unit)}
         {series.unit === "tokens" && <span className="ml-1 text-xs font-medium text-text-muted">토큰</span>}
       </p>
+      {series.unit === "tokens" && <p className="mt-1 text-xs text-text-muted">
+        {cacheRead.label.replace("프로덕션 티켓당 ", "")} {display(
+          period.values[series.tool ? `${cacheRead.key}_${series.tool}` : cacheRead.key].value, cacheRead.unit)} (따로 집계)
+      </p>}
       <p className="mt-1 text-xs text-text-muted">{sample(period, series)}
         {series.unit === "tokens" && scope.linked_runs > 0 && ` · 사용량 기록 ${scope.token_runs}/${scope.linked_runs}개`}
       </p>
@@ -326,13 +330,13 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
       ]} renderRow={(row) => (
         <>
           <th scope="row" className="px-2 font-medium sm:px-3">
-            {row.series.length === 1 && !row.scope ? <span className="block truncate" title={row.label}>{row.label}</span>
+            {row.series.length === 1 && !row.scope ? <span className="line-clamp-2" title={row.label}>{row.short}</span>
               : row.scope ? <span className="flex min-w-0 items-center gap-1" title={row.label}>
                 <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-4 sm:text-sm sm:leading-5">{row.name}</span>
                 <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">{row.scope}</span>
               </span>
               : <span className="flex min-w-0 items-center gap-1">
-                <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-4 sm:text-sm sm:leading-5" title={row.label}>{row.label}</span>
+                <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-4 sm:text-sm sm:leading-5" title={row.label}>{row.short}</span>
                 <span className="shrink-0 text-xs leading-4 font-normal text-text-muted">
                   {row.series.map((series) => <span key={series.key} className="block">{series.label}</span>)}
                 </span>
