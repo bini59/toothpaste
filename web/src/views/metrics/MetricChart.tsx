@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FocusEvent, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type FocusEvent, type KeyboardEvent, type ReactNode } from "react";
 import type uPlot from "uplot";
 import { useThemeVersion } from "../../theme/theme";
 import { Card, cn } from "../../ui";
@@ -30,10 +30,10 @@ function loadPlot() {
 }
 
 export function MetricChart({
-  title, points, series, start, end, axis, percent, integerTicks, bars, stacked, markers,
+  title, headerAction, points, series, start, end, axis, percent, integerTicks, bars, stacked, markers,
   selectedMarker, onMarkerSelect, periodLabel = "차트 집계 구간", syncKey, embedded = false,
 }: {
-  title: string; points: ChartPoint[]; series: ChartSeries[]; start: number; end: number;
+  title: string; headerAction?: ReactNode; points: ChartPoint[]; series: ChartSeries[]; start: number; end: number;
   axis: (value: number) => string; percent?: boolean; integerTicks?: boolean; bars?: boolean; stacked?: boolean;
   periodLabel?: string; syncKey?: string; embedded?: boolean;
   markers?: MarkerLine[]; selectedMarker?: number | null; onMarkerSelect?: (id: number) => void;
@@ -349,18 +349,23 @@ export function MetricChart({
   const content = (
     <>
       {(!embedded || series.length > 1) && (
-        <div className="flex shrink-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
           {!embedded && <h3 className="text-sm font-bold text-text-main">{title}</h3>}
-          {series.length > 1 && (
-            <ul aria-label={`${title} 범례`} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-text-muted">
-              {series.map((s, i) => (
-                <li key={s.label} className="flex items-center gap-1.5">
-                  <span aria-hidden="true" className="inline-block size-2 shrink-0 rounded-full"
-                    style={{ backgroundColor: `var(--color-${colors[i]})` }} />
-                  <span>{s.label}</span>
-                </li>
-              ))}
-            </ul>
+          {(series.length > 1 || (!embedded && headerAction)) && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              {series.length > 1 && (
+                <ul aria-label={`${title} 범례`} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-text-muted">
+                  {series.map((s, i) => (
+                    <li key={s.label} className="flex items-center gap-1.5">
+                      <span aria-hidden="true" className="inline-block size-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: `var(--color-${colors[i]})` }} />
+                      <span>{s.label}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {!embedded && headerAction}
+            </div>
           )}
         </div>
       )}

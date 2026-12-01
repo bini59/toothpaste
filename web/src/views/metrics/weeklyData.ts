@@ -24,19 +24,21 @@ type Unit = "percent" | "tokens" | "hours" | "minutes" | "rounds" | "calls" | "c
 // `totalOnly` metrics come from events not tied to a run, so the report has no per-tool values for them.
 // `spread` names an active-time metric reported as `<spread>_mean|p50|p75|p99` (plus `_<tool>` for one tool).
 // `short` is the name for the narrow comparison table, keeping the part that tells similar rows apart.
+// `better` marks whether a higher ("up") or lower ("down") value is an improvement for week-over-week Δ badges.
 export type Series = {
   key: string; metric?: string; tool?: AgentTool; label: string; short?: string; unit: Unit; sample: string; totalOnly?: boolean;
-  color?: number; spread?: string;
+  color?: number; spread?: string; better?: "up" | "down";
 };
 // stacked: bars whose series add up (실행 + 검증 = 전체 토큰). The comparison view splits them into Codex/Claude lines.
-export type Chart = { title: string; series: Series[]; stacked?: boolean };
+// spread: active-time chart whose 4 series correspond to `stats` (평균, p50, p75, p99) so the UI can switch between them.
+export type Chart = { title: string; series: Series[]; stacked?: boolean; spread?: string };
 export const production: Series[] = [
-  { key: "intervention_free", label: "무개입 프로덕션 도달률", unit: "percent", sample: "티켓" },
-  { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰 (캐시 제외)", short: "티켓당 토큰 (캐시 제외)", unit: "tokens", sample: "티켓" },
-  { key: "work_minutes_ticket_mean", label: "티켓당 실질 작업 시간", unit: "minutes", sample: "티켓", spread: "work_minutes_ticket" },
-  { key: "review_minutes_ticket_mean", label: "티켓당 실질 리뷰 시간", unit: "minutes", sample: "티켓", spread: "review_minutes_ticket" },
-  { key: "work_minutes_run_mean", label: "작업 실행 한 번 시간", unit: "minutes", sample: "작업 실행", spread: "work_minutes_run" },
-  { key: "review_minutes_run_mean", label: "리뷰 한 번 시간", unit: "minutes", sample: "리뷰", spread: "review_minutes_run" },
+  { key: "intervention_free", label: "무개입 프로덕션 도달률", unit: "percent", sample: "티켓", better: "up" },
+  { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰 (캐시 제외)", short: "티켓당 토큰 (캐시 제외)", unit: "tokens", sample: "티켓", better: "down" },
+  { key: "work_minutes_ticket_mean", label: "티켓당 실질 작업 시간", unit: "minutes", sample: "티켓", spread: "work_minutes_ticket", better: "down" },
+  { key: "review_minutes_ticket_mean", label: "티켓당 실질 리뷰 시간", unit: "minutes", sample: "티켓", spread: "review_minutes_ticket", better: "down" },
+  { key: "work_minutes_run_mean", label: "작업 실행 한 번 시간", unit: "minutes", sample: "작업 실행", spread: "work_minutes_run", better: "down" },
+  { key: "review_minutes_run_mean", label: "리뷰 한 번 시간", unit: "minutes", sample: "리뷰", spread: "review_minutes_run", better: "down" },
 ];
 export type OverviewScope = "ticket" | "run";
 export type OverviewCard = {
@@ -79,7 +81,8 @@ const tokenSplitCharts: Chart[] = [
 ];
 export const charts: Chart[] = [
   ...production.flatMap((metric) => [
-    { title: metric.label, series: metric.spread ? spreadSeries(metric.spread, metric.sample) : [metric] },
+    { title: metric.label, series: metric.spread ? spreadSeries(metric.spread, metric.sample) : [metric],
+      ...(metric.spread ? { spread: metric.spread } : {}) },
     // A separate chart next to the tokens: cache reads are 20~40x the cache-excluded tokens and would flatten that line.
     ...(metric.key === "tokens_per_ticket" ? [{ title: cacheRead.label, series: [cacheRead] }, ...tokenSplitCharts] : []),
   ]),
@@ -134,11 +137,25 @@ export function chartsFor(view: View): Chart[] {
   }));
 }
 
-/** The overview charts of each production metric: one chart, or in the comparison the Codex · Claude chart of every
- * statistic of an active-time metric (평균, p50, p75, p99, in that order), which the overview lets the owner switch between. */
+/** The overview charts of each production metric: one chart for rate/tokens, and four single-statistic charts
+ * (평균, p50, p75, p99, in that order) for every active-time metric in every view so p99 never squishes lower stats. */
 export function overviewChartsFor(view: View): Chart[][] {
   const all = chartsFor(view);
-  return production.map((base) => all.filter((chart) => chart.title === base.label || chart.title.startsWith(`${base.label} · `)));
+  return production.map((base) => {
+    const matched = all.filter((chart) => chart.title === base.label || chart.title.startsWith(`${base.label} · `));
+    if (view !== "compare" && base.spread && matched.length === 1) {
+      return matched[0].series.map((s) => ({ title: `${base.label} · ${s.label}`, series: [s], spread: base.spread }));
+    }
+    return matched;
+  });
+}
+
+/** Pick one statistic (0 = 평균, 1 = p50, 2 = p75, 3 = p99) out of a spread chart so p99 does not compress the y-axis. */
+export function selectSpreadStat(chart: Chart, statIndex: number): Chart {
+  if (!chart.spread || chart.series.length <= 1) return chart;
+  const index = Math.max(0, Math.min(statIndex, chart.series.length - 1));
+  const chosen = chart.series[index];
+  return { title: `${chart.title} · ${chosen.label}`, series: [chosen], spread: chart.spread };
 }
 
 /** The p50 · p75 · p99 line under an active-time mean, for the series' tool. */
@@ -146,6 +163,12 @@ export function spreadLine(period: Period, series: Series) {
   if (!series.spread) return null;
   const suffix = series.tool ? `_${series.tool}` : "";
   return stats.slice(1).map(([stat, label]) => `${label} ${display(period.values[`${series.spread}_${stat}${suffix}`].value, series.unit)}`).join(" · ");
+}
+
+/** All four active-time statistics (평균 · p50 · p75 · p99) for one period, shown in a chart's week footnote. */
+export function spreadSummary(period: Period, spread: string, tool?: AgentTool) {
+  const suffix = tool ? `_${tool}` : "";
+  return stats.map(([stat, label]) => `${label} ${display(period.values[`${spread}_${stat}${suffix}`]?.value ?? null, "minutes")}`).join(" · ");
 }
 
 /** Rows of the marker comparison table, one per metric; in the comparison view a row holds the Codex and Claude series. */
@@ -243,3 +266,61 @@ export function tokenSplit(period: Period, tool?: AgentTool) {
 
 export const dateRange = (start: string, end: string) => `${start.slice(0, 10)} ~ ${end.slice(0, 10)} UTC`;
 export const isPartial = (period: Period) => period.observed_until !== null && period.observed_until < period.end;
+
+export const weekRanges = [4, 8, 12] as const;
+export type WeekRange = (typeof weekRanges)[number];
+
+/** True when a week has at least one recorded sample or execution (ignoring zero-sample event metrics like errors). */
+export function hasWeekData(week: Period): boolean {
+  return week.execution_count > 0 || Object.values(week.values).some((m) => m.n > 0);
+}
+
+/** Pick the smallest 4/8/12-week window that covers every week with data, so short histories are not pushed to the right. */
+export function defaultWeekRange(weeks: Period[]): WeekRange {
+  const first = weeks.findIndex(hasWeekData);
+  if (first === -1) return 4;
+  const span = weeks.length - first;
+  return weekRanges.find((range) => span <= range) ?? 12;
+}
+
+export function sliceWeeks(weeks: Period[], range: WeekRange): Period[] {
+  return weeks.slice(-range);
+}
+
+export type DeltaTone = "success" | "danger" | "draft";
+export type WeekDelta = { text: string; tone: DeltaTone; title: string; ariaLabel: string };
+
+/** Week-over-week change between the last two completed weeks (skipping an in-progress current week). */
+export function weekDelta(weeks: Period[], series: Series): WeekDelta | null {
+  const completed = weeks.filter((w) => !isPartial(w) && w.observed_until !== null);
+  if (completed.length < 2) return null;
+  const prev = completed[completed.length - 2];
+  const curr = completed[completed.length - 1];
+  const prevVal = prev.values[series.key]?.value ?? null;
+  const currVal = curr.values[series.key]?.value ?? null;
+  if (prevVal === null || currVal === null) return null;
+
+  let rounded: number;
+  let suffix: string;
+  if (series.unit === "percent") {
+    rounded = Math.round((currVal - prevVal) * 1000) / 10;
+    suffix = "%p";
+  } else {
+    if (prevVal === 0) {
+      if (currVal !== 0) return null;
+      rounded = 0;
+    } else {
+      rounded = Math.round(((currVal - prevVal) / prevVal) * 1000) / 10;
+    }
+    suffix = "%";
+  }
+  const direction = rounded > 0 ? 1 : rounded < 0 ? -1 : 0;
+  const text = direction === 0 ? `0${suffix}` : `${direction > 0 ? "+" : "-"}${number.format(Math.abs(rounded))}${suffix}`;
+  let tone: DeltaTone = "draft";
+  if (direction !== 0 && series.better) {
+    const improved = (series.better === "up" && direction > 0) || (series.better === "down" && direction < 0);
+    tone = improved ? "success" : "danger";
+  }
+  const title = `직전 완료 주 대비 (${day(prev.start)} 주 → ${day(curr.start)} 주)`;
+  return { text, tone, title, ariaLabel: `직전 완료 주 대비 ${text}` };
+}
