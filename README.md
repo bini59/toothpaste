@@ -155,21 +155,24 @@ Device Flow and `claude` with `claude setup-token` (or a pasted token / API key)
 - **Port** `127.0.0.1:${TP_PORT:-3032}`: this machine only.
 - **Agent settings** (TOOTHPASTE-141): `bin/tp mode agents [--apply]` on the host writes `docker/compose.override.yaml`
   (gitignored) with read-only bind mounts of the host's agent settings that exist, under the container's home
-  (`/home/node`, also when the host home is `/home/ubuntu` or `/Users/<you>`):
+  (`/home/node`, also when the host home is `/home/ubuntu` or a macOS home):
   `~/.claude/{CLAUDE.md,settings.json,agents,skills,commands}`, `~/.codex/{config.toml,AGENTS.md,AGENTS.override.md,skills,prompts}`
   (`CLAUDE_CONFIG_DIR` / `CODEX_HOME` on the host are honored), `~/.agents/skills`, and from `~/.gemini`
   `GEMINI.md`, `AGENTS.md`, `settings.json`, `commands`, `skills`, `config/{GEMINI.md,AGENTS.md,mcp_config.json,skills}`,
-  `antigravity-cli/settings.json`. **Logins and state are never mounted** (`.claude/.credentials.json`,
+  `antigravity-cli/{settings.json,skills}`. **Logins and state are never mounted** (`.claude/.credentials.json`,
   `.codex/auth.json`, agy's login, `projects/`, `sessions/`, sqlite, caches): two processes refreshing one token can log
   each other out, so the container logs in by itself (설정 → 에이전트). For the same reason chat and ticket sessions
   started on the host cannot be resumed in the container, and Claude's user MCP servers (`~/.claude.json`, kept with
-  its login state) do not come over. With `--apply` it recreates a running container when nothing runs in it (otherwise
+  its login state) do not come over. The mount source is an entry's real path: an entry that is a link to a login file,
+  to another place in an agent folder (`projects/`, `auth.json`) or to a folder holding one (`~`) is left out and named
+  in the preview (links inside a mounted folder resolve in the container, to its own files). With `--apply` it recreates a running container when nothing runs in it (otherwise
   it prints the command for later; a failed recreate puts the previous override back), gives the folders holding the
   mounts back to the container user and removes the empty root-owned mount points of entries no longer mounted. When the
   container was not running, run it again after starting it (folder owners). Host edits show up right away in mounted folders; a single mounted file edited by an atomic save
-  (a new file) shows up after a restart. Run it again when you add one of these on the host. It refuses to touch a
-  `compose.override.yaml` you wrote yourself and prints the lines to add instead (and one `tp mode docker` left after
-  `tp mode host`: remove it first). On Linux with a host uid other than 1000 it warns about entries the container user
+  (a new file) shows up after a restart. Run it again when you add one of these on the host. The override tp writes ends
+  with a `# tp-sha256:` line; it refuses to touch a `compose.override.yaml` you wrote yourself or edited after tp wrote
+  it (also the one `tp mode docker` wrote) and prints the lines (or the whole file) to merge instead (and one
+  `tp mode docker` left after `tp mode host`: remove it first). On Linux with a host uid other than 1000 it warns about entries the container user
   cannot read; on a Mac the mounted paths must be in Docker Desktop's file sharing. The preview warns about hook commands,
   and `config.toml` / gemini settings values with localhost or host paths, and links that leave a mounted folder.
   While mounted, the dashboard's skill, instruction and MCP editors cannot change those files in the container.
@@ -236,8 +239,9 @@ bin/tp mode agents [--apply]               # the host's agent settings into the 
   volume and the tokens (`core.secret_get`, over stdin, never printed) into its `secrets.json`; `docker compose up -d`
   and waits until `/api/state` answers 401; then the host `tp.db` is chmod 444, a read-only backup (TP-8).
 - **Warnings** in the preview (shown, never fixed): hook commands in `~/.claude/settings.json`, `~/.codex/config.toml` and
-  gemini settings values with localhost, Mac or host home paths (the keys only), links that leave a mounted folder, and,
-  when a registered folder holds the whole home, that the agent logins are then shared with the host.
+  gemini settings values with localhost, Mac or host home paths (the keys only), links that leave a mounted folder, and
+  agent entries left out because their link leads to a login or state. A registered folder that holds the home or an
+  agent folder, or lies in one, refuses the switch (and `tp mode agents`): the host's logins would be in the container.
 - **Docker -> host**: `docker compose stop` (waits for the tick), backs up the host DB, copies the volume's DB and tokens
   back, `docker compose down` (volumes stay; `down -v` removes them), `launchd/install.sh` (only if the services were
   installed before).

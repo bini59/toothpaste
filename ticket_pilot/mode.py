@@ -19,6 +19,7 @@ again resumes. The finished state also tells the host checkout that it runs in D
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import platform
@@ -56,8 +57,12 @@ AGENT_CONFIG = (
     (".codex", "CODEX_HOME", ("config.toml", "AGENTS.md", "AGENTS.override.md", "skills", "prompts")),
     (".agents", None, ("skills",)),  # Codex's user skills (skills.py)
     (".gemini", None, ("GEMINI.md", "AGENTS.md", "settings.json", "commands", "skills", "config/GEMINI.md",
-                       "config/AGENTS.md", "config/mcp_config.json", "config/skills", "antigravity-cli/settings.json")),
+                       "config/AGENTS.md", "config/mcp_config.json", "config/skills", "antigravity-cli/settings.json",
+                       "antigravity-cli/skills")),  # skills.py's Antigravity CLI location
 )
+# never a mount source, wherever a link leads (agent_mounts): the agents' login files
+LOGIN_NAMES = {".credentials.json", "auth.json", "oauth_creds.json", "google_accounts.json", ".claude.json"}
+SIG = "# tp-sha256: "  # the last line of an override tp writes: an edited file no longer matches it (_unedited)
 HOST_VALUE_RE = r"localhost|127\.0\.0\.1|/Users/|/opt/homebrew|/Applications/"
 
 
@@ -192,17 +197,62 @@ def _agent_folders(rel: str, env: str | None) -> Path:
     return Path(os.environ.get(env) or home / rel).expanduser() if env else home / rel
 
 
-def agent_mounts(home: str = CONTAINER_HOME) -> list[tuple[str, str]]:
+def agent_roots() -> list[Path]:
+    """The host's agent folders (logins, sessions, state), real paths."""
+    out = {Path(os.path.realpath(_agent_folders(rel, env))) for rel, env, _ in AGENT_CONFIG}
+    out |= {Path(os.path.realpath(Path.home() / rel)) for rel, _, _ in AGENT_CONFIG}
+    return sorted(out)
+
+
+def agent_mounts(home: str = CONTAINER_HOME, refused: list | None = None) -> list[tuple[str, str]]:
     """[(host path, container path)] of the agents' settings that exist on the host (AGENT_CONFIG), the container
-    path under the container's HOME (the image's /home/node, or the host home after tp mode docker)."""
+    path under the container's HOME (the image's /home/node, or the host home after tp mode docker).
+    The source is the real path (a link resolved), and it must stay a settings entry: inside an agent folder only an
+    allowed entry, never a folder holding an agent folder (~, ~/.codex), never a login file. A link leading elsewhere is
+    left out and goes to refused as "entry → real path". Links inside a mounted folder resolve in the container (its
+    own files there), so they cannot show the host's."""
+    roots = agent_roots()
+    allowed = [Path(os.path.realpath(_agent_folders(rel, env))) / name for rel, env, names in AGENT_CONFIG
+               for name in names]
     out = []
     for rel, env, names in AGENT_CONFIG:
         base = _agent_folders(rel, env)
         for name in names:
             src = base / name
-            if src.is_file() or src.is_dir():  # a dangling link: nothing to mount
-                out.append((str(src.resolve()), f"{home.rstrip('/')}/{rel}/{name}"))
+            if not (src.is_file() or src.is_dir()):  # a dangling link: nothing to mount
+                continue
+            real = Path(os.path.realpath(src))
+            safe = (real.name not in LOGIN_NAMES and not any(r.is_relative_to(real) for r in roots)
+                    and (not any(real.is_relative_to(r) for r in roots)
+                         or any(real.is_relative_to(a) for a in allowed)))
+            if safe:
+                out.append((str(real), f"{home.rstrip('/')}/{rel}/{name}"))
+            elif refused is not None:
+                refused.append(f"{src} → {real}")
     return out
+
+
+def login_overlap(paths) -> list[str]:
+    """The registered folders (mounts(), read-write at the same path) that hold the home or an agent folder, or lie in
+    one: with them in the container the host's logins and sessions are there too."""
+    home = Path(os.path.realpath(Path.home()))
+    roots = agent_roots()
+    out = []
+    for p in paths:
+        real = Path(os.path.realpath(p))
+        if home.is_relative_to(real) or any(r.is_relative_to(real) or real.is_relative_to(r) for r in roots):
+            out.append(p)
+    return out
+
+
+def _signed(text: str) -> str:
+    return text + SIG + hashlib.sha256(text.encode()).hexdigest() + "\n"
+
+
+def _unedited(text: str) -> bool:
+    """text is an override tp wrote (_signed) and nobody changed since."""
+    body, _, last = text.rstrip("\n").rpartition("\n")
+    return last.startswith(SIG) and last[len(SIG):] == hashlib.sha256((body + "\n").encode()).hexdigest()
 
 
 def agent_parents(agent, home: str) -> list[str]:
@@ -244,7 +294,7 @@ def override_yaml(paths, uid: int, gid: int, home: str, gitconfig: str | None = 
         lines += _bind(src, target, read_only=True)
     if home_volume:
         lines += ["volumes:", f"  {HOME_VOLUME}:"]
-    return "\n".join(lines) + "\n"
+    return _signed("\n".join(lines) + "\n")
 
 
 def agents_yaml(agent) -> str:
@@ -254,7 +304,7 @@ def agents_yaml(agent) -> str:
              "services:", "  tp:", "    volumes:"]
     for src, target in agent:
         lines += _bind(src, target, read_only=True)
-    return "\n".join(lines) + "\n"
+    return _signed("\n".join(lines) + "\n")
 
 
 def env_text(old: str, values: dict) -> str:
@@ -460,18 +510,28 @@ def _host_mounts(j: dict) -> list[str]:
     return [p for p in j["mounts"] if p not in whole]
 
 
-def _home_covered(paths) -> bool:
-    """A mounted folder is the home or holds it: the host home itself is in the container, logins included."""
-    home = os.path.abspath(Path.home())
-    return any(home == p or home.startswith(p.rstrip("/") + "/") for p in paths)
+def _docker_home(j: dict) -> list[str]:
+    """j["home_volume"], j["agent"] for tp mode docker: HOME on its own volume and the agents' settings under it.
+    Returns the agent entries left out (agent_mounts' refused)."""
+    refused: list[str] = []
+    j["home_volume"] = True
+    j["agent"] = [list(m) for m in agent_mounts(str(Path.home()), refused)]
+    return refused
 
 
-def _docker_home(j: dict) -> None:
-    """j["home_volume"], j["agent"] for tp mode docker: HOME on its own volume and the agents' settings under it,
-    unless a mount already brings the whole host home in."""
-    covered = _home_covered(_host_mounts(j))
-    j["home_volume"] = not covered
-    j["agent"] = [] if covered else [list(m) for m in agent_mounts(str(Path.home()))]
+def _overlap_problems(paths) -> list[str]:
+    """login_overlap() as problems: the switch keeps the host's logins apart, or it does not run."""
+    return [f"등록된 경로 {p}가 홈({Path.home()})이나 에이전트 폴더(~/.claude, ~/.codex, ~/.gemini, ~/.agents)를 담거나 "
+            "그 안에 있어 컨테이너에 호스트의 로그인·세션도 보여요. 설정에서 그 아래의 저장소 폴더로 바꾸세요 "
+            "(저장소 경로, worktree_root, clone_root)" for p in login_overlap(paths)]
+
+
+def _refused_warning(refused) -> list[str]:
+    if not refused:
+        return []
+    return [f"연결하지 않은 항목 {len(refused)}개: 실제 위치가 설정 파일이 아니에요(로그인 파일, 에이전트 폴더의 다른 곳, "
+            f"에이전트 폴더를 담은 폴더) ({'; '.join(refused[:5])}" + ("; …" if len(refused) > 5 else "")
+            + "). 쓰려면 그 링크를 설정 파일·폴더로 바꾸세요"]
 
 
 def _agent_lines(agent) -> list[str]:
@@ -490,12 +550,13 @@ def _plan_docker(j: dict, admins: str | None) -> tuple[list[str], list[str], lis
         j["services"] = _services_installed()
         gc = Path.home() / ".gitconfig"
         j["gitconfig"] = str(gc) if gc.is_file() else None
+    refused: list[str] = []
     if "agent" not in j and "files" in j.get("done", []):
         # a switch started before TOOTHPASTE-141, its override already written with the whole ~/.claude, ~/.codex:
         # finish it as it was (nothing here may chown those host folders), tp mode agents --apply changes it after
         j["agent"], j["home_volume"], j["legacy"] = [], False, True
     elif not j.get("done") or "agent" not in j:
-        _docker_home(j)
+        refused = _docker_home(j)
     if not j.get("legacy"):
         j["mounts"] = _host_mounts(j)
     roots = {os.path.abspath(os.path.expanduser(s.get(k) or "")) for k in ("worktree_root", "clone_root")}
@@ -519,12 +580,11 @@ def _plan_docker(j: dict, admins: str | None) -> tuple[list[str], list[str], lis
         problems.append("관리자 GitHub 아이디가 없어요: --admins <아이디,아이디> (GitHub 연결이 있으면 그 계정이 기본값)")
     if "up" not in j.get("done", []):  # once the DB is in the volume, the host one is not the live one anymore
         problems += [f"실행 중: {b}" for b in migrate.busy(core.db())]
+    if not j.get("legacy") and "files" not in j.get("done", []):
+        problems += _overlap_problems(j["mounts"])
     problems += [f"Docker 환경: {c['title']}: {c['detail']} → {c['fix']}"
                  for c in check(j["mounts"] + [src for src, _ in j["agent"]]) if not c["ok"]]
-    warns = [f"{p}가 없어 연결하지 않아요" for p in missing]
-    if not j["home_volume"] and not j.get("legacy"):
-        warns.append(f"연결하는 폴더가 홈({Path.home()})을 담고 있어 에이전트 로그인도 호스트와 같이 써요. 따로 쓰려면 "
-                     "그 폴더 대신 그 아래의 저장소 폴더를 등록하세요")
+    warns = [f"{p}가 없어 연결하지 않아요" for p in missing] + _refused_warning(refused)
     return lines, problems, warns + warnings(j["agent"], str(Path.home()))
 
 
@@ -566,7 +626,7 @@ def _steps_docker(j: dict) -> list:
         os.chmod(core.DB_PATH, 0o444)  # TP-8: from now on only the container writes a tp.db
 
     def own():
-        if j["home_volume"]:  # otherwise the home is the host's (a bind or the old whole folders): nothing to chown
+        if j["home_volume"]:  # otherwise (legacy) the home is the host's old whole folders: nothing to chown
             _own_parents(j["agent"], str(Path.home()))
 
     def stop():
@@ -716,35 +776,46 @@ def _agents(apply: bool):
         raise SystemExit(f"{'Docker' if st.get('to') == 'docker' else '호스트'}로 바꾸던 중이에요 ({state_path()}). "
                          f"먼저 끝내세요: bin/tp mode {st.get('to')} --apply")
     switched = current() == "docker"
+    refused: list[str] = []
+    old = OVERRIDE.read_text() if OVERRIDE.is_file() else ""
     if switched:  # tp mode docker wrote the override: write it again from its state
-        j, home = st, str(Path.home())
+        uid, gid, home = os.getuid(), os.getgid(), str(Path.home())
+        # what tp wrote last: a signed file, or one from before the signature, the same text again from the state
+        ours = not old or _unedited(old) or old == override_yaml(
+            [p for p in st["mounts"] if os.path.exists(p)], uid, gid, home, st.get("gitconfig"),
+            [tuple(m) for m in st.get("agent") or []], bool(st.get("home_volume"))).rsplit(SIG, 1)[0]
+        j = dict(st)
         j.pop("legacy", None)
-        _docker_home(j)
+        refused = _docker_home(j)
         j["mounts"] = _host_mounts(j)
+        overlap = _overlap_problems(j["mounts"])
+        if overlap:
+            raise SystemExit("바꿀 수 없어요 (아무것도 바꾸지 않았어요):\n" + "\n".join(f"  - {p}" for p in overlap))
         agent = [tuple(m) for m in j["agent"]]
-        text = override_yaml([p for p in j["mounts"] if os.path.exists(p)], os.getuid(), os.getgid(), home,
-                             j.get("gitconfig"), agent, j["home_volume"])
+        text = override_yaml([p for p in j["mounts"] if os.path.exists(p)], uid, gid, home, j.get("gitconfig"), agent,
+                             j["home_volume"])
+        if not ours:
+            raise SystemExit(f"{OVERRIDE}을 tp mode docker가 쓴 뒤 고친 것 같아 바꾸지 않았어요. 고친 부분(포트, 환경, "
+                             "마운트 등)을 아래 내용에 옮겨 그 파일을 바꾼 뒤 컨테이너를 다시 만드세요 "
+                             f"(cd {DOCKER_DIR} && docker compose up -d --no-deps tp):\n\n" + text.rsplit(SIG, 1)[0])
     else:
         home = CONTAINER_HOME
-        agent = agent_mounts(home)
+        agent = agent_mounts(home, refused)
         text = agents_yaml(agent) if agent else None
-        old = OVERRIDE.read_text() if OVERRIDE.is_file() else ""
         if old.startswith("# Written by `tp mode docker`"):
             raise SystemExit(f"{OVERRIDE}은 tp mode docker가 쓴 것이에요 (호스트로 돌아온 뒤 남음). 이 설치가 compose만 "
                              f"쓴다면 지우고 다시 실행하세요: rm {OVERRIDE}")
-        if old and not old.startswith(AGENTS_HEAD):
+        if old and not (old.startswith(AGENTS_HEAD) and _unedited(old)):
             if not text:
                 print("에이전트 설정: 호스트에 연결할 것이 없어요")
                 return
-            raise SystemExit(f"{OVERRIDE}을 직접 만든 것 같아 바꾸지 않았어요. services.tp.volumes에 이것을 넣으세요:\n\n"
-                             + "\n".join(text.splitlines()[5:]))
+            raise SystemExit(f"{OVERRIDE}을 직접 만들거나 고친 것 같아 바꾸지 않았어요. services.tp.volumes에 이것을 "
+                             "넣으세요:\n\n" + "\n".join(text.rsplit(SIG, 1)[0].splitlines()[5:]))
     print("호스트의 에이전트 설정 → 컨테이너" + (" (tp mode docker로 바꾼 설치)" if switched else ""))
     for ln in _agent_lines(agent):
         print(ln)
     print(f"파일: {OVERRIDE}" + ("" if text else " (연결할 것이 없어 지워요)" if OVERRIDE.is_file() else " (만들지 않아요)"))
-    if switched and not j["home_volume"]:
-        print(f"주의: 연결하는 폴더가 홈({home})을 담고 있어 에이전트 로그인도 호스트와 같이 써요")
-    warns = warnings(agent, home)
+    warns = _refused_warning(refused) + warnings(agent, home)
     if not switched and os.getuid() != 1000:  # the image's node user; compose-only keeps it
         hidden = [src for src, _ in agent if not os.stat(src).st_mode & 0o004]
         if hidden:
@@ -792,8 +863,7 @@ def _agents(apply: bool):
         p = _dc(*_compose_files(), "up", "-d", "--no-deps", "tp", check=False)
         raise SystemExit(f"\n실패: {e}\n{OVERRIDE.name}를 전으로 되돌렸어요"
                          + ("" if p.returncode == 0 else f". 컨테이너를 다시 시작하세요: {again}")) from None
-    if not switched or j["home_volume"]:  # otherwise the home is the host's own folder: nothing to chown there
-        _own_parents(agent, home, files)
+    _own_parents(agent, home, files)
     print("\n끝났어요. 에이전트 로그인은 컨테이너에서 따로 해요: 대시보드 설정 → 에이전트 → 활성 계정")
 
 
