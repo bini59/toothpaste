@@ -239,18 +239,18 @@ export function MetricChart({
               setHoverState((prev) => (prev?.pinned ? prev : null));
               setHoveredMarker((prev) => (prev?.source === "line" ? null : prev));
             });
-            if (markers?.length) {
-              u.over.addEventListener("pointermove", (event) => {
-                const marker = markerAt(event);
-                u.over.style.cursor = marker ? "pointer" : "";
-                if (marker) {
-                  const pin = latestPins.find((p) => p.marker.id === marker.id);
-                  if (pin) setHoveredMarker({ pin, source: "line" });
-                } else {
-                  setHoveredMarker((prev) => (prev?.source === "line" ? null : prev));
-                }
-              });
-            }
+            u.over.addEventListener("pointermove", (event) => {
+              pointerInside.current = true;
+              if (!markers?.length) return;
+              const marker = markerAt(event);
+              u.over.style.cursor = marker ? "pointer" : "";
+              if (marker) {
+                const pin = latestPins.find((p) => p.marker.id === marker.id);
+                if (pin) setHoveredMarker({ pin, source: "line" });
+              } else {
+                setHoveredMarker((prev) => (prev?.source === "line" ? null : prev));
+              }
+            });
             u.over.addEventListener("click", (event) => {
               const marker = markerAt(event);
               if (marker && onMarkerSelect) {
@@ -455,25 +455,25 @@ export function MetricChart({
             }}
           >
             <p className="font-semibold text-text-main">{activePoint.label}</p>
-            <ul className="mt-1.5 space-y-1">
+            <ul className="mt-1.5 space-y-1.5">
               {series.map((s, i) => (
-                <li key={s.label} className="flex items-baseline justify-between gap-3">
-                  <span className="flex min-w-0 items-center gap-1.5 text-text-muted">
-                    <span aria-hidden="true" className="inline-block size-2 shrink-0 rounded-full"
-                      style={{ backgroundColor: `var(--color-${colors[i]})` }} />
-                    {series.length > 1 && <span className="truncate">{s.label}</span>}
-                  </span>
-                  <span className="shrink-0 text-right">
-                    <strong className="tabular-nums text-text-main">{s.format(activePoint.values[i])}</strong>
-                    {activePoint.notes?.[i] && (
-                      <span className="ml-1 text-text-muted">· {activePoint.notes[i]}</span>
-                    )}
-                  </span>
+                <li key={s.label} className="min-w-0">
+                  <div className={cn("flex items-center", series.length > 1 ? "justify-between gap-3" : "gap-1.5")}>
+                    <span className="flex min-w-0 items-center gap-1.5 text-text-muted">
+                      <span aria-hidden="true" className="inline-block size-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: `var(--color-${colors[i]})` }} />
+                      {series.length > 1 && <span className="truncate">{s.label}</span>}
+                    </span>
+                    <strong className="shrink-0 tabular-nums text-text-main">{s.format(activePoint.values[i])}</strong>
+                  </div>
+                  {activePoint.notes?.[i] && (
+                    <p className="mt-0.5 pl-3.5 text-text-muted [overflow-wrap:anywhere]">{activePoint.notes[i]}</p>
+                  )}
                 </li>
               ))}
             </ul>
             {activePoint.footnote && (
-              <p className="mt-1.5 border-t border-border pt-1 text-text-muted">{activePoint.footnote}</p>
+              <p className="mt-1.5 border-t border-border pt-1 text-text-muted [overflow-wrap:anywhere]">{activePoint.footnote}</p>
             )}
           </div>
         )}
