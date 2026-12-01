@@ -1,8 +1,11 @@
-"""Codex sessions: <CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*-<session>.jsonl (or archived_sessions/)."""
+"""Codex sessions: <CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*-<session>.jsonl (or archived_sessions/).
+Codex 0.171+ compresses finished sessions to rollout-*-<session>.jsonl.zst (TOOTHPASTE-117)."""
 from __future__ import annotations
 
 import os
 import re
+import subprocess
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -18,6 +21,60 @@ def _int(usage, key):
     return n if type(n) is int and n >= 0 else 0
 
 
+try:  # Python 3.14+
+    from compression import zstd as _zstd
+    _ZstdError = _zstd.ZstdError
+except ImportError:
+    _zstd = None
+    _ZstdError = OSError
+
+
+class DecoderUnavailable(OSError):
+    """A .jsonl.zst rollout could not be read because this host cannot run a zstd decoder or the decoder was stopped
+    by a signal (not a broken file)."""
+
+
+class DecoderKilled(DecoderUnavailable):
+    """The zstd decoder ran but was stopped by a signal while reading one rollout. The decoder itself works, so other
+    rollouts are still worth a try (TOOTHPASTE-117)."""
+
+
+# Exit codes of a program that never ran: 126 cannot execute, 127 not found (e.g. the loader misses a library).
+_NOT_RUN = (126, 127)
+
+
+@contextmanager
+def _lines(path):
+    """Byte lines of a rollout. A .zst rollout is read with compression.zstd (Python 3.14+), else streamed through
+    `zstd -dc`. DecoderUnavailable when zstd is missing, cannot run or is killed by a signal; another OSError when
+    zstd exits with an error (the file is broken)."""
+    if path.suffix != ".zst":
+        with path.open("rb") as f:
+            yield f
+    elif _zstd is not None:
+        with _zstd.open(path, "rb") as f:
+            yield f
+    else:
+        try:
+            proc = subprocess.Popen(["zstd", "-dcq", "--", str(path)], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError as e:  # not installed, not executable, missing interpreter
+            raise DecoderUnavailable(f"zstd: {e}") from e
+        try:
+            yield proc.stdout
+            proc.stdout.close()
+            if (code := proc.wait()) in _NOT_RUN or code < 0:
+                # A signal (OOM kill, shutdown, a timeout wrapper) says nothing about the file: read it again later.
+                raise (DecoderKilled if code < 0 else DecoderUnavailable)(f"zstd exited {code}")
+            if code != 0:
+                raise OSError(f"zstd exited {code}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            proc.stdout.close()
+
+
 class CodexReader:
     def locate(self, meta, session, *, subagents=False):
         cwd = meta.get("cwd")
@@ -25,18 +82,21 @@ class CodexReader:
             return None
         home = Path(meta.get("transcript_home") or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         home = Path(cwd) / home
-        pattern = f"rollout-*-{session}.jsonl"
+        patterns = [f"rollout-*-{session}.jsonl{ext}" for ext in ("", ".zst")]
         started = meta.get("started")
+        folders = []
         try:
             if type(started) in (int, float):
                 start = datetime.fromtimestamp(started)
-                for offset in (0, -1, 1):
-                    folder = home / "sessions" / (start + timedelta(days=offset)).strftime("%Y/%m/%d")
-                    if path := next(folder.glob(pattern), None):
+                folders = [(home / "sessions" / (start + timedelta(days=offset)).strftime("%Y/%m/%d"), "")
+                           for offset in (0, -1, 1)]
+            # A resumed session appends to the rollout of the day it began. A .jsonl anywhere in the search wins
+            # over a .jsonl.zst, so a missing decoder or a broken archive never hides a readable rollout.
+            for pattern in patterns:
+                for folder, prefix in [*folders, (home / "sessions", "*/*/*/"), (home / "archived_sessions", "")]:
+                    if path := next(folder.glob(prefix + pattern), None):
                         return path
-            # A resumed session appends to the rollout of the day it began.
-            return (next((home / "sessions").glob(f"*/*/*/{pattern}"), None)
-                    or next((home / "archived_sessions").glob(pattern), None))
+            return None
         except (OSError, ValueError, OverflowError):
             return None
 
@@ -48,8 +108,15 @@ class CodexReader:
         calls = []
         if on_text and path.is_symlink():
             return None
+        held = None
+        if path.suffix == ".zst":
+            # A corrupt or truncated .zst only fails once the stream ends. Hold the callbacks until it decoded fully,
+            # so callers never record a partial total for a session read() calls unreadable.
+            held = []
+            on_call, on_tool, on_text = (fn and (lambda *a, fn=fn: held.append((fn, a)))
+                                         for fn in (on_call, on_tool, on_text))
         try:
-            with path.open("rb") as f:
+            with _lines(path) as f:
                 for line in f:
                     row = _json(line)
                     at = timestamp(row.get("timestamp"))
@@ -102,8 +169,12 @@ class CodexReader:
                                              and block.get("type") == "output_text" and isinstance(block.get("text"), str))
                             if text:
                                 on_text(at, text)
-        except OSError:
+        except DecoderUnavailable:
+            raise  # the caller retries later (metrics_usage.collect); runner's callers treat it as any OSError
+        except (OSError, EOFError, _ZstdError):
             return None
+        for fn, args in held or ():
+            fn(*args)
         return _total(calls) if readable else None
 
 

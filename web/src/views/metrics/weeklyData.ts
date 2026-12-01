@@ -1,8 +1,17 @@
 type Metric = { value: number | null; n: number };
-export type Period = {
+export type CiStats = { mean: number | null; p50: number | null; p75: number | null; p99: number | null; n: number };
+export type CiWorkflow = CiStats & { repo: string; workflow: string; kinds: ("ci" | "cd")[] };
+// GitHub Actions times in minutes. status is "ok", or why the values are empty
+// ("pending" before the first collection, "not_connected" without GitHub, "no_repos" without a repo with a GitHub
+// slug, "api" when every repo failed); failed = repos whose last GitHub call failed while others worked.
+export type CiPeriod = { status: string; message: string | null; failed?: string[]; measures: Record<string, CiStats>; workflows: CiWorkflow[] };
+type Counts = {
+  token_sources: string[]; token_runs: number; linked_runs: number; execution_count: number; work_execution_count: number;
+};
+export type AgentTool = "codex" | "claude";
+export type Period = Counts & {
   start: string; end: string; observed_until: string | null;
-  values: Record<string, Metric>; token_sources: string[]; token_runs: number; linked_runs: number;
-  execution_count: number; work_execution_count: number;
+  values: Record<string, Metric>; tools: Record<AgentTool, Counts>; ci?: CiPeriod;
 };
 export type Marker = { id: number; at: string; label: string; kind: "version" | "manual" };
 export type Report = {
@@ -10,37 +19,140 @@ export type Report = {
   comparison: { before: Period; after: Period; complete: boolean } | null;
 };
 
-type Unit = "percent" | "tokens" | "hours" | "rounds" | "calls" | "count";
-export type Series = { key: string; label: string; unit: Unit; sample: string; color?: number };
-export type Chart = { title: string; series: Series[] };
+type Unit = "percent" | "tokens" | "hours" | "minutes" | "rounds" | "calls" | "count";
+// `metric` is the report key without the tool suffix; `key` is the value to read (`<metric>_<tool>` for one tool).
+// `totalOnly` metrics come from events not tied to a run, so the report has no per-tool values for them.
+// `spread` names an active-time metric reported as `<spread>_mean|p50|p75|p99` (plus `_<tool>` for one tool).
+// `short` is the name for the narrow comparison table, keeping the part that tells similar rows apart.
+export type Series = {
+  key: string; metric?: string; tool?: AgentTool; label: string; short?: string; unit: Unit; sample: string; totalOnly?: boolean;
+  color?: number; spread?: string;
+};
+// stacked: bars whose series add up (실행 + 검증 = 전체 토큰). The comparison view splits them into Codex/Claude lines.
+export type Chart = { title: string; series: Series[]; stacked?: boolean };
 export const production: Series[] = [
   { key: "intervention_free", label: "무개입 프로덕션 도달률", unit: "percent", sample: "티켓" },
-  { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰", unit: "tokens", sample: "티켓" },
+  { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰 (캐시 제외)", short: "티켓당 토큰 (캐시 제외)", unit: "tokens", sample: "티켓" },
+  { key: "work_minutes_ticket_mean", label: "티켓당 실질 작업 시간", unit: "minutes", sample: "티켓", spread: "work_minutes_ticket" },
+  { key: "review_minutes_ticket_mean", label: "티켓당 실질 리뷰 시간", unit: "minutes", sample: "티켓", spread: "review_minutes_ticket" },
+  { key: "work_minutes_run_mean", label: "작업 실행 한 번 시간", unit: "minutes", sample: "작업 실행", spread: "work_minutes_run" },
+  { key: "review_minutes_run_mean", label: "리뷰 한 번 시간", unit: "minutes", sample: "리뷰", spread: "review_minutes_run" },
 ];
+export const cacheRead: Series = {
+  key: "cache_read_per_ticket", label: "프로덕션 티켓당 캐시 읽기 토큰", short: "티켓당 캐시 읽기", unit: "tokens", sample: "티켓",
+};
+export const stats = [["mean", "평균"], ["p50", "p50"], ["p75", "p75"], ["p99", "p99"]] as const;
+function spreadSeries(key: string, sample: string): Series[] {
+  return stats.map(([stat, label]) => ({ key: `${key}_${stat}`, label, unit: "minutes", sample }));
+}
 const targets = ["milestone", "staging", "main", "기타"];
 function durationSeries(key: string): Series[] {
-  return targets.map((label, color) => ({
-    key: `${key}_${color === 3 ? "other" : label}`, label, unit: "hours", sample: "PR", color,
+  return targets.map((label, i) => ({
+    key: `${key}_${i === 3 ? "other" : label}`, label, unit: "hours", sample: "PR",
   }));
 }
+// The cache-excluded ticket tokens split into 실행 (work sessions) and 검증 (AI review), shown after the token charts.
+const tokenSplitCharts: Chart[] = [
+  { title: "실행/검증 토큰", stacked: true, series: [
+    { key: "work_tokens", label: "실행 토큰", unit: "tokens", sample: "티켓", color: 0 },
+    { key: "review_tokens", label: "검증 토큰", unit: "tokens", sample: "티켓", color: 1 },
+  ] },
+  { title: "검증 토큰 비율", series: [{ key: "review_token_share", label: "검증 토큰 비율", unit: "percent", sample: "티켓" }] },
+  { title: "티켓당 실행/검증 토큰", stacked: true, series: [
+    { key: "work_tokens_per_ticket", label: "티켓당 실행 토큰", unit: "tokens", sample: "티켓", color: 0 },
+    { key: "review_tokens_per_ticket", label: "티켓당 검증 토큰", unit: "tokens", sample: "티켓", color: 1 },
+  ] },
+];
 export const charts: Chart[] = [
-  ...production.map((metric) => ({ title: metric.label, series: [metric] })),
+  ...production.flatMap((metric) => [
+    { title: metric.label, series: metric.spread ? spreadSeries(metric.spread, metric.sample) : [metric] },
+    // A separate chart next to the tokens: cache reads are 20~40x the cache-excluded tokens and would flatten that line.
+    ...(metric.key === "tokens_per_ticket" ? [{ title: cacheRead.label, series: [cacheRead] }, ...tokenSplitCharts] : []),
+  ]),
   { title: "첫 AI 리뷰 승인율", series: [{ key: "first_review_approval", label: "첫 AI 리뷰 승인율", unit: "percent", sample: "PR" }] },
   { title: "PR당 평균 수정 라운드", series: [{ key: "rework_rounds", label: "PR당 평균 수정 라운드", unit: "rounds", sample: "PR" }] },
   { title: "PR 생성 → 머지 중앙값", series: durationSeries("pr_to_merge") },
   { title: "머지 → 프로덕션 중앙값", series: durationSeries("merge_to_prod") },
   { title: "에이전트 실행당 도구 호출", series: [{ key: "tools_per_run", label: "에이전트 실행당 도구 호출", unit: "calls", sample: "실행" }] },
   { title: "반복 패턴", series: [
-    { key: "help_calls", label: "도움말 재조회", unit: "count", sample: "실행", color: 0 },
-    { key: "dev_calls", label: "dev 서버 직접 실행·재시작", unit: "count", sample: "실행", color: 1 },
-    { key: "wait_calls", label: "대기 루프", unit: "count", sample: "실행", color: 2 },
+    { key: "help_calls", label: "도움말 재조회", unit: "count", sample: "실행" },
+    { key: "dev_calls", label: "dev 서버 직접 실행·재시작", unit: "count", sample: "실행" },
+    { key: "wait_calls", label: "대기 루프", unit: "count", sample: "실행" },
   ] },
+  { title: "티켓당 CI 시간", series: [{ key: "ci_per_ticket", label: "티켓당 CI 시간", unit: "minutes", sample: "티켓" }] },
+  { title: "티켓당 CI 실행 횟수", series: [{ key: "ci_runs_per_ticket", label: "티켓당 CI 실행 횟수", unit: "rounds", sample: "티켓" }] },
+  { title: "릴리스 PR당 CD 시간", series: [{ key: "cd_per_release", label: "릴리스 PR당 CD 시간", unit: "minutes", sample: "릴리스 PR", totalOnly: true }] },
   { title: "안정성", series: [
-    { key: "errors", label: "고유 오류", unit: "count", sample: "오류 이벤트", color: 0 },
-    { key: "missing_ws_set", label: "ws-set 없이 종료 (확인된 건수)", unit: "count", sample: "", color: 1 },
-    { key: "conflict_rework", label: "충돌 수정 실행", unit: "count", sample: "", color: 2 },
+    { key: "errors", label: "고유 오류", unit: "count", sample: "오류 이벤트", totalOnly: true },
+    { key: "missing_ws_set", label: "ws-set 없이 종료 (확인된 건수)", unit: "count", sample: "" },
+    { key: "conflict_rework", label: "충돌 수정 실행", unit: "count", sample: "", totalOnly: true },
   ] },
 ];
+
+export const views = [
+  { key: "all", label: "전체" }, { key: "codex", label: "Codex" }, { key: "claude", label: "Claude" }, { key: "compare", label: "비교" },
+] as const;
+export type View = (typeof views)[number]["key"];
+const agentTools: { tool: AgentTool; label: string }[] = [{ tool: "codex", label: "Codex" }, { tool: "claude", label: "Claude" }];
+
+function scoped(series: Series, tool: AgentTool, label = series.label): Series {
+  return { ...series, key: `${series.key}_${tool}`, metric: series.key, tool, label };
+}
+
+/** The series to show for one metric: itself, one tool's values, or Codex and Claude side by side.
+ * Metrics without per-tool values keep their total, marked as such, in every view. */
+export function seriesFor(series: Series, view: View): Series[] {
+  if (view === "all") return [series];
+  if (series.totalOnly) return [{ ...series, label: `${series.label} (전체만)` }];
+  if (view !== "compare") return [scoped(series, view)];
+  return agentTools.map(({ tool, label }) => scoped(series, tool, label));
+}
+
+/** Charts for a view. The comparison splits multi-line charts so every chart has one Codex and one Claude line
+ * (or the total alone for a metric without per-tool values). */
+export function chartsFor(view: View): Chart[] {
+  if (view !== "compare") return charts.map((chart) => ({ ...chart, series: chart.series.flatMap((s) => seriesFor(s, view)) }));
+  return charts.flatMap((chart) => chart.series.map((s) => {
+    const series = seriesFor(s, view);
+    // A total-only metric shows one line, whose legend name the chart hides, so its title carries the scope.
+    const name = s.totalOnly ? series[0].label : s.label;
+    return { title: chart.series.length > 1 ? `${chart.title} · ${name}` : s.totalOnly ? `${chart.title} (전체만)` : chart.title, series };
+  }));
+}
+
+/** The overview charts of each production metric: one chart, or in the comparison the Codex · Claude chart of every
+ * statistic of an active-time metric (평균, p50, p75, p99, in that order), which the overview lets the owner switch between. */
+export function overviewChartsFor(view: View): Chart[][] {
+  const all = chartsFor(view);
+  return production.map((base) => all.filter((chart) => chart.title === base.label || chart.title.startsWith(`${base.label} · `)));
+}
+
+/** The p50 · p75 · p99 line under an active-time mean, for the series' tool. */
+export function spreadLine(period: Period, series: Series) {
+  if (!series.spread) return null;
+  const suffix = series.tool ? `_${series.tool}` : "";
+  return stats.slice(1).map(([stat, label]) => `${label} ${display(period.values[`${series.spread}_${stat}${suffix}`].value, series.unit)}`).join(" · ");
+}
+
+/** Rows of the marker comparison table, one per metric; in the comparison view a row holds the Codex and Claude series. */
+export function comparisonRowsFor(view: View) {
+  return charts.flatMap((chart) => chart.series.map((base) => {
+    const line = base.unit === "hours" || base.unit === "minutes";
+    return {
+      key: base.key, series: seriesFor(base, view),
+      label: line ? `${chart.title} · ${base.label}`
+        : base.totalOnly && view !== "all" ? `${base.label} (전체만)` : base.label,
+      /** Shown on its own line next to the name, so a narrow table never cuts it off. */
+      scope: base.totalOnly && view !== "all" ? "전체만" : null,
+      /** A duration line (평균, p50, milestone…) goes under the chart title on its own line, so a narrow table shows it. */
+      name: line ? chart.title : base.label,
+      detail: line ? base.label : null,
+      /** The name in the narrow table column (up to two lines). */
+      short: base.short ?? (line ? chart.title : base.label),
+    };
+  }));
+}
+
 const number = new Intl.NumberFormat("ko", { maximumFractionDigits: 1 });
 const axisNumber = new Intl.NumberFormat("ko", { maximumFractionDigits: 3 });
 export const integer = new Intl.NumberFormat("ko", { maximumFractionDigits: 0 });
@@ -56,30 +168,63 @@ export function display(value: number | null, unit: Unit, axis = false) {
   const format = axis ? axisNumber : number;
   if (unit === "percent") return `${format.format(value * 100)}%`;
   if (unit === "hours") return `${format.format(value)}시간`;
+  if (unit === "minutes") return `${format.format(value)}분`;
   if (unit === "tokens") return (axis ? compact : integer).format(value);
   return format.format(value);
 }
 
-function tokenScope(period: Period) {
-  const { token_sources: sources } = period;
+function tokenScope({ token_sources: sources }: Counts) {
   if (sources.length === 1) return sources[0] === "claude" ? "Claude만" : "Codex만";
   return sources.length ? "Claude · Codex" : "";
 }
 
+/** Sample counts of the period for the series' tool (the whole period without one). */
+export function counts(period: Period, series: Series): Counts {
+  return series.tool ? period.tools[series.tool] : period;
+}
+
+/** 실행/검증 metrics: only tickets whose every linked run has readable usage count, so n can be below the cohort. */
+const splitMetrics = new Set(["work_tokens", "review_tokens", "work_tokens_per_ticket", "review_tokens_per_ticket",
+  "review_token_share"]);
+const cohort = (period: Period, tool?: AgentTool) => period.values[tool ? `intervention_free_${tool}` : "intervention_free"]?.n ?? 0;
+
+/** A 실행/검증 value counted over part of the cohort (tickets without one stage's usage drop out), so it is not the
+ * period's total and needs a visible mark wherever the value is shown. */
+export function partialSplit(period: Period, series: Series) {
+  const value = period.values[series.key];
+  return splitMetrics.has(series.metric ?? series.key) && value?.value != null && value.n < cohort(period, series.tool);
+}
+
 export function sample(period: Period, series: Series) {
-  const n = period.values[series.key].n;
-  if (series.key === "tokens_per_ticket") {
-    return `티켓 ${n}/${period.values.intervention_free.n}개${tokenScope(period) ? ` · ${tokenScope(period)}` : ""}`;
+  const n = period.values[series.key]?.n ?? 0;
+  const metric = series.metric ?? series.key;
+  const scope = counts(period, series);
+  if (series.unit === "tokens" || splitMetrics.has(metric)) {
+    const tickets = cohort(period, series.tool);
+    // A split sum or ratio over part of the tickets is not the week's total (단계별 기록이 없는 티켓은 빠짐).
+    const partial = partialSplit(period, series) ? " · 부분 집계" : "";
+    return `티켓 ${n}/${tickets}개${partial}${tokenScope(scope) ? ` · ${tokenScope(scope)}` : ""}`;
   }
-  if (series.key === "missing_ws_set" && period.observed_until) {
-    return `ws-set 직접 추적 ${integer.format(n)}/${integer.format(period.work_execution_count)}개`;
+  if (metric === "missing_ws_set" && period.observed_until) {
+    return `ws-set 직접 추적 ${integer.format(n)}/${integer.format(scope.work_execution_count)}개`;
   }
-  if (series.sample === "실행") return `실행 ${integer.format(n)}/${integer.format(period.execution_count)}개`;
+  if (series.sample === "실행") return `실행 ${integer.format(n)}/${integer.format(scope.execution_count)}개`;
   if (!series.sample && period.observed_until) {
     const observed = (Date.parse(period.observed_until) - Date.parse(period.start)) / 86_400_000;
     return `관측 ${observed < 0.1 ? "0.1일 미만" : `${number.format(observed)}일`}`;
   }
   return series.sample ? `${series.sample} ${integer.format(n)}개` : "";
+}
+
+/** "실행 70% · 검증 30%" for one period (one tool's tickets with `tool`), or "" without readable tokens. */
+export function tokenSplit(period: Period, tool?: AgentTool) {
+  const suffix = tool ? `_${tool}` : "";
+  const work = period.values[`work_tokens${suffix}`], review = period.values[`review_tokens${suffix}`];
+  const total = (work?.value ?? 0) + (review?.value ?? 0);
+  if (!total) return "";
+  const tickets = cohort(period, tool);
+  const partial = work.n < tickets ? ` · 티켓 ${work.n}/${tickets}개 기준` : "";
+  return `실행 ${display(work.value! / total, "percent")} · 검증 ${display(review.value! / total, "percent")}${partial}`;
 }
 
 export const dateRange = (start: string, end: string) => `${start.slice(0, 10)} ~ ${end.slice(0, 10)} UTC`;
