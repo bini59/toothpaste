@@ -14,7 +14,7 @@ TOKENS='(^|[^A-Za-z0-9])(gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[bp
 
 # Allowed hits, one ERE per line, matched against "path:line:text"
 ALLOW='^LICENSE:[0-9]+:Copyright \(c\) [0-9]+ kevin-lim59$
-^ticket_pilot/mode\.py:[0-9]+: .*re\.search\(r"localhost\|127\\\.0\\\.0\\\.1\|/Users/\|/opt/homebrew\|/Applications/", ln\)
+^ticket_pilot/mode\.py:[0-9]+:HOST_VALUE_RE = r"localhost\|127\\\.0\\\.0\\\.1\|/Users/\|/opt/homebrew\|/Applications/"$
 ^ticket_pilot/migrate\.py:[0-9]+:LABELS = .*com\.bini59\.ticket-pilot\.
 ^launchd/install\.sh:[0-9]+:.*com\.bini59\.ticket-pilot\.
 ^tests/test_owner_name\.py:[0-9]+:.*com\.bini59\.ticket-pilot\.

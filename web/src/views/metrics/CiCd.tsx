@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Select } from "../../components/Select";
-import { Card } from "../../ui";
+import { Button, Card } from "../../ui";
 import { MetricChart } from "./MetricChart";
 import { MetricsStatus } from "./MetricsTable";
 import { dateRange, day, display, integer, isPartial, type CiPeriod, type CiStats, type Period, type Report, type View } from "./weeklyData";
@@ -39,7 +39,7 @@ function statusText(ci: CiPeriod | undefined) {
   return `GitHub Actions 실행을 가져오지 못해 CI / CD 시간을 비워 뒀어요.${ci.message ? ` ${ci.message}` : ""}`;
 }
 
-export function CiCd({ report, view }: { report: Report; view: View }) {
+export function CiCd({ report, weeks, view }: { report: Report; weeks: Period[]; view: View }) {
   const ci = report.period.ci;
   const [chosen, setChosen] = useState("ci_per_ticket");
   const rows = useMemo<Row[]>(() => {
@@ -103,8 +103,8 @@ export function CiCd({ report, view }: { report: Report; view: View }) {
         onChange={(e) => setChosen(e.target.value)}>
         {rows.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
       </Select>
-      <div className="flex min-h-[218px] min-w-0 flex-1 flex-col">
-        <CiChart key={row.id} row={row} weeks={report.weeks} />
+      <div className="flex min-h-[260px] min-w-0 flex-1 flex-col">
+        <CiChart key={row.id} row={row} weeks={weeks} />
       </div>
     </>
   );
@@ -115,18 +115,31 @@ function show(value: number | null, count: boolean) {
 }
 
 function CiChart({ row, weeks }: { row: Row; weeks: Period[] }) {
+  const [statIndex, setStatIndex] = useState(0);
+  const stat = stats[statIndex];
   const points = useMemo(() => weeks.map((week) => {
     const value = row.pick(week.ci);
     return {
       at: (Date.parse(week.start) + Date.parse(week.observed_until ?? week.end)) / 2,
       tick: day(week.start),
       label: `${dateRange(week.start, week.end)}${isPartial(week) ? " · 관측 중" : ""}`,
-      values: stats.map((s) => value?.[s.key] ?? null),
-      notes: stats.map(() => `${row.sample} ${integer.format(value?.n ?? 0)}개`),
+      values: [value?.[stat.key] ?? null],
+      notes: [`${row.sample} ${integer.format(value?.n ?? 0)}개`],
+      footnote: stats.map((s) => `${s.label} ${show(value?.[s.key] ?? null, row.count)}`).join(" · "),
     };
-  }), [weeks, row]);
-  const series = useMemo(() => stats.map((s) => ({ label: s.label, format: (v: number | null) => show(v, row.count) })), [row]);
-  return <MetricChart title={row.label} start={Date.parse(weeks[0].start)} end={Date.parse(weeks[weeks.length - 1].end)}
+  }), [weeks, row, stat]);
+  const series = useMemo(() => [{ label: stat.label, format: (v: number | null) => show(v, row.count) }], [row, stat]);
+  const headerAction = (
+    <div className="flex shrink-0 flex-wrap gap-1" role="group" aria-label={`${row.label} 통계`}>
+      {stats.map((s, i) => (
+        <Button key={s.key} size="sm" variant={statIndex === i ? "primary" : "secondary"} className="h-7 px-2"
+          aria-pressed={statIndex === i} onClick={() => setStatIndex(i)}>{s.label}</Button>
+      ))}
+    </div>
+  );
+  if (!weeks.length) return null;
+  return <MetricChart title={`${row.label} · ${stat.label}`} headerAction={headerAction}
+    start={Date.parse(weeks[0].start)} end={Date.parse(weeks[weeks.length - 1].end)}
     points={points} series={series} axis={(v) => display(v, row.count ? "rounds" : "minutes", true)}
     periodLabel="주간 값" />;
 }
