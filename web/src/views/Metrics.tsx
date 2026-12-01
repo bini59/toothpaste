@@ -1,15 +1,16 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { getJson, postJson } from "../api";
 import { Select } from "../components/Select";
-import { Button, Card, Input, cn } from "../ui";
+import { Badge, Button, Card, Input, cn } from "../ui";
 import { ChatCompactions } from "./ChatCompactions";
 import { CiCd } from "./metrics/CiCd";
 import { MetricChart } from "./metrics/MetricChart";
 import { MetricsDialog, MetricsStatus, MetricsTable } from "./metrics/MetricsTable";
 import { Method } from "./metrics/Method";
-import { cacheRead, chartsFor, comparisonRowsFor, counts, dateRange, day, display, integer, isPartial, markerDate,
-  overviewChartsFor, partialSplit, production, sample, seriesFor, spreadLine, stats, tokenSplit, views, type Chart, type Marker, type Period,
-  type Report, type Series, type View,
+import { cacheRead, chartsFor, comparisonRowsFor, counts, dateRange, day, defaultWeekRange, display, integer, isPartial, markerDate,
+  overviewCards, overviewChartsFor, overviewSeriesFor, partialSplit, production, sample, selectSpreadStat, seriesFor, sliceWeeks,
+  spreadLine, spreadSummary, stats, tokenSplit, views, weekDelta, weekRanges, type Chart, type Marker, type OverviewScope, type Period,
+  type Report, type Series, type View, type WeekDelta, type WeekRange,
 } from "./metrics/weeklyData";
 
 const sections = [
@@ -48,13 +49,22 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
   const [report, setReport] = useState<Report | null>(null);
   const [reportError, setReportError] = useState("");
   const [reload, setReload] = useState(0);
-  const [overviewIndex, setOverviewIndex] = useState(0);
-  // The statistic shown in each active-time overview chart of the comparison (index into its choices, 0 = 평균).
+  const [mobileCard, setMobileCard] = useState("all");
+  const [overviewScopes, setOverviewScopes] = useState<Record<string, OverviewScope>>({});
+  // The statistic shown in each active-time overview chart (index into `stats`, 0 = 평균).
   const [overviewStats, setOverviewStats] = useState<Record<string, number>>({});
+  const [weeklyStat, setWeeklyStat] = useState(0);
   const [chartIndex, setChartIndex] = useState(0);
   const [view, setView] = useState<View>("all");
+  const [selectedRange, setSelectedRange] = useState<WeekRange | null>(null);
+  const weekRange = selectedRange ?? (report ? defaultWeekRange(report.weeks) : 12);
+  const visibleWeeks = useMemo(() => (report ? sliceWeeks(report.weeks, weekRange) : []), [report, weekRange]);
   const charts = useMemo(() => chartsFor(view), [view]);
   const chart = charts[Math.min(chartIndex, charts.length - 1)];
+  const activeWeeklyChart = useMemo(
+    () => (chart.spread && chart.series.length > 1 ? selectSpreadStat(chart, weeklyStat) : chart),
+    [chart, weeklyStat],
+  );
   const overviewCharts = useMemo(() => overviewChartsFor(view), [view]);
   const [selected, setSelected] = useState<number | null>(null);
   const [days, setDays] = useState("14");
@@ -87,10 +97,16 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
   }, [section, query, request, activeResult]);
 
   function changeView(next: View) {
-    // Keep the same metric open in the weekly select when the comparison splits or joins charts.
-    const metric = chart.series[0].metric ?? chart.series[0].key;
+    // Keep the same metric (and active-time statistic) open in the weekly select when the comparison splits or joins charts.
+    const metric = activeWeeklyChart.series[0].metric ?? activeWeeklyChart.series[0].key;
     const nextCharts = chartsFor(next);
-    setChartIndex(Math.max(0, nextCharts.findIndex((c) => c.series.some((s) => (s.metric ?? s.key) === metric))));
+    const nextIndex = Math.max(0, nextCharts.findIndex((c) => c.series.some((s) => (s.metric ?? s.key) === metric)));
+    const nextChart = nextCharts[nextIndex];
+    if (nextChart.spread && nextChart.series.length > 1) {
+      const statMatch = nextChart.series.findIndex((s) => (s.metric ?? s.key) === metric);
+      if (statMatch >= 0) setWeeklyStat(statMatch);
+    }
+    setChartIndex(nextIndex);
     setView(next);
   }
 
@@ -137,64 +153,110 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
 
   return (
     <>
-      <div role="group" aria-label="에이전트 도구" className="flex shrink-0 flex-wrap gap-1">
-        {views.map(({ key, label }) => (
-          <Button key={key} size="sm" variant={view === key ? "primary" : "secondary"} aria-pressed={view === key}
-            onClick={() => changeView(key)}>{label}</Button>
-        ))}
-      </div>
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
-        <p className="text-xs font-medium text-text-muted sm:text-sm">
-          {section === "comparison" ? "시점 전후 비교 · UTC" : "최근 12주 · UTC 월요일 시작"}
-        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <div role="group" aria-label="에이전트 도구" className="flex flex-wrap gap-1">
+            {views.map(({ key, label }) => (
+              <Button key={key} size="sm" variant={view === key ? "primary" : "secondary"} aria-pressed={view === key}
+                onClick={() => changeView(key)}>{label}</Button>
+            ))}
+          </div>
+          {section !== "comparison" && (
+            <div role="group" aria-label="조회 기간" className="flex flex-wrap gap-1">
+              {weekRanges.map((range) => (
+                <Button key={range} size="sm" variant={weekRange === range ? "primary" : "secondary"} aria-pressed={weekRange === range}
+                  onClick={() => setSelectedRange(range)}>{range}주</Button>
+              ))}
+            </div>
+          )}
+        </div>
         <div className="flex flex-wrap gap-1.5">
-          {section === "overview" && !!report?.markers.length && comparisonAction}
           <Button size="sm" variant="secondary" onClick={() => setDialog("method")}>계산 방법</Button>
           <Button size="sm" variant="secondary" onClick={refresh}>새로고침</Button>
           <Button size="sm" onClick={() => { setMarkError(""); setDialog("mark"); }}>시점 기록</Button>
         </div>
+      </div>
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+        <p className="text-xs font-medium text-text-muted sm:text-sm">
+          {section === "comparison"
+            ? "시점 전후 비교 · UTC"
+            : report
+              ? weekRange === 12
+                ? `최근 12주 (월요일 시작) · ${dateRange(report.period.start, report.period.end)}`
+                : `최근 ${weekRange}주 차트 · 요약 12주 · ${dateRange(report.period.start, report.period.end)}`
+              : weekRange === 12
+                ? "최근 12주 · UTC 월요일 시작"
+                : `최근 ${weekRange}주 차트 · 요약 12주 · UTC 월요일 시작`}
+        </p>
+        {section === "overview" && report && (
+          <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto sm:max-w-md sm:flex-1 sm:justify-end">
+            <MarkerSelect markers={report.markers} selected={selected} onChange={chooseMarker} />
+            {comparisonAction}
+          </div>
+        )}
         {section === "overview" && markerDetails}
       </div>
       {reportError && <MetricsStatus error text={`지표를 불러오지 못했어요. ${reportError}`} />}
       {!report && !reportError && <MetricsStatus text="지표를 불러오는 중…" />}
       {report && section === "overview" && (
         <>
-          <Select size="sm" className="w-full shrink-0 sm:hidden" aria-label="개요 핵심 지표" value={overviewIndex}
-            onChange={(e) => setOverviewIndex(Number(e.target.value))}>
-            {production.map((s, i) => <option key={s.key} value={i}>{s.label}</option>)}
-          </Select>
-          <div className="grid shrink-0 gap-3 sm:grid-cols-2">
-            {production.map((base, i) => (
-              <Card key={base.key} className={cn("min-w-0 p-3 sm:block sm:p-4", overviewIndex !== i && "hidden")}>
-                <h2 className="text-sm font-semibold text-text-muted">{base.label}{base.spread && " · 평균"}</h2>
-                <div className="flex flex-wrap gap-x-6">
-                  {seriesFor(base, view).map((s) => <OverviewValue key={s.key} period={report.period} series={s} named={view === "compare"} />)}
-                </div>
-                <p className="mt-1 text-xs text-text-muted">{dateRange(report.period.start, report.period.end)}</p>
-              </Card>
-            ))}
-          </div>
           {(!report.initialized || report.pending > 0) && <p className="shrink-0 text-xs text-text-muted">
             {report.initialized ? `실행 중 또는 집계 대기 ${integer.format(report.pending)}개` : "첫 tick에서 이전 실행의 사용량 집계를 시작해요."}
           </p>}
-          {/* Rows grow to their content (title, plot, week select, multi-line legend) so a legend never spills over. */}
-          <div className="grid min-h-[218px] min-w-0 flex-1 auto-rows-[minmax(min-content,1fr)] gap-3 sm:grid-cols-2">
-            {overviewCharts.map((choices, i) => {
-              const metric = production[i].key;
-              const stat = Math.min(overviewStats[metric] ?? 0, choices.length - 1);
-              const chart = choices[stat];
+          <div role="group" aria-label="개요 핵심 지표" className="flex shrink-0 flex-wrap gap-1 md:hidden">
+            <Button size="sm" variant={mobileCard === "all" ? "primary" : "secondary"} aria-pressed={mobileCard === "all"}
+              onClick={() => setMobileCard("all")}>전체</Button>
+            {overviewCards.map((card) => (
+              <Button key={card.id} size="sm" variant={mobileCard === card.id ? "primary" : "secondary"}
+                aria-pressed={mobileCard === card.id} onClick={() => setMobileCard(card.id)}>{card.shortLabel}</Button>
+            ))}
+          </div>
+          <div className="grid min-w-0 gap-3 md:grid-cols-2">
+            {overviewCards.map((card) => {
+              const scope = overviewScopes[card.id] ?? "ticket";
+              const activeSeries = overviewSeriesFor(card, scope);
+              const list = seriesFor(activeSeries, view);
+              const singleDelta = list.length === 1 ? weekDelta(report.weeks, list[0]) : null;
+              const choices = overviewCharts[production.indexOf(activeSeries)];
+              const stat = Math.min(overviewStats[card.id] ?? 0, choices.length - 1);
+              const activeChart = choices[stat];
+              const hiddenOnMobile = mobileCard !== "all" && mobileCard !== card.id;
               return (
-                <div key={`${view}:${metric}`} className={cn("min-h-[218px] min-w-0 flex-col gap-2 sm:flex", overviewIndex === i ? "flex" : "hidden")}>
-                  {choices.length > 1 && (
-                    <div className="flex shrink-0 flex-wrap gap-1" role="group" aria-label={`${production[i].label} 통계`}>
-                      {stats.map(([key, label], j) => (
-                        <Button key={key} size="sm" variant={stat === j ? "primary" : "secondary"} aria-pressed={stat === j}
-                          onClick={() => setOverviewStats((prev) => ({ ...prev, [metric]: j }))}>{label}</Button>
+                <Card key={card.id} className={cn("min-w-0 flex-col gap-3 p-3 sm:p-4", hiddenOnMobile ? "hidden md:flex" : "flex")}>
+                  <div className="shrink-0">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <h2 className="text-sm font-bold text-text-main">
+                          {card.label}
+                          {activeSeries.spread && <span className="font-normal text-text-muted"> · 평균</span>}
+                        </h2>
+                        {singleDelta && <DeltaBadge delta={singleDelta} />}
+                      </div>
+                      {card.runSeries && (
+                        <div role="group" aria-label={`${card.label} 단위`} className="flex shrink-0 gap-1">
+                          <Button size="sm" variant={scope === "ticket" ? "primary" : "secondary"} aria-pressed={scope === "ticket"}
+                            onClick={() => setOverviewScopes((prev) => ({ ...prev, [card.id]: "ticket" }))}>티켓당</Button>
+                          <Button size="sm" variant={scope === "run" ? "primary" : "secondary"} aria-pressed={scope === "run"}
+                            onClick={() => setOverviewScopes((prev) => ({ ...prev, [card.id]: "run" }))}>실행 1회당</Button>
+                        </div>
+                      )}
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-x-6 gap-y-2">
+                      {list.map((s) => (
+                        <OverviewValue key={s.key} period={report.period} series={s} named={view === "compare"}
+                          delta={list.length > 1 ? weekDelta(report.weeks, s) : null} />
                       ))}
                     </div>
-                  )}
-                  <WeeklyChart key={chart.title} chart={chart} report={report} selected={selected} onMarkerSelect={chooseMarker} />
-                </div>
+                  </div>
+                  <div className="flex min-w-0 flex-1 flex-col gap-2 border-t border-border pt-3">
+                    {choices.length > 1 && (
+                      <StatSegment value={stat} label={`${activeSeries.label} 통계`}
+                        onChange={(next) => setOverviewStats((prev) => ({ ...prev, [card.id]: next }))} />
+                    )}
+                    <WeeklyChart key={`${view}:${activeChart.title}`} chart={activeChart} weeks={visibleWeeks}
+                      markers={report.markers} selected={selected} onMarkerSelect={chooseMarker} syncKey="metrics-overview" embedded />
+                  </div>
+                </Card>
               );
             })}
           </div>
@@ -205,7 +267,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             <Select aria-label="주간 추이 지표" size="sm" className="w-full sm:max-w-64" value={charts.indexOf(chart)}
               onChange={(e) => setChartIndex(Number(e.target.value))}>
-              {charts.map((chart, i) => <option key={chart.title} value={i}>{chart.title}</option>)}
+              {charts.map((item, i) => <option key={item.title} value={i}>{item.title}</option>)}
             </Select>
             <div className="flex min-w-0 flex-1 gap-2">
               <MarkerSelect markers={report.markers} selected={selected} onChange={chooseMarker} />
@@ -216,12 +278,16 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           {chart.series.some((s) => (s.metric ?? s.key) === "missing_ws_set") && (
             <p className="shrink-0 text-xs text-text-muted">과거 실행은 종료·시간 초과 이벤트가 남은 누락만 확인할 수 있어요.</p>
           )}
-          <div className="flex min-h-[218px] min-w-0 flex-1 flex-col">
-            <WeeklyChart key={`${view}:${chart.title}`} chart={chart} report={report} selected={selected} onMarkerSelect={chooseMarker} />
+          <div className="flex min-h-[260px] min-w-0 flex-1 flex-col">
+            <WeeklyChart key={`${view}:${activeWeeklyChart.title}`} chart={activeWeeklyChart} weeks={visibleWeeks} markers={report.markers}
+              headerAction={chart.spread && chart.series.length > 1
+                ? <StatSegment value={weeklyStat} onChange={setWeeklyStat} label={`${chart.title} 통계`} />
+                : undefined}
+              selected={selected} onMarkerSelect={chooseMarker} />
           </div>
         </>
       )}
-      {report && section === "ci-cd" && <CiCd report={report} view={view} />}
+      {report && section === "ci-cd" && <CiCd report={report} weeks={visibleWeeks} view={view} />}
       {report && section === "comparison" && (
         <>
           <form className="flex shrink-0 flex-wrap items-end gap-x-2 gap-y-1" onSubmit={(event) => {
@@ -272,20 +338,39 @@ function MarkerSelect({ markers, selected, onChange, id }: {
 }) {
   return (
     <Select id={id} aria-label={id ? undefined : "버전 또는 수동 시점"} size={id ? "md" : "sm"}
-      className={cn("w-full min-w-0", id && "mt-1")} value={selected ?? ""}
+      className={cn("w-full min-w-0", id && "mt-1")} value={selected ?? ""} disabled={!markers.length}
       onChange={(e) => onChange(e.target.value ? Number(e.target.value) : null)}>
-      <option value="">비교할 시점 선택</option>
+      <option value="">{markers.length ? "비교할 시점 선택" : "기록된 시점 없음"}</option>
       {markers.map((m) => <option key={m.id} value={m.id}>{markerLabel(m)}</option>)}
     </Select>
   );
 }
 
-function WeeklyChart({ chart, report, selected, onMarkerSelect }: {
-  chart: Chart; report: Report; selected: number | null; onMarkerSelect: (id: number) => void;
+function DeltaBadge({ delta }: { delta: WeekDelta }) {
+  return (
+    <Badge status={delta.tone} className="shrink-0 tabular-nums" title={delta.title} aria-label={delta.ariaLabel}>
+      {delta.text}
+    </Badge>
+  );
+}
+
+function StatSegment({ value, onChange, label }: { value: number; onChange: (next: number) => void; label: string }) {
+  return (
+    <div className="flex shrink-0 flex-wrap gap-1" role="group" aria-label={label}>
+      {stats.map(([key, statLabel], i) => (
+        <Button key={key} size="sm" variant={value === i ? "primary" : "secondary"} className="h-7 px-2"
+          aria-pressed={value === i} onClick={() => onChange(i)}>{statLabel}</Button>
+      ))}
+    </div>
+  );
+}
+
+function WeeklyChart({ chart, weeks, markers, headerAction, selected, onMarkerSelect, syncKey, embedded = false }: {
+  chart: Chart; weeks: Period[]; markers: Marker[]; headerAction?: ReactNode; selected: number | null;
+  onMarkerSelect: (id: number) => void; syncKey?: string; embedded?: boolean;
 }) {
-  const { weeks, markers } = report;
-  const start = Date.parse(weeks[0].start);
-  const end = Date.parse(weeks[weeks.length - 1].end);
+  const start = weeks.length ? Date.parse(weeks[0].start) : 0;
+  const end = weeks.length ? Date.parse(weeks[weeks.length - 1].end) : 0;
   const unit = chart.series[0].unit;
   const points = useMemo(() => weeks.map((week) => ({
     at: (Date.parse(week.start) + Date.parse(week.observed_until ?? week.end)) / 2,
@@ -299,7 +384,9 @@ function WeeklyChart({ chart, report, selected, onMarkerSelect }: {
       const total = values.reduce((sum, v) => sum + v, 0);
       return total ? display(values[i] / total, "percent") : "";
     }),
-    footnote: chart.stacked ? sample(week, chart.series[0]) : undefined,
+    footnote: chart.stacked ? sample(week, chart.series[0])
+      : chart.spread && chart.series.length === 1 ? spreadSummary(week, chart.spread, chart.series[0].tool)
+        : undefined,
   })), [weeks, chart]);
   const markerLines = useMemo(() => markers.map((m) => ({
     id: m.id, at: Date.parse(m.at), label: m.label, date: day(m.at), details: markerLabel(m),
@@ -308,16 +395,22 @@ function WeeklyChart({ chart, report, selected, onMarkerSelect }: {
     label: s.label, format: (value: number | null) => display(value, s.unit) + (s.unit === "tokens" && value !== null ? " 토큰" : ""),
   })), [chart]);
   const axis = useMemo(() => (value: number) => display(value, unit, true), [unit]);
-  return <MetricChart title={chart.title} start={start} end={end} points={points} series={series}
+  if (!weeks.length) return null;
+  return <MetricChart title={chart.title} headerAction={headerAction} start={start} end={end} points={points} series={series}
     axis={axis} percent={unit === "percent"} integerTicks={unit === "count"} stacked={chart.stacked} markers={markerLines}
-    selectedMarker={selected} onMarkerSelect={onMarkerSelect} periodLabel="주간 값" />;
+    selectedMarker={selected} onMarkerSelect={onMarkerSelect} periodLabel="주간 값" syncKey={syncKey} embedded={embedded} />;
 }
 
-function OverviewValue({ period, series, named }: { period: Period; series: Series; named: boolean }) {
+function OverviewValue({ period, series, named, delta }: { period: Period; series: Series; named: boolean; delta?: WeekDelta | null }) {
   const scope = counts(period, series);
   return (
     <div className="mt-1 min-w-0">
-      {named && <p className="text-xs font-semibold text-text-main">{series.label}</p>}
+      {named && (
+        <div className="flex items-center gap-1.5">
+          <p className="text-xs font-semibold text-text-main">{series.label}</p>
+          {delta && <DeltaBadge delta={delta} />}
+        </div>
+      )}
       <p className="text-2xl font-bold tabular-nums text-text-main">{display(period.values[series.key].value, series.unit)}
         {series.unit === "tokens" && <span className="ml-1 text-xs font-medium text-text-muted">토큰</span>}
       </p>

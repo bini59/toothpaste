@@ -1,0 +1,60 @@
+// Stacked bars draw the running totals, the topmost first, so each lower bar covers the one above it.
+export function stackedValues(values: (number | null)[], upTo: number): number | null {
+  const part = values.slice(0, upTo + 1);
+  return part.every((v) => v === null) ? null : part.reduce<number>((sum, v) => sum + (v ?? 0), 0);
+}
+
+/** Converts a 6-digit CSS token hex value to an rgba() string for translucent canvas gradients. */
+export function withAlpha(hex: string, alpha: number): string {
+  const match = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex.trim());
+  if (!match) return hex;
+  const r = parseInt(match[1], 16);
+  const g = parseInt(match[2], 16);
+  const b = parseInt(match[3], 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+/** Positions a floating tooltip to the right of the cursor, flipping left near the right edge and clamping inside. */
+export function clampTooltipLeft(anchorX: number, containerWidth: number, tooltipWidth: number, gap = 12): number {
+  const margin = 8;
+  const maxLeft = Math.max(margin, containerWidth - tooltipWidth - margin);
+  const rightSide = anchorX + gap;
+  if (rightSide + tooltipWidth + margin <= containerWidth) return Math.max(margin, rightSide);
+  const leftSide = anchorX - gap - tooltipWidth;
+  if (leftSide >= margin) return Math.min(maxLeft, leftSide);
+  return Math.max(margin, Math.min(anchorX - tooltipWidth / 2, maxLeft));
+}
+
+/** Computes the next data-point index for keyboard navigation on a chart. */
+export function stepPointIndex(current: number | null, length: number, key: string): number | null {
+  if (length <= 0) return null;
+  if (key === "ArrowLeft") return current === null ? length - 1 : Math.max(0, current - 1);
+  if (key === "ArrowRight") return current === null ? 0 : Math.min(length - 1, current + 1);
+  if (key === "Home") return 0;
+  if (key === "End") return length - 1;
+  return null;
+}
+
+/** Returns the closest marker within maxDistance CSS pixels of pointerX. */
+export function nearestMarker<T extends { at: number }>(
+  markers: readonly T[],
+  pointerX: number,
+  toPos: (at: number) => number,
+  maxDistance = 8,
+): T | undefined {
+  let nearest: T | undefined;
+  let distance = maxDistance;
+  for (const marker of markers) {
+    const gap = Math.abs(pointerX - toPos(marker.at));
+    if (gap < distance) {
+      nearest = marker;
+      distance = gap;
+    }
+  }
+  return nearest;
+}
+
+/** Clean tick splits for 0..1 percentage charts based on available plot height. */
+export function percentSplits(plotHeight: number): number[] {
+  return plotHeight >= 140 ? [0, 0.25, 0.5, 0.75, 1] : [0, 0.5, 1];
+}

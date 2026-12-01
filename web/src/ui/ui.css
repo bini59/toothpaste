@@ -45,7 +45,7 @@
     @apply rounded-lg border border-border bg-surface px-3 text-text-main outline-none transition-colors hover:border-grey-300 focus:border-primary focus:ring-2 focus:ring-primary-200;
   }
   .ui-select {
-    @apply cursor-pointer;
+    @apply cursor-pointer disabled:cursor-not-allowed disabled:bg-grey-50 disabled:text-text-muted;
   }
   .ui-select-md {
     @apply h-10 text-sm;
@@ -56,4 +56,9 @@
   .ui-input {
     @apply h-10 w-full text-sm placeholder:font-medium placeholder:text-text-muted disabled:cursor-not-allowed disabled:bg-grey-50 disabled:text-text-muted;
   }
+}
+
+/* Unlayered so higher specificity beats dynamically imported uPlot.min.css and follows the active theme token. */
+.metric-chart-plot .u-hz .u-cursor-x {
+  border-right: 1px dashed var(--color-grey-400);
 }
