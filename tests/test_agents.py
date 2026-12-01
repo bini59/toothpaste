@@ -2,8 +2,11 @@
 import json
 import os
 import re
+import shutil
 import sqlite3
+import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime
@@ -11,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from ticket_pilot import agents, chat, chat_usage, core, runner
+from ticket_pilot.agents import codex
 
 SID = "01a2261a-cd0a-7090-a464-6ac7d72333aa"
 OTHER = "01a22acf-8923-7d83-99f5-8adf0a5de93e"
@@ -55,6 +59,30 @@ def codex_rows():
         say("2026-11-26T09:00:05Z", "later answer"),
         tokens("2026-11-26T09:00:06Z", 9000, 1900, 900),
     ]
+
+
+def zstd_frame(data: bytes) -> bytes:
+    """A valid zstd frame made of raw (stored) blocks: real decoders read it, no compressor needed."""
+    out = bytearray(b"\x28\xb5\x2f\xfd\xa0" + struct.pack("<I", len(data)))  # single segment, 4-byte size
+    chunks = [data[i:i + (1 << 17)] for i in range(0, len(data), 1 << 17)] or [b""]
+    for n, chunk in enumerate(chunks):
+        out += (len(chunk) << 3 | (n == len(chunks) - 1)).to_bytes(3, "little") + chunk
+    return bytes(out)
+
+
+# Stands in for `zstd -dcq [-- <path>]` on machines without it: decodes zstd_frame() output only.
+FAKE_ZSTD = """import struct, sys
+assert sys.argv[1] == "-dcq" and sys.argv[2:3] in ([], ["--"]), sys.argv
+raw = open(sys.argv[3], "rb").read() if sys.argv[2:] else sys.stdin.buffer.read()
+if raw[:5] != b"\\x28\\xb5\\x2f\\xfd\\xa0":
+    sys.exit("zstd: unknown header")
+pos, last = 9, 0
+while not last:
+    head = int.from_bytes(raw[pos:pos + 3], "little")
+    last, size = head & 1, head >> 3
+    sys.stdout.buffer.write(raw[pos + 3:pos + 3 + size])
+    pos += 3 + size
+"""
 
 
 class AgentReaderTest(unittest.TestCase):
@@ -114,6 +142,255 @@ class AgentReaderTest(unittest.TestCase):
         self.assertEqual(tools, [("c1", "exec_command", {"cmd": "ls"})])
         self.assertEqual(texts, ["resumed answer"])  # the commentary-phase progress note is not an answer
         self.assertIsNone(reader.read(self.root / "missing.jsonl", self.start, self.end))
+
+    def _zst(self, folder=None):
+        folder = folder or self.rollout.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{self.rollout.name}.zst"
+        path.write_bytes(zstd_frame("".join(json.dumps(row) + "\n" for row in codex_rows()).encode()))
+        return path
+
+    def _fake_zstd(self, script=FAKE_ZSTD):
+        bindir = self.root / "bin"
+        bindir.mkdir(exist_ok=True)
+        (bindir / "zstd.py").write_text(script, encoding="utf-8")
+        exe = bindir / "zstd"
+        exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{bindir / "zstd.py"}" "$@"\n', encoding="utf-8")
+        exe.chmod(0o755)
+        return str(bindir)
+
+    def test_codex_locates_compressed_rollouts_and_prefers_plain(self):
+        reader = agents.reader("codex")
+        meta = {"cwd": str(self.cwd), "started": self.start, "transcript_home": str(self.codex_home)}
+        zst = self._zst()
+        self.assertEqual(reader.locate(meta, SID), self.rollout)  # .jsonl first when both exist
+        # ... also when the .jsonl.zst sits in a folder searched earlier (the run's day vs. the resumed day)
+        day = self.codex_home / "sessions" / datetime.fromtimestamp(self.start).strftime("%Y/%m/%d")
+        early = self._zst(day)
+        self.assertEqual(reader.locate(meta, SID), self.rollout)
+        archived_plain = self.codex_home / "archived_sessions" / self.rollout.name
+        archived_plain.parent.mkdir(parents=True)
+        self.rollout.rename(archived_plain)
+        self.assertEqual(reader.locate(meta, SID), archived_plain)
+        archived_plain.unlink()
+        self.assertEqual(reader.locate(meta, SID), early)
+        early.unlink()
+        self.assertEqual(reader.locate(meta, SID), zst)  # resumed: found across the date folders
+        self.assertEqual(reader.locate({**meta, "started": at("2026-11-20T10:00:00Z")}, SID), zst)
+        zst.unlink()
+        archived = self._zst(self.codex_home / "archived_sessions")
+        self.assertEqual(reader.locate(meta, SID), archived)
+        archived.unlink()
+        self.assertIsNone(reader.locate(meta, SID))
+
+    def _read_all(self, path):
+        calls, tools, texts = [], [], []
+        usage = agents.reader("codex").read(path, self.start, self.end, on_call=lambda t, c: calls.append((t, c)),
+                                            on_tool=lambda *a: tools.append(a), on_text=lambda t, s: texts.append(s))
+        return usage, calls, tools, texts
+
+    def test_codex_compressed_rollout_reads_like_plain_through_zstd_cli(self):
+        zst = self._zst()
+        plain = self._read_all(self.rollout)
+        self.assertEqual(plain[0], (200, 1100, 0, 50, 700))
+        with mock.patch.object(codex, "_zstd", None), mock.patch.dict(os.environ, {"PATH": self._fake_zstd()}):
+            self.assertEqual(self._read_all(zst), plain)
+
+    def _broken_zstd(self):
+        """An executable zstd that cannot run (its interpreter is missing), like one with broken libraries."""
+        bindir = self.root / "broken-bin"
+        bindir.mkdir(exist_ok=True)
+        exe = bindir / "zstd"
+        exe.write_text("#!/nonexistent/interpreter\n", encoding="utf-8")
+        exe.chmod(0o755)
+        return str(bindir)
+
+    def test_codex_compressed_rollout_without_a_decoder_or_broken(self):
+        zst = self._zst()
+        self.rollout.unlink()  # only the compressed rollout, as with Codex 0.171+
+        empty = self.root / "empty"
+        empty.mkdir()
+        lib_missing = self._fake_zstd("import sys; sys.exit(127)\n")  # what the loader does without a library
+        with mock.patch.object(codex, "_zstd", None):
+            # no zstd, or one that cannot run: not the file's fault, the caller retries later
+            for path in (str(empty), self._broken_zstd()):
+                with mock.patch.dict(os.environ, {"PATH": path}):
+                    with self.assertRaises(codex.DecoderUnavailable):
+                        self._read_all(zst)
+                    # runner's callers (chat turn tokens, recovered answers) just get nothing
+                    self.assertEqual(runner.turn_usage(f"1 {self._codex_log('turn-' + Path(path).name)}", self.end),
+                                     (None,) * 5)
+            # a decoder that cannot run is not "killed": the collector stops trying other compressed rollouts
+            with mock.patch.dict(os.environ, {"PATH": lib_missing}), self.assertRaises(codex.DecoderUnavailable) as caught:
+                self._read_all(zst)
+            self.assertNotIsInstance(caught.exception, codex.DecoderKilled)
+            # zstd fails after printing every line (corrupt or truncated file): unreadable, and no callbacks, so
+            # callers keep no partial total
+            broken = self._fake_zstd(FAKE_ZSTD + "sys.exit('zstd: truncated input')\n")
+            with mock.patch.dict(os.environ, {"PATH": broken}):
+                self.assertEqual(self._read_all(zst), (None, [], [], []))
+            # zstd stopped by a signal (OOM kill, shutdown) after printing every line: says nothing about the file,
+            # so the caller reads it again later
+            for sig in ("SIGKILL", "SIGTERM", "SIGSEGV"):
+                killed = self._fake_zstd(FAKE_ZSTD + f"import os, signal; os.kill(os.getpid(), signal.{sig})\n")
+                with mock.patch.dict(os.environ, {"PATH": killed}), self.assertRaises(codex.DecoderKilled):
+                    self._read_all(zst)
+
+    def test_codex_metrics_wait_for_a_decoder(self):
+        from ticket_pilot import metrics_usage
+
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        con.executescript(core.SCHEMA)
+        core._migrate(con)
+        core.meta_set(con, "metrics_history_discovered", True)
+        logs = [self._codex_log(name, split_stderr=False) for name in ("first", "second")]
+        split = metrics_usage.measure(logs[0], metrics_usage._meta(logs[0]), self.start, self.end)[1]
+        self.assertEqual(sum(split), 1350)
+        expected = (1350, *split)  # the total and its split (TOOTHPASTE-123)
+        none = (None,) * 5
+        self._zst()
+        self.rollout.unlink()  # Codex 0.171+ keeps only the compressed rollout
+        for log in logs:
+            con.execute("INSERT INTO metric_agent_runs(log,kind,started_at) VALUES(?,'work',?)", (str(log), self.start))
+
+        def rows():
+            return [(r[0], r[1:]) for r in con.execute(f"""SELECT finished_at,tokens,{metrics_usage.SPLIT}
+                                                           FROM metric_agent_runs ORDER BY log""")]
+
+        killed = self._fake_zstd(FAKE_ZSTD + "import os, signal; os.kill(os.getpid(), signal.SIGKILL)\n")
+        with mock.patch.object(codex, "_zstd", None):
+            for path in (self._broken_zstd(), str(self.root), killed):  # cannot run, not installed, killed
+                with mock.patch.dict(os.environ, {"PATH": path}):
+                    self.assertEqual(metrics_usage.collect(con, batch=1), 0)
+                # the finish time is recorded (active time needs no session); the tokens are left for a later tick
+                self.assertEqual(rows(), [(self.end, none), (self.end, none)])
+                self.assertEqual(set(core.meta_get(con, metrics_usage.TOKEN_RETRY)), {str(log) for log in logs})
+            with mock.patch.dict(os.environ, {"PATH": self._fake_zstd()}):
+                self.assertEqual(metrics_usage.collect(con), 2)
+            self.assertEqual(rows(), [(self.end, expected), (self.end, expected)])
+            self.assertEqual(core.meta_get(con, metrics_usage.TOKEN_RETRY), [])
+            # TOOTHPASTE-123 backfill of a run measured before the split: a broken decoder leaves it for a later tick
+            # (not marked unreadable), and a working one fills the split
+            con.execute(f"UPDATE metric_agent_runs SET ({metrics_usage.SPLIT})=(NULL,NULL,NULL,NULL)")
+            with mock.patch.dict(os.environ, {"PATH": self._broken_zstd()}):
+                metrics_usage.collect(con)
+            self.assertEqual(rows(), [(self.end, (1350, None, None, None, None))] * 2)
+            self.assertEqual([r[0] for r in con.execute("SELECT split_unreadable FROM metric_agent_runs")], [None] * 2)
+            with mock.patch.dict(os.environ, {"PATH": self._fake_zstd()}):
+                metrics_usage.collect(con)
+            self.assertEqual(rows(), [(self.end, expected), (self.end, expected)])
+
+    def test_codex_runs_waiting_for_a_decoder_do_not_hold_up_others(self):
+        """A failing decoder can use up a tick's budget (budget=0 here). Waiting runs go after readable ones, the
+        one tried longest ago first, so every run gets its turn on a later tick."""
+        from ticket_pilot import metrics_usage
+
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        con.executescript(core.SCHEMA)
+        core._migrate(con)
+        core.meta_set(con, "metrics_history_discovered", True)
+        plain_home = self.root / "plain-codex"
+        shutil.copytree(self.codex_home, plain_home)
+        self._zst()
+        self.rollout.unlink()  # newer runs: only the compressed rollout
+        logs = {name: self._codex_log(name, split_stderr=False) for name in ("newest", "newer", "plain")}
+        meta = json.loads(Path(f"{logs['plain']}.json").read_text())
+        Path(f"{logs['plain']}.json").write_text(json.dumps({**meta, "transcript_home": str(plain_home)}))
+        for n, name in enumerate(("plain", "newer", "newest")):
+            con.execute("INSERT INTO metric_agent_runs(log,kind,started_at) VALUES(?,'work',?)",
+                        (str(logs[name]), self.start - 10 + n))
+
+        def tokens():
+            return {Path(r[0]).stem: r[1] for r in con.execute(
+                "SELECT log,tokens FROM metric_agent_runs WHERE finished_at IS NOT NULL")}
+
+        tried = []
+        measure = metrics_usage.measure
+
+        def spy(log, *a):
+            tried.append(log.stem)
+            return measure(log, *a)
+
+        lib_missing = self._fake_zstd("import sys; sys.exit(127)\n")
+        with mock.patch.object(codex, "_zstd", None), mock.patch.object(metrics_usage, "measure", spy), \
+                mock.patch.dict(os.environ, {"PATH": lib_missing}):
+            for _ in range(5):
+                metrics_usage.collect(con, budget=0)
+        self.assertEqual(tried, ["newest", "newer", "plain", "newest", "newer"])
+        self.assertEqual(tokens(), {"plain": 1350, "newer": None, "newest": None})  # finished, tokens waiting
+        self.assertEqual(set(core.meta_get(con, metrics_usage.DECODER_WAITS)), {str(logs["newest"]), str(logs["newer"])})
+        with mock.patch.object(codex, "_zstd", None), mock.patch.dict(os.environ, {"PATH": self._fake_zstd()}):
+            self.assertEqual(metrics_usage.collect(con), 2)
+        self.assertEqual(tokens(), {"plain": 1350, "newest": 1350, "newer": 1350})
+        self.assertEqual(core.meta_get(con, metrics_usage.DECODER_WAITS), {})
+
+    def test_decoder_killed_on_one_rollout_does_not_hold_up_other_compressed_runs(self):
+        """zstd killed by a signal on one rollout only (an unmeasured run and a split backfill): the other compressed
+        backfill is still decoded on the same tick, and the failing runs are tried again after it (TOOTHPASTE-117)."""
+        from ticket_pilot import metrics_usage
+
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        con.executescript(core.SCHEMA)
+        core._migrate(con)
+        core.meta_set(con, "metrics_history_discovered", True)
+        core.meta_set(con, metrics_usage.BACKFILL, 1)
+        poison_home = self.root / "poison-codex"
+        shutil.copytree(self.codex_home, poison_home)
+        self._zst()
+        self._zst(poison_home / self.rollout.parent.relative_to(self.codex_home))
+        self.rollout.unlink()
+        (poison_home / self.rollout.relative_to(self.codex_home)).unlink()
+        logs = {name: self._codex_log(name, split_stderr=False) for name in ("pending", "old", "good")}
+        for name in ("pending", "old"):
+            meta = json.loads(Path(f"{logs[name]}.json").read_text())
+            Path(f"{logs[name]}.json").write_text(json.dumps({**meta, "transcript_home": str(poison_home)}))
+        # the unmeasured run is newest; the poisoned backfill is newer than the good one
+        con.execute("INSERT INTO metric_agent_runs(log,kind,started_at) VALUES(?,'work',?)",
+                    (str(logs["pending"]), self.start))
+        for name, offset in (("old", -1), ("good", -2)):
+            con.execute("""INSERT INTO metric_agent_runs(log,kind,started_at,finished_at,tool,tokens)
+                           VALUES(?,'work',?,?,'codex',1350)""", (str(logs[name]), self.start + offset, self.end))
+
+        def rows():
+            return {Path(r[0]).stem: tuple(r)[1:] for r in con.execute(
+                f"SELECT log,finished_at,{metrics_usage.SPLIT} FROM metric_agent_runs")}
+
+        split = (200, 1100, 0, 50)
+        killer = self._fake_zstd("import os, signal, sys\n"
+                                 "if 'poison' in sys.argv[3]: os.kill(os.getpid(), signal.SIGKILL)\n" + FAKE_ZSTD)
+        with mock.patch.object(codex, "_zstd", None), mock.patch.dict(os.environ, {"PATH": killer}):
+            for _ in range(3):
+                metrics_usage.collect(con)
+                self.assertEqual(rows(), {"pending": (self.end, None, None, None, None),
+                                          "old": (self.end, None, None, None, None),
+                                          "good": (self.end, *split)})
+            waits = core.meta_get(con, metrics_usage.DECODER_WAITS)
+            self.assertEqual(set(waits), {str(logs["pending"]), str(logs["old"])})
+            # the failing runs go last now, the one tried longest ago first
+            tried = []
+            measure = metrics_usage.measure
+            with mock.patch.object(metrics_usage, "measure", lambda log, *a: tried.append(log.stem) or measure(log, *a)):
+                con.execute(f"UPDATE metric_agent_runs SET ({metrics_usage.SPLIT})=(NULL,NULL,NULL,NULL) WHERE log=?",
+                            (str(logs["good"]),))
+                metrics_usage.collect(con)
+            self.assertEqual(tried, ["good", "pending", "old"])
+        with mock.patch.object(codex, "_zstd", None), mock.patch.dict(os.environ, {"PATH": self._fake_zstd()}):
+            metrics_usage.collect(con)
+        self.assertEqual(rows(), {name: (self.end, *split) for name in logs})
+        self.assertEqual(core.meta_get(con, metrics_usage.DECODER_WAITS), {})
+
+    @unittest.skipUnless(codex._zstd or shutil.which("zstd"), "needs Python 3.14+ or the zstd CLI")
+    def test_codex_compressed_rollout_with_the_real_decoder(self):
+        self.assertEqual(self._read_all(self._zst()), self._read_all(self.rollout))
+        if codex._zstd and shutil.which("zstd"):  # also the CLI fallback on 3.14+
+            with mock.patch.object(codex, "_zstd", None):
+                self.assertEqual(self._read_all(self._zst()), self._read_all(self.rollout))
 
     def test_codex_chat_turn_records_tokens(self):
         log = self._codex_log("turn")

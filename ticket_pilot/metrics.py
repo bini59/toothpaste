@@ -7,8 +7,9 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from statistics import mean, median
 
+from . import metrics_ci
 from .core import meta_get
-from .metrics_usage import timestamp
+from .metrics_usage import TOKEN_RETRY, _review_windows, review_saves, timestamp
 
 UTC = timezone.utc
 WEEKS = 12
@@ -16,6 +17,10 @@ DEFAULT_DAYS = 14
 MAX_DAYS = 90
 INTERVENTIONS = ("ws_set_blocked", "reply", "unblock", "review_override", "check_override", "manual_rework")
 MERGE_TARGETS = ("milestone", "staging", "main", "other")
+TOKEN_STAGES = ("work", "review")  # 실행 = work runs (first work, rework, conflict, unblock); 검증 = AI review
+# Agent CLIs a metric can be split by (metric_agent_runs.tool). Each period also reports `<metric>_<tool>`.
+TOOLS = ("codex", "claude")
+STATS = ("mean", "p50", "p75", "p99")
 
 
 def iso(at):
@@ -121,44 +126,168 @@ def _records(con, rules):
                               FROM reviews r LEFT JOIN prs p ON p.url=r.pr_url ORDER BY r.id"""):
         at, rework = timestamp(row["created_at"]), timestamp(row["rework_at"])
         if row["source"] is None and not row["manual"] and at is not None:
-            first_reviews.setdefault(row["pr_url"], (at, row["verdict"]))
+            first_reviews.setdefault(row["pr_url"], (at, row["verdict"], row["ticket_gid"]))
         if rework is not None and any((row["ticket_gid"], row["number"], rework + offset) in caps for offset in (0, 1)):
             rework = None
-        reviews.append((row["pr_url"], at, rework))
+        reviews.append((row["pr_url"], at, rework, row["ticket_gid"]))
 
     usage = defaultdict(list)
-    for row in con.execute("""SELECT ticket_gid,started_at,tool,tokens FROM metric_agent_runs WHERE kind='work'
+    # Cache reads re-count the whole conversation on every API call (96~98% of the total), so the token metric is the
+    # newly processed part: input + cache write + output. Executions measured before the split (session file gone)
+    # only have the total and are left out of both token metrics.
+    split = """CASE WHEN {p}input_tokens IS NULL THEN NULL
+                    ELSE {p}input_tokens+{p}cache_write_tokens+{p}output_tokens END AS fresh,
+               {p}cache_read_tokens AS cache_read"""
+    for row in con.execute(f"""SELECT ticket_gid,started_at,tool,{split.format(p='')},'work' AS stage
+                               FROM metric_agent_runs WHERE kind='work'
+                               UNION ALL
+                               SELECT r.ticket_gid,r.started_at,a.tool,{split.format(p='s.')},'review'
+                               FROM metric_review_tokens r
+                               JOIN metric_agent_runs a ON a.log=r.log
+                               LEFT JOIN metric_review_token_split s ON s.log=r.log AND s.ticket_gid=r.ticket_gid
+                                 AND s.input_tokens+s.cache_read_tokens+s.cache_write_tokens+s.output_tokens=r.tokens"""):
+        usage[row["ticket_gid"]].append(
+            (row["started_at"], row["tool"], row["fresh"], row["cache_read"], row["stage"]))
+    # A review known from its recorded start or saved review whose token share is not stored yet (the run is still
+    # being measured, or waits for a decoder) is a linked run with unknown usage, not a measured 0: the ticket leaves
+    # the 실행/검증 split and its partial count shows, until the share is stored.
+    shared = {tuple(row) for row in con.execute("SELECT log,ticket_gid FROM metric_review_tokens")}
+    tools = dict(con.execute("SELECT log,tool FROM metric_agent_runs WHERE kind='review'").fetchall())
+    unshared = {}
+    for row in con.execute("""SELECT log,at,ticket_gid FROM metric_review_starts
                               UNION ALL
-                              SELECT r.ticket_gid,r.started_at,a.tool,r.tokens FROM metric_review_tokens r
-                              JOIN metric_agent_runs a ON a.log=r.log"""):
-        usage[row["ticket_gid"]].append((row["started_at"], row["tool"], row["tokens"]))
+                              SELECT agent_log,created_at,ticket_gid FROM reviews
+                              WHERE agent_log IS NOT NULL AND ticket_gid IS NOT NULL"""):
+        key = (row[0], row[2])
+        at = row[1] if isinstance(row[1], (int, float)) else timestamp(row[1])
+        if key not in shared and at is not None and at < unshared.get(key, float("inf")):
+            unshared[key] = at
+    for (log, gid), at in unshared.items():
+        usage[gid].append((at, tools.get(log), None, None, "review"))
     agents = con.execute("SELECT * FROM metric_agent_runs WHERE finished_at>0").fetchall()
-    return prs, production, intervention, stability, first_reviews, reviews, usage, agents
+    # A ticket belongs to the tool of its first work run with a recorded start (mixed tickets count once). When that
+    # run's tool is unknown (unreadable log), the ticket only counts in the totals.
+    first_tool = {}
+    for row in con.execute("""SELECT ticket_gid,tool FROM metric_agent_runs
+                              WHERE kind='work' AND ticket_gid IS NOT NULL AND started_at IS NOT NULL
+                              ORDER BY started_at,rowid"""):
+        first_tool.setdefault(row["ticket_gid"], row["tool"])
+    active = _active_records(con, agents, first_tool)
+    return prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool, active
 
 
-def _period(records, start, end, observed_until):
-    prs, production, intervention, stability, first_reviews, reviews, usage, agents = records
-    observed_end = min(end, observed_until)
-    cohort = {gid: at for gid, at in production.items() if _inside(at, start, observed_end)}
+def _active_records(con, agents, first_tool):
+    """Measured agent time per ticket: work runs and each ticket's share of review runs, as (start, end, tool) spans.
+
+    A review run that covers several PRs is split at metric_review_starts (inferred from saved reviews for older
+    runs, the same windows its tokens are shared by): a ticket's share runs from its review start to the next start
+    or the end of the run. Unlike tokens, the setup before a recorded first review start is nobody's review time.
+    Tickets keep the tool of their first work run (first_tool, as for every other metric)."""
+    work, reviews = defaultdict(list), defaultdict(list)
+    saved = review_saves(con)
+    for r in agents:
+        start, end = r["started_at"], r["finished_at"]
+        # end == start: collect() found no exit or log file to date the end, so the length is unknown.
+        if start is None or end <= start:
+            continue
+        if r["kind"] == "work" and r["ticket_gid"]:
+            work[r["ticket_gid"]].append((start, end, r["tool"]))
+        elif r["kind"] == "review":
+            boundaries, owners = _review_windows(con, r["log"], start, end, saved, charge_setup=False)
+            for i, gid in enumerate(owners):
+                share_end = boundaries[i + 1] if i + 1 < len(boundaries) else end
+                if share_end > boundaries[i]:
+                    reviews[gid].append((boundaries[i], share_end, r["tool"]))
+    return work, reviews, first_tool
+
+
+def _percentile(ordered, q):
+    """Linear interpolation between the closest ranks (numpy's default) over an ascending list."""
+    position = (len(ordered) - 1) * q
+    low = int(position)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+
+
+def _spread(values):
+    ordered = sorted(values)
+    stats = (mean, lambda v: _percentile(v, .5), lambda v: _percentile(v, .75), lambda v: _percentile(v, .99))
+    return {name: _metric(round(reduce(ordered), 3) if ordered else None, len(ordered)) for name, reduce in zip(STATS, stats)}
+
+
+def _active_time(active, cohort, tool=None):
+    """Minutes agents worked on the cohort's tickets before production, per ticket and per run.
+
+    Ticket values follow the tool of the ticket's first work run, run values the tool of each run."""
+    work, reviews, first_tool = active
+    values = {}
+    for kind, spans in (("work", work), ("review", reviews)):
+        tickets, runs = [], []
+        for gid, at in cohort.items():
+            mine = [(start, end, run_tool) for start, end, run_tool in spans.get(gid, ()) if start <= at]
+            if mine and tool in (None, first_tool.get(gid)):
+                tickets.append(sum(end - start for start, end, _ in mine) / 60)
+            runs += [(end - start) / 60 for start, end, run_tool in mine if tool in (None, run_tool)]
+        for scope, sample in (("ticket", tickets), ("run", runs)):
+            values |= {f"{kind}_minutes_{scope}_{name}": metric for name, metric in _spread(sample).items()}
+    return values
+
+
+def _token_split(splits):
+    """Execution (work runs) and verification (AI review shares) tokens of tickets whose linked runs are all readable,
+    cache reads excluded like `tokens_per_ticket`.
+
+    Keys are plain metric names, so a per-tool view can report the same values as `<key>_<tool>`."""
+    splits = list(splits)
+    n = len(splits)
+    totals = [sum(split[i] for split in splits) for i in range(len(TOKEN_STAGES))]
+    values = {}
+    for stage, total in zip(TOKEN_STAGES, totals):
+        values[f"{stage}_tokens"] = _metric(total if n else None, n)
+        values[f"{stage}_tokens_per_ticket"] = _metric(round(total / n, 3) if n else None, n)
+    values["review_token_share"] = _metric(round(totals[1] / sum(totals), 4) if sum(totals) else None, n)
+    return values
+
+
+def _values(records, start, observed_end, tool=None):
+    """Metric values and sample counts for one period, for every tool (None) or one TOOLS entry.
+
+    Ticket and PR metrics follow the tool of the ticket's first work run, run metrics the tool of each run. Items
+    whose tool is unknown, and event metrics (errors, conflict_rework), only count when tool is None."""
+    prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool, active = records
+    ours = (lambda gid: True) if tool is None else (lambda gid: gid is not None and first_tool.get(gid) == tool)
+    produced = {gid: at for gid, at in production.items() if _inside(at, start, observed_end)}
+    cohort = {gid: at for gid, at in produced.items() if ours(gid)}
     no_intervention = sum(intervention.get(gid, float("inf")) > at for gid, at in cohort.items())
-    ticket_tokens, sources = [], set()
+    ticket_tokens, ticket_cache_reads, sources, stage_tokens = [], [], set(), {}
     linked, measured = 0, 0
     for gid, at in cohort.items():
-        runs = [(tool, tokens) for started, tool, tokens in usage.get(gid, ()) if started is None or started <= at]
-        readable = [(tool, tokens) for tool, tokens in runs if tokens is not None]
+        runs = [run[1:] for run in usage.get(gid, ()) if run[0] is None or run[0] <= at]
+        readable = [run for run in runs if run[1] is not None]
         linked += len(runs)
         measured += len(readable)
         if readable:
-            ticket_tokens.append(sum(tokens for _, tokens in readable))
-            sources.update(tool for tool, _ in readable if tool)
+            ticket_tokens.append(sum(fresh for _, fresh, _, _ in readable))
+            ticket_cache_reads.append(sum(cache_read for _, _, cache_read, _ in readable))
+            sources.update(tool for tool, _, _, _ in readable if tool)
+        # The 실행/검증 split only takes tickets whose every linked run is readable: with one stage's usage unknown, its
+        # sum would read as a measured 0 (and the other stage as 100%). Those tickets drop out of the split's n.
+        if readable and len(readable) == len(runs):
+            stage_tokens[gid] = tuple(sum(fresh for _, fresh, _, kind in readable if kind == stage)
+                                      for stage in TOKEN_STAGES)
     values = {
         "intervention_free": _metric(no_intervention / len(cohort) if cohort else None, len(cohort)),
         "tokens_per_ticket": _sample(ticket_tokens),
+        "cache_read_per_ticket": _sample(ticket_cache_reads),
     }
+    values |= _token_split(stage_tokens.values())
 
-    first = [verdict == "approve" for at, verdict in first_reviews.values() if _inside(at, start, observed_end)]
+    first = [verdict == "approve" for at, verdict, gid in first_reviews.values()
+             if _inside(at, start, observed_end) and ours(gid)]
     rounds = defaultdict(int)
-    for url, at, rework in reviews:
+    for url, at, rework, gid in reviews:
+        if not ours(gid):
+            continue
         if _inside(at, start, observed_end):
             rounds.setdefault(url, 0)
         if _inside(rework, start, observed_end):
@@ -168,6 +297,8 @@ def _period(records, start, end, observed_until):
 
     ready_times, production_times = defaultdict(list), defaultdict(list)
     for p in prs:
+        if not ours(p["ticket_gid"]):
+            continue
         created, merged, prod, target = p["created_at"], p["merged_at"], p["prod_at"], p["target"]
         if _inside(merged, start, observed_end) and created is not None and created <= merged:
             ready_times[target].append((merged - created) / 3600)
@@ -177,13 +308,14 @@ def _period(records, start, end, observed_until):
         values[f"pr_to_merge_{target}"] = _sample(ready_times[target], median)
         values[f"merge_to_prod_{target}"] = _sample(production_times[target], median)
 
-    finished = [r for r in agents if _inside(r["finished_at"], start, observed_end)]
+    finished = [r for r in agents if _inside(r["finished_at"], start, observed_end) and tool in (None, r["tool"])]
     readable_agents = [r for r in finished if r["tool_calls"] is not None]
     values["tools_per_run"] = _sample([r["tool_calls"] for r in readable_agents])
     for key in ("help_calls", "dev_calls", "wait_calls"):
         values[key] = _metric(sum(r[key] for r in readable_agents) if readable_agents else None, len(readable_agents))
 
-    events = [(kind, message) for at, kind, message in stability if _inside(at, start, observed_end)]
+    # Events (errors, conflict reworks, exits no run links to) are not tied to a run, so they only count in the totals.
+    events = [(kind, message) for at, kind, message in stability if tool is None and _inside(at, start, observed_end)]
     errors = {message for kind, message in events if kind == "error"}
     work = [r for r in finished if r["kind"] == "work"]
     tracked = [r for r in work if r["has_ws_set"] is not None]
@@ -193,11 +325,26 @@ def _period(records, start, end, observed_until):
     conflicts = sum(kind == "conflict_rework" for kind, _ in events)
     stability_metrics = (("errors", len(errors), sum(kind == "error" for kind, _ in events)),
                          ("conflict_rework", conflicts, conflicts))
-    for key, count, samples in stability_metrics:
+    for key, count, samples in stability_metrics if tool is None else ():
         values[key] = _metric(count if start < observed_end else None, samples)
+    # Active time takes every produced ticket: run values follow each run's tool, not the ticket's.
+    values |= _active_time(active, produced, tool)
+    return values, {"token_sources": sorted(sources), "token_runs": measured, "linked_runs": linked,
+                    "execution_count": len(finished), "work_execution_count": len(work)}
+
+
+def _period(records, start, end, observed_until, ci=None):
+    observed_end = min(end, observed_until)
+    values, counts = _values(records, start, observed_end)
+    tools = {}
+    for tool in TOOLS:
+        scoped, tools[tool] = _values(records, start, observed_end, tool)
+        values |= {f"{key}_{tool}": metric for key, metric in scoped.items()}
+    # GitHub Actions times: per ticket also per tool (`ci_per_ticket_codex`, ...), per release PR only in total.
+    ci_values, ci = metrics_ci.period(ci or {"status": "pending"}, start, observed_end)
+    values |= ci_values
     return {"start": iso(start), "end": iso(end), "observed_until": iso(observed_end) if start < observed_end else None,
-            "values": values, "token_sources": sorted(sources), "token_runs": measured, "linked_runs": linked,
-            "execution_count": len(finished), "work_execution_count": len(work)}
+            "values": values, "ci": ci, **counts, "tools": tools}
 
 
 def report(con, *, mark_id=None, days=DEFAULT_DAYS, at=None, rules=None):
@@ -211,6 +358,7 @@ def report(con, *, mark_id=None, days=DEFAULT_DAYS, at=None, rules=None):
     if mark_id is not None and marker is None:
         raise ValueError("시점을 찾을 수 없어요")
     records = _records(con, rules or {})
+    ci = metrics_ci.records(con, rules or {})
     weeks = [(start + timedelta(weeks=i)).timestamp() for i in range(WEEKS + 1)]
     comparison = None
     if marker:
@@ -221,12 +369,15 @@ def report(con, *, mark_id=None, days=DEFAULT_DAYS, at=None, rules=None):
             elapsed = max(0, at - after[0])
             before = (before[1] - elapsed, before[1])
             after = (after[0], after[0] + elapsed)
-        comparison = {"before": _period(records, *before, at), "after": _period(records, *after, at), "complete": complete}
+        comparison = {"before": _period(records, *before, at, ci), "after": _period(records, *after, at, ci),
+                      "complete": complete}
     return {
-        "period": _period(records, weeks[0], at, at),
-        "weeks": [_period(records, lo, hi, at) for lo, hi in zip(weeks, weeks[1:])],
+        "period": _period(records, weeks[0], at, at, ci),
+        "weeks": [_period(records, lo, hi, at, ci) for lo, hi in zip(weeks, weeks[1:])],
         "markers": [row | {"at": iso(row["at"])} for row in markers],
         "comparison": comparison,
-        "pending": con.execute("SELECT count(*) FROM metric_agent_runs WHERE finished_at IS NULL").fetchone()[0],
+        # Runs still to be measured, including finished ones whose tokens wait for a decoder.
+        "pending": con.execute("SELECT count(*) FROM metric_agent_runs WHERE finished_at IS NULL").fetchone()[0]
+        + len(meta_get(con, TOKEN_RETRY) or []),
         "initialized": bool(meta_get(con, "metrics_history_discovered")),
     }

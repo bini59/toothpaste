@@ -4,7 +4,10 @@ import { Select } from "../../components/Select";
 import { useThemeVersion } from "../../theme/theme";
 import { Button, Card, cn } from "../../ui";
 
-export type ChartPoint = { at: number; tick: string; label: string; values: (number | null)[]; notes?: string[] };
+export type ChartPoint = { at: number; tick: string; label: string; values: (number | null)[]; notes?: string[];
+  /** One line below the legend for what all series share (the sample of stacked parts). */
+  footnote?: string;
+};
 type ChartSeries = { label: string; format: (value: number | null) => string };
 type MarkerLine = { id: number; at: number; label: string; date: string; details: string };
 const colors = ["primary", "secondary", "success-700", "warning-700"];
@@ -43,10 +46,17 @@ function layoutMarkers(plot: uPlot, markers: MarkerLine[], fontFamily: string) {
   return { labels, height: laneLeft.length * rowHeight };
 }
 
-export function MetricChart({ title, points, series, start, end, axis, percent, integerTicks, bars, markers,
+// Stacked bars draw the running totals, the topmost first, so each lower bar covers the one above it.
+function stackedValues(values: (number | null)[], upTo: number) {
+  const part = values.slice(0, upTo + 1);
+  return part.every((v) => v === null) ? null : part.reduce<number>((sum, v) => sum + (v ?? 0), 0);
+}
+
+export function MetricChart({ title, points, series, start, end, axis, percent, integerTicks, bars, stacked, markers,
   selectedMarker, onMarkerSelect, periodLabel = "차트 집계 구간" }: {
   title: string; points: ChartPoint[]; series: ChartSeries[]; start: number; end: number;
-  axis: (value: number) => string; percent?: boolean; integerTicks?: boolean; bars?: boolean; periodLabel?: string;
+  axis: (value: number) => string; percent?: boolean; integerTicks?: boolean; bars?: boolean; stacked?: boolean;
+  periodLabel?: string;
   markers?: MarkerLine[]; selectedMarker?: number | null; onMarkerSelect?: (id: number) => void;
 }) {
   const container = useRef<HTMLDivElement>(null);
@@ -64,7 +74,10 @@ export function MetricChart({ title, points, series, start, end, axis, percent, 
     const style = getComputedStyle(el);
     const color = (name: string) => style.getPropertyValue(`--color-${name}`).trim();
     const font = `11px ${style.fontFamily}`;
-    const data: uPlot.AlignedData = [points.map((p) => p.at), ...series.map((_, i) => points.map((p) => p.values[i]))];
+    const order = series.map((_, i) => i);
+    if (stacked) order.reverse();
+    const data: uPlot.AlignedData = [points.map((p) => p.at),
+      ...order.map((i) => points.map((p) => stacked ? stackedValues(p.values, i) : p.values[i]))];
     const ticks = new Map(points.map((p) => [p.at, p.tick]));
     let disposed = false;
     let plot: uPlot | undefined;
@@ -108,10 +121,10 @@ export function MetricChart({ title, points, series, start, end, axis, percent, 
           { stroke: color("text-muted"), font, size: 63, grid: { stroke: color("border"), width: 1 }, ticks: { show: false },
             incrs: integerTicks ? integerIncrements : undefined, values: (_u, values) => values.map(axis) },
         ],
-        series: [{}, ...series.map((s, i): uPlot.Series => ({
-          label: s.label, stroke: color(colors[i]), width: 2, spanGaps: false,
-          points: { show: !bars, size: 5 },
-          ...(bars ? { fill: color(colors[i]), paths: Plot.paths.bars!({ size: [0.7, 36] }) } : {}),
+        series: [{}, ...order.map((i): uPlot.Series => ({
+          label: series[i].label, stroke: color(colors[i]), width: 2, spanGaps: false,
+          points: { show: !(bars || stacked), size: 5 },
+          ...(bars || stacked ? { fill: color(colors[i]), paths: Plot.paths.bars!({ size: [0.7, 36] }) } : {}),
         }))],
         hooks: {
           setSize: [(u) => {
@@ -186,10 +199,12 @@ export function MetricChart({ title, points, series, start, end, axis, percent, 
       disposed = true;
       cleanup();
     };
-  }, [axis, bars, end, integerTicks, markers, onMarkerSelect, percent, plotFailed, points, selectedMarker, series, showPlot, start, theme]);
+  }, [axis, bars, end, integerTicks, markers, onMarkerSelect, percent, plotFailed, points, selectedMarker, series, showPlot, stacked,
+    start, theme]);
 
   return (
-    <Card className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 p-3 sm:p-4">
+    // No min-h-0: a legend that wraps grows the card (the page scrolls) instead of spilling out of it.
+    <Card className="flex min-w-0 flex-1 flex-col gap-2 p-3 sm:p-4">
       <h3 className="text-sm font-bold text-text-main">{title}</h3>
       {!plotFailed && !!markers?.length && markerLayout && onMarkerSelect && (
         <div role="group" aria-label="차트 시점" className="relative max-h-16 shrink-0 overflow-y-auto"
@@ -232,6 +247,7 @@ export function MetricChart({ title, points, series, start, end, axis, percent, 
               </li>
             ))}
           </ul>
+          {point.footnote && <p className="mt-1 text-xs text-text-muted">{point.footnote}</p>}
         </div>
       )}
     </Card>
