@@ -31,11 +31,11 @@ function loadPlot() {
 
 export function MetricChart({
   title, points, series, start, end, axis, percent, integerTicks, bars, stacked, markers,
-  selectedMarker, onMarkerSelect, periodLabel = "차트 집계 구간", syncKey,
+  selectedMarker, onMarkerSelect, periodLabel = "차트 집계 구간", syncKey, embedded = false,
 }: {
   title: string; points: ChartPoint[]; series: ChartSeries[]; start: number; end: number;
   axis: (value: number) => string; percent?: boolean; integerTicks?: boolean; bars?: boolean; stacked?: boolean;
-  periodLabel?: string; syncKey?: string;
+  periodLabel?: string; syncKey?: string; embedded?: boolean;
   markers?: MarkerLine[]; selectedMarker?: number | null; onMarkerSelect?: (id: number) => void;
 }) {
   const plotArea = useRef<HTMLDivElement>(null);
@@ -346,23 +346,24 @@ export function MetricChart({
   const activeMarkerPin = hoveredMarker?.pin;
   const showDataTooltip = !plotFailed && !!activePoint && !activeMarkerPin && !!hoverState;
 
-  return (
-    // No min-h-0: a card grows to its content so the page scrolls instead of clipping the plot.
-    <Card className="flex min-w-0 flex-1 flex-col gap-2 p-3 sm:p-4">
-      <div className="flex shrink-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <h3 className="text-sm font-bold text-text-main">{title}</h3>
-        {series.length > 1 && (
-          <ul aria-label={`${title} 범례`} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-text-muted">
-            {series.map((s, i) => (
-              <li key={s.label} className="flex items-center gap-1.5">
-                <span aria-hidden="true" className="inline-block size-2 shrink-0 rounded-full"
-                  style={{ backgroundColor: `var(--color-${colors[i]})` }} />
-                <span>{s.label}</span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
+  const content = (
+    <>
+      {(!embedded || series.length > 1) && (
+        <div className="flex shrink-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+          {!embedded && <h3 className="text-sm font-bold text-text-main">{title}</h3>}
+          {series.length > 1 && (
+            <ul aria-label={`${title} 범례`} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-text-muted">
+              {series.map((s, i) => (
+                <li key={s.label} className="flex items-center gap-1.5">
+                  <span aria-hidden="true" className="inline-block size-2 shrink-0 rounded-full"
+                    style={{ backgroundColor: `var(--color-${colors[i]})` }} />
+                  <span>{s.label}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
 
       <div
         ref={plotArea}
@@ -505,6 +506,12 @@ export function MetricChart({
           {latestPoint.footnote && <p className="mt-1">{latestPoint.footnote}</p>}
         </div>
       )}
-    </Card>
+    </>
+  );
+
+  if (embedded) return <div className="flex min-w-0 flex-1 flex-col gap-2">{content}</div>;
+  return (
+    // No min-h-0: a legend that wraps grows the card (the page scrolls) instead of spilling out of it.
+    <Card className="flex min-w-0 flex-1 flex-col gap-2 p-3 sm:p-4">{content}</Card>
   );
 }
