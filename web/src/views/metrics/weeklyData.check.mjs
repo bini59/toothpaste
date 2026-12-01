@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
-  charts, chartsFor, comparisonRowsFor, defaultWeekRange, overviewChartsFor, partialSplit, production, sample,
-  selectSpreadStat, seriesFor, sliceWeeks, spreadLine, spreadSummary, tokenSplit, weekDelta,
+  charts, chartsFor, comparisonRowsFor, defaultWeekRange, overviewCards, overviewChartsFor, overviewSeriesFor, partialSplit,
+  production, sample, selectSpreadStat, seriesFor, sliceWeeks, spreadLine, spreadSummary, tokenSplit, weekDelta,
 } from "./weeklyData.ts";
 
 const keys = (list) => list.map((chart) => chart.series.map((s) => s.key));
@@ -55,6 +55,24 @@ const weeklyWork = chartsFor("codex").find((c) => c.title === "티켓당 실질 
 assert.equal(weeklyWork.spread, "work_minutes_ticket");
 assert.deepEqual(selectSpreadStat(weeklyWork, 1).series.map((s) => s.key), ["work_minutes_ticket_p50_codex"]);
 assert.equal(selectSpreadStat(weeklyWork, 3).title, "티켓당 실질 작업 시간 · p99");
+// The 4 unified overview cards cover all 6 production metrics via the ticket/run toggle on active-time cards.
+assert.deepEqual(overviewCards.map((c) => c.id), ["intervention_free", "tokens_per_ticket", "work_minutes", "review_minutes"]);
+const covered = new Set(overviewCards.flatMap((c) => [overviewSeriesFor(c, "ticket").key, overviewSeriesFor(c, "run").key]));
+assert.deepEqual([...covered].sort(), production.map((s) => s.key).sort());
+assert.equal(overviewSeriesFor(overviewCards[0], "run").key, "intervention_free");
+assert.equal(overviewSeriesFor(overviewCards[2], "ticket").key, "work_minutes_ticket_mean");
+assert.equal(overviewSeriesFor(overviewCards[2], "run").key, "work_minutes_run_mean");
+assert.equal(overviewSeriesFor(overviewCards[3], "ticket").key, "review_minutes_ticket_mean");
+assert.equal(overviewSeriesFor(overviewCards[3], "run").key, "review_minutes_run_mean");
+for (const view of ["all", "codex", "claude", "compare"]) {
+  const choicesByProd = overviewChartsFor(view);
+  for (const card of overviewCards) {
+    for (const scope of ["ticket", "run"]) {
+      const idx = production.indexOf(overviewSeriesFor(card, scope));
+      assert.ok(idx >= 0 && choicesByProd[idx].length >= 1);
+    }
+  }
+}
 const runRow = comparisonRowsFor("compare").find((row) => row.key === "work_minutes_run_p75");
 assert.deepEqual([runRow.label, runRow.name, runRow.detail], ["작업 실행 한 번 시간 · p75", "작업 실행 한 번 시간", "p75"]);
 assert.equal(comparisonRowsFor("all").find((row) => row.key === "first_review_approval").detail, null);

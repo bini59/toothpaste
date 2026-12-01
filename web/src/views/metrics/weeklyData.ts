@@ -40,6 +40,20 @@ export const production: Series[] = [
   { key: "work_minutes_run_mean", label: "작업 실행 한 번 시간", unit: "minutes", sample: "작업 실행", spread: "work_minutes_run", better: "down" },
   { key: "review_minutes_run_mean", label: "리뷰 한 번 시간", unit: "minutes", sample: "리뷰", spread: "review_minutes_run", better: "down" },
 ];
+export type OverviewScope = "ticket" | "run";
+export type OverviewCard = {
+  id: string; label: string; shortLabel: string; series: Series; runSeries?: Series;
+};
+/** The 4 unified KPI+chart cards on the overview screen; active-time cards toggle between 티켓당 and 실행 1회당. */
+export const overviewCards: OverviewCard[] = [
+  { id: "intervention_free", label: "무개입 프로덕션 도달률", shortLabel: "도달률", series: production[0] },
+  { id: "tokens_per_ticket", label: "프로덕션 티켓당 토큰 (캐시 제외)", shortLabel: "토큰", series: production[1] },
+  { id: "work_minutes", label: "실질 작업 시간", shortLabel: "작업 시간", series: production[2], runSeries: production[4] },
+  { id: "review_minutes", label: "실질 리뷰 시간", shortLabel: "리뷰 시간", series: production[3], runSeries: production[5] },
+];
+export function overviewSeriesFor(card: OverviewCard, scope: OverviewScope): Series {
+  return scope === "run" && card.runSeries ? card.runSeries : card.series;
+}
 export const cacheRead: Series = {
   key: "cache_read_per_ticket", label: "프로덕션 티켓당 캐시 읽기 토큰", short: "티켓당 캐시 읽기", unit: "tokens", sample: "티켓",
 };

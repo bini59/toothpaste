@@ -53,10 +53,10 @@ function stackedValues(values: (number | null)[], upTo: number) {
 }
 
 export function MetricChart({ title, headerAction, points, series, start, end, axis, percent, integerTicks, bars, stacked, markers,
-  selectedMarker, onMarkerSelect, periodLabel = "차트 집계 구간" }: {
+  selectedMarker, onMarkerSelect, periodLabel = "차트 집계 구간", embedded = false }: {
   title: string; headerAction?: ReactNode; points: ChartPoint[]; series: ChartSeries[]; start: number; end: number;
   axis: (value: number) => string; percent?: boolean; integerTicks?: boolean; bars?: boolean; stacked?: boolean;
-  periodLabel?: string;
+  periodLabel?: string; embedded?: boolean;
   markers?: MarkerLine[]; selectedMarker?: number | null; onMarkerSelect?: (id: number) => void;
 }) {
   const container = useRef<HTMLDivElement>(null);
@@ -128,7 +128,7 @@ export function MetricChart({ title, headerAction, points, series, start, end, a
         }))],
         hooks: {
           setSize: [(u) => {
-            if (markers?.length) setMarkerLayout(layoutMarkers(u, markers, style.fontFamily));
+            if (!embedded && markers?.length) setMarkerLayout(layoutMarkers(u, markers, style.fontFamily));
           }],
           draw: [(u) => {
             const { ctx, bbox } = u;
@@ -199,17 +199,18 @@ export function MetricChart({ title, headerAction, points, series, start, end, a
       disposed = true;
       cleanup();
     };
-  }, [axis, bars, end, integerTicks, markers, onMarkerSelect, percent, plotFailed, points, selectedMarker, series, showPlot, stacked,
-    start, theme]);
+  }, [axis, bars, embedded, end, integerTicks, markers, onMarkerSelect, percent, plotFailed, points, selectedMarker, series, showPlot,
+    stacked, start, theme]);
 
-  return (
-    // No min-h-0: a legend that wraps grows the card (the page scrolls) instead of spilling out of it.
-    <Card className="flex min-w-0 flex-1 flex-col gap-2 p-3 sm:p-4">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-bold text-text-main">{title}</h3>
-        {headerAction}
-      </div>
-      {!plotFailed && !!markers?.length && markerLayout && onMarkerSelect && (
+  const content = (
+    <>
+      {!embedded && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-bold text-text-main">{title}</h3>
+          {headerAction}
+        </div>
+      )}
+      {!embedded && !plotFailed && !!markers?.length && markerLayout && onMarkerSelect && (
         <div role="group" aria-label="차트 시점" className="relative max-h-16 shrink-0 overflow-y-auto"
           style={{ height: markerLayout.height }}>
           {markerLayout.labels.map(({ marker, width, left, top }) => (
@@ -224,7 +225,7 @@ export function MetricChart({ title, headerAction, points, series, start, end, a
           ))}
         </div>
       )}
-      <div className="relative min-h-24 flex-1">
+      <div className={cn("relative flex-1", embedded ? "min-h-40" : "min-h-24")}>
         <div ref={container} aria-hidden="true" className="absolute inset-0 overflow-hidden" />
         {showPlot && plotFailed ? (
           <p role="status" className="absolute inset-0 grid place-items-center text-sm text-text-muted">차트를 표시할 수 없어요</p>
@@ -253,6 +254,12 @@ export function MetricChart({ title, headerAction, points, series, start, end, a
           {point.footnote && <p className="mt-1 text-xs text-text-muted">{point.footnote}</p>}
         </div>
       )}
-    </Card>
+    </>
+  );
+
+  if (embedded) return <div className="flex min-w-0 flex-1 flex-col gap-2">{content}</div>;
+  return (
+    // No min-h-0: a legend that wraps grows the card (the page scrolls) instead of spilling out of it.
+    <Card className="flex min-w-0 flex-1 flex-col gap-2 p-3 sm:p-4">{content}</Card>
   );
 }
