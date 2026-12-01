@@ -28,6 +28,13 @@ if os.path.exists(os.path.join(d, "down")):
 def label(flt):
     return flt.split("=", 2)[2] if flt.count("=") == 2 else None
 if a[0] == "info":
+    if st.get("infos"):  # answers of the next `docker info` calls (null: unreachable), e.g. a transient failure
+        out = st["infos"].pop(0)
+        json.dump(st, open(sf, "w"))
+        if out is None:
+            sys.exit("Cannot connect to the Docker daemon")
+        print(out)
+        sys.exit()
     if st.get("info_down"):
         sys.exit("Cannot connect to the Docker daemon")
     ctx = os.environ.get("DOCKER_CONTEXT") or st.get("context", "desktop-linux")
@@ -189,10 +196,10 @@ class ComposeDownTest(unittest.TestCase):
         self.ps(("c1", "x", "p", str(self.wt)))
         (self.dir / "down").touch()
         self.assertEqual(cleanup.compose_down(self.con, str(self.wt)), [])
-        self.assertEqual([c["argv"][0] for c in self.calls()], ["context", "info"])
+        self.assertEqual([c["argv"][0] for c in self.calls()], ["context", "info", "ps"])
         with mock.patch.object(cleanup.shutil, "which", return_value=None):
             self.assertEqual(cleanup.compose_down(self.con, str(self.wt)), [])
-        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(len(self.calls()), 3)
         self.assertEqual(self.events, [])
 
     def test_failed_removal_is_an_error_event_and_raises(self):
@@ -329,14 +336,84 @@ class ComposeDownTest(unittest.TestCase):
                 self.assertEqual((res.left, res.downed), (["x", "y"], []))
                 remove.assert_not_called()
                 self.con.rollback()
+                self.assertEqual(self.load()["containers"], [["c1", "x", "p", str(self.wt)], ["c2", "y", "p", str(self.wt)]])
+                # the listing is not confirmed: recorded on every daemon that may have answered it
+                both = {"c1": "x", "c2": "y"}
                 self.assertEqual(cleanup.meta_get(self.con, cleanup.DOCKER_LEFT + os.path.realpath(self.wt)),
-                                 {"d1/host": {"c1": "x", "c2": "y"}})
-                # back on d1: the record is confirmed by a listing there, then the worktree goes
+                                 {"d1/host": both} | ({"e9/other": both} if "daemon" in after else {}))
+                # back on d1 (the fake keeps one container list): the containers go, d1's record with them
                 self.state = self.load() | {"daemon": "d1/host", "info_down": False}
                 self.save()
                 res, remove = self._remove()
-                self.assertEqual(res, "워크트리 삭제, 로컬 브랜치 없음")
+                if "daemon" in after:  # e9 has not confirmed yet
+                    self.assertIsInstance(res, cleanup.DockerLeft)
+                    self.assertEqual(res.left, ["x", "y"])
+                    remove.assert_not_called()
+                    self.state = self.load() | {"daemon": "e9/other"}
+                    self.save()
+                    res, remove = self._remove()
+                    self.assertEqual(res, "워크트리 삭제, 로컬 브랜치 없음")
+                else:
+                    self.assertEqual(res, "Docker 컨테이너 내림: x, y, 워크트리 삭제, 로컬 브랜치 없음")
                 self.assertEqual(self.con.execute("SELECT count(*) FROM meta").fetchone()[0], 0)
+
+    def test_daemon_changed_after_the_removals_keeps_the_record_on_the_listed_daemon(self):
+        self.ps(("c1", "x", "p", str(self.wt)))
+        self.state["infos"] = ["d1/host", "d1/host", "e9/other"]  # before and after the listing, after the last command
+        self.save()
+        res, remove = self._remove()
+        self.assertIsInstance(res, cleanup.DockerLeft)
+        remove.assert_not_called()
+        self.con.rollback()
+        self.assertEqual(cleanup.meta_get(self.con, cleanup.DOCKER_LEFT + os.path.realpath(self.wt)),
+                         {"d1/host": {"c1": "x"}})
+        res, remove = self._remove()  # d1 confirms c1 gone
+        self.assertEqual(res, "워크트리 삭제, 로컬 브랜치 없음")
+
+    def test_first_identification_failing_once_does_not_skip_the_containers(self):
+        self.ps(("c1", "x", "p", str(self.wt)))
+        self.state["infos"] = [None]  # only the first `docker info` fails; the daemon answers right after
+        self.save()
+        res, remove = self._remove()
+        self.assertIsInstance(res, cleanup.DockerLeft)
+        self.assertEqual(res.left, ["x"])
+        remove.assert_not_called()
+        self.con.rollback()
+        self.assertEqual(self.load()["containers"], [["c1", "x", "p", str(self.wt)]])  # nothing removed unconfirmed
+        self.assertEqual(cleanup.meta_get(self.con, cleanup.DOCKER_LEFT + os.path.realpath(self.wt)),
+                         {"d1/host": {"c1": "x"}})
+        res, remove = self._remove()
+        self.assertEqual(res, "Docker 컨테이너 내림: x, 워크트리 삭제, 로컬 브랜치 없음")
+        remove.assert_called_once()
+        self.assertEqual(self.con.execute("SELECT count(*) FROM meta").fetchone()[0], 0)
+
+    def test_endpoint_changed_before_the_listing_records_on_both_daemons(self):
+        # same context name, its endpoint moved from A to B (`docker context update`) between the first ID and the
+        # listing: c1 is B's; A's empty listing next time must not clear it
+        self.ps(("c1", "x", "p", str(self.wt)), fail=["c1"])
+        self.state |= {"infos": ["a/A"], "daemon": "b/B"}
+        self.save()
+        res, remove = self._remove()
+        self.assertIsInstance(res, cleanup.DockerLeft)
+        remove.assert_not_called()
+        self.con.rollback()
+        self.assertEqual(cleanup.meta_get(self.con, cleanup.DOCKER_LEFT + os.path.realpath(self.wt)),
+                         {"a/A": {"c1": "x"}, "b/B": {"c1": "x"}})
+        on_b = self.load() | {"fail": []}
+        self.state = on_b | {"containers": [], "daemon": "a/A"}  # back on A, which has none of the worktree's
+        self.save()
+        res, remove = self._remove()
+        self.assertIsInstance(res, cleanup.DockerLeft)
+        self.assertEqual(res.left, ["x"])
+        remove.assert_not_called()
+        self.con.rollback()
+        self.assertEqual(cleanup.meta_get(self.con, cleanup.DOCKER_LEFT + os.path.realpath(self.wt)),
+                         {"b/B": {"c1": "x"}})
+        self.state = on_b  # B again: c1 goes, then the worktree
+        self.save()
+        res, remove = self._remove()
+        self.assertEqual(res, "Docker 컨테이너 내림: x, 워크트리 삭제, 로컬 브랜치 없음")
+        self.assertEqual(self.con.execute("SELECT count(*) FROM meta").fetchone()[0], 0)
 
     def test_empty_listing_on_a_changing_daemon_keeps_the_worktree_once(self):
         self.ps()

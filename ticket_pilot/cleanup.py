@@ -356,9 +356,12 @@ def compose_down(con, path: str) -> list[str]:
     (`docker info`): while they are recorded, a later cleanup that cannot list containers (Docker still down or gone)
     or talks to another daemon (Docker context changed) raises DockerLeft again instead of skipping, and a daemon's
     record is dropped only once a listing of that daemon succeeds and nothing of the worktree is left there.
-    Within one cleanup every docker command goes to the context current at its start (`_pin`), and the daemon ID is
-    taken before the listing and again after the last command: when it differs or cannot be read the second time,
-    the listed containers are recorded as left, no record is dropped, and DockerLeft keeps the worktree."""
+    Within one cleanup every docker command goes to the context current at its start (`_pin`). The daemon ID is
+    taken right before and right after the listing: unless both are read and equal, the listing's source is not
+    confirmed, so nothing is removed or dropped, the listed containers are recorded on each daemon that was read
+    (either may have answered), and DockerLeft keeps the worktree. The ID is checked once more after the last
+    command: when it differs or cannot be read, the listed containers are recorded as left on the confirmed daemon,
+    no record is dropped, and DockerLeft keeps the worktree."""
     key = DOCKER_LEFT + os.path.realpath(path)
     # {daemon: {container id: name}} not confirmed gone by an earlier cleanup, per Docker daemon they were listed on
     pending = {d: c for d, c in (meta_get(con, key) or {}).items() if isinstance(c, dict) and c}
@@ -366,18 +369,18 @@ def compose_down(con, path: str) -> list[str]:
     pin: dict = {}
     if shutil.which("docker"):  # no Docker here (e.g. inside tp's own container, TP-164)
         pin = _pin()
-        daemon = _daemon_id(pin)  # identified before the listing; checked again once everything is done
+        daemon = _daemon_id(pin)  # identified right before and right after the listing, and once everything is done
         fmt = "{{.ID}}\t{{.Names}}\t{{.Label \"%s\"}}\t{{.Label \"%s\"}}" % (COMPOSE_PROJECT, COMPOSE_DIR)
-        try:
-            if daemon:
-                p = run(["docker", "ps", "-a", "--filter", f"label={COMPOSE_DIR}", "--format", fmt], cwd="/",
-                        env=_docker_env(pin), check=False, timeout=30)
+        try:  # listed even when the first ID was unreadable: whether Docker answers decides between skip and wait
+            p = run(["docker", "ps", "-a", "--filter", f"label={COMPOSE_DIR}", "--format", fmt], cwd="/",
+                    env=_docker_env(pin), check=False, timeout=30)
         except (OSError, subprocess.TimeoutExpired):
             p = None
     if p is None or p.returncode != 0:  # Docker Desktop not running
         if pending:
             raise DockerLeft(_names(pending), [])
         return []
+    listed_on = _daemon_id(pin)
     others = {d: c for d, c in pending.items() if d != daemon}  # e.g. Desktop stopped, the CLI fell back to Engine
     paths = {path.rstrip("/"), os.path.realpath(path)}
     mine: list[tuple[str, str, str]] = []
@@ -391,6 +394,16 @@ def compose_down(con, path: str) -> list[str]:
             mine.append((cid, name, project))
         else:
             shared.add(project)
+    if daemon is None or listed_on != daemon:
+        # which daemon answered the listing is not confirmed (the first ID was unreadable, or the target changed or
+        # stopped answering around it): nothing is removed or dropped, the listed containers are recorded on every
+        # daemon that may have answered (each record is cleared only by a listing of that daemon), and the worktree
+        # waits for a cleanup whose listing is confirmed
+        keep = {d: dict(c) for d, c in pending.items()}
+        for d in {daemon, listed_on} - {None}:
+            if mine:
+                keep[d] = {**keep.get(d, {}), **{cid: name for cid, name, _ in mine}}
+        _keep_left(con, key, pending, keep, changed=True)
     downed: list[str] = []
     left: list[tuple[str, str]] = []
     if mine:
@@ -406,9 +419,9 @@ def compose_down(con, path: str) -> list[str]:
         for project, ids in nets.items():
             _drop_networks(con, path, project, ids, pin=pin)
     if _daemon_id(pin) != daemon:
-        # the target changed or stopped answering during this cleanup: none of its answers counts (an empty listing
-        # or a removal may have come from another daemon), so the listed containers stay recorded on the daemon
-        # they were listed on, nothing recorded is dropped, and the worktree waits for the next cleanup
+        # the target changed or stopped answering after the confirmed listing: the removals may have gone to another
+        # daemon, so the listed containers stay recorded on the daemon they were listed on, nothing recorded is
+        # dropped, and the worktree waits for the next cleanup
         keep = dict(pending)
         if mine:
             keep[daemon] = {**pending.get(daemon, {}), **{cid: name for cid, name, _ in mine}}
@@ -423,7 +436,7 @@ DOCKER_LEFT = "docker_left:"
 
 
 def _names(records: dict) -> list[str]:
-    return sorted(name for c in records.values() for name in c.values())
+    return sorted({cid: name for c in records.values() for cid, name in c.items()}.values())  # one per container
 
 
 def _daemon_id(pin: dict) -> str | None:
