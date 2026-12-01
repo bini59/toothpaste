@@ -337,24 +337,16 @@ class ComposeDownTest(unittest.TestCase):
                 remove.assert_not_called()
                 self.con.rollback()
                 self.assertEqual(self.load()["containers"], [["c1", "x", "p", str(self.wt)], ["c2", "y", "p", str(self.wt)]])
-                # the listing is not confirmed: recorded on every daemon that may have answered it
-                both = {"c1": "x", "c2": "y"}
+                # the listing is not confirmed: recorded once, with every daemon that may have answered it
+                on = ["d1/host", "e9/other"] if "daemon" in after else ["d1/host"]
                 self.assertEqual(cleanup.meta_get(self.con, cleanup.DOCKER_LEFT + os.path.realpath(self.wt)),
-                                 {"d1/host": both} | ({"e9/other": both} if "daemon" in after else {}))
-                # back on d1 (the fake keeps one container list): the containers go, d1's record with them
+                                 {"?": {"c1": {"name": "x", "on": on}, "c2": {"name": "y", "on": on}}})
+                # back on d1 only (e9 never answers again): d1 has the containers, so they were d1's; they go, the
+                # record with them, then the worktree
                 self.state = self.load() | {"daemon": "d1/host", "info_down": False}
                 self.save()
                 res, remove = self._remove()
-                if "daemon" in after:  # e9 has not confirmed yet
-                    self.assertIsInstance(res, cleanup.DockerLeft)
-                    self.assertEqual(res.left, ["x", "y"])
-                    remove.assert_not_called()
-                    self.state = self.load() | {"daemon": "e9/other"}
-                    self.save()
-                    res, remove = self._remove()
-                    self.assertEqual(res, "워크트리 삭제, 로컬 브랜치 없음")
-                else:
-                    self.assertEqual(res, "Docker 컨테이너 내림: x, y, 워크트리 삭제, 로컬 브랜치 없음")
+                self.assertEqual(res, "Docker 컨테이너 내림: x, y, 워크트리 삭제, 로컬 브랜치 없음")
                 self.assertEqual(self.con.execute("SELECT count(*) FROM meta").fetchone()[0], 0)
 
     def test_daemon_changed_after_the_removals_keeps_the_record_on_the_listed_daemon(self):
@@ -381,7 +373,7 @@ class ComposeDownTest(unittest.TestCase):
         self.con.rollback()
         self.assertEqual(self.load()["containers"], [["c1", "x", "p", str(self.wt)]])  # nothing removed unconfirmed
         self.assertEqual(cleanup.meta_get(self.con, cleanup.DOCKER_LEFT + os.path.realpath(self.wt)),
-                         {"d1/host": {"c1": "x"}})
+                         {"?": {"c1": {"name": "x", "on": ["d1/host"]}}})
         res, remove = self._remove()
         self.assertEqual(res, "Docker 컨테이너 내림: x, 워크트리 삭제, 로컬 브랜치 없음")
         remove.assert_called_once()
@@ -398,7 +390,7 @@ class ComposeDownTest(unittest.TestCase):
         remove.assert_not_called()
         self.con.rollback()
         self.assertEqual(cleanup.meta_get(self.con, cleanup.DOCKER_LEFT + os.path.realpath(self.wt)),
-                         {"a/A": {"c1": "x"}, "b/B": {"c1": "x"}})
+                         {"?": {"c1": {"name": "x", "on": ["a/A", "b/B"]}}})
         on_b = self.load() | {"fail": []}
         self.state = on_b | {"containers": [], "daemon": "a/A"}  # back on A, which has none of the worktree's
         self.save()
@@ -408,12 +400,59 @@ class ComposeDownTest(unittest.TestCase):
         remove.assert_not_called()
         self.con.rollback()
         self.assertEqual(cleanup.meta_get(self.con, cleanup.DOCKER_LEFT + os.path.realpath(self.wt)),
-                         {"b/B": {"c1": "x"}})
+                         {"?": {"c1": {"name": "x", "on": ["b/B"]}}})
         self.state = on_b  # B again: c1 goes, then the worktree
         self.save()
         res, remove = self._remove()
         self.assertEqual(res, "Docker 컨테이너 내림: x, 워크트리 삭제, 로컬 브랜치 없음")
         self.assertEqual(self.con.execute("SELECT count(*) FROM meta").fetchone()[0], 0)
+
+    def test_unconfirmed_listing_settled_by_the_candidate_that_has_the_container(self):
+        # A answers the listing, then the context's endpoint briefly moves to B; afterwards only A answers (B is gone).
+        # A has c1, so removing it there settles the guess made about B too
+        self.ps(("c1", "x", "p", str(self.wt)))
+        self.state |= {"daemon": "a/A", "after_list": {"daemon": "b/B"}}
+        self.save()
+        res, remove = self._remove()
+        self.assertIsInstance(res, cleanup.DockerLeft)
+        remove.assert_not_called()
+        self.con.rollback()
+        self.state = self.load() | {"daemon": "a/A"}
+        self.save()
+        res, remove = self._remove()
+        self.assertEqual(res, "Docker 컨테이너 내림: x, 워크트리 삭제, 로컬 브랜치 없음")
+        self.assertEqual(self.con.execute("SELECT count(*) FROM meta").fetchone()[0], 0)
+        # the other way round: B answered the listing (c1 is B's), afterwards only B answers
+        self.ps(("c1", "x", "p", str(self.wt)))
+        self.state |= {"infos": ["a/A"], "daemon": "b/B"}
+        self.save()
+        res, _ = self._remove()
+        self.assertIsInstance(res, cleanup.DockerLeft)
+        self.con.rollback()
+        res, remove = self._remove()
+        self.assertEqual(res, "Docker 컨테이너 내림: x, 워크트리 삭제, 로컬 브랜치 없음")
+        self.assertEqual(self.con.execute("SELECT count(*) FROM meta").fetchone()[0], 0)
+
+    def test_unconfirmed_record_does_not_settle_a_confirmed_one(self):
+        # c1 is left on d1 (confirmed); an unconfirmed listing later must not move it into the guess
+        self.ps(("c1", "x", "p", str(self.wt)), fail=["c1"])
+        res, _ = self._remove()
+        self.assertIsInstance(res, cleanup.DockerLeft)
+        self.con.rollback()
+        self.state = self.load() | {"infos": [None]}
+        self.save()
+        res, _ = self._remove()
+        self.assertIsInstance(res, cleanup.DockerLeft)
+        self.con.rollback()
+        self.assertEqual(cleanup.meta_get(self.con, cleanup.DOCKER_LEFT + os.path.realpath(self.wt)),
+                         {"d1/host": {"c1": "x"}})
+        # another daemon without c1 does not clear d1's record
+        self.state = self.load() | {"containers": [], "daemon": "e2/engine"}
+        self.save()
+        res, remove = self._remove()
+        self.assertIsInstance(res, cleanup.DockerLeft)
+        self.assertEqual(res.left, ["x"])
+        remove.assert_not_called()
 
     def test_empty_listing_on_a_changing_daemon_keeps_the_worktree_once(self):
         self.ps()

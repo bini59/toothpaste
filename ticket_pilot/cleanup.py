@@ -358,8 +358,11 @@ def compose_down(con, path: str) -> list[str]:
     record is dropped only once a listing of that daemon succeeds and nothing of the worktree is left there.
     Within one cleanup every docker command goes to the context current at its start (`_pin`). The daemon ID is
     taken right before and right after the listing: unless both are read and equal, the listing's source is not
-    confirmed, so nothing is removed or dropped, the listed containers are recorded on each daemon that was read
-    (either may have answered), and DockerLeft keeps the worktree. The ID is checked once more after the last
+    confirmed, so nothing is removed or dropped, the listed containers are recorded once as unconfirmed (`?`) with
+    the daemons that were read as candidates (either may have answered), and DockerLeft keeps the worktree. An
+    unconfirmed container is settled by the first confirmed listing of a candidate that has it (container IDs are
+    unique, so it was that daemon's: removed there, or recorded as left on it), or once every candidate's confirmed
+    listing lacks it (no candidate: the first confirmed listing settles it). The ID is checked once more after the last
     command: when it differs or cannot be read, the listed containers are recorded as left on the confirmed daemon,
     no record is dropped, and DockerLeft keeps the worktree."""
     key = DOCKER_LEFT + os.path.realpath(path)
@@ -381,7 +384,6 @@ def compose_down(con, path: str) -> list[str]:
             raise DockerLeft(_names(pending), [])
         return []
     listed_on = _daemon_id(pin)
-    others = {d: c for d, c in pending.items() if d != daemon}  # e.g. Desktop stopped, the CLI fell back to Engine
     paths = {path.rstrip("/"), os.path.realpath(path)}
     mine: list[tuple[str, str, str]] = []
     shared: set[str] = set()  # projects that also have containers of another checkout
@@ -396,13 +398,19 @@ def compose_down(con, path: str) -> list[str]:
             shared.add(project)
     if daemon is None or listed_on != daemon:
         # which daemon answered the listing is not confirmed (the first ID was unreadable, or the target changed or
-        # stopped answering around it): nothing is removed or dropped, the listed containers are recorded on every
-        # daemon that may have answered (each record is cleared only by a listing of that daemon), and the worktree
-        # waits for a cleanup whose listing is confirmed
+        # stopped answering around it): nothing is removed or dropped, the listed containers are recorded once as
+        # unconfirmed, with every daemon that may have answered as a candidate (settled by confirmed listings, see
+        # below), and the worktree waits for a cleanup whose listing is confirmed
         keep = {d: dict(c) for d, c in pending.items()}
-        for d in {daemon, listed_on} - {None}:
-            if mine:
-                keep[d] = {**keep.get(d, {}), **{cid: name for cid, name, _ in mine}}
+        on = sorted({daemon, listed_on} - {None})  # empty: no ID was readable, any daemon may have answered
+        unsure = keep.get(UNSURE, {})
+        known = {cid for d, c in pending.items() if d != UNSURE for cid in c}  # already confirmed on a daemon
+        for cid, name, _ in mine:
+            if cid not in known:
+                prev = unsure[cid]["on"] if cid in unsure else on
+                unsure[cid] = {"name": name, "on": sorted(set(prev) | set(on)) if prev and on else []}
+        if unsure:
+            keep[UNSURE] = unsure
         _keep_left(con, key, pending, keep, changed=True)
     downed: list[str] = []
     left: list[tuple[str, str]] = []
@@ -426,6 +434,18 @@ def compose_down(con, path: str) -> list[str]:
         if mine:
             keep[daemon] = {**pending.get(daemon, {}), **{cid: name for cid, name, _ in mine}}
         _keep_left(con, key, pending, keep, changed=True)
+    # records of other daemons stay (e.g. Desktop stopped, the CLI fell back to Engine); this daemon's is replaced
+    others = {d: c for d, c in pending.items() if d not in (daemon, UNSURE)}
+    listed = {c[0] for c in mine}
+    unsure = {}
+    for cid, v in pending.get(UNSURE, {}).items():
+        if cid in listed:
+            continue  # it was this daemon's: removed now, or recorded as left on it below
+        on = [d for d in v.get("on") or [] if d != daemon]
+        if on:  # another candidate may still have it; no candidate, or none left: this listing settles it
+            unsure[cid] = {**v, "on": on}
+    if unsure:
+        others[UNSURE] = unsure
     if left:
         others[daemon] = dict(left)
     _keep_left(con, key, pending, others, downed)
@@ -433,10 +453,12 @@ def compose_down(con, path: str) -> list[str]:
 
 
 DOCKER_LEFT = "docker_left:"
+UNSURE = "?"  # {container id: {"name", "on": candidate daemons}} listed where the answering daemon was not confirmed
 
 
 def _names(records: dict) -> list[str]:
-    return sorted({cid: name for c in records.values() for cid, name in c.items()}.values())  # one per container
+    names = {cid: v["name"] if d == UNSURE else v for d, c in records.items() for cid, v in c.items()}
+    return sorted(names.values())  # one per container
 
 
 def _daemon_id(pin: dict) -> str | None:
