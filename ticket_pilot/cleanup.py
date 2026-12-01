@@ -16,7 +16,8 @@ When every merged PR is live, the worktree is removed right away (`git worktree 
 local runner with `orca worktree rm`, verified with `git worktree list` + the path), then the local branch is deleted. The
 remote branch and the PR stay. Before that, docker compose projects whose working_dir is the worktree (agent preview
 containers, often `restart: unless-stopped`) are taken down; volumes stay (`compose_down`, TOOTHPASTE-135). They do
-not keep the worktree: they would restart forever and block it.
+not keep the worktree: they would restart forever and block it. Containers listed but not removable (the daemon
+went away midway) do: the removal stops with an error and the next scan retries.
 
 Skipped tickets (건너뜀, e.g. dropped with 그만두기; 2026-10-23) need no production check: their worktree is
 removed as soon as no agent or unmanaged dev server runs in it, uncommitted/unpushed work included. A server
@@ -263,7 +264,11 @@ def remove(con, path: str, repo_path: str, branch: str, wait_s: int = 120, force
     worktree_dev.stop(con, path)
     if checkout_id and not R.owns_checkout(path, branch, checkout_id):
         raise RuntimeError("삭제를 준비하는 동안 워크트리가 바뀌었어요")
-    downed = compose_down(con, path)
+    left = None
+    try:
+        downed = compose_down(con, path)
+    except DockerLeft as e:
+        downed, left = e.downed, e
     if downed:
         docker_note = "Docker 컨테이너 내림: " + ", ".join(downed) + ", "
         # recorded now: the containers are gone even if the worktree removal below fails (or Orca is still at it)
@@ -271,6 +276,9 @@ def remove(con, path: str, repo_path: str, branch: str, wait_s: int = 120, force
         con.commit()
     else:
         docker_note = ""
+    if left is not None:
+        # keep the worktree (and the run unremoved): the next scan finds it again and retries the containers
+        raise left
     if checkout_id or not _legacy(path):
         R.remove(repo_path, path, force=force)
         return docker_note + "워크트리 삭제, " + _drop_branch(repo_path, branch)
@@ -280,6 +288,14 @@ def remove(con, path: str, repo_path: str, branch: str, wait_s: int = 120, force
             return docker_note + "워크트리 삭제, " + _drop_branch(repo_path, branch)
         time.sleep(3)
     return None
+
+
+class DockerLeft(RuntimeError):
+    """Containers of the worktree were listed but could not all be removed; `downed` were."""
+
+    def __init__(self, left: list[str], downed: list[str]):
+        super().__init__("Docker 컨테이너를 내리지 못해 워크트리 유지 (다음 정리에서 재시도): " + ", ".join(left))
+        self.left, self.downed = left, downed
 
 
 COMPOSE_PROJECT = "com.docker.compose.project"
@@ -316,7 +332,9 @@ def compose_down(con, path: str) -> list[str]:
     project label (a network the main checkout creates under the same name, before or during this, has another ID),
     and only once the project has no container left and nothing is attached; volumes stay. A network whose
     containers were all removed before this cleanup stays: nothing ties it to this worktree any more.
-    Returns the names of the containers actually removed; no Docker or a stopped daemon is skipped silently."""
+    Returns the names of the containers actually removed; no Docker or a stopped daemon is skipped silently. Once
+    containers were listed, one that is still there after `rm -f` raises DockerLeft (after the network step), so the
+    caller keeps the worktree and the next cleanup retries (e.g. the daemon went away in between)."""
     if not shutil.which("docker"):  # no Docker here (e.g. inside tp's own container, TP-164)
         return []
     fmt = "{{.ID}}\t{{.Names}}\t{{.Label \"%s\"}}\t{{.Label \"%s\"}}" % (COMPOSE_PROJECT, COMPOSE_DIR)
@@ -344,10 +362,24 @@ def compose_down(con, path: str) -> list[str]:
     nets = {project: _project_networks(con, path, project, [c[0] for c in mine if c[2] == project])
             for project in sorted(own)}  # taken before anything is stopped
     _docker(con, path, ["stop", *(c[0] for c in mine)], timeout=180)  # graceful first; rm -f below makes sure
-    downed = [name for cid, name, _ in mine if _docker(con, path, ["rm", "-f", cid])]
+    downed, left = [], []
+    for cid, name, _ in mine:
+        if _docker(con, path, ["rm", "-f", cid]):
+            downed.append(name)
+        elif _exists(con, path, cid):
+            left.append(name)
     for project, ids in nets.items():
         _drop_networks(con, path, project, ids)
+    if left:
+        raise DockerLeft(left, downed)
     return downed
+
+
+def _exists(con, path: str, cid: str) -> bool:
+    """False only when Docker answers that the container is gone (removed meanwhile); an unreachable daemon counts
+    as still there."""
+    q = _docker(con, path, ["ps", "-aq", "--no-trunc", "--filter", f"id={cid}"])
+    return q is None or bool(q.stdout.strip())
 
 
 def _project_networks(con, path: str, project: str, cids: list[str]) -> list[str]:

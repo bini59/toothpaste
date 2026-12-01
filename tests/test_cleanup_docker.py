@@ -23,7 +23,10 @@ st = json.load(open(sf))  # {"containers": [[id, name, project, working_dir]], "
 # a container is attached to every network of its project, unless "remembers" lists the NetworkIDs it keeps
 def label(flt):
     return flt.split("=", 2)[2] if flt.count("=") == 2 else None
-if a[0] == "ps":
+if a[0] == "ps" and a[a.index("--filter") + 1].startswith("id="):
+    cid = a[a.index("--filter") + 1][3:]
+    print("\n".join(c[0] for c in st["containers"] if c[0] == cid))
+elif a[0] == "ps":
     proj = label(a[a.index("--filter") + 1])
     for c in st["containers"]:
         if proj is None:
@@ -40,6 +43,10 @@ elif a[0] == "stop":
 elif a[0] == "rm":
     if a[2] in st.get("fail", []):
         sys.exit("boom")
+    if a[2] in st.get("vanish", []):  # removed elsewhere meanwhile
+        st["containers"] = [c for c in st["containers"] if c[0] != a[2]]
+        json.dump(st, open(sf, "w"))
+        sys.exit("No such container")
     st["containers"] = [c for c in st["containers"] if c[0] != a[2]]
     if a[2] in st.get("creates", {}):  # something else starts a container of the project meanwhile
         st["containers"].append(st["creates"].pop(a[2]))
@@ -79,8 +86,9 @@ class ComposeDownTest(unittest.TestCase):
         ev.start()
         self.addCleanup(ev.stop)
 
-    def ps(self, *rows, networks=None, fail=(), creates=None, new_nets=None, gone=None, remembers=None):
+    def ps(self, *rows, networks=None, fail=(), creates=None, new_nets=None, gone=None, remembers=None, vanish=()):
         self.state = {"containers": [list(r) for r in rows], "networks": networks or {}, "fail": list(fail),
+                      "vanish": list(vanish),
                       "creates": creates or {}, "new_nets": new_nets or {}, "gone": gone or {},
                       "remembers": remembers or {}}
         self.save()
@@ -174,12 +182,49 @@ class ComposeDownTest(unittest.TestCase):
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(self.events, [])
 
-    def test_failed_removal_is_an_error_event_and_not_reported(self):
+    def test_failed_removal_is_an_error_event_and_raises(self):
         self.ps(("c1", "x", "p", str(self.wt)), ("c2", "y", "p", str(self.wt)), networks={"n1": ["p", 0]}, fail=["c1"])
-        self.assertEqual(cleanup.compose_down(self.con, str(self.wt)), ["y"])
+        with self.assertRaises(cleanup.DockerLeft) as ctx:
+            cleanup.compose_down(self.con, str(self.wt))
+        self.assertEqual((ctx.exception.left, ctx.exception.downed), (["x"], ["y"]))
         self.assertEqual([k for k, _ in self.events], ["error"])
         self.assertIn("boom", self.events[0][1])
         self.assertEqual(list(self.load()["networks"]), ["n1"])  # c1 still in the project
+
+    def test_container_removed_elsewhere_meanwhile_is_not_a_failure(self):
+        self.ps(("c1", "x", "p", str(self.wt)), ("c2", "y", "p", str(self.wt)), vanish=["c1"])
+        self.assertEqual(cleanup.compose_down(self.con, str(self.wt)), ["y"])
+
+    def _remove(self, **kw):
+        with mock.patch.object(cleanup.worktree_dev, "stop"), mock.patch.object(cleanup, "_legacy", return_value=False), \
+                mock.patch.object(cleanup.R, "remove", **kw) as remove, \
+                mock.patch.object(cleanup, "_drop_branch", return_value="로컬 브랜치 없음"):
+            try:
+                return cleanup.remove(self.con, str(self.wt), str(self.dir / "repos" / "site"), ""), remove
+            except Exception as e:  # noqa: BLE001
+                return e, remove
+
+    def test_daemon_lost_after_listing_keeps_the_worktree_for_a_retry(self):
+        self.ps(("c1", "x", "p", str(self.wt)), ("c2", "y", "p", str(self.wt)), fail=["c1"])
+        res, remove = self._remove()
+        self.assertIsInstance(res, cleanup.DockerLeft)
+        remove.assert_not_called()
+        self.assertIn(("cleanup", "t-1: Docker 컨테이너 내림: y"), self.events)
+        # the daemon is back: the next cleanup takes the container that was left, then the worktree
+        self.state = self.load() | {"fail": []}
+        self.save()
+        self.events.clear()
+        res, remove = self._remove()
+        self.assertEqual(res, "Docker 컨테이너 내림: x, 워크트리 삭제, 로컬 브랜치 없음")
+        remove.assert_called_once()
+        self.assertEqual(self.load()["containers"], [])
+
+    def test_daemon_down_for_the_whole_removal_still_removes_the_worktree(self):
+        self.ps(("c1", "x", "p", str(self.wt)))
+        (self.dir / "down").touch()
+        res, remove = self._remove()
+        self.assertEqual(res, "워크트리 삭제, 로컬 브랜치 없음")
+        remove.assert_called_once()
 
     def test_remove_reports_the_containers_in_its_note(self):
         self.ps(("c1", "cpr-dashboard-pti141", "pti-141", str(self.wt)))
