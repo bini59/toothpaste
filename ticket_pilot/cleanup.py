@@ -14,7 +14,12 @@ runs now (`track.deployed_sha`: prod CodePipeline / deploy workflow, ECS rollout
           compares the code and records live / not_live for that deployed sha (`tp cleanup-verdict`)
 When every merged PR is live, the worktree is removed right away (`git worktree remove`; worktrees Orca made before the
 local runner with `orca worktree rm`, verified with `git worktree list` + the path), then the local branch is deleted. The
-remote branch and the PR stay.
+remote branch and the PR stay. Before that, docker compose containers whose working_dir is the worktree (agent
+preview containers, often `restart: unless-stopped`) are removed by the IDs listed (`docker rm -f`, not `compose down`,
+so containers another checkout starts under the same project name meanwhile stay), then their compose networks if
+nothing is attached any more; volumes stay (`compose_down`, TOOTHPASTE-135). Running containers do not keep the
+worktree (they would restart forever and block it); a failing listing or container removal does: the removal stops
+with an error and the next scan retries.
 
 Skipped tickets (건너뜀, e.g. dropped with 그만두기; 2026-10-23) need no production check: their worktree is
 removed as soon as no agent or unmanaged dev server runs in it, uncommitted/unpushed work included. A server
@@ -261,15 +266,126 @@ def remove(con, path: str, repo_path: str, branch: str, wait_s: int = 120, force
     worktree_dev.stop(con, path)
     if checkout_id and not R.owns_checkout(path, branch, checkout_id):
         raise RuntimeError("삭제를 준비하는 동안 워크트리가 바뀌었어요")
+    try:
+        downed = compose_down(path)
+    except DockerError as e:
+        downed, failed = e.downed, e
+    else:
+        failed = None
+    docker_note = "Docker 컨테이너 내림: " + ", ".join(downed) + ", " if downed else ""
+    if downed:
+        # recorded now: the containers are gone even if the worktree removal below fails (or Orca is still at it)
+        event(con, "cleanup", f"{os.path.basename(path)}: {docker_note.rstrip(', ')}")
+        con.commit()
+    if failed is not None:
+        raise failed  # the worktree stays and the run stays a cleanup candidate: the next cleanup tries again
     if checkout_id or not _legacy(path):
         R.remove(repo_path, path, force=force)
-        return "워크트리 삭제, " + _drop_branch(repo_path, branch)
+        return docker_note + "워크트리 삭제, " + _drop_branch(repo_path, branch)
     orca_json(["worktree", "rm", "--worktree", f"path:{path}", *(["--force"] if force else [])], timeout=300)
     for _ in range(wait_s // 3):
         if _gone(path, repo_path):
-            return "워크트리 삭제, " + _drop_branch(repo_path, branch)
+            return docker_note + "워크트리 삭제, " + _drop_branch(repo_path, branch)
         time.sleep(3)
     return None
+
+
+class DockerError(RuntimeError):
+    """Listing or taking down the worktree's containers failed; `downed` were removed before that."""
+
+    def __init__(self, msg: str, downed: list[str]):
+        super().__init__(f"Docker 컨테이너를 내리지 못해 워크트리 유지 (다음 정리에서 재시도): {msg}")
+        self.downed = downed
+
+
+COMPOSE_PROJECT = "com.docker.compose.project"
+COMPOSE_DIR = "com.docker.compose.project.working_dir"
+
+
+def _inside(d: str, paths: set[str]) -> bool:
+    return any(d == p or d.startswith(p + "/") for p in paths)
+
+
+def _docker(args: list[str], timeout: int) -> str:
+    """docker without tp's own COMPOSE_* environment, from "/" (no compose file is loaded). Stdout, or DockerError."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
+    try:
+        q = run(["docker", *args], cwd="/", env=env, check=False, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise DockerError(f"docker {' '.join(args[:2])}: {str(e)[-300:]}", [])
+    if q.returncode:
+        raise DockerError(f"docker {' '.join(args[:2])}: {(q.stderr or q.stdout).strip()[-300:] or q.returncode}", [])
+    return q.stdout
+
+
+def compose_down(path: str) -> list[str]:
+    """Take down the docker compose containers started from this worktree (TOOTHPASTE-135): agents run
+    `docker compose up` there for previews, and `restart: unless-stopped` would bring them back forever.
+    Found with `docker ps -a` by the compose working_dir label (the worktree or below it, through symlinks too; one-off
+    `compose run` and orphan containers carry it too). Only the listed containers go, by ID (`docker rm -f`): not
+    `docker compose down`, which lists the project again and would also take containers another checkout (e.g. the
+    main one) started under the same project name after our listing. Their compose networks (IDs read before the
+    removal) go right after each project's removal only when no container of any state (another checkout's stopped
+    one too) is left in that project or on that network; a network still referenced, or one that cannot be removed,
+    stays (harmless). Volumes stay. No Docker, or a daemon that does not answer `docker info`, is skipped (like
+    docker_prune). A failing listing, inspect or
+    container removal raises DockerError: the caller keeps the worktree and the next cleanup tries again. Nothing is
+    recorded between cleanups. Out of scope: the Docker context or daemon changing during a cleanup (one Docker
+    Desktop per host). Returns the names of the containers taken down."""
+    if not shutil.which("docker"):  # no Docker here (e.g. inside tp's own container, TP-164)
+        return []
+    try:
+        _docker(["info", "--format", "{{.ServerVersion}}"], timeout=30)
+    except DockerError:
+        return []  # Docker Desktop not running
+    fmt = "{{.ID}}\t{{.Names}}\t{{.Label \"%s\"}}\t{{.Label \"%s\"}}" % (COMPOSE_PROJECT, COMPOSE_DIR)
+    out = _docker(["ps", "-a", "--filter", f"label={COMPOSE_DIR}", "--format", fmt], timeout=30)
+    paths = {path.rstrip("/"), os.path.realpath(path)}
+    mine: dict[str, list[tuple[str, str]]] = {}  # project: [(id, name)]
+    for ln in out.splitlines():
+        parts = ln.split("\t")
+        if len(parts) != 4 or not parts[3]:
+            continue
+        cid, name, project, wd = parts
+        if _inside(wd.rstrip("/"), paths) or _inside(os.path.realpath(wd), paths):
+            mine.setdefault(project, []).append((cid, name))
+    downed: list[str] = []
+    for project, cs in sorted(mine.items()):
+        ids = [cid for cid, _ in cs]
+        try:
+            nets = _docker(["inspect", "--format", "{{range .NetworkSettings.Networks}}{{.NetworkID}} {{end}}", *ids],
+                           timeout=60)
+            _docker(["rm", "-f", *ids], timeout=180)
+        except DockerError as e:
+            e.downed = downed  # the caller records these, then keeps the worktree
+            raise
+        downed += [name for _, name in cs]
+        # right away, per project: a later project failing must not skip it (its containers are gone from the
+        # next listing, so the next cleanup could not find these network IDs again)
+        for nid in dict.fromkeys(nets.split()):
+            _drop_network(nid, project)
+    return downed
+
+
+def _drop_network(nid: str, project: str) -> None:
+    """Remove the worktree project's compose network once nothing uses it. Kept: bridge/host or another project's
+    network (label), one with an attached container, and one any container still references, stopped or created
+    ones included (`.Containers` lists only running endpoints, and a stopped main checkout container of the same
+    project would not start again without its network; TOOTHPASTE-135 review). Errors keep the network."""
+    if not project:
+        return
+    try:
+        info = _docker(["network", "inspect", "--format",
+                        "{{index .Labels \"%s\"}}\t{{len .Containers}}\t{{.Name}}" % COMPOSE_PROJECT, nid], timeout=30)
+        label, count, name = (info.strip().split("\t") + ["", "", ""])[:3]
+        if label != project or count != "0" or not name:
+            return
+        for flt in (f"label={COMPOSE_PROJECT}={project}", f"network={nid}", f"network={name}"):
+            if _docker(["ps", "-a", "-q", "--filter", flt], timeout=30).strip():
+                return  # a container (in any state) of the project, or one on this network, is left
+        _docker(["network", "rm", nid], timeout=60)
+    except DockerError:
+        pass  # gone already, or something attached in the meantime: the network stays
 
 
 def _finish(con, path: str, runs: list, base: dict, note: str, label: str, methods: str, how: str, key: str, gid: str,

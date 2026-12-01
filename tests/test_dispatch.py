@@ -458,7 +458,7 @@ class CheckoutIdentityTest(unittest.TestCase):
         git_dir = git("rev-parse", "--absolute-git-dir", cwd=checkout)
         checkout_id = runner.mark_checkout(checkout)
         self.assertTrue(runner.owns_checkout(checkout, "tp/a", checkout_id))
-        with mock.patch.object(cleanup.worktree_dev, "stop"):
+        with mock.patch.object(cleanup.worktree_dev, "stop"), mock.patch.object(cleanup, "compose_down", return_value=[]):
             cleanup.remove(None, checkout, str(repo), "tp/a", checkout_id=checkout_id)
 
         git("worktree", "add", "-qb", "tp/a", checkout)
