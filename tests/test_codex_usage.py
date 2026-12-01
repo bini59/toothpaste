@@ -65,13 +65,16 @@ input()
         self.assertEqual(caught.exception.code, 'account_changed')
 
     def test_timeout_and_bounded_output(self):
-        for script, code in [('import time; time.sleep(10)', 'timeout'),
-                             ('print("x"*1100000); input()', 'invalid_response')]:
+        # TOOTHPASTE-132: the size case gets a generous timeout. Starting a child Python and reading 1.1MB can take
+        # longer than 0.15s on a busy macOS runner (parallel unit files, sitecustomize), and then the deadline fires
+        # first. It still ends as soon as the output passes 1MB, so it never waits for the 5s.
+        for script, timeout, code, limit in [('import time; time.sleep(10)', .15, 'timeout', 2),
+                                             ('print("x"*1100000); input()', 5, 'invalid_response', 5)]:
             start = time.monotonic()
             with self.assertRaises(UsageError) as caught:
-                self.fake(script, .15)
+                self.fake(script, timeout)
             self.assertEqual(caught.exception.code, code)
-            self.assertLess(time.monotonic()-start, 2)
+            self.assertLess(time.monotonic()-start, limit)
 
     def test_stray_non_json_line_is_skipped(self):
         buckets, _ = self.fake('''
