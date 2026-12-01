@@ -61,7 +61,9 @@ AGENT_CONFIG = (
                        "antigravity-cli/skills")),  # skills.py's Antigravity CLI location
 )
 # never a mount source, wherever a link leads (agent_mounts): the agents' login files
-LOGIN_NAMES = {".credentials.json", "auth.json", "oauth_creds.json", "google_accounts.json", ".claude.json"}
+LOGIN_NAMES = {".credentials.json", "auth.json", "oauth_creds.json", "google_accounts.json", ".claude.json",
+               "credentials.json", ".netrc", ".git-credentials", "id_rsa", "id_ed25519", "id_ecdsa", ".env"}
+DIR_SCAN_MAX = 5000  # a folder to mount is read whole for login files; a bigger one is not mounted (agent_mounts)
 SIG = "# tp-sha256: "  # the last line of an override tp writes: an edited file no longer matches it (_unedited)
 HOST_VALUE_RE = r"localhost|127\.0\.0\.1|/Users/|/opt/homebrew|/Applications/"
 
@@ -208,7 +210,8 @@ def agent_mounts(home: str = CONTAINER_HOME, refused: list | None = None) -> lis
     """[(host path, container path)] of the agents' settings that exist on the host (AGENT_CONFIG), the container
     path under the container's HOME (the image's /home/node, or the host home after tp mode docker).
     The source is the real path (a link resolved), and it must stay a settings entry: inside an agent folder only an
-    allowed entry, never a folder holding an agent folder (~, ~/.codex), never a login file. A link leading elsewhere is
+    allowed entry, never a folder holding an agent folder (~, ~/.codex), never a login file nor a folder with one
+    anywhere in it (_login_inside: docker shows every file of a mounted folder). A link leading elsewhere is
     left out and goes to refused as "entry → real path". Links inside a mounted folder resolve in the container (its
     own files there), so they cannot show the host's."""
     roots = agent_roots()
@@ -225,11 +228,29 @@ def agent_mounts(home: str = CONTAINER_HOME, refused: list | None = None) -> lis
             safe = (real.name not in LOGIN_NAMES and not any(r.is_relative_to(real) for r in roots)
                     and (not any(real.is_relative_to(r) for r in roots)
                          or any(real.is_relative_to(a) for a in allowed)))
-            if safe:
+            found = _login_inside(real) if safe and real.is_dir() else None
+            if safe and not found:
                 out.append((str(real), f"{home.rstrip('/')}/{rel}/{name}"))
             elif refused is not None:
-                refused.append(f"{src} → {real}")
+                refused.append(f"{src} → {real}" + (f" ({found})" if found else ""))
     return out
+
+
+def _login_inside(folder: Path) -> str | None:
+    """Why a folder to mount read-only must not be (None: fine): a login file anywhere under it (docker shows every
+    plain file in it), a subfolder it cannot read, or more entries than DIR_SCAN_MAX to check. Links are not followed:
+    in the container they resolve to its own files."""
+    n, errors = 0, []
+    for top, dirs, files in os.walk(folder, onerror=errors.append):
+        if errors:
+            return f"읽지 못한 폴더 {errors[0].filename}"
+        for name in files + dirs:
+            n += 1
+            if name in LOGIN_NAMES:
+                return f"로그인 파일 {Path(top, name).relative_to(folder)}"
+        if n > DIR_SCAN_MAX:
+            return f"항목이 {DIR_SCAN_MAX}개보다 많아 다 확인하지 못함"
+    return f"읽지 못한 폴더 {errors[0].filename}" if errors else None
 
 
 def login_overlap(paths) -> list[str]:
@@ -530,7 +551,7 @@ def _refused_warning(refused) -> list[str]:
     if not refused:
         return []
     return [f"연결하지 않은 항목 {len(refused)}개: 실제 위치가 설정 파일이 아니에요(로그인 파일, 에이전트 폴더의 다른 곳, "
-            f"에이전트 폴더를 담은 폴더) ({'; '.join(refused[:5])}" + ("; …" if len(refused) > 5 else "")
+            f"에이전트 폴더를 담은 폴더, 로그인 파일이 든 폴더) ({'; '.join(refused[:8])}" + ("; …" if len(refused) > 8 else "")
             + "). 쓰려면 그 링크를 설정 파일·폴더로 바꾸세요"]
 
 
@@ -763,6 +784,24 @@ def _compose_files() -> list[str]:
             "-f", "compose.update.yaml"]
 
 
+def _up_again() -> str:
+    """The command that recreates the installed container with its compose files (_compose_files)."""
+    return f"cd {DOCKER_DIR} && docker compose {' '.join(_compose_files() + ['up', '-d', '--no-deps', 'tp'])}"
+
+
+def _unsigned_ours(old: str, st: dict, uid: int, gid: int, home: str) -> bool:
+    """old is an override tp mode docker wrote before the signature (SIG), unchanged since: the text override_yaml makes
+    from the state's entries. Only the entries old binds count: the switch left out what did not exist then, and a
+    folder made later is no edit."""
+    j = json.dumps
+    there = lambda p: f"        source: {j(p)}\n" in old  # noqa: E731
+    gc = st.get("gitconfig")
+    return old == override_yaml([p for p in st.get("mounts") or [] if there(p)], uid, gid, home,
+                                gc if gc and there(gc) else None,
+                                [tuple(m) for m in st.get("agent") or [] if there(m[0])],
+                                bool(st.get("home_volume"))).rsplit(SIG, 1)[0]
+
+
 def agents(apply: bool = False):
     """tp mode agents (TOOTHPASTE-141): the host's agent settings into the container, read-only, logins apart.
     After tp mode docker: the whole override again (HOME on its own volume). A compose-only install: an override with
@@ -780,10 +819,7 @@ def _agents(apply: bool):
     old = OVERRIDE.read_text() if OVERRIDE.is_file() else ""
     if switched:  # tp mode docker wrote the override: write it again from its state
         uid, gid, home = os.getuid(), os.getgid(), str(Path.home())
-        # what tp wrote last: a signed file, or one from before the signature, the same text again from the state
-        ours = not old or _unedited(old) or old == override_yaml(
-            [p for p in st["mounts"] if os.path.exists(p)], uid, gid, home, st.get("gitconfig"),
-            [tuple(m) for m in st.get("agent") or []], bool(st.get("home_volume"))).rsplit(SIG, 1)[0]
+        ours = not old or _unedited(old) or _unsigned_ours(old, st, uid, gid, home)
         j = dict(st)
         j.pop("legacy", None)
         refused = _docker_home(j)
@@ -797,7 +833,7 @@ def _agents(apply: bool):
         if not ours:
             raise SystemExit(f"{OVERRIDE}을 tp mode docker가 쓴 뒤 고친 것 같아 바꾸지 않았어요. 고친 부분(포트, 환경, "
                              "마운트 등)을 아래 내용에 옮겨 그 파일을 바꾼 뒤 컨테이너를 다시 만드세요 "
-                             f"(cd {DOCKER_DIR} && docker compose up -d --no-deps tp):\n\n" + text.rsplit(SIG, 1)[0])
+                             f"({_up_again()}):\n\n" + text.rsplit(SIG, 1)[0])
     else:
         home = CONTAINER_HOME
         agent = agent_mounts(home, refused)
@@ -845,7 +881,7 @@ def _agents(apply: bool):
     if switched:
         state_path().write_text(json.dumps(j, ensure_ascii=False, indent=1))
     files = _compose_files()
-    again = f"cd {DOCKER_DIR} && docker compose {' '.join(files + ['up', '-d', '--no-deps', 'tp'])}"
+    again = _up_again()
     if not _container_running():
         print(f"\n{OVERRIDE.name}를 썼어요. 컨테이너를 시작하면 연결돼요 (설치 중이면 docker_update_manager install이 "
               f"읽어요): {again}\n시작한 뒤 다시 bin/tp mode agents --apply (폴더 권한)")

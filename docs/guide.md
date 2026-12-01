@@ -31,10 +31,10 @@ Docker로 실행하기(선택, 기본은 위의 호스트 설치):
 에이전트 설정 연결(Docker): 컨테이너의 홈은 따로라 호스트의 에이전트 설정이 저절로 들어가지 않아요. `bin/tp mode agents`가 호스트에 있는 것만 읽기 전용으로 컨테이너 홈 아래에 연결해요(호스트 홈이 `/home/ubuntu`여도 컨테이너에서는 `/home/node/.claude/...`).
 - 대상: `~/.claude`의 `CLAUDE.md`, `settings.json`, `agents`, `skills`, `commands` / `~/.codex`의 `config.toml`, `AGENTS.md`, `AGENTS.override.md`, `skills`, `prompts` / `~/.agents/skills` / `~/.gemini`의 `GEMINI.md`, `AGENTS.md`, `settings.json`, `commands`, `skills`, `config/`의 `GEMINI.md`, `AGENTS.md`, `mcp_config.json`, `skills`, `antigravity-cli/`의 `settings.json`, `skills`.
 - **로그인은 가져오지 않아요**(`.credentials.json`, `auth.json`, agy 로그인, `projects/`, `sessions/`, 캐시). 같은 토큰을 두 곳에서 갱신하면 한쪽이 로그아웃될 수 있어서, 컨테이너는 설정 → 에이전트에서 따로 로그인해요. 그래서 호스트에서 시작한 채팅·티켓 세션은 컨테이너에서 이어 갈 수 없고, Claude의 사용자 MCP 서버(로그인 정보와 같은 `~/.claude.json`에 있음)도 오지 않아요.
-- 링크는 실제 위치로 판단해요. 대상 항목이 로그인 파일, 에이전트 폴더의 다른 곳(`projects/`, `auth.json` 등), 에이전트 폴더를 담은 폴더(`~`)를 가리키면 연결하지 않고 미리보기에 그 항목을 알려 줘요. 쓰려면 그 링크를 설정 파일·폴더로 바꾸세요.
+- 링크는 실제 위치로 판단해요. 대상 항목이 로그인 파일, 에이전트 폴더의 다른 곳(`projects/`, `auth.json` 등), 에이전트 폴더를 담은 폴더(`~`)를 가리키면 연결하지 않고 미리보기에 그 항목을 알려 줘요. 폴더는 그 안 어디에도 로그인 파일(`auth.json`, `.credentials.json`, `oauth_creds.json`, `.netrc`, `id_rsa`, `.env` 등)이 없고 전부 읽을 수 있으며 항목이 5000개 이하일 때만 연결해요(읽기 전용이어도 폴더 안의 파일은 모두 보여요). 쓰려면 그 링크를 설정 파일·폴더로 바꾸세요.
 - `tp mode docker`로 바꾼 설치에서 등록된 경로(저장소, `worktree_root`, `clone_root`)가 홈이나 에이전트 폴더를 담거나 그 안에 있으면 호스트 로그인이 컨테이너에 보이므로 전환과 `tp mode agents`가 멈추고 그 경로를 알려 줘요. 홈 아래의 저장소 폴더로 바꾸세요.
 - 미리보기는 컨테이너에서 안 될 수 있는 것을 알려 줘요: 훅 명령, `config.toml`·gemini 설정의 localhost·호스트 경로 값, 연결한 폴더 밖을 가리키는 링크.
-- `--apply`는 `docker/compose.override.yaml`을 쓰고, 컨테이너에서 실행 중인 작업이 없으면 컨테이너를 다시 만들어요(있으면 나중에 실행할 명령을 알려 줘요). 다시 만들기가 실패하면 전의 override로 되돌려요. 컨테이너가 꺼져 있었다면 시작한 뒤 한 번 더 실행하세요(폴더 권한). 직접 만들었거나 tp가 쓴 뒤 고친 override(`tp mode docker`가 쓴 것 포함)는 바꾸지 않고 옮겨 넣을 줄(또는 새 파일 내용)을 보여 줘요. tp가 쓴 파일은 마지막 줄의 `# tp-sha256:`로 알아봐요.
+- `--apply`는 `docker/compose.override.yaml`을 쓰고, 컨테이너에서 실행 중인 작업이 없으면 컨테이너를 다시 만들어요(있으면 나중에 실행할 명령을 알려 줘요). 다시 만들기가 실패하면 전의 override로 되돌려요. 컨테이너가 꺼져 있었다면 시작한 뒤 한 번 더 실행하세요(폴더 권한). 직접 만들었거나 tp가 쓴 뒤 고친 override(`tp mode docker`가 쓴 것 포함)는 바꾸지 않고 옮겨 넣을 줄(또는 새 파일 내용)과 그 설치의 compose 파일(업데이트 관리자가 있으면 `compose.update.yaml` 포함)로 컨테이너를 다시 만드는 명령을 보여 줘요. tp가 쓴 파일은 마지막 줄의 `# tp-sha256:`로 알아봐요.
 - 호스트에서 고치면 폴더 안의 변경은 바로 보여요. 파일 하나로 연결된 것(`CLAUDE.md` 등)을 새 파일로 바꿔 저장하는 편집기로 고치면 컨테이너를 다시 시작해야 보여요. 호스트에 새 대상을 만들면 `bin/tp mode agents --apply`를 다시 실행하세요.
 - 연결한 파일은 읽기 전용이라 컨테이너 대시보드의 스킬·지침·MCP 편집으로는 바꿀 수 없어요. 호스트에서 고치세요.
 

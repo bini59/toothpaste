@@ -453,22 +453,50 @@ class ModeTest(unittest.TestCase):
         (h / "dot" / "auth.json").write_text(TOKEN)
         (h / ".agents").mkdir()
         (h / ".agents" / "skills").symlink_to(h)
+        # a folder with a login file anywhere in it: docker would show that file too
         (h / ".gemini" / "skills").symlink_to(h / "dot")
+        (h / "dot2" / "deep" / "x").mkdir(parents=True)
+        (h / "dot2" / "deep" / "x" / ".credentials.json").write_text(TOKEN)
+        (h / ".gemini" / "config" / "skills").symlink_to(h / "dot2")
+        (h / ".claude" / "commands").symlink_to(h / "clean")  # the user's own dotfiles, no login: fine
+        (h / "clean" / "review").mkdir(parents=True)
+        (h / "clean" / "review" / "SKILL.md").write_text("x")
         (h / ".codex" / "skills").symlink_to(h / ".claude" / "skills")  # another allowed entry: fine
         out = self.run_agents()
-        self.assertIn("연결하지 않은 항목 4개", out)
+        self.assertIn("연결하지 않은 항목 6개", out)
         for a in (".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md", ".agents/skills"):
             self.assertIn(f"{h / a} → ", out)
-        self.assertIn(f"{h / 'dot'} → /home/node/.gemini/skills", out)
+        self.assertIn(f"{h / '.gemini/skills'} → {h / 'dot'} (로그인 파일 auth.json)", out)
+        self.assertIn("(로그인 파일 deep/x/.credentials.json)", out)
+        self.assertIn(f"{h / 'clean'} → /home/node/.claude/commands", out)
         self.assertIn(f"{h / '.claude/skills'} → /home/node/.codex/skills", out)
         self.run_agents(apply=True)
         y = M.OVERRIDE.read_text()
-        for bad in ("auth.json", "projects", f'source: "{h}"\n', "CLAUDE.md", "GEMINI.md", ".agents"):
+        for bad in ("auth.json", "projects", f'source: "{h}"\n', "CLAUDE.md", "GEMINI.md", ".agents", f'"{h / "dot"}"',
+                    f'"{h / "dot2"}"', ".gemini/skills", ".gemini/config/skills"):
             self.assertNotIn(bad, y)
+        self.assertIn(f'source: "{h / "clean"}"', y)
         # the same through tp mode docker
         M.OVERRIDE.unlink()
         out = self.run_mode("docker")
-        self.assertIn("연결하지 않은 항목 4개", out)
+        self.assertIn("연결하지 않은 항목 6개", out)
+
+    def test_folder_too_big_or_unreadable_is_not_mounted(self):
+        self.agent_files()
+        h = self.home
+        (h / ".codex" / "prompts").mkdir()
+        for i in range(4):
+            (h / ".codex" / "prompts" / f"p{i}.md").write_text("x")
+        with mock.patch.object(M, "DIR_SCAN_MAX", 3):
+            self.assertIn("다 확인하지 못함", self.run_agents())
+        self.assertNotIn("다 확인하지 못함", self.run_agents())
+        if os.getuid() != 0:  # root reads everything
+            (h / ".codex" / "prompts" / "locked").mkdir(mode=0)
+            try:
+                out = self.run_agents()
+            finally:
+                (h / ".codex" / "prompts" / "locked").chmod(0o755)
+            self.assertIn("읽지 못한 폴더", out)
 
     def test_agents_keeps_an_edited_override_of_a_switch(self):
         """The override tp mode docker wrote and the user changed (a port, an env value): never replaced."""
@@ -486,6 +514,13 @@ class ModeTest(unittest.TestCase):
             self.assertIn(f'target: "{self.home}/.codex/prompts"', str(e.exception))
             self.assertEqual(M.OVERRIDE.read_text(), edited)
         self.assertEqual(self.docker.subs(), [])
+        # the manual step names the compose files of the install: the update manager's compose.update.yaml too
+        (M.DOCKER_DIR / ".update").mkdir()
+        with self.assertRaises(SystemExit) as e:
+            self.run_agents(apply=True)
+        self.assertIn("docker compose -f compose.yaml -f compose.override.yaml -f compose.update.yaml up -d --no-deps tp",
+                      str(e.exception))
+        (M.DOCKER_DIR / ".update").rmdir()
         # an override from before the signature (unedited): recognized from the state and rewritten
         st = json.loads(M.state_path().read_text())
         M.OVERRIDE.write_text(M.override_yaml(st["mounts"], os.getuid(), os.getgid(), str(self.home), None,
@@ -493,6 +528,28 @@ class ModeTest(unittest.TestCase):
         self.docker.running = False
         self.run_agents(apply=True)
         self.assertIn(f'target: "{self.home}/.codex/prompts"', M.OVERRIDE.read_text())
+
+    def test_unsigned_override_with_a_folder_made_after_the_switch(self):
+        """An override from before the signature left out a registered folder missing at the switch; the folder made
+        later is no edit: still recognized and rewritten, while a real edit of that file is still kept."""
+        self.agent_files()
+        self.set_repo(self.t / "later")
+        self.to_docker()
+        st = json.loads(M.state_path().read_text())
+        self.assertIn(str(self.t / "later"), st["mounts"])
+        unsigned = M.OVERRIDE.read_text().rsplit(M.SIG, 1)[0]
+        self.assertNotIn(str(self.t / "later"), unsigned)
+        (self.t / "later").mkdir()
+        edited = unsigned.replace("    environment:\n", "    environment:\n      FOO: \"1\"\n")
+        M.OVERRIDE.write_text(edited)
+        with self.assertRaises(SystemExit) as e:
+            self.run_agents(apply=True)
+        self.assertIn("고친 것 같아", str(e.exception))
+        M.OVERRIDE.write_text(unsigned)
+        self.run_agents(apply=True)
+        y = M.OVERRIDE.read_text()
+        self.assertTrue(M._unedited(y))
+        self.assertIn(f'source: "{self.t / "later"}"', y)
 
     def test_agents_keeps_an_edited_override_of_a_compose_install(self):
         self.agent_files()

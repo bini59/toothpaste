@@ -165,14 +165,17 @@ Device Flow and `claude` with `claude setup-token` (or a pasted token / API key)
   started on the host cannot be resumed in the container, and Claude's user MCP servers (`~/.claude.json`, kept with
   its login state) do not come over. The mount source is an entry's real path: an entry that is a link to a login file,
   to another place in an agent folder (`projects/`, `auth.json`) or to a folder holding one (`~`) is left out and named
-  in the preview (links inside a mounted folder resolve in the container, to its own files). With `--apply` it recreates a running container when nothing runs in it (otherwise
+  in the preview (links inside a mounted folder resolve in the container, to its own files). A folder is mounted only
+  when no login file (`auth.json`, `.credentials.json`, `oauth_creds.json`, `.netrc`, `id_rsa`, `.env`, …) is anywhere
+  in it, it is fully readable and it has at most 5000 entries: a read-only mount still shows every plain file in it. With `--apply` it recreates a running container when nothing runs in it (otherwise
   it prints the command for later; a failed recreate puts the previous override back), gives the folders holding the
   mounts back to the container user and removes the empty root-owned mount points of entries no longer mounted. When the
   container was not running, run it again after starting it (folder owners). Host edits show up right away in mounted folders; a single mounted file edited by an atomic save
   (a new file) shows up after a restart. Run it again when you add one of these on the host. The override tp writes ends
   with a `# tp-sha256:` line; it refuses to touch a `compose.override.yaml` you wrote yourself or edited after tp wrote
   it (also the one `tp mode docker` wrote) and prints the lines (or the whole file) to merge instead (and one
-  `tp mode docker` left after `tp mode host`: remove it first). On Linux with a host uid other than 1000 it warns about entries the container user
+  `tp mode docker` left after `tp mode host`: remove it first). The printed recreate command lists the install's compose
+  files (`compose.update.yaml` too when the update manager runs it). On Linux with a host uid other than 1000 it warns about entries the container user
   cannot read; on a Mac the mounted paths must be in Docker Desktop's file sharing. The preview warns about hook commands,
   and `config.toml` / gemini settings values with localhost or host paths, and links that leave a mounted folder.
   While mounted, the dashboard's skill, instruction and MCP editors cannot change those files in the container.
