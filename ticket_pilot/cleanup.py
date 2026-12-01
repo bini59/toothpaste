@@ -311,8 +311,10 @@ def compose_down(con, path: str) -> list[str]:
     `docker compose up` there for previews, and `restart: unless-stopped` brings them back after the worktree is gone.
     Only the containers found with a compose working_dir label that is the worktree or below it, by ID, one-off
     `compose run` containers included; never `compose down -p`, which would take whatever has the project name by
-    then (e.g. the main checkout's containers). A project's networks go once no container of the project is left
-    and nothing is attached to them; volumes stay.
+    then (e.g. the main checkout's containers). Networks: only of projects whose every container was this worktree's
+    at the first listing, only the network IDs those containers were attached to then (a network the main checkout
+    creates under the same project name meanwhile has another ID), and only once the project has no container left
+    and nothing is attached; volumes stay.
     Returns the names of the containers actually removed; no Docker or a stopped daemon is skipped silently."""
     if not shutil.which("docker"):  # no Docker here (e.g. inside tp's own container, TP-164)
         return []
@@ -325,6 +327,7 @@ def compose_down(con, path: str) -> list[str]:
         return []  # Docker Desktop not running
     paths = {path.rstrip("/"), os.path.realpath(path)}
     mine: list[tuple[str, str, str]] = []
+    shared: set[str] = set()  # projects that also have containers of another checkout
     for ln in p.stdout.splitlines():
         parts = ln.split("\t")
         if len(parts) != 4 or not parts[3]:
@@ -332,23 +335,39 @@ def compose_down(con, path: str) -> list[str]:
         cid, name, project, wd = parts
         if _inside(wd.rstrip("/"), paths) or _inside(os.path.realpath(wd), paths):
             mine.append((cid, name, project))
+        else:
+            shared.add(project)
     if not mine:
         return []
+    own = {c[2] for c in mine if c[2] and c[2] not in shared}
+    nets = {project: _project_networks(con, path, project, [c[0] for c in mine if c[2] == project])
+            for project in sorted(own)}  # taken before anything is stopped
     _docker(con, path, ["stop", *(c[0] for c in mine)], timeout=180)  # graceful first; rm -f below makes sure
     downed = [name for cid, name, _ in mine if _docker(con, path, ["rm", "-f", cid])]
-    for project in sorted({c[2] for c in mine if c[2]}):
-        _drop_networks(con, path, project)
+    for project, ids in nets.items():
+        _drop_networks(con, path, project, ids)
     return downed
 
 
-def _drop_networks(con, path: str, project: str) -> None:
-    """Remove the compose project's networks once the project has no container left and no endpoint is attached."""
-    label = f"label={COMPOSE_PROJECT}={project}"
-    left = _docker(con, path, ["ps", "-aq", "--filter", label])
+def _project_networks(con, path: str, project: str, cids: list[str]) -> list[str]:
+    """IDs of the project's networks that these containers are attached to (by name, resolved to IDs now)."""
+    q = _docker(con, path, ["inspect", "--type", "container", "-f",
+                            "{{range $k, $v := .NetworkSettings.Networks}}{{$k}}\t{{end}}", *cids])
+    used = {n for n in (q.stdout.replace("\n", "\t").split("\t") if q else []) if n}
+    ls = _docker(con, path, ["network", "ls", "--no-trunc", "--filter", f"label={COMPOSE_PROJECT}={project}",
+                             "--format", "{{.ID}}\t{{.Name}}"])
+    rows = [ln.split("\t") for ln in (ls.stdout.splitlines() if ls else [])]
+    return [r[0] for r in rows if len(r) == 2 and r[1] in used]
+
+
+def _drop_networks(con, path: str, project: str, ids: list[str]) -> None:
+    """Remove these networks of the project once the project has no container left and no endpoint is attached."""
+    if not ids:
+        return
+    left = _docker(con, path, ["ps", "-aq", "--filter", f"label={COMPOSE_PROJECT}={project}"])
     if left is None or left.stdout.strip():
-        return  # other containers of the project (e.g. the main checkout's) still use its networks
-    nets = _docker(con, path, ["network", "ls", "-q", "--filter", label])
-    for nid in (nets.stdout.split() if nets else []):
+        return  # a container of the project came up meanwhile and may use its networks
+    for nid in ids:
         attached = _docker(con, path, ["network", "inspect", "-f", "{{len .Containers}}", nid])
         if attached and attached.stdout.strip() == "0":
             _docker(con, path, ["network", "rm", nid])

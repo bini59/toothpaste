@@ -20,6 +20,7 @@ if os.path.exists(os.path.join(d, "down")):
     sys.exit("Cannot connect to the Docker daemon")
 sf = os.path.join(d, "state.json")
 st = json.load(open(sf))  # {"containers": [[id, name, project, working_dir]], "networks": {id: [project, attached]}, "fail": [ids]}
+# a network's name is its ID; a container is attached to every network of its project
 def label(flt):
     return flt.split("=", 2)[2] if flt.count("=") == 2 else None
 if a[0] == "ps":
@@ -29,6 +30,10 @@ if a[0] == "ps":
             print("\t".join(c))
         elif c[2] == proj:
             print(c[0])
+elif a[0] == "inspect":
+    for cid in a[a.index("-f") + 2:]:
+        proj = next(c[2] for c in st["containers"] if c[0] == cid)
+        print("".join(n + "\t" for n, (p, _) in st["networks"].items() if p == proj))
 elif a[0] == "stop":
     pass
 elif a[0] == "rm":
@@ -37,9 +42,13 @@ elif a[0] == "rm":
     st["containers"] = [c for c in st["containers"] if c[0] != a[2]]
     if a[2] in st.get("creates", {}):  # something else starts a container of the project meanwhile
         st["containers"].append(st["creates"].pop(a[2]))
+    if a[2] in st.get("gone", {}):  # another checkout's container is being replaced meanwhile
+        st["containers"] = [c for c in st["containers"] if c[0] != st["gone"].pop(a[2])]
+    if a[2] in st.get("new_nets", {}):  # the main checkout's `compose up` creates a network meanwhile
+        st["networks"].update(st["new_nets"].pop(a[2]))
 elif a[:2] == ["network", "ls"]:
     proj = label(a[a.index("--filter") + 1])
-    print("\n".join(n for n, (p, _) in st["networks"].items() if p == proj))
+    print("\n".join(f"{n}\t{n}" for n, (p, _) in st["networks"].items() if p == proj))
 elif a[:2] == ["network", "inspect"]:
     print(st["networks"][a[-1]][1])
 elif a[:2] == ["network", "rm"]:
@@ -69,9 +78,9 @@ class ComposeDownTest(unittest.TestCase):
         ev.start()
         self.addCleanup(ev.stop)
 
-    def ps(self, *rows, networks=None, fail=(), creates=None):
+    def ps(self, *rows, networks=None, fail=(), creates=None, new_nets=None, gone=None):
         self.state = {"containers": [list(r) for r in rows], "networks": networks or {}, "fail": list(fail),
-                      "creates": creates or {}}
+                      "creates": creates or {}, "new_nets": new_nets or {}, "gone": gone or {}}
         self.save()
 
     def save(self):
@@ -111,6 +120,22 @@ class ComposeDownTest(unittest.TestCase):
         st = self.load()
         self.assertEqual([c[0] for c in st["containers"]], ["c9"])
         self.assertEqual(list(st["networks"]), ["n1"])
+
+    def test_shared_project_keeps_its_networks_even_if_emptied_meanwhile(self):
+        main = str(self.dir / "repos" / "site")
+        # the main checkout's container is being replaced: gone by the time the worktree's is removed
+        self.ps(("c1", "x", "p", str(self.wt)), ("c2", "main-x", "p", main), networks={"n1": ["p", 0]},
+                gone={"c1": "c2"})
+        self.assertEqual(cleanup.compose_down(self.con, str(self.wt)), ["x"])
+        self.assertEqual(self.load()["containers"], [])
+        self.assertEqual(list(self.load()["networks"]), ["n1"])
+        self.assertFalse(any(c["argv"][0] in ("network", "inspect") for c in self.calls()))
+
+    def test_network_created_meanwhile_under_the_same_project_stays(self):
+        self.ps(("c1", "x", "p", str(self.wt)), networks={"n1": ["p", 0]}, new_nets={"c1": {"n9": ["p", 0]}})
+        self.assertEqual(cleanup.compose_down(self.con, str(self.wt)), ["x"])
+        self.assertEqual(list(self.load()["networks"]), ["n9"])  # n1 was the worktree's; n9 is not touched
+        self.assertNotIn(["network", "inspect", "-f", "{{len .Containers}}", "n9"], [c["argv"] for c in self.calls()])
 
     def test_attached_network_stays(self):
         self.ps(("c1", "x", "p", str(self.wt)), networks={"n1": ["p", 1]})
