@@ -150,16 +150,60 @@ class ModeTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.run_mode("docker", admins="bad name;rm")
 
+    def agent_files(self):
+        """The host's agent folders: settings to mount, logins and state to leave out."""
+        h = self.home
+        files = {".claude/CLAUDE.md": "# me", ".claude/.credentials.json": TOKEN, ".claude/projects/p/s.jsonl": "x",
+                 ".claude/agents/a.md": "a", ".claude/skills/s/SKILL.md": "s",
+                 ".claude/settings.json": json.dumps({"hooks": {"Stop": [{"hooks": [{"command": "say done"}]}]}}),
+                 ".codex/config.toml": f'model = "o3"\n[mcp_servers.x]\nurl = "http://localhost:9/{TOKEN}"\n',
+                 ".codex/AGENTS.md": "# a", ".codex/auth.json": TOKEN, ".codex/sessions/1.jsonl": "x",
+                 ".gemini/settings.json": json.dumps({"mcpServers": {"m": {"command": f"{h}/bin/m"}}}),
+                 ".gemini/config/mcp_config.json": "{}", ".gemini/oauth_creds.json": TOKEN,
+                 ".gemini/antigravity-cli/state.db": "x"}
+        for rel, text in files.items():
+            (h / rel).parent.mkdir(parents=True, exist_ok=True)
+            (h / rel).write_text(text)
+
+    def assert_settings_only(self, y, home):
+        """The override mounts the settings read-only under the container's home, never a login or state."""
+        for rel in (".claude/CLAUDE.md", ".claude/settings.json", ".claude/agents", ".claude/skills", ".codex/config.toml",
+                    ".codex/AGENTS.md", ".gemini/settings.json", ".gemini/config/mcp_config.json"):
+            self.assertIn(f'source: "{self.home / rel}"\n        target: "{home}/{rel}"\n        read_only: true', y, rel)
+        for bad in ("credentials", "auth.json", "oauth_creds", "projects", "sessions", "state.db", "antigravity-cli",
+                    f'"{self.home / ".claude"}"', f'"{self.home / ".codex"}"', f'"{self.home / ".gemini"}"'):
+            self.assertNotIn(bad, y)
+
     def test_to_docker_mounts_tokens_and_readonly_db(self):
+        self.agent_files()
         out = self.to_docker()
-        self.assertEqual(self.docker.subs(), ["build", "run", "run", "up"])
+        self.assertEqual(self.docker.subs(), ["build", "run", "run", "up", "exec"])
         self.stop.assert_called_once()
         # the override: every folder at the same path (repoA/x is under repoA), host uid / gid / home
         y = M.OVERRIDE.read_text()
-        for p in (self.t / "repoA", self.t / "wts", self.home / "repos", self.home / ".claude"):
+        for p in (self.t / "repoA", self.t / "wts", self.home / "repos"):
             self.assertIn(f'source: "{p}"\n        target: "{p}"', y, p)
         self.assertNotIn("repoA/x", y)
-        self.assertNotIn(".codex", y)  # missing on the host: not mounted (docker would create it as root)
+        # TOOTHPASTE-141: HOME on its own volume (the container's logins), the agents' settings only, read-only
+        self.assertIn(f'type: volume\n        source: tp-host-home\n        target: "{self.home}"', y)
+        self.assertTrue(y.endswith("volumes:\n  tp-host-home:\n"))
+        self.assert_settings_only(y, self.home)
+        self.assertNotIn(".agents", y)  # missing on the host: not mounted
+        # the folders holding them belong to the container user again (root made them for the mounts), one by one
+        cmd = [c for c, _ in self.docker.calls if c[2:3] == ["exec"]][-1]
+        self.assertEqual(cmd[3:7], ["-T", "--user", "0", "tp"])
+        self.assertNotIn("-R", cmd[9])
+        dirs, stale = cmd[11:cmd.index("--")], cmd[cmd.index("--") + 1:]
+        self.assertEqual(dirs, [str(self.home / d) for d in ("", ".claude", ".codex", ".gemini", ".gemini/config")])
+        # mount points no longer mounted: emptied root leftovers go; what is mounted now is not touched
+        self.assertIn(str(self.home / ".claude/commands"), stale)
+        self.assertIn(str(self.home / ".agents/skills"), stale)
+        self.assertNotIn(str(self.home / ".claude/CLAUDE.md"), stale)
+        self.assertIn("-user root -empty -delete", cmd[9])
+        self.assertIn("에이전트 로그인: 호스트와 따로예요", out)
+        self.assertIn("훅 명령 1개", out)
+        self.assertIn("~/.codex/config.toml에 localhost나 호스트 경로를 쓰는 값 1개 (url)", out)
+        self.assertIn("~/.gemini/settings.json에 localhost나 호스트 경로를 쓰는 값 1개 (mcpServers.m.command)", out)
         self.assertIn(f'TP_UID: "{os.getuid()}"', y)
         self.assertIn(f'HOME: "{self.home}"', y)
         self.assertTrue((self.home / "repos").is_dir())  # clone_root made before mounting
@@ -195,7 +239,7 @@ class ModeTest(unittest.TestCase):
         self.assertIn("이어서 실행", out)
         self.assertIn("이미지 빌드 (docker compose build): 이미 끝남", out)
         # the failed up is followed by a stop: a container that came up must not write the volume's copy
-        self.assertEqual(self.docker.subs(), ["build", "run", "run", "up", "stop", "up"])
+        self.assertEqual(self.docker.subs(), ["build", "run", "run", "up", "stop", "up", "exec"])
         self.assertEqual(M.current(), "docker")
 
     def test_second_run_refused_while_one_runs(self):
@@ -242,6 +286,136 @@ class ModeTest(unittest.TestCase):
             cli._not_docker(ran)(None)
         self.assertIn("docker compose up -d --build", str(e.exception))
         ran.assert_not_called()
+
+    def run_agents(self, apply=False) -> str:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            try:
+                M.main("agents", apply)
+            except SystemExit as e:
+                raise SystemExit(out.getvalue() + str(e.code)) from None
+        return out.getvalue()
+
+    def test_agents_for_a_compose_install(self):
+        """No tp mode docker: the override holds only the settings, under the image's /home/node."""
+        self.agent_files()
+        out = self.run_agents()
+        self.assertIn("미리보기", out)
+        self.assertIn(f"{self.home / '.claude/CLAUDE.md'} → /home/node/.claude/CLAUDE.md", out)
+        self.assertNotIn(TOKEN, out)
+        self.assertFalse(M.OVERRIDE.exists())
+        self.assertEqual(self.docker.subs(), [])
+        # --apply with no container yet: only the file
+        out = self.run_agents(apply=True)
+        y = M.OVERRIDE.read_text()
+        self.assertTrue(y.startswith(M.AGENTS_HEAD))
+        self.assertNotIn("HOME", y.split("services:")[1])  # the image's user and home stay
+        self.assertNotIn("build", y)
+        self.assert_settings_only(y, "/home/node")
+        self.assertIn("컨테이너를 시작하면 연결돼요", out)
+        self.assertEqual(self.docker.subs(), ["ps"])
+        # a running container with an agent: written, not recreated
+        self.docker.running, self.docker.busy = True, ["티켓 에이전트 T-1"]
+        self.assertIn("다시 시작하지 않았어요 (티켓 에이전트 T-1)", self.run_agents(apply=True))
+        self.assertNotIn("up", self.docker.subs())
+        # idle: recreated, then the folders are the user's again; the update manager's files when it runs the install
+        self.docker.busy, self.docker.calls = [], []
+        (self.dock / ".update").mkdir()
+        self.run_agents(apply=True)
+        up = next(c for c, _ in self.docker.calls if "up" in c)
+        self.assertEqual(up[2:], ["-f", "compose.yaml", "-f", "compose.override.yaml", "-f", "compose.update.yaml",
+                                  "up", "-d", "--no-deps", "tp"])
+        own = self.docker.calls[-1][0]
+        self.assertIn("compose.update.yaml", own)
+        self.assertEqual(own[own.index(M._OWN_SH) + 2:own.index("--")],
+                         ["/home/node", "/home/node/.claude", "/home/node/.codex", "/home/node/.gemini",
+                          "/home/node/.gemini/config"])
+        self.assertEqual(M.current(), "linux")  # still a compose install, no mode state
+
+    def test_agents_leaves_a_hand_written_override(self):
+        self.agent_files()
+        M.OVERRIDE.write_text("services:\n  tp:\n    volumes:\n      - /x:/x\n")
+        with self.assertRaises(SystemExit) as e:
+            self.run_agents(apply=True)
+        self.assertIn("직접 만든 것 같아", str(e.exception))
+        self.assertIn('target: "/home/node/.claude/CLAUDE.md"', str(e.exception))
+        self.assertEqual(M.OVERRIDE.read_text(), "services:\n  tp:\n    volumes:\n      - /x:/x\n")
+
+    def test_agents_after_an_older_switch(self):
+        """A tp mode docker from before TOOTHPASTE-141 mounted the whole ~/.claude, ~/.codex (the host's logins)."""
+        self.to_docker()
+        j = json.loads(M.state_path().read_text())
+        j["mounts"] += [str(self.home / ".claude"), str(self.home / ".codex")]
+        for k in ("agent", "home_volume"):
+            j.pop(k)
+        M.state_path().write_text(json.dumps(j))
+        self.agent_files()
+        self.docker.calls = []
+        self.run_agents(apply=True)
+        y = M.OVERRIDE.read_text()
+        self.assertIn('TP_HOME: "%s"' % self.home, y)
+        self.assertIn(f'source: "{self.t / "repoA"}"', y)
+        self.assertIn("tp-host-home", y)
+        self.assert_settings_only(y, self.home)
+        self.assertEqual(self.docker.subs(), ["ps", "ps", "exec", "up", "exec"])
+        self.assertNotIn(str(self.home / ".claude"), json.loads(M.state_path().read_text())["mounts"])
+        self.assertEqual(M.current(), "docker")
+
+    def test_agents_failed_recreate_restores_the_override(self):
+        self.agent_files()
+        self.run_agents(apply=True)
+        first = M.OVERRIDE.read_text()
+        (self.home / ".codex" / "prompts").mkdir()
+        self.docker.running, self.docker.calls = True, []
+        self.docker.fail.add("up")
+        with self.assertRaises(SystemExit) as e:
+            self.run_agents(apply=True)
+        self.assertIn("전으로 되돌렸어요", str(e.exception))
+        self.assertEqual(M.OVERRIDE.read_text(), first)
+        self.assertEqual(self.docker.subs()[-2:], ["up", "up"])  # the container again, with the old override
+
+    def test_agents_refuses_the_leftover_of_tp_mode_docker(self):
+        M.OVERRIDE.write_text("# Written by `tp mode docker` (TP-165), gitignored.\nservices: {}\n")
+        with self.assertRaises(SystemExit) as e:
+            self.run_agents(apply=True)
+        self.assertIn("tp mode docker가 쓴 것", str(e.exception))
+
+    def test_resume_of_a_switch_started_before_agent_settings(self):
+        """Its override (whole ~/.claude, ~/.codex) is written: finish it as it was, never chown those host folders."""
+        self.agent_files()
+        (self.home / ".codex").mkdir(exist_ok=True)
+        self.docker.fail.add("up")
+        with self.assertRaises(SystemExit):
+            self.to_docker()
+        j = json.loads(M.state_path().read_text())
+        j["mounts"] += [str(self.home / ".claude"), str(self.home / ".codex")]
+        for k in ("agent", "home_volume"):
+            j.pop(k)
+        M.state_path().write_text(json.dumps(j))
+        out = self.to_docker()
+        self.assertIn("이전 방식으로 이어서 해요", out)
+        self.assertNotIn("로그인도 호스트와 같이", out)
+        self.assertNotIn("exec", self.docker.subs())
+        j = json.loads(M.state_path().read_text())
+        self.assertIn(str(self.home / ".claude"), j["mounts"])
+        # tp mode agents afterwards: settings only, the container's own home
+        self.run_agents(apply=True)
+        y = M.OVERRIDE.read_text()
+        self.assertIn("tp-host-home", y)
+        self.assert_settings_only(y, self.home)
+        self.assertNotIn("legacy", json.loads(M.state_path().read_text()))
+
+    def test_home_mounted_keeps_the_host_home(self):
+        """A registered folder holding the home: no volume over it (it would hide the repos), and said so."""
+        self.agent_files()
+        con = core.db()
+        core.write_config(con, {"settings": {"worktree_root": str(self.t / "wts"), "dashboard_port": 4100},
+                                "project_map": {"repos": {"a": {"path": str(self.t), "github": "o/a"}}, "projects": []}})
+        core.load_map(con)
+        con.commit()
+        core.config_cache_clear()
+        out = self.run_mode("docker")
+        self.assertIn("로그인도 호스트와 같이 써요", out)
+        self.assertIn("호스트에 연결할 것이 없어요", out)
 
     def test_back_to_host_skips_services_that_were_not_there(self):
         with mock.patch.object(M, "_services_installed", return_value=False):
@@ -297,6 +471,22 @@ class PiecesTest(unittest.TestCase):
         old = "# c\nTP_ADMINS=\nTP_ORG=acme\n"
         self.assertEqual(M.env_text(old, {"TP_ADMINS": "a,b", "TP_PORT": 3032}),
                          "# c\nTP_ADMINS=a,b\nTP_ORG=acme\nTP_PORT=3032\n")
+
+    def test_agent_parents_and_links(self):
+        agent = [("/h/.claude/CLAUDE.md", "/home/node/.claude/CLAUDE.md"),
+                 ("/h/.gemini/config/skills", "/home/node/.gemini/config/skills")]
+        self.assertEqual(M.agent_parents(agent, "/home/node"),
+                         ["/home/node", "/home/node/.claude", "/home/node/.gemini", "/home/node/.gemini/config"])
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(os.path.realpath(d))
+            skills = d / "h" / ".claude" / "skills"
+            (skills / "own").mkdir(parents=True)
+            (d / "dotfiles" / "s").mkdir(parents=True)
+            (skills / "out").symlink_to(d / "dotfiles" / "s")
+            (skills / "in").symlink_to("own")
+            with mock.patch.dict(os.environ, {"HOME": str(d / "h")}):
+                w = M.warnings([(str(skills), "/home/node/.claude/skills")])
+        self.assertTrue(any("밖을 가리키는 링크 1개 (~/.claude/skills/out)" in x for x in w), w)
 
     def test_override_quotes_paths(self):
         y = M.override_yaml(["/home/u/my repo: x"], 501, 20, "/home/u", "/home/u/.gitconfig")

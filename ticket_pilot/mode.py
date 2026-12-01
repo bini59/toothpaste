@@ -3,10 +3,12 @@
   tp mode [check]               the Docker environment check (also 설정 → 실행 방식)
   tp mode docker [--apply]      host -> Docker; without --apply only the plan, nothing changes
   tp mode host [--apply]        Docker -> host
+  tp mode agents [--apply]      the host's agent settings into the container (also for a plain compose install)
 
 Host -> Docker: stop the services (tick lock held, nothing may run) -> back up tp.db -> docker/compose.override.yaml
-(gitignored: the DB's repos.path, worktree_root, clone_root and ~/.claude, ~/.codex mounted at the same absolute paths,
-the container user = the host uid/gid, HOME = the host home, so no DB path changes) and docker/.env (TP_ADMINS, TP_PORT)
+(gitignored: the DB's repos.path, worktree_root, clone_root mounted at the same absolute paths, the container user =
+the host uid/gid, HOME = the host home on its own tp-host-home volume, so no DB path changes; the agents' settings read-only,
+never their logins: agent_mounts()) and docker/.env (TP_ADMINS, TP_PORT)
 -> build -> the DB into the tp-data volume -> the tokens into the volume's secrets file (over stdin, never printed)
 -> compose up, /api/state answers 401 -> the host tp.db becomes read-only (TP-8: one writer only).
 Docker -> host does the reverse: compose stop -> the volume's DB and tokens back to the host -> compose down (volumes
@@ -42,6 +44,21 @@ MAC_SHARED = ["/Users", "/Volumes", "/private", "/tmp", "/var/folders"]  # Docke
 ADMINS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*(,[A-Za-z0-9][A-Za-z0-9-]*)*")  # GitHub logins
 UP_WAIT_S = 120
 MAC = sys.platform == "darwin"
+CONTAINER_HOME = "/home/node"  # HOME in the image (Dockerfile); tp mode docker sets the host home instead
+HOME_VOLUME = "tp-host-home"  # HOME after tp mode docker: the container's own agent logins, apart from the host's
+AGENTS_HEAD = "# Written by `tp mode agents` (TOOTHPASTE-141)"
+# TOOTHPASTE-141: the agents' settings (instructions, skills, settings) the container sees read-only, and only these:
+# never a login (.claude/.credentials.json, .codex/auth.json, agy's), projects/, sessions/, sqlite, caches. Two
+# processes refreshing one token log each other out; the container logs in by itself (설정 → 에이전트).
+# (home folder, env var that moves it on the host, entries)
+AGENT_CONFIG = (
+    (".claude", "CLAUDE_CONFIG_DIR", ("CLAUDE.md", "settings.json", "agents", "skills", "commands")),
+    (".codex", "CODEX_HOME", ("config.toml", "AGENTS.md", "AGENTS.override.md", "skills", "prompts")),
+    (".agents", None, ("skills",)),  # Codex's user skills (skills.py)
+    (".gemini", None, ("GEMINI.md", "AGENTS.md", "settings.json", "commands", "skills", "config/GEMINI.md",
+                       "config/AGENTS.md", "config/mcp_config.json", "config/skills", "antigravity-cli/settings.json")),
+)
+HOST_VALUE_RE = r"localhost|127\.0\.0\.1|/Users/|/opt/homebrew|/Applications/"
 
 
 def state_path() -> Path:
@@ -157,11 +174,12 @@ def check(paths=()) -> list[dict]:
 # ---------------------------------------------------------------- host -> Docker pieces
 
 def mounts() -> list[str]:
-    """The folders the container sees at the same absolute paths: every repos.path, worktree_root, clone_root,
-    ~/.claude, ~/.codex. Children of another entry are left out (the parent's mount covers them)."""
+    """The folders the container sees at the same absolute paths: every repos.path, worktree_root, clone_root.
+    Children of another entry are left out (the parent's mount covers them). The agents' folders are not here
+    (agent_mounts(): their settings only)."""
     s = core.settings()
     ps = [r.get("path") for r in (core.project_map().get("repos") or {}).values()]
-    ps += [s.get("worktree_root"), s.get("clone_root"), "~/.claude", "~/.codex"]
+    ps += [s.get("worktree_root"), s.get("clone_root")]
     out: list[str] = []
     for p in sorted({os.path.abspath(os.path.expanduser(p)) for p in ps if p}):
         if not any(p.startswith(o + "/") for o in out):
@@ -169,18 +187,73 @@ def mounts() -> list[str]:
     return out
 
 
-def override_yaml(paths, uid: int, gid: int, home: str, gitconfig: str | None = None) -> str:
+def _agent_folders(rel: str, env: str | None) -> Path:
+    home = Path.home()
+    return Path(os.environ.get(env) or home / rel).expanduser() if env else home / rel
+
+
+def agent_mounts(home: str = CONTAINER_HOME) -> list[tuple[str, str]]:
+    """[(host path, container path)] of the agents' settings that exist on the host (AGENT_CONFIG), the container
+    path under the container's HOME (the image's /home/node, or the host home after tp mode docker)."""
+    out = []
+    for rel, env, names in AGENT_CONFIG:
+        base = _agent_folders(rel, env)
+        for name in names:
+            src = base / name
+            if src.is_file() or src.is_dir():  # a dangling link: nothing to mount
+                out.append((str(src.resolve()), f"{home.rstrip('/')}/{rel}/{name}"))
+    return out
+
+
+def agent_parents(agent, home: str) -> list[str]:
+    """The container folders holding the agent mounts, top down from HOME: they live in the home volume, and a folder
+    docker makes for a mount belongs to root, so the agents could not write their own login there (_own_parents)."""
+    out: list[str] = []
+    for _, target in agent:
+        parts = Path(target).relative_to(home).parts[:-1]
+        for i in range(len(parts) + 1):
+            p = str(Path(home, *parts[:i]))
+            if p not in out:
+                out.append(p)
+    return out
+
+
+def _bind(src: str, target: str, read_only=False) -> list[str]:
     j = json.dumps  # a JSON string is a YAML string: spaces, colons and quotes in paths stay intact
+    return ["      - type: bind", f"        source: {j(src)}", f"        target: {j(target)}"] + (
+        ["        read_only: true"] if read_only else [])
+
+
+def override_yaml(paths, uid: int, gid: int, home: str, gitconfig: str | None = None, agent=(),
+                  home_volume: bool = False) -> str:
+    j = json.dumps
     lines = ["# Written by `tp mode docker` (TP-165), gitignored. Host folders at the same absolute paths, so the DB's",
              "# paths stay valid; the container user has the host uid/gid and HOME is the host home.",
              "services:", "  tp:", "    build:", "      args:",
              f"        TP_UID: {j(str(uid))}", f"        TP_GID: {j(str(gid))}", f"        TP_HOME: {j(home)}",
              "    environment:", f"      HOME: {j(home)}", "    volumes:"]
+    if home_volume:  # the container's own HOME: its agent logins stay apart from the host's (TOOTHPASTE-141)
+        lines += ["      - type: volume", f"        source: {HOME_VOLUME}", f"        target: {j(home)}"]
     for p in paths:
-        lines += ["      - type: bind", f"        source: {j(p)}", f"        target: {j(p)}"]
+        lines += _bind(p, p)
     if gitconfig:  # the agents' commit name / email
-        lines += ["      - type: bind", f"        source: {j(gitconfig)}", f"        target: {j(gitconfig)}",
-                  "        read_only: true"]
+        lines += _bind(gitconfig, gitconfig, read_only=True)
+    if agent:
+        lines.append("      # the agents' settings, read-only (tp mode agents; logins stay in the container)")
+    for src, target in agent:
+        lines += _bind(src, target, read_only=True)
+    if home_volume:
+        lines += ["volumes:", f"  {HOME_VOLUME}:"]
+    return "\n".join(lines) + "\n"
+
+
+def agents_yaml(agent) -> str:
+    """The override of a compose-only install (no tp mode docker): only the agents' settings under /home/node."""
+    lines = [AGENTS_HEAD + ", gitignored. The host's agent settings, read-only; the",
+             "# logins stay in the container (설정 → 에이전트). Again after changing what exists: bin/tp mode agents --apply",
+             "services:", "  tp:", "    volumes:"]
+    for src, target in agent:
+        lines += _bind(src, target, read_only=True)
     return "\n".join(lines) + "\n"
 
 
@@ -241,31 +314,66 @@ SECRETS_OUT = "import json\nfrom ticket_pilot import core\nprint(json.dumps(core
 BUSY_PY = "from ticket_pilot import core, migrate\nprint('\\n'.join(migrate.busy(core.db())))"
 
 
-def warnings() -> list[str]:
-    """What may fail in the container with the host's ~/.claude, ~/.codex (shown, never changed)."""
+def _json_hits(v, pattern, key="") -> list[str]:
+    """The keys of string values matching pattern (the keys only: a value may be a token)."""
+    if isinstance(v, dict):
+        return [h for k, x in v.items() for h in _json_hits(x, pattern, f"{key}.{k}" if key else str(k))]
+    if isinstance(v, list):
+        return [h for x in v for h in _json_hits(x, pattern, key)]
+    return [key or "(값)"] if isinstance(v, str) and re.search(pattern, v) else []
+
+
+def _keys(what: str, keys: list[str]) -> str:
+    keys = list(dict.fromkeys(keys))
+    return (f"{what}에 localhost나 호스트 경로를 쓰는 값 {len(keys)}개 ({', '.join(keys[:8])}"
+            + (", …" if len(keys) > 8 else "") + "): 컨테이너에서는 안 닿을 수 있어요")
+
+
+def warnings(agent=(), home: str = CONTAINER_HOME) -> list[str]:
+    """What may fail in the container with the host's agent settings (agent_mounts(); shown, never changed)."""
     out = []
-    home = Path.home()
-    try:
-        hooks = json.loads((home / ".claude" / "settings.json").read_text()).get("hooks") or {}
-        n = sum(len(h.get("hooks") or []) for groups in hooks.values() for h in groups if isinstance(h, dict))
-    except (OSError, ValueError, AttributeError, TypeError):
-        n = 0
-    if n:
-        out.append(f"~/.claude/settings.json에 훅 명령 {n}개: 컨테이너(Linux)에 없는 프로그램이나 맥 경로를 쓰면 실패해요")
-    try:
-        toml = (home / ".codex" / "config.toml").read_text()
-    except OSError:
-        toml = ""
-    # the keys only (a value may be a token); [projects."<path>"] headers are trust entries, harmless
-    keys = list(dict.fromkeys(ln.split("=", 1)[0].strip() for ln in toml.splitlines()
-                              if "=" in ln and not ln.lstrip().startswith(("#", "["))
-                              and re.search(r"localhost|127\.0\.0\.1|/Users/|/opt/homebrew|/Applications/", ln)))
-    if keys:
-        out.append(f"~/.codex/config.toml에 localhost나 맥 경로를 쓰는 값 {len(keys)}개 ({', '.join(keys[:8])}"
-                   + (", …" if len(keys) > 8 else "") + "): 컨테이너에서는 안 닿을 수 있어요")
-    if MAC:
-        out.append("macOS의 Claude 로그인은 keychain에 있어 컨테이너는 ~/.claude/.credentials.json만 봐요. 컨테이너에서 "
-                   "claude 인증이 실패하면 대시보드 설정 → 에이전트 → 활성 계정에서 로그인하세요")
+    host = str(Path.home()).rstrip("/") + "/"
+    pattern = f"{HOST_VALUE_RE}|{re.escape(host)}"  # a host path outside the mounts does not exist in the container
+    mounted = {Path(t).relative_to(home).as_posix(): Path(src) for src, t in agent}
+    if ".claude/settings.json" in mounted:
+        try:
+            hooks = json.loads(mounted[".claude/settings.json"].read_text()).get("hooks") or {}
+            n = sum(len(h.get("hooks") or []) for groups in hooks.values() for h in groups if isinstance(h, dict))
+        except (OSError, ValueError, AttributeError, TypeError):
+            n = 0
+        if n:
+            out.append(f"~/.claude/settings.json에 훅 명령 {n}개: 컨테이너(Linux)에 없는 프로그램이나 호스트 경로를 쓰면 실패해요")
+    if ".codex/config.toml" in mounted:
+        try:
+            toml = mounted[".codex/config.toml"].read_text()
+        except OSError:
+            toml = ""
+        # [projects."<path>"] headers are trust entries, harmless
+        keys = [ln.split("=", 1)[0].strip() for ln in toml.splitlines()
+                if "=" in ln and not ln.lstrip().startswith(("#", "[")) and re.search(pattern, ln)]
+        if keys:
+            out.append(_keys("~/.codex/config.toml", keys))
+    for rel in (".gemini/settings.json", ".gemini/config/mcp_config.json", ".gemini/antigravity-cli/settings.json"):
+        if rel in mounted:
+            try:
+                keys = _json_hits(json.loads(mounted[rel].read_text()), pattern)
+            except (OSError, ValueError):
+                keys = []
+            if keys:
+                out.append(_keys(f"~/{rel}", keys))
+    # a link in a mounted folder that leaves it points at nothing in the container
+    links = []
+    for rel, src in mounted.items():
+        if src.is_dir():
+            for e in sorted(src.iterdir()):
+                if e.is_symlink() and not e.resolve().is_relative_to(src):
+                    links.append(f"~/{rel}/{e.name}")
+    if links:
+        out.append(f"폴더 밖을 가리키는 링크 {len(links)}개 ({', '.join(links[:5])}" + (", …" if len(links) > 5 else "")
+                   + "): 컨테이너에서는 그 대상이 없어요")
+    if agent:
+        out.append("에이전트 설정 파일은 하나씩 연결돼요: 호스트에서 새 파일로 바꿔 쓰는 편집기(원자적 저장)로 고치면 "
+                   "컨테이너를 다시 시작해야 보여요 (폴더 안의 변경은 바로 보여요)")
     return out
 
 
@@ -327,7 +435,51 @@ def _container_busy() -> list[str]:
     return [ln for ln in p.stdout.splitlines() if ln.strip()]
 
 
+# the folders before "--": made and given to the container user one by one (never -R: under them are the host's
+# read-only files); the paths after it: an empty root-owned leftover of a mount that is gone (the agents run as node,
+# so only docker made those) is removed, else the agent could not write its own settings file there
+_OWN_SH = ('set -e; while [ "$1" != "--" ]; do mkdir -p "$1"; chown node:node "$1"; shift; done; shift; '
+           'for p in "$@"; do [ ! -e "$p" ] || find "$p" -maxdepth 0 -user root -empty -delete; done')
+
+
+def _own_parents(agent, home: str, files=()) -> None:
+    """In the running container, as root: the folders holding the agent mounts belong to the container user again,
+    and the mount points no longer mounted are cleared (_OWN_SH)."""
+    mounted = {t for _, t in agent}
+    stale = [f"{home.rstrip('/')}/{rel}/{n}" for rel, _, names in AGENT_CONFIG for n in names]
+    _dc(*files, "exec", "-T", "--user", "0", "tp", "sh", "-c", _OWN_SH, "sh", *agent_parents(agent, home), "--",
+        *[t for t in stale if t not in mounted])
+
+
 # ---------------------------------------------------------------- the switch
+
+def _host_mounts(j: dict) -> list[str]:
+    """j's mounts without the whole ~/.claude, ~/.codex a switch before TOOTHPASTE-141 recorded (their logins)."""
+    whole = {os.path.abspath(_agent_folders(rel, env)) for rel, env, _ in AGENT_CONFIG}
+    whole |= {os.path.abspath(Path.home() / rel) for rel, _, _ in AGENT_CONFIG}
+    return [p for p in j["mounts"] if p not in whole]
+
+
+def _home_covered(paths) -> bool:
+    """A mounted folder is the home or holds it: the host home itself is in the container, logins included."""
+    home = os.path.abspath(Path.home())
+    return any(home == p or home.startswith(p.rstrip("/") + "/") for p in paths)
+
+
+def _docker_home(j: dict) -> None:
+    """j["home_volume"], j["agent"] for tp mode docker: HOME on its own volume and the agents' settings under it,
+    unless a mount already brings the whole host home in."""
+    covered = _home_covered(_host_mounts(j))
+    j["home_volume"] = not covered
+    j["agent"] = [] if covered else [list(m) for m in agent_mounts(str(Path.home()))]
+
+
+def _agent_lines(agent) -> list[str]:
+    if not agent:
+        return ["에이전트 설정: 호스트에 연결할 것이 없어요"]
+    return (["에이전트 설정 (읽기 전용, 로그인·세션은 빼고):"] + [f"  {src} → {t}" for src, t in agent]
+            + ["에이전트 로그인: 호스트와 따로예요. 컨테이너에서 대시보드 설정 → 에이전트 → 활성 계정으로 로그인하세요"])
+
 
 def _plan_docker(j: dict, admins: str | None) -> tuple[list[str], list[str], list[str]]:
     """(lines, problems, warnings) for host -> Docker; fills j with what the steps need."""
@@ -338,6 +490,14 @@ def _plan_docker(j: dict, admins: str | None) -> tuple[list[str], list[str], lis
         j["services"] = _services_installed()
         gc = Path.home() / ".gitconfig"
         j["gitconfig"] = str(gc) if gc.is_file() else None
+    if "agent" not in j and "files" in j.get("done", []):
+        # a switch started before TOOTHPASTE-141, its override already written with the whole ~/.claude, ~/.codex:
+        # finish it as it was (nothing here may chown those host folders), tp mode agents --apply changes it after
+        j["agent"], j["home_volume"], j["legacy"] = [], False, True
+    elif not j.get("done") or "agent" not in j:
+        _docker_home(j)
+    if not j.get("legacy"):
+        j["mounts"] = _host_mounts(j)
     roots = {os.path.abspath(os.path.expanduser(s.get(k) or "")) for k in ("worktree_root", "clone_root")}
     missing = [p for p in j["mounts"] if not os.path.exists(p) and p not in roots]
     j["admins"] = admins or j.get("admins") or _env_get("TP_ADMINS") or _github_login() or ""
@@ -345,7 +505,10 @@ def _plan_docker(j: dict, admins: str | None) -> tuple[list[str], list[str], lis
         f"  {p}" + ("   (없어요: 건너뜀)" if p in missing else "") for p in j["mounts"]]
     if j["gitconfig"]:
         lines.append(f"  {j['gitconfig']}   (읽기 전용: 에이전트 커밋의 이름과 이메일)")
-    lines += [f"컨테이너 사용자: uid {os.getuid()}, gid {os.getgid()}, HOME {Path.home()}",
+    lines += (["에이전트 설정: 이전 방식으로 이어서 해요 (~/.claude, ~/.codex 전체). 끝난 뒤 bin/tp mode agents --apply로 "
+               "설정만 연결하고 로그인을 나눠요"] if j.get("legacy") else _agent_lines(j["agent"]))
+    lines += [f"컨테이너 사용자: uid {os.getuid()}, gid {os.getgid()}, HOME {Path.home()}"
+              + (f" ({HOME_VOLUME} volume)" if j["home_volume"] else ""),
               f"관리자 (TP_ADMINS): {j['admins'] or '(없음)'}",
               f"주소: http://127.0.0.1:{j['port']} (모든 접속에 GitHub 로그인)",
               f"DB: {core.DB_PATH} → 백업 → tp-data volume, 이후 호스트 DB는 읽기 전용",
@@ -356,8 +519,13 @@ def _plan_docker(j: dict, admins: str | None) -> tuple[list[str], list[str], lis
         problems.append("관리자 GitHub 아이디가 없어요: --admins <아이디,아이디> (GitHub 연결이 있으면 그 계정이 기본값)")
     if "up" not in j.get("done", []):  # once the DB is in the volume, the host one is not the live one anymore
         problems += [f"실행 중: {b}" for b in migrate.busy(core.db())]
-    problems += [f"Docker 환경: {c['title']}: {c['detail']} → {c['fix']}" for c in check(j["mounts"]) if not c["ok"]]
-    return lines, problems, [f"{p}가 없어 연결하지 않아요" for p in missing] + warnings()
+    problems += [f"Docker 환경: {c['title']}: {c['detail']} → {c['fix']}"
+                 for c in check(j["mounts"] + [src for src, _ in j["agent"]]) if not c["ok"]]
+    warns = [f"{p}가 없어 연결하지 않아요" for p in missing]
+    if not j["home_volume"] and not j.get("legacy"):
+        warns.append(f"연결하는 폴더가 홈({Path.home()})을 담고 있어 에이전트 로그인도 호스트와 같이 써요. 따로 쓰려면 "
+                     "그 폴더 대신 그 아래의 저장소 폴더를 등록하세요")
+    return lines, problems, warns + warnings(j["agent"], str(Path.home()))
 
 
 def _steps_docker(j: dict) -> list:
@@ -368,7 +536,8 @@ def _steps_docker(j: dict) -> list:
         for k in ("worktree_root", "clone_root"):  # mounted, so they must exist (docker would make them root's)
             os.makedirs(os.path.expanduser(s[k]), exist_ok=True)
         paths = [p for p in j["mounts"] if os.path.exists(p)]
-        OVERRIDE.write_text(override_yaml(paths, uid, gid, str(Path.home()), j["gitconfig"]))
+        agent = [(src, t) for src, t in j["agent"] if os.path.exists(src)]
+        OVERRIDE.write_text(override_yaml(paths, uid, gid, str(Path.home()), j["gitconfig"], agent, j["home_volume"]))
         old = ENV_FILE.read_text() if ENV_FILE.exists() else ""
         ENV_FILE.write_text(env_text(old, {"TP_ADMINS": j["admins"], "TP_PORT": j["port"]}))
         print(f"  {OVERRIDE}\n  {ENV_FILE}")
@@ -396,6 +565,10 @@ def _steps_docker(j: dict) -> list:
     def readonly():
         os.chmod(core.DB_PATH, 0o444)  # TP-8: from now on only the container writes a tp.db
 
+    def own():
+        if j["home_volume"]:  # otherwise the home is the host's (a bind or the old whole folders): nothing to chown
+            _own_parents(j["agent"], str(Path.home()))
+
     def stop():
         if j["services"]:
             _stop_services()
@@ -412,6 +585,7 @@ def _steps_docker(j: dict) -> list:
             ("db", "DB를 tp-data volume으로", db_in),
             ("secrets", "토큰을 volume의 비밀값 파일로", secrets),
             ("up", "docker compose up -d (/api/state가 401로 답하기를 기다림)", up),
+            ("agent_dirs", "에이전트 설정을 담는 컨테이너 폴더를 컨테이너 사용자 것으로", own),
             ("readonly", "호스트 DB를 읽기 전용으로", readonly)]
 
 
@@ -504,9 +678,7 @@ def _undo_host(j: dict) -> list[str]:
     return steps
 
 
-def switch(to: str, apply: bool = False, admins: str | None = None):
-    if not apply:
-        return _switch(to, apply, admins)
+def _one_run(fn, *a):
     # one run at a time: a second one (double click, CLI) would redo finished steps over the live DB
     state_path().parent.mkdir(parents=True, exist_ok=True)
     with open(state_path().with_name("mode.lock"), "w") as run_lock:
@@ -514,7 +686,115 @@ def switch(to: str, apply: bool = False, admins: str | None = None):
             fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("다른 tp mode가 실행 중이에요. 끝난 뒤 다시 실행하세요 (기록: ~/tp-work/logs/mode.log)") from None
+        return fn(*a)
+
+
+def switch(to: str, apply: bool = False, admins: str | None = None):
+    if not apply:
         return _switch(to, apply, admins)
+    return _one_run(_switch, to, apply, admins)
+
+
+def _compose_files() -> list[str]:
+    """-f of the installed container: an install the update manager runs uses compose.update.yaml too."""
+    if not (DOCKER_DIR / ".update").is_dir():
+        return []
+    return ["-f", "compose.yaml", *(["-f", "compose.override.yaml"] if OVERRIDE.is_file() else []),
+            "-f", "compose.update.yaml"]
+
+
+def agents(apply: bool = False):
+    """tp mode agents (TOOTHPASTE-141): the host's agent settings into the container, read-only, logins apart.
+    After tp mode docker: the whole override again (HOME on its own volume). A compose-only install: an override with
+    only these mounts under /home/node. With --apply it writes the override and recreates a running, idle container."""
+    return _one_run(_agents, apply) if apply else _agents(apply)
+
+
+def _agents(apply: bool):
+    st = _state()
+    if st and not st.get("finished"):
+        raise SystemExit(f"{'Docker' if st.get('to') == 'docker' else '호스트'}로 바꾸던 중이에요 ({state_path()}). "
+                         f"먼저 끝내세요: bin/tp mode {st.get('to')} --apply")
+    switched = current() == "docker"
+    if switched:  # tp mode docker wrote the override: write it again from its state
+        j, home = st, str(Path.home())
+        j.pop("legacy", None)
+        _docker_home(j)
+        j["mounts"] = _host_mounts(j)
+        agent = [tuple(m) for m in j["agent"]]
+        text = override_yaml([p for p in j["mounts"] if os.path.exists(p)], os.getuid(), os.getgid(), home,
+                             j.get("gitconfig"), agent, j["home_volume"])
+    else:
+        home = CONTAINER_HOME
+        agent = agent_mounts(home)
+        text = agents_yaml(agent) if agent else None
+        old = OVERRIDE.read_text() if OVERRIDE.is_file() else ""
+        if old.startswith("# Written by `tp mode docker`"):
+            raise SystemExit(f"{OVERRIDE}은 tp mode docker가 쓴 것이에요 (호스트로 돌아온 뒤 남음). 이 설치가 compose만 "
+                             f"쓴다면 지우고 다시 실행하세요: rm {OVERRIDE}")
+        if old and not old.startswith(AGENTS_HEAD):
+            if not text:
+                print("에이전트 설정: 호스트에 연결할 것이 없어요")
+                return
+            raise SystemExit(f"{OVERRIDE}을 직접 만든 것 같아 바꾸지 않았어요. services.tp.volumes에 이것을 넣으세요:\n\n"
+                             + "\n".join(text.splitlines()[5:]))
+    print("호스트의 에이전트 설정 → 컨테이너" + (" (tp mode docker로 바꾼 설치)" if switched else ""))
+    for ln in _agent_lines(agent):
+        print(ln)
+    print(f"파일: {OVERRIDE}" + ("" if text else " (연결할 것이 없어 지워요)" if OVERRIDE.is_file() else " (만들지 않아요)"))
+    if switched and not j["home_volume"]:
+        print(f"주의: 연결하는 폴더가 홈({home})을 담고 있어 에이전트 로그인도 호스트와 같이 써요")
+    warns = warnings(agent, home)
+    if not switched and os.getuid() != 1000:  # the image's node user; compose-only keeps it
+        hidden = [src for src, _ in agent if not os.stat(src).st_mode & 0o004]
+        if hidden:
+            warns.append(f"컨테이너 사용자(uid 1000)가 못 읽는 파일·폴더 {len(hidden)}개 (호스트 uid {os.getuid()}, "
+                         f"다른 사용자 읽기 권한 없음): {', '.join(hidden[:5])}")
+    for w in warns:
+        print(f"주의: {w}")
+    problems = [f"Docker 환경: {c['title']}: {c['detail']} → {c['fix']}"
+                for c in check([src for src, _ in agent]) if not c["ok"] and c["id"] == "sharing"]
+    if problems:
+        raise SystemExit("\n바꿀 수 없어요 (아무것도 바꾸지 않았어요):\n" + "\n".join(f"  - {p}" for p in problems))
+    if not apply:
+        print("\n미리보기예요. 바꾼 것은 없어요. 실제로 바꾸려면 --apply를 붙이세요.")
+        return
+    sys.stdout.flush()
+    if not text and not OVERRIDE.is_file():
+        print("\n바꿀 것이 없어요.")
+        return
+    before = OVERRIDE.read_text() if OVERRIDE.is_file() else None
+
+    def write(t):
+        if t:
+            OVERRIDE.write_text(t)
+        else:
+            OVERRIDE.unlink(missing_ok=True)
+    write(text)
+    if switched:
+        state_path().write_text(json.dumps(j, ensure_ascii=False, indent=1))
+    files = _compose_files()
+    again = f"cd {DOCKER_DIR} && docker compose {' '.join(files + ['up', '-d', '--no-deps', 'tp'])}"
+    if not _container_running():
+        print(f"\n{OVERRIDE.name}를 썼어요. 컨테이너를 시작하면 연결돼요 (설치 중이면 docker_update_manager install이 "
+              f"읽어요): {again}\n시작한 뒤 다시 bin/tp mode agents --apply (폴더 권한)")
+        return
+    busy = _container_busy()
+    if busy:
+        print(f"\n{OVERRIDE.name}를 썼어요. 컨테이너에서 실행 중인 작업이 있어 다시 시작하지 않았어요 ("
+              + ", ".join(busy[:3]) + f"). 끝난 뒤: {again}\n그 뒤 다시 bin/tp mode agents --apply (폴더 권한)")
+        return
+    print("- 컨테이너 다시 만들기 (docker compose up -d)", flush=True)
+    try:
+        _dc(*files, "up", "-d", "--no-deps", "tp", quiet=False)
+    except RuntimeError as e:  # the old override back, and the container with it
+        write(before)
+        p = _dc(*_compose_files(), "up", "-d", "--no-deps", "tp", check=False)
+        raise SystemExit(f"\n실패: {e}\n{OVERRIDE.name}를 전으로 되돌렸어요"
+                         + ("" if p.returncode == 0 else f". 컨테이너를 다시 시작하세요: {again}")) from None
+    if not switched or j["home_volume"]:  # otherwise the home is the host's own folder: nothing to chown there
+        _own_parents(agent, home, files)
+    print("\n끝났어요. 에이전트 로그인은 컨테이너에서 따로 해요: 대시보드 설정 → 에이전트 → 활성 계정")
 
 
 def _switch(to: str, apply: bool, admins: str | None):
@@ -586,6 +866,8 @@ def _switch(to: str, apply: bool, admins: str | None):
 def main(what: str, apply: bool = False, admins: str | None = None):
     if core.docker():
         raise SystemExit(f"{core.DOCKER_OFF}: 호스트의 checkout에서 실행하세요 (bin/tp mode {what})")
+    if what == "agents":
+        return agents(apply)
     if what == "check":
         print(f"지금 방식: {({'docker': 'Docker', 'macos': 'macOS 직접', 'linux': 'Linux 직접'})[current()]}")
         items = check(mounts() if current() != "docker" else [])

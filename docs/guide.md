@@ -23,9 +23,18 @@ Docker로 실행하기(선택, 기본은 위의 호스트 설치):
 1. `cp docker/.env.example docker/.env` 후 `TP_ADMINS`(GitHub 아이디, 쉼표 구분)나 `TP_ORG`(이 조직 멤버도 허용)를 넣습니다. 둘 다 비면 시작하지 않아요.
 2. macOS 또는 Linux의 Docker 호스트에서 저장소 폴더를 열고 `python3 -m ticket_pilot.docker_update_manager install`을 실행하세요. 대시보드와 업데이트 관리자가 함께 설치돼요. `http://127.0.0.1:3032`에서 GitHub로 로그인합니다.
 3. 시작하기의 **에이전트 로그인** 단계(설정 → 에이전트 → 활성 계정과 같은 화면)에서 버튼으로 로그인해요. 터미널이 필요 없어요.
+   - 호스트의 에이전트 설정(지침, 스킬, 설정)도 쓰려면 호스트의 저장소 폴더에서 `bin/tp mode agents`(미리보기) → `bin/tp mode agents --apply`. 아래 **에이전트 설정 연결**을 보세요.
 4. `TP_ADMINS` 계정은 **설정 → 고급 → 업데이트**에서 새 릴리즈를 설치할 수 있어요. `tp setup`, `tp migrate`, 로컬망 공유는 Docker 모드에서 쓰지 않아요.
 - 컨테이너를 멈추거나 다시 빌드하면(업데이트 포함) 그 안에서 돌던 에이전트도 끝나요. 작업 중인 티켓이 없을 때 업데이트하세요.
 - 에이전트가 Docker를 써야 하는 저장소는 안 되고, 맥 Docker Desktop에서는 파일 입출력이 느려요.
+
+에이전트 설정 연결(Docker): 컨테이너의 홈은 따로라 호스트의 에이전트 설정이 저절로 들어가지 않아요. `bin/tp mode agents`가 호스트에 있는 것만 읽기 전용으로 컨테이너 홈 아래에 연결해요(호스트 홈이 `/home/ubuntu`여도 컨테이너에서는 `/home/node/.claude/...`).
+- 대상: `~/.claude`의 `CLAUDE.md`, `settings.json`, `agents`, `skills`, `commands` / `~/.codex`의 `config.toml`, `AGENTS.md`, `AGENTS.override.md`, `skills`, `prompts` / `~/.agents/skills` / `~/.gemini`의 `GEMINI.md`, `AGENTS.md`, `settings.json`, `commands`, `skills`, `config/`의 `GEMINI.md`, `AGENTS.md`, `mcp_config.json`, `skills`, `antigravity-cli/settings.json`.
+- **로그인은 가져오지 않아요**(`.credentials.json`, `auth.json`, agy 로그인, `projects/`, `sessions/`, 캐시). 같은 토큰을 두 곳에서 갱신하면 한쪽이 로그아웃될 수 있어서, 컨테이너는 설정 → 에이전트에서 따로 로그인해요. 그래서 호스트에서 시작한 채팅·티켓 세션은 컨테이너에서 이어 갈 수 없고, Claude의 사용자 MCP 서버(로그인 정보와 같은 `~/.claude.json`에 있음)도 오지 않아요.
+- 미리보기는 컨테이너에서 안 될 수 있는 것을 알려 줘요: 훅 명령, `config.toml`·gemini 설정의 localhost·호스트 경로 값, 연결한 폴더 밖을 가리키는 링크.
+- `--apply`는 `docker/compose.override.yaml`을 쓰고, 컨테이너에서 실행 중인 작업이 없으면 컨테이너를 다시 만들어요(있으면 나중에 실행할 명령을 알려 줘요). 다시 만들기가 실패하면 전의 override로 되돌려요. 컨테이너가 꺼져 있었다면 시작한 뒤 한 번 더 실행하세요(폴더 권한). 직접 만든 override는 바꾸지 않고 넣을 줄을 보여 줘요.
+- 호스트에서 고치면 폴더 안의 변경은 바로 보여요. 파일 하나로 연결된 것(`CLAUDE.md` 등)을 새 파일로 바꿔 저장하는 편집기로 고치면 컨테이너를 다시 시작해야 보여요. 호스트에 새 대상을 만들면 `bin/tp mode agents --apply`를 다시 실행하세요.
+- 연결한 파일은 읽기 전용이라 컨테이너 대시보드의 스킬·지침·MCP 편집으로는 바꿀 수 없어요. 호스트에서 고치세요.
 
 Docker 모드 외부 공개(선택, Cloudflare Tunnel). 모든 접속이 GitHub 로그인을 거치는 Docker 모드에서만 써요(호스트 설치는 공개하지 마세요):
 1. Cloudflare Zero Trust → Networks → Tunnels → 터널 만들기 → 토큰을 복사해 `docker/.env`의 `TUNNEL_TOKEN`에 넣습니다.
@@ -41,7 +50,7 @@ Docker 모드 외부 공개(선택, Cloudflare Tunnel). 모든 접속이 GitHub 
 실행 방식 바꾸기(호스트 ↔ Docker): 이미 호스트에 설치해서 쓰고 있으면 **설정 → 고급 → 실행 방식**이나 `bin/tp mode`로 바꿔요.
 1. `bin/tp mode`: Docker 환경 점검(docker 명령, 실행 중, compose v2, 디스크, CPU, 맥 파일 공유). 모두 통과해야 바꿀 수 있어요.
 2. `bin/tp mode docker`: 미리보기(연결할 경로, 관리자, 옮길 토큰, 주의할 점). 아무것도 바꾸지 않아요. 관리자는 `--admins 아이디,아이디`(기본은 연결된 GitHub 계정).
-3. `bin/tp mode docker --apply`: 실행 중인 에이전트, 자동화, 채팅, dev 서버, tp check가 없을 때만 해요. DB 백업 → Docker volume, 토큰 이전, 저장소와 `~/.claude`, `~/.codex`를 같은 경로로 연결, 서비스 멈춤 → 컨테이너 시작. 끝나면 같은 주소에서 GitHub로 로그인해요. 호스트 DB는 읽기 전용 백업으로 남아요.
+3. `bin/tp mode docker --apply`: 실행 중인 에이전트, 자동화, 채팅, dev 서버, tp check가 없을 때만 해요. DB 백업 → Docker volume, 토큰 이전, 저장소를 같은 경로로 연결, 에이전트 설정을 읽기 전용으로 연결(위 **에이전트 설정 연결**, 로그인은 빼고), 서비스 멈춤 → 컨테이너 시작. 끝나면 같은 주소에서 GitHub로 로그인하고, 에이전트도 설정 → 에이전트에서 컨테이너용으로 다시 로그인해요. 전에 `tp mode docker`로 바꾼 설치는 `bin/tp mode agents --apply`로 같은 방식(로그인 분리)으로 바뀌어요. 호스트 DB는 읽기 전용 백업으로 남아요.
 4. 돌아가기: 호스트에서 `bin/tp mode host --apply`(컨테이너 안에서는 못 해요).
 
 Docker로 바꾼 동안에는 호스트 설치용 `tp update`, `tp setup`, `tp migrate`가 멈춰요. Docker 대시보드에서 업데이트하려면 아래 **업데이트** 항목의 관리자 설치를 한 번 진행하세요.
