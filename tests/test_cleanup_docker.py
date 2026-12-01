@@ -23,7 +23,9 @@ st = json.load(open(sf))  # {"containers": [[id, name, project, working_dir]], "
 # a container is attached to every network of its project, unless "remembers" lists the NetworkIDs it keeps
 def label(flt):
     return flt.split("=", 2)[2] if flt.count("=") == 2 else None
-if a[0] == "ps" and a[a.index("--filter") + 1].startswith("id="):
+if a[0] == "info":
+    print(st.get("daemon", "d1/host"))
+elif a[0] == "ps" and a[a.index("--filter") + 1].startswith("id="):
     cid = a[a.index("--filter") + 1][3:]
     print("\n".join(c[0] for c in st["containers"] if c[0] == cid))
 elif a[0] == "ps":
@@ -255,6 +257,31 @@ class ComposeDownTest(unittest.TestCase):
         self.save()
         res, remove = self._remove()
         self.assertEqual(res, "워크트리 삭제, 로컬 브랜치 없음")
+        self.assertEqual(self.con.execute("SELECT count(*) FROM meta").fetchone()[0], 0)
+
+    def test_another_daemon_does_not_clear_what_was_left_on_the_first(self):
+        # Docker Desktop on Linux: c1 is left there, then Desktop stops and the CLI falls back to a separate Engine
+        self.ps(("c1", "x", "p", str(self.wt)), fail=["c1"])
+        res, _ = self._remove()
+        self.assertIsInstance(res, cleanup.DockerLeft)
+        self.con.rollback()
+        desktop = self.load() | {"fail": []}
+        self.state = {**desktop, "containers": [["e1", "z", "q", str(self.wt)]], "daemon": "e2/engine"}
+        self.save()
+        for _ in range(2):
+            res, remove = self._remove()
+            self.assertIsInstance(res, cleanup.DockerLeft)
+            self.assertEqual(res.left, ["x"])
+            remove.assert_not_called()
+            self.con.rollback()
+        self.assertEqual(self.load()["containers"], [])  # the Engine's own worktree container still went
+        self.assertIn(("cleanup", "t-1: Docker 컨테이너 내림: z"), self.events)
+        # Desktop is back: c1 goes, then the worktree, and the record is dropped
+        self.state = desktop
+        self.save()
+        res, remove = self._remove()
+        self.assertEqual(res, "Docker 컨테이너 내림: x, 워크트리 삭제, 로컬 브랜치 없음")
+        remove.assert_called_once()
         self.assertEqual(self.con.execute("SELECT count(*) FROM meta").fetchone()[0], 0)
 
     def test_daemon_down_for_the_whole_removal_still_removes_the_worktree(self):

@@ -306,12 +306,15 @@ def _inside(d: str, paths: set[str]) -> bool:
     return any(d == p or d.startswith(p + "/") for p in paths)
 
 
+def _docker_env() -> dict:
+    return {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
+
+
 def _docker(con, path: str, args: list[str], timeout: int = 60) -> subprocess.CompletedProcess | None:
     """Run docker without tp's own COMPOSE_* environment, from "/" (no compose file is ever loaded).
     A failure is an error event (committed right away: the caller committed "removing" already) and None."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
     try:
-        q = run(["docker", *args], cwd="/", env=env, check=False, timeout=timeout)
+        q = run(["docker", *args], cwd="/", env=_docker_env(), check=False, timeout=timeout)
         err = q.returncode and ((q.stderr or q.stdout).strip()[-300:] or f"exit {q.returncode}")
     except (OSError, subprocess.TimeoutExpired) as e:
         q, err = None, str(e)[-300:]
@@ -335,22 +338,27 @@ def compose_down(con, path: str) -> list[str]:
     Returns the names of the containers actually removed; no Docker or a stopped daemon is skipped silently. Once
     containers were listed, one that is still there after `rm -f` raises DockerLeft (after the network step), so the
     caller keeps the worktree and the next cleanup retries (e.g. the daemon went away in between). Those containers
-    are kept in `meta` (`docker_left:<path>`, committed before raising): while they are recorded, a later cleanup that
-    cannot list containers (Docker still down or gone) raises DockerLeft again instead of skipping, and the record is
-    dropped only once a listing succeeds and nothing of the worktree is left."""
+    are kept in `meta` (`docker_left:<path>`, committed before raising) under the ID of the daemon they were listed on
+    (`docker info`): while they are recorded, a later cleanup that cannot list containers (Docker still down or gone)
+    or talks to another daemon (Docker context changed) raises DockerLeft again instead of skipping, and a daemon's
+    record is dropped only once a listing of that daemon succeeds and nothing of the worktree is left there."""
     key = DOCKER_LEFT + os.path.realpath(path)
-    pending = meta_get(con, key) or {}  # {container id: name} not confirmed gone by an earlier cleanup
-    p = None
+    # {daemon: {container id: name}} not confirmed gone by an earlier cleanup, per Docker daemon they were listed on
+    pending = {d: c for d, c in (meta_get(con, key) or {}).items() if isinstance(c, dict) and c}
+    p = daemon = None
     if shutil.which("docker"):  # no Docker here (e.g. inside tp's own container, TP-164)
         fmt = "{{.ID}}\t{{.Names}}\t{{.Label \"%s\"}}\t{{.Label \"%s\"}}" % (COMPOSE_PROJECT, COMPOSE_DIR)
         try:
             p = run(["docker", "ps", "-a", "--filter", f"label={COMPOSE_DIR}", "--format", fmt], check=False, timeout=30)
+            if p.returncode == 0:
+                daemon = _daemon_id()
         except (OSError, subprocess.TimeoutExpired):
             p = None
-    if p is None or p.returncode != 0:  # Docker Desktop not running
+    if p is None or p.returncode != 0 or not daemon:  # Docker Desktop not running
         if pending:
-            raise DockerLeft(sorted(pending.values()), [])
+            raise DockerLeft(_names(pending), [])
         return []
+    others = {d: c for d, c in pending.items() if d != daemon}  # e.g. Desktop stopped, the CLI fell back to Engine
     paths = {path.rstrip("/"), os.path.realpath(path)}
     mine: list[tuple[str, str, str]] = []
     shared: set[str] = set()  # projects that also have containers of another checkout
@@ -364,7 +372,7 @@ def compose_down(con, path: str) -> list[str]:
         else:
             shared.add(project)
     if not mine:
-        _forget_left(con, key, pending)
+        _keep_left(con, key, pending, others)
         return []
     own = {c[2] for c in mine if c[2] and c[2] not in shared}
     nets = {project: _project_networks(con, path, project, [c[0] for c in mine if c[2] == project])
@@ -379,20 +387,40 @@ def compose_down(con, path: str) -> list[str]:
     for project, ids in nets.items():
         _drop_networks(con, path, project, ids)
     if left:
-        meta_set(con, key, dict(left))
-        con.commit()  # the caller rolls back on the exception
-        raise DockerLeft([name for _, name in left], downed)
-    _forget_left(con, key, pending)
+        others[daemon] = dict(left)
+    _keep_left(con, key, pending, others, downed)
     return downed
 
 
 DOCKER_LEFT = "docker_left:"
 
 
-def _forget_left(con, key: str, pending: dict) -> None:
-    if pending:
-        con.execute("DELETE FROM meta WHERE k=?", (key,))
-        con.commit()
+def _names(records: dict) -> list[str]:
+    return sorted(name for c in records.values() for name in c.values())
+
+
+def _daemon_id() -> str | None:
+    """Which Docker daemon the CLI talks to now (its engine ID and name): the context may change between cleanups,
+    e.g. Docker Desktop on Linux stopped and the CLI back on the `default` context of a separate Docker Engine."""
+    try:
+        q = run(["docker", "info", "--format", "{{.ID}}/{{.Name}}"], cwd="/", env=_docker_env(), check=False, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = q.stdout.strip() if q.returncode == 0 else ""
+    return out if out.strip("/") else None
+
+
+def _keep_left(con, key: str, pending: dict, left: dict, downed: list[str] | None = None) -> None:
+    """Store what is still left (per daemon) and raise DockerLeft while anything is: a container listed on another
+    daemon is only confirmed gone by a listing of that daemon."""
+    if left != pending:
+        if left:
+            meta_set(con, key, left)
+        else:
+            con.execute("DELETE FROM meta WHERE k=?", (key,))
+        con.commit()  # the caller rolls back on the exception
+    if left:
+        raise DockerLeft(_names(left), downed or [])
 
 
 def _exists(con, path: str, cid: str) -> bool:
