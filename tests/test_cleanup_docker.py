@@ -81,6 +81,8 @@ class ComposeDownTest(unittest.TestCase):
         self.wt = self.dir / "worktrees" / "site" / "t-1"
         self.wt.mkdir(parents=True)
         self.con = sqlite3.connect(":memory:")
+        self.con.row_factory = sqlite3.Row
+        self.con.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
         self.events = []
         ev = mock.patch.object(cleanup, "event", side_effect=lambda con, kind, msg, *a: self.events.append((kind, msg)))
         ev.start()
@@ -218,6 +220,42 @@ class ComposeDownTest(unittest.TestCase):
         self.assertEqual(res, "Docker 컨테이너 내림: x, 워크트리 삭제, 로컬 브랜치 없음")
         remove.assert_called_once()
         self.assertEqual(self.load()["containers"], [])
+
+    def test_daemon_still_down_at_the_next_cleanup_keeps_the_worktree(self):
+        self.ps(("c1", "x", "p", str(self.wt)), ("c2", "y", "p", str(self.wt)), fail=["c1"])
+        res, remove = self._remove()
+        self.assertIsInstance(res, cleanup.DockerLeft)
+        self.con.rollback()  # cleanup_scan rolls back on the error; the record of what is left must survive it
+        # the daemon is still unreachable when the next cleanup starts: no listing, but c1 is not confirmed gone
+        (self.dir / "down").touch()
+        for _ in range(2):
+            res, remove = self._remove()
+            self.assertIsInstance(res, cleanup.DockerLeft)
+            self.assertEqual((res.left, res.downed), (["x"], []))
+            remove.assert_not_called()
+            self.con.rollback()
+        with mock.patch.object(cleanup.shutil, "which", return_value=None):
+            res, remove = self._remove()
+        self.assertIsInstance(res, cleanup.DockerLeft)
+        remove.assert_not_called()
+        # Docker is back: c1 goes, then the worktree, and the record is dropped
+        (self.dir / "down").unlink()
+        self.state = self.load() | {"fail": []}
+        self.save()
+        res, remove = self._remove()
+        self.assertEqual(res, "Docker 컨테이너 내림: x, 워크트리 삭제, 로컬 브랜치 없음")
+        remove.assert_called_once()
+        self.assertEqual(self.con.execute("SELECT count(*) FROM meta").fetchone()[0], 0)
+
+    def test_record_is_dropped_when_the_left_container_is_gone_by_the_next_listing(self):
+        self.ps(("c1", "x", "p", str(self.wt)), fail=["c1"])
+        res, _ = self._remove()
+        self.assertIsInstance(res, cleanup.DockerLeft)
+        self.state = self.load() | {"containers": []}  # removed by hand meanwhile
+        self.save()
+        res, remove = self._remove()
+        self.assertEqual(res, "워크트리 삭제, 로컬 브랜치 없음")
+        self.assertEqual(self.con.execute("SELECT count(*) FROM meta").fetchone()[0], 0)
 
     def test_daemon_down_for_the_whole_removal_still_removes_the_worktree(self):
         self.ps(("c1", "x", "p", str(self.wt)))

@@ -41,7 +41,7 @@ import time
 
 from . import runner as R
 from . import devserver, worktree_dev
-from .core import db, dispatch_lock, event, gh_json, now, orca_json, project_map, run
+from .core import db, dispatch_lock, event, gh_json, meta_get, meta_set, now, orca_json, project_map, run
 from .track import deployed_sha, track_config
 
 WORKSPACES = os.path.expanduser("~/orca/workspaces") + "/"  # legacy: worktrees Orca made before the local runner
@@ -334,16 +334,23 @@ def compose_down(con, path: str) -> list[str]:
     containers were all removed before this cleanup stays: nothing ties it to this worktree any more.
     Returns the names of the containers actually removed; no Docker or a stopped daemon is skipped silently. Once
     containers were listed, one that is still there after `rm -f` raises DockerLeft (after the network step), so the
-    caller keeps the worktree and the next cleanup retries (e.g. the daemon went away in between)."""
-    if not shutil.which("docker"):  # no Docker here (e.g. inside tp's own container, TP-164)
+    caller keeps the worktree and the next cleanup retries (e.g. the daemon went away in between). Those containers
+    are kept in `meta` (`docker_left:<path>`, committed before raising): while they are recorded, a later cleanup that
+    cannot list containers (Docker still down or gone) raises DockerLeft again instead of skipping, and the record is
+    dropped only once a listing succeeds and nothing of the worktree is left."""
+    key = DOCKER_LEFT + os.path.realpath(path)
+    pending = meta_get(con, key) or {}  # {container id: name} not confirmed gone by an earlier cleanup
+    p = None
+    if shutil.which("docker"):  # no Docker here (e.g. inside tp's own container, TP-164)
+        fmt = "{{.ID}}\t{{.Names}}\t{{.Label \"%s\"}}\t{{.Label \"%s\"}}" % (COMPOSE_PROJECT, COMPOSE_DIR)
+        try:
+            p = run(["docker", "ps", "-a", "--filter", f"label={COMPOSE_DIR}", "--format", fmt], check=False, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            p = None
+    if p is None or p.returncode != 0:  # Docker Desktop not running
+        if pending:
+            raise DockerLeft(sorted(pending.values()), [])
         return []
-    fmt = "{{.ID}}\t{{.Names}}\t{{.Label \"%s\"}}\t{{.Label \"%s\"}}" % (COMPOSE_PROJECT, COMPOSE_DIR)
-    try:
-        p = run(["docker", "ps", "-a", "--filter", f"label={COMPOSE_DIR}", "--format", fmt], check=False, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    if p.returncode != 0:
-        return []  # Docker Desktop not running
     paths = {path.rstrip("/"), os.path.realpath(path)}
     mine: list[tuple[str, str, str]] = []
     shared: set[str] = set()  # projects that also have containers of another checkout
@@ -357,6 +364,7 @@ def compose_down(con, path: str) -> list[str]:
         else:
             shared.add(project)
     if not mine:
+        _forget_left(con, key, pending)
         return []
     own = {c[2] for c in mine if c[2] and c[2] not in shared}
     nets = {project: _project_networks(con, path, project, [c[0] for c in mine if c[2] == project])
@@ -367,12 +375,24 @@ def compose_down(con, path: str) -> list[str]:
         if _docker(con, path, ["rm", "-f", cid]):
             downed.append(name)
         elif _exists(con, path, cid):
-            left.append(name)
+            left.append((cid, name))
     for project, ids in nets.items():
         _drop_networks(con, path, project, ids)
     if left:
-        raise DockerLeft(left, downed)
+        meta_set(con, key, dict(left))
+        con.commit()  # the caller rolls back on the exception
+        raise DockerLeft([name for _, name in left], downed)
+    _forget_left(con, key, pending)
     return downed
+
+
+DOCKER_LEFT = "docker_left:"
+
+
+def _forget_left(con, key: str, pending: dict) -> None:
+    if pending:
+        con.execute("DELETE FROM meta WHERE k=?", (key,))
+        con.commit()
 
 
 def _exists(con, path: str, cid: str) -> bool:
