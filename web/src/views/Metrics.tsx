@@ -254,7 +254,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
                         onChange={(next) => setOverviewStats((prev) => ({ ...prev, [card.id]: next }))} />
                     )}
                     <WeeklyChart key={`${view}:${activeChart.title}`} chart={activeChart} weeks={visibleWeeks}
-                      markers={report.markers} selected={selected} onMarkerSelect={chooseMarker} embedded />
+                      markers={report.markers} selected={selected} onMarkerSelect={chooseMarker} syncKey="metrics-overview" embedded />
                   </div>
                 </Card>
               );
@@ -278,7 +278,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           {chart.series.some((s) => (s.metric ?? s.key) === "missing_ws_set") && (
             <p className="shrink-0 text-xs text-text-muted">과거 실행은 종료·시간 초과 이벤트가 남은 누락만 확인할 수 있어요.</p>
           )}
-          <div className="flex min-h-[218px] min-w-0 flex-1 flex-col">
+          <div className="flex min-h-[260px] min-w-0 flex-1 flex-col">
             <WeeklyChart key={`${view}:${activeWeeklyChart.title}`} chart={activeWeeklyChart} weeks={visibleWeeks} markers={report.markers}
               headerAction={chart.spread && chart.series.length > 1
                 ? <StatSegment value={weeklyStat} onChange={setWeeklyStat} label={`${chart.title} 통계`} />
@@ -365,9 +365,9 @@ function StatSegment({ value, onChange, label }: { value: number; onChange: (nex
   );
 }
 
-function WeeklyChart({ chart, weeks, markers, headerAction, selected, onMarkerSelect, embedded = false }: {
+function WeeklyChart({ chart, weeks, markers, headerAction, selected, onMarkerSelect, syncKey, embedded = false }: {
   chart: Chart; weeks: Period[]; markers: Marker[]; headerAction?: ReactNode; selected: number | null;
-  onMarkerSelect: (id: number) => void; embedded?: boolean;
+  onMarkerSelect: (id: number) => void; syncKey?: string; embedded?: boolean;
 }) {
   const start = weeks.length ? Date.parse(weeks[0].start) : 0;
   const end = weeks.length ? Date.parse(weeks[weeks.length - 1].end) : 0;
@@ -398,7 +398,7 @@ function WeeklyChart({ chart, weeks, markers, headerAction, selected, onMarkerSe
   if (!weeks.length) return null;
   return <MetricChart title={chart.title} headerAction={headerAction} start={start} end={end} points={points} series={series}
     axis={axis} percent={unit === "percent"} integerTicks={unit === "count"} stacked={chart.stacked} markers={markerLines}
-    selectedMarker={selected} onMarkerSelect={onMarkerSelect} periodLabel="주간 값" embedded={embedded} />;
+    selectedMarker={selected} onMarkerSelect={onMarkerSelect} periodLabel="주간 값" syncKey={syncKey} embedded={embedded} />;
 }
 
 function OverviewValue({ period, series, named, delta }: { period: Period; series: Series; named: boolean; delta?: WeekDelta | null }) {

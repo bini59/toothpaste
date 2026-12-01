@@ -1,0 +1,39 @@
+import assert from "node:assert/strict";
+import {
+  clampTooltipLeft, nearestMarker, percentSplits, stackedValues, stepPointIndex, withAlpha,
+} from "./chartHelpers.ts";
+
+assert.equal(stackedValues([null, null], 1), null);
+assert.equal(stackedValues([10, null, 5], 2), 15);
+assert.equal(stackedValues([10, 20], 0), 10);
+
+assert.equal(withAlpha("#4e60c0", 0.14), "rgba(78, 96, 192, 0.14)");
+assert.equal(withAlpha(" #ffffff ", 0), "rgba(255, 255, 255, 0)");
+assert.equal(withAlpha("rgb(1, 2, 3)", 0.5), "rgb(1, 2, 3)");
+
+// Tooltip flips to left near right edge and clamps inside narrow containers.
+assert.equal(clampTooltipLeft(100, 400, 160), 112);
+assert.equal(clampTooltipLeft(320, 400, 160), 148);
+assert.equal(clampTooltipLeft(50, 180, 160), 8);
+
+// Keyboard navigation steps within [0, length - 1].
+assert.equal(stepPointIndex(null, 5, "ArrowLeft"), 4);
+assert.equal(stepPointIndex(null, 5, "ArrowRight"), 0);
+assert.equal(stepPointIndex(2, 5, "ArrowLeft"), 1);
+assert.equal(stepPointIndex(0, 5, "ArrowLeft"), 0);
+assert.equal(stepPointIndex(4, 5, "ArrowRight"), 4);
+assert.equal(stepPointIndex(2, 5, "Home"), 0);
+assert.equal(stepPointIndex(2, 5, "End"), 4);
+assert.equal(stepPointIndex(0, 0, "ArrowRight"), null);
+assert.equal(stepPointIndex(1, 5, "Enter"), null);
+
+// Nearest marker within threshold.
+const markers = [{ id: 1, at: 10 }, { id: 2, at: 20 }];
+assert.equal(nearestMarker(markers, 105, (at) => at * 10)?.id, 1);
+assert.equal(nearestMarker(markers, 150, (at) => at * 10), undefined);
+assert.equal(nearestMarker(markers, 197, (at) => at * 10)?.id, 2);
+
+assert.deepEqual(percentSplits(200), [0, 0.25, 0.5, 0.75, 1]);
+assert.deepEqual(percentSplits(110), [0, 0.5, 1]);
+
+console.log("chart helpers checks ok");

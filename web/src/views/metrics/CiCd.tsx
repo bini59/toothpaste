@@ -103,7 +103,7 @@ export function CiCd({ report, weeks, view }: { report: Report; weeks: Period[];
         onChange={(e) => setChosen(e.target.value)}>
         {rows.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
       </Select>
-      <div className="flex min-h-[218px] min-w-0 flex-1 flex-col">
+      <div className="flex min-h-[260px] min-w-0 flex-1 flex-col">
         <CiChart key={row.id} row={row} weeks={weeks} />
       </div>
     </>
