@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
-  charts, chartsFor, comparisonRowsFor, overviewChartsFor, partialSplit, production, sample, seriesFor, spreadLine, tokenSplit,
+  charts, chartsFor, comparisonRowsFor, defaultWeekRange, overviewChartsFor, partialSplit, production, sample,
+  selectSpreadStat, seriesFor, sliceWeeks, spreadLine, spreadSummary, tokenSplit, weekDelta,
 } from "./weeklyData.ts";
 
 const keys = (list) => list.map((chart) => chart.series.map((s) => s.key));
@@ -33,15 +34,27 @@ assert.deepEqual(byTitle(compare, "티켓당 실질 작업 시간 · p99").serie
 assert.deepEqual(byTitle(chartsFor("codex"), "리뷰 한 번 시간").series.map((s) => s.key),
   ["review_minutes_run_mean_codex", "review_minutes_run_p50_codex", "review_minutes_run_p75_codex", "review_minutes_run_p99_codex"]);
 for (const view of ["all", "codex", "claude", "compare"]) assert.equal(overviewChartsFor(view).length, production.length);
-for (const view of ["all", "codex", "claude"]) assert.ok(overviewChartsFor(view).every((choices) => choices.length === 1));
-// The overview comparison offers every statistic of an active-time metric as a Codex · Claude chart.
-assert.deepEqual(overviewChartsFor("compare").map((choices) => choices.map((chart) => chart.title)), [
+// Every view offers every statistic (평균/p50/p75/p99) of an active-time metric as its own chart so p99 never squishes lower stats.
+const expectedOverviewTitles = [
   ["무개입 프로덕션 도달률"], ["프로덕션 티켓당 토큰 (캐시 제외)"],
   ...["티켓당 실질 작업 시간", "티켓당 실질 리뷰 시간", "작업 실행 한 번 시간", "리뷰 한 번 시간"]
     .map((title) => ["평균", "p50", "p75", "p99"].map((stat) => `${title} · ${stat}`)),
-]);
+];
+for (const view of ["all", "codex", "claude", "compare"]) {
+  assert.deepEqual(overviewChartsFor(view).map((choices) => choices.map((chart) => chart.title)), expectedOverviewTitles);
+}
+for (const view of ["all", "codex", "claude"]) {
+  assert.ok(overviewChartsFor(view).every((choices) => choices.every((chart) => chart.series.length === 1)));
+}
+assert.deepEqual(overviewChartsFor("codex")[2][1].series.map((s) => [s.key, s.label]),
+  [["work_minutes_ticket_p50_codex", "p50"]]);
 assert.deepEqual(overviewChartsFor("compare")[5][3].series.map((s) => [s.key, s.label]),
   [["review_minutes_run_p99_codex", "Codex"], ["review_minutes_run_p99_claude", "Claude"]]);
+// Weekly spread charts select one statistic at a time without inflating the weekly dropdown.
+const weeklyWork = chartsFor("codex").find((c) => c.title === "티켓당 실질 작업 시간");
+assert.equal(weeklyWork.spread, "work_minutes_ticket");
+assert.deepEqual(selectSpreadStat(weeklyWork, 1).series.map((s) => s.key), ["work_minutes_ticket_p50_codex"]);
+assert.equal(selectSpreadStat(weeklyWork, 3).title, "티켓당 실질 작업 시간 · p99");
 const runRow = comparisonRowsFor("compare").find((row) => row.key === "work_minutes_run_p75");
 assert.deepEqual([runRow.label, runRow.name, runRow.detail], ["작업 실행 한 번 시간 · p75", "작업 실행 한 번 시간", "p75"]);
 assert.equal(comparisonRowsFor("all").find((row) => row.key === "first_review_approval").detail, null);
@@ -104,8 +117,80 @@ assert.equal(partialSplit(partial, share), true);
 assert.equal(partialSplit(split, chartsFor("all").find((c) => c.title === "검증 토큰 비율").series[0]), false);
 const perTicket = chartsFor("all").find((c) => c.title === "티켓당 토큰");
 if (perTicket) assert.equal(partialSplit(partial, perTicket.series[0]), false);
-const spreadValues = { work_minutes_ticket_p50_claude: { value: 12, n: 2 }, work_minutes_ticket_p75_claude: { value: 30, n: 2 },
-  work_minutes_ticket_p99_claude: { value: null, n: 0 } };
+const spreadValues = { work_minutes_ticket_mean_claude: { value: 18, n: 2 }, work_minutes_ticket_p50_claude: { value: 12, n: 2 },
+  work_minutes_ticket_p75_claude: { value: 30, n: 2 }, work_minutes_ticket_p99_claude: { value: null, n: 0 } };
 const claudeWork = seriesFor(production[2], "claude")[0];
 assert.equal(spreadLine({ ...period, values: spreadValues }, claudeWork), "p50 12분 · p75 30분 · p99 —");
+assert.equal(spreadSummary({ ...period, values: spreadValues }, "work_minutes_ticket", "claude"),
+  "평균 18분 · p50 12분 · p75 30분 · p99 —");
+
+// Period range auto-fit ignores zero-sample event metrics (errors/conflict_rework have value 0, n 0) and picks 4/8/12 weeks.
+function makeWeek(index, { values = {}, execution_count = 0, partial = false } = {}) {
+  const start = new Date(Date.UTC(2026, 8, 14 + index * 7)).toISOString();
+  const end = new Date(Date.UTC(2026, 8, 21 + index * 7)).toISOString();
+  const observed_until = partial ? new Date(Date.UTC(2026, 8, 16 + index * 7)).toISOString() : end;
+  return {
+    start, end, observed_until, ...counts, execution_count,
+    values: { errors: { value: 0, n: 0 }, conflict_rework: { value: 0, n: 0 }, ...values },
+    tools: { codex: counts, claude: counts },
+  };
+}
+const empty12 = Array.from({ length: 12 }, (_, i) => makeWeek(i, { partial: i === 11 }));
+assert.equal(defaultWeekRange(empty12), 4);
+const recent3 = empty12.map((w, i) => (i >= 9 ? makeWeek(i, { values: { intervention_free: { value: 0.8, n: 2 } }, partial: i === 11 }) : w));
+assert.equal(defaultWeekRange(recent3), 4);
+const recent6 = empty12.map((w, i) => (i >= 6 ? makeWeek(i, { execution_count: 1, partial: i === 11 }) : w));
+assert.equal(defaultWeekRange(recent6), 8);
+const recent10 = empty12.map((w, i) => (i >= 2 ? makeWeek(i, { values: { intervention_free: { value: 0.9, n: 1 } }, partial: i === 11 }) : w));
+assert.equal(defaultWeekRange(recent10), 12);
+assert.equal(sliceWeeks(empty12, 4).length, 4);
+assert.equal(sliceWeeks(empty12, 4)[0].start, empty12[8].start);
+assert.equal(sliceWeeks(empty12, 8).length, 8);
+assert.equal(sliceWeeks(empty12.slice(0, 2), 4).length, 2);
+
+// Week-over-week Δ compares the last two completed weeks (skipping the in-progress current week) and applies semantic tones.
+const deltaWeeks = [
+  makeWeek(9, { values: {
+    intervention_free: { value: 0.8, n: 5 },
+    intervention_free_codex: { value: 0.9, n: 3 },
+    tokens_per_ticket: { value: 1000, n: 5 },
+    work_minutes_ticket_mean: { value: 20, n: 5 },
+    review_minutes_ticket_mean: { value: 10, n: 5 },
+  } }),
+  makeWeek(10, { values: {
+    intervention_free: { value: 0.823, n: 5 },
+    intervention_free_codex: { value: 0.8, n: 3 },
+    tokens_per_ticket: { value: 880, n: 5 },
+    work_minutes_ticket_mean: { value: 25, n: 5 },
+    review_minutes_ticket_mean: { value: 10, n: 5 },
+  } }),
+  // In-progress current week should be ignored by weekDelta.
+  makeWeek(11, { partial: true, values: {
+    intervention_free: { value: 0.1, n: 1 },
+    tokens_per_ticket: { value: 9999, n: 1 },
+  } }),
+];
+const rateUp = weekDelta(deltaWeeks, production[0]);
+assert.equal(rateUp.text, "+2.3%p");
+assert.equal(rateUp.tone, "success");
+const rateDownCodex = weekDelta(deltaWeeks, seriesFor(production[0], "codex")[0]);
+assert.equal(rateDownCodex.text, "-10%p");
+assert.equal(rateDownCodex.tone, "danger");
+const tokensDown = weekDelta(deltaWeeks, production[1]);
+assert.equal(tokensDown.text, "-12%");
+assert.equal(tokensDown.tone, "success");
+const workUp = weekDelta(deltaWeeks, production[2]);
+assert.equal(workUp.text, "+25%");
+assert.equal(workUp.tone, "danger");
+const reviewFlat = weekDelta(deltaWeeks, production[3]);
+assert.equal(reviewFlat.text, "0%");
+assert.equal(reviewFlat.tone, "draft");
+// Missing value or zero baseline for relative % returns null.
+assert.equal(weekDelta(deltaWeeks, production[4]), null);
+const zeroBase = [
+  makeWeek(9, { values: { tokens_per_ticket: { value: 0, n: 1 } } }),
+  makeWeek(10, { values: { tokens_per_ticket: { value: 100, n: 1 } } }),
+];
+assert.equal(weekDelta(zeroBase, production[1]), null);
+assert.equal(weekDelta(deltaWeeks.slice(1), production[0]), null);
 console.log("weekly data checks ok");
