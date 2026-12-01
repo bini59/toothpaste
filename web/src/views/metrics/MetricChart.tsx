@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type uPlot from "uplot";
 import { Select } from "../../components/Select";
 import { useThemeVersion } from "../../theme/theme";
@@ -52,9 +52,9 @@ function stackedValues(values: (number | null)[], upTo: number) {
   return part.every((v) => v === null) ? null : part.reduce<number>((sum, v) => sum + (v ?? 0), 0);
 }
 
-export function MetricChart({ title, points, series, start, end, axis, percent, integerTicks, bars, stacked, markers,
+export function MetricChart({ title, headerAction, points, series, start, end, axis, percent, integerTicks, bars, stacked, markers,
   selectedMarker, onMarkerSelect, periodLabel = "차트 집계 구간", embedded = false }: {
-  title: string; points: ChartPoint[]; series: ChartSeries[]; start: number; end: number;
+  title: string; headerAction?: ReactNode; points: ChartPoint[]; series: ChartSeries[]; start: number; end: number;
   axis: (value: number) => string; percent?: boolean; integerTicks?: boolean; bars?: boolean; stacked?: boolean;
   periodLabel?: string; embedded?: boolean;
   markers?: MarkerLine[]; selectedMarker?: number | null; onMarkerSelect?: (id: number) => void;
@@ -204,7 +204,12 @@ export function MetricChart({ title, points, series, start, end, axis, percent, 
 
   const content = (
     <>
-      {!embedded && <h3 className="text-sm font-bold text-text-main">{title}</h3>}
+      {!embedded && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-bold text-text-main">{title}</h3>
+          {headerAction}
+        </div>
+      )}
       {!embedded && !plotFailed && !!markers?.length && markerLayout && onMarkerSelect && (
         <div role="group" aria-label="차트 시점" className="relative max-h-16 shrink-0 overflow-y-auto"
           style={{ height: markerLayout.height }}>
