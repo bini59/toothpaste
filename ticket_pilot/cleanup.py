@@ -14,10 +14,12 @@ runs now (`track.deployed_sha`: prod CodePipeline / deploy workflow, ECS rollout
           compares the code and records live / not_live for that deployed sha (`tp cleanup-verdict`)
 When every merged PR is live, the worktree is removed right away (`git worktree remove`; worktrees Orca made before the
 local runner with `orca worktree rm`, verified with `git worktree list` + the path), then the local branch is deleted. The
-remote branch and the PR stay. Before that, docker compose projects whose working_dir is the worktree (agent preview
-containers, often `restart: unless-stopped`) are taken down; volumes stay (`compose_down`, TOOTHPASTE-135). Running
-containers do not keep the worktree (they would restart forever and block it); a failing listing or down does: the
-removal stops with an error and the next scan retries.
+remote branch and the PR stay. Before that, docker compose containers whose working_dir is the worktree (agent
+preview containers, often `restart: unless-stopped`) are removed by the IDs listed (`docker rm -f`, not `compose down`,
+so containers another checkout starts under the same project name meanwhile stay), then their compose networks if
+nothing is attached any more; volumes stay (`compose_down`, TOOTHPASTE-135). Running containers do not keep the
+worktree (they would restart forever and block it); a failing listing or container removal does: the removal stops
+with an error and the next scan retries.
 
 Skipped tickets (건너뜀, e.g. dropped with 그만두기; 2026-10-23) need no production check: their worktree is
 removed as soon as no agent or unmanaged dev server runs in it, uncommitted/unpushed work included. A server
@@ -319,13 +321,16 @@ def _docker(args: list[str], timeout: int) -> str:
 def compose_down(path: str) -> list[str]:
     """Take down the docker compose containers started from this worktree (TOOTHPASTE-135): agents run
     `docker compose up` there for previews, and `restart: unless-stopped` would bring them back forever.
-    Found with `docker ps` by the compose working_dir label (the worktree or below it, through symlinks too). A
-    project whose containers are all the worktree's goes with `docker compose -p <project> down --remove-orphans`
-    (one-off `compose run` containers and networks too, volumes stay); a project that also has containers of another checkout (e.g. the main one) only loses the
-    worktree's containers (`docker rm -f` by ID). No Docker, or a daemon that does not answer `docker info`, is
-    skipped (like docker_prune). A failing listing or removal raises DockerError: the caller keeps the worktree and
-    the next cleanup tries again. Nothing is recorded between cleanups. Out of scope: the Docker context or daemon
-    changing during a cleanup (one Docker Desktop per host). Returns the names of the containers taken down."""
+    Found with `docker ps -a` by the compose working_dir label (the worktree or below it, through symlinks too; one-off
+    `compose run` and orphan containers carry it too). Only the listed containers go, by ID (`docker rm -f`): not
+    `docker compose down`, which lists the project again and would also take containers another checkout (e.g. the
+    main one) started under the same project name after our listing. Their compose networks (IDs read before the
+    removal) go after it only when no container is attached any more; a network still in use, or one that cannot be
+    removed, stays (harmless, and `docker network rm` refuses a network with endpoints). Volumes stay. No Docker, or
+    a daemon that does not answer `docker info`, is skipped (like docker_prune). A failing listing, inspect or
+    container removal raises DockerError: the caller keeps the worktree and the next cleanup tries again. Nothing is
+    recorded between cleanups. Out of scope: the Docker context or daemon changing during a cleanup (one Docker
+    Desktop per host). Returns the names of the containers taken down."""
     if not shutil.which("docker"):  # no Docker here (e.g. inside tp's own container, TP-164)
         return []
     try:
@@ -336,7 +341,6 @@ def compose_down(path: str) -> list[str]:
     out = _docker(["ps", "-a", "--filter", f"label={COMPOSE_DIR}", "--format", fmt], timeout=30)
     paths = {path.rstrip("/"), os.path.realpath(path)}
     mine: dict[str, list[tuple[str, str]]] = {}  # project: [(id, name)]
-    shared: set[str] = set()  # projects that also have containers of another checkout
     for ln in out.splitlines():
         parts = ln.split("\t")
         if len(parts) != 4 or not parts[3]:
@@ -344,19 +348,29 @@ def compose_down(path: str) -> list[str]:
         cid, name, project, wd = parts
         if _inside(wd.rstrip("/"), paths) or _inside(os.path.realpath(wd), paths):
             mine.setdefault(project, []).append((cid, name))
-        else:
-            shared.add(project)
     downed: list[str] = []
+    networks: dict[str, str] = {}  # network ID: compose project of the container that used it
     for project, cs in sorted(mine.items()):
+        ids = [cid for cid, _ in cs]
         try:
-            if project and project not in shared:
-                _docker(["compose", "-p", project, "down", "--remove-orphans"], timeout=300)
-            else:
-                _docker(["rm", "-f", *(cid for cid, _ in cs)], timeout=180)
+            nets = _docker(["inspect", "--format", "{{range .NetworkSettings.Networks}}{{.NetworkID}} {{end}}", *ids],
+                           timeout=60)
+            _docker(["rm", "-f", *ids], timeout=180)
         except DockerError as e:
             e.downed = downed  # the caller records these, then keeps the worktree
             raise
         downed += [name for _, name in cs]
+        for nid in nets.split():
+            networks.setdefault(nid, project)
+    for nid, project in networks.items():
+        try:  # only the project's own compose network (not bridge/host or another project's), and only when unused
+            info = _docker(["network", "inspect", "--format",
+                            "{{index .Labels \"%s\"}}\t{{len .Containers}}" % COMPOSE_PROJECT, nid], timeout=30)
+            label, _, count = info.strip().partition("\t")
+            if project and label == project and count == "0":
+                _docker(["network", "rm", nid], timeout=60)
+        except DockerError:
+            pass  # gone already, or something attached in the meantime: the network stays
     return downed
 
 

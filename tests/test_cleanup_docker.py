@@ -1,4 +1,4 @@
-"""cleanup.compose_down: compose containers started from a removed worktree go with it (TOOTHPASTE-135)."""
+"""cleanup.compose_down: compose containers (by listed ID) and their unused networks started from a removed worktree go with it (TOOTHPASTE-135)."""
 import json
 import os
 import sqlite3
@@ -17,7 +17,9 @@ a = sys.argv[1:]
 with open(os.path.join(d, "calls.jsonl"), "a") as f:
     f.write(json.dumps({"argv": a, "cwd": os.getcwd(), "compose_file": os.environ.get("COMPOSE_FILE")}) + "\n")
 sf = os.path.join(d, "state.json")
-st = json.load(open(sf))  # {"containers": [[id, name, project, working_dir]], "fail": [first argv words]}
+st = json.load(open(sf))
+# {"containers": [[id, name, project, working_dir]], "fail": [first argv words], "after_ps": [containers started
+#  right after the listing], "net_fail": bool}; a container's network is "<project>_default" (id "n-<project>")
 if os.path.exists(os.path.join(d, "down")):
     sys.exit("Cannot connect to the Docker daemon")
 if a[0] in st.get("fail", []):
@@ -25,13 +27,29 @@ if a[0] in st.get("fail", []):
 if a[0] == "info":
     print("27.0.0")
 elif a[0] == "ps":
-    for c in st["containers"]:
+    for c in st["containers"] + st.pop("gone_after_ps", []):
         print("\t".join(c))
+    st["containers"] += st.pop("after_ps", [])
 elif a[0] == "compose":
-    assert a[1] == "-p" and a[3:] == ["down", "--remove-orphans"], a
-    st["containers"] = [c for c in st["containers"] if c[2] != a[2]]
+    sys.exit("compose down lists the project again")
+elif a[0] == "inspect":
+    by_id = {c[0]: c for c in st["containers"]}
+    if any(i not in by_id for i in a[3:]):
+        sys.exit("No such object")
+    for i in a[3:]:
+        print("n-" + by_id[i][2] + " ")
 elif a[0] == "rm":
     st["containers"] = [c for c in st["containers"] if c[0] not in a[2:]]
+elif a[0] == "network":
+    if st.get("net_fail"):
+        sys.exit("network boom")
+    nid = a[-1]
+    users = [c for c in st["containers"] if "n-" + c[2] == nid]
+    if a[1] == "inspect":
+        print(nid[2:] + "\t" + str(len(users)))
+    elif a[1] == "rm":
+        assert not users, "network in use"
+        st.setdefault("net_removed", []).append(nid)
 json.dump(st, open(sf, "w"))
 '''
 
@@ -59,11 +77,17 @@ class ComposeDownTest(unittest.TestCase):
         ev.start()
         self.addCleanup(ev.stop)
 
-    def ps(self, *rows, fail=()):
-        (self.dir / "state.json").write_text(json.dumps({"containers": [list(r) for r in rows], "fail": list(fail)}))
+    def ps(self, *rows, fail=(), after_ps=(), gone_after_ps=(), net_fail=False):
+        (self.dir / "state.json").write_text(json.dumps({"containers": [list(r) for r in rows], "fail": list(fail),
+                                                         "after_ps": [list(r) for r in after_ps],
+                                                         "gone_after_ps": [list(r) for r in gone_after_ps],
+                                                         "net_fail": net_fail}))
+
+    def state(self):
+        return json.loads((self.dir / "state.json").read_text())
 
     def left(self):
-        return sorted(c[0] for c in json.loads((self.dir / "state.json").read_text())["containers"])
+        return sorted(c[0] for c in self.state()["containers"])
 
     def calls(self):
         f = self.dir / "calls.jsonl"
@@ -82,7 +106,10 @@ class ComposeDownTest(unittest.TestCase):
         remove.assert_called_once()
         self.assertEqual(note, "Docker 컨테이너 내림: dash-t1, db-t1, 워크트리 삭제, 로컬 브랜치 없음")
         self.assertEqual(self.left(), ["c3"])
-        self.assertIn(["compose", "-p", "t-1", "down", "--remove-orphans"], [c["argv"] for c in self.calls()])  # no -v: volumes stay
+        argv = [c["argv"] for c in self.calls()]
+        self.assertIn(["rm", "-f", "c1", "c2"], argv)  # no -v: volumes stay
+        self.assertFalse(any(a[0] == "compose" or a[:2] == ["volume", "rm"] for a in argv))
+        self.assertEqual(self.state()["net_removed"], ["n-t-1"])  # unused after the containers went
         self.assertTrue(all(c["cwd"] == "/" and c["compose_file"] is None for c in self.calls()))
         self.assertEqual(self.events, [("cleanup", "t-1: Docker 컨테이너 내림: dash-t1, db-t1")])
 
@@ -95,6 +122,26 @@ class ComposeDownTest(unittest.TestCase):
         argv = [c["argv"] for c in self.calls()]
         self.assertIn(["rm", "-f", "c1"], argv)
         self.assertFalse(any(a[0] == "compose" for a in argv))  # `compose -p site down` would take the main checkout's
+        self.assertNotIn("net_removed", self.state())  # site_default still has the main checkout's container
+
+    def test_container_started_after_the_listing_stays(self):
+        # the main checkout starts a container under the worktree's project name right after `docker ps`:
+        # `compose -p t-1 down` would list the project again and take it too (TOOTHPASTE-135 review)
+        wt = str(self.wt)
+        self.ps(("c1", "dash-t1", "t-1", wt), after_ps=[("c9", "dash-main", "t-1", self.main)])
+        note, _ = self.remove()
+        self.assertEqual(note, "Docker 컨테이너 내림: dash-t1, 워크트리 삭제, 로컬 브랜치 없음")
+        self.assertEqual(self.left(), ["c9"])
+        self.assertIn(["rm", "-f", "c1"], [c["argv"] for c in self.calls()])
+        self.assertNotIn("net_removed", self.state())  # c9 uses the network now
+        self.assertEqual(self.events, [("cleanup", "t-1: Docker 컨테이너 내림: dash-t1")])
+
+    def test_network_failure_does_not_keep_the_worktree(self):
+        self.ps(("c1", "dash-t1", "t-1", str(self.wt)), net_fail=True)
+        note, remove = self.remove()
+        remove.assert_called_once()
+        self.assertEqual(note, "Docker 컨테이너 내림: dash-t1, 워크트리 삭제, 로컬 브랜치 없음")
+        self.assertEqual(self.left(), [])
 
     def test_label_through_a_symlink_matches(self):
         link = self.dir / "link"
@@ -123,16 +170,21 @@ class ComposeDownTest(unittest.TestCase):
 
     def test_failed_down_keeps_the_worktree_and_records_what_went(self):
         wt = str(self.wt)
-        self.ps(("c1", "a", "p1", wt), ("c2", "b", "p2", wt), ("c3", "c", "p2", self.main), fail=["compose"])
+        self.ps(("c1", "a", "p1", wt), ("c2", "b", "p2", wt), ("c3", "c", "p2", self.main), fail=["inspect"])
         with mock.patch.object(cleanup.worktree_dev, "stop"), mock.patch.object(cleanup.R, "remove") as remove:
             with self.assertRaises(cleanup.DockerError) as ctx:
                 cleanup.remove(self.con, wt, self.main, "")
         remove.assert_not_called()
-        self.assertEqual(ctx.exception.downed, [])  # p1 first (compose down failed), p2 not reached
+        self.assertEqual(ctx.exception.downed, [])  # p1 first (inspect failed before its rm), p2 not reached
         self.assertEqual(self.left(), ["c1", "c2", "c3"])
-        self.ps(("c1", "a", "p1", wt), ("c2", "b", "p2", wt), ("c3", "c", "p2", self.main), fail=["rm"])
-        with self.assertRaises(cleanup.DockerError) as ctx:
+        self.ps(("c1", "a", "p1", wt), ("c3", "c", "p2", self.main), fail=["rm"])
+        with self.assertRaises(cleanup.DockerError):
             self.remove()
+        self.assertEqual(self.left(), ["c1", "c3"])
+        self.assertEqual(self.events, [])
+        self.ps(("c1", "a", "p1", wt), ("c3", "c", "p2", self.main), gone_after_ps=[("c2", "b", "p2", wt)])
+        with self.assertRaises(cleanup.DockerError) as ctx:
+            self.remove()  # c2 vanished after the listing: its inspect fails, the next cleanup lists again
         self.assertEqual(ctx.exception.downed, ["a"])
         self.assertEqual(self.events, [("cleanup", "t-1: Docker 컨테이너 내림: a")])  # p1 went before p2 failed
 
