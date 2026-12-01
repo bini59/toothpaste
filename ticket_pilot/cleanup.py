@@ -14,7 +14,9 @@ runs now (`track.deployed_sha`: prod CodePipeline / deploy workflow, ECS rollout
           compares the code and records live / not_live for that deployed sha (`tp cleanup-verdict`)
 When every merged PR is live, the worktree is removed right away (`git worktree remove`; worktrees Orca made before the
 local runner with `orca worktree rm`, verified with `git worktree list` + the path), then the local branch is deleted. The
-remote branch and the PR stay.
+remote branch and the PR stay. Before that, docker compose projects whose working_dir is the worktree (agent preview
+containers, often `restart: unless-stopped`) are taken down; volumes stay (`compose_down`, TOOTHPASTE-135). They do
+not keep the worktree: they would restart forever and block it.
 
 Skipped tickets (건너뜀, e.g. dropped with 그만두기; 2026-10-23) need no production check: their worktree is
 removed as soon as no agent or unmanaged dev server runs in it, uncommitted/unpushed work included. A server
@@ -261,15 +263,74 @@ def remove(con, path: str, repo_path: str, branch: str, wait_s: int = 120, force
     worktree_dev.stop(con, path)
     if checkout_id and not R.owns_checkout(path, branch, checkout_id):
         raise RuntimeError("삭제를 준비하는 동안 워크트리가 바뀌었어요")
+    downed = compose_down(con, path)
+    if downed:
+        docker_note = "Docker 컨테이너 내림: " + ", ".join(downed) + ", "
+        if not checkout_id and _legacy(path):  # the note may be lost while Orca finishes, so record it now
+            event(con, "cleanup", f"{os.path.basename(path)}: {docker_note.rstrip(', ')}")
+    else:
+        docker_note = ""
     if checkout_id or not _legacy(path):
         R.remove(repo_path, path, force=force)
-        return "워크트리 삭제, " + _drop_branch(repo_path, branch)
+        return docker_note + "워크트리 삭제, " + _drop_branch(repo_path, branch)
     orca_json(["worktree", "rm", "--worktree", f"path:{path}", *(["--force"] if force else [])], timeout=300)
     for _ in range(wait_s // 3):
         if _gone(path, repo_path):
-            return "워크트리 삭제, " + _drop_branch(repo_path, branch)
+            return docker_note + "워크트리 삭제, " + _drop_branch(repo_path, branch)
         time.sleep(3)
     return None
+
+
+COMPOSE_PROJECT = "com.docker.compose.project"
+COMPOSE_DIR = "com.docker.compose.project.working_dir"
+
+
+def _inside(d: str, paths: set[str]) -> bool:
+    return any(d == p or d.startswith(p + "/") for p in paths)
+
+
+def compose_down(con, path: str) -> list[str]:
+    """Take down the docker compose projects started from this worktree (TOOTHPASTE-135): agents run
+    `docker compose up` there for previews, and `restart: unless-stopped` brings them back after the worktree is gone.
+    Only containers whose compose working_dir is the worktree or below it; a project that also has containers from
+    another directory (e.g. the main checkout) keeps those. Networks go with the project, volumes stay.
+    Returns the names of the removed containers; no Docker or a stopped daemon is skipped silently."""
+    if not shutil.which("docker"):  # no Docker here (e.g. inside tp's own container, TP-164)
+        return []
+    fmt = "{{.ID}}\t{{.Names}}\t{{.Label \"%s\"}}\t{{.Label \"%s\"}}" % (COMPOSE_PROJECT, COMPOSE_DIR)
+    try:
+        p = run(["docker", "ps", "-a", "--filter", f"label={COMPOSE_DIR}", "--format", fmt], check=False, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if p.returncode != 0:
+        return []  # Docker Desktop not running
+    paths = {path.rstrip("/"), os.path.realpath(path)}
+    projects: dict[str, list[tuple[str, str, bool]]] = {}
+    for ln in p.stdout.splitlines():
+        parts = ln.split("\t")
+        if len(parts) != 4 or not parts[3]:
+            continue
+        cid, name, project, wd = parts
+        projects.setdefault(project, []).append((cid, name, _inside(wd.rstrip("/"), paths)))
+    downed = []
+    for project, ctrs in sorted(projects.items()):
+        mine = [c for c in ctrs if c[2]]
+        if not mine:
+            continue
+        if project and len(mine) == len(ctrs):
+            cmd = ["docker", "compose", "-p", project, "down"]  # no compose file needed: by project label
+        else:  # shares the project name with containers elsewhere: remove only this worktree's containers
+            cmd = ["docker", "rm", "-f", *(c[0] for c in mine)]
+        try:
+            q = run(cmd, cwd="/", check=False, timeout=180)  # cwd without a compose file: compose must not load one
+            err = q.returncode and ((q.stderr or q.stdout).strip()[-300:] or f"exit {q.returncode}")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            err = str(e)[-300:]
+        if err:
+            event(con, "error", f"cleanup {os.path.basename(path)}: docker {cmd[1]} ({project}): {err}")
+            continue
+        downed += [c[1] for c in mine]
+    return downed
 
 
 def _finish(con, path: str, runs: list, base: dict, note: str, label: str, methods: str, how: str, key: str, gid: str,
