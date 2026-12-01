@@ -177,14 +177,14 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           {(!report.initialized || report.pending > 0) && <p className="shrink-0 text-xs text-text-muted">
             {report.initialized ? `실행 중 또는 집계 대기 ${integer.format(report.pending)}개` : "첫 tick에서 이전 실행의 사용량 집계를 시작해요."}
           </p>}
-          {/* Rows grow to their content (title, plot, week select, multi-line legend) so a legend never spills over. */}
-          <div className="grid min-h-[218px] min-w-0 flex-1 auto-rows-[minmax(min-content,1fr)] gap-3 sm:grid-cols-2">
+          {/* Rows grow to their content so the chart plot never clips. */}
+          <div className="grid min-h-[260px] min-w-0 flex-1 auto-rows-[minmax(min-content,1fr)] gap-3 sm:grid-cols-2">
             {overviewCharts.map((choices, i) => {
               const metric = production[i].key;
               const stat = Math.min(overviewStats[metric] ?? 0, choices.length - 1);
               const chart = choices[stat];
               return (
-                <div key={`${view}:${metric}`} className={cn("min-h-[218px] min-w-0 flex-col gap-2 sm:flex", overviewIndex === i ? "flex" : "hidden")}>
+                <div key={`${view}:${metric}`} className={cn("min-h-[260px] min-w-0 flex-col gap-2 sm:flex", overviewIndex === i ? "flex" : "hidden")}>
                   {choices.length > 1 && (
                     <div className="flex shrink-0 flex-wrap gap-1" role="group" aria-label={`${production[i].label} 통계`}>
                       {stats.map(([key, label], j) => (
@@ -193,7 +193,8 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
                       ))}
                     </div>
                   )}
-                  <WeeklyChart key={chart.title} chart={chart} report={report} selected={selected} onMarkerSelect={chooseMarker} />
+                  <WeeklyChart key={chart.title} chart={chart} report={report} selected={selected} onMarkerSelect={chooseMarker}
+                    syncKey="metrics-overview" />
                 </div>
               );
             })}
@@ -216,7 +217,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           {chart.series.some((s) => (s.metric ?? s.key) === "missing_ws_set") && (
             <p className="shrink-0 text-xs text-text-muted">과거 실행은 종료·시간 초과 이벤트가 남은 누락만 확인할 수 있어요.</p>
           )}
-          <div className="flex min-h-[218px] min-w-0 flex-1 flex-col">
+          <div className="flex min-h-[260px] min-w-0 flex-1 flex-col">
             <WeeklyChart key={`${view}:${chart.title}`} chart={chart} report={report} selected={selected} onMarkerSelect={chooseMarker} />
           </div>
         </>
@@ -280,8 +281,8 @@ function MarkerSelect({ markers, selected, onChange, id }: {
   );
 }
 
-function WeeklyChart({ chart, report, selected, onMarkerSelect }: {
-  chart: Chart; report: Report; selected: number | null; onMarkerSelect: (id: number) => void;
+function WeeklyChart({ chart, report, selected, onMarkerSelect, syncKey }: {
+  chart: Chart; report: Report; selected: number | null; onMarkerSelect: (id: number) => void; syncKey?: string;
 }) {
   const { weeks, markers } = report;
   const start = Date.parse(weeks[0].start);
@@ -310,7 +311,7 @@ function WeeklyChart({ chart, report, selected, onMarkerSelect }: {
   const axis = useMemo(() => (value: number) => display(value, unit, true), [unit]);
   return <MetricChart title={chart.title} start={start} end={end} points={points} series={series}
     axis={axis} percent={unit === "percent"} integerTicks={unit === "count"} stacked={chart.stacked} markers={markerLines}
-    selectedMarker={selected} onMarkerSelect={onMarkerSelect} periodLabel="주간 값" />;
+    selectedMarker={selected} onMarkerSelect={onMarkerSelect} periodLabel="주간 값" syncKey={syncKey} />;
 }
 
 function OverviewValue({ period, series, named }: { period: Period; series: Series; named: boolean }) {

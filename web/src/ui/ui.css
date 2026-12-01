@@ -57,3 +57,8 @@
     @apply h-10 w-full text-sm placeholder:font-medium placeholder:text-text-muted disabled:cursor-not-allowed disabled:bg-grey-50 disabled:text-text-muted;
   }
 }
+
+/* Unlayered so higher specificity beats dynamically imported uPlot.min.css and follows the active theme token. */
+.metric-chart-plot .u-hz .u-cursor-x {
+  border-right: 1px dashed var(--color-grey-400);
+}

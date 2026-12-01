@@ -121,12 +121,12 @@ function CompactionReport({ rows, at, period, view, summary, onSummary, chart, o
               {chartViews.map((label, i) => <option key={label} value={i}>{label}</option>)}
             </Select>
           </div>
-          <div className="grid min-h-[218px] min-w-0 flex-1 gap-3 sm:grid-cols-2">
+          <div className="grid min-h-[260px] min-w-0 flex-1 gap-3 sm:grid-cols-2">
             <div className={cn("min-h-0 min-w-0 flex-col sm:flex", chart === 0 ? "flex" : "hidden")}>
-              <MetricChart title="압축 횟수" points={trend.counts} series={countSeries} start={trend.start} end={trend.end} axis={countAxis} integerTicks bars />
+              <MetricChart title="압축 횟수" points={trend.counts} series={countSeries} start={trend.start} end={trend.end} axis={countAxis} integerTicks bars syncKey="chat-compactions" />
             </div>
             <div className={cn("min-h-0 min-w-0 flex-col sm:flex", chart === 1 ? "flex" : "hidden")}>
-              <MetricChart title="압축 비용과 추정 순절감량 (토큰)" points={trend.usage} series={tokenSeries} start={trend.start} end={trend.end} axis={tokenAxis} />
+              <MetricChart title="압축 비용과 추정 순절감량 (토큰)" points={trend.usage} series={tokenSeries} start={trend.start} end={trend.end} axis={tokenAxis} syncKey="chat-compactions" />
             </div>
           </div>
         </>}
