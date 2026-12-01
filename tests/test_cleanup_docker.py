@@ -14,7 +14,7 @@ FAKE_DOCKER = r'''#!/usr/bin/env python3
 import json, os, sys
 d = os.environ["FAKE_DOCKER_DIR"]
 with open(os.path.join(d, "calls.jsonl"), "a") as f:
-    f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd()}) + "\n")
+    f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "compose_file": os.environ.get("COMPOSE_FILE")}) + "\n")
 if sys.argv[1] == "ps":
     if os.path.exists(os.path.join(d, "down")):
         sys.exit("Cannot connect to the Docker daemon")
@@ -34,7 +34,7 @@ class ComposeDownTest(unittest.TestCase):
         docker = bin_dir / "docker"
         docker.write_text(FAKE_DOCKER)
         docker.chmod(docker.stat().st_mode | stat.S_IXUSR)
-        env = mock.patch.dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", FAKE_DOCKER_DIR=str(self.dir))
+        env = mock.patch.dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", FAKE_DOCKER_DIR=str(self.dir), COMPOSE_FILE="/elsewhere/compose.yml")
         env.start()
         self.addCleanup(env.stop)
         self.wt = self.dir / "worktrees" / "site" / "t-1"
@@ -65,8 +65,14 @@ class ComposeDownTest(unittest.TestCase):
         actions = [c for c in self.calls() if c["argv"][0] != "ps"]
         self.assertEqual(sorted(c["argv"] for c in actions),
                          [["compose", "-p", "pti-141", "down"], ["rm", "-f", "c5"]])
-        self.assertTrue(all(c["cwd"] == "/" for c in actions))
+        self.assertTrue(all(c["cwd"] == "/" and c["compose_file"] is None for c in actions))
         self.assertEqual(self.events, [])
+
+    def test_label_through_a_symlink_matches(self):
+        link = self.dir / "link"
+        link.symlink_to(self.wt.parent)
+        self.ps(("c1", "x", "p", str(link / "t-1")))
+        self.assertEqual(cleanup.compose_down(self.con, str(self.wt)), ["x"])
 
     def test_no_docker_or_daemon_down_is_silent(self):
         self.ps(("c1", "x", "p", str(self.wt)))

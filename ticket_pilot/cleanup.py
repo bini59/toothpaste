@@ -268,6 +268,7 @@ def remove(con, path: str, repo_path: str, branch: str, wait_s: int = 120, force
         docker_note = "Docker 컨테이너 내림: " + ", ".join(downed) + ", "
         if not checkout_id and _legacy(path):  # the note may be lost while Orca finishes, so record it now
             event(con, "cleanup", f"{os.path.basename(path)}: {docker_note.rstrip(', ')}")
+            con.commit()
     else:
         docker_note = ""
     if checkout_id or not _legacy(path):
@@ -311,7 +312,10 @@ def compose_down(con, path: str) -> list[str]:
         if len(parts) != 4 or not parts[3]:
             continue
         cid, name, project, wd = parts
-        projects.setdefault(project, []).append((cid, name, _inside(wd.rstrip("/"), paths)))
+        mine = _inside(wd.rstrip("/"), paths) or _inside(os.path.realpath(wd), paths)
+        projects.setdefault(project, []).append((cid, name, mine))
+    # only the project name and the labels count: no compose file from tp's own environment
+    env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
     downed = []
     for project, ctrs in sorted(projects.items()):
         mine = [c for c in ctrs if c[2]]
@@ -322,12 +326,13 @@ def compose_down(con, path: str) -> list[str]:
         else:  # shares the project name with containers elsewhere: remove only this worktree's containers
             cmd = ["docker", "rm", "-f", *(c[0] for c in mine)]
         try:
-            q = run(cmd, cwd="/", check=False, timeout=180)  # cwd without a compose file: compose must not load one
+            q = run(cmd, cwd="/", env=env, check=False, timeout=180)  # cwd without a compose file: compose must not load one
             err = q.returncode and ((q.stderr or q.stdout).strip()[-300:] or f"exit {q.returncode}")
         except (OSError, subprocess.TimeoutExpired) as e:
             err = str(e)[-300:]
         if err:
             event(con, "error", f"cleanup {os.path.basename(path)}: docker {cmd[1]} ({project}): {err}")
+            con.commit()  # the caller committed "removing" already; keep the record if the removal fails next
             continue
         downed += [c[1] for c in mine]
     return downed
