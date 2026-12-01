@@ -162,6 +162,29 @@ class MetricsCiTests(unittest.TestCase):
         self.assertEqual(weeks[-1]["values"]["ci_per_ticket"]["n"], 2)
         self.assertEqual(weeks[-2]["values"]["ci_per_ticket"]["n"], 0)
 
+    def test_stored_runs_of_a_failed_repo_leave_every_measure(self):
+        """The failed repo's earlier runs would mix stale values into the others' (weekly and comparison too)."""
+        self.con.execute("INSERT INTO repos(name,github) VALUES('aaa','o/aaa')")
+        self.con.execute("INSERT INTO runs(ticket_gid,repo,branch) VALUES('t2','aaa','tp/a-2')")
+        self.con.execute("DELETE FROM runs WHERE ticket_gid='t2' AND repo='tp'")
+        self.con.executemany("""INSERT INTO metric_ci_runs(repo,run_id,run_attempt,workflow,head_branch,pr_base,pr_number,
+                                run_started_at,updated_at,conclusion) VALUES(?,?,1,?,?,?,?,?,?,'success')""", [
+            ("tp", 1, "test", "tp/a-1", None, None, NOW - 3600, NOW - 3300),        # t1: 5 minutes
+            ("aaa", 2, "test", "tp/a-2", None, None, NOW - 7200, NOW - 4500),       # t2: 45 minutes
+            ("aaa", 3, "release", "staging", "main", 7, NOW - 7200, NOW - 6600),    # release PR #7 of aaa
+        ])
+        core.meta_set(self.con, metrics_ci.STATUS, {"at": NOW, "ok": True, "failed": {"aaa": "404"}})
+        self.con.commit()
+        data = metrics.report(self.con, at=NOW, rules=RULES)
+        for period in (data["period"], data["weeks"][-1]):
+            values = period["values"]
+            self.assertEqual(values["ci_per_ticket"], {"value": 5.0, "n": 1})
+            self.assertEqual(values["cd_per_release"], {"value": None, "n": 0})
+            self.assertEqual([w["repo"] for w in period["ci"]["workflows"]], ["tp"])
+        core.meta_set(self.con, metrics_ci.STATUS, {"at": NOW, "ok": True, "failed": {}})
+        self.assertEqual(metrics.report(self.con, at=NOW, rules=RULES)["period"]["values"]["ci_per_ticket"],
+                         {"value": 25.0, "n": 2})
+
     def test_one_failing_repo_does_not_hold_up_the_others(self):
         self.con.execute("INSERT INTO repos(name,github) VALUES('aaa','o/aaa')")
         self.con.commit()

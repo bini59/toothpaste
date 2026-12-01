@@ -264,10 +264,13 @@ class AgentReaderTest(unittest.TestCase):
             for path in (self._broken_zstd(), str(self.root), killed):  # cannot run, not installed, killed
                 with mock.patch.dict(os.environ, {"PATH": path}):
                     self.assertEqual(metrics_usage.collect(con, batch=1), 0)
-                self.assertEqual(rows(), [(None, none), (None, none)])  # left for a later tick
+                # the finish time is recorded (active time needs no session); the tokens are left for a later tick
+                self.assertEqual(rows(), [(self.end, none), (self.end, none)])
+                self.assertEqual(set(core.meta_get(con, metrics_usage.TOKEN_RETRY)), {str(log) for log in logs})
             with mock.patch.dict(os.environ, {"PATH": self._fake_zstd()}):
                 self.assertEqual(metrics_usage.collect(con), 2)
             self.assertEqual(rows(), [(self.end, expected), (self.end, expected)])
+            self.assertEqual(core.meta_get(con, metrics_usage.TOKEN_RETRY), [])
             # TOOTHPASTE-123 backfill of a run measured before the split: a broken decoder leaves it for a later tick
             # (not marked unreadable), and a working one fills the split
             con.execute(f"UPDATE metric_agent_runs SET ({metrics_usage.SPLIT})=(NULL,NULL,NULL,NULL)")
@@ -318,7 +321,7 @@ class AgentReaderTest(unittest.TestCase):
             for _ in range(5):
                 metrics_usage.collect(con, budget=0)
         self.assertEqual(tried, ["newest", "newer", "plain", "newest", "newer"])
-        self.assertEqual(tokens(), {"plain": 1350})
+        self.assertEqual(tokens(), {"plain": 1350, "newer": None, "newest": None})  # finished, tokens waiting
         self.assertEqual(set(core.meta_get(con, metrics_usage.DECODER_WAITS)), {str(logs["newest"]), str(logs["newer"])})
         with mock.patch.object(codex, "_zstd", None), mock.patch.dict(os.environ, {"PATH": self._fake_zstd()}):
             self.assertEqual(metrics_usage.collect(con), 2)
@@ -364,7 +367,7 @@ class AgentReaderTest(unittest.TestCase):
         with mock.patch.object(codex, "_zstd", None), mock.patch.dict(os.environ, {"PATH": killer}):
             for _ in range(3):
                 metrics_usage.collect(con)
-                self.assertEqual(rows(), {"pending": (None, None, None, None, None),
+                self.assertEqual(rows(), {"pending": (self.end, None, None, None, None),
                                           "old": (self.end, None, None, None, None),
                                           "good": (self.end, *split)})
             waits = core.meta_get(con, metrics_usage.DECODER_WAITS)

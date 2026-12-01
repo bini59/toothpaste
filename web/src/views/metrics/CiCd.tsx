@@ -74,7 +74,7 @@ export function CiCd({ report, view }: { report: Report; view: View }) {
         {view !== "all" && " CD와 워크플로별 시간은 도구로 나누지 않은 전체 값이에요."}
       </p>
       {!!ci.failed?.length && <p role="status" className="shrink-0 text-xs text-warning-700">
-        최근 수집에서 GitHub 호출이 실패한 레포는 이전에 받은 실행까지만 들어 있어요: {ci.failed.join(", ")}
+        최근 수집에서 GitHub 호출이 실패한 레포는 다시 받아 올 때까지 모든 CI / CD 값(주간 추이와 시점 비교 포함)에서 빠져요: {ci.failed.join(", ")}
       </p>}
       <Card className="shrink-0 overflow-x-auto">
         <table aria-label="CI / CD 시간 통계" className="w-full min-w-[34rem] text-left text-sm tabular-nums">

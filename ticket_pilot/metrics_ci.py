@@ -340,6 +340,9 @@ def records(con, rules):
         first_tool.setdefault(row["ticket_gid"], row["tool"])
 
     runs, tickets, releases = [], defaultdict(list), defaultdict(list)
+    # A repo whose last collection failed only has the runs received before it: its stored runs leave every measure
+    # (ticket CI, release CD, workflows), and so does a ticket with a run in it, so the values are the other repos'.
+    partial = set()
     placeholders = ",".join("?" for _ in EXCLUDED)
     for row in con.execute(f"""SELECT * FROM metric_ci_runs WHERE conclusion IS NOT NULL
                                AND conclusion NOT IN ({placeholders})""", EXCLUDED):
@@ -351,6 +354,10 @@ def records(con, rules):
         cd = _cd_branches(repo, rules)
         # The ticket's PR first (by repo and number), then the work branch.
         gid = pr_ticket.get((repo, number)) or branch_ticket.get((repo, branch))
+        if repo in failed:
+            if gid is not None:
+                partial.add(gid)
+            continue
         if gid is not None and branch not in cd:
             kind = "ci"
             tickets[gid].append((end, minutes))
@@ -361,7 +368,8 @@ def records(con, rules):
         else:
             kind = None
         runs.append((end, minutes, repo, row["workflow"], kind))
-    return {"status": "ok", "failed": failed, "runs": runs, "tickets": dict(tickets), "releases": dict(releases),
+    tickets = {gid: items for gid, items in tickets.items() if gid not in partial}
+    return {"status": "ok", "failed": failed, "runs": runs, "tickets": tickets, "releases": dict(releases),
             "production": production, "first_tool": first_tool}
 
 

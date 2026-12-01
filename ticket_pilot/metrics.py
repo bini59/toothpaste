@@ -9,7 +9,7 @@ from statistics import mean, median
 
 from . import metrics_ci
 from .core import meta_get
-from .metrics_usage import _review_windows, review_saves, timestamp
+from .metrics_usage import TOKEN_RETRY, _review_windows, review_saves, timestamp
 
 UTC = timezone.utc
 WEEKS = 12
@@ -148,6 +148,22 @@ def _records(con, rules):
                                  AND s.input_tokens+s.cache_read_tokens+s.cache_write_tokens+s.output_tokens=r.tokens"""):
         usage[row["ticket_gid"]].append(
             (row["started_at"], row["tool"], row["fresh"], row["cache_read"], row["stage"]))
+    # A review known from its recorded start or saved review whose token share is not stored yet (the run is still
+    # being measured, or waits for a decoder) is a linked run with unknown usage, not a measured 0: the ticket leaves
+    # the 실행/검증 split and its partial count shows, until the share is stored.
+    shared = {tuple(row) for row in con.execute("SELECT log,ticket_gid FROM metric_review_tokens")}
+    tools = dict(con.execute("SELECT log,tool FROM metric_agent_runs WHERE kind='review'").fetchall())
+    unshared = {}
+    for row in con.execute("""SELECT log,at,ticket_gid FROM metric_review_starts
+                              UNION ALL
+                              SELECT agent_log,created_at,ticket_gid FROM reviews
+                              WHERE agent_log IS NOT NULL AND ticket_gid IS NOT NULL"""):
+        key = (row[0], row[2])
+        at = row[1] if isinstance(row[1], (int, float)) else timestamp(row[1])
+        if key not in shared and at is not None and at < unshared.get(key, float("inf")):
+            unshared[key] = at
+    for (log, gid), at in unshared.items():
+        usage[gid].append((at, tools.get(log), None, None, "review"))
     agents = con.execute("SELECT * FROM metric_agent_runs WHERE finished_at>0").fetchall()
     # A ticket belongs to the tool of its first work run with a recorded start (mixed tickets count once). When that
     # run's tool is unknown (unreadable log), the ticket only counts in the totals.
@@ -360,6 +376,8 @@ def report(con, *, mark_id=None, days=DEFAULT_DAYS, at=None, rules=None):
         "weeks": [_period(records, lo, hi, at, ci) for lo, hi in zip(weeks, weeks[1:])],
         "markers": [row | {"at": iso(row["at"])} for row in markers],
         "comparison": comparison,
-        "pending": con.execute("SELECT count(*) FROM metric_agent_runs WHERE finished_at IS NULL").fetchone()[0],
+        # Runs still to be measured, including finished ones whose tokens wait for a decoder.
+        "pending": con.execute("SELECT count(*) FROM metric_agent_runs WHERE finished_at IS NULL").fetchone()[0]
+        + len(meta_get(con, TOKEN_RETRY) or []),
         "initialized": bool(meta_get(con, "metrics_history_discovered")),
     }
