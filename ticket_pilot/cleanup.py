@@ -266,9 +266,9 @@ def remove(con, path: str, repo_path: str, branch: str, wait_s: int = 120, force
     downed = compose_down(con, path)
     if downed:
         docker_note = "Docker 컨테이너 내림: " + ", ".join(downed) + ", "
-        if not checkout_id and _legacy(path):  # the note may be lost while Orca finishes, so record it now
-            event(con, "cleanup", f"{os.path.basename(path)}: {docker_note.rstrip(', ')}")
-            con.commit()
+        # recorded now: the containers are gone even if the worktree removal below fails (or Orca is still at it)
+        event(con, "cleanup", f"{os.path.basename(path)}: {docker_note.rstrip(', ')}")
+        con.commit()
     else:
         docker_note = ""
     if checkout_id or not _legacy(path):
@@ -290,12 +290,30 @@ def _inside(d: str, paths: set[str]) -> bool:
     return any(d == p or d.startswith(p + "/") for p in paths)
 
 
+def _docker(con, path: str, args: list[str], timeout: int = 60) -> subprocess.CompletedProcess | None:
+    """Run docker without tp's own COMPOSE_* environment, from "/" (no compose file is ever loaded).
+    A failure is an error event (committed right away: the caller committed "removing" already) and None."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
+    try:
+        q = run(["docker", *args], cwd="/", env=env, check=False, timeout=timeout)
+        err = q.returncode and ((q.stderr or q.stdout).strip()[-300:] or f"exit {q.returncode}")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        q, err = None, str(e)[-300:]
+    if err:
+        event(con, "error", f"cleanup {os.path.basename(path)}: docker {' '.join(args[:2])}: {err}")
+        con.commit()
+        return None
+    return q
+
+
 def compose_down(con, path: str) -> list[str]:
-    """Take down the docker compose projects started from this worktree (TOOTHPASTE-135): agents run
+    """Take down the docker compose containers started from this worktree (TOOTHPASTE-135): agents run
     `docker compose up` there for previews, and `restart: unless-stopped` brings them back after the worktree is gone.
-    Only containers whose compose working_dir is the worktree or below it; a project that also has containers from
-    another directory (e.g. the main checkout) keeps those. Networks go with the project, volumes stay.
-    Returns the names of the removed containers; no Docker or a stopped daemon is skipped silently."""
+    Only the containers found with a compose working_dir label that is the worktree or below it, by ID, one-off
+    `compose run` containers included; never `compose down -p`, which would take whatever has the project name by
+    then (e.g. the main checkout's containers). A project's networks go once no container of the project is left
+    and nothing is attached to them; volumes stay.
+    Returns the names of the containers actually removed; no Docker or a stopped daemon is skipped silently."""
     if not shutil.which("docker"):  # no Docker here (e.g. inside tp's own container, TP-164)
         return []
     fmt = "{{.ID}}\t{{.Names}}\t{{.Label \"%s\"}}\t{{.Label \"%s\"}}" % (COMPOSE_PROJECT, COMPOSE_DIR)
@@ -306,36 +324,34 @@ def compose_down(con, path: str) -> list[str]:
     if p.returncode != 0:
         return []  # Docker Desktop not running
     paths = {path.rstrip("/"), os.path.realpath(path)}
-    projects: dict[str, list[tuple[str, str, bool]]] = {}
+    mine: list[tuple[str, str, str]] = []
     for ln in p.stdout.splitlines():
         parts = ln.split("\t")
         if len(parts) != 4 or not parts[3]:
             continue
         cid, name, project, wd = parts
-        mine = _inside(wd.rstrip("/"), paths) or _inside(os.path.realpath(wd), paths)
-        projects.setdefault(project, []).append((cid, name, mine))
-    # only the project name and the labels count: no compose file from tp's own environment
-    env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
-    downed = []
-    for project, ctrs in sorted(projects.items()):
-        mine = [c for c in ctrs if c[2]]
-        if not mine:
-            continue
-        if project and len(mine) == len(ctrs):
-            cmd = ["docker", "compose", "-p", project, "down"]  # no compose file needed: by project label
-        else:  # shares the project name with containers elsewhere: remove only this worktree's containers
-            cmd = ["docker", "rm", "-f", *(c[0] for c in mine)]
-        try:
-            q = run(cmd, cwd="/", env=env, check=False, timeout=180)  # cwd without a compose file: compose must not load one
-            err = q.returncode and ((q.stderr or q.stdout).strip()[-300:] or f"exit {q.returncode}")
-        except (OSError, subprocess.TimeoutExpired) as e:
-            err = str(e)[-300:]
-        if err:
-            event(con, "error", f"cleanup {os.path.basename(path)}: docker {cmd[1]} ({project}): {err}")
-            con.commit()  # the caller committed "removing" already; keep the record if the removal fails next
-            continue
-        downed += [c[1] for c in mine]
+        if _inside(wd.rstrip("/"), paths) or _inside(os.path.realpath(wd), paths):
+            mine.append((cid, name, project))
+    if not mine:
+        return []
+    _docker(con, path, ["stop", *(c[0] for c in mine)], timeout=180)  # graceful first; rm -f below makes sure
+    downed = [name for cid, name, _ in mine if _docker(con, path, ["rm", "-f", cid])]
+    for project in sorted({c[2] for c in mine if c[2]}):
+        _drop_networks(con, path, project)
     return downed
+
+
+def _drop_networks(con, path: str, project: str) -> None:
+    """Remove the compose project's networks once the project has no container left and no endpoint is attached."""
+    label = f"label={COMPOSE_PROJECT}={project}"
+    left = _docker(con, path, ["ps", "-aq", "--filter", label])
+    if left is None or left.stdout.strip():
+        return  # other containers of the project (e.g. the main checkout's) still use its networks
+    nets = _docker(con, path, ["network", "ls", "-q", "--filter", label])
+    for nid in (nets.stdout.split() if nets else []):
+        attached = _docker(con, path, ["network", "inspect", "-f", "{{len .Containers}}", nid])
+        if attached and attached.stdout.strip() == "0":
+            _docker(con, path, ["network", "rm", nid])
 
 
 def _finish(con, path: str, runs: list, base: dict, note: str, label: str, methods: str, how: str, key: str, gid: str,

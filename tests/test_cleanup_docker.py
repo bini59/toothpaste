@@ -13,14 +13,38 @@ from ticket_pilot import cleanup
 FAKE_DOCKER = r'''#!/usr/bin/env python3
 import json, os, sys
 d = os.environ["FAKE_DOCKER_DIR"]
+a = sys.argv[1:]
 with open(os.path.join(d, "calls.jsonl"), "a") as f:
-    f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "compose_file": os.environ.get("COMPOSE_FILE")}) + "\n")
-if sys.argv[1] == "ps":
-    if os.path.exists(os.path.join(d, "down")):
-        sys.exit("Cannot connect to the Docker daemon")
-    sys.stdout.write(open(os.path.join(d, "ps.txt")).read())
-elif os.path.exists(os.path.join(d, "fail")):
-    sys.exit("boom")
+    f.write(json.dumps({"argv": a, "cwd": os.getcwd(), "compose_file": os.environ.get("COMPOSE_FILE")}) + "\n")
+if os.path.exists(os.path.join(d, "down")):
+    sys.exit("Cannot connect to the Docker daemon")
+sf = os.path.join(d, "state.json")
+st = json.load(open(sf))  # {"containers": [[id, name, project, working_dir]], "networks": {id: [project, attached]}, "fail": [ids]}
+def label(flt):
+    return flt.split("=", 2)[2] if flt.count("=") == 2 else None
+if a[0] == "ps":
+    proj = label(a[a.index("--filter") + 1])
+    for c in st["containers"]:
+        if proj is None:
+            print("\t".join(c))
+        elif c[2] == proj:
+            print(c[0])
+elif a[0] == "stop":
+    pass
+elif a[0] == "rm":
+    if a[2] in st.get("fail", []):
+        sys.exit("boom")
+    st["containers"] = [c for c in st["containers"] if c[0] != a[2]]
+    if a[2] in st.get("creates", {}):  # something else starts a container of the project meanwhile
+        st["containers"].append(st["creates"].pop(a[2]))
+elif a[:2] == ["network", "ls"]:
+    proj = label(a[a.index("--filter") + 1])
+    print("\n".join(n for n, (p, _) in st["networks"].items() if p == proj))
+elif a[:2] == ["network", "inspect"]:
+    print(st["networks"][a[-1]][1])
+elif a[:2] == ["network", "rm"]:
+    del st["networks"][a[2]]
+json.dump(st, open(sf, "w"))
 '''
 
 
@@ -45,28 +69,53 @@ class ComposeDownTest(unittest.TestCase):
         ev.start()
         self.addCleanup(ev.stop)
 
-    def ps(self, *rows):
-        (self.dir / "ps.txt").write_text("".join("\t".join(r) + "\n" for r in rows))
+    def ps(self, *rows, networks=None, fail=(), creates=None):
+        self.state = {"containers": [list(r) for r in rows], "networks": networks or {}, "fail": list(fail),
+                      "creates": creates or {}}
+        self.save()
+
+    def save(self):
+        (self.dir / "state.json").write_text(json.dumps(self.state))
+
+    def load(self):
+        return json.loads((self.dir / "state.json").read_text())
 
     def calls(self):
         f = self.dir / "calls.jsonl"
         return [json.loads(ln) for ln in f.read_text().splitlines()] if f.exists() else []
 
-    def test_downs_projects_from_the_worktree_and_leaves_the_main_checkout(self):
-        wt = str(self.wt)
+    def test_removes_only_the_worktree_containers_by_id(self):
+        wt, main = str(self.wt), str(self.dir / "repos" / "site")
         self.ps(("c1", "cpr-dashboard-pti141", "pti-141", wt),
                 ("c2", "cpr-db-pti141", "pti-141", wt + "/docker"),
-                ("c3", "cpr-dashboard", "pti-133", str(self.dir / "repos" / "site")),
+                ("c7", "pti-141-run-1a2b", "pti-141", wt),  # one-off `compose run` container
+                ("c3", "cpr-dashboard", "pti-133", main),
                 ("c4", "sibling", "t-10", wt + "0"),  # worktree t-10 is not under t-1
                 ("c5", "mixed-wt", "shared", wt),
-                ("c6", "mixed-main", "shared", str(self.dir / "repos" / "site")))
+                ("c6", "mixed-main", "shared", main),
+                networks={"n1": ["pti-141", 0], "n2": ["shared", 1], "n3": ["pti-133", 1]})
         downed = cleanup.compose_down(self.con, wt + "/")
-        self.assertEqual(sorted(downed), ["cpr-dashboard-pti141", "cpr-db-pti141", "mixed-wt"])
-        actions = [c for c in self.calls() if c["argv"][0] != "ps"]
-        self.assertEqual(sorted(c["argv"] for c in actions),
-                         [["compose", "-p", "pti-141", "down"], ["rm", "-f", "c5"]])
-        self.assertTrue(all(c["cwd"] == "/" and c["compose_file"] is None for c in actions))
+        self.assertEqual(sorted(downed), ["cpr-dashboard-pti141", "cpr-db-pti141", "mixed-wt", "pti-141-run-1a2b"])
+        st = self.load()
+        self.assertEqual(sorted(c[0] for c in st["containers"]), ["c3", "c4", "c6"])
+        self.assertEqual(sorted(st["networks"]), ["n2", "n3"])  # n1: project empty and nothing attached
+        calls = self.calls()
+        self.assertFalse(any(c["argv"][0] == "compose" for c in calls))
+        self.assertTrue(all(c["cwd"] == "/" and c["compose_file"] is None for c in calls[1:]))
         self.assertEqual(self.events, [])
+
+    def test_a_container_created_meanwhile_stays_with_its_network(self):
+        main = str(self.dir / "repos" / "site")
+        self.ps(("c1", "x", "p", str(self.wt)), networks={"n1": ["p", 0]}, creates={"c1": ["c9", "main-x", "p", main]})
+        self.assertEqual(cleanup.compose_down(self.con, str(self.wt)), ["x"])
+        st = self.load()
+        self.assertEqual([c[0] for c in st["containers"]], ["c9"])
+        self.assertEqual(list(st["networks"]), ["n1"])
+
+    def test_attached_network_stays(self):
+        self.ps(("c1", "x", "p", str(self.wt)), networks={"n1": ["p", 1]})
+        cleanup.compose_down(self.con, str(self.wt))
+        self.assertEqual(list(self.load()["networks"]), ["n1"])
 
     def test_label_through_a_symlink_matches(self):
         link = self.dir / "link"
@@ -84,12 +133,12 @@ class ComposeDownTest(unittest.TestCase):
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(self.events, [])
 
-    def test_failed_down_is_an_error_event_and_removal_goes_on(self):
-        self.ps(("c1", "x", "p", str(self.wt)))
-        (self.dir / "fail").touch()
-        self.assertEqual(cleanup.compose_down(self.con, str(self.wt)), [])
-        self.assertEqual(self.events[0][0], "error")
+    def test_failed_removal_is_an_error_event_and_not_reported(self):
+        self.ps(("c1", "x", "p", str(self.wt)), ("c2", "y", "p", str(self.wt)), networks={"n1": ["p", 0]}, fail=["c1"])
+        self.assertEqual(cleanup.compose_down(self.con, str(self.wt)), ["y"])
+        self.assertEqual([k for k, _ in self.events], ["error"])
         self.assertIn("boom", self.events[0][1])
+        self.assertEqual(list(self.load()["networks"]), ["n1"])  # c1 still in the project
 
     def test_remove_reports_the_containers_in_its_note(self):
         self.ps(("c1", "cpr-dashboard-pti141", "pti-141", str(self.wt)))
@@ -99,6 +148,15 @@ class ComposeDownTest(unittest.TestCase):
             note = cleanup.remove(self.con, str(self.wt), str(self.dir / "repos" / "site"), "")
         remove.assert_called_once()
         self.assertEqual(note, "Docker 컨테이너 내림: cpr-dashboard-pti141, 워크트리 삭제, 로컬 브랜치 없음")
+        self.assertEqual(self.events, [("cleanup", "t-1: Docker 컨테이너 내림: cpr-dashboard-pti141")])
+
+    def test_docker_cleanup_is_recorded_when_the_worktree_removal_fails(self):
+        self.ps(("c1", "cpr-dashboard-pti141", "pti-141", str(self.wt)))
+        with mock.patch.object(cleanup.worktree_dev, "stop"), mock.patch.object(cleanup, "_legacy", return_value=False), \
+                mock.patch.object(cleanup.R, "remove", side_effect=RuntimeError("locked")):
+            with self.assertRaises(RuntimeError):
+                cleanup.remove(self.con, str(self.wt), str(self.dir / "repos" / "site"), "")
+        self.assertEqual(self.events, [("cleanup", "t-1: Docker 컨테이너 내림: cpr-dashboard-pti141")])
 
 
 if __name__ == "__main__":
