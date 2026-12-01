@@ -20,7 +20,7 @@ if os.path.exists(os.path.join(d, "down")):
     sys.exit("Cannot connect to the Docker daemon")
 sf = os.path.join(d, "state.json")
 st = json.load(open(sf))  # {"containers": [[id, name, project, working_dir]], "networks": {id: [project, attached]}, "fail": [ids]}
-# a network's name is its ID; a container is attached to every network of its project
+# a container is attached to every network of its project, unless "remembers" lists the NetworkIDs it keeps
 def label(flt):
     return flt.split("=", 2)[2] if flt.count("=") == 2 else None
 if a[0] == "ps":
@@ -33,7 +33,8 @@ if a[0] == "ps":
 elif a[0] == "inspect":
     for cid in a[a.index("-f") + 2:]:
         proj = next(c[2] for c in st["containers"] if c[0] == cid)
-        print("".join(n + "\t" for n, (p, _) in st["networks"].items() if p == proj))
+        ids = st.get("remembers", {}).get(cid) or [n for n, (p, _) in st["networks"].items() if p == proj]
+        print("".join(n + "\t" for n in ids))
 elif a[0] == "stop":
     pass
 elif a[0] == "rm":
@@ -48,7 +49,7 @@ elif a[0] == "rm":
         st["networks"].update(st["new_nets"].pop(a[2]))
 elif a[:2] == ["network", "ls"]:
     proj = label(a[a.index("--filter") + 1])
-    print("\n".join(f"{n}\t{n}" for n, (p, _) in st["networks"].items() if p == proj))
+    print("\n".join(n for n, (p, _) in st["networks"].items() if p == proj))
 elif a[:2] == ["network", "inspect"]:
     print(st["networks"][a[-1]][1])
 elif a[:2] == ["network", "rm"]:
@@ -78,9 +79,10 @@ class ComposeDownTest(unittest.TestCase):
         ev.start()
         self.addCleanup(ev.stop)
 
-    def ps(self, *rows, networks=None, fail=(), creates=None, new_nets=None, gone=None):
+    def ps(self, *rows, networks=None, fail=(), creates=None, new_nets=None, gone=None, remembers=None):
         self.state = {"containers": [list(r) for r in rows], "networks": networks or {}, "fail": list(fail),
-                      "creates": creates or {}, "new_nets": new_nets or {}, "gone": gone or {}}
+                      "creates": creates or {}, "new_nets": new_nets or {}, "gone": gone or {},
+                      "remembers": remembers or {}}
         self.save()
 
     def save(self):
@@ -136,6 +138,20 @@ class ComposeDownTest(unittest.TestCase):
         self.assertEqual(cleanup.compose_down(self.con, str(self.wt)), ["x"])
         self.assertEqual(list(self.load()["networks"]), ["n9"])  # n1 was the worktree's; n9 is not touched
         self.assertNotIn(["network", "inspect", "-f", "{{len .Containers}}", "n9"], [c["argv"] for c in self.calls()])
+
+    def test_network_recreated_under_the_same_name_stays(self):
+        # the stopped worktree container still holds the ID of a removed network; the main checkout has since
+        # created a network with the same name (new ID n9) and not yet attached a container to it
+        self.ps(("c1", "x", "p", str(self.wt)), networks={"n9": ["p", 0]}, remembers={"c1": ["old1"]})
+        self.assertEqual(cleanup.compose_down(self.con, str(self.wt)), ["x"])
+        self.assertEqual(list(self.load()["networks"]), ["n9"])
+        self.assertFalse(any(c["argv"][:2] == ["network", "rm"] for c in self.calls()))
+
+    def test_only_the_networks_the_worktree_containers_used_go(self):
+        # "back" lost its last container before the cleanup: no container ties it to this worktree, so it stays
+        self.ps(("c1", "front", "p", str(self.wt)), networks={"n1": ["p", 0], "n2": ["p", 0]}, remembers={"c1": ["n1"]})
+        self.assertEqual(cleanup.compose_down(self.con, str(self.wt)), ["front"])
+        self.assertEqual(list(self.load()["networks"]), ["n2"])
 
     def test_attached_network_stays(self):
         self.ps(("c1", "x", "p", str(self.wt)), networks={"n1": ["p", 1]})

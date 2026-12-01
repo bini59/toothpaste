@@ -312,9 +312,10 @@ def compose_down(con, path: str) -> list[str]:
     Only the containers found with a compose working_dir label that is the worktree or below it, by ID, one-off
     `compose run` containers included; never `compose down -p`, which would take whatever has the project name by
     then (e.g. the main checkout's containers). Networks: only of projects whose every container was this worktree's
-    at the first listing, only the network IDs those containers were attached to then (a network the main checkout
-    creates under the same project name meanwhile has another ID), and only once the project has no container left
-    and nothing is attached; volumes stay.
+    at the first listing, only the network IDs those containers were attached to then and that still exist with the
+    project label (a network the main checkout creates under the same name, before or during this, has another ID),
+    and only once the project has no container left and nothing is attached; volumes stay. A network whose
+    containers were all removed before this cleanup stays: nothing ties it to this worktree any more.
     Returns the names of the containers actually removed; no Docker or a stopped daemon is skipped silently."""
     if not shutil.which("docker"):  # no Docker here (e.g. inside tp's own container, TP-164)
         return []
@@ -350,14 +351,17 @@ def compose_down(con, path: str) -> list[str]:
 
 
 def _project_networks(con, path: str, project: str, cids: list[str]) -> list[str]:
-    """IDs of the project's networks that these containers are attached to (by name, resolved to IDs now)."""
+    """IDs of the project's networks that these containers are attached to, matched by ID, never by name: a stopped
+    container keeps the NetworkID of a network removed since, and the main checkout may have created a new network
+    with the same name (another ID) that none of its containers joined yet."""
+    if not cids:
+        return []
     q = _docker(con, path, ["inspect", "--type", "container", "-f",
-                            "{{range $k, $v := .NetworkSettings.Networks}}{{$k}}\t{{end}}", *cids])
-    used = {n for n in (q.stdout.replace("\n", "\t").split("\t") if q else []) if n}
+                            "{{range $k, $v := .NetworkSettings.Networks}}{{$v.NetworkID}}\t{{end}}", *cids])
+    used = {n for n in (q.stdout.replace("\n", "\t").split("\t") if q else []) if n.strip()}
     ls = _docker(con, path, ["network", "ls", "--no-trunc", "--filter", f"label={COMPOSE_PROJECT}={project}",
-                             "--format", "{{.ID}}\t{{.Name}}"])
-    rows = [ln.split("\t") for ln in (ls.stdout.splitlines() if ls else [])]
-    return [r[0] for r in rows if len(r) == 2 and r[1] in used]
+                             "--format", "{{.ID}}"])
+    return [nid for nid in (ls.stdout.split() if ls else []) if nid in used]
 
 
 def _drop_networks(con, path: str, project: str, ids: list[str]) -> None:
