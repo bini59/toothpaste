@@ -789,17 +789,22 @@ def _up_again() -> str:
     return f"cd {DOCKER_DIR} && docker compose {' '.join(_compose_files() + ['up', '-d', '--no-deps', 'tp'])}"
 
 
-def _unsigned_ours(old: str, st: dict, uid: int, gid: int, home: str) -> bool:
-    """old is an override tp mode docker wrote before the signature (SIG), unchanged since: the text override_yaml makes
-    from the state's entries. Only the entries old binds count: the switch left out what did not exist then, and a
-    folder made later is no edit."""
+def _unsigned_ours(old: str, st: dict, uid: int, gid: int, home: str) -> tuple[bool, list[str]]:
+    """Whether old is an override tp mode docker wrote before the signature (SIG), unchanged since: the text
+    override_yaml makes from the state's entries that old binds (the switch left out what did not exist then).
+    An entry old leaves out that exists now is unclear: missing at the switch, or a block the user deleted. Those come
+    back as the second value, and old does not count as ours then (rewriting it would mount what the user removed)."""
     j = json.dumps
     there = lambda p: f"        source: {j(p)}\n" in old  # noqa: E731
     gc = st.get("gitconfig")
-    return old == override_yaml([p for p in st.get("mounts") or [] if there(p)], uid, gid, home,
-                                gc if gc and there(gc) else None,
-                                [tuple(m) for m in st.get("agent") or [] if there(m[0])],
-                                bool(st.get("home_volume"))).rsplit(SIG, 1)[0]
+    srcs = [*(st.get("mounts") or []), *([gc] if gc else []), *(m[0] for m in st.get("agent") or [])]
+    if old != override_yaml([p for p in st.get("mounts") or [] if there(p)], uid, gid, home,
+                            gc if gc and there(gc) else None,
+                            [tuple(m) for m in st.get("agent") or [] if there(m[0])],
+                            bool(st.get("home_volume"))).rsplit(SIG, 1)[0]:
+        return False, []
+    unclear = list(dict.fromkeys(p for p in srcs if not there(p) and os.path.lexists(p)))
+    return not unclear, unclear
 
 
 def agents(apply: bool = False):
@@ -819,7 +824,10 @@ def _agents(apply: bool):
     old = OVERRIDE.read_text() if OVERRIDE.is_file() else ""
     if switched:  # tp mode docker wrote the override: write it again from its state
         uid, gid, home = os.getuid(), os.getgid(), str(Path.home())
-        ours = not old or _unedited(old) or _unsigned_ours(old, st, uid, gid, home)
+        unclear: list[str] = []
+        ours = not old or _unedited(old)
+        if not ours:
+            ours, unclear = _unsigned_ours(old, st, uid, gid, home)
         j = dict(st)
         j.pop("legacy", None)
         refused = _docker_home(j)
@@ -830,6 +838,11 @@ def _agents(apply: bool):
         agent = [tuple(m) for m in j["agent"]]
         text = override_yaml([p for p in j["mounts"] if os.path.exists(p)], uid, gid, home, j.get("gitconfig"), agent,
                              j["home_volume"])
+        if unclear:
+            raise SystemExit(f"{OVERRIDE}은 서명 없는 예전 파일이라 바꾸지 않았어요. 이 경로가 빠진 것이 전환 때 없어서인지 "
+                             "직접 지워서인지 알 수 없어요: " + ", ".join(unclear) + "\n지운 것이면 아래 내용에서도 빼고, "
+                             f"아래 내용으로 그 파일을 바꾼 뒤 컨테이너를 다시 만드세요 ({_up_again()}):\n\n"
+                             + text.rsplit(SIG, 1)[0])
         if not ours:
             raise SystemExit(f"{OVERRIDE}을 tp mode docker가 쓴 뒤 고친 것 같아 바꾸지 않았어요. 고친 부분(포트, 환경, "
                              "마운트 등)을 아래 내용에 옮겨 그 파일을 바꾼 뒤 컨테이너를 다시 만드세요 "

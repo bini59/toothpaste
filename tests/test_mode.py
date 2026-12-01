@@ -530,8 +530,9 @@ class ModeTest(unittest.TestCase):
         self.assertIn(f'target: "{self.home}/.codex/prompts"', M.OVERRIDE.read_text())
 
     def test_unsigned_override_with_a_folder_made_after_the_switch(self):
-        """An override from before the signature left out a registered folder missing at the switch; the folder made
-        later is no edit: still recognized and rewritten, while a real edit of that file is still kept."""
+        """An override from before the signature left out a registered folder missing at the switch: recognized while
+        the folder is still missing. Once it exists the gap may as well be a block the user deleted: kept, with the
+        manual step. A real edit of that file is always kept."""
         self.agent_files()
         self.set_repo(self.t / "later")
         self.to_docker()
@@ -539,17 +540,48 @@ class ModeTest(unittest.TestCase):
         self.assertIn(str(self.t / "later"), st["mounts"])
         unsigned = M.OVERRIDE.read_text().rsplit(M.SIG, 1)[0]
         self.assertNotIn(str(self.t / "later"), unsigned)
-        (self.t / "later").mkdir()
         edited = unsigned.replace("    environment:\n", "    environment:\n      FOO: \"1\"\n")
         M.OVERRIDE.write_text(edited)
         with self.assertRaises(SystemExit) as e:
             self.run_agents(apply=True)
         self.assertIn("고친 것 같아", str(e.exception))
+        self.assertEqual(M.OVERRIDE.read_text(), edited)
         M.OVERRIDE.write_text(unsigned)
         self.run_agents(apply=True)
         y = M.OVERRIDE.read_text()
         self.assertTrue(M._unedited(y))
-        self.assertIn(f'source: "{self.t / "later"}"', y)
+        self.assertNotIn(str(self.t / "later"), y)
+        # the folder exists now: an unsigned file without it is unclear (missing then, or deleted by the user)
+        (self.t / "later").mkdir()
+        M.OVERRIDE.write_text(unsigned)
+        self.docker.calls = []
+        with self.assertRaises(SystemExit) as e:
+            self.run_agents(apply=True)
+        self.assertIn("알 수 없어요", str(e.exception))
+        self.assertIn(str(self.t / "later"), str(e.exception))
+        self.assertEqual(M.OVERRIDE.read_text(), unsigned)
+        self.assertEqual(self.docker.subs(), [])
+
+    def test_unsigned_override_with_a_deleted_mount_is_kept(self):
+        """An override from before the signature where the user deleted a mount block of a folder that exists: never
+        rewritten (that would mount the folder again)."""
+        self.agent_files()
+        self.to_docker()
+        unsigned = M.OVERRIDE.read_text().rsplit(M.SIG, 1)[0]
+        repo = str(self.t / "repoA")
+        block = f'      - type: bind\n        source: "{repo}"\n        target: "{repo}"\n'
+        self.assertIn(block, unsigned)
+        removed = unsigned.replace(block, "")
+        M.OVERRIDE.write_text(removed)
+        self.docker.calls = []
+        for running in (False, True):
+            self.docker.running = running
+            with self.assertRaises(SystemExit) as e:
+                self.run_agents(apply=True)
+            self.assertIn("알 수 없어요", str(e.exception))
+            self.assertIn(repo, str(e.exception))
+            self.assertEqual(M.OVERRIDE.read_text(), removed)
+        self.assertEqual(self.docker.subs(), [])
 
     def test_agents_keeps_an_edited_override_of_a_compose_install(self):
         self.agent_files()
