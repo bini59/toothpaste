@@ -24,13 +24,16 @@ RUN apt-get update \
 
 # the image's non-root user is node (uid 1000); the volumes take these folders' owner when they are first created.
 # tp mode docker (TP-165, docker/compose.override.yaml) builds with the host user's uid/gid and home path, so the
-# host folders it mounts at the same paths (repos, worktrees, ~/.claude, ~/.codex) are the container user's own.
+# host folders it mounts at the same paths (repos, worktrees) are the container user's own. The agents' folders exist
+# so that a new home volume has them as the user's: tp mode agents mounts the host's agent settings into them read-only
+# (TOOTHPASTE-141) and docker would otherwise make them root's, where the agents could not keep their own logins.
 ARG TP_UID=1000
 ARG TP_GID=1000
 ARG TP_HOME=/home/node
 ENV HOME=/home/node
 RUN groupmod -o -g "$TP_GID" node && usermod -o -u "$TP_UID" -g "$TP_GID" node \
  && mkdir -p /opt/tp/data /home/node/tp-work/worktrees /home/node/tp-work/repos "$TP_HOME" \
+ && for h in /home/node "$TP_HOME"; do (cd "$h" && mkdir -p .claude .codex .agents .gemini/config .gemini/antigravity-cli); done \
  && chown -R node:node /opt/tp /home/node "$TP_HOME"
 COPY --chown=node:node . /opt/tp
 COPY --from=web --chown=node:node /web/dist /opt/tp/web/dist

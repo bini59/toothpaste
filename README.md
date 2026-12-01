@@ -144,7 +144,8 @@ python3 -m ticket_pilot.docker_update_manager install
 
 Open `http://127.0.0.1:3032` and sign in with GitHub. `TP_PORT` in `docker/.env` changes the host port.
 
-Then 시작하기 as above. Its 에이전트 로그인 step (the same card as 설정 → 에이전트 → 활성 계정) logs `codex` in with
+To give the container your own agent settings (instructions, skills, settings), run `bin/tp mode agents` on the host
+(preview), then `bin/tp mode agents --apply`; see **Agent settings** below. Then 시작하기 as above. Its 에이전트 로그인 step (the same card as 설정 → 에이전트 → 활성 계정) logs `codex` in with
 Device Flow and `claude` with `claude setup-token` (or a pasted token / API key) from the browser, no terminal needed.
 
 - **Login for everyone.** The image sets `TP_MODE=docker`: every request needs a GitHub login (the 로컬망 공유 Device Flow),
@@ -152,6 +153,32 @@ Device Flow and `claude` with `claude setup-token` (or a pasted token / API key)
   With both empty `tp run` prints why and exits (compose keeps restarting it: read `cd docker && docker compose logs tp`). What only 127.0.0.1 may do on a host install (force logout, ...) only
   `TP_ADMINS` may do. Writes need Origin == Host, and every action is recorded under the GitHub login.
 - **Port** `127.0.0.1:${TP_PORT:-3032}`: this machine only.
+- **Agent settings** (TOOTHPASTE-141): `bin/tp mode agents [--apply]` on the host writes `docker/compose.override.yaml`
+  (gitignored) with read-only bind mounts of the host's agent settings that exist, under the container's home
+  (`/home/node`, also when the host home is `/home/ubuntu` or a macOS home):
+  `~/.claude/{CLAUDE.md,settings.json,agents,skills,commands}`, `~/.codex/{config.toml,AGENTS.md,AGENTS.override.md,skills,prompts}`
+  (`CLAUDE_CONFIG_DIR` / `CODEX_HOME` on the host are honored), `~/.agents/skills`, and from `~/.gemini`
+  `GEMINI.md`, `AGENTS.md`, `settings.json`, `commands`, `skills`, `config/{GEMINI.md,AGENTS.md,mcp_config.json,skills}`,
+  `antigravity-cli/{settings.json,skills}`. **Logins and state are never mounted** (`.claude/.credentials.json`,
+  `.codex/auth.json`, agy's login, `projects/`, `sessions/`, sqlite, caches): two processes refreshing one token can log
+  each other out, so the container logs in by itself (설정 → 에이전트). For the same reason chat and ticket sessions
+  started on the host cannot be resumed in the container, and Claude's user MCP servers (`~/.claude.json`, kept with
+  its login state) do not come over. The mount source is an entry's real path: an entry that is a link to a login file,
+  to another place in an agent folder (`projects/`, `auth.json`) or to a folder holding one (`~`) is left out and named
+  in the preview (links inside a mounted folder resolve in the container, to its own files). A folder is mounted only
+  when no login file (`auth.json`, `.credentials.json`, `oauth_creds.json`, `.netrc`, `id_rsa`, `.env`, …) is anywhere
+  in it, it is fully readable and it has at most 5000 entries: a read-only mount still shows every plain file in it. With `--apply` it recreates a running container when nothing runs in it (otherwise
+  it prints the command for later; a failed recreate puts the previous override back), gives the folders holding the
+  mounts back to the container user and removes the empty root-owned mount points of entries no longer mounted. When the
+  container was not running, run it again after starting it (folder owners). Host edits show up right away in mounted folders; a single mounted file edited by an atomic save
+  (a new file) shows up after a restart. Run it again when you add one of these on the host. The override tp writes ends
+  with a `# tp-sha256:` line; it refuses to touch a `compose.override.yaml` you wrote yourself or edited after tp wrote
+  it (also the one `tp mode docker` wrote) and prints the lines (or the whole file) to merge instead (and one
+  `tp mode docker` left after `tp mode host`: remove it first). The printed recreate command lists the install's compose
+  files (`compose.update.yaml` too when the update manager runs it). On Linux with a host uid other than 1000 it warns about entries the container user
+  cannot read; on a Mac the mounted paths must be in Docker Desktop's file sharing. The preview warns about hook commands,
+  and `config.toml` / gemini settings values with localhost or host paths, and links that leave a mounted folder.
+  While mounted, the dashboard's skill, instruction and MCP editors cannot change those files in the container.
 - **Volumes**: `tp-data` (`data/`: `tp.db`, logs, `secrets.json` for the Asana / GitHub tokens, tp's gh config),
   `tp-home` (`~`: `~/.claude`, `~/.codex`, `~/.config`, `~/.gitconfig`), `tp-work` (`~/tp-work/worktrees`, `~/tp-work/repos`).
   The DB lives only in the named volume and only processes in the container write it; never share a `tp.db` between a
@@ -201,19 +228,23 @@ bin/tp mode                      # the Docker environment check: docker, the dae
 bin/tp mode docker [--admins a,b]          # preview: mounts, admins, tokens, warnings; changes nothing
 bin/tp mode docker --apply [--admins a,b]
 bin/tp mode host [--apply]                 # back (run on the host; the container has no docker)
+bin/tp mode agents [--apply]               # the host's agent settings into the container again (also a compose install)
 ```
 
 - **Host -> Docker**: refuses while an agent, automation, chat, dev server or tp check runs (`migrate.busy`) or a check
   fails; holds the tick lock; stops launchd / systemd; backs up `tp.db` to `data/backups/`; writes
-  `docker/compose.override.yaml` (gitignored) that mounts every `repos.path`, `worktree_root`, `clone_root`, `~/.claude`,
-  `~/.codex` (and `~/.gitconfig` read-only) **at the same absolute paths**, builds the image with the host uid/gid and
-  `HOME` = the host home, so no DB path changes and `claude --resume` keeps working; `docker/.env` gets `TP_ADMINS`
+  `docker/compose.override.yaml` (gitignored) that mounts every `repos.path`, `worktree_root`, `clone_root` (and
+  `~/.gitconfig` read-only) **at the same absolute paths**, builds the image with the host uid/gid and `HOME` = the host
+  home on its own `tp-host-home` volume, so no DB path changes; the agents' settings (not their logins, see **Agent
+  settings** above) are mounted read-only under that home, and the agents log in again in the container (a switch before
+  TOOTHPASTE-141 mounted all of `~/.claude`, `~/.codex`: `bin/tp mode agents --apply` rewrites it this way); `docker/.env` gets `TP_ADMINS`
   (`--admins`, default: the connected GitHub account) and `TP_PORT` (`dashboard_port`); copies the DB into the `tp-data`
   volume and the tokens (`core.secret_get`, over stdin, never printed) into its `secrets.json`; `docker compose up -d`
   and waits until `/api/state` answers 401; then the host `tp.db` is chmod 444, a read-only backup (TP-8).
-- **Warnings** in the preview (shown, never fixed): hook commands in `~/.claude/settings.json`, `~/.codex/config.toml`
-  values with localhost or Mac paths, and on macOS that the container only sees `~/.claude/.credentials.json`, not the
-  keychain login (log `claude` in on 설정 → 에이전트 → 활성 계정 if it fails there).
+- **Warnings** in the preview (shown, never fixed): hook commands in `~/.claude/settings.json`, `~/.codex/config.toml` and
+  gemini settings values with localhost, Mac or host home paths (the keys only), links that leave a mounted folder, and
+  agent entries left out because their link leads to a login or state. A registered folder that holds the home or an
+  agent folder, or lies in one, refuses the switch (and `tp mode agents`): the host's logins would be in the container.
 - **Docker -> host**: `docker compose stop` (waits for the tick), backs up the host DB, copies the volume's DB and tokens
   back, `docker compose down` (volumes stay; `down -v` removes them), `launchd/install.sh` (only if the services were
   installed before).
