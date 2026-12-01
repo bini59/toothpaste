@@ -325,9 +325,10 @@ def compose_down(path: str) -> list[str]:
     `compose run` and orphan containers carry it too). Only the listed containers go, by ID (`docker rm -f`): not
     `docker compose down`, which lists the project again and would also take containers another checkout (e.g. the
     main one) started under the same project name after our listing. Their compose networks (IDs read before the
-    removal) go after it only when no container is attached any more; a network still in use, or one that cannot be
-    removed, stays (harmless, and `docker network rm` refuses a network with endpoints). Volumes stay. No Docker, or
-    a daemon that does not answer `docker info`, is skipped (like docker_prune). A failing listing, inspect or
+    removal) go right after each project's removal only when no container of any state (another checkout's stopped
+    one too) is left in that project or on that network; a network still referenced, or one that cannot be removed,
+    stays (harmless). Volumes stay. No Docker, or a daemon that does not answer `docker info`, is skipped (like
+    docker_prune). A failing listing, inspect or
     container removal raises DockerError: the caller keeps the worktree and the next cleanup tries again. Nothing is
     recorded between cleanups. Out of scope: the Docker context or daemon changing during a cleanup (one Docker
     Desktop per host). Returns the names of the containers taken down."""
@@ -349,7 +350,6 @@ def compose_down(path: str) -> list[str]:
         if _inside(wd.rstrip("/"), paths) or _inside(os.path.realpath(wd), paths):
             mine.setdefault(project, []).append((cid, name))
     downed: list[str] = []
-    networks: dict[str, str] = {}  # network ID: compose project of the container that used it
     for project, cs in sorted(mine.items()):
         ids = [cid for cid, _ in cs]
         try:
@@ -360,18 +360,32 @@ def compose_down(path: str) -> list[str]:
             e.downed = downed  # the caller records these, then keeps the worktree
             raise
         downed += [name for _, name in cs]
-        for nid in nets.split():
-            networks.setdefault(nid, project)
-    for nid, project in networks.items():
-        try:  # only the project's own compose network (not bridge/host or another project's), and only when unused
-            info = _docker(["network", "inspect", "--format",
-                            "{{index .Labels \"%s\"}}\t{{len .Containers}}" % COMPOSE_PROJECT, nid], timeout=30)
-            label, _, count = info.strip().partition("\t")
-            if project and label == project and count == "0":
-                _docker(["network", "rm", nid], timeout=60)
-        except DockerError:
-            pass  # gone already, or something attached in the meantime: the network stays
+        # right away, per project: a later project failing must not skip it (its containers are gone from the
+        # next listing, so the next cleanup could not find these network IDs again)
+        for nid in dict.fromkeys(nets.split()):
+            _drop_network(nid, project)
     return downed
+
+
+def _drop_network(nid: str, project: str) -> None:
+    """Remove the worktree project's compose network once nothing uses it. Kept: bridge/host or another project's
+    network (label), one with an attached container, and one any container still references, stopped or created
+    ones included (`.Containers` lists only running endpoints, and a stopped main checkout container of the same
+    project would not start again without its network; TOOTHPASTE-135 review). Errors keep the network."""
+    if not project:
+        return
+    try:
+        info = _docker(["network", "inspect", "--format",
+                        "{{index .Labels \"%s\"}}\t{{len .Containers}}\t{{.Name}}" % COMPOSE_PROJECT, nid], timeout=30)
+        label, count, name = (info.strip().split("\t") + ["", "", ""])[:3]
+        if label != project or count != "0" or not name:
+            return
+        for flt in (f"label={COMPOSE_PROJECT}={project}", f"network={nid}", f"network={name}"):
+            if _docker(["ps", "-a", "-q", "--filter", flt], timeout=30).strip():
+                return  # a container (in any state) of the project, or one on this network, is left
+        _docker(["network", "rm", nid], timeout=60)
+    except DockerError:
+        pass  # gone already, or something attached in the meantime: the network stays
 
 
 def _finish(con, path: str, runs: list, base: dict, note: str, label: str, methods: str, how: str, key: str, gid: str,

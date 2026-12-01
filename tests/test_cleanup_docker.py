@@ -19,16 +19,23 @@ with open(os.path.join(d, "calls.jsonl"), "a") as f:
 sf = os.path.join(d, "state.json")
 st = json.load(open(sf))
 # {"containers": [[id, name, project, working_dir]], "fail": [first argv words], "after_ps": [containers started
-#  right after the listing], "net_fail": bool}; a container's network is "<project>_default" (id "n-<project>")
+#  right after the listing], "net_fail": bool}; a container's network is "<project>_default" (id "n-<project>");
+#  a 5th field "exited" marks a stopped container (not in the network's .Containers, like Docker Engine)
 if os.path.exists(os.path.join(d, "down")):
     sys.exit("Cannot connect to the Docker daemon")
 if a[0] in st.get("fail", []):
     sys.exit("boom")
 if a[0] == "info":
     print("27.0.0")
+elif a[0] == "ps" and "-q" in a:
+    k, _, v = a[a.index("--filter") + 1].partition("=")
+    for c in st["containers"]:
+        if (k == "label" and v == "com.docker.compose.project=" + c[2]) or \
+                (k == "network" and v in ("n-" + c[2], c[2] + "_default")):
+            print(c[0])
 elif a[0] == "ps":
     for c in st["containers"] + st.pop("gone_after_ps", []):
-        print("\t".join(c))
+        print("\t".join(c[:4]))
     st["containers"] += st.pop("after_ps", [])
 elif a[0] == "compose":
     sys.exit("compose down lists the project again")
@@ -46,9 +53,11 @@ elif a[0] == "network":
     nid = a[-1]
     users = [c for c in st["containers"] if "n-" + c[2] == nid]
     if a[1] == "inspect":
-        print(nid[2:] + "\t" + str(len(users)))
+        running = [c for c in users if c[4:] != ["exited"]]
+        print(nid[2:] + "\t" + str(len(running)) + "\t" + nid[2:] + "_default")
     elif a[1] == "rm":
-        assert not users, "network in use"
+        if users:  # Docker Engine removes a network only stopped containers reference (moby#48851)
+            st["broken"] = [c[0] for c in users]
         st.setdefault("net_removed", []).append(nid)
 json.dump(st, open(sf, "w"))
 '''
@@ -136,6 +145,20 @@ class ComposeDownTest(unittest.TestCase):
         self.assertNotIn("net_removed", self.state())  # c9 uses the network now
         self.assertEqual(self.events, [("cleanup", "t-1: Docker 컨테이너 내림: dash-t1")])
 
+    def test_stopped_main_checkout_container_keeps_the_shared_network(self):
+        # the main checkout's container of the same project is stopped: the network has no endpoint left after the
+        # preview goes, but removing it would keep `docker start` of the main container from working
+        wt = str(self.wt)
+        self.ps(("c1", "preview", "site", wt), ("c2", "main", "site", self.main, "exited"))
+        self.assertEqual(cleanup.compose_down(wt), ["preview"])
+        self.assertEqual(self.left(), ["c2"])
+        self.assertNotIn("net_removed", self.state())
+        self.assertNotIn("broken", self.state())
+        # also when it was created/stopped under the project after the listing
+        self.ps(("c1", "preview", "t-1", wt), after_ps=[("c9", "main", "t-1", self.main, "exited")])
+        self.assertEqual(cleanup.compose_down(wt), ["preview"])
+        self.assertNotIn("net_removed", self.state())
+
     def test_network_failure_does_not_keep_the_worktree(self):
         self.ps(("c1", "dash-t1", "t-1", str(self.wt)), net_fail=True)
         note, remove = self.remove()
@@ -187,6 +210,7 @@ class ComposeDownTest(unittest.TestCase):
             self.remove()  # c2 vanished after the listing: its inspect fails, the next cleanup lists again
         self.assertEqual(ctx.exception.downed, ["a"])
         self.assertEqual(self.events, [("cleanup", "t-1: Docker 컨테이너 내림: a")])  # p1 went before p2 failed
+        self.assertEqual(self.state()["net_removed"], ["n-p1"])  # p1's network went although p2 failed after it
 
     def test_docker_cleanup_is_recorded_when_the_worktree_removal_fails(self):
         self.ps(("c1", "dash-t1", "t-1", str(self.wt)))
