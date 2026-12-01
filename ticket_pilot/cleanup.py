@@ -293,8 +293,9 @@ def remove(con, path: str, repo_path: str, branch: str, wait_s: int = 120, force
 class DockerLeft(RuntimeError):
     """Containers of the worktree were listed but could not all be removed; `downed` were."""
 
-    def __init__(self, left: list[str], downed: list[str]):
-        super().__init__("Docker 컨테이너를 내리지 못해 워크트리 유지 (다음 정리에서 재시도): " + ", ".join(left))
+    def __init__(self, left: list[str], downed: list[str], changed: bool = False):
+        why = "Docker 대상이 정리 도중 바뀌거나 응답하지 않아" if changed else "Docker 컨테이너를 내리지 못해"
+        super().__init__(f"{why} 워크트리 유지 (다음 정리에서 재시도)" + (": " + ", ".join(left) if left else ""))
         self.left, self.downed = left, downed
 
 
@@ -306,15 +307,28 @@ def _inside(d: str, paths: set[str]) -> bool:
     return any(d == p or d.startswith(p + "/") for p in paths)
 
 
-def _docker_env() -> dict:
-    return {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
+def _docker_env(pin: dict | None = None) -> dict:
+    return {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")} | (pin or {})
 
 
-def _docker(con, path: str, args: list[str], timeout: int = 60) -> subprocess.CompletedProcess | None:
-    """Run docker without tp's own COMPOSE_* environment, from "/" (no compose file is ever loaded).
-    A failure is an error event (committed right away: the caller committed "removing" already) and None."""
+def _pin() -> dict:
+    """DOCKER_CONTEXT of the context the CLI uses now, so every docker command of one cleanup goes to the same
+    target even if the current context is switched meanwhile (e.g. Docker Desktop on Linux starting and taking it
+    over). DOCKER_HOST, when set, still wins over it, as it did for `context show`. Empty when the CLI has no
+    contexts (the ID check around the cleanup still applies)."""
     try:
-        q = run(["docker", *args], cwd="/", env=_docker_env(), check=False, timeout=timeout)
+        q = run(["docker", "context", "show"], cwd="/", env=_docker_env(), check=False, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    name = q.stdout.strip() if q.returncode == 0 else ""
+    return {"DOCKER_CONTEXT": name} if name else {}
+
+
+def _docker(con, path: str, args: list[str], timeout: int = 60, *, pin: dict) -> subprocess.CompletedProcess | None:
+    """Run docker on the pinned context without tp's own COMPOSE_* environment, from "/" (no compose file is ever
+    loaded). A failure is an error event (committed right away: the caller committed "removing" already) and None."""
+    try:
+        q = run(["docker", *args], cwd="/", env=_docker_env(pin), check=False, timeout=timeout)
         err = q.returncode and ((q.stderr or q.stdout).strip()[-300:] or f"exit {q.returncode}")
     except (OSError, subprocess.TimeoutExpired) as e:
         q, err = None, str(e)[-300:]
@@ -341,20 +355,26 @@ def compose_down(con, path: str) -> list[str]:
     are kept in `meta` (`docker_left:<path>`, committed before raising) under the ID of the daemon they were listed on
     (`docker info`): while they are recorded, a later cleanup that cannot list containers (Docker still down or gone)
     or talks to another daemon (Docker context changed) raises DockerLeft again instead of skipping, and a daemon's
-    record is dropped only once a listing of that daemon succeeds and nothing of the worktree is left there."""
+    record is dropped only once a listing of that daemon succeeds and nothing of the worktree is left there.
+    Within one cleanup every docker command goes to the context current at its start (`_pin`), and the daemon ID is
+    taken before the listing and again after the last command: when it differs or cannot be read the second time,
+    the listed containers are recorded as left, no record is dropped, and DockerLeft keeps the worktree."""
     key = DOCKER_LEFT + os.path.realpath(path)
     # {daemon: {container id: name}} not confirmed gone by an earlier cleanup, per Docker daemon they were listed on
     pending = {d: c for d, c in (meta_get(con, key) or {}).items() if isinstance(c, dict) and c}
     p = daemon = None
+    pin: dict = {}
     if shutil.which("docker"):  # no Docker here (e.g. inside tp's own container, TP-164)
+        pin = _pin()
+        daemon = _daemon_id(pin)  # identified before the listing; checked again once everything is done
         fmt = "{{.ID}}\t{{.Names}}\t{{.Label \"%s\"}}\t{{.Label \"%s\"}}" % (COMPOSE_PROJECT, COMPOSE_DIR)
         try:
-            p = run(["docker", "ps", "-a", "--filter", f"label={COMPOSE_DIR}", "--format", fmt], check=False, timeout=30)
-            if p.returncode == 0:
-                daemon = _daemon_id()
+            if daemon:
+                p = run(["docker", "ps", "-a", "--filter", f"label={COMPOSE_DIR}", "--format", fmt], cwd="/",
+                        env=_docker_env(pin), check=False, timeout=30)
         except (OSError, subprocess.TimeoutExpired):
             p = None
-    if p is None or p.returncode != 0 or not daemon:  # Docker Desktop not running
+    if p is None or p.returncode != 0:  # Docker Desktop not running
         if pending:
             raise DockerLeft(_names(pending), [])
         return []
@@ -371,21 +391,28 @@ def compose_down(con, path: str) -> list[str]:
             mine.append((cid, name, project))
         else:
             shared.add(project)
-    if not mine:
-        _keep_left(con, key, pending, others)
-        return []
-    own = {c[2] for c in mine if c[2] and c[2] not in shared}
-    nets = {project: _project_networks(con, path, project, [c[0] for c in mine if c[2] == project])
-            for project in sorted(own)}  # taken before anything is stopped
-    _docker(con, path, ["stop", *(c[0] for c in mine)], timeout=180)  # graceful first; rm -f below makes sure
-    downed, left = [], []
-    for cid, name, _ in mine:
-        if _docker(con, path, ["rm", "-f", cid]):
-            downed.append(name)
-        elif _exists(con, path, cid):
-            left.append((cid, name))
-    for project, ids in nets.items():
-        _drop_networks(con, path, project, ids)
+    downed: list[str] = []
+    left: list[tuple[str, str]] = []
+    if mine:
+        own = {c[2] for c in mine if c[2] and c[2] not in shared}
+        nets = {project: _project_networks(con, path, project, [c[0] for c in mine if c[2] == project], pin=pin)
+                for project in sorted(own)}  # taken before anything is stopped
+        _docker(con, path, ["stop", *(c[0] for c in mine)], timeout=180, pin=pin)  # graceful first; rm -f makes sure
+        for cid, name, _ in mine:
+            if _docker(con, path, ["rm", "-f", cid], pin=pin):
+                downed.append(name)
+            elif _exists(con, path, cid, pin=pin):
+                left.append((cid, name))
+        for project, ids in nets.items():
+            _drop_networks(con, path, project, ids, pin=pin)
+    if _daemon_id(pin) != daemon:
+        # the target changed or stopped answering during this cleanup: none of its answers counts (an empty listing
+        # or a removal may have come from another daemon), so the listed containers stay recorded on the daemon
+        # they were listed on, nothing recorded is dropped, and the worktree waits for the next cleanup
+        keep = dict(pending)
+        if mine:
+            keep[daemon] = {**pending.get(daemon, {}), **{cid: name for cid, name, _ in mine}}
+        _keep_left(con, key, pending, keep, changed=True)
     if left:
         others[daemon] = dict(left)
     _keep_left(con, key, pending, others, downed)
@@ -399,62 +426,64 @@ def _names(records: dict) -> list[str]:
     return sorted(name for c in records.values() for name in c.values())
 
 
-def _daemon_id() -> str | None:
+def _daemon_id(pin: dict) -> str | None:
     """Which Docker daemon the CLI talks to now (its engine ID and name): the context may change between cleanups,
     e.g. Docker Desktop on Linux stopped and the CLI back on the `default` context of a separate Docker Engine."""
     try:
-        q = run(["docker", "info", "--format", "{{.ID}}/{{.Name}}"], cwd="/", env=_docker_env(), check=False, timeout=30)
+        q = run(["docker", "info", "--format", "{{.ID}}/{{.Name}}"], cwd="/", env=_docker_env(pin), check=False,
+                timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None
     out = q.stdout.strip() if q.returncode == 0 else ""
     return out if out.strip("/") else None
 
 
-def _keep_left(con, key: str, pending: dict, left: dict, downed: list[str] | None = None) -> None:
-    """Store what is still left (per daemon) and raise DockerLeft while anything is: a container listed on another
-    daemon is only confirmed gone by a listing of that daemon."""
+def _keep_left(con, key: str, pending: dict, left: dict, downed: list[str] | None = None, changed: bool = False) -> None:
+    """Store what is still left (per daemon) and raise DockerLeft while anything is (or always when the target
+    `changed` during the cleanup): a container listed on another daemon is only confirmed gone by a listing of that
+    daemon."""
     if left != pending:
         if left:
             meta_set(con, key, left)
         else:
             con.execute("DELETE FROM meta WHERE k=?", (key,))
         con.commit()  # the caller rolls back on the exception
-    if left:
-        raise DockerLeft(_names(left), downed or [])
+    if left or changed:
+        raise DockerLeft(_names(left), [] if changed else downed or [], changed)
 
 
-def _exists(con, path: str, cid: str) -> bool:
+def _exists(con, path: str, cid: str, *, pin: dict) -> bool:
     """False only when Docker answers that the container is gone (removed meanwhile); an unreachable daemon counts
     as still there."""
-    q = _docker(con, path, ["ps", "-aq", "--no-trunc", "--filter", f"id={cid}"])
+    q = _docker(con, path, ["ps", "-aq", "--no-trunc", "--filter", f"id={cid}"], pin=pin)
     return q is None or bool(q.stdout.strip())
 
 
-def _project_networks(con, path: str, project: str, cids: list[str]) -> list[str]:
+def _project_networks(con, path: str, project: str, cids: list[str], *, pin: dict) -> list[str]:
     """IDs of the project's networks that these containers are attached to, matched by ID, never by name: a stopped
     container keeps the NetworkID of a network removed since, and the main checkout may have created a new network
     with the same name (another ID) that none of its containers joined yet."""
     if not cids:
         return []
     q = _docker(con, path, ["inspect", "--type", "container", "-f",
-                            "{{range $k, $v := .NetworkSettings.Networks}}{{$v.NetworkID}}\t{{end}}", *cids])
+                            "{{range $k, $v := .NetworkSettings.Networks}}{{$v.NetworkID}}\t{{end}}", *cids], pin=pin)
     used = {n for n in (q.stdout.replace("\n", "\t").split("\t") if q else []) if n.strip()}
     ls = _docker(con, path, ["network", "ls", "--no-trunc", "--filter", f"label={COMPOSE_PROJECT}={project}",
-                             "--format", "{{.ID}}"])
+                             "--format", "{{.ID}}"], pin=pin)
     return [nid for nid in (ls.stdout.split() if ls else []) if nid in used]
 
 
-def _drop_networks(con, path: str, project: str, ids: list[str]) -> None:
+def _drop_networks(con, path: str, project: str, ids: list[str], *, pin: dict) -> None:
     """Remove these networks of the project once the project has no container left and no endpoint is attached."""
     if not ids:
         return
-    left = _docker(con, path, ["ps", "-aq", "--filter", f"label={COMPOSE_PROJECT}={project}"])
+    left = _docker(con, path, ["ps", "-aq", "--filter", f"label={COMPOSE_PROJECT}={project}"], pin=pin)
     if left is None or left.stdout.strip():
         return  # a container of the project came up meanwhile and may use its networks
     for nid in ids:
-        attached = _docker(con, path, ["network", "inspect", "-f", "{{len .Containers}}", nid])
+        attached = _docker(con, path, ["network", "inspect", "-f", "{{len .Containers}}", nid], pin=pin)
         if attached and attached.stdout.strip() == "0":
-            _docker(con, path, ["network", "rm", nid])
+            _docker(con, path, ["network", "rm", nid], pin=pin)
 
 
 def _finish(con, path: str, runs: list, base: dict, note: str, label: str, methods: str, how: str, key: str, gid: str,

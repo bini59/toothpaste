@@ -15,16 +15,23 @@ import json, os, sys
 d = os.environ["FAKE_DOCKER_DIR"]
 a = sys.argv[1:]
 with open(os.path.join(d, "calls.jsonl"), "a") as f:
-    f.write(json.dumps({"argv": a, "cwd": os.getcwd(), "compose_file": os.environ.get("COMPOSE_FILE")}) + "\n")
-if os.path.exists(os.path.join(d, "down")):
-    sys.exit("Cannot connect to the Docker daemon")
+    f.write(json.dumps({"argv": a, "cwd": os.getcwd(), "compose_file": os.environ.get("COMPOSE_FILE"),
+                        "context": os.environ.get("DOCKER_CONTEXT")}) + "\n")
 sf = os.path.join(d, "state.json")
 st = json.load(open(sf))  # {"containers": [[id, name, project, working_dir]], "networks": {id: [project, attached]}, "fail": [ids]}
+if a[:2] == ["context", "show"]:
+    print(st.get("context", "desktop-linux"))
+    sys.exit()
+if os.path.exists(os.path.join(d, "down")):
+    sys.exit("Cannot connect to the Docker daemon")
 # a container is attached to every network of its project, unless "remembers" lists the NetworkIDs it keeps
 def label(flt):
     return flt.split("=", 2)[2] if flt.count("=") == 2 else None
 if a[0] == "info":
-    print(st.get("daemon", "d1/host"))
+    if st.get("info_down"):
+        sys.exit("Cannot connect to the Docker daemon")
+    ctx = os.environ.get("DOCKER_CONTEXT") or st.get("context", "desktop-linux")
+    print(st.get("daemons", {}).get(ctx) or st.get("daemon", "d1/host"))
 elif a[0] == "ps" and a[a.index("--filter") + 1].startswith("id="):
     cid = a[a.index("--filter") + 1][3:]
     print("\n".join(c[0] for c in st["containers"] if c[0] == cid))
@@ -35,6 +42,8 @@ elif a[0] == "ps":
             print("\t".join(c))
         elif c[2] == proj:
             print(c[0])
+    if proj is None:  # right after the worktree listing, e.g. the context is switched or the daemon goes away
+        st.update(st.pop("after_list", {}))
 elif a[0] == "inspect":
     for cid in a[a.index("-f") + 2:]:
         proj = next(c[2] for c in st["containers"] if c[0] == cid)
@@ -180,10 +189,10 @@ class ComposeDownTest(unittest.TestCase):
         self.ps(("c1", "x", "p", str(self.wt)))
         (self.dir / "down").touch()
         self.assertEqual(cleanup.compose_down(self.con, str(self.wt)), [])
-        self.assertEqual([c["argv"][0] for c in self.calls()], ["ps"])
+        self.assertEqual([c["argv"][0] for c in self.calls()], ["context", "info"])
         with mock.patch.object(cleanup.shutil, "which", return_value=None):
             self.assertEqual(cleanup.compose_down(self.con, str(self.wt)), [])
-        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(len(self.calls()), 2)
         self.assertEqual(self.events, [])
 
     def test_failed_removal_is_an_error_event_and_raises(self):
@@ -283,6 +292,62 @@ class ComposeDownTest(unittest.TestCase):
         self.assertEqual(res, "Docker 컨테이너 내림: x, 워크트리 삭제, 로컬 브랜치 없음")
         remove.assert_called_once()
         self.assertEqual(self.con.execute("SELECT count(*) FROM meta").fetchone()[0], 0)
+
+    def test_context_switched_during_a_cleanup_does_not_clear_another_daemons_record(self):
+        # c1 is left on Desktop; the CLI is on the Engine (`default`) when the next cleanup starts, and Desktop
+        # starts right after the listing and takes over the current context
+        self.ps(("c1", "x", "p", str(self.wt)), fail=["c1"])
+        res, _ = self._remove()
+        self.assertIsInstance(res, cleanup.DockerLeft)
+        self.con.rollback()
+        desktop = self.load() | {"fail": []}
+        self.state = {**desktop, "containers": [], "context": "default", "daemons": {"default": "e2/engine"},
+                      "after_list": {"context": "desktop-linux"}}
+        self.save()
+        start = len(self.calls())
+        res, remove = self._remove()
+        self.assertIsInstance(res, cleanup.DockerLeft)
+        self.assertEqual(res.left, ["x"])
+        remove.assert_not_called()
+        self.assertEqual({c["context"] for c in self.calls()[start + 1:]}, {"default"})  # all on the pinned context
+        self.con.rollback()
+        self.state = desktop  # now on Desktop (the fake keeps one container list): c1 goes, then the worktree
+        self.save()
+        res, remove = self._remove()
+        self.assertEqual(res, "Docker 컨테이너 내림: x, 워크트리 삭제, 로컬 브랜치 없음")
+        self.assertEqual(self.con.execute("SELECT count(*) FROM meta").fetchone()[0], 0)
+
+    def test_daemon_changed_after_the_listing_keeps_the_listed_containers_and_the_worktree(self):
+        for after in ({"daemon": "e9/other"}, {"info_down": True}):
+            with self.subTest(after=after):
+                self.con.execute("DELETE FROM meta")
+                self.ps(("c1", "x", "p", str(self.wt)), ("c2", "y", "p", str(self.wt)))
+                self.state["after_list"] = after
+                self.save()
+                res, remove = self._remove()
+                self.assertIsInstance(res, cleanup.DockerLeft)
+                self.assertEqual((res.left, res.downed), (["x", "y"], []))
+                remove.assert_not_called()
+                self.con.rollback()
+                self.assertEqual(cleanup.meta_get(self.con, cleanup.DOCKER_LEFT + os.path.realpath(self.wt)),
+                                 {"d1/host": {"c1": "x", "c2": "y"}})
+                # back on d1: the record is confirmed by a listing there, then the worktree goes
+                self.state = self.load() | {"daemon": "d1/host", "info_down": False}
+                self.save()
+                res, remove = self._remove()
+                self.assertEqual(res, "워크트리 삭제, 로컬 브랜치 없음")
+                self.assertEqual(self.con.execute("SELECT count(*) FROM meta").fetchone()[0], 0)
+
+    def test_empty_listing_on_a_changing_daemon_keeps_the_worktree_once(self):
+        self.ps()
+        self.state["after_list"] = {"daemon": "e9/other"}
+        self.save()
+        res, remove = self._remove()
+        self.assertIsInstance(res, cleanup.DockerLeft)
+        self.assertEqual(res.left, [])
+        remove.assert_not_called()
+        res, remove = self._remove()
+        self.assertEqual(res, "워크트리 삭제, 로컬 브랜치 없음")
 
     def test_daemon_down_for_the_whole_removal_still_removes_the_worktree(self):
         self.ps(("c1", "x", "p", str(self.wt)))
