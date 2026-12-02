@@ -712,6 +712,61 @@ class MetricsTests(unittest.TestCase):
         saved = metrics_usage.review_saves(self.con)
         self.assertEqual(metrics_usage._review_windows(self.con, "old.log", start, start + 60, saved), expected)
 
+    def test_agy_tool_metrics_and_metadata(self):
+        start = metrics_usage.timestamp(MONDAY)
+        hour = 3600
+        self.pr("agy-t", metrics.iso(start + 10 * hour), created=MONDAY, merged=metrics.iso(start + 4 * hour))
+        self.pr("codex-t", metrics.iso(start + 10 * hour), created=MONDAY, merged=metrics.iso(start + 2 * hour))
+        self.con.executemany("""INSERT INTO reviews(pr_url,ticket_gid,verdict,source,manual,created_at,rework_at,agent_log)
+                               VALUES(?,?,?,?,?,?,?,?)""", [
+            ("agy-t", "agy-t", "approve", None, 0, metrics.iso(start + 3 * hour), None, "rev-agy.log"),
+            ("codex-t", "codex-t", "changes", None, 0, metrics.iso(start + hour), metrics.iso(start + 2 * hour), None),
+        ])
+        self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,has_ws_set,
+                                tool,tokens,tool_calls,help_calls,dev_calls,wait_calls,
+                                input_tokens,cache_read_tokens,cache_write_tokens,output_tokens)
+                                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", [
+            ("agy-work.log", "work", "agy-t", start, start + 600, 0, "agy", 2300, 5, 1, 2, 1, 200, 2000, 50, 50),
+            ("rev-agy.log", "review", None, start + 2 * hour, start + 2 * hour + 300, None, "agy", 600, 3, 0, 0, 0, 100, 500, 0, 0),
+            ("codex-work.log", "work", "codex-t", start, start + 300, 1, "codex", 1500, 4, 0, 0, 0, 400, 1000, 0, 100),
+        ])
+        self.con.execute("INSERT INTO metric_review_starts VALUES('rev-agy.log',?,'agy-t')", (start + 2 * hour + 60,))
+        self.con.execute("INSERT INTO metric_review_tokens VALUES('rev-agy.log','agy-t',?,600)", (start + 2 * hour,))
+        self.con.execute("INSERT INTO metric_review_token_split VALUES('rev-agy.log','agy-t',100,500,0,0)")
+        period = metrics.report(self.con, at=start + 86400)["period"]
+        values = period["values"]
+        for key, value, n in (
+            ("intervention_free_agy", 1.0, 1),
+            ("tokens_per_ticket_agy", 400, 1),
+            ("cache_read_per_ticket_agy", 2500, 1),
+            ("work_tokens_agy", 300, 1),
+            ("review_tokens_agy", 100, 1),
+            ("work_tokens_per_ticket_agy", 300, 1),
+            ("review_tokens_per_ticket_agy", 100, 1),
+            ("review_token_share_agy", 0.25, 1),
+            ("first_review_approval_agy", 1.0, 1),
+            ("rework_rounds_agy", 0, 1),
+            ("pr_to_merge_main_agy", 4.0, 1),
+            ("merge_to_prod_main_agy", 6.0, 1),
+            ("tools_per_run_agy", 4.0, 2),
+            ("help_calls_agy", 1, 2),
+            ("dev_calls_agy", 2, 2),
+            ("wait_calls_agy", 1, 2),
+            ("missing_ws_set_agy", 1, 1),
+            ("work_minutes_ticket_mean_agy", 10.0, 1),
+            ("work_minutes_run_mean_agy", 10.0, 1),
+            ("review_minutes_ticket_mean_agy", 4.0, 1),
+            ("review_minutes_run_mean_agy", 4.0, 1),
+        ):
+            self.assertEqual(values[key], {"value": value, "n": n}, key)
+        self.assertEqual(period["token_sources"], ["agy", "codex"])
+        self.assertEqual(period["tools"]["agy"], {
+            "token_sources": ["agy"], "token_runs": 2, "linked_runs": 2,
+            "execution_count": 2, "work_execution_count": 1,
+        })
+        self.assertNotIn("errors_agy", values)
+        self.assertNotIn("conflict_rework_agy", values)
+
 
 if __name__ == "__main__":
     unittest.main()

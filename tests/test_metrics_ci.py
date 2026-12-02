@@ -364,6 +364,24 @@ class MetricsCiTests(unittest.TestCase):
         self.assertEqual(metrics_ci.stats([]), {"mean": None, "p50": None, "p75": None, "p99": None, "n": 0})
         self.assertEqual(metrics_ci.stats([4, 1, 2, 3]), {"mean": 2.5, "p50": 2.5, "p75": 3.25, "p99": 3.97, "n": 4})
 
+    def test_ci_per_ticket_for_agy(self):
+        self.con.execute("INSERT INTO runs(ticket_gid,repo,branch) VALUES('t3','tp','tp/a-3')")
+        self.con.execute("INSERT INTO prs(url,ticket_gid,repo,number,prod_at) VALUES('t3','t3','tp',3,'2026-11-19T00:00:00Z')")
+        self.con.execute("INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,tool) VALUES('d','work','t3',1,'agy')")
+        self.con.commit()
+        runs = [
+            run(10, "tp/a-3", "2026-11-17T00:00:00Z", 4),
+            run(11, "tp/a-3", "2026-11-17T01:00:00Z", 6, workflow="staging-ci"),
+        ]
+        self.collect(FakeGitHub(runs))
+        period = metrics.report(self.con, at=NOW, rules=RULES)["period"]
+        self.assertEqual(period["values"]["ci_per_ticket_agy"], {"value": 10.0, "n": 1})
+        self.assertEqual(period["values"]["ci_runs_per_ticket_agy"], {"value": 2.0, "n": 1})
+        self.assertEqual(period["ci"]["measures"]["ci_per_ticket_agy"],
+                         {"mean": 10.0, "p50": 10.0, "p75": 10.0, "p99": 10.0, "n": 1})
+        self.assertEqual(period["ci"]["measures"]["ci_runs_per_ticket_agy"],
+                         {"mean": 2.0, "p50": 2.0, "p75": 2.0, "p99": 2.0, "n": 1})
+
 
 if __name__ == "__main__":
     unittest.main()
