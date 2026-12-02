@@ -1136,3 +1136,106 @@ class NotionMilestones(NotionDashboard):
         self.assertEqual(self.other["properties"]["상태"]["status"]["id"], "done-id")
         self.assertIsNone(self.ticket(self.parent_gid))
         self.assertEqual(sum(w[1] == path for w in self.fixture.writes), 1)
+
+    def test_milestone_list_separate_and_same_db(self):
+        # Separate milestone DB (DOCS_DB): includes empty milestones never saved to tickets table.
+        created = command("milestone", "create", "--project", "example", "--title", "모바일 출시")
+        self.assertIsNone(self.ticket(created["gid"]))
+        listed = command("milestone", "list", "--project", "example", "--json")
+        self.assertEqual((listed["ok"], listed["source"], listed["project"]), (True, "notion", "example"))
+        by_gid = {m["gid"]: m for m in listed["milestones"]}
+        self.assertIn(created["gid"], by_gid)
+        self.assertIn(self.parent_gid, by_gid)
+        self.assertEqual(by_gid[created["gid"]], {
+            "key": created["key"], "gid": created["gid"], "title": "모바일 출시", "url": created["url"],
+        })
+        filtered = command("milestone", "list", "--project", "example", "모바일", "--json")
+        self.assertEqual([m["gid"] for m in filtered["milestones"]], [created["gid"]])
+
+        # Same DB with unified parent_property (no milestone_property): returns only milestone-tagged pages.
+        self.use_task_db("multi_select")
+        self.cfg["parent_property"] = self.cfg.pop("milestone_property")
+        self.save_project()
+        empty_ms = command("milestone", "create", "--project", "example", "--title", "빈 마일스톤")
+        same_list = command("milestone", "list", "--project", "example", "--json")
+        gids = {m["gid"] for m in same_list["milestones"]}
+        self.assertEqual(gids, {self.parent_gid, empty_ms["gid"]})
+        self.assertNotIn(self.gid, gids)
+        filtered_same = command("milestone", "list", "--project", "example", "--query", "빈 마일스톤", "--json")
+        self.assertEqual([m["gid"] for m in filtered_same["milestones"]], [empty_ms["gid"]])
+
+    def test_notion_parent_and_milestone_resolution_formats(self):
+        self.cfg["parent_property"] = "parent-rel"
+        self.fixture.props["부모"] = {"id": "parent-rel", "type": "relation", "relation": {"data_source_id": TEAM_DB}}
+        self.save_project()
+        ms = command("milestone", "create", "--project", "example", "--title", "별도 DB 마일스톤")
+        ms_uuid = ms["gid"].removeprefix("notion:")
+        ms_hex = ms_uuid.replace("-", "")
+        refs = [
+            ms["key"],
+            ms["gid"],
+            ms_uuid,
+            ms_hex,
+            f"https://www.notion.so/workspace/Release-{ms_hex}?pvs=4",
+            f"https://team.notion.site/{ms_hex}",
+            f"https://www.notion.so/workspace/db000000000000000000000000000000?v=123&p={ms_hex}&pm=s",
+            "별도 DB 마일스톤",
+        ]
+        for idx, ref in enumerate(refs):
+            with self.subTest(ref=ref):
+                child = command("ticket", "create", "--project", "example", "--title", f"Sub {idx}", "--milestone", ref)
+                row = self.fixture.pages[TEAM_DB][-1]
+                self.assertEqual(row["properties"]["출시"], relation(ms_uuid))
+                self.assertEqual(child["source"], "notion")
+
+        # Missing or ambiguous milestone title returns parent_not_found (exit 4), not upstream_error.
+        self.assertEqual(command("ticket", "create", "--project", "example", "--title", "Miss",
+                                 "--milestone", "존재하지 않는 마일스톤", status=4)["code"], "parent_not_found")
+        command("milestone", "create", "--project", "example", "--title", "중복 마일스톤 A")
+        command("milestone", "create", "--project", "example", "--title", "중복 마일스톤 B")
+        self.assertEqual(command("ticket", "create", "--project", "example", "--title", "Ambiguous",
+                                 "--milestone", "중복 마일스톤", status=4)["code"], "parent_not_found")
+
+        # --parent also resolves URL and title in task DB.
+        task = command("ticket", "create", "--project", "example", "--title", "일반 부모 작업")
+        task_hex = task["gid"].removeprefix("notion:").replace("-", "")
+        for ref in (f"https://www.notion.so/workspace/Task-{task_hex}", "일반 부모 작업"):
+            command("ticket", "create", "--project", "example", "--title", "일반 자식", "--parent", ref)
+            self.assertEqual(self.fixture.pages[TEAM_DB][-1]["properties"]["부모"], relation(task["gid"].removeprefix("notion:")))
+
+    def test_same_db_unified_parent_property_distinguishes_normal_subtask_and_milestone(self):
+        self.use_task_db("select")
+        self.cfg["parent_property"] = self.cfg.pop("milestone_property")
+        self.save_project()
+
+        # Validation: same DB without parent_property (or milestone_property) fails; conflicting pair fails.
+        no_rel = {k: v for k, v in self.cfg.items() if k != "parent_property"}
+        status, result, _ = self.call("/api/config", {"scope": "project.example", "value": {
+            "source": "notion", "name": "example", "notion": no_rel}})
+        self.assertEqual(status, 400)
+        self.assertIn("상위 항목 관계 열", result["error"])
+
+        self.fixture.props["다른관계"] = {"id": "other-rel", "type": "relation", "relation": {"data_source_id": TEAM_DB}}
+        conflict = {**self.cfg, "milestone_property": "other-rel"}
+        status, result, _ = self.call("/api/config", {"scope": "project.example", "value": {
+            "source": "notion", "name": "example", "notion": conflict}})
+        self.assertEqual(status, 400)
+        self.assertIn("상위 항목 관계 열", result["error"])
+
+        # Same title on a normal task does not conflict when resolving --milestone by title.
+        normal_parent = command("ticket", "create", "--project", "example", "--title", "공통 제목", "--assignee", "me", "--tag", "tp")
+        ms = command("milestone", "create", "--project", "example", "--title", "공통 제목")
+        ms_child = command("ticket", "create", "--project", "example", "--title", "마일스톤 하위", "--milestone", "공통 제목")
+        normal_child = command("ticket", "create", "--project", "example", "--title", "일반 하위",
+                               "--parent", normal_parent["key"], "--assignee", "me", "--tag", "tp")
+        # Set status to todo so normal_child matches import filter.
+        self.fixture.pages[TEAM_DB][-1]["properties"]["상태"]["status"] = {"id": "todo-id", "name": "할 일"}
+        pipeline.sync()
+
+        ms_row = pipeline.find_ticket(self.con, ms_child["key"])
+        self.assertEqual((ms_row["in_milestone"], ms_row["parent_gid"], ms_row["milestone_error"], ms_row["stage"]),
+                         (1, ms["gid"], None, "queued"))
+        normal_row = pipeline.find_ticket(self.con, normal_child["key"])
+        self.assertEqual((normal_row["in_milestone"], normal_row["parent_gid"], normal_row["milestone_error"], normal_row["stage"]),
+                         (0, None, None, "queued"))
+        self.assertIsNone(self.ticket(ms["gid"]))
