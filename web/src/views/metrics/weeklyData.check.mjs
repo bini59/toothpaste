@@ -1,17 +1,23 @@
 import assert from "node:assert/strict";
 import {
   charts, chartsFor, comparisonRowsFor, defaultWeekRange, overviewCards, overviewChartsFor, overviewSeriesFor, partialSplit,
-  production, sample, selectSpreadStat, seriesFor, sliceWeeks, spreadLine, spreadSummary, tokenSplit, weekDelta,
+  production, sample, selectSpreadStat, seriesFor, sliceWeeks, spreadLine, spreadSummary, tokenSplit, views, weekDelta,
 } from "./weeklyData.ts";
 
+assert.deepEqual(views.map((v) => [v.key, v.label]), [
+  ["all", "전체"], ["codex", "Codex"], ["claude", "Claude"], ["agy", "Antigravity"], ["compare", "비교"],
+]);
 const keys = (list) => list.map((chart) => chart.series.map((s) => s.key));
 assert.deepEqual(keys(chartsFor("all")), keys(charts));
 assert.deepEqual(chartsFor("codex")[0].series.map((s) => s.key), ["intervention_free_codex"]);
+assert.deepEqual(chartsFor("agy")[0].series.map((s) => s.key), ["intervention_free_agy"]);
 const byTitle = (list, title) => list.find((chart) => chart.title === title);
 assert.deepEqual(byTitle(chartsFor("claude"), "PR 생성 → 머지 중앙값").series.map((s) => s.key),
   ["pr_to_merge_milestone_claude", "pr_to_merge_staging_claude", "pr_to_merge_main_claude", "pr_to_merge_other_claude"]);
+assert.deepEqual(byTitle(chartsFor("agy"), "PR 생성 → 머지 중앙값").series.map((s) => s.key),
+  ["pr_to_merge_milestone_agy", "pr_to_merge_staging_agy", "pr_to_merge_main_agy", "pr_to_merge_other_agy"]);
 
-// The comparison gives every chart exactly a Codex and a Claude line, splitting multi-line charts; event metrics
+// The comparison gives every chart Codex, Claude, and Antigravity lines, splitting multi-line charts; event metrics
 // without per-tool values keep their total alone.
 const compare = chartsFor("compare");
 assert.equal(compare.length, charts.reduce((n, chart) => n + chart.series.length, 0));
@@ -20,36 +26,38 @@ for (const chart of compare) {
     assert.deepEqual(chart.series.map((s) => [s.key, s.label]), [[chart.series[0].key, chart.series[0].label]]);
     assert.match(chart.series[0].label, /\(전체만\)$/);
     assert.match(chart.title, /\(전체만\)$/);
-  } else assert.deepEqual(chart.series.map((s) => s.label), ["Codex", "Claude"]);
+  } else assert.deepEqual(chart.series.map((s) => s.label), ["Codex", "Claude", "Antigravity"]);
 }
 // CI per ticket follows the ticket's tool; CD per release PR has no tool.
 assert.deepEqual(chartsFor("codex").flatMap((c) => c.series.map((s) => s.key)).filter((k) => /^(ci|cd)_/.test(k)),
   ["ci_per_ticket_codex", "ci_runs_per_ticket_codex", "cd_per_release"]);
+assert.deepEqual(chartsFor("agy").flatMap((c) => c.series.map((s) => s.key)).filter((k) => /^(ci|cd)_/.test(k)),
+  ["ci_per_ticket_agy", "ci_runs_per_ticket_agy", "cd_per_release"]);
 assert.deepEqual(chartsFor("codex").at(-1).series.map((s) => s.key), ["errors", "missing_ws_set_codex", "conflict_rework"]);
 assert.deepEqual(byTitle(compare, "PR 생성 → 머지 중앙값 · milestone").series.map((s) => s.key),
-  ["pr_to_merge_milestone_codex", "pr_to_merge_milestone_claude"]);
+  ["pr_to_merge_milestone_codex", "pr_to_merge_milestone_claude", "pr_to_merge_milestone_agy"]);
 // Active time splits into one chart per statistic; the overview keeps one chart per production metric (평균 for active time).
 assert.deepEqual(byTitle(compare, "티켓당 실질 작업 시간 · p99").series.map((s) => s.key),
-  ["work_minutes_ticket_p99_codex", "work_minutes_ticket_p99_claude"]);
+  ["work_minutes_ticket_p99_codex", "work_minutes_ticket_p99_claude", "work_minutes_ticket_p99_agy"]);
 assert.deepEqual(byTitle(chartsFor("codex"), "리뷰 한 번 시간").series.map((s) => s.key),
   ["review_minutes_run_mean_codex", "review_minutes_run_p50_codex", "review_minutes_run_p75_codex", "review_minutes_run_p99_codex"]);
-for (const view of ["all", "codex", "claude", "compare"]) assert.equal(overviewChartsFor(view).length, production.length);
+for (const view of ["all", "codex", "claude", "agy", "compare"]) assert.equal(overviewChartsFor(view).length, production.length);
 // Every view offers every statistic (평균/p50/p75/p99) of an active-time metric as its own chart so p99 never squishes lower stats.
 const expectedOverviewTitles = [
   ["무개입 프로덕션 도달률"], ["프로덕션 티켓당 토큰 (캐시 제외)"],
   ...["티켓당 실질 작업 시간", "티켓당 실질 리뷰 시간", "작업 실행 한 번 시간", "리뷰 한 번 시간"]
     .map((title) => ["평균", "p50", "p75", "p99"].map((stat) => `${title} · ${stat}`)),
 ];
-for (const view of ["all", "codex", "claude", "compare"]) {
+for (const view of ["all", "codex", "claude", "agy", "compare"]) {
   assert.deepEqual(overviewChartsFor(view).map((choices) => choices.map((chart) => chart.title)), expectedOverviewTitles);
 }
-for (const view of ["all", "codex", "claude"]) {
+for (const view of ["all", "codex", "claude", "agy"]) {
   assert.ok(overviewChartsFor(view).every((choices) => choices.every((chart) => chart.series.length === 1)));
 }
 assert.deepEqual(overviewChartsFor("codex")[2][1].series.map((s) => [s.key, s.label]),
   [["work_minutes_ticket_p50_codex", "p50"]]);
 assert.deepEqual(overviewChartsFor("compare")[5][3].series.map((s) => [s.key, s.label]),
-  [["review_minutes_run_p99_codex", "Codex"], ["review_minutes_run_p99_claude", "Claude"]]);
+  [["review_minutes_run_p99_codex", "Codex"], ["review_minutes_run_p99_claude", "Claude"], ["review_minutes_run_p99_agy", "Antigravity"]]);
 // Weekly spread charts select one statistic at a time without inflating the weekly dropdown.
 const weeklyWork = chartsFor("codex").find((c) => c.title === "티켓당 실질 작업 시간");
 assert.equal(weeklyWork.spread, "work_minutes_ticket");
@@ -64,7 +72,7 @@ assert.equal(overviewSeriesFor(overviewCards[2], "ticket").key, "work_minutes_ti
 assert.equal(overviewSeriesFor(overviewCards[2], "run").key, "work_minutes_run_mean");
 assert.equal(overviewSeriesFor(overviewCards[3], "ticket").key, "review_minutes_ticket_mean");
 assert.equal(overviewSeriesFor(overviewCards[3], "run").key, "review_minutes_run_mean");
-for (const view of ["all", "codex", "claude", "compare"]) {
+for (const view of ["all", "codex", "claude", "agy", "compare"]) {
   const choicesByProd = overviewChartsFor(view);
   for (const card of overviewCards) {
     for (const scope of ["ticket", "run"]) {
@@ -78,13 +86,14 @@ assert.deepEqual([runRow.label, runRow.name, runRow.detail], ["작업 실행 한
 assert.equal(comparisonRowsFor("all").find((row) => row.key === "first_review_approval").detail, null);
 const milestoneChart = compare.find((c) => c.series[0].key === "pr_to_merge_milestone_codex");
 assert.equal(milestoneChart.title, "PR 생성 → 머지 중앙값 · milestone");
-assert.deepEqual(milestoneChart.series.map((s) => s.key), ["pr_to_merge_milestone_codex", "pr_to_merge_milestone_claude"]);
+assert.deepEqual(milestoneChart.series.map((s) => s.key),
+  ["pr_to_merge_milestone_codex", "pr_to_merge_milestone_claude", "pr_to_merge_milestone_agy"]);
 
-// One table row per metric; the comparison row carries both tools so a narrow screen shows them together.
+// One table row per metric; the comparison row carries all tools so a narrow screen shows them together.
 const rows = comparisonRowsFor("compare");
 assert.equal(rows[0].label, "무개입 프로덕션 도달률");
 assert.deepEqual(rows[0].series.map((s) => [s.key, s.label]),
-  [["intervention_free_codex", "Codex"], ["intervention_free_claude", "Claude"]]);
+  [["intervention_free_codex", "Codex"], ["intervention_free_claude", "Claude"], ["intervention_free_agy", "Antigravity"]]);
 assert.equal(new Set(rows.map((row) => row.key)).size, rows.length);
 assert.equal(comparisonRowsFor("all").length, rows.length);
 const conflictRow = rows.find((row) => row.key === "conflict_rework");
@@ -92,35 +101,50 @@ assert.deepEqual([conflictRow.name, conflictRow.scope, conflictRow.label], ["충
 assert.equal(comparisonRowsFor("all").find((row) => row.key === "conflict_rework").scope, null);
 assert.equal(comparisonRowsFor("codex").find((row) => row.key === "errors").scope, "전체만");
 assert.deepEqual(comparisonRowsFor("claude")[0].series.map((s) => s.key), ["intervention_free_claude"]);
+assert.deepEqual(comparisonRowsFor("agy")[0].series.map((s) => s.key), ["intervention_free_agy"]);
 
 // Sample notes read the tool's own counts.
 const counts = { token_sources: [], token_runs: 0, linked_runs: 0, execution_count: 9, work_execution_count: 9 };
 const period = {
   start: "2026-11-16T00:00:00Z", end: "2026-11-23T00:00:00Z", observed_until: "2026-11-23T00:00:00Z", ...counts,
-  values: { tokens_per_ticket_codex: { value: 10, n: 1 }, intervention_free_codex: { value: 1, n: 3 },
-    tools_per_run_codex: { value: 4, n: 2 } },
-  tools: { codex: { ...counts, token_sources: ["codex"], execution_count: 2 }, claude: counts },
+  token_sources: ["agy", "claude", "codex"],
+  values: { tokens_per_ticket: { value: 20, n: 2 }, intervention_free: { value: 1, n: 4 },
+    tokens_per_ticket_codex: { value: 10, n: 1 }, intervention_free_codex: { value: 1, n: 3 },
+    tokens_per_ticket_agy: { value: 30, n: 1 }, intervention_free_agy: { value: 1, n: 1 },
+    tools_per_run_codex: { value: 4, n: 2 }, tools_per_run_agy: { value: 5, n: 1 } },
+  tools: {
+    codex: { ...counts, token_sources: ["codex"], execution_count: 2 },
+    claude: counts,
+    agy: { ...counts, token_sources: ["agy"], execution_count: 1 },
+  },
 };
 const codex = chartsFor("codex");
+const agy = chartsFor("agy");
 assert.equal(sample(period, codex[1].series[0]), "티켓 1/3개 · Codex만");
+assert.equal(sample(period, agy[1].series[0]), "티켓 1/1개 · Antigravity만");
+assert.equal(sample(period, chartsFor("all")[1].series[0]), "티켓 2/4개 · Antigravity · Claude · Codex");
 // Cache reads have their own chart, split by tool like the cache-excluded tokens, with the same ticket note.
 assert.deepEqual(codex[2].series.map((s) => s.key), ["cache_read_per_ticket_codex"]);
 period.values.cache_read_per_ticket_codex = { value: 300, n: 1 };
 assert.equal(sample(period, codex[2].series[0]), "티켓 1/3개 · Codex만");
 assert.equal(comparisonRowsFor("compare").find((row) => row.key === "cache_read_per_ticket").short, "티켓당 캐시 읽기");
 assert.equal(sample(period, codex.find((c) => c.series[0].key === "tools_per_run_codex").series[0]), "실행 2/2개");
-// Stacked 실행/검증 bars keep both parts for one tool; the comparison splits them into Codex/Claude lines, never stacked.
+assert.equal(sample(period, agy.find((c) => c.series[0].key === "tools_per_run_agy").series[0]), "실행 1/1개");
+// Stacked 실행/검증 bars keep both parts for one tool; the comparison splits them into per-tool lines, never stacked.
 const stacked = chartsFor("claude").find((c) => c.title === "실행/검증 토큰");
 assert.equal(stacked.stacked, true);
 assert.deepEqual(stacked.series.map((s) => s.key), ["work_tokens_claude", "review_tokens_claude"]);
 const work = compare.find((c) => c.title === "실행/검증 토큰 · 실행 토큰");
 assert.equal(work.stacked, undefined);
-assert.deepEqual(work.series.map((s) => s.key), ["work_tokens_codex", "work_tokens_claude"]);
+assert.deepEqual(work.series.map((s) => s.key), ["work_tokens_codex", "work_tokens_claude", "work_tokens_agy"]);
 const split = { ...period, values: { work_tokens: { value: 3, n: 1 }, review_tokens: { value: 1, n: 1 },
-  work_tokens_codex: { value: 1, n: 1 }, review_tokens_codex: { value: 1, n: 1 } } };
+  work_tokens_codex: { value: 1, n: 1 }, review_tokens_codex: { value: 1, n: 1 },
+  work_tokens_agy: { value: 3, n: 1 }, review_tokens_agy: { value: 1, n: 1 },
+  intervention_free_agy: { value: 1, n: 1 } } };
 assert.equal(tokenSplit(split), "실행 75% · 검증 25%");
 assert.equal(tokenSplit(split, "codex"), "실행 50% · 검증 50%");
 assert.equal(tokenSplit(split, "claude"), "");
+assert.equal(tokenSplit(split, "agy"), "실행 75% · 검증 25%");
 // A ticket without one stage's usage drops out of the split: the sums and ratio say they cover part of the cohort.
 const partial = { ...period, values: { ...period.values, intervention_free: { value: 1, n: 2 }, work_tokens: { value: 600, n: 1 }, review_tokens: { value: 200, n: 1 },
   review_token_share: { value: 0.25, n: 1 } } };
@@ -150,7 +174,7 @@ function makeWeek(index, { values = {}, execution_count = 0, partial = false } =
   return {
     start, end, observed_until, ...counts, execution_count,
     values: { errors: { value: 0, n: 0 }, conflict_rework: { value: 0, n: 0 }, ...values },
-    tools: { codex: counts, claude: counts },
+    tools: { codex: counts, claude: counts, agy: counts },
   };
 }
 const empty12 = Array.from({ length: 12 }, (_, i) => makeWeek(i, { partial: i === 11 }));

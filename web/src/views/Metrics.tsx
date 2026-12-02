@@ -447,7 +447,7 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
           {!complete && " 관측한 만큼 양쪽을 비교해요."}
           {partial && " 값 옆 *는 부분 집계예요(단계별 사용량이 없는 티켓은 빠짐)."}</p>
       </div>
-      <MetricsTable label="시점 비교 지표" rows={comparisonRows} rowKey={({ key }) => key} columns={[
+      <MetricsTable label="시점 비교 지표" rows={comparisonRows} rowKey={({ key }) => key} rowHeight={view === "compare" ? 60 : undefined} columns={[
         { label: "지표", className: "w-2/5 px-2 sm:px-3" },
         { label: "이전", className: "px-1 sm:px-2" },
         { label: "이후", className: "px-1 sm:px-2" },
@@ -525,7 +525,7 @@ function PeriodValue({ period, series, expanded }: { period: Period; series: Ser
   return (
     <>
       {expanded ? <p className={cn("tabular-nums [overflow-wrap:anywhere]", tone)}>{text}</p>
-        // Phones get the compact token number (as in the Codex · Claude cells), and the mark wraps under a value that
+        // Phones get the compact token number (as in the per-tool comparison cells), and the mark wraps under a value that
         // fills the cell instead of shrinking it, so neither the number nor the mark is cut.
         : <p className={cn("flex min-w-0 flex-wrap items-baseline tabular-nums", tone)}
           title={series.unit === "tokens" && value !== null ? `${display(value, series.unit)} 토큰` : undefined}>

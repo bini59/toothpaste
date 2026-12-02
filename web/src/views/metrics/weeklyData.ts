@@ -8,7 +8,7 @@ export type CiPeriod = { status: string; message: string | null; failed?: string
 type Counts = {
   token_sources: string[]; token_runs: number; linked_runs: number; execution_count: number; work_execution_count: number;
 };
-export type AgentTool = "codex" | "claude";
+export type AgentTool = "codex" | "claude" | "agy";
 export type Period = Counts & {
   start: string; end: string; observed_until: string | null;
   values: Record<string, Metric>; tools: Record<AgentTool, Counts>; ci?: CiPeriod;
@@ -29,7 +29,7 @@ export type Series = {
   key: string; metric?: string; tool?: AgentTool; label: string; short?: string; unit: Unit; sample: string; totalOnly?: boolean;
   color?: number; spread?: string; better?: "up" | "down";
 };
-// stacked: bars whose series add up (실행 + 검증 = 전체 토큰). The comparison view splits them into Codex/Claude lines.
+// stacked: bars whose series add up (실행 + 검증 = 전체 토큰). The comparison view splits them into per-tool lines.
 // spread: active-time chart whose 4 series correspond to `stats` (평균, p50, p75, p99) so the UI can switch between them.
 export type Chart = { title: string; series: Series[]; stacked?: boolean; spread?: string };
 export const production: Series[] = [
@@ -107,16 +107,20 @@ export const charts: Chart[] = [
 ];
 
 export const views = [
-  { key: "all", label: "전체" }, { key: "codex", label: "Codex" }, { key: "claude", label: "Claude" }, { key: "compare", label: "비교" },
+  { key: "all", label: "전체" }, { key: "codex", label: "Codex" }, { key: "claude", label: "Claude" },
+  { key: "agy", label: "Antigravity" }, { key: "compare", label: "비교" },
 ] as const;
 export type View = (typeof views)[number]["key"];
-const agentTools: { tool: AgentTool; label: string }[] = [{ tool: "codex", label: "Codex" }, { tool: "claude", label: "Claude" }];
+const agentTools: { tool: AgentTool; label: string }[] = [
+  { tool: "codex", label: "Codex" }, { tool: "claude", label: "Claude" }, { tool: "agy", label: "Antigravity" },
+];
+const toolLabels: Record<string, string> = Object.fromEntries(agentTools.map(({ tool, label }) => [tool, label]));
 
 function scoped(series: Series, tool: AgentTool, label = series.label): Series {
   return { ...series, key: `${series.key}_${tool}`, metric: series.key, tool, label };
 }
 
-/** The series to show for one metric: itself, one tool's values, or Codex and Claude side by side.
+/** The series to show for one metric: itself, one tool's values, or all agent tools side by side.
  * Metrics without per-tool values keep their total, marked as such, in every view. */
 export function seriesFor(series: Series, view: View): Series[] {
   if (view === "all") return [series];
@@ -125,7 +129,7 @@ export function seriesFor(series: Series, view: View): Series[] {
   return agentTools.map(({ tool, label }) => scoped(series, tool, label));
 }
 
-/** Charts for a view. The comparison splits multi-line charts so every chart has one Codex and one Claude line
+/** Charts for a view. The comparison splits multi-line charts so every chart has one line per agent tool
  * (or the total alone for a metric without per-tool values). */
 export function chartsFor(view: View): Chart[] {
   if (view !== "compare") return charts.map((chart) => ({ ...chart, series: chart.series.flatMap((s) => seriesFor(s, view)) }));
@@ -171,7 +175,7 @@ export function spreadSummary(period: Period, spread: string, tool?: AgentTool) 
   return stats.map(([stat, label]) => `${label} ${display(period.values[`${spread}_${stat}${suffix}`]?.value ?? null, "minutes")}`).join(" · ");
 }
 
-/** Rows of the marker comparison table, one per metric; in the comparison view a row holds the Codex and Claude series. */
+/** Rows of the marker comparison table, one per metric; in the comparison view a row holds all agent-tool series. */
 export function comparisonRowsFor(view: View) {
   return charts.flatMap((chart) => chart.series.map((base) => {
     const line = base.unit === "hours" || base.unit === "minutes";
@@ -211,8 +215,9 @@ export function display(value: number | null, unit: Unit, axis = false) {
 }
 
 function tokenScope({ token_sources: sources }: Counts) {
-  if (sources.length === 1) return sources[0] === "claude" ? "Claude만" : "Codex만";
-  return sources.length ? "Claude · Codex" : "";
+  if (!sources.length) return "";
+  const names = sources.map((s) => toolLabels[s] ?? s);
+  return names.length === 1 ? `${names[0]}만` : names.join(" · ");
 }
 
 /** Sample counts of the period for the series' tool (the whole period without one). */

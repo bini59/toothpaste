@@ -190,9 +190,17 @@ def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owne
         if name == "exec" and isinstance(args, str):  # Codex's script tool can invoke several shell calls
             commands = [m["body"].replace(r"\n", "\n") for m in SCRIPT_CMD.finditer(args)]
         elif name in SHELL_TOOLS and isinstance(args, dict):
-            command = args.get("command", args.get("cmd"))
+            command = next((v for k in ("command", "cmd", "CommandLine") if (v := args.get(k)) is not None), None)
             if isinstance(command, list):
                 command = " ".join(x for x in command if isinstance(x, str))
+            elif isinstance(command, str) and command.startswith('"'):
+                try:
+                    unwrapped = json.loads(command)
+                except ValueError:
+                    pass
+                else:
+                    if isinstance(unwrapped, str):
+                        command = unwrapped
             commands = [command] if isinstance(command, str) else []
         else:
             commands = []
@@ -272,6 +280,7 @@ def collect(con, batch=40, budget=8):
     """Called under the tick lock. Commit one execution at a time without a DB lock during transcript I/O."""
     _discover_history(con)
     _backfill_codex(con)
+    _backfill_agy(con)
     deadline = time.monotonic() + budget
     # Runs whose zstd decoder failed (unmeasured runs and split backfills alike) go last, the one tried longest ago
     # first. A decoder that keeps failing on one rollout, or a slow one that uses up the budget, must not keep readable
@@ -426,3 +435,19 @@ def _backfill_codex(con):
     with con:
         _set_retry(con, logs | set(meta_get(con, TOKEN_RETRY) or []))
         meta_set(con, BACKFILL, time.time())
+
+
+AGY_BACKFILL = "agy_transcript_backfill"
+
+
+def _backfill_agy(con):
+    """TOOTHPASTE-154, once per DB: list finished agy runs without tokens in TOKEN_RETRY once an agy session reader is
+    available, so collect() fills their tokens, tool calls, and review shares while keeping their recorded times. Runs
+    whose metadata is gone are left alone: collect() could not find their session."""
+    if meta_get(con, AGY_BACKFILL) or reader("agy") is None:
+        return
+    rows = con.execute(f"{RETRY_QUERY} AND tool='agy'")
+    logs = {row["log"] for row in rows.fetchall() if _start(_meta(Path(row["log"]))) is not None}
+    with con:
+        _set_retry(con, logs | set(meta_get(con, TOKEN_RETRY) or []))
+        meta_set(con, AGY_BACKFILL, time.time())
