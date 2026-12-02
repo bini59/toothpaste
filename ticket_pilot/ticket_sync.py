@@ -31,7 +31,7 @@ ISSUE_LABEL = "tp"
 
 
 def _open_issues(gh: str) -> list:
-    # Fetch the immediate parent in the same listing, including parents in another repository.
+    # Fetch the immediate parent and blockers in the same listing, including issues in another repository.
     # Finish every page before marking missing issues closed.
     owner, name = gh.split("/")
     query = """query($owner:String!, $name:String!, $endCursor:String) {
@@ -39,7 +39,8 @@ def _open_issues(gh: str) -> list:
                                                     orderBy:{field:CREATED_AT, direction:DESC}) {
         pageInfo { hasNextPage endCursor }
         nodes { number title body url updatedAt labels(first:100) { nodes { name } }
-                parent { number title url repository { nameWithOwner } labels(first:100) { nodes { name } } } }
+                parent { number title url repository { nameWithOwner } labels(first:100) { nodes { name } } }
+                blockedBy(first:20) { nodes { number title state repository { nameWithOwner } } } }
       } }
     }"""
     data = run(["gh", "api", "graphql", "--paginate", "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"query={query}",
@@ -49,6 +50,8 @@ def _open_issues(gh: str) -> list:
         issue["labels"] = issue["labels"]["nodes"]
         if parent := issue.get("parent"):
             parent["labels"] = parent["labels"]["nodes"]
+        if blocked_by := issue.get("blockedBy"):
+            issue["blockedBy"] = blocked_by["nodes"]
     return issues
 
 
@@ -105,19 +108,28 @@ def sync_issues(con, ts: str, new_tagged: list) -> None:
             in_ms = M.has_tag([lb["name"] for lb in parent.get("labels") or []])
             if in_ms:
                 M.refresh_parent(con, parent_gid, parent["title"], parent["url"])
+            deps = []
+            for d in i.get("blockedBy") or []:
+                if not d:
+                    continue
+                owner_repo = d["repository"]["nameWithOwner"]
+                dep_gid = f"gh:{repo_names.get(owner_repo.lower(), owner_repo)}#{d['number']}"
+                deps.append({"gid": dep_gid, "name": d.get("title"), "completed": d.get("state") == "CLOSED"})
+            open_deps = sum(1 for d in deps if not d["completed"])
             if not is_parent and not con.execute(
                     "SELECT 1 FROM tickets WHERE gid=? AND completed=0 AND assigned=1 AND has_tag=1", (gid,)).fetchone():
                 new_tagged.append(key)
             con.execute("""
               INSERT INTO tickets(gid,key,name,url,project_name,notes,tags,has_tag,deps_json,open_deps,completed,assigned,
                                   asana_modified_at,first_seen,last_seen,repo_override,parent_gid,parent_name,parent_url,in_milestone)
-              VALUES(?,?,?,?,?,?,?,?,'[]',0,0,1,?,?,?,?,?,?,?,?)
+              VALUES(?,?,?,?,?,?,?,?,?,?,0,1,?,?,?,?,?,?,?,?)
               ON CONFLICT(gid) DO UPDATE SET key=excluded.key,name=excluded.name,notes=excluded.notes,tags=excluded.tags,
+                deps_json=excluded.deps_json,open_deps=excluded.open_deps,
                 completed=0,assigned=1,has_tag=excluded.has_tag,asana_modified_at=excluded.asana_modified_at,
                 last_seen=excluded.last_seen,parent_gid=excluded.parent_gid,parent_name=excluded.parent_name,
                 parent_url=excluded.parent_url,in_milestone=excluded.in_milestone
             """, (gid, key, i["title"], i["url"], f"GitHub {gh}", i.get("body") or "",
-                  json.dumps(labels), int(not is_parent), i.get("updatedAt"), ts, ts, repo, parent_gid,
+                  json.dumps(labels), int(not is_parent), json.dumps(deps), open_deps, i.get("updatedAt"), ts, ts, repo, parent_gid,
                   parent.get("title"), parent.get("url"), int(in_ms)))
         for row in con.execute("SELECT gid FROM tickets WHERE completed=0 AND gid GLOB ?", (f"gh:{gh}#*",)).fetchall():
             if row["gid"] not in seen:

@@ -20,7 +20,7 @@ What {{OWNER}} asks for
 - Investigations (why something fails, where a value comes from): show the evidence you found.
 - Draft ticket text when asked. When explicitly asked to file it, use
   `{{TP}} ticket create --project {{PROJECT_ID}} --title "<title>"`. Pass a parent key or gid with `--parent`,
-  or a milestone key or gid with `--milestone` (for Notion, a page URL or title also works). Return the key and URL from the JSON result.
+  a milestone key or gid with `--milestone` (for Notion, a page URL or title also works), or prerequisite ticket keys/gids with `--depends-on` (repeatable). Return the key and URL from the JSON result.
   To find existing milestones before attaching subtasks, run `{{TP}} milestone list --project {{PROJECT_ID}} [query]`.
   To create a milestone, use `{{TP}} milestone create --project {{PROJECT_ID}} --title "<title>" [--subtask "<title>"]...`.
   Always use `{{TP}} ticket create` / `{{TP}} milestone create` for creating tickets, issues, or milestones — never

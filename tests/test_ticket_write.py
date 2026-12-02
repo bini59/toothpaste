@@ -78,7 +78,7 @@ class TicketWriteTest(unittest.TestCase):
         rule["modes"] = ["staging"]
         self.project("github")
         for args in (("--parent", "1", "--milestone", "1"), ("--tag", " "), ("--assignee", "nobody"),
-                     ("--unknown",), ("--parent", "")):
+                     ("--unknown",), ("--parent", ""), ("--depends-on", "")):
             self.assertEqual(self.create("ticket", *args, status=4)["code"], "invalid_argument")
         for source, cfg in (("asana", {"asana_gid": "77"}), ("notion", {}), ("github", {})):
             self.project(source, **cfg)
@@ -263,6 +263,89 @@ class TicketWriteTest(unittest.TestCase):
         self.project("none")
         p = subprocess.run([*args, "--milestone", "91"], capture_output=True, text=True, env=env)
         self.assertEqual((p.returncode, p.stdout, json.loads(p.stderr)["code"]), (4, "", "milestone_unsupported"))
+
+    def test_depends_on_github_asana_and_notion(self):
+        # 1. GitHub --depends-on
+        self.project("github")
+        issues = {10: {"id": 1010, "number": 10, "html_url": "url/10", "labels": [{"name": "tp"}]},
+                  11: {"id": 1011, "number": 11, "html_url": "url/11", "labels": [{"name": "tp"}]}}
+        blocked_calls = []
+
+        def gh_api(method, path, body=None):
+            if method == "GET":
+                num = int(path.rsplit("/", 1)[1])
+                if num not in issues:
+                    raise RuntimeError("(HTTP 404) not found")
+                return issues[num]
+            if path.endswith("/dependencies/blocked_by"):
+                blocked_calls.append((path, body))
+                return {}
+            self.assertEqual(path, "repos/example/app/issues")
+            return {"number": 12, "id": 1012, "html_url": "url/12", "labels": [{"name": "tp"}]}
+
+        self.gh.side_effect = gh_api
+        self.assertEqual(self.create("ticket", "--depends-on", "APP-99", status=4)["code"], "dep_not_found")
+        res = self.create("ticket", "--depends-on", "APP-10", "--depends-on", "gh:example/app#11")
+        self.assertEqual(res["key"], "APP-12")
+        self.assertEqual(blocked_calls, [
+            ("repos/example/app/issues/12/dependencies/blocked_by", {"issue_id": 1010}),
+            ("repos/example/app/issues/12/dependencies/blocked_by", {"issue_id": 1011}),
+        ])
+
+        # Post-create dependency failure reports created issue.
+        def gh_fail_dep(method, path, body=None):
+            if path.endswith("/dependencies/blocked_by"):
+                raise RuntimeError("HTTP 500")
+            return gh_api(method, path, body)
+
+        self.gh.side_effect = gh_fail_dep
+        err = self.create("ticket", "--depends-on", "APP-10", status=5)
+        self.assertEqual((err["code"], err["created"]["key"]), ("upstream_error", "APP-12"))
+
+        # 2. Asana --depends-on
+        self.project("asana", asana_gid="77")
+        asana_deps = []
+
+        def asana_api(method, path, params=None, body=None):
+            if method == "GET":
+                gid = path.rsplit("/", 1)[1]
+                if gid == "999":
+                    raise core.AsanaError("not found", 404)
+                return {"data": {"gid": gid}}
+            if path.endswith("/addDependencies"):
+                asana_deps.append((path, body))
+                return {"data": {}}
+            return {"data": {"gid": "200", "permalink_url": "https://example.test/200"}}
+
+        self.asana.side_effect = self.read_asana.side_effect = asana_api
+        self.assertEqual(self.create("ticket", "--depends-on", "AS-999", status=4)["code"], "dep_not_found")
+        res = self.create("ticket", "--depends-on", "AS-100", "--depends-on", "101")
+        self.assertEqual(res["gid"], "200")
+        self.assertEqual(asana_deps, [("/tasks/200/addDependencies", {"dependencies": ["100", "101"]})])
+
+        # 3. Notion --depends-on
+        db_id = "00000000-0000-0000-0000-000000000001"
+        dep_uuid = "00000000-0000-0000-0000-000000000101"
+        new_uuid = "00000000-0000-0000-0000-000000000102"
+        conn_id = "00000000-0000-0000-0000-000000000010:00000000-0000-0000-0000-000000000020"
+        self.project("notion", notion={"connection_id": conn_id, "data_source_id": db_id})
+        self.assertEqual(self.create("ticket", "--depends-on", "NT-" + dep_uuid.replace("-", ""), status=4)["code"],
+                         "invalid_argument")
+        self.project("notion", notion={"connection_id": conn_id, "data_source_id": db_id, "blocked_by_property": "dep-rel"})
+        client = self.notion.return_value
+        client.properties.return_value = [
+            {"id": "title-id", "name": "제목", "type": "title", "options": []},
+            {"id": "dep-rel", "name": "선행 작업", "type": "relation", "data_source_id": db_id, "options": []},
+        ]
+        client.page.return_value = {"id": dep_uuid, "properties": {}}
+        client.write.return_value = {"id": new_uuid, "url": f"https://www.notion.so/{new_uuid.replace('-', '')}",
+                                     "last_edited_time": "2026-10-01T00:00:00Z", "properties": {}}
+        res = self.create("ticket", "--depends-on", "NT-" + dep_uuid.replace("-", ""))
+        self.assertEqual(res["gid"], "notion:" + new_uuid)
+        post_body = client.write.call_args.args[2]
+        self.assertEqual(post_body["properties"]["dep-rel"], {"relation": [{"id": dep_uuid}]})
+        client.page.side_effect = notion.PageNotFound("missing")
+        self.assertEqual(self.create("ticket", "--depends-on", "notion:" + dep_uuid, status=4)["code"], "dep_not_found")
 
     def test_milestone_list_asana(self):
         self.project("asana", asana_gid="77")

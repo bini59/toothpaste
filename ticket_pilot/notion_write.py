@@ -19,6 +19,10 @@ class InvalidFields(notion.NotionError):
     """The requested values cannot be written to the configured columns."""
 
 
+class DepNotFound(notion.PageNotFound):
+    """A referenced dependency page is absent from the selected data source."""
+
+
 class MilestoneUnsupported(notion.NotionError):
     """The configured import and dispatch values cannot be written to a milestone task."""
 
@@ -139,13 +143,14 @@ class ProjectPages:
             props[self.column("date")["id"]] = {"date": value}
         return props
 
-    def find_parent(self, ref, *, milestone=False):
+    def find_parent(self, ref, *, milestone=False, label="부모 작업"):
         target_source = self.cfg["milestone_data_source_id"] if milestone else self.source
         page_id = parse_page_id(ref)
         if not page_id:
             query = (ref or "").strip()
+            kind = "마일스톤" if milestone else label
             if not query:
-                raise notion.PageNotFound("부모 작업의 제목이나 티켓 키를 입력하세요")
+                raise notion.PageNotFound(f"{kind}의 제목이나 티켓 키를 입력하세요")
             target = self if target_source == self.source else ProjectPages(self.con, self.cfg, source=target_source, client=self.client)
             title_filter = {"property": target.column("title")["name"], "title": {"contains": query}}
             if milestone and target_source == self.source:
@@ -155,12 +160,10 @@ class ProjectPages:
             rows = self.client.rows(target_source, query_filter=query_filter)
             candidates = [r for r in rows if r["name"] == query] or rows
             if not candidates:
-                label = "마일스톤 DB" if milestone and target_source != self.source else "작업 DB"
-                kind = "마일스톤" if milestone else "부모 작업"
-                raise notion.PageNotFound(f"{label}에서 {kind}을 찾을 수 없어요: {ref}")
+                db_label = "마일스톤 DB" if milestone and target_source != self.source else "작업 DB"
+                raise notion.PageNotFound(f"{db_label}에서 {kind}을 찾을 수 없어요: {ref}")
             if len(candidates) > 1:
                 choices = ", ".join(f"{r['name']} ({notion_tickets.ticket_key(r['id'])})" for r in candidates[:10])
-                kind = "마일스톤" if milestone else "부모 작업"
                 raise notion.PageNotFound(f"{kind} 후보가 여러 개예요. 티켓 키를 지정하세요: {choices}")
             page_id = candidates[0]["id"]
         try:
@@ -184,6 +187,21 @@ class ProjectPages:
             if not col:
                 raise InvalidFields("프로젝트 설정에서 상위 항목 관계 열을 먼저 골라 주세요")
             props[col["id"]] = {"relation": [{"id": self.find_parent(milestone or args.parent, milestone=bool(milestone))}]}
+        if deps := getattr(args, "depends_on", None):
+            col = notion_membership.relation_column(self.schema, self.cfg, "blocked_by")
+            if not col:
+                raise InvalidFields("프로젝트 설정에서 선행 작업 관계 열을 먼저 골라 주세요")
+            if col["id"] in props:
+                raise InvalidFields("선행 작업 관계 열은 다른 관계 열과 따로 골라 주세요")
+            dep_ids = []
+            for ref in dict.fromkeys(deps):
+                try:
+                    dep_id = self.find_parent(ref, label="선행 작업")
+                except notion.PageNotFound as e:
+                    raise DepNotFound(str(e)) from e
+                if dep_id not in dep_ids:
+                    dep_ids.append(dep_id)
+            props[col["id"]] = {"relation": [{"id": dep_id} for dep_id in dep_ids]}
         task_db = self.source == self.cfg["data_source_id"]
         if task_db and (col := notion_membership.relation_column(self.schema, self.cfg, "project")):
             row = self.cfg["project_page_id"]
@@ -455,6 +473,7 @@ def register(parsers):
             p.add_argument("--due", help="YYYY-MM-DD 또는 none")
         if op == "create":
             p.add_argument("--parent", help="같은 작업 DB에 있는 부모 티켓 키 (NT-…) 또는 제목")
+            p.add_argument("--depends-on", action="append", help="선행 작업 티켓 키 (NT-…) 또는 제목 (반복 가능)")
             p.add_argument("--tag", action="append", help="태그 이름 (반복 가능)")
             p.add_argument("--status", help="상태 선택지 이름 또는 ID")
         elif op == "status":
