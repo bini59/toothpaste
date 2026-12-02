@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bell, Bot, CheckCheck, CircleHelp, MessageSquare, Milestone, Rocket } from "lucide-react";
 import { Button } from "../ui";
 import { getJson, postJson } from "../api";
 import { projectHref } from "../app/navigation";
+import { invalidateNotificationQueries, queryErrorMessage, queryKeys } from "../app/query";
 import { ago } from "../lib";
 import type { InboxItem, InboxNotification } from "../types";
 import { UnreadBadge } from "./chat/ConversationList";
@@ -19,22 +21,25 @@ type Row = { at: string; chat?: InboxItem; alert?: InboxNotification };
  * first. Opening a conversation marks it read there (useChatThread), clicking an alert marks it read here;
  * 모두 읽음 marks only what is listed here. */
 export function Inbox({ onChanged }: { onChanged: () => void }) {
-  const [items, setItems] = useState<InboxItem[] | null>(null);
-  const [alerts, setAlerts] = useState<InboxNotification[]>([]);
-  const [error, setError] = useState("");
+  const queryClient = useQueryClient();
+  const [actionError, setActionError] = useState("");
   const [busy, setBusy] = useState(false);
   // Browser notification permission (TP-134). The app checks for new alerts across all screens.
   const [perm, setPerm] = useState(() => (typeof Notification === "undefined" ? undefined : Notification.permission));
-  const load = useCallback(() => getJson<{ items: InboxItem[]; notifications: InboxNotification[] }>("/api/chat/inbox")
-    .then((r) => { setItems(r.items); setAlerts(r.notifications); setError(""); }).catch((e) => setError(String(e))), []);
-  useEffect(() => {
-    load();
-    const iv = setInterval(load, 15000);
-    return () => clearInterval(iv);
-  }, [load]);
+  const query = useQuery<{ items: InboxItem[]; notifications: InboxNotification[] }>({
+    queryKey: queryKeys.inbox(),
+    queryFn: ({ signal }) => getJson<{ items: InboxItem[]; notifications: InboxNotification[] }>("/api/chat/inbox", signal),
+    refetchInterval: 15_000,
+  });
+  const items = query.data?.items ?? null;
+  const alerts = query.data?.notifications ?? [];
+  const error = actionError || (query.error ? queryErrorMessage(query.error) : "");
   const rows: Row[] = [...(items ?? []).map((c) => ({ at: c.at, chat: c })), ...alerts.map((a) => ({ at: a.ts, alert: a }))]
     .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
-  const refresh = async () => { await load(); onChanged(); };
+  const refresh = async () => {
+    await invalidateNotificationQueries(queryClient);
+    onChanged();
+  };
   const readAll = async () => {
     if (!rows.length) return;
     setBusy(true);
@@ -43,16 +48,16 @@ export function Inbox({ onChanged }: { onChanged: () => void }) {
         items: (items ?? []).map((i) => ({ id: i.id, upto: i.last_id })),
         notifications_upto: alerts.length ? Math.max(...alerts.map((a) => a.id)) : null,
       });
-      setError("");
+      setActionError("");
     } catch (e) {
-      setError((e as Error).message);
+      setActionError((e as Error).message);
     } finally {
       setBusy(false);
       await refresh();
     }
   };
   // the link navigates on its own (a PR in a new tab, a dashboard page here); the read mark goes along
-  const readAlert = (id: number) => postJson("/api/notifications/read", { id }).catch(() => {}).finally(refresh);
+  const readAlert = (id: number) => postJson("/api/notifications/read", { id }).catch(() => {}).finally(() => { void refresh(); });
   return (
     <div className="mx-auto max-w-3xl">
       <div className="mb-3 flex items-center gap-2">

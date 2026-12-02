@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Badge, Button, Card, Input } from "../ui";
 import { getJson, postJson } from "../api";
+import { invalidateConfigQueries, queryErrorMessage, queryKeys } from "../app/query";
 import { ConfirmButton } from "../components/ConfirmButton";
 import { ago } from "../lib";
 import type { GitHubDevice, LanMe, LanStatus, TunnelStatus } from "../types";
@@ -105,32 +107,44 @@ export async function logout() {
 /** 설정 → 고급 "로컬망 공유": on/off and org only from this Mac (127.0.0.1), the address, the logged-in sessions.
  * Docker mode: no sharing (every visit logs in anyway), only the sessions; admins force logouts. */
 export function LanShare({ onSaved }: { onSaved: () => void }) {
-  const [st, setSt] = useState<LanStatus | null>(null);
-  const [org, setOrg] = useState("");
+  const queryClient = useQueryClient();
+  const query = useQuery<LanStatus>({
+    queryKey: queryKeys.lanStatus(),
+    queryFn: ({ signal }) => getJson<LanStatus>("/api/lan/status", signal),
+  });
+  const st = query.data ?? null;
+  const [org, setOrg] = useState(st?.org ?? "");
+  const prevOrg = useRef<string | null>(st ? st.org : null);
+  useEffect(() => {
+    if (!st) return;
+    const before = prevOrg.current;
+    prevOrg.current = st.org;
+    setOrg((current) => (before === null || current === before ? st.org : current));
+  }, [st]);
   const [msg, setMsg] = useState("");
-  const [err, setErr] = useState("");
-  const load = useCallback(() => {
-    getJson<LanStatus>("/api/lan/status").then((x) => { setSt(x); setOrg(x.org); }, (e: Error) => setErr(e.message));
-  }, []);
-  useEffect(load, [load]);
+  const [actionErr, setActionErr] = useState("");
+  const err = actionErr || (query.error ? queryErrorMessage(query.error) : "");
   const save = async (enabled: boolean) => {
-    setErr("");
+    setActionErr("");
     setMsg("");
     try {
       const r = await postJson<{ restart: boolean; note?: string }>("/api/lan/share", { enabled, org });
       setMsg(r.note || (r.restart ? "대시보드를 다시 시작하는 중이에요. 잠시 뒤 새로고침하세요." : "저장했어요."));
-      load();
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.lanStatus() }),
+        invalidateConfigQueries(queryClient, { state: true }),
+      ]);
       onSaved();
     } catch (e) {
-      setErr((e as Error).message);
+      setActionErr((e as Error).message);
     }
   };
   const kick = async (id: number) => {
     try {
       await postJson("/api/lan/sessions/delete", { id });
-      load();
+      await queryClient.invalidateQueries({ queryKey: queryKeys.lanStatus() });
     } catch (e) {
-      setErr((e as Error).message);
+      setActionErr((e as Error).message);
     }
   };
   if (!st) return err ? <p role="alert" className="text-sm text-danger-700">{err}</p> : <p className="text-sm text-text-muted">불러오는 중…</p>;

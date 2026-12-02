@@ -1,4 +1,4 @@
-import type { AgentModelsState, AutomationsResponse, ConfigChange, ConfigState, DevCheck, DevConflict, DevServer, HistoryRow, RepoInfo, State, SystemJobLog, SystemJobsResponse } from "./types";
+import type { AgentAccounts, AgentModelsState, AutomationsResponse, ConfigChange, ConfigState, DevCheck, DevConflict, DevServer, HistoryRow, RepoInfo, State, SystemJobLog, SystemJobsResponse } from "./types";
 
 export async function fetchState(signal?: AbortSignal): Promise<State> {
   const r = await fetch("/api/state", { signal });
@@ -51,10 +51,13 @@ export class ConfigError extends Error {
     super(message);
   }
 }
-export async function fetchConfig(): Promise<ConfigState> {
-  const r = await fetch("/api/config");
+export async function fetchConfig(signal?: AbortSignal): Promise<ConfigState> {
+  const r = await fetch("/api/config", { signal });
   if (!r.ok) throw new Error(`config ${r.status}`);
   return r.json();
+}
+export async function fetchAgentAccounts(refresh = false, signal?: AbortSignal): Promise<AgentAccounts> {
+  return getJson<AgentAccounts>(`/api/agents/accounts${refresh ? "?refresh=1" : ""}`, signal);
 }
 export async function fetchAgentModels(refresh = false, signal?: AbortSignal): Promise<AgentModelsState> {
   return getJson<AgentModelsState>(`/api/config/agent-models${refresh ? "?refresh=1" : ""}`, signal);

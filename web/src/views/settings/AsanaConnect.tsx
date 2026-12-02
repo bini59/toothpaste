@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Badge, Button, Input, cn } from "../../ui";
 import { getJson, post, postConfig } from "../../api";
+import { invalidateConfigQueries } from "../../app/query";
 import { ConfirmButton } from "../../components/ConfirmButton";
 import { Select } from "../../components/Select";
 import type { AsanaStatus } from "../../types";
@@ -8,6 +10,7 @@ import { Block, Section, inputCls, selectCls } from "./Form";
 
 /** Asana 연결 (TP-115): the pasted PAT is checked against Asana, then kept in the keychain (never sent back) */
 export function AsanaConnect({ onStatus }: { onStatus?: (ready: boolean) => void }) {
+  const queryClient = useQueryClient();
   const [st, setSt] = useState<AsanaStatus | null>(null);
   const [err, setErr] = useState("");
   const [tok, setTok] = useState("");
@@ -25,6 +28,7 @@ export function AsanaConnect({ onStatus }: { onStatus?: (ready: boolean) => void
       setErr("");
       setTok("");
       setReplacing(false);
+      void invalidateConfigQueries(queryClient, { state: true });
       load();
     } catch (e) {
       setErr((e as Error).message);
