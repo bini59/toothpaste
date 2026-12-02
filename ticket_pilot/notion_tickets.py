@@ -13,7 +13,7 @@ from .notion_membership import MILESTONE_KIND_FIELDS
 FILTER_TYPES = {"people": ("people",), "tag": ("select", "multi_select"), "status": ("status", "select")}
 FIELDS = {"connection_id", "data_source_id", "assignee", "people_property", "tag_property", "tag_option",
           "status_property", "status_option", "date_property", "milestone_data_source_id",
-          "milestone_property"} | notion_membership.FIELDS
+          "milestone_property", "blocked_by_property"} | notion_membership.FIELDS
 # Stages of an actual Notion run. Filter membership and the pre-dispatch queue are read-only.
 WRITE_STAGES = {"dispatched", "in_progress", "blocked", "agent_done", "pr_open", "rework", "conflict",
                 "reviewed", "approving", "staged", "merged", "deploying", "closed", "done"}
@@ -45,20 +45,43 @@ def validate(cfg, *, con=None, previous=None):
             raise notion.NotionError("선택한 값에 해당하는 열을 골라 주세요")
     notion_membership.validate(cfg)
     source = cfg.get("milestone_data_source_id")
-    if source == cfg["data_source_id"]:
+    same_db = source == cfg["data_source_id"]
+    if same_db:
         if not all(cfg.get(k, "").strip() for k in MILESTONE_KIND_FIELDS):
             raise notion.NotionError("작업 DB를 쓰려면 마일스톤 판별 열과 마일스톤 태그를 함께 골라 주세요")
+        if (con is not None and cfg.get("parent_property") and cfg.get("milestone_property")
+                and cfg["parent_property"] != cfg["milestone_property"]):
+            raise notion.NotionError("같은 작업 DB에서는 마일스톤 관계 열 대신 상위 항목 관계 열을 사용하세요")
     elif any(k in cfg for k in MILESTONE_KIND_FIELDS):
         raise notion.NotionError("마일스톤 판별 열과 태그는 작업 DB를 마일스톤 DB로 쓸 때만 설정할 수 있어요")
+    schema = None
     if source or cfg.get("milestone_property"):
-        if not notion.valid_id(source) or not cfg.get("milestone_property", "").strip():
+        if not notion.valid_id(source):
             raise notion.NotionError("마일스톤 DB와 작업 DB의 마일스톤 관계 열을 함께 골라 주세요")
-        binding = ("connection_id", "data_source_id", "milestone_data_source_id", "milestone_property", *MILESTONE_KIND_FIELDS)
+        rel = notion_membership.milestone_property(cfg)
+        if same_db:
+            if not (rel or "").strip():
+                raise notion.NotionError("작업 DB를 마일스톤 DB로 쓰려면 상위 항목 관계 열을 함께 골라 주세요")
+        elif not cfg.get("milestone_property", "").strip():
+            raise notion.NotionError("마일스톤 DB와 작업 DB의 마일스톤 관계 열을 함께 골라 주세요")
+        binding = ("connection_id", "data_source_id", "milestone_data_source_id", "milestone_property",
+                   "parent_property", *MILESTONE_KIND_FIELDS)
         if con is not None and any(cfg.get(k) != (previous or {}).get(k) for k in binding):
             client = notion.Client(con, cfg["connection_id"])
             schema = {col["id"]: col for col in client.properties(cfg["data_source_id"])}
             notion_membership.relation_column(schema, cfg, "milestone")
             milestone_tag_filters(schema, milestone_kinds([cfg]))
+    if blocked_by := cfg.get("blocked_by_property"):
+        if not blocked_by.strip():
+            raise notion.NotionError("선행 작업 관계 열을 확인하세요")
+        if blocked_by in (cfg.get("parent_property"), cfg.get("project_property"), cfg.get("milestone_property")):
+            raise notion.NotionError("선행 작업 관계 열은 상위 항목, 프로젝트, 마일스톤 관계 열과 따로 골라 주세요")
+        binding = ("connection_id", "data_source_id", "blocked_by_property")
+        if con is not None and any(cfg.get(k) != (previous or {}).get(k) for k in binding):
+            if schema is None:
+                client = notion.Client(con, cfg["connection_id"])
+                schema = {col["id"]: col for col in client.properties(cfg["data_source_id"])}
+            notion_membership.relation_column(schema, cfg, "blocked_by")
     stages = cfg.get("stage_statuses", {})
     if (not isinstance(stages, dict) or stages.keys() - WRITE_STAGES
             or any(not isinstance(v, str) or not v for v in stages.values())
@@ -231,15 +254,52 @@ def _milestone_parent(client, page, column, source, cache):
         return cache[page_id]
 
 
+def _blocked_by_deps(client, page, col, cfg, schema, cache):
+    prop = page["properties"].get(col["name"], {})
+    if prop.get("type") != "relation" or not isinstance(prop.get("relation"), list):
+        raise notion.NotionError("작업의 선행 작업 관계 열을 읽을 수 없어요")
+    done_option = cfg.get("stage_statuses", {}).get("done")
+    status_col = column(schema, cfg, "status") if done_option else None
+    deps = []
+    for dep_id in dict.fromkeys(client.relation_ids(page, col)):
+        if dep_id == page["id"]:
+            continue
+        if not notion.valid_id(dep_id):
+            raise notion.NotionError("연결된 선행 작업 페이지 ID를 확인할 수 없어요")
+        if dep_id not in cache:
+            try:
+                dep_page = client.read(f"/pages/{dep_id}")
+            except notion.APIError as e:
+                if e.status == 404:
+                    deps.append({"gid": f"notion:{dep_id}", "name": ticket_key(dep_id), "completed": False})
+                    continue
+                raise
+            if dep_page.get("id") != dep_id or not isinstance(dep_page.get("properties"), dict):
+                raise notion.NotionError("선행 작업 페이지의 속성을 확인할 수 없어요")
+            cache[dep_id] = dep_page
+        dep_page = cache[dep_id]
+        completed = not notion.active_page(dep_page)
+        if not completed and status_col:
+            status_prop = dep_page["properties"].get(status_col["name"], {})
+            status_val = status_prop.get(status_col["type"]) if status_prop.get("type") == status_col["type"] else None
+            if isinstance(status_val, dict) and status_val.get("id") == done_option:
+                completed = True
+        deps.append({"gid": f"notion:{dep_id}", "name": notion.page_title(dep_page) or "제목 없음", "completed": completed})
+    return deps
+
+
 def matches(con, project, work_tag, rules, *, track_runs=False):
     cfg = project["notion"]
     validate(cfg)
     client = notion.Client(con, cfg["connection_id"])
     pages, schema = _query(client, cfg)
+    pages = list(pages)
     milestone_col = notion_membership.relation_column(schema, cfg, "milestone")
+    blocked_by_col = notion_membership.relation_column(schema, cfg, "blocked_by")
     tag_filters = milestone_tag_filters(schema, milestone_kinds(rules.values()))
     tagged_milestone = tag_filters.get((cfg.get("milestone_kind_property"), cfg.get("milestone_kind_option")))
     parent_cache = {}
+    dep_cache = {p["id"]: p for p in pages if notion.valid_id(p.get("id"))}
     membership = notion_membership.Membership(client, cfg["data_source_id"], schema, rules, project["id"])
     if cfg.get("project_page_id"):
         client.page(cfg["project_page_id"], cfg["project_data_source_id"])
@@ -263,7 +323,12 @@ def matches(con, project, work_tag, rules, *, track_runs=False):
                     if own_tag or is_milestone(parent):
                         listing.milestones.add(f"notion:{parent['id']}")
                     if not own_tag:
-                        raise notion.NotionError("연결된 행에 이 프로젝트의 마일스톤 태그가 없어요. 해당 태그가 붙은 행을 연결하세요")
+                        # Unified same-DB parent_property also holds normal (--parent) subtasks; only a peer's
+                        # milestone tag or a dedicated legacy milestone_property is a milestone link error.
+                        if milestone_col["id"] == cfg.get("parent_property") and not is_milestone(parent):
+                            parent = None
+                        else:
+                            raise notion.NotionError("연결된 행에 이 프로젝트의 마일스톤 태그가 없어요. 해당 태그가 붙은 행을 연결하세요")
         except notion.NotionError as e:
             parent, error = None, str(e)
         listing.parents[gid] = _parent_fields(parent, error)
@@ -288,12 +353,15 @@ def matches(con, project, work_tag, rules, *, track_runs=False):
         elif project["id"] not in owners:
             continue
         read_parent(gid, page)
+        deps = _blocked_by_deps(client, page, blocked_by_col, cfg, schema, dep_cache) if blocked_by_col else []
+        open_deps = sum(1 for d in deps if not d["completed"])
         dependencies = [f"notion:{i}" for i in ancestors]
         if tagged_milestone and (parent := listing.parents[gid]["parent_gid"]) and parent not in dependencies:
             dependencies.append(parent)  # editing the parent's tag can invalidate this task's dispatch
         listing.rows[gid] = {**_page_fields(page, cfg, schema, work_tag), "gid": gid, "key": ticket_key(page_id),
                              "project_gid": f"notion:{project['id']}", "project_name": project["name"],
-                             "ancestors": dependencies, "owners": owners}
+                             "ancestors": dependencies, "owners": owners,
+                             "deps_json": json.dumps(deps, ensure_ascii=False), "open_deps": open_deps}
     if track_runs:
         # A stage write may exclude a running page from the import query. Its owner still needs current routing.
         running = con.execute("""SELECT t.gid FROM tickets t WHERE project_gid=? AND completed=0
@@ -308,6 +376,8 @@ def matches(con, project, work_tag, rules, *, track_runs=False):
 
 def _version(project, work_tag, rules):
     cfg = {k: v for k, v in project["notion"].items() if k != "stage_statuses"}
+    if cfg.get("blocked_by_property"):
+        cfg["blocked_by_done_status"] = (project["notion"].get("stage_statuses") or {}).get("done")
     inputs = [cfg, work_tag]
     if peers := {k: v for k, v in rules.items() if k != project["id"]}:
         inputs.append(peers)
@@ -530,12 +600,13 @@ def sync(con, generation, listings, ts, new_tagged):
             if row["has_tag"] and gid not in run_owners and not already_tagged:
                 new_tagged.append(row["key"])
             con.execute("""INSERT INTO tickets(gid,key,name,url,project_gid,project_name,notes,section,tags,has_tag,
-                                               asana_modified_at,assigned,deps_json,first_seen,last_seen,repo_override,due_on)
+                                               asana_modified_at,assigned,deps_json,open_deps,first_seen,last_seen,repo_override,due_on)
                            VALUES(:gid,:key,:name,:url,:project_gid,:project_name,:notes,:section,:tags,:has_tag,
-                                  :asana_modified_at,1,'[]',:ts,:ts,:repo_override,:due_on)
+                                  :asana_modified_at,1,:deps_json,:open_deps,:ts,:ts,:repo_override,:due_on)
                            ON CONFLICT(gid) DO UPDATE SET name=excluded.name,url=excluded.url,project_gid=excluded.project_gid,
                              project_name=excluded.project_name,notes=excluded.notes,section=excluded.section,tags=excluded.tags,
                              has_tag=excluded.has_tag,asana_modified_at=excluded.asana_modified_at,assigned=1,
+                             deps_json=excluded.deps_json,open_deps=excluded.open_deps,
                              last_seen=excluded.last_seen,repo_override=excluded.repo_override,due_on=excluded.due_on""",
                         {**row, "repo_override": _repo_override(old, row["project_gid"], doc["project_map"]["repos"]),
                          "project_name": p["name"], "ts": ts})

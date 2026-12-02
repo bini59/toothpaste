@@ -26,7 +26,7 @@ import re
 from .core import db, default_repo, event, feature_base, meta_get, meta_set, now, project_map, repo_rules, run, settings
 from . import notifications as N
 from . import runner as R
-from . import notion_stages, notion_tickets
+from . import notion_membership, notion_stages, notion_tickets
 
 PREFIX = "milestone/"
 # subtask stages that no longer hold the milestone back
@@ -109,7 +109,8 @@ def supported(project: dict, *, for_subtasks: bool = False) -> tuple[bool, str]:
             return False, "GitHub 마일스톤 라벨을 작업 라벨 tp와 다르게 설정하세요"
     elif source == "notion":
         cfg = project.get("notion") or {}
-        if not all(cfg.get(k) for k in ("connection_id", "data_source_id", "milestone_data_source_id", "milestone_property")):
+        if not (cfg.get("connection_id") and cfg.get("data_source_id")
+                and cfg.get("milestone_data_source_id") and notion_membership.milestone_property(cfg)):
             return False, "프로젝트에 Notion 마일스톤 DB와 관계 열을 설정하세요"
         if for_subtasks and not cfg.get("tag_property"):
             return False, "Notion 하위 티켓에 작업 태그를 넣을 태그 열을 설정하세요"

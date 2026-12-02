@@ -101,6 +101,58 @@ class SyncIssuesTest(unittest.TestCase):
         ref = milestone.branch("gh:my-org/app..v2#12")
         self.assertEqual(subprocess.run(["git", "check-ref-format", "refs/heads/" + ref]).returncode, 0)
 
+    def test_blocked_by_sync_waiting_dep_and_milestone_unblock(self):
+        import json
+        from ticket_pilot import pipeline
+
+        rules = {"tp": {"modes": ["staging"], "staging": {"branch": "staging"}, "pr_into_staging": True,
+                        "prod": {"branch": "main"}}}
+        core.write_config(self.con, {"settings": {"deploy": {"repos": rules}}, "project_map": {}})
+        with mock.patch.object(core, "_config_con", lambda: self.con):
+            self.addCleanup(core.config_cache_clear)
+            parent = {**issue(10, "tp-milestone"), "repository": {"nameWithOwner": "O/tp"}}
+            dep = {**issue(1, "tp"), "parent": parent}
+            blocked = {**issue(2, "tp"), "parent": parent,
+                       "blockedBy": [{"number": 1, "title": "i1", "state": "OPEN", "repository": {"nameWithOwner": "O/tp"}},
+                                     {"number": 9, "title": "done9", "state": "CLOSED", "repository": {"nameWithOwner": "O/old"}}]}
+            self.open["o/tp"] = [parent, dep, blocked]
+            self.sync()
+            row = self.con.execute("SELECT deps_json, open_deps FROM tickets WHERE gid='gh:o/tp#2'").fetchone()
+            self.assertEqual(row["open_deps"], 1)
+            self.assertEqual(json.loads(row["deps_json"]), [
+                {"gid": "gh:o/tp#1", "name": "i1", "completed": False},
+                {"gid": "gh:o/old#9", "name": "done9", "completed": True},
+            ])
+            t2 = self.con.execute("SELECT * FROM tickets WHERE gid='gh:o/tp#2'").fetchone()
+            self.assertEqual(pipeline.compute_stage(self.con, t2), "waiting_dep")
+
+            # Merging the dependency PR into the shared milestone branch unblocks the waiting subtask.
+            ms_branch = milestone.branch("gh:o/tp#10")
+            rid = self.con.execute("INSERT INTO runs(ticket_gid,repo,state) VALUES ('gh:o/tp#1','tp','finished')").lastrowid
+            self.con.execute("INSERT INTO prs(url,run_id,ticket_gid,repo,number,state,base) VALUES ('u1',?,'gh:o/tp#1','tp',1,'MERGED',?)",
+                             (rid, ms_branch))
+            self.assertEqual(pipeline.compute_stage(self.con, t2), "queued")
+
+            # Closing or unlinking the blocker clears open_deps.
+            blocked["blockedBy"] = []
+            self.sync()
+            row = self.con.execute("SELECT deps_json, open_deps FROM tickets WHERE gid='gh:o/tp#2'").fetchone()
+            self.assertEqual((json.loads(row["deps_json"]), row["open_deps"]), ([], 0))
+
+    def test_open_issues_parses_blocked_by_nodes(self):
+        import json
+        payload = json.dumps({
+            "number": 5, "title": "t5", "body": "", "url": "u5", "updatedAt": "now",
+            "labels": {"nodes": [{"name": "tp"}]},
+            "parent": None,
+            "blockedBy": {"nodes": [{"number": 4, "title": "t4", "state": "OPEN", "repository": {"nameWithOwner": "o/tp"}}]},
+        })
+        fake = mock.Mock(stdout=payload + "\n")
+        self.doCleanups()
+        with mock.patch.object(S, "run", return_value=fake):
+            issues = S._open_issues("o/tp")
+        self.assertEqual(issues[0]["blockedBy"], [{"number": 4, "title": "t4", "state": "OPEN", "repository": {"nameWithOwner": "o/tp"}}])
+
 
 if __name__ == "__main__":
     unittest.main()

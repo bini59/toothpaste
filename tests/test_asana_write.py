@@ -5,7 +5,7 @@ import sqlite3
 import unittest
 from unittest import mock
 
-from ticket_pilot import asana_write as AW, core
+from ticket_pilot import asana_write as AW, cli, core
 
 
 class AsanaWriteTest(unittest.TestCase):
@@ -96,6 +96,29 @@ class AsanaWriteTest(unittest.TestCase):
     def test_rules_on(self):
         self.assertIn("asana comment", AW.rules())
         self.assertIn("`orca`", AW.rules())
+
+    def test_cli_create_blocked_for_agents_while_edits_and_cli_work(self):
+        with self.assertRaises(SystemExit) as ctx:
+            cli.main(["asana", "create", "--project", "web", "--title", "Blocked"])
+        self.assertIn("tp ticket create", str(ctx.exception))
+        self.assertIn("tp milestone create", str(ctx.exception))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.events(), [])
+
+        cli.main(["asana", "comment", "PROJ-1", "agent note"])
+        cli.main(["asana", "update", "PROJ-1", "--title", "Updated"])
+        cli.main(["asana", "tag", "PROJ-1", "orca"])
+        self.assertEqual([c[:2] for c in self.calls], [
+            ("POST", "/tasks/111/stories"),
+            ("PUT", "/tasks/111"),
+            ("GET", "/workspaces/WS/typeahead"),
+            ("POST", "/tasks/111/addTag"),
+        ])
+
+        self.calls.clear()
+        with mock.patch.dict(os.environ, {"TP_AGENT": ""}):
+            cli.main(["asana", "create", "--project", "web", "--title", "Allowed CLI"])
+        self.assertEqual(self.calls, [("POST", "/tasks", {"name": "Allowed CLI", "projects": ["999"]})])
 
 
 if __name__ == "__main__":
