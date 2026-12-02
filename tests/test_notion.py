@@ -708,3 +708,61 @@ class NotionTest(NotionDashboard):
             value = {"name": "x", "source": "notion", "notion": cfg, "repos": []}
             self.assertEqual(self.call("/api/config", {"scope": "project.x", "value": value})[0], 400)
         self.assertEqual(self.con.execute("SELECT count(*) FROM config_projects").fetchone()[0], 0)
+
+    def test_blocked_by_property_sync_and_preview(self):
+        self.fixture.props["선행 작업"] = {"id": "dep-rel", "type": "relation", "relation": {"data_source_id": TEAM_DB}}
+        self.fixture.props["다른 DB 관계"] = {"id": "other-rel", "type": "relation", "relation": {"data_source_id": DOCS_DB}}
+        for p in self.fixture.pages[TEAM_DB]:
+            p["properties"]["선행 작업"] = {"type": "relation", "relation": []}
+        dep_open = uid(101)  # 계정 연결 (status: 할 일)
+        dep_done = uid(106)  # 완료된 선행 작업 (outside query filter, status: 완료)
+        dep_archived = uid(107)  # 아카이브된 선행 작업
+        done_page = {
+            "object": "page", "id": dep_done, "url": f"https://www.notion.so/{dep_done.replace('-', '')}",
+            "last_edited_time": "2026-10-01T00:00:00Z", "parent": {"data_source_id": TEAM_DB},
+            "properties": {
+                "제목": {"type": "title", "title": [{"plain_text": "완료된 선행"}]},
+                "개발 담당": {"type": "people", "people": []},
+                "라벨": {"type": "multi_select", "multi_select": []},
+                "상태": {"type": "status", "status": {"id": "done-id", "name": "완료"}},
+            },
+        }
+        archived_page = {
+            "object": "page", "id": dep_archived, "url": f"https://www.notion.so/{dep_archived.replace('-', '')}",
+            "last_edited_time": "2026-10-01T00:00:00Z", "parent": {"data_source_id": TEAM_DB}, "archived": True,
+            "properties": {
+                "제목": {"type": "title", "title": [{"plain_text": "보관된 선행"}]},
+                "개발 담당": {"type": "people", "people": []},
+                "라벨": {"type": "multi_select", "multi_select": []},
+                "상태": {"type": "status", "status": {"id": "todo-id", "name": "할 일"}},
+            },
+        }
+        self.fixture.pages[TEAM_DB].extend([done_page, archived_page])
+        # 팀 보드 (uid(104)) is blocked by open dep, done dep, and archived dep.
+        target = next(p for p in self.fixture.pages[TEAM_DB] if p["id"] == uid(104))
+        target["properties"]["선행 작업"] = {
+            "type": "relation", "relation": [{"id": dep_open}, {"id": dep_done}, {"id": dep_archived}],
+        }
+        # Validation rejects non-self relation and collisions.
+        for bad in ({**self.cfg, "blocked_by_property": "other-rel"},
+                    {**self.cfg, "parent_property": "dep-rel", "blocked_by_property": "dep-rel"}):
+            value = {"name": "x", "source": "notion", "notion": bad, "repos": []}
+            self.assertEqual(self.call("/api/config", {"scope": "project.x", "value": value})[0], 400)
+
+        cfg = {**self.cfg, "blocked_by_property": "dep-rel", "stage_statuses": {"done": "done-id"}}
+        preview = self.preview(cfg)
+        self.assertEqual({t["title"]: t["stage"] for t in preview}, {"계정 연결": "queued", "팀 보드": "waiting_dep"})
+        self.save(cfg)
+        pipeline.sync(log=lambda *_: None)
+        self.assertEqual(self.stages(), {"계정 연결": "queued", "팀 보드": "waiting_dep"})
+        row = self.con.execute("SELECT deps_json, open_deps FROM tickets WHERE gid=?", ("notion:" + uid(104),)).fetchone()
+        self.assertEqual(row["open_deps"], 1)
+        self.assertEqual(json.loads(row["deps_json"]), [
+            {"gid": "notion:" + dep_open, "name": "계정 연결", "completed": False},
+            {"gid": "notion:" + dep_done, "name": "완료된 선행", "completed": True},
+            {"gid": "notion:" + dep_archived, "name": "보관된 선행", "completed": True},
+        ])
+        # Once the open dependency reaches the configured done status, waiting_dep clears on next sync.
+        self.fixture.pages[TEAM_DB][0]["properties"]["상태"]["status"] = {"id": "done-id", "name": "완료"}
+        pipeline.sync(log=lambda *_: None)
+        self.assertEqual(self.stages()["팀 보드"], "queued")

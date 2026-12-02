@@ -36,6 +36,9 @@ export function notionError(value: NotionFilters) {
       return "단계별 상태를 쓰면 마일스톤 태그가 바뀌어요. 상태 열과 마일스톤 판별 열을 따로 골라 주세요";
     }
   }
+  if (value.blocked_by_property && [value.parent_property, value.project_property, value.milestone_property].includes(value.blocked_by_property)) {
+    return "선행 작업 관계 열은 상위 항목, 프로젝트, 마일스톤 관계 열과 따로 골라 주세요";
+  }
   return "";
 }
 
@@ -330,6 +333,14 @@ export function NotionSource({ projectId, value, repos, workTag, onChange }: {
               disabled={!schema?.data || !value.milestone_kind_property}
               onChange={(id) => onChange({ ...value, milestone_kind_option: id || undefined })} />
           </div>}
+        </OptionalSettings>
+        <OptionalSettings title="선행 작업">
+          <Picker label="선행 작업 관계 열" value={value.blocked_by_property ?? ""} placeholder="사용 안 함"
+            choices={relationsTo(value.data_source_id).filter((p) => p.id !== value.parent_property
+              && p.id !== value.project_property && p.id !== value.milestone_property)}
+            disabled={!schema?.data}
+            onChange={(id) => onChange({ ...value, blocked_by_property: id || undefined })} />
+          <p className="text-xs text-text-muted">작업 DB 자신을 가리키는 관계 열을 고르면 연결된 선행 작업이 끝날 때까지 투입을 보류해요. 완료 여부는 운영 배포 확인 상태와 아카이브 여부로 판단해요.</p>
         </OptionalSettings>
         <OptionalSettings title="마감일">
           <Picker label="마감일 열" value={value.date_property || ""} placeholder="날짜 열이 하나면 자동 선택"

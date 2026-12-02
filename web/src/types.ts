@@ -488,6 +488,7 @@ export interface NotionFilters {
   connection_id: string;
   data_source_id: string;
   parent_property?: string;
+  blocked_by_property?: string;
   milestone_data_source_id?: string;
   milestone_property?: string;
   milestone_kind_property?: string;
