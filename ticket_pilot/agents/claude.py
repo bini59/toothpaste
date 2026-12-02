@@ -29,18 +29,19 @@ class ClaudeReader:
             return None
         return candidates.pop() if len(candidates) == 1 else None
 
-    def read(self, path, start, end, *, on_call=None, on_tool=None, on_text=None, subagents=False):
+    def read(self, path, start, end, *, on_call=None, on_tool=None, on_text=None,
+             on_subagent_call=None, on_subagent_tool=None, subagents=False):
         """Sum each API message once, optionally including retained subagent transcripts."""
         projects = path.parent.parent
         calls = {}
         tooled = False
         try:
-            paths = [path]
+            paths = [(path, False)]
             if subagents:
-                paths.extend(sorted(path.with_suffix("").glob("subagents/**/agent-*.jsonl")))
+                paths.extend((sub, True) for sub in sorted(path.with_suffix("").glob("subagents/**/agent-*.jsonl")))
         except OSError:
             return None
-        for source in paths:
+        for source, from_subagent in paths:
             try:
                 if on_text and (source.is_symlink() or source.resolve().parent.parent != projects.resolve()
                                 or not source.is_file()):
@@ -56,32 +57,39 @@ class ClaudeReader:
                             continue
                         if ts < start or (end is not None and ts > end):
                             continue
+                        is_sub = from_subagent or bool(row.get("isSidechain"))
                         message = _object(row.get("message"))
                         counts = _counts(_object(message.get("usage")))
                         ident = message.get("id") or row.get("requestId") or row.get("uuid")
                         if isinstance(ident, str) and any(counts):
                             # Streaming blocks and forked history can repeat an API message.
-                            first, previous = calls.get(ident, (ts, counts))
-                            calls[ident] = (min(first, ts), tuple(map(max, zip(previous, counts))))
+                            first, previous, prev_sub = calls.get(ident, (ts, counts, is_sub))
+                            calls[ident] = (min(first, ts), tuple(map(max, zip(previous, counts))), prev_sub and is_sub)
                         content = message.get("content")
                         if on_text and isinstance(content, list):
                             text = "\n".join(block["text"] for block in content if isinstance(block, dict)
                                              and block.get("type") == "text" and isinstance(block.get("text"), str))
                             if text:
                                 on_text(ts, text)
-                        if on_tool and isinstance(content, list):
+                        if (on_tool or (is_sub and on_subagent_tool)) and isinstance(content, list):
                             for block in content:
                                 if isinstance(block, dict) and block.get("type") in ("tool_use", "server_tool_use",
                                                                                      "mcp_tool_use"):
                                     tooled = tooled or isinstance(block.get("id"), str)
-                                    on_tool(block.get("id"), block.get("name"), block.get("input"))
+                                    if on_tool:
+                                        on_tool(block.get("id"), block.get("name"), block.get("input"))
+                                    if is_sub and on_subagent_tool:
+                                        on_subagent_tool(block.get("id"), block.get("name"), block.get("input"))
             except OSError:
                 continue
-        if on_call:
-            for ts, counts in calls.values():
-                on_call(ts, counts)
+        if on_call or on_subagent_call:
+            for ts, counts, is_sub in calls.values():
+                if on_call:
+                    on_call(ts, counts)
+                if is_sub and on_subagent_call:
+                    on_subagent_call(ts, counts)
         # A window with tool calls but no counted request is still readable (metrics count its tools).
-        return _total(counts for _, counts in calls.values()) if calls or tooled else None
+        return _total(counts for _, counts, _ in calls.values()) if calls or tooled else None
 
 
 READER = ClaudeReader()

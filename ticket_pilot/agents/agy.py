@@ -58,7 +58,8 @@ class AgyReader:
         except (OSError, ValueError):
             return None
 
-    def read(self, path, start, end, *, on_call=None, on_tool=None, on_text=None, subagents=False):
+    def read(self, path, start, end, *, on_call=None, on_tool=None, on_text=None,
+             on_subagent_call=None, on_subagent_tool=None, subagents=False):
         """Read PLANNER_RESPONSE calls/tools/text in [start, end], optionally recursing into subagents."""
         brain = path.parents[3] if len(path.parents) > 3 else None
         try:
@@ -69,7 +70,7 @@ class AgyReader:
         tooled = False
         visited: set[Path] = set()
 
-        def visit(source: Path) -> None:
+        def visit(source: Path, *, is_subagent: bool) -> None:
             nonlocal tooled
             try:
                 resolved = source.resolve()
@@ -94,6 +95,8 @@ class AgyReader:
                                 calls.append(counts)
                                 if on_call:
                                     on_call(at, counts)
+                                if is_subagent and on_subagent_call:
+                                    on_subagent_call(at, counts)
                             if on_text and isinstance(content := row.get("content"), str) and content.strip():
                                 on_text(at, content)
                             tool_calls = row.get("tool_calls")
@@ -102,15 +105,18 @@ class AgyReader:
                                 for idx, tool in enumerate(tool_calls):
                                     if isinstance(tool, dict):
                                         tooled = True
+                                        tool_id = f"{sid}:{step}:{idx}"
                                         if on_tool:
-                                            on_tool(f"{sid}:{step}:{idx}", tool.get("name"), tool.get("args"))
+                                            on_tool(tool_id, tool.get("name"), tool.get("args"))
+                                        if is_subagent and on_subagent_tool:
+                                            on_subagent_tool(tool_id, tool.get("name"), tool.get("args"))
                         elif subagents and kind == "GENERIC" and brain is not None:
                             if sub_sid := _subagent_id(row.get("content")):
-                                visit(brain / sub_sid / TRANSCRIPT_TAIL)
+                                visit(brain / sub_sid / TRANSCRIPT_TAIL, is_subagent=True)
             except OSError:
                 return
 
-        visit(path)
+        visit(path, is_subagent=False)
         return _total(calls) if calls or tooled else None
 
 
