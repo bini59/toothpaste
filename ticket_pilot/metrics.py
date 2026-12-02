@@ -19,7 +19,7 @@ INTERVENTIONS = ("ws_set_blocked", "reply", "unblock", "review_override", "check
 MERGE_TARGETS = ("milestone", "staging", "main", "other")
 TOKEN_STAGES = ("work", "review")  # 실행 = work runs (first work, rework, conflict, unblock); 검증 = AI review
 # Agent CLIs a metric can be split by (metric_agent_runs.tool). Each period also reports `<metric>_<tool>`.
-TOOLS = ("codex", "claude")
+TOOLS = ("codex", "claude", "agy")
 STATS = ("mean", "p50", "p75", "p99")
 
 

@@ -183,6 +183,15 @@ def usage(exe: str, method: str) -> dict:
     return {"error": "unavailable"}
 
 
+def _conversation_id(event: dict) -> str | None:
+    for obj in (event, event.get("result")):
+        if isinstance(obj, dict):
+            sid = obj.get("conversation_id")
+            if isinstance(sid, str) and CONVERSATION.fullmatch(sid):
+                return sid
+    return None
+
+
 def run_turn(log: str, cmd: list[str], *, saved_key: str | None = None) -> int:
     """Adapt one stdin prompt to agy's streaming protocol and publish its final response and conversation ID."""
     request = {"event": "user", "message": {"content": sys.stdin.read()}}
@@ -202,12 +211,18 @@ def run_turn(log: str, cmd: list[str], *, saved_key: str | None = None) -> int:
             except BrokenPipeError:
                 pass
         result = {}
+        saved_sid = None
         for line in proc.stdout:
             try:
                 event = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(event, dict) and event.get("event") == "result" and isinstance(event.get("result"), dict):
+            if not isinstance(event, dict):
+                continue
+            if saved_sid is None and (sid := _conversation_id(event)):
+                Path(f"{log}.conversation").write_text(sid)
+                saved_sid = sid
+            if event.get("event") == "result" and isinstance(event.get("result"), dict):
                 result = event["result"]
         code = proc.wait()
     if result.get("status") != "SUCCESS" or code:

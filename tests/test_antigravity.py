@@ -223,6 +223,48 @@ class TestAntigravity(unittest.TestCase):
                 self.assertEqual(chat.messages(cid)["messages"][-1]["text"], prompt)
                 self.assertEqual(con.execute("SELECT session FROM chat_conversations WHERE id=?", (cid,)).fetchone()[0], SID)
 
+    def test_run_turn_records_conversation_id_early_on_failure_and_abort(self):
+        # 1) Streaming event emits conversation_id, then process aborts non-zero without a result event.
+        abort_script = (
+            "import json, sys; sys.stdin.readline(); "
+            f"print(json.dumps({{'event': 'init', 'conversation_id': 'not-a-uuid'}}), flush=True); "
+            f"print(json.dumps({{'event': 'init', 'conversation_id': {SID!r}}}), flush=True); "
+            "sys.exit(2)"
+        )
+        log = self.work / "abort.log"
+        with mock.patch.object(sys, "stdin", io.StringIO("hello")), mock.patch.object(sys, "stderr", io.StringIO()):
+            code = AGY.run_turn(str(log), [sys.executable, "-c", abort_script])
+        self.assertEqual(code, 2)
+        self.assertEqual(Path(f"{log}.conversation").read_text(), SID)
+        self.assertFalse(Path(f"{log}.last").exists())
+
+        # 2) Result event has status=ERROR with conversation_id inside result.
+        error_script = (
+            "import json, sys; sys.stdin.readline(); "
+            f"print(json.dumps({{'event': 'result', 'result': {{'status': 'ERROR', 'conversation_id': {SID!r}, 'error': 'boom'}}}}), flush=True)"
+        )
+        log_err = self.work / "error.log"
+        with mock.patch.object(sys, "stdin", io.StringIO("hello")), mock.patch.object(sys, "stderr", io.StringIO()):
+            code = AGY.run_turn(str(log_err), [sys.executable, "-c", error_script])
+        self.assertEqual(code, 1)
+        self.assertEqual(Path(f"{log_err}.conversation").read_text(), SID)
+
+        # 3) Mid-turn persistence: conversation file is written before the child process exits.
+        conv_file = self.work / "live.log.conversation"
+        live_script = (
+            "import json, pathlib, sys, time; sys.stdin.readline(); "
+            f"print(json.dumps({{'event': 'session', 'conversation_id': {SID!r}}}), flush=True); "
+            f"p = pathlib.Path({str(conv_file)!r}); "
+            "deadline = time.monotonic() + 3\n"
+            "while not p.exists() and time.monotonic() < deadline: time.sleep(0.02)\n"
+            "sys.exit(0 if p.exists() else 9)"
+        )
+        with mock.patch.object(sys, "stdin", io.StringIO("hello")), mock.patch.object(sys, "stderr", io.StringIO()):
+            code = AGY.run_turn(str(self.work / "live.log"), [sys.executable, "-c", live_script])
+        # Child exited 0 only if it observed <log>.conversation while still running; run_turn returns 1 (no SUCCESS result).
+        self.assertEqual(code, 1)
+        self.assertEqual(conv_file.read_text(), SID)
+
 
 if __name__ == "__main__":
     unittest.main()
