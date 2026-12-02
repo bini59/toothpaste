@@ -1,4 +1,4 @@
-"""Per-tool session readers (ticket_pilot/agents): Claude and Codex fixtures, chat turn tokens, answer recovery."""
+"""Per-tool session readers (ticket_pilot/agents): Antigravity, Claude and Codex fixtures, chat turn tokens, answer recovery."""
 import json
 import os
 import re
@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import agents, chat, chat_usage, core, runner
+from ticket_pilot import agents, chat, chat_usage, core, metrics_usage, runner
 from ticket_pilot.agents import codex
 
 SID = "01a2261a-cd0a-7090-a464-6ac7d72333aa"
@@ -117,13 +117,14 @@ class AgentReaderTest(unittest.TestCase):
         return log
 
     def test_registry_leaves_other_tools_unread(self):
+        self.assertIsNotNone(agents.reader("agy"))
         self.assertIsNotNone(agents.reader("claude"))
         self.assertIsNotNone(agents.reader("codex"))
-        for tool in ("agy", "opencode", None, 3):
+        for tool in ("opencode", None, 3):
             self.assertIsNone(agents.reader(tool))
-        log = self.root / "agy.log"
+        log = self.root / "opencode.log"
         log.write_text("answer")
-        Path(f"{log}.json").write_text(json.dumps({"agent": "agy", "cwd": str(self.cwd), "started": self.start}))
+        Path(f"{log}.json").write_text(json.dumps({"agent": "opencode", "cwd": str(self.cwd), "started": self.start}))
         self.assertEqual(runner.turn_usage(f"1 {log}", self.end), (None,) * 5)
         self.assertEqual(runner.transcript_answer(Path(f"{log}.json").read_text(), end=self.end, log=log), "")
 
@@ -528,6 +529,174 @@ class AgentReaderTest(unittest.TestCase):
         self.assertIsNone(reader.locate(meta, "s-1"))
         self.assertEqual(reader.read(reader.locate(meta, "s-1", subagents=True), self.start, self.end, subagents=True),
                          (1, 0, 0, 1, 1))
+
+    def _agy_transcript(self, home: Path, sid: str, rows: list[dict]) -> Path:
+        path = home / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        return path
+
+    def test_agy_reader_locate_window_tokens_tools_and_text(self):
+        agy_home = self.root / "agy"
+        rows = [
+            {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-11-25T09:00:00Z", "content": "user prompt"},
+            # before window
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-11-25T08:59:59Z",
+             "input_tokens": 900, "cache_read_tokens": 100, "output_tokens": 50, "content": "old answer"},
+            # inside window: tool calls + tokens, empty content
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-11-25T09:00:02Z",
+             "input_tokens": 1000, "cache_read_tokens": 200, "output_tokens": 40, "content": "   ",
+             "tool_calls": [
+                 {"name": "run_command", "args": {"CommandLine": "ls"}},
+                 {"name": "read_file", "args": {"Path": "/tmp/a"}},
+             ]},
+            # inside window: non-empty content + tokens
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2026-11-25T09:00:05Z",
+             "input_tokens": 500, "cache_read_tokens": 1200, "output_tokens": 60, "content": "final agy answer"},
+            # GENERIC content must not trigger on_text
+            {"step_index": 4, "type": "GENERIC", "created_at": "2026-11-25T09:00:06Z", "content": "tool output"},
+            # after window
+            {"step_index": 5, "type": "PLANNER_RESPONSE", "created_at": "2026-11-25T09:00:20Z",
+             "input_tokens": 4000, "cache_read_tokens": 0, "output_tokens": 90, "content": "late answer"},
+        ]
+        transcript = self._agy_transcript(agy_home, SID, rows)
+        reader = agents.reader("agy")
+        meta = {"cwd": str(self.cwd), "transcript_home": str(agy_home)}
+        self.assertEqual(reader.locate(meta, SID), transcript)
+        self.assertIsNone(reader.locate(meta, OTHER))
+        for bad in ("not-a-uuid", "../" + SID[3:], "", None, 123):
+            self.assertIsNone(reader.locate(meta, bad))
+        # default home (~/.gemini/antigravity-cli)
+        default_home = self.root / "home"
+        default_transcript = self._agy_transcript(default_home / ".gemini" / "antigravity-cli", SID, rows)
+        with mock.patch.dict(os.environ, {"HOME": str(default_home)}):
+            self.assertEqual(reader.locate({}, SID), default_transcript)
+
+        calls, tools, texts = [], [], []
+        usage = reader.read(transcript, self.start, self.end,
+                            on_call=lambda t, c: calls.append((t, c)),
+                            on_tool=lambda *a: tools.append(a),
+                            on_text=lambda t, s: texts.append((t, s)))
+        # sum: in=1500, cache_read=1400, cache_creation=0, out=100; last context = 500 + 1200 = 1700
+        self.assertEqual(usage, (1500, 1400, 0, 100, 1700))
+        self.assertEqual(calls, [
+            (at("2026-11-25T09:00:02Z"), (1000, 200, 0, 40)),
+            (at("2026-11-25T09:00:05Z"), (500, 1200, 0, 60)),
+        ])
+        self.assertEqual(len(tools), 2)
+        self.assertEqual([t[1] for t in tools], ["run_command", "read_file"])
+        self.assertEqual([t[2] for t in tools], [{"CommandLine": "ls"}, {"Path": "/tmp/a"}])
+        self.assertEqual(len({t[0] for t in tools}), 2)
+        self.assertTrue(all(isinstance(t[0], str) for t in tools))
+        self.assertEqual(texts, [(at("2026-11-25T09:00:05Z"), "final agy answer")])
+
+        # empty window / missing file
+        self.assertIsNone(reader.read(transcript, self.end + 1, self.end + 5))
+        self.assertIsNone(reader.read(self.root / "missing.jsonl", self.start, self.end))
+
+        # tool-only PLANNER_RESPONSE (no tokens) still returns readable Usage tuple
+        tool_only = self._agy_transcript(agy_home, OTHER, [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-11-25T09:00:03Z",
+             "tool_calls": [{"name": "read_file", "args": {"Path": "/a"}}]},
+        ])
+        seen_tools = []
+        self.assertEqual(reader.read(tool_only, self.start, self.end, on_tool=lambda *a: seen_tools.append(a)),
+                         (None,) * 5)
+        self.assertEqual(len(seen_tools), 1)
+
+    def test_agy_reader_subagents_recursive_and_cycle_safe(self):
+        agy_home = self.root / "agy-sub"
+        sub1 = "11111111-1111-4111-8111-111111111111"
+        sub2 = "22222222-2222-4222-8222-222222222222"
+        missing = "33333333-3333-4333-8333-333333333333"
+
+        def spawned(stamp, cid):
+            return {
+                "step_index": 2, "type": "GENERIC", "created_at": stamp,
+                "content": (
+                    "Created At: 2026-11-25T09:00:02Z\n"
+                    "Created the following subagent:\n"
+                    f'{{\n  "conversationId": "{cid}",\n  "logAbsoluteUri": "file:///tmp/x"\n}}\n'
+                    "The subagent will send you a message."
+                ),
+            }
+
+        parent = self._agy_transcript(agy_home, SID, [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-11-25T09:00:01Z",
+             "input_tokens": 100, "cache_read_tokens": 50, "output_tokens": 10,
+             "tool_calls": [{"name": "invoke_subagent", "args": {}}]},
+            spawned("2026-11-25T09:00:02Z", sub1),
+            spawned("2026-11-25T09:00:02Z", missing),  # missing file is ignored
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2026-11-25T09:00:08Z",
+             "input_tokens": 200, "cache_read_tokens": 150, "output_tokens": 20, "content": "parent done"},
+        ])
+        self._agy_transcript(agy_home, sub1, [
+            # same step_index=1, index=0 as parent: synthetic tool ID must not collide
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-11-25T09:00:03Z",
+             "input_tokens": 300, "cache_read_tokens": 100, "output_tokens": 30,
+             "tool_calls": [{"name": "read_file", "args": {"Path": "/x"}}]},
+            spawned("2026-11-25T09:00:04Z", sub2),
+            spawned("2026-11-25T09:00:04Z", SID),  # cycle back to parent
+        ])
+        self._agy_transcript(agy_home, sub2, [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-11-25T09:00:05Z",
+             "input_tokens": 400, "cache_read_tokens": 0, "output_tokens": 40,
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pwd"}}]},
+            spawned("2026-11-25T09:00:06Z", sub1),  # cycle back to sub1
+            spawned("2026-11-25T09:00:06Z", sub2),  # self cycle
+        ])
+
+        reader = agents.reader("agy")
+        # without subagents
+        tools_no_sub = []
+        self.assertEqual(reader.read(parent, self.start, self.end, on_tool=lambda *a: tools_no_sub.append(a[0])),
+                         (300, 200, 0, 30, 350))
+        self.assertEqual(len(tools_no_sub), 1)
+
+        # with subagents: parent (300, 200, 0, 30) + sub1 (300, 100, 0, 30) + sub2 (400, 0, 0, 40)
+        tools_with_sub = []
+        usage = reader.read(parent, self.start, self.end,
+                            on_tool=lambda *a: tools_with_sub.append(a[0]), subagents=True)
+        self.assertEqual(usage, (1000, 300, 0, 100, 350))
+        self.assertEqual(len(tools_with_sub), 3)
+        self.assertEqual(len(set(tools_with_sub)), 3)
+
+        # metrics_usage.measure integrates automatically with subagents=True
+        log = self.root / "agy-metrics.log"
+        Path(f"{log}.conversation").write_text(SID)
+        meta = {"agent": "agy", "cwd": str(self.cwd), "started": self.start, "transcript_home": str(agy_home)}
+        tool, tokens, tool_count, _, _ = metrics_usage.measure(log, meta, self.start, self.end)
+        self.assertEqual((tool, tokens, tool_count), ("agy", (1000, 300, 0, 100), 3))
+
+    def test_agy_runner_turn_usage_and_transcript_answer(self):
+        agy_home = self.root / "agy-runner"
+        self._agy_transcript(agy_home, SID, [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-11-25T09:00:02Z",
+             "input_tokens": 400, "cache_read_tokens": 100, "output_tokens": 25, "content": "first reply"},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-11-25T09:00:06Z",
+             "input_tokens": 250, "cache_read_tokens": 500, "output_tokens": 35, "content": "latest agy reply"},
+        ])
+        log = self.root / "agy-turn.log"
+        log.write_text("")
+        Path(f"{log}.conversation").write_text(SID)
+        meta_text = json.dumps({"agent": "agy", "cwd": str(self.cwd), "started": self.start,
+                                "transcript_home": str(agy_home)})
+        Path(f"{log}.json").write_text(meta_text)
+        exit_file = Path(f"{log}.exit")
+        exit_file.write_text("0\n")
+        os.utime(exit_file, (self.end, self.end))
+
+        self.assertEqual(runner.turn_usage(f"1 {log}", self.end), (650, 600, 0, 60, 750))
+        self.assertEqual(runner.transcript_answer(meta_text, end=self.end, log=log), "latest agy reply")
+        self.assertEqual(runner.last_message(f"1 {log}", final_only=True), "latest agy reply")
+        # symlinked transcript is refused for answer recovery
+        sym_home = self.root / "agy-sym"
+        sym_path = sym_home / "brain" / SID / ".system_generated" / "logs" / "transcript.jsonl"
+        sym_path.parent.mkdir(parents=True, exist_ok=True)
+        sym_path.symlink_to(agy_home / "brain" / SID / ".system_generated" / "logs" / "transcript.jsonl")
+        sym_meta = json.dumps({"agent": "agy", "cwd": str(self.cwd), "started": self.start,
+                               "transcript_home": str(sym_home)})
+        self.assertEqual(runner.transcript_answer(sym_meta, end=self.end, log=log), "")
 
 
 if __name__ == "__main__":
