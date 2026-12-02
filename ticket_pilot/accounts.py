@@ -124,7 +124,7 @@ def claude_saved() -> str | None:
     return next((k for k in (OAUTH, API_KEY) if secret_get(CLAUDE_SVC, k)), None)
 
 
-def detect(*, versions: bool = True) -> dict:
+def detect(*, versions: bool = True, refresh: bool = False) -> dict:
     """Installed tools and their active credentials, shared by settings and the sidebar."""
     out = {}
     for tool in ("claude", "codex"):
@@ -135,7 +135,7 @@ def detect(*, versions: bool = True) -> dict:
         out[tool] = {"installed": bool(exe), "version": _version(exe) if exe and versions else None, "logged_in": bool(method),
                      "account": acct, "method": method, "saved": saved}
     exe = shutil.which("agy", path=agent_path())
-    agy = AGY.account(exe) if exe else {"method": None, "saved": None, "account": [], "models": [], "neon_reason": None}
+    agy = AGY.account(exe, refresh=refresh) if exe else {"method": None, "saved": None, "account": [], "models": [], "neon_reason": None}
     out["agy"] = {**agy, "installed": bool(exe), "logged_in": bool(agy["method"]),
                   "version": _version(exe) if exe and versions else None}
     return {"docker": docker(), "tools": out}
@@ -379,7 +379,7 @@ def agy_start() -> dict:
             match = _wait(s, lambda out: GOOGLE_OAUTH_URL.search(ANSI.sub("", out)), START_WAIT_S)
             if not match:
                 _stop("agy")
-                if AGY.account(_exe("agy"))["method"] == "cli":
+                if AGY.account(_exe("agy"), refresh=True)["method"] == "cli":
                     return {"state": "done"}
                 raise RuntimeError("Google 로그인 주소를 받지 못했어요. 터미널에서 agy를 실행해 로그인할 수 있어요")
             s["url"] = match.group()
@@ -402,7 +402,7 @@ def agy_code(code) -> None:
             pass
         finally:
             _stop("agy")
-        if AGY.account(_exe("agy"))["method"] != "cli":
+        if AGY.account(_exe("agy"), refresh=True)["method"] != "cli":
             raise RuntimeError("Google 로그인을 확인하지 못했어요. 새 코드를 받아 다시 로그인해 주세요")
 
 
@@ -461,13 +461,17 @@ def logout(tool: str):
         with _locks["agy"]:
             _stop("agy")
             secret_delete(AGY.SERVICE, AGY.API_KEY)
+            AGY.clear_account_cache()
         return
     cancel(tool)
     if tool == "codex":
+        from . import config
+
         exe = _exe("codex")
         p = subprocess.run([exe, "logout"], capture_output=True, text=True, timeout=30, env=_env())
         if p.returncode != 0 and codex(exe)[0]:
             raise RuntimeError(f"codex logout이 실패했어요: {_tail(p.stdout + p.stderr)}")
+        config.clear_models_cache()
     else:
         for k in (OAUTH, API_KEY):
             secret_delete(CLAUDE_SVC, k)

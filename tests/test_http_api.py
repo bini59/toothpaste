@@ -1338,3 +1338,72 @@ class DashboardHTTPTest(unittest.TestCase):
                     "project": "demo", "ticket": gid, "record_id": record, "text": "",
                 })[:2], (200, {"ok": True}))
                 self.assertIsNone(self.con.execute("SELECT reply FROM tickets WHERE gid=?", (gid,)).fetchone()["reply"])
+
+    def test_config_is_lightweight_and_split_endpoints_serve_lazy_data(self):
+        from ticket_pilot import antigravity
+
+        (self.root / "REVIEW.md").write_text("# review\n")
+        config.update("repo.dashboard", {
+            "path": str(self.root), "github": "example/dashboard",
+            "checks": [{"name": "lint", "cmd": "true"}], "links": [],
+        }, actor="tester")
+        config.update("global", {"max_active_runs": 4}, actor="tester")
+
+        with mock.patch.object(config, "codex_models", side_effect=AssertionError("config called codex_models")), \
+                mock.patch.object(antigravity, "account", side_effect=AssertionError("config called agy account")), \
+                mock.patch.object(config, "base_ref", side_effect=AssertionError("config called base_ref")):
+            code, data, _ = self.call("GET", "/api/config")
+        self.assertEqual(code, 200)
+        self.assertIn("config", data)
+        self.assertIn("check_runs", data)
+        for omitted in ("agent_models", "repo_info", "history"):
+            self.assertNotIn(omitted, data)
+
+        # /api/config/repo-info
+        with mock.patch.object(config, "base_ref", return_value="origin/staging") as mocked_base:
+            code, info, _ = self.call("GET", "/api/config/repo-info?repo=dashboard")
+        self.assertEqual((code, info), (200, {
+            "repo": "dashboard", "path_ok": True, "review_md": True, "base_ref": "origin/staging",
+        }))
+        mocked_base.assert_called_once_with("dashboard")
+        self.assertEqual(self.call("GET", "/api/config/repo-info?repo=missing")[0], 404)
+        self.assertEqual(self.call("GET", "/api/config/repo-info?repo=")[0], 400)
+
+        # /api/config/agent-models (cached and refreshable)
+        codex_calls = []
+        def fake_codex(*, refresh=False):
+            codex_calls.append(refresh)
+            return [{"id": f"gpt-test-{len(codex_calls)}", "name": "GPT Test", "efforts": ["high"], "default_effort": "high"}]
+
+        with mock.patch.object(config, "codex_models", side_effect=fake_codex), \
+                mock.patch.object(config.shutil, "which", return_value="/bin/agy"), \
+                mock.patch.object(antigravity, "account", return_value={
+                    "models": [{"id": "gemini-4-neon-high", "name": "Neon", "efforts": ["high"], "default_effort": "high"}],
+                    "neon_reason": None,
+                }) as agy_mock:
+            code, first, _ = self.call("GET", "/api/config/agent-models")
+            self.assertEqual(code, 200)
+            self.assertEqual(first["agent_models"]["codex"][0]["id"], "gpt-test-1")
+            self.assertEqual(first["agent_models"]["agy"][0]["id"], "gemini-4-neon-high")
+            self.assertTrue(first["agent_models"]["claude"])
+            self.assertEqual(codex_calls, [False])
+            agy_mock.assert_called_with("/bin/agy", refresh=False)
+
+            code, refreshed, _ = self.call("GET", "/api/config/agent-models?refresh=1")
+            self.assertEqual(code, 200)
+            self.assertEqual(refreshed["agent_models"]["codex"][0]["id"], "gpt-test-2")
+            self.assertEqual(codex_calls, [False, True])
+            agy_mock.assert_called_with("/bin/agy", refresh=True)
+
+        # /api/config/history with optional scope and limit
+        code, all_hist, _ = self.call("GET", "/api/config/history")
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(len(all_hist["rows"]), 2)
+        code, scoped, _ = self.call("GET", "/api/config/history?scope=global&limit=1")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(scoped["rows"]), 1)
+        self.assertEqual(scoped["rows"][0]["scope"], "global")
+        code, multi, _ = self.call("GET", "/api/config/history?scope=global&scope=dashboard")
+        self.assertEqual(code, 200)
+        self.assertEqual({r["scope"] for r in multi["rows"]}, {"global", "dashboard"})
+        self.assertEqual(self.call("GET", "/api/config/history?limit=bad")[0], 400)
