@@ -31,7 +31,8 @@ export type Series = {
 };
 // stacked: bars whose series add up (실행 + 검증 = 전체 토큰). The comparison view splits them into per-tool lines.
 // spread: active-time chart whose 4 series correspond to `stats` (평균, p50, p75, p99) so the UI can switch between them.
-export type Chart = { title: string; series: Series[]; stacked?: boolean; spread?: string };
+// scoped: multi-series chart whose series labels are scopes (실행당/티켓당 등) that belong under the chart title in tables.
+export type Chart = { title: string; series: Series[]; stacked?: boolean; spread?: string; scoped?: boolean };
 export const production: Series[] = [
   { key: "intervention_free", label: "무개입 프로덕션 도달률", unit: "percent", sample: "티켓", better: "up" },
   { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰 (캐시 제외)", short: "티켓당 토큰 (캐시 제외)", unit: "tokens", sample: "티켓", better: "down" },
@@ -95,6 +96,17 @@ export const charts: Chart[] = [
     { key: "help_calls", label: "도움말 재조회", unit: "count", sample: "실행" },
     { key: "dev_calls", label: "dev 서버 직접 실행·재시작", unit: "count", sample: "실행" },
     { key: "wait_calls", label: "대기 루프", unit: "count", sample: "실행" },
+  ] },
+  { title: "하위 에이전트 요청 횟수", scoped: true, series: [
+    { key: "subagent_calls_per_run", label: "실행당", short: "하위 요청 횟수", unit: "calls", sample: "실행" },
+    { key: "subagent_calls_per_ticket", label: "티켓당", short: "하위 요청 횟수", unit: "calls", sample: "티켓" },
+  ] },
+  { title: "하위 에이전트 사용 비율", scoped: true, series: [
+    { key: "subagent_run_rate", label: "실행", short: "하위 사용 비율", unit: "percent", sample: "실행" },
+    { key: "subagent_ticket_rate", label: "티켓", short: "하위 사용 비율", unit: "percent", sample: "티켓" },
+  ] },
+  { title: "하위 에이전트 토큰 사용률", series: [
+    { key: "subagent_token_share", label: "하위 에이전트 토큰 사용률", short: "하위 토큰 사용률", unit: "percent", sample: "실행" },
   ] },
   { title: "티켓당 CI 시간", series: [{ key: "ci_per_ticket", label: "티켓당 CI 시간", unit: "minutes", sample: "티켓" }] },
   { title: "티켓당 CI 실행 횟수", series: [{ key: "ci_runs_per_ticket", label: "티켓당 CI 실행 횟수", unit: "rounds", sample: "티켓" }] },
@@ -178,7 +190,7 @@ export function spreadSummary(period: Period, spread: string, tool?: AgentTool) 
 /** Rows of the marker comparison table, one per metric; in the comparison view a row holds all agent-tool series. */
 export function comparisonRowsFor(view: View) {
   return charts.flatMap((chart) => chart.series.map((base) => {
-    const line = base.unit === "hours" || base.unit === "minutes";
+    const line = base.unit === "hours" || base.unit === "minutes" || !!chart.scoped;
     return {
       key: base.key, series: seriesFor(base, view),
       label: line ? `${chart.title} · ${base.label}`

@@ -235,4 +235,58 @@ const zeroBase = [
 ];
 assert.equal(weekDelta(zeroBase, production[1]), null);
 assert.equal(weekDelta(deltaWeeks.slice(1), production[0]), null);
+
+// Subagent frequency & token share charts and comparison rows across all/tool/compare views.
+assert.deepEqual(byTitle(chartsFor("all"), "하위 에이전트 요청 횟수").series.map((s) => s.key),
+  ["subagent_calls_per_run", "subagent_calls_per_ticket"]);
+assert.deepEqual(byTitle(chartsFor("all"), "하위 에이전트 사용 비율").series.map((s) => s.key),
+  ["subagent_run_rate", "subagent_ticket_rate"]);
+assert.deepEqual(byTitle(chartsFor("all"), "하위 에이전트 토큰 사용률").series.map((s) => s.key),
+  ["subagent_token_share"]);
+for (const tool of ["codex", "claude", "agy"]) {
+  assert.deepEqual(byTitle(chartsFor(tool), "하위 에이전트 요청 횟수").series.map((s) => s.key),
+    [`subagent_calls_per_run_${tool}`, `subagent_calls_per_ticket_${tool}`]);
+  assert.deepEqual(byTitle(chartsFor(tool), "하위 에이전트 사용 비율").series.map((s) => s.key),
+    [`subagent_run_rate_${tool}`, `subagent_ticket_rate_${tool}`]);
+  assert.deepEqual(byTitle(chartsFor(tool), "하위 에이전트 토큰 사용률").series.map((s) => s.key),
+    [`subagent_token_share_${tool}`]);
+}
+for (const [title, prefix] of [
+  ["하위 에이전트 요청 횟수 · 실행당", "subagent_calls_per_run"],
+  ["하위 에이전트 요청 횟수 · 티켓당", "subagent_calls_per_ticket"],
+  ["하위 에이전트 사용 비율 · 실행", "subagent_run_rate"],
+  ["하위 에이전트 사용 비율 · 티켓", "subagent_ticket_rate"],
+  ["하위 에이전트 토큰 사용률", "subagent_token_share"],
+]) {
+  const c = byTitle(compare, title);
+  assert.ok(c, `missing compare chart ${title}`);
+  assert.deepEqual(c.series.map((s) => [s.key, s.label]), [
+    [`${prefix}_codex`, "Codex"], [`${prefix}_claude`, "Claude"], [`${prefix}_agy`, "Antigravity"],
+  ]);
+}
+const subRunRow = rows.find((row) => row.key === "subagent_calls_per_run");
+assert.deepEqual([subRunRow.label, subRunRow.name, subRunRow.detail, subRunRow.short],
+  ["하위 에이전트 요청 횟수 · 실행당", "하위 에이전트 요청 횟수", "실행당", "하위 요청 횟수"]);
+const subTicketRateRow = rows.find((row) => row.key === "subagent_ticket_rate");
+assert.deepEqual([subTicketRateRow.label, subTicketRateRow.name, subTicketRateRow.detail, subTicketRateRow.short],
+  ["하위 에이전트 사용 비율 · 티켓", "하위 에이전트 사용 비율", "티켓", "하위 사용 비율"]);
+const subTokenRow = rows.find((row) => row.key === "subagent_token_share");
+assert.deepEqual([subTokenRow.label, subTokenRow.name, subTokenRow.detail, subTokenRow.short],
+  ["하위 에이전트 토큰 사용률", "하위 에이전트 토큰 사용률", null, "하위 토큰 사용률"]);
+const subPeriod = {
+  ...period,
+  values: {
+    ...period.values,
+    subagent_calls_per_run_codex: { value: 1.5, n: 2 },
+    subagent_calls_per_ticket_codex: { value: 3, n: 1 },
+    subagent_run_rate_agy: { value: 0.5, n: 1 },
+    subagent_ticket_rate_agy: { value: 1, n: 1 },
+    subagent_token_share_claude: { value: 0.25, n: 4 },
+  },
+};
+assert.equal(sample(subPeriod, byTitle(codex, "하위 에이전트 요청 횟수").series[0]), "실행 2/2개");
+assert.equal(sample(subPeriod, byTitle(codex, "하위 에이전트 요청 횟수").series[1]), "티켓 1개");
+assert.equal(sample(subPeriod, byTitle(agy, "하위 에이전트 사용 비율").series[0]), "실행 1/1개");
+assert.equal(sample(subPeriod, byTitle(agy, "하위 에이전트 사용 비율").series[1]), "티켓 1개");
+assert.equal(sample(subPeriod, byTitle(chartsFor("claude"), "하위 에이전트 토큰 사용률").series[0]), "실행 4/9개");
 console.log("weekly data checks ok");
