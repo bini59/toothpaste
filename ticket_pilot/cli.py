@@ -174,6 +174,8 @@ def cmd_config(a):
 @_log_errors
 def cmd_asana(a):
     """tp asana comment|create|update|tag (asana_write.py); a failure is an error event named cmd_asana."""
+    if a.op == "create" and os.environ.get("TP_AGENT"):
+        raise SystemExit("에이전트는 `tp asana create`로 티켓을 만들 수 없어요. `tp ticket create` 또는 `tp milestone create`를 사용하세요.")
     a.call(a)
 
 
@@ -396,7 +398,7 @@ def main(argv=None):
     x.add_argument("ticket", help="ticket key or Asana task gid")
     x.add_argument("text")
     x.set_defaults(fn=cmd_asana, call=lambda a: AW.comment(a.ticket, a.text))
-    x = asp.add_parser("create", help="create a task in a project")
+    x = asp.add_parser("create", help="create a task in a project (CLI only; agents use tp ticket create / tp milestone create)")
     x.add_argument("--project", required=True, help="project id (설정) or Asana project gid")
     x.add_argument("--title", required=True)
     x.add_argument("--notes")

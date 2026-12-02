@@ -45,16 +45,27 @@ def validate(cfg, *, con=None, previous=None):
             raise notion.NotionError("선택한 값에 해당하는 열을 골라 주세요")
     notion_membership.validate(cfg)
     source = cfg.get("milestone_data_source_id")
-    if source == cfg["data_source_id"]:
+    same_db = source == cfg["data_source_id"]
+    if same_db:
         if not all(cfg.get(k, "").strip() for k in MILESTONE_KIND_FIELDS):
             raise notion.NotionError("작업 DB를 쓰려면 마일스톤 판별 열과 마일스톤 태그를 함께 골라 주세요")
+        if (con is not None and cfg.get("parent_property") and cfg.get("milestone_property")
+                and cfg["parent_property"] != cfg["milestone_property"]):
+            raise notion.NotionError("같은 작업 DB에서는 마일스톤 관계 열 대신 상위 항목 관계 열을 사용하세요")
     elif any(k in cfg for k in MILESTONE_KIND_FIELDS):
         raise notion.NotionError("마일스톤 판별 열과 태그는 작업 DB를 마일스톤 DB로 쓸 때만 설정할 수 있어요")
     schema = None
     if source or cfg.get("milestone_property"):
-        if not notion.valid_id(source) or not cfg.get("milestone_property", "").strip():
+        if not notion.valid_id(source):
             raise notion.NotionError("마일스톤 DB와 작업 DB의 마일스톤 관계 열을 함께 골라 주세요")
-        binding = ("connection_id", "data_source_id", "milestone_data_source_id", "milestone_property", *MILESTONE_KIND_FIELDS)
+        rel = notion_membership.milestone_property(cfg)
+        if same_db:
+            if not (rel or "").strip():
+                raise notion.NotionError("작업 DB를 마일스톤 DB로 쓰려면 상위 항목 관계 열을 함께 골라 주세요")
+        elif not cfg.get("milestone_property", "").strip():
+            raise notion.NotionError("마일스톤 DB와 작업 DB의 마일스톤 관계 열을 함께 골라 주세요")
+        binding = ("connection_id", "data_source_id", "milestone_data_source_id", "milestone_property",
+                   "parent_property", *MILESTONE_KIND_FIELDS)
         if con is not None and any(cfg.get(k) != (previous or {}).get(k) for k in binding):
             client = notion.Client(con, cfg["connection_id"])
             schema = {col["id"]: col for col in client.properties(cfg["data_source_id"])}
@@ -312,7 +323,12 @@ def matches(con, project, work_tag, rules, *, track_runs=False):
                     if own_tag or is_milestone(parent):
                         listing.milestones.add(f"notion:{parent['id']}")
                     if not own_tag:
-                        raise notion.NotionError("연결된 행에 이 프로젝트의 마일스톤 태그가 없어요. 해당 태그가 붙은 행을 연결하세요")
+                        # Unified same-DB parent_property also holds normal (--parent) subtasks; only a peer's
+                        # milestone tag or a dedicated legacy milestone_property is a milestone link error.
+                        if milestone_col["id"] == cfg.get("parent_property") and not is_milestone(parent):
+                            parent = None
+                        else:
+                            raise notion.NotionError("연결된 행에 이 프로젝트의 마일스톤 태그가 없어요. 해당 태그가 붙은 행을 연결하세요")
         except notion.NotionError as e:
             parent, error = None, str(e)
         listing.parents[gid] = _parent_fields(parent, error)

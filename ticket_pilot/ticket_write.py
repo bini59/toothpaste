@@ -8,9 +8,9 @@ import re
 import sqlite3
 import subprocess
 import sys
-import uuid
+import urllib.parse
 
-from . import asana_write, core, milestone, notion, notion_write, pipeline
+from . import asana_write, core, milestone, notion, notion_tickets, notion_write, pipeline
 
 
 class CreateError(Exception):
@@ -120,26 +120,13 @@ def _notion_create(project, args, parent, deps, is_milestone, *, with_subtasks):
         raise CreateError("invalid_argument", "프로젝트 설정에서 상위 항목 관계 열을 먼저 골라 주세요")
     if deps and not cfg.get("blocked_by_property"):
         raise CreateError("invalid_argument", "프로젝트 설정에서 선행 작업 관계 열을 먼저 골라 주세요")
-    if parent:
-        try:
-            parent = str(uuid.UUID(parent[3:] if parent[:3].upper() == "NT-" else parent.removeprefix("notion:")))
-        except ValueError:
-            raise CreateError("parent_not_found", f"Notion 부모 티켓을 찾을 수 없어요: {parent}") from None
-    dep_ids = []
-    for dep in deps:
-        try:
-            dep_id = str(uuid.UUID(dep[3:] if dep[:3].upper() == "NT-" else dep.removeprefix("notion:")))
-        except ValueError:
-            raise CreateError("dep_not_found", f"Notion 선행 티켓을 찾을 수 없어요: {dep}") from None
-        if dep_id not in dep_ids:
-            dep_ids.append(dep_id)
     assignee = args.assignee
     if args.milestone:
         if not assignee and cfg.get("people_property") and cfg.get("assignee", "me") != "all":
             assignee = cfg.get("assignee", "me")
     values = argparse.Namespace(op="create", project=project["id"], title=args.title, body=args.body, assignee=assignee,
                                 tag=args.tag, status=None, due=None, parent=parent if args.parent else None,
-                                depends_on=dep_ids or None)
+                                depends_on=deps or None)
     return notion_write.run(values, milestone=parent if args.milestone else None, milestone_parent=is_milestone,
                             with_subtasks=with_subtasks)
 
@@ -280,6 +267,118 @@ def run(args):
     return {"ok": True, **result}
 
 
+def _asana_list_milestones(project, query):
+    st = core.settings()
+    pg = project.get("asana_gid")
+    if not pg or not st.get("asana_enabled", True):
+        raise CreateError("source_unsupported", "프로젝트의 Asana 연결을 확인하세요")
+    tasks = core.asana_all(f"/projects/{pg}/tasks", {
+        "completed_since": "now",
+        "opt_fields": "name,completed,permalink_url,tags.name,custom_fields.name,custom_fields.display_value",
+    })
+    items = []
+    needle = (query or "").casefold()
+    for task in tasks:
+        if task.get("completed") or not milestone.has_tag([t["name"] for t in task.get("tags") or []]):
+            continue
+        title = task.get("name") or "제목 없음"
+        if needle and needle not in title.casefold():
+            continue
+        items.append({**_asana_result(task, pg), "title": title})
+    return items
+
+
+def _notion_list_milestones(con, project, query):
+    cfg = project.get("notion") or {}
+    if not (cfg.get("connection_id") and cfg.get("data_source_id") and cfg.get("milestone_data_source_id")):
+        raise CreateError("milestone_unsupported", "프로젝트에 Notion 마일스톤 DB와 관계 열을 설정하세요")
+    if cfg["milestone_data_source_id"] == cfg["data_source_id"] and not all(
+            cfg.get(k) for k in notion_tickets.MILESTONE_KIND_FIELDS):
+        raise CreateError("milestone_unsupported", "같은 Notion DB에서 사용할 마일스톤 판별 열과 태그를 설정하세요")
+    return notion_write.list_milestones(con, cfg, query=query)
+
+
+def _github_list_milestones(project, query):
+    mapped = core.project_map()["repos"]
+    issue_repos = pipeline.issue_repos()
+    targets = []
+    seen_gh = set()
+    for entry in project.get("repos") or []:
+        repo = entry["repo"]
+        gh = mapped.get(repo, {}).get("github")
+        if gh and gh not in seen_gh:
+            seen_gh.add(gh)
+            prefix = issue_repos[repo][0] if repo in issue_repos else repo.upper()
+            targets.append((prefix, gh))
+    if not targets:
+        raise CreateError("source_unsupported", "프로젝트의 기본 레포에 GitHub 저장소를 설정하세요")
+    label = urllib.parse.quote(core.settings().get("milestone_tag") or "tp-milestone", safe="")
+    needle = (query or "").casefold()
+    items = []
+    for prefix, gh in targets:
+        page = 1
+        while True:
+            batch = core.gh_api("GET", f"repos/{gh}/issues?state=open&labels={label}&per_page=100&page={page}")
+            if not isinstance(batch, list):
+                break
+            for issue in batch:
+                if "pull_request" in issue:
+                    continue
+                title = issue.get("title") or "제목 없음"
+                if needle and needle not in title.casefold():
+                    continue
+                number = issue["number"]
+                items.append({"key": f"{prefix}-{number}", "gid": f"gh:{gh}#{number}",
+                              "title": title, "url": issue["html_url"]})
+            if len(batch) < 100:
+                break
+            page += 1
+    return items
+
+
+def list_milestones(project, query=None):
+    try:
+        source = project["source"]
+        if source not in ("asana", "notion", "github"):
+            raise CreateError("source_unsupported", "이 프로젝트에 티켓 출처를 설정하세요")
+        if source == "asana":
+            return _asana_list_milestones(project, query)
+        if source == "notion":
+            return _notion_list_milestones(core.db(), project, query)
+        return _github_list_milestones(project, query)
+    except CreateError:
+        raise
+    except (OSError, RuntimeError, http.client.HTTPException, subprocess.SubprocessError, sqlite3.Error, KeyError, TypeError, ValueError) as e:
+        raise CreateError("upstream_error", str(e)) from e
+
+
+def run_list(args):
+    project = next((p for p in core.project_map()["projects"] if p["id"] == args.project), None)
+    if not project:
+        raise CreateError("project_not_found", f"프로젝트를 찾을 수 없어요: {args.project}")
+    if args.query is not None and args.query_opt is not None:
+        raise CreateError("invalid_argument", "검색어는 위치 인자 또는 --query 중 하나만 지정하세요")
+    raw_query = args.query_opt if args.query_opt is not None else args.query
+    query = raw_query.strip() if raw_query is not None else None
+    if raw_query is not None and not query:
+        raise CreateError("invalid_argument", "검색어는 비워 둘 수 없어요")
+    items = list_milestones(project, query=query)
+    return {"ok": True, "source": project["source"], "project": project["id"], "milestones": items}
+
+
+def list_command(args):
+    try:
+        result = run_list(args)
+    except CreateError as e:
+        e.exit()
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+        return
+    for item in result["milestones"]:
+        print(f"{item['key']}  {item['gid']}  {item['title']}  {item['url']}")
+    print(f"({len(result['milestones'])})")
+
+
 def command(args):
     try:
         print(json.dumps(run(args), ensure_ascii=False))
@@ -289,8 +388,9 @@ def command(args):
 
 def register(parsers):
     for name in ("ticket", "milestone"):
-        group = parsers.add_parser(name, help="프로젝트 설정에 따라 티켓 또는 마일스톤 생성")
-        p = group.add_subparsers(required=True).add_parser("create")
+        group = parsers.add_parser(name, help="프로젝트 설정에 따라 티켓 또는 마일스톤 생성·조회")
+        sub = group.add_subparsers(dest="op", required=True)
+        p = sub.add_parser("create")
         p.set_defaults(fn=command, parent=None, milestone=None, tag=None, depends_on=None)
         p.add_argument("--project", required=True, help="프로젝트 설정의 ID")
         p.add_argument("--title", required=True)
@@ -298,9 +398,15 @@ def register(parsers):
         p.add_argument("--assignee", choices=["me"])
         if name == "milestone":
             p.add_argument("--subtask", action="append", help="생성할 하위 티켓 제목 (반복 가능)")
+            ls = sub.add_parser("list", help="프로젝트의 기존 마일스톤 목록 조회")
+            ls.set_defaults(fn=list_command)
+            ls.add_argument("--project", required=True, help="프로젝트 설정의 ID")
+            ls.add_argument("query", nargs="?", help="제목 검색어 (선택)")
+            ls.add_argument("--query", "-q", dest="query_opt", help="제목 검색어 (선택)")
+            ls.add_argument("--json", action="store_true", help="JSON 형식으로 출력")
         else:
             p.add_argument("--tag", action="append")
             p.add_argument("--depends-on", action="append", help="선행 작업 티켓 키 또는 gid (반복 가능)")
             parent = p.add_mutually_exclusive_group()
-            parent.add_argument("--parent", help="부모 티켓 키 또는 gid")
-            parent.add_argument("--milestone", help="마일스톤 키 또는 gid")
+            parent.add_argument("--parent", help="부모 티켓 키, gid, Notion URL 또는 제목")
+            parent.add_argument("--milestone", help="마일스톤 키, gid, Notion URL 또는 제목")

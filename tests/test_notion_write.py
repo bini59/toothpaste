@@ -15,6 +15,7 @@ from ticket_pilot import chat, cli, core, migrate, notion, notion_stages, notion
 class NotionWrites(NotionDashboard):
     def setUp(self):
         super().setUp()
+        self.enterContext(mock.patch.dict(os.environ, {"TP_AGENT": ""}))
         notion.save_app("app-id", "app-secret")
         self.cfg = {"connection_id": self.connect("team"), "data_source_id": TEAM_DB, "people_property": "people-id",
                     "tag_property": "tag-id", "tag_option": "tp-id", "status_property": "status-id",
@@ -358,3 +359,21 @@ class NotionWrites(NotionDashboard):
         prompt = chat.prompt(chat._project("example"), "버그 티켓을 만들어 줘")
         self.assertIn("ticket create --project example", prompt)
         self.assertIn("notion comment --project example", prompt)
+
+    def test_agent_create_blocked_while_edits_and_ticket_create_work(self):
+        pipeline.sync()
+        with mock.patch.dict(os.environ, {"TP_AGENT": "chat-example"}):
+            with self.assertRaises(SystemExit) as ctx:
+                self.cmd("create", "--project", "example", "--title", "우회 생성")
+            self.assertIn("tp ticket create", str(ctx.exception))
+            self.assertIn("tp milestone create", str(ctx.exception))
+            self.assertEqual(self.fixture.writes, [])
+
+            self.cmd("comment", "--project", "example", self.key, "에이전트 댓글")
+            self.assertEqual(self.fixture.writes[-1][:2], ("POST", "/comments"))
+
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                cli.main(["ticket", "create", "--project", "example", "--title", "정식 생성"])
+                created = json.loads(out.getvalue())
+            self.assertTrue(created["ok"])
+            self.assertEqual(created["source"], "notion")

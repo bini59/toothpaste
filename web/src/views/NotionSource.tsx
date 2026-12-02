@@ -26,8 +26,14 @@ export function notionError(value: NotionFilters) {
   if (value.assignee !== "all" && !value.people_property) return "담당자 열을 고르거나 담당자를 전체로 바꿔 주세요";
   if (!!value.contains_property !== !!value.contains_text?.trim()) return "문자열을 검사할 열과 포함할 문자열을 함께 입력하세요";
   if (value.project_data_source_id && !value.project_page_id) return "선택한 DB에서 프로젝트 행을 골라 주세요";
-  if (!!value.milestone_data_source_id !== !!value.milestone_property) return "마일스톤 DB와 작업 DB의 마일스톤 관계 열을 함께 골라 주세요";
-  if (value.milestone_data_source_id === value.data_source_id) {
+  const sameMilestoneDb = !!value.milestone_data_source_id && value.milestone_data_source_id === value.data_source_id;
+  if (sameMilestoneDb) {
+    if (!value.parent_property && !value.milestone_property) {
+      return "작업 DB를 마일스톤 DB로 쓰려면 상위 항목 관계 열을 함께 골라 주세요";
+    }
+    if (value.parent_property && value.milestone_property && value.parent_property !== value.milestone_property) {
+      return "같은 작업 DB에서는 상위 항목 관계 열을 다시 골라 마일스톤 관계 열과 통일해 주세요";
+    }
     if (!value.milestone_kind_property || !value.milestone_kind_option) {
       return "작업 DB를 쓰려면 마일스톤 판별 열과 마일스톤 태그를 함께 골라 주세요";
     }
@@ -35,6 +41,8 @@ export function notionError(value: NotionFilters) {
         (value.stage_statuses?.done || Object.values(value.stage_statuses ?? {}).includes(value.milestone_kind_option))) {
       return "단계별 상태를 쓰면 마일스톤 태그가 바뀌어요. 상태 열과 마일스톤 판별 열을 따로 골라 주세요";
     }
+  } else if (!!value.milestone_data_source_id !== !!value.milestone_property) {
+    return "마일스톤 DB와 작업 DB의 마일스톤 관계 열을 함께 골라 주세요";
   }
   if (value.blocked_by_property && [value.parent_property, value.project_property, value.milestone_property].includes(value.blocked_by_property)) {
     return "선행 작업 관계 열은 상위 항목, 프로젝트, 마일스톤 관계 열과 따로 골라 주세요";
@@ -281,9 +289,12 @@ export function NotionSource({ projectId, value, repos, workTag, onChange }: {
       <NotionPreview key={JSON.stringify([projectId, value, repos, workTag])} projectId={projectId} value={value} repos={repos} />
       <div className="divide-y divide-border border-y border-border">
         <OptionalSettings title="프로젝트 소속과 하위 작업">
-          <Picker label="상위 항목 관계 열" value={value.parent_property ?? ""} placeholder="사용 안 함"
+          <Picker label="상위 항목 관계 열"
+            value={value.parent_property ?? (value.milestone_data_source_id === value.data_source_id ? value.milestone_property : undefined) ?? ""}
+            placeholder="사용 안 함"
             choices={relationsTo(value.data_source_id).filter((p) => p.id !== value.project_property)} disabled={!schema?.data}
-            onChange={(id) => onChange({ ...value, parent_property: id || undefined })} />
+            onChange={(id) => onChange({ ...value, parent_property: id || undefined,
+              ...(value.milestone_data_source_id === value.data_source_id && { milestone_property: undefined }) })} />
           <div className="grid gap-3 sm:grid-cols-2">
             <Picker label="프로젝트 행이 있는 DB" value={value.project_data_source_id ?? ""} placeholder="사용 안 함"
               choices={sources?.data ?? []} disabled={!schema?.data} onChange={chooseProjectSource} />
@@ -313,15 +324,31 @@ export function NotionSource({ projectId, value, repos, workTag, onChange }: {
             <Picker label="마일스톤 DB" value={value.milestone_data_source_id ?? ""} placeholder="사용 안 함"
               choices={sources?.data ?? []} disabled={!sources?.data || !schema?.data}
               onChange={(id) => {
+                const same = !!id && id === value.data_source_id;
                 const columns = id ? relationsTo(id) : [];
+                const parentColumns = columns.filter((p) => p.id !== value.project_property);
+                const inheritedMilestone = parentColumns.some((p) => p.id === value.milestone_property) ? value.milestone_property : undefined;
+                const parentProperty = same
+                  ? (value.parent_property || inheritedMilestone || (parentColumns.length === 1 ? parentColumns[0].id : undefined))
+                  : value.parent_property;
                 onChange({ ...value, milestone_data_source_id: id || undefined,
-                  milestone_property: columns.length === 1 ? columns[0].id : undefined,
+                  parent_property: parentProperty,
+                  milestone_property: !same && columns.length === 1 ? columns[0].id : undefined,
                   milestone_kind_property: undefined, milestone_kind_option: undefined });
               }} />
-            {value.milestone_data_source_id && <Picker label="작업 DB의 마일스톤 관계 열" value={value.milestone_property ?? ""}
-              choices={relationsTo(value.milestone_data_source_id)} placeholder="관계 열 고르기…" disabled={!schema?.data}
-              onChange={(id) => onChange({ ...value, milestone_property: id || undefined })} />}
+            {value.milestone_data_source_id && (value.milestone_data_source_id === value.data_source_id ? (
+              <Picker label="상위 항목 관계 열" value={value.parent_property ?? value.milestone_property ?? ""}
+                choices={relationsTo(value.data_source_id).filter((p) => p.id !== value.project_property)}
+                placeholder="관계 열 고르기…" disabled={!schema?.data}
+                onChange={(id) => onChange({ ...value, parent_property: id || undefined, milestone_property: undefined })} />
+            ) : (
+              <Picker label="작업 DB의 마일스톤 관계 열" value={value.milestone_property ?? ""}
+                choices={relationsTo(value.milestone_data_source_id)} placeholder="관계 열 고르기…" disabled={!schema?.data}
+                onChange={(id) => onChange({ ...value, milestone_property: id || undefined })} />
+            ))}
           </div>
+          {value.milestone_data_source_id === value.data_source_id &&
+            <p className="text-xs text-text-muted">같은 작업 DB에서는 상위 항목 관계 열을 일반 하위 작업과 마일스톤 연결에 함께 사용해요.</p>}
           {value.milestone_data_source_id && schema?.data && !relationsTo(value.milestone_data_source_id).length &&
             <p className="text-xs text-text-muted">작업 DB에 선택한 마일스톤 DB를 가리키는 관계 열을 추가하세요.</p>}
           {value.milestone_data_source_id === value.data_source_id && <div className="grid gap-3 sm:grid-cols-2">
