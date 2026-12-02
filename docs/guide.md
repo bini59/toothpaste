@@ -193,6 +193,8 @@ tp ticket create --project app --title "모바일 수정" --milestone APP-24
 
 프로젝트의 출처에 따라 Asana 태스크, Notion 작업 DB 페이지 또는 GitHub 이슈가 생깁니다. GitHub는 기본 레포에 만들고 기본 레포를 지정하지 않았으면 설정 순서상 첫 레포를 사용해요. 이슈에는 `tp` 라벨이 붙습니다. `--tag`는 여러 번 줄 수 있고, 하위 티켓에는 `--parent`와 `--milestone` 중 하나를 사용하세요.
 
+에이전트 환경(`TP_AGENT`가 설정된 채팅·티켓 에이전트)에서는 `tp asana create`와 `tp notion create`가 차단되며, `tp ticket create` 또는 `tp milestone create` 사용을 안내합니다. 일반 문서 작성(예: 티켓이 아닌 Notion 페이지)은 허용되지만, 티켓·이슈·마일스톤 생성은 항상 `tp ticket create` / `tp milestone create`를 거칩니다.
+
 성공하면 표준 출력에 `ok`, `source`, `key`, `gid`, `url`을 담은 JSON 한 줄이 나옵니다. 실패하면 표준 오류의 JSON에서 `code`와 `message`를 확인하세요. 종료 코드 4는 요청이나 설정을 고쳐야 한다는 뜻이에요. 예를 들어 `parent_not_found`면 부모 키를, `milestone_unsupported`면 마일스톤 연결과 staging 머지 설정을 확인하세요. `global.agent_asana_write`가 꺼져 있거나 자동화 단계에서 호출하면 `write_disabled`입니다. 외부 API나 로컬 저장 오류는 종료 코드 5와 `upstream_error`로 표시돼요. 오류 JSON에 `created`가 있으면 이미 생성된 티켓의 `key`, `gid`, `url`을 사용하세요.
 
 **출처**
@@ -461,7 +463,8 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
   레포의 dev 서버 명령에 `{port}`를 넣거나 스크립트에서 `PORT` 환경변수를 읽으세요.
   `tp dev status --worktree .`으로 상태를 확인하고, `tp screenshot --url <출력된 URL> --repo . --out shot.png`로 캡처한 뒤
   `tp dev stop --worktree .`으로 종료해요. 티켓 worktree를 자동으로 정리할 때도 tp가 띄운 서버를 함께 꺼요.
-- **채팅 에이전트**: 레포 checkout은 읽기 전용입니다. 실험은 /tmp clone에서. 티켓과 마일스톤을 만들어 달라고 하면 `tp ticket create`와 `tp milestone create`를 사용합니다.
+- **채팅 에이전트**: 레포 checkout은 읽기 전용입니다. 실험은 /tmp clone에서. 티켓과 마일스톤을 만들어 달라고 하면 `tp ticket create`와 `tp milestone create`만 사용합니다(`tp asana create`, `tp notion create`, `gh issue create`, 외부 MCP 도구 사용 금지; 일반 문서 작성은 허용).
+- **티켓·마일스톤 생성 경로**: 채팅·티켓 에이전트(`TP_AGENT` 설정 시)에서는 `tp asana create`와 `tp notion create`가 차단됩니다. 기존 티켓 편집(`tp asana comment|update|tag`, `tp notion update|status|tag|comment`)은 유지됩니다.
 - 기존 Notion 티켓은 프로젝트에 연결된 DB에서 `tp notion`으로 편집하고 댓글을 답니다. 명령 예시는 `tp guide ticket`에 있어요.
 - **Asana 편집**(`tp asana comment|update|tag`): tp가 토큰을 가지고 있으니 에이전트는 토큰을 찾거나 쓰지 않습니다.
   사용자나 티켓이 요청할 때, 또는 자기 티켓에 짧은 메모를 남길 때만 씁니다. 티켓 태그(`asana_tag`)를 붙이면 바로 티켓 에이전트가 투입돼요.
