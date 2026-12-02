@@ -596,6 +596,134 @@ class MetricsTests(unittest.TestCase):
             with patch.object(metrics_usage, "measure", side_effect=AssertionError):
                 metrics_usage.collect(self.con)  # once per DB
 
+    def test_agy_run_command_parses_json_encoded_commandline(self):
+        session = "a1234567-1234-abcd-1234-a123456789ab"
+        start = metrics_usage.timestamp("2020-01-06T12:00:00Z")
+
+        class FakeAgyReader:
+            def locate(self, meta, sid, *, subagents=False):
+                return Path("/tmp/fake-agy-transcript.jsonl") if sid == session else None
+
+            def read(self, path, s, e, *, on_call=None, on_tool=None, on_text=None, subagents=False):
+                if on_call:
+                    on_call(s + 5, (100, 40, 10, 25))
+                if on_tool:
+                    on_tool("t1", "run_command", {"CommandLine": json.dumps("bin/tp guide")})
+                    on_tool("t2", "run_command", {"CommandLine": json.dumps("npm run dev")})
+                    on_tool("t3", "run_command", {"CommandLine": json.dumps("sleep 5")})
+                    on_tool("t4", "run_command", {
+                        "CommandLine": json.dumps("echo hi\nbin/tp screenshot --help\nvite\nuntil curl; do sleep 1; done"),
+                    })
+                    on_tool("t5", "run_command", {"CommandLine": "vite"})
+                    on_tool("t6", "run_command", {"CommandLine": '"/usr/bin/env" && sleep 2'})
+                    on_tool("t7", "run_command", {"CommandLine": json.dumps("git status")})
+                    on_tool("t8", "run_command", {"CommandLine": 123})
+                return (100, 40, 10, 25, 175)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "agy.log"
+            log.write_text("")
+            Path(f"{log}.conversation").write_text(f"{session}\n")
+            meta = {"agent": "agy", "cwd": tmp, "started": start}
+            with patch.object(metrics_usage, "reader", lambda tool: FakeAgyReader() if tool == "agy" else None):
+                tool, tokens, calls, patterns, _ = metrics_usage.measure(log, meta, start, start + 60)
+        self.assertEqual(tool, "agy")
+        self.assertEqual(tokens, (100, 40, 10, 25))
+        self.assertEqual(calls, 8)
+        # HELP: t1, t4 (2); DEV: t2, t4, t5 (3); WAIT: t3, t4, t6 (3)
+        self.assertEqual(patterns, [2, 3, 3])
+
+    def test_agy_runs_without_tokens_are_backfilled_once(self):
+        work_sid = "a1234567-1234-abcd-1234-a123456789ab"
+        review_sid = "b1234567-1234-abcd-1234-a123456789ab"
+        missing_sid = "c1234567-1234-abcd-1234-a123456789ab"
+        start = metrics_usage.timestamp("2020-01-06T12:00:00Z")
+
+        class FakeAgyReader:
+            def locate(self, meta, sid, *, subagents=False):
+                return Path(f"/tmp/{sid}.jsonl") if sid in (work_sid, review_sid) else None
+
+            def read(self, path, s, e, *, on_call=None, on_tool=None, on_text=None, subagents=False):
+                if path.stem == work_sid:
+                    if on_call:
+                        on_call(s + 5, (20, 10, 5, 4))
+                    if on_tool:
+                        on_tool("w1", "run_command", {"CommandLine": json.dumps("bin/tp guide; npm run dev; sleep 2")})
+                    return (20, 10, 5, 4, 39)
+                if path.stem == review_sid:
+                    if on_call:
+                        on_call(s + 5, (30, 50, 0, 10))
+                        on_call(s + 30, (40, 60, 0, 15))
+                    if on_tool:
+                        on_tool("r1", "run_command", {"CommandLine": json.dumps("git diff")})
+                    return (70, 110, 0, 25, 205)
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = {
+                "found": ("work", "agy", True, work_sid, 60, None),
+                "review": ("review", "agy", True, review_sid, 60, None),
+                "no-transcript": ("work", "agy", True, missing_sid, 60, None),
+                "no-start": ("work", "agy", False, work_sid, 60, None),
+                "missing": ("work", "agy", True, work_sid, 0, None),
+                "has-tokens": ("work", "agy", True, work_sid, 60, 9),
+                "claude": ("work", "claude", True, work_sid, 60, None),
+            }
+            for name, (kind, tool, started, sid, finished, tokens) in rows.items():
+                log = root / f"{name}.log"
+                log.write_text("")
+                Path(f"{log}.conversation").write_text(f"{sid}\n")
+                Path(f"{log}.json").write_text(json.dumps({
+                    "agent": tool, "cwd": str(root), "session": sid,
+                    **({"started": start} if started else {}),
+                }))
+                self.con.execute("""INSERT INTO metric_agent_runs(log,kind,started_at,finished_at,tool,tokens,tool_calls,
+                                    help_calls) VALUES(?,?,?,?,?,?,2,1)""",
+                                 (str(log), kind, start, finished and start + finished, tool, tokens))
+            review_log = str(root / "review.log")
+            self.con.executemany("INSERT INTO metric_review_starts VALUES(?,?,?)", [
+                (review_log, start + 2, "one"), (review_log, start + 20, "two"),
+            ])
+            core.meta_set(self.con, "metrics_history_discovered", True)
+            core.meta_set(self.con, metrics_usage.BACKFILL, 1)
+
+            def table():
+                return {Path(r[0]).stem: tuple(r)[1:] for r in self.con.execute("""
+                    SELECT log,started_at,finished_at,tokens,tool_calls,help_calls,dev_calls,wait_calls,
+                           input_tokens,cache_read_tokens,cache_write_tokens,output_tokens
+                    FROM metric_agent_runs""")}
+
+            before = table()
+            # Without an agy reader, backfill waits without marking itself done.
+            with patch.object(metrics_usage, "reader", lambda tool: None):
+                metrics_usage._backfill_agy(self.con)
+                self.assertIsNone(core.meta_get(self.con, metrics_usage.AGY_BACKFILL))
+                self.assertIsNone(core.meta_get(self.con, metrics_usage.TOKEN_RETRY))
+
+            with patch.object(metrics_usage, "reader", lambda tool: FakeAgyReader() if tool == "agy" else None):
+                metrics_usage._backfill_agy(self.con)
+                self.assertEqual(table(), before)
+                self.assertEqual(set(core.meta_get(self.con, metrics_usage.TOKEN_RETRY)),
+                                 {str(root / "found.log"), review_log, str(root / "no-transcript.log")})
+                metrics_usage.collect(self.con)
+                self.assertEqual(table(), {
+                    **before,
+                    "found": (start, start + 60, 39, 1, 1, 1, 1, 20, 10, 5, 4),
+                    "review": (start, start + 60, 205, 1, 0, 0, 0, 70, 110, 0, 25),
+                })
+                shares = [tuple(r) for r in self.con.execute("""
+                    SELECT r.ticket_gid,r.tokens,s.input_tokens,s.cache_read_tokens,s.cache_write_tokens,s.output_tokens
+                    FROM metric_review_tokens r
+                    LEFT JOIN metric_review_token_split s USING (log,ticket_gid)
+                    ORDER BY r.ticket_gid""")]
+                self.assertEqual(shares, [("one", 90, 30, 50, 0, 10), ("two", 115, 40, 60, 0, 15)])
+                self.assertEqual(core.meta_get(self.con, metrics_usage.TOKEN_RETRY), [])
+                self.assertTrue(core.meta_get(self.con, metrics_usage.AGY_BACKFILL))
+                self.con.execute("UPDATE metric_agent_runs SET tokens=NULL WHERE log LIKE '%found.log'")
+                with patch.object(metrics_usage, "measure", side_effect=AssertionError):
+                    metrics_usage.collect(self.con)  # once per DB
+
     def test_backfill_reads_plain_codex_sessions_while_the_decoder_is_down(self):
         start = metrics_usage.timestamp("2020-01-06T12:00:00Z")
         usage = {"input_tokens": 1300, "cached_input_tokens": 1100, "output_tokens": 50}
