@@ -665,8 +665,8 @@ class AgentReaderTest(unittest.TestCase):
         log = self.root / "agy-metrics.log"
         Path(f"{log}.conversation").write_text(SID)
         meta = {"agent": "agy", "cwd": str(self.cwd), "started": self.start, "transcript_home": str(agy_home)}
-        tool, tokens, tool_count, _, _ = metrics_usage.measure(log, meta, self.start, self.end)
-        self.assertEqual((tool, tokens, tool_count), ("agy", (1000, 300, 0, 100), 3))
+        tool, tokens, tool_count, _, _, sub_calls, sub_tokens = metrics_usage.measure(log, meta, self.start, self.end)
+        self.assertEqual((tool, tokens, tool_count, sub_calls, sub_tokens), ("agy", (1000, 300, 0, 100), 3, 1, 870))
 
     def test_agy_runner_turn_usage_and_transcript_answer(self):
         agy_home = self.root / "agy-runner"
@@ -887,8 +887,9 @@ class AgentReaderTest(unittest.TestCase):
         log = self.root / "codex-sub.log"
         log.write_text(codex_header(parent_id), encoding="utf-8")
         meta_obj = {"agent": "codex", "cwd": str(self.cwd), "started": self.start, "transcript_home": str(home)}
-        tool_name, tokens, tool_count, _, _ = metrics_usage.measure(log, meta_obj, self.start, self.end)
-        self.assertEqual((tool_name, tokens, tool_count), ("codex", (900, 520, 0, 80), 7))
+        tool_name, tokens, tool_count, _, _, sub_calls, sub_tokens = metrics_usage.measure(log, meta_obj, self.start, self.end)
+        self.assertEqual((tool_name, tokens, tool_count, sub_calls, sub_tokens),
+                         ("codex", (900, 520, 0, 80), 7, 5, 980))
 
     def test_codex_reader_subagents_zst_and_decoder_unavailable(self):
         home = self.root / "codex-sub-zst"

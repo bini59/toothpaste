@@ -455,7 +455,7 @@ class MetricsTests(unittest.TestCase):
                 self.con.execute("UPDATE metric_review_tokens SET tokens=40 WHERE ticket_gid='one'")
                 self.assertEqual(metrics_usage.measure(
                     work, metrics_usage._meta(work), start, start + 60, (start, start + 20), ("one", "two"),
-                ), ("claude", (30, 60, 51, 17), 3, [1, 1, 2], {"one": (17, 43, 32, 12), "two": (13, 17, 19, 5)}))
+                ), ("claude", (30, 60, 51, 17), 3, [1, 1, 2], {"one": (17, 43, 32, 12), "two": (13, 17, 19, 5)}, 0, 70))
                 claude.unlink()
                 self.assertEqual(metrics_usage.measure(work, metrics_usage._meta(work), start, start + 60)[1:3],
                                  ((30, 60, 51, 14), 3))
@@ -604,7 +604,8 @@ class MetricsTests(unittest.TestCase):
             def locate(self, meta, sid, *, subagents=False):
                 return Path("/tmp/fake-agy-transcript.jsonl") if sid == session else None
 
-            def read(self, path, s, e, *, on_call=None, on_tool=None, on_text=None, subagents=False):
+            def read(self, path, s, e, *, on_call=None, on_tool=None, on_text=None,
+                     on_subagent_call=None, on_subagent_tool=None, subagents=False):
                 if on_call:
                     on_call(s + 5, (100, 40, 10, 25))
                 if on_tool:
@@ -626,10 +627,11 @@ class MetricsTests(unittest.TestCase):
             Path(f"{log}.conversation").write_text(f"{session}\n")
             meta = {"agent": "agy", "cwd": tmp, "started": start}
             with patch.object(metrics_usage, "reader", lambda tool: FakeAgyReader() if tool == "agy" else None):
-                tool, tokens, calls, patterns, _ = metrics_usage.measure(log, meta, start, start + 60)
+                tool, tokens, calls, patterns, _, sub_calls, sub_tokens = metrics_usage.measure(log, meta, start, start + 60)
         self.assertEqual(tool, "agy")
         self.assertEqual(tokens, (100, 40, 10, 25))
         self.assertEqual(calls, 8)
+        self.assertEqual((sub_calls, sub_tokens), (0, 0))
         # HELP: t1, t4 (2); DEV: t2, t4, t5 (3); WAIT: t3, t4, t6 (3)
         self.assertEqual(patterns, [2, 3, 3])
 
@@ -643,7 +645,8 @@ class MetricsTests(unittest.TestCase):
             def locate(self, meta, sid, *, subagents=False):
                 return Path(f"/tmp/{sid}.jsonl") if sid in (work_sid, review_sid) else None
 
-            def read(self, path, s, e, *, on_call=None, on_tool=None, on_text=None, subagents=False):
+            def read(self, path, s, e, *, on_call=None, on_tool=None, on_text=None,
+                     on_subagent_call=None, on_subagent_tool=None, subagents=False):
                 if path.stem == work_sid:
                     if on_call:
                         on_call(s + 5, (20, 10, 5, 4))
@@ -894,6 +897,71 @@ class MetricsTests(unittest.TestCase):
         })
         self.assertNotIn("errors_agy", values)
         self.assertNotIn("conflict_rework_agy", values)
+
+    def test_subagent_weekly_metrics_overall_and_per_tool(self):
+        start = metrics_usage.timestamp(MONDAY)
+        hour = 3600
+        # 4 produced tickets:
+        # - codex-1: 2 work runs (2 + 1 = 3 calls; 300/1000 and 100/500 tokens), plus 1 post-prod run (excluded from ticket)
+        # - codex-2: 1 work run (0 calls, 0/500 tokens)
+        # - claude-1: 1 work run (4 calls, 400/1000 tokens)
+        # - agy-1: 1 work run (1 call, 200/800 tokens) + 1 unreadable work run (NULL, excluded from n)
+        for gid in ("codex-1", "codex-2", "claude-1", "agy-1"):
+            self.pr(gid, metrics.iso(start + 10 * hour))
+        self.con.executemany("""INSERT INTO metric_agent_runs(
+                                  log,kind,ticket_gid,started_at,finished_at,tool,tokens,tool_calls,
+                                  help_calls,dev_calls,wait_calls,subagent_calls,subagent_tokens)
+                                VALUES(?,?,?,?,?,?,?,?,0,0,0,?,?)""", [
+            ("cx1-a.log", "work", "codex-1", start + hour, start + 2 * hour, "codex", 1000, 10, 2, 300),
+            ("cx1-b.log", "work", "codex-1", start + 3 * hour, start + 4 * hour, "codex", 500, 5, 1, 100),
+            ("cx1-post.log", "work", "codex-1", start + 12 * hour, start + 13 * hour, "codex", 500, 4, 5, 250),
+            ("cx2.log", "work", "codex-2", start + hour, start + 2 * hour, "codex", 500, 6, 0, 0),
+            ("cl1.log", "work", "claude-1", start + hour, start + 2 * hour, "claude", 1000, 8, 4, 400),
+            ("agy1.log", "work", "agy-1", start + hour, start + 2 * hour, "agy", 800, 7, 1, 200),
+            ("agy1-unreadable.log", "work", "agy-1", start + 3 * hour, start + 4 * hour, "agy", 400, None, None, None),
+            ("rev-claude.log", "review", None, start + 5 * hour, start + 6 * hour, "claude", 200, 3, 0, 0),
+        ])
+        report = metrics.report(self.con, at=start + 24 * hour)
+        values = report["weeks"][-1]["values"]
+        expected = {
+            # Overall:
+            # runs with subagent_calls not None: 7 runs (2, 1, 5, 0, 4, 1, 0) -> sum=13, mean=1.857, >0: 5/7=0.7143
+            # runs with subagent_tokens & tokens not None: 7 runs -> sub=1250 / total=4500 = 0.2778
+            # tickets: codex-1(3), codex-2(0), claude-1(4), agy-1(1) -> mean=2.0, n=4, >0: 3/4=0.75
+            "subagent_calls_per_run": (round(13 / 7, 3), 7),
+            "subagent_run_rate": (round(5 / 7, 4), 7),
+            "subagent_calls_per_ticket": (2.0, 4),
+            "subagent_ticket_rate": (0.75, 4),
+            "subagent_token_share": (round(1250 / 4500, 4), 7),
+            # Codex: 4 runs (2, 1, 5, 0) -> mean=2.0, >0: 3/4=0.75; tokens: 650/2500=0.26
+            # tickets: codex-1(3), codex-2(0) -> mean=1.5, n=2, >0: 0.5
+            "subagent_calls_per_run_codex": (2.0, 4),
+            "subagent_run_rate_codex": (0.75, 4),
+            "subagent_calls_per_ticket_codex": (1.5, 2),
+            "subagent_ticket_rate_codex": (0.5, 2),
+            "subagent_token_share_codex": (0.26, 4),
+            # Claude: 2 runs (4, 0) -> mean=2.0, >0: 0.5; tokens: 400/1200=0.3333
+            # tickets: claude-1(4) -> mean=4.0, n=1, >0: 1.0
+            "subagent_calls_per_run_claude": (2.0, 2),
+            "subagent_run_rate_claude": (0.5, 2),
+            "subagent_calls_per_ticket_claude": (4.0, 1),
+            "subagent_ticket_rate_claude": (1.0, 1),
+            "subagent_token_share_claude": (round(400 / 1200, 4), 2),
+            # agy: 1 readable run (1) -> mean=1.0, >0: 1.0; tokens: 200/800=0.25 (unreadable excluded)
+            # tickets: agy-1(1) -> mean=1.0, n=1, >0: 1.0
+            "subagent_calls_per_run_agy": (1.0, 1),
+            "subagent_run_rate_agy": (1.0, 1),
+            "subagent_calls_per_ticket_agy": (1.0, 1),
+            "subagent_ticket_rate_agy": (1.0, 1),
+            "subagent_token_share_agy": (0.25, 1),
+        }
+        for key, (value, n) in expected.items():
+            self.assertEqual(values[key], {"value": value, "n": n}, key)
+        # Empty week returns None and n=0
+        empty = report["weeks"][0]["values"]
+        for key in ("subagent_calls_per_run", "subagent_run_rate", "subagent_calls_per_ticket",
+                    "subagent_ticket_rate", "subagent_token_share"):
+            self.assertEqual(empty[key], {"value": None, "n": 0}, key)
 
 
 if __name__ == "__main__":
