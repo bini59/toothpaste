@@ -354,6 +354,8 @@ def run(args, *, milestone=None, milestone_parent=False, with_subtasks=False):
 
 
 def command(args):
+    if args.op == "create" and os.environ.get("TP_AGENT"):
+        raise SystemExit("에이전트는 `tp notion create`로 티켓을 만들 수 없어요. `tp ticket create` 또는 `tp milestone create`를 사용하세요.")
     try:
         result = run(args)
         result.pop("gid", None)  # keep the original tp notion output
@@ -365,7 +367,7 @@ def command(args):
 def register(parsers):
     group = parsers.add_parser("notion", help="프로젝트에 연결된 Notion DB의 티켓 생성·편집")
     ops = group.add_subparsers(dest="op", required=True)
-    for op, help_text in (("create", "페이지를 만들고 티켓 키와 링크 받기"), ("update", "지정한 속성·본문 수정"),
+    for op, help_text in (("create", "페이지를 만들고 티켓 키와 링크 받기 (CLI 전용; 에이전트는 tp ticket create / tp milestone create 사용)"), ("update", "지정한 속성·본문 수정"),
                           ("status", "DB의 상태 선택지 조회 또는 변경"), ("tag", "태그 추가·제거"),
                           ("comment", "티켓 페이지에 댓글 추가")):
         p = ops.add_parser(op, help=help_text)

@@ -263,3 +263,14 @@ class TicketWriteTest(unittest.TestCase):
         self.project("none")
         p = subprocess.run([*args, "--milestone", "91"], capture_output=True, text=True, env=env)
         self.assertEqual((p.returncode, p.stdout, json.loads(p.stderr)["code"]), (4, "", "milestone_unsupported"))
+
+    def test_prompts_enforce_ticket_and_milestone_create(self):
+        for name in ("chat.md", "work_brief.md"):
+            text = (core.ROOT / "prompts" / name).read_text(encoding="utf-8")
+            self.assertIn("ticket create", text, name)
+            self.assertIn("milestone create", text, name)
+            self.assertIn("asana create", text, name)
+            self.assertIn("notion create", text, name)
+            self.assertIn("gh issue create", text, name)
+            self.assertIn("MCP", text, name)
+            self.assertIn("general documents", text, name)
