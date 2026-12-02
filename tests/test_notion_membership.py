@@ -1,6 +1,7 @@
 """Shared task DB membership through the dashboard, CLI and sync against a paginated Notion fixture."""
 import io
 import json
+import os
 from unittest import mock
 
 from test_notion import DOCS_DB, HOME_DB, MEMBER, OWNER, TEAM_DB, NotionDashboard, page, uid
@@ -14,6 +15,7 @@ def relation(*ids):
 class NotionMembershipTest(NotionDashboard):
     def setUp(self):
         super().setUp()
+        self.enterContext(mock.patch.dict(os.environ, {"TP_AGENT": ""}))
         notion.save_app("app-id", "app-secret")
         self.cfg = {"connection_id": self.connect("team"), "data_source_id": TEAM_DB, "people_property": "people-id",
                     "tag_property": "tag-id", "tag_option": "tp-id", "status_property": "status-id",

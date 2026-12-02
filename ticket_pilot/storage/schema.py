@@ -137,7 +137,8 @@ CREATE TABLE IF NOT EXISTS metric_agent_runs (
   -- TOOTHPASTE-123: tokens split (tokens = their sum). Cache-excluded (new work) = input + cache_write + output.
   -- split_unreadable = 1: measured before the split and its re-read found no session file or another total (no commas here: SQLite DROP COLUMN)
   input_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, output_tokens INTEGER,
-  split_unreadable INTEGER
+  split_unreadable INTEGER,
+  subagent_calls INTEGER, subagent_tokens INTEGER
 );
 CREATE INDEX IF NOT EXISTS metric_agent_pending ON metric_agent_runs(finished_at,started_at DESC);
 CREATE TABLE IF NOT EXISTS metric_review_starts (

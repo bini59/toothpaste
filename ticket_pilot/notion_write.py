@@ -4,7 +4,9 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import sqlite3
+import urllib.parse
 import uuid
 from contextlib import contextmanager
 from datetime import date
@@ -15,6 +17,10 @@ from . import core, notion, notion_membership, notion_tickets
 
 class InvalidFields(notion.NotionError):
     """The requested values cannot be written to the configured columns."""
+
+
+class DepNotFound(notion.PageNotFound):
+    """A referenced dependency page is absent from the selected data source."""
 
 
 class MilestoneUnsupported(notion.NotionError):
@@ -39,6 +45,49 @@ def page_lock(page_id):
         yield
 
 
+_UUID_RE = re.compile(r"(?:^|[-/])([0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
+
+
+def parse_page_id(ref):
+    """Extract a canonical Notion page UUID from NT-..., notion:..., bare UUID, or Notion page URL."""
+    text = (ref or "").strip()
+    if not text:
+        return None
+    parsed = urllib.parse.urlparse(text)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme in ("http", "https", "notion") and (
+        host == "notion.so" or host.endswith(".notion.so") or host == "notion.site" or host.endswith(".notion.site")
+    ):
+        for value in urllib.parse.parse_qs(parsed.query).get("p", ()):
+            try:
+                return str(uuid.UUID(value))
+            except ValueError:
+                pass
+        segment = parsed.path.rstrip("/").rsplit("/", 1)[-1]
+        if match := _UUID_RE.search(segment):
+            try:
+                return str(uuid.UUID(match.group(1)))
+            except ValueError:
+                pass
+        return None
+    raw = text[3:] if text[:3].upper() == "NT-" else text.removeprefix("notion:")
+    if len(raw) in (32, 36):
+        try:
+            return str(uuid.UUID(raw))
+        except ValueError:
+            pass
+    return None
+
+
+def _milestone_query_filter(schema, cfg):
+    prop, option = (cfg[k] for k in notion_tickets.MILESTONE_KIND_FIELDS)
+    notion_tickets.milestone_tag_filters(schema, {(prop, option)})
+    col = schema[prop]
+    name = next(o["name"] for o in col["options"] if o["id"] == option)
+    condition = {"contains" if col["type"] == "multi_select" else "equals": name}
+    return {"property": col["name"], col["type"]: condition}
+
+
 def _rich_text(text):
     if not text.strip():
         raise notion.NotionError("빈 텍스트를 입력할 수 없어요")
@@ -56,10 +105,10 @@ def _option(column, value, *, new_tag=False, by_id=False):
 
 
 class ProjectPages:
-    def __init__(self, con, cfg, *, source=None):
+    def __init__(self, con, cfg, *, source=None, client=None):
         self.con = con
         self.cfg = cfg
-        self.client = notion.Client(con, cfg["connection_id"])
+        self.client = client or notion.Client(con, cfg["connection_id"])
         self.source = source or cfg["data_source_id"]
 
     @cached_property
@@ -94,34 +143,36 @@ class ProjectPages:
             props[self.column("date")["id"]] = {"date": value}
         return props
 
-    def find_parent(self, ref, *, milestone=False):
-        page_id = None
-        raw = ref.removeprefix("notion:")
-        if ref[:3].upper() == "NT-" or notion.valid_id(raw):
-            try:
-                page_id = str(uuid.UUID(ref[3:] if ref[:3].upper() == "NT-" else raw))
-            except ValueError:
-                pass  # a task title can also start with NT-
+    def find_parent(self, ref, *, milestone=False, label="부모 작업"):
+        target_source = self.cfg["milestone_data_source_id"] if milestone else self.source
+        page_id = parse_page_id(ref)
         if not page_id:
-            if not ref.strip():
-                raise notion.NotionError("부모 작업의 제목이나 티켓 키를 입력하세요")
-            rows = self.client.rows(self.source, query_filter={"property": self.column("title")["name"],
-                                                                "title": {"contains": ref}})
-            candidates = [r for r in rows if r["name"] == ref] or rows
+            query = (ref or "").strip()
+            kind = "마일스톤" if milestone else label
+            if not query:
+                raise notion.PageNotFound(f"{kind}의 제목이나 티켓 키를 입력하세요")
+            target = self if target_source == self.source else ProjectPages(self.con, self.cfg, source=target_source, client=self.client)
+            title_filter = {"property": target.column("title")["name"], "title": {"contains": query}}
+            if milestone and target_source == self.source:
+                query_filter = {"and": [title_filter, _milestone_query_filter(target.schema, self.cfg)]}
+            else:
+                query_filter = title_filter
+            rows = self.client.rows(target_source, query_filter=query_filter)
+            candidates = [r for r in rows if r["name"] == query] or rows
             if not candidates:
-                raise notion.NotionError(f"작업 DB에서 부모 작업을 찾을 수 없어요: {ref}")
+                db_label = "마일스톤 DB" if milestone and target_source != self.source else "작업 DB"
+                raise notion.PageNotFound(f"{db_label}에서 {kind}을 찾을 수 없어요: {ref}")
             if len(candidates) > 1:
                 choices = ", ".join(f"{r['name']} ({notion_tickets.ticket_key(r['id'])})" for r in candidates[:10])
-                raise notion.NotionError(f"부모 작업 후보가 여러 개예요. 티켓 키를 지정하세요: {choices}")
+                raise notion.PageNotFound(f"{kind} 후보가 여러 개예요. 티켓 키를 지정하세요: {choices}")
             page_id = candidates[0]["id"]
-        source = self.cfg["milestone_data_source_id"] if milestone else self.source
         try:
-            page = self.client.page(page_id, source)
+            page = self.client.page(page_id, target_source)
         except notion.APIError as e:
             if e.status == 404:
                 raise notion.PageNotFound(f"{ref}: {e}") from e
             raise
-        if milestone and source == self.source:
+        if milestone and target_source == self.source:
             kinds = notion_tickets.milestone_tag_filters(self.schema, notion_tickets.milestone_kinds([self.cfg]))
             if not any(tagged(page) for tagged in kinds.values()):
                 raise notion.PageNotFound(f"이 프로젝트의 마일스톤 태그가 없는 페이지예요: {ref}")
@@ -136,6 +187,21 @@ class ProjectPages:
             if not col:
                 raise InvalidFields("프로젝트 설정에서 상위 항목 관계 열을 먼저 골라 주세요")
             props[col["id"]] = {"relation": [{"id": self.find_parent(milestone or args.parent, milestone=bool(milestone))}]}
+        if deps := getattr(args, "depends_on", None):
+            col = notion_membership.relation_column(self.schema, self.cfg, "blocked_by")
+            if not col:
+                raise InvalidFields("프로젝트 설정에서 선행 작업 관계 열을 먼저 골라 주세요")
+            if col["id"] in props:
+                raise InvalidFields("선행 작업 관계 열은 다른 관계 열과 따로 골라 주세요")
+            dep_ids = []
+            for ref in dict.fromkeys(deps):
+                try:
+                    dep_id = self.find_parent(ref, label="선행 작업")
+                except notion.PageNotFound as e:
+                    raise DepNotFound(str(e)) from e
+                if dep_id not in dep_ids:
+                    dep_ids.append(dep_id)
+            props[col["id"]] = {"relation": [{"id": dep_id} for dep_id in dep_ids]}
         task_db = self.source == self.cfg["data_source_id"]
         if task_db and (col := notion_membership.relation_column(self.schema, self.cfg, "project")):
             row = self.cfg["project_page_id"]
@@ -288,6 +354,31 @@ class ProjectPages:
             raise notion.NotionError("댓글 ID를 확인할 수 없어요. 다시 요청하기 전에 Notion 페이지에서 댓글을 확인하세요")
 
 
+def list_milestones(con, cfg, query=None):
+    source = cfg["milestone_data_source_id"]
+    same_db = source == cfg["data_source_id"]
+    pages = ProjectPages(con, cfg, source=source)
+    filters = []
+    if same_db:
+        filters.append(_milestone_query_filter(pages.schema, cfg))
+    if query:
+        filters.append({"property": pages.column("title")["name"], "title": {"contains": query}})
+    body = {"result_type": "page"}
+    if filters:
+        body["filter"] = filters[0] if len(filters) == 1 else {"and": filters}
+    items = []
+    for page in pages.client.items(f"/data_sources/{source}/query", body):
+        if not notion.active_page(page):
+            continue
+        page_id = page["id"]
+        title = notion.page_title(page) or "제목 없음"
+        if query and query.casefold() not in title.casefold():
+            continue
+        url = page.get("url") or "https://www.notion.so/" + page_id.replace("-", "")
+        items.append({"key": notion_tickets.ticket_key(page_id), "gid": "notion:" + page_id, "title": title, "url": url})
+    return items
+
+
 def run(args, *, milestone=None, milestone_parent=False, with_subtasks=False):
     if os.environ.get("TP_AGENT", "").startswith("auto-"):
         raise notion.NotionError("자동화 에이전트는 Notion 페이지를 수정할 수 없어요")
@@ -354,6 +445,8 @@ def run(args, *, milestone=None, milestone_parent=False, with_subtasks=False):
 
 
 def command(args):
+    if args.op == "create" and os.environ.get("TP_AGENT"):
+        raise SystemExit("에이전트는 `tp notion create`로 티켓을 만들 수 없어요. `tp ticket create` 또는 `tp milestone create`를 사용하세요.")
     try:
         result = run(args)
         result.pop("gid", None)  # keep the original tp notion output
@@ -365,7 +458,7 @@ def command(args):
 def register(parsers):
     group = parsers.add_parser("notion", help="프로젝트에 연결된 Notion DB의 티켓 생성·편집")
     ops = group.add_subparsers(dest="op", required=True)
-    for op, help_text in (("create", "페이지를 만들고 티켓 키와 링크 받기"), ("update", "지정한 속성·본문 수정"),
+    for op, help_text in (("create", "페이지를 만들고 티켓 키와 링크 받기 (CLI 전용; 에이전트는 tp ticket create / tp milestone create 사용)"), ("update", "지정한 속성·본문 수정"),
                           ("status", "DB의 상태 선택지 조회 또는 변경"), ("tag", "태그 추가·제거"),
                           ("comment", "티켓 페이지에 댓글 추가")):
         p = ops.add_parser(op, help=help_text)
@@ -380,6 +473,7 @@ def register(parsers):
             p.add_argument("--due", help="YYYY-MM-DD 또는 none")
         if op == "create":
             p.add_argument("--parent", help="같은 작업 DB에 있는 부모 티켓 키 (NT-…) 또는 제목")
+            p.add_argument("--depends-on", action="append", help="선행 작업 티켓 키 (NT-…) 또는 제목 (반복 가능)")
             p.add_argument("--tag", action="append", help="태그 이름 (반복 가능)")
             p.add_argument("--status", help="상태 선택지 이름 또는 ID")
         elif op == "status":

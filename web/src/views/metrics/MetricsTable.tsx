@@ -1,12 +1,12 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { Button, Card } from "../../ui";
+import { Button, Card, cn } from "../../ui";
 
-const rowHeight = 48;
+const defaultRowHeight = 48;
 const headerHeight = 36;
 
-export function MetricsTable<T>({ label, columns, rows, rowKey, renderRow }: {
+export function MetricsTable<T>({ label, columns, rows, rowKey, renderRow, rowHeight = defaultRowHeight }: {
   label: string; columns: { label: string; className?: string }[]; rows: T[];
-  rowKey: (row: T) => number | string; renderRow: (row: T) => ReactNode;
+  rowKey: (row: T) => number | string; renderRow: (row: T) => ReactNode; rowHeight?: number;
 }) {
   const [offset, setOffset] = useState(0);
   const [perPage, setPerPage] = useState(1);
@@ -19,14 +19,14 @@ export function MetricsTable<T>({ label, columns, rows, rowKey, renderRow }: {
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [rowHeight]);
   const pages = Math.max(1, Math.ceil(rows.length / perPage));
   const page = Math.min(Math.floor(offset / perPage), pages - 1);
   const prev = () => setOffset((page - 1) * perPage);
   const next = () => setOffset((page + 1) * perPage);
 
   return (
-    <Card className="flex min-h-[126px] min-w-0 flex-1 flex-col">
+    <Card className={cn("flex min-w-0 flex-1 flex-col", rowHeight > defaultRowHeight ? "min-h-[140px]" : "min-h-[126px]")}>
       <div ref={host} className="min-h-0 flex-1">
         <table aria-label={label} className="w-full table-fixed text-left text-sm tabular-nums">
           <thead className="bg-grey-50 text-xs text-text-muted">

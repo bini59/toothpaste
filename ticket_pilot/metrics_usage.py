@@ -23,6 +23,7 @@ DEV = re.compile(SHELL_START + r"(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|st
                  r"(?:uvicorn|gunicorn)\s+\w|flask\s+run\b|docker\s+compose\s+(?:up|restart)\b)")
 WAIT = re.compile(SHELL_START + r"(?:sleep\s+(?:\d|\$)|for\s+\w+\s+in\s+\$\(\s*seq\b|until\s+)")
 SCRIPT_CMD = re.compile(r"""["']?cmd["']?\s*:\s*(?:String\.raw\s*)?(?P<q>["'`])(?P<body>(?:\\.|(?!(?P=q))[\s\S])*)(?P=q)""")
+SUBAGENT_TOOLS = {"agent", "task", "spawn_agent", "invoke_subagent"}
 
 
 def _meta(log: Path) -> dict:
@@ -165,12 +166,15 @@ def _add(total, counts):
 
 def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owners=(), decode_zst=True):
     """Read the session's transcripts. Return token counts (input, cache read, cache write, output), numeric tool
-    counts and review token shares (the same 4-tuples). decode_zst=False: the caller already found the decoder down,
-    so a compressed rollout raises DecoderUnavailable without another attempt (a plain one is still read)."""
+    counts, review token shares (the same 4-tuples), and subagent call/token totals. decode_zst=False: the caller
+    already found the decoder down, so a compressed rollout raises DecoderUnavailable without another attempt (a plain
+    one is still read)."""
     seen = set()
     patterns = [0, 0, 0]
     tokens = None
     shares = dict.fromkeys(owners)
+    subagent_calls = 0
+    subagent_tokens = 0
 
     def on_call(at, counts):
         nonlocal tokens
@@ -179,20 +183,35 @@ def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owne
             owner = owners[max(0, bisect.bisect_right(boundaries, at) - 1)]
             shares[owner] = _add(shares[owner], counts)
 
+    def on_subagent_call(at, counts):
+        nonlocal subagent_tokens
+        subagent_tokens += sum(counts)
+
     def on_tool(ident, name, args):
+        nonlocal subagent_calls
         if isinstance(ident, str):
             if ident in seen:
                 return
             seen.add(ident)
         else:
             return
-        name = name.lower().rsplit(".", 1)[-1] if isinstance(name, str) else ""
+        name = name.lower().rsplit(".", 1)[-1].rsplit(":", 1)[-1] if isinstance(name, str) else ""
+        if name in SUBAGENT_TOOLS:
+            subagent_calls += 1
         if name == "exec" and isinstance(args, str):  # Codex's script tool can invoke several shell calls
             commands = [m["body"].replace(r"\n", "\n") for m in SCRIPT_CMD.finditer(args)]
         elif name in SHELL_TOOLS and isinstance(args, dict):
-            command = args.get("command", args.get("cmd"))
+            command = next((v for k in ("command", "cmd", "CommandLine") if (v := args.get(k)) is not None), None)
             if isinstance(command, list):
                 command = " ".join(x for x in command if isinstance(x, str))
+            elif isinstance(command, str) and command.startswith('"'):
+                try:
+                    unwrapped = json.loads(command)
+                except ValueError:
+                    pass
+                else:
+                    if isinstance(unwrapped, str):
+                        command = unwrapped
             commands = [command] if isinstance(command, str) else []
         else:
             commands = []
@@ -205,9 +224,11 @@ def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owne
     if (adapter := reader(tool)) and (path := adapter.locate(meta, session, subagents=True)):
         if path.suffix == ".zst" and not decode_zst:
             raise codex.DecoderUnavailable(f"cannot decode {path}")
-        usage = adapter.read(path, start, end, on_call=on_call, on_tool=on_tool, subagents=True)
+        usage = adapter.read(path, start, end, on_call=on_call, on_tool=on_tool,
+                             on_subagent_call=on_subagent_call, subagents=True)
         readable = usage is not None
-    return tool, tokens, len(seen) if readable else None, patterns, shares
+    return (tool, tokens, len(seen) if readable else None, patterns, shares,
+            subagent_calls if readable else None, subagent_tokens if readable else None)
 
 
 def _total(counts):
@@ -268,10 +289,38 @@ def _end(row, log, start):
             return start
 
 
+def _apply_subagent_backfill(con, row, tool, tokens, calls, patterns, boundaries, owners, shares,
+                             sub_calls, sub_tokens):
+    """Fill subagent_calls/subagent_tokens on a previously completed run. For Codex runs measured before child
+    rollouts were included, update tokens, token split, tool counts, and review shares when child rollouts add
+    tokens on top of the earlier parent total; otherwise keep earlier totals untouched."""
+    if sub_calls is None:
+        return
+    log = row["log"]
+    earlier = row["tokens"]
+    total = _total(tokens)
+    if (tool == "codex" and total is not None and sub_tokens
+            and (earlier or 0) == total - sub_tokens):
+        con.execute("""UPDATE metric_agent_runs SET tool=COALESCE(?,tool),tokens=?,tool_calls=?,
+                       help_calls=?,dev_calls=?,wait_calls=?,input_tokens=?,cache_read_tokens=?,
+                       cache_write_tokens=?,output_tokens=?,split_unreadable=NULL,
+                       subagent_calls=?,subagent_tokens=? WHERE log=?""",
+                    (tool, total, calls, *patterns, *_split(tokens), sub_calls, sub_tokens, log))
+        if row["kind"] == "review":
+            _save_shares(con, log, boundaries, owners, shares)
+        return
+    if earlier is not None and total != earlier:
+        return
+    con.execute("UPDATE metric_agent_runs SET subagent_calls=?,subagent_tokens=? WHERE log=?",
+                (sub_calls, sub_tokens, log))
+
+
 def collect(con, batch=40, budget=8):
     """Called under the tick lock. Commit one execution at a time without a DB lock during transcript I/O."""
     _discover_history(con)
     _backfill_codex(con)
+    _backfill_agy(con)
+    _backfill_subagents(con)
     deadline = time.monotonic() + budget
     # Runs whose zstd decoder failed (unmeasured runs and split backfills alike) go last, the one tried longest ago
     # first. A decoder that keeps failing on one rollout, or a slow one that uses up the budget, must not keep readable
@@ -284,21 +333,34 @@ def collect(con, batch=40, budget=8):
                  OR (finished_at>0 AND started_at IS NOT NULL AND tokens IS NOT NULL
                      AND input_tokens IS NULL AND split_unreadable IS NULL)"""
     rows = con.execute(query).fetchall()
+    seen_logs = {r["log"] for r in rows}
     # Finished runs whose tokens wait for a decoder keep their times (active time counts them) and are listed apart.
     if listed := set(meta_get(con, TOKEN_RETRY) or []):
         waiting = [r for r in con.execute(RETRY_QUERY) if r["log"] in listed]
-        rows += waiting
+        rows += [r for r in waiting if r["log"] not in seen_logs]
+        seen_logs.update(r["log"] for r in waiting)
         if (retry := {r["log"] for r in waiting}) != listed:
             with con:
                 _set_retry(con, retry)
     else:
         retry = set()
+    if sub_listed := set(meta_get(con, SUBAGENT_RETRY) or []):
+        sub_waiting = [r for r in con.execute(SUBAGENT_RETRY_QUERY) if r["log"] in sub_listed]
+        rows += [r for r in sub_waiting if r["log"] not in seen_logs]
+        seen_logs.update(r["log"] for r in sub_waiting)
+        if (subagent_retry := {r["log"] for r in sub_waiting}) != sub_listed:
+            with con:
+                _set_subagent_retry(con, subagent_retry)
+    else:
+        subagent_retry = set()
     rows.sort(key=lambda r: (r["log"] in waits, waits.get(r["log"], 0), r["finished_at"] is not None,
                              -(r["started_at"] or 0)))
     try:
-        done = _collect_rows(con, rows, waits, batch, deadline, retry)
+        done = _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry)
     finally:
-        pending = {r["log"] for r in con.execute(query)} | set(meta_get(con, TOKEN_RETRY) or [])
+        pending = ({r["log"] for r in con.execute(query)}
+                   | set(meta_get(con, TOKEN_RETRY) or [])
+                   | set(meta_get(con, SUBAGENT_RETRY) or []))
         if (waits := {log: at for log, at in waits.items() if log in pending}) != before:
             with con:
                 meta_set(con, DECODER_WAITS, waits)
@@ -310,13 +372,19 @@ DECODER_WAITS = "codex_decoder_waits"
 # or a Codex run from before .jsonl.zst was read). Their started_at/finished_at stay as recorded.
 TOKEN_RETRY = "codex_token_retry"
 RETRY_QUERY = "SELECT * FROM metric_agent_runs WHERE finished_at>0 AND started_at IS NOT NULL AND tokens IS NULL"
+SUBAGENT_RETRY = "subagent_metrics_retry"
+SUBAGENT_RETRY_QUERY = "SELECT * FROM metric_agent_runs WHERE finished_at>0 AND started_at IS NOT NULL AND subagent_calls IS NULL"
 
 
 def _set_retry(con, retry):
     meta_set(con, TOKEN_RETRY, sorted(retry))
 
 
-def _collect_rows(con, rows, waits, batch, deadline, retry):
+def _set_subagent_retry(con, retry):
+    meta_set(con, SUBAGENT_RETRY, sorted(retry))
+
+
+def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
     done = 0
     decoder_down = False
     for row in rows:
@@ -327,8 +395,8 @@ def _collect_rows(con, rows, waits, batch, deadline, retry):
             start, end = row["started_at"], row["finished_at"]
             boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
             try:
-                tool, tokens, calls, patterns, shares = measure(log, meta, start, end, boundaries, owners,
-                                                                not decoder_down)
+                tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = measure(
+                    log, meta, start, end, boundaries, owners, not decoder_down)
             except codex.DecoderUnavailable as e:
                 waits[row["log"]] = time.time()
                 decoder_down = decoder_down or not isinstance(e, codex.DecoderKilled)
@@ -336,22 +404,30 @@ def _collect_rows(con, rows, waits, batch, deadline, retry):
                     break
                 continue
             except (OSError, ValueError, TypeError, OverflowError):
-                tokens = calls = None
+                tokens = calls = sub_calls = sub_tokens = None
             retry.discard(row["log"])
+            in_subagent = row["log"] in subagent_retry
+            if in_subagent:
+                subagent_retry.discard(row["log"])
             with con:
                 # A re-read that finds nothing keeps what was measured before; the times never change here.
                 if tokens is not None or calls is not None:
                     con.execute("""UPDATE metric_agent_runs SET tool=COALESCE(?,tool),tokens=?,tool_calls=?,
                                    help_calls=?,dev_calls=?,wait_calls=?,input_tokens=?,cache_read_tokens=?,
-                                   cache_write_tokens=?,output_tokens=? WHERE log=?""",
-                                (tool, _total(tokens), calls, *patterns, *_split(tokens), str(log)))
+                                   cache_write_tokens=?,output_tokens=?,subagent_calls=?,subagent_tokens=?
+                                   WHERE log=?""",
+                                (tool, _total(tokens), calls, *patterns, *_split(tokens),
+                                 sub_calls, sub_tokens, str(log)))
                     _save_shares(con, log, boundaries, owners, shares)
                 _set_retry(con, retry)
+                if in_subagent:
+                    _set_subagent_retry(con, subagent_retry)
         elif row["finished_at"] is not None:
             start, end = row["started_at"], row["finished_at"]
             boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
             try:
-                tokens, shares = measure(log, meta, start, end, boundaries, owners, not decoder_down)[1::3]
+                tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = measure(
+                    log, meta, start, end, boundaries, owners, not decoder_down)
             except codex.DecoderUnavailable as e:
                 # A compressed rollout that could not be decoded now: read it on a later tick, after the others.
                 # Without a decoder, later compressed rollouts are skipped without another attempt (plain .jsonl ones
@@ -364,9 +440,19 @@ def _collect_rows(con, rows, waits, batch, deadline, retry):
                     break
                 continue
             except (OSError, ValueError, TypeError, OverflowError):
-                tokens, shares = None, {}
+                tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = None, None, None, (0, 0, 0), {}, None, None
+            needs_split = (row["tokens"] is not None and row["input_tokens"] is None
+                           and row["split_unreadable"] is None)
+            in_subagent = row["log"] in subagent_retry
+            if in_subagent:
+                subagent_retry.discard(row["log"])
             with con:
-                _backfill_split(con, row, tokens, shares)
+                if needs_split:
+                    _backfill_split(con, row, tokens, shares)
+                if in_subagent:
+                    _apply_subagent_backfill(con, row, tool, tokens, calls, patterns,
+                                             boundaries, owners, shares, sub_calls, sub_tokens)
+                    _set_subagent_retry(con, subagent_retry)
         elif start is None:
             if row["handle"] and runner.running(row["handle"]):
                 continue
@@ -376,7 +462,8 @@ def _collect_rows(con, rows, waits, batch, deadline, retry):
         elif (end := _end(row, log, start)) is not None:
             boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
             try:
-                tool, tokens, calls, patterns, shares = measure(log, meta, start, end, boundaries, owners)
+                tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = measure(
+                    log, meta, start, end, boundaries, owners)
             except codex.DecoderUnavailable as e:
                 # zstd is missing, cannot run or was killed: record the run's times now (active time needs no
                 # session) and read its tokens on a later tick, after the others. It does not count toward the
@@ -396,12 +483,14 @@ def _collect_rows(con, rows, waits, batch, deadline, retry):
                 continue
             except (OSError, ValueError, TypeError, OverflowError):
                 # An unreadable retained log still counts toward coverage and must not hold up newer runs.
-                tool, tokens, calls, patterns, shares = None, None, None, (0, 0, 0), dict.fromkeys(owners)
+                tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = (
+                    None, None, None, (0, 0, 0), dict.fromkeys(owners), None, None)
             with con:
                 con.execute("""UPDATE metric_agent_runs SET started_at=?,finished_at=?,tool=?,tokens=?,tool_calls=?,
                                help_calls=?,dev_calls=?,wait_calls=?,input_tokens=?,cache_read_tokens=?,
-                               cache_write_tokens=?,output_tokens=? WHERE log=?""",
-                            (start, end, tool, _total(tokens), calls, *patterns, *_split(tokens), str(log)))
+                               cache_write_tokens=?,output_tokens=?,subagent_calls=?,subagent_tokens=? WHERE log=?""",
+                            (start, end, tool, _total(tokens), calls, *patterns, *_split(tokens),
+                             sub_calls, sub_tokens, str(log)))
                 _save_shares(con, log, boundaries, owners, shares)
         else:
             continue
@@ -426,3 +515,37 @@ def _backfill_codex(con):
     with con:
         _set_retry(con, logs | set(meta_get(con, TOKEN_RETRY) or []))
         meta_set(con, BACKFILL, time.time())
+
+
+AGY_BACKFILL = "agy_transcript_backfill"
+
+
+def _backfill_agy(con):
+    """TOOTHPASTE-154, once per DB: list finished agy runs without tokens in TOKEN_RETRY once an agy session reader is
+    available, so collect() fills their tokens, tool calls, and review shares while keeping their recorded times. Runs
+    whose metadata is gone are left alone: collect() could not find their session."""
+    if meta_get(con, AGY_BACKFILL) or reader("agy") is None:
+        return
+    rows = con.execute(f"{RETRY_QUERY} AND tool='agy'")
+    logs = {row["log"] for row in rows.fetchall() if _start(_meta(Path(row["log"]))) is not None}
+    with con:
+        _set_retry(con, logs | set(meta_get(con, TOKEN_RETRY) or []))
+        meta_set(con, AGY_BACKFILL, time.time())
+
+
+SUBAGENT_BACKFILL = "subagent_metrics_backfill"
+
+
+def _backfill_subagents(con):
+    """TOOTHPASTE-162, once per DB: list finished runs without subagent_calls in SUBAGENT_RETRY so collect() fills
+    their subagent_calls and subagent_tokens (and updates Codex tokens/split/tool counts when child rollouts add
+    tokens). Runs already in TOKEN_RETRY or whose metadata is gone are left alone."""
+    if meta_get(con, SUBAGENT_BACKFILL):
+        return
+    token_retry = set(meta_get(con, TOKEN_RETRY) or [])
+    rows = con.execute(SUBAGENT_RETRY_QUERY)
+    logs = {row["log"] for row in rows.fetchall()
+            if row["log"] not in token_retry and _start(_meta(Path(row["log"]))) is not None}
+    with con:
+        _set_subagent_retry(con, logs | set(meta_get(con, SUBAGENT_RETRY) or []))
+        meta_set(con, SUBAGENT_BACKFILL, time.time())

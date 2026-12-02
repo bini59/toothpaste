@@ -19,7 +19,7 @@ INTERVENTIONS = ("ws_set_blocked", "reply", "unblock", "review_override", "check
 MERGE_TARGETS = ("milestone", "staging", "main", "other")
 TOKEN_STAGES = ("work", "review")  # 실행 = work runs (first work, rework, conflict, unblock); 검증 = AI review
 # Agent CLIs a metric can be split by (metric_agent_runs.tool). Each period also reports `<metric>_<tool>`.
-TOOLS = ("codex", "claude")
+TOOLS = ("codex", "claude", "agy")
 STATS = ("mean", "p50", "p75", "p99")
 
 
@@ -282,6 +282,22 @@ def _values(records, start, observed_end, tool=None):
     }
     values |= _token_split(stage_tokens.values())
 
+    work_subagents = defaultdict(list)
+    for r in agents:
+        if r["kind"] == "work" and r["ticket_gid"] and r["subagent_calls"] is not None:
+            work_subagents[r["ticket_gid"]].append((r["started_at"], r["subagent_calls"]))
+    ticket_subagent_calls = []
+    for gid, at in cohort.items():
+        mine = [calls for run_start, calls in work_subagents.get(gid, ()) if run_start is None or run_start <= at]
+        if mine:
+            ticket_subagent_calls.append(sum(mine))
+    values["subagent_calls_per_ticket"] = _sample(ticket_subagent_calls)
+    values["subagent_ticket_rate"] = _metric(
+        round(sum(c > 0 for c in ticket_subagent_calls) / len(ticket_subagent_calls), 4)
+        if ticket_subagent_calls else None,
+        len(ticket_subagent_calls),
+    )
+
     first = [verdict == "approve" for at, verdict, gid in first_reviews.values()
              if _inside(at, start, observed_end) and ours(gid)]
     rounds = defaultdict(int)
@@ -313,6 +329,20 @@ def _values(records, start, observed_end, tool=None):
     values["tools_per_run"] = _sample([r["tool_calls"] for r in readable_agents])
     for key in ("help_calls", "dev_calls", "wait_calls"):
         values[key] = _metric(sum(r[key] for r in readable_agents) if readable_agents else None, len(readable_agents))
+    subagent_runs = [r for r in finished if r["subagent_calls"] is not None]
+    values["subagent_calls_per_run"] = _sample([r["subagent_calls"] for r in subagent_runs])
+    values["subagent_run_rate"] = _metric(
+        round(sum(r["subagent_calls"] > 0 for r in subagent_runs) / len(subagent_runs), 4)
+        if subagent_runs else None,
+        len(subagent_runs),
+    )
+    subagent_token_runs = [r for r in finished if r["subagent_tokens"] is not None and r["tokens"] is not None]
+    total_tokens = sum(r["tokens"] for r in subagent_token_runs)
+    total_subagent_tokens = sum(r["subagent_tokens"] for r in subagent_token_runs)
+    values["subagent_token_share"] = _metric(
+        round(total_subagent_tokens / total_tokens, 4) if total_tokens else None,
+        len(subagent_token_runs),
+    )
 
     # Events (errors, conflict reworks, exits no run links to) are not tied to a run, so they only count in the totals.
     events = [(kind, message) for at, kind, message in stability if tool is None and _inside(at, start, observed_end)]

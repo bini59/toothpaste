@@ -3,20 +3,22 @@ import { Select } from "../../components/Select";
 import { Button, Card } from "../../ui";
 import { MetricChart } from "./MetricChart";
 import { MetricsStatus } from "./MetricsTable";
-import { dateRange, day, display, integer, isPartial, type CiPeriod, type CiStats, type Period, type Report, type View } from "./weeklyData";
+import { dateRange, day, display, integer, isPartial, type AgentTool, type CiPeriod, type CiStats, type Period, type Report, type View } from "./weeklyData";
 
-const measures: { key: string; label: string; count: boolean; sample: string; tool?: "codex" | "claude" }[] = [
+const measures: { key: string; label: string; count: boolean; sample: string; tool?: AgentTool }[] = [
   { key: "ci_per_ticket", label: "티켓당 CI 시간", count: false, sample: "티켓" },
   { key: "ci_per_ticket_codex", label: "티켓당 CI 시간 · Codex", count: false, sample: "티켓", tool: "codex" },
   { key: "ci_per_ticket_claude", label: "티켓당 CI 시간 · Claude", count: false, sample: "티켓", tool: "claude" },
+  { key: "ci_per_ticket_agy", label: "티켓당 CI 시간 · Antigravity", count: false, sample: "티켓", tool: "agy" },
   { key: "ci_runs_per_ticket", label: "티켓당 CI 실행 횟수", count: true, sample: "티켓" },
   { key: "ci_runs_per_ticket_codex", label: "티켓당 CI 실행 횟수 · Codex", count: true, sample: "티켓", tool: "codex" },
   { key: "ci_runs_per_ticket_claude", label: "티켓당 CI 실행 횟수 · Claude", count: true, sample: "티켓", tool: "claude" },
+  { key: "ci_runs_per_ticket_agy", label: "티켓당 CI 실행 횟수 · Antigravity", count: true, sample: "티켓", tool: "agy" },
   { key: "cd_per_release", label: "릴리스 PR당 CD 시간", count: false, sample: "릴리스 PR" },
 ];
 const totalOnly = new Set(["cd_per_release"]);
 
-// The tool buttons above the tabs: 전체 shows the totals, Codex / Claude that tool's CI rows, 비교 every row. CD and
+// The tool buttons above the tabs: 전체 shows the totals, Codex / Claude / Antigravity that tool's CI rows, 비교 every row. CD and
 // the workflow rows have no tool split and stay as totals.
 function measuresFor(view: View) {
   return measures.flatMap((m) => {
