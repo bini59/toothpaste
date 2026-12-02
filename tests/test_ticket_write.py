@@ -264,11 +264,80 @@ class TicketWriteTest(unittest.TestCase):
         p = subprocess.run([*args, "--milestone", "91"], capture_output=True, text=True, env=env)
         self.assertEqual((p.returncode, p.stdout, json.loads(p.stderr)["code"]), (4, "", "milestone_unsupported"))
 
+    def test_milestone_list_asana(self):
+        self.project("asana", asana_gid="77")
+        self.read_asana.return_value = {"data": [
+            {"gid": "10", "name": "Mobile Login", "completed": False, "permalink_url": "https://example.test/10",
+             "tags": [{"name": "Ship"}], "custom_fields": [{"name": "ID", "display_value": "TASK-10"}]},
+            {"gid": "11", "name": "Done Milestone", "completed": True, "permalink_url": "https://example.test/11",
+             "tags": [{"name": "Ship"}], "custom_fields": []},
+            {"gid": "12", "name": "Normal Task", "completed": False, "permalink_url": "https://example.test/12",
+             "tags": [{"name": "work"}], "custom_fields": []},
+            {"gid": "13", "name": "Checkout Flow", "completed": False, "permalink_url": "https://example.test/13",
+             "tags": [{"name": "ship"}], "custom_fields": []},
+        ]}
+        self.doc["settings"]["agent_asana_write"] = False
+        self.project("asana", asana_gid="77")
+        with mock.patch.dict(os.environ, TP_AGENT="auto-review"):
+            res = command("milestone", "list", "--project", "proj", "--json")
+        self.assertEqual(res, {
+            "ok": True, "source": "asana", "project": "proj", "milestones": [
+                {"key": "TASK-10", "gid": "10", "title": "Mobile Login", "url": "https://example.test/10"},
+                {"key": "AS-13", "gid": "13", "title": "Checkout Flow", "url": "https://example.test/13"},
+            ],
+        })
+        filtered = command("milestone", "list", "--project", "proj", "mobile", "--json")
+        self.assertEqual([m["gid"] for m in filtered["milestones"]], ["10"])
+        filtered_opt = command("milestone", "list", "--project", "proj", "--query", "FLOW", "--json")
+        self.assertEqual([m["gid"] for m in filtered_opt["milestones"]], ["13"])
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            cli.main(["milestone", "list", "--project", "proj"])
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(out.getvalue().splitlines(), [
+            "TASK-10  10  Mobile Login  https://example.test/10",
+            "AS-13  13  Checkout Flow  https://example.test/13",
+            "(2)",
+        ])
+
+    def test_milestone_list_github(self):
+        self.project("github")
+        def api(method, path, body=None):
+            self.assertEqual(method, "GET")
+            if path.startswith("repos/example/app/issues"):
+                return [
+                    {"number": 20, "title": "API v2", "html_url": "https://github.com/example/app/issues/20"},
+                    {"number": 21, "title": "PR item", "html_url": "https://github.com/example/app/pull/21", "pull_request": {}},
+                ]
+            if path.startswith("repos/example/tools/issues"):
+                return [{"number": 5, "title": "CLI v2", "html_url": "https://github.com/example/tools/issues/5"}]
+            return []
+        self.gh.side_effect = api
+        res = command("milestone", "list", "--project", "proj", "--json")
+        self.assertEqual(res["source"], "github")
+        self.assertEqual(res["milestones"], [
+            {"key": "OTHER-5", "gid": "gh:example/tools#5", "title": "CLI v2", "url": "https://github.com/example/tools/issues/5"},
+            {"key": "APP-20", "gid": "gh:example/app#20", "title": "API v2", "url": "https://github.com/example/app/issues/20"},
+        ])
+        filtered = command("milestone", "list", "--project", "proj", "-q", "api", "--json")
+        self.assertEqual([m["key"] for m in filtered["milestones"]], ["APP-20"])
+
+    def test_milestone_list_errors(self):
+        self.assertEqual(command("milestone", "list", "--project", "missing", status=4)["code"], "project_not_found")
+        self.project("none")
+        self.assertEqual(command("milestone", "list", "--project", "proj", status=4)["code"], "source_unsupported")
+        self.project("notion", notion={"connection_id": "1", "data_source_id": "2"})
+        self.assertEqual(command("milestone", "list", "--project", "proj", status=4)["code"], "milestone_unsupported")
+        self.project("github")
+        self.assertEqual(command("milestone", "list", "--project", "proj", "a", "--query", "b", status=4)["code"], "invalid_argument")
+        self.assertEqual(command("milestone", "list", "--project", "proj", "  ", status=4)["code"], "invalid_argument")
+
     def test_prompts_enforce_ticket_and_milestone_create(self):
         for name in ("chat.md", "work_brief.md"):
             text = (core.ROOT / "prompts" / name).read_text(encoding="utf-8")
             self.assertIn("ticket create", text, name)
             self.assertIn("milestone create", text, name)
+            self.assertIn("milestone list", text, name)
             self.assertIn("asana create", text, name)
             self.assertIn("notion create", text, name)
             self.assertIn("gh issue create", text, name)

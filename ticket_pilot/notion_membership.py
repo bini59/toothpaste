@@ -22,8 +22,16 @@ def validate(cfg):
         raise notion.NotionError("상위 항목 열과 프로젝트 관계 열을 각각 골라 주세요")
 
 
+def milestone_property(cfg):
+    """Same-DB milestones share parent_property (falling back to legacy milestone_property)."""
+    if cfg.get("milestone_data_source_id") == cfg.get("data_source_id"):
+        return cfg.get("parent_property") or cfg.get("milestone_property")
+    return cfg.get("milestone_property")
+
+
 def relation_column(schema, cfg, role, *, strict=True):
-    if prop := cfg.get(f"{role}_property"):
+    prop = milestone_property(cfg) if role == "milestone" else cfg.get(f"{role}_property")
+    if prop:
         target = cfg["data_source_id"] if role == "parent" else cfg.get(f"{role}_data_source_id")
         col = schema.get(prop)
         if col and col["type"] == "relation" and col["data_source_id"] == target:

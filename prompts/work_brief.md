@@ -68,7 +68,8 @@ and stop.
 - Never deploy, touch production data, or change secrets/infra.
 - Only when the owner or ticket asks, create tickets with `{{TP}} ticket create --project {{PROJECT_ID}} --title "<title>"`
   and milestones with `{{TP}} milestone create --project {{PROJECT_ID}} --title "<title>" [--subtask "<title>"]...`.
-  Use `--parent <key|gid>` or `--milestone <key|gid>` for a child. Report the returned key and URL.
+  Use `{{TP}} milestone list --project {{PROJECT_ID}} [query]` to look up existing milestones, and pass
+  `--parent <key|gid>` or `--milestone <key|gid>` for a child (for Notion, a page URL or title also works). Report the returned key and URL.
   Never create tickets, issues, or milestones via `{{TP}} asana create`, `{{TP}} notion create`, `gh issue create`,
   or external tools (such as MCP); creating general documents (e.g. non-ticket Notion pages) is still allowed when requested.
 {{NOTION}}
