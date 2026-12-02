@@ -11,8 +11,31 @@ def get_config(req):
     return req._send(200, config.api_state())
 
 
+def get_agent_models(req):
+    refresh = req.query().get("refresh", [""])[0] == "1"
+    return req._send(200, config.agent_models_state(refresh=refresh))
+
+
+def get_repo_info(req):
+    repo = (req.query().get("repo", [""])[0] or "").strip()
+    if not repo:
+        return req._send(400, {"error": "repo가 필요해요"})
+    info = config.repo_info(repo)
+    return req._send(404, {"error": "설정에 없는 레포예요"}) if info is None else req._send(200, info)
+
+
 def get_config_history(req):
-    return req._send(200, {"rows": config.history(limit=5000)})
+    q = req.query()
+    scopes = [s for s in q.get("scope", []) if s]
+    raw_limit = q.get("limit", [None])[0]
+    limit = 5000
+    if raw_limit is not None:
+        try:
+            limit = max(1, min(5000, int(raw_limit)))
+        except ValueError:
+            return req._send(400, {"error": "limit은 숫자여야 해요"})
+    scope_arg = scopes if len(scopes) > 1 else (scopes[0] if scopes else None)
+    return req._send(200, {"rows": config.history(scope=scope_arg, limit=limit)})
 
 
 def _instruction_file(req, fn, *args):

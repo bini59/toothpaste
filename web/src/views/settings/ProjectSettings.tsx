@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { Button, Input, cn } from "../../ui";
 import { ConfigError, postConfig } from "../../api";
@@ -16,7 +16,7 @@ import { SOURCE_LABEL } from "./projectFields";
 import { REPO_SECTIONS, RepoSettings } from "./RepoSettings";
 import { SaveBar } from "./SaveBar";
 import { Sectioned, sectionOf, type SectionDef, type SectionGroup } from "./Sectioned";
-import { ConfigLoading, useConfig, useConfigDraft } from "./useConfig";
+import { ConfigLoading, useConfig, useConfigDraft, useProjectHistory } from "./useConfig";
 import { same, text } from "./values";
 
 const EMPTY: ProjectConf = { name: "", source: "none", asana_gid: null, repos: [] };
@@ -59,9 +59,11 @@ function ProjectEditor({ project, c, s, repoParam, part, onReload, onRegister, o
   const usedGids = new Set(Object.entries(c.config.project).filter(([k]) => k !== id).map(([, p]) => p.asana_gid).filter(Boolean));
   const free = Object.keys(c.config.repo).filter((n) => !d.repos.some((r) => r.repo === n));
   // before TP-91 a project's history was recorded under its Asana gid
-  const hist = shown === "history"
-    ? c.history.filter((h) => h.scope === `project:${id}` || (!!orig.asana_gid && h.scope === `project:${orig.asana_gid}`))
-    : [];
+  const historyScopes = useMemo(
+    () => [`project:${id}`, ...(orig.asana_gid ? [`project:${orig.asana_gid}`] : [])],
+    [id, orig.asana_gid],
+  );
+  const { rows: hist, loading: histLoading, error: histErr } = useProjectHistory(historyScopes, !unsorted && shown === "history");
   const remove = async () => {
     setDelErr("");
     try { await postConfig("/api/config", { scope: `project.${id}`, value: null }); onDeleted(); onReload(); } catch (e) { setDelErr(e instanceof ConfigError ? e.errors.join("; ") : String(e)); }
@@ -148,7 +150,15 @@ function ProjectEditor({ project, c, s, repoParam, part, onReload, onRegister, o
           workTag={c.config.global.asana_tag} onChange={(v) => set((x) => { x.notion = v; })} />}
       </Section>
     )}
-    {shown === "history" && <Section title="이력"><Block><History rows={hist} /></Block></Section>}
+    {shown === "history" && (
+      <Section title="이력">
+        <Block>
+          {histErr ? <p className="text-sm text-text-muted">이력을 불러오지 못했어요: {histErr}</p>
+            : histLoading && !hist ? <p className="text-sm text-text-muted">불러오는 중…</p>
+            : <History rows={hist ?? []} />}
+        </Block>
+      </Section>
+    )}
     {shown === "delete" && (
       <Section title="프로젝트 삭제" desc="레포와 레포별 설정, 티켓은 그대로예요. 다른 프로젝트에 없는 레포는 미분류로 가요.">
         <Block>

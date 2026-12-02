@@ -45,35 +45,52 @@ AGENT_ROLES = ("work", "review", "check")  # global.agents cards (runner.resolve
 CLAUDE_MODELS = [{"id": "opus", "name": "Opus (최신)"}, {"id": "sonnet", "name": "Sonnet (최신)"},
                  {"id": "fable", "name": "Fable (최신)"}, {"id": "haiku", "name": "Haiku (최신)"}]
 MODELS_TTL_S = 600
+_models_lock = threading.Lock()
 _models_cache: dict = {"at": 0.0, "codex": []}
 
 
-def codex_models() -> list[dict]:
+def clear_models_cache() -> None:
+    with _models_lock:
+        _models_cache.update(at=0.0, codex=[])
+
+
+def codex_models(*, refresh: bool = False) -> list[dict]:
     """Models the codex CLI lists for this login (`codex debug models`, visibility "list"), best first, each with its
     reasoning levels. Cached for MODELS_TTL_S; [] when codex is missing or fails (the page falls back to typing)."""
     import time
-    if time.time() - _models_cache["at"] < MODELS_TTL_S:
-        return _models_cache["codex"]
-    out = []
-    try:
-        p = subprocess.run(["codex", "debug", "models"], capture_output=True, text=True, timeout=30)
-        for m in json.loads(p.stdout).get("models", []):
-            if m.get("visibility") != "list" or not m.get("slug"):
-                continue
-            out.append({"id": m["slug"], "name": m.get("display_name") or m["slug"], "priority": m.get("priority") or 0,
-                        "efforts": [e.get("effort") for e in m.get("supported_reasoning_levels") or [] if e.get("effort")],
-                        "default_effort": m.get("default_reasoning_level")})
-        out.sort(key=lambda m: -m["priority"])
-    except (OSError, ValueError, subprocess.TimeoutExpired, AttributeError):
+    with _models_lock:
+        if not refresh and time.time() - _models_cache["at"] < MODELS_TTL_S:
+            return copy.deepcopy(_models_cache["codex"])
         out = []
-    _models_cache.update(at=time.time(), codex=out)
-    return out
+        try:
+            p = subprocess.run(["codex", "debug", "models"], capture_output=True, text=True, timeout=30)
+            for m in json.loads(p.stdout).get("models", []):
+                if m.get("visibility") != "list" or not m.get("slug"):
+                    continue
+                out.append({"id": m["slug"], "name": m.get("display_name") or m["slug"], "priority": m.get("priority") or 0,
+                            "efforts": [e.get("effort") for e in m.get("supported_reasoning_levels") or [] if e.get("effort")],
+                            "default_effort": m.get("default_reasoning_level")})
+            out.sort(key=lambda m: -m["priority"])
+        except (OSError, ValueError, subprocess.TimeoutExpired, AttributeError):
+            out = []
+        _models_cache.update(at=time.time(), codex=out)
+        return copy.deepcopy(out)
 
 
-def agent_models() -> dict:
+def agent_models(*, refresh: bool = False) -> dict:
     """Model choices per agent tool for the 설정 page (id, name, efforts, default_effort)."""
     claude = [m | {"efforts": list(AGENT_EFFORTS["claude"]), "default_effort": None} for m in CLAUDE_MODELS]
-    return {"codex": codex_models(), "claude": claude}
+    return {"codex": codex_models(refresh=refresh), "claude": claude}
+
+
+def agent_models_state(*, refresh: bool = False) -> dict:
+    """Full agent model catalog for GET /api/config/agent-models (TTL-cached; refresh=True bypasses cache)."""
+    from .runner import agent_path
+
+    exe = shutil.which("agy", path=agent_path())
+    agy = antigravity.account(exe, refresh=refresh) if exe else {"models": [], "neon_reason": None}
+    models = {**agent_models(refresh=refresh), "agy": agy["models"]}
+    return {"agent_models": models, "agy_neon_reason": agy.get("neon_reason")}
 # need a dashboard restart: shown read-only on the 설정 page (the CLI can still change them)
 READ_ONLY = ("dashboard_port", "asana_keychain_service")
 # setup: shell script run in each new ticket worktree before the agent (runner.launch); worktree_base: branch new
@@ -784,13 +801,17 @@ def export(path: str | None = None) -> dict:
     return doc
 
 
-def history(scope: str | None = None, limit: int = 300, con=None) -> list[dict]:
-    """Newest first; scope = global, a repo name or project:<id> (project:<asana gid> before TP-91)."""
+def history(scope: str | list[str] | tuple[str, ...] | None = None, limit: int = 300, con=None) -> list[dict]:
+    """Newest first; scope = global, a repo name or project:<id> (or a sequence of scopes)."""
     if con is None:
         with _db() as c:
             return history(scope, limit, c)
     q, a = "SELECT * FROM settings_history", ()
-    if scope:
+    if isinstance(scope, (list, tuple)):
+        scopes = [s for s in scope if s]
+        if scopes:
+            q, a = q + f" WHERE scope IN ({','.join('?' for _ in scopes)})", tuple(scopes)
+    elif scope:
         q, a = q + " WHERE scope=?", (scope,)
     return [dict(r) | {"old": json.loads(r["old"]) if r["old"] else None, "new": json.loads(r["new"]) if r["new"] else None}
             for r in con.execute(q + " ORDER BY id DESC LIMIT ?", (*a, limit))]
@@ -917,8 +938,9 @@ def preview_agents(body) -> dict:
         raise ConfigError(["전역 역할 카드를 확인하세요"])
 
     st = {"agent": body["agent"], "agents": cards}
-    # GET /api/config loads the catalog for the editor. Use that cache so typing never launches a CLI.
-    models = {"codex": _models_cache["codex"]}
+    # GET /api/config/agent-models loads the catalog for the editor. Use that cache so typing never launches a CLI.
+    with _models_lock:
+        models = {"codex": copy.deepcopy(_models_cache["codex"])}
     errors = []
     for role, card in cards.items():
         errors.extend(_agent_conf_errors(f"global.agents.{role}", card, st["agent"], models=models))
@@ -940,35 +962,38 @@ def preview_agents(body) -> dict:
     return result
 
 
+def repo_info(repo: str) -> dict | None:
+    """Filesystem and git base_ref metadata for a single configured repo."""
+    with _db() as con:
+        doc = current(con)
+    r = view(doc)["repo"].get(repo)
+    if r is None:
+        return None
+    p = Path(os.path.expanduser(r["path"])) if r.get("path") else None
+    base = None
+    try:
+        base = base_ref(repo) if r.get("checks") else None
+    except Exception:  # noqa: BLE001
+        pass
+    return {"repo": repo, "path_ok": bool(p and p.is_dir()),
+            "review_md": bool(p and (p / "REVIEW.md").is_file()), "base_ref": base}
+
+
 def api_state() -> dict:
     with _db() as con:
         return _api_state(con)
 
 
 def _api_state(con) -> dict:
-    from .runner import agent_path
-
     doc = current(con)
     v = view(doc)
     known = {str(p["asana_gid"]): p["name"] for p in doc["project_map"]["projects"] if p.get("asana_gid")}
     for r in con.execute("SELECT DISTINCT project_gid, project_name FROM tickets WHERE project_gid NOT LIKE 'notion:%'"):
         known.setdefault(r["project_gid"], r["project_name"] or r["project_gid"])
-    info = {}
-    for n, r in v["repo"].items():
-        p = Path(os.path.expanduser(r["path"])) if r.get("path") else None
-        info[n] = {"path_ok": bool(p and p.is_dir()), "review_md": bool(p and (p / "REVIEW.md").is_file()),
-                   "base_ref": None}
-        try:
-            info[n]["base_ref"] = base_ref(n) if r.get("checks") else None
-        except Exception:  # noqa: BLE001
-            pass
-    exe = shutil.which("agy", path=agent_path())
-    models = {**agent_models(), "agy": antigravity.account(exe)["models"] if exe else []}
     return {"config": v, "read_only": list(READ_ONLY), "modes": list(MODES),
             "merges": list(MERGES), "versions": list(VERSIONS), "agents": list(AGENTS),
-            "agent_efforts": {k: list(v) for k, v in AGENT_EFFORTS.items()}, "repo_info": info,
-            "agent_models": models,
-            "check_runs": check_runs(con), "history": history(limit=500, con=con), "projects": known,
+            "agent_efforts": {k: list(v) for k, v in AGENT_EFFORTS.items()},
+            "check_runs": check_runs(con), "projects": known,
             "imported_at": core.meta_get(con, "config_imported"),
             "backups": {"dir": str(backup_dir()), "count": len(list(backup_dir().glob("config-*.json"))) if backup_dir().is_dir() else 0}}
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { Badge, Button, Input, cn } from "../../ui";
 import { getJson, post, postJson } from "../../api";
@@ -6,14 +6,32 @@ import { ConfirmButton } from "../../components/ConfirmButton";
 import type { AgentAccount, AgentAccounts, CodexLogin } from "../../types";
 import { Block, Row, Section, inputCls } from "./Form";
 
-export function useAgentAccounts() {
+export function useAgentAccounts(enabled = true) {
   const [accounts, setAccounts] = useState<AgentAccounts | null>(null);
   const [error, setError] = useState("");
-  const reload = useCallback(() => {
+  const loadedRef = useRef(false);
+  const ctrlRef = useRef<AbortController | null>(null);
+  const load = useCallback((refresh: boolean) => {
+    ctrlRef.current?.abort();
+    const ctrl = new AbortController();
+    ctrlRef.current = ctrl;
     setAccounts(null);
-    getJson<AgentAccounts>("/api/agents/accounts").then((x) => { setAccounts(x); setError(""); }, (e) => setError(String(e)));
+    setError("");
+    getJson<AgentAccounts>(`/api/agents/accounts${refresh ? "?refresh=1" : ""}`, ctrl.signal).then((x) => {
+      if (ctrl.signal.aborted) return;
+      loadedRef.current = true;
+      setAccounts(x);
+      setError("");
+    }, (e) => {
+      if (ctrl.signal.aborted) return;
+      setError(String(e));
+    });
   }, []);
-  useEffect(reload, [reload]);
+  const reload = useCallback((refresh = true) => load(refresh), [load]);
+  useEffect(() => {
+    if (enabled && !loadedRef.current) load(false);
+  }, [enabled, load]);
+  useEffect(() => () => ctrlRef.current?.abort(), []);
   return { accounts, error, reload };
 }
 

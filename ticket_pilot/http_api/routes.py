@@ -41,13 +41,15 @@ ROUTES = {
         "/api/lan/tunnel": Route(connections.get_tunnel, docker_admin_error="TP_ADMINS의 사람만 볼 수 있어요"),
         "/api/github/status": Route(connections.get_github_status),
         "/api/asana/status": Route(connections.get_asana_status),
-        "/api/agents/accounts": Route(connections.get_accounts),  # account names are redacted for members
+        "/api/agents/accounts": Route(connections.get_accounts, Query.OPTIONAL),  # account names are redacted for members
         "/api/agents/mcp": Route(agent_mcp.get_servers, Query.REQUIRED, admin_error=AGENT_MCP_403),
         "/api/agents/usage": Route(connections.get_agent_usage),
         "/api/agents/skills": Route(skills.get_skills, Query.OPTIONAL, admin_error=SKILLS_ADMIN_403),
         "/api/agents/codex/login": Route(connections.get_codex_login, admin_error=AGENT_LOGIN_403),
         "/api/config": Route(settings.get_config),
-        "/api/config/history": Route(settings.get_config_history),
+        "/api/config/agent-models": Route(settings.get_agent_models, Query.OPTIONAL),
+        "/api/config/repo-info": Route(settings.get_repo_info, Query.REQUIRED),
+        "/api/config/history": Route(settings.get_config_history, Query.OPTIONAL),
         "/api/config/agent-instruction-file": Route(settings.get_instruction_file, Query.OPTIONAL,
                                                       admin_error=AGENT_INSTRUCTIONS_403),
         "/api/config/check-log": Route(settings.get_check_log, Query.REQUIRED),

@@ -23,7 +23,7 @@ from ..core import (DATA, DOCKER_OFF, GITHUB_KEYCHAIN, ROOT, AsanaError, asana_t
 
 def agent_usage() -> dict:
     """Use the same current authentication check as 활성 계정 before reading any cached quota."""
-    accounts = A.detect(versions=False)["tools"]
+    accounts = A.detect(versions=False, refresh=True)["tools"]
     out = {}
     if accounts["agy"]["logged_in"]:
         exe = shutil.which("agy", path=runner.agent_path())
@@ -274,7 +274,8 @@ def get_github_status(req):
 
 
 def get_accounts(req):
-    d = A.detect()
+    refresh = req.query().get("refresh", [""])[0] == "1"
+    d = A.detect(refresh=refresh)
     if not req.admin:  # LAN visitors: no owner email / plan
         for v in d["tools"].values():
             v["account"] = []
@@ -291,6 +292,7 @@ def get_codex_login(req):
     except (RuntimeError, subprocess.TimeoutExpired) as e:
         return req._send(400, {"state": "failed", "error": f"로그인 상태를 확인하지 못했어요: {e}"})
     if done:
+        G.clear_models_cache()
         con = db()
         event(con, "agent_login", "codex 로그인 (CLI 로그인)")
         con.commit()
