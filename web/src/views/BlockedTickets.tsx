@@ -1,8 +1,9 @@
-import { useCallback, useState } from "react";
+import { useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import { getJson, post } from "../api";
 import { blockedTicketHref, projectHref } from "../app/navigation";
-import { pollingError, usePolling } from "../app/usePolling";
+import { invalidateDashboardQueries, queryErrorMessage, queryKeys, withTimeout } from "../app/query";
 import { StageBadge } from "../components/StageBadge";
 import type { Project, Ticket } from "../types";
 import { Button, cn } from "../ui";
@@ -76,31 +77,34 @@ export function TicketDetail({ history, settingsHref, onChanged }: {
 function TicketHistoryView({ projectId, gid, settingsHref, onChanged }: {
   projectId: string; gid: string; settingsHref: string; onChanged: () => Promise<void>;
 }) {
-  const [history, setHistory] = useState<TicketHistory | null>(null);
-  const [error, setError] = useState("");
-  const read = useCallback(async (signal: AbortSignal) => {
-    try {
-      const query = new URLSearchParams({ project: projectId, ticket: gid });
-      const next = await getJson<TicketHistory>(`/api/tickets/history?${query}`, signal);
-      if (!signal.aborted) {
-        setHistory(next);
-        setError("");
-      }
-    } catch (e) {
-      const message = pollingError(signal, e);
-      if (message === "Error: not found") setHistory(null);
-      if (message) setError(message);
-    }
-  }, [projectId, gid]);
-  const reload = usePolling(read, 15000, { refreshOnFocus: true });
-  const afterReply = async () => { await Promise.all([reload(), onChanged()]); };
+  const queryClient = useQueryClient();
+  const query = useQuery<TicketHistory>({
+    queryKey: queryKeys.ticketHistory(projectId, gid),
+    queryFn: ({ signal }) => {
+      const params = new URLSearchParams({ project: projectId, ticket: gid });
+      return withTimeout((s) => getJson<TicketHistory>(`/api/tickets/history?${params}`, s), signal);
+    },
+    refetchInterval: 15_000,
+    refetchOnWindowFocus: true,
+  });
+  const error = query.error ? queryErrorMessage(query.error) : "";
+  const notFound = error === "not found";
+  const history = notFound ? null : (query.data ?? null);
+  const reload = () => queryClient.invalidateQueries({ queryKey: queryKeys.ticketHistory(projectId, gid) });
+  const afterReply = async () => {
+    await Promise.all([
+      reload(),
+      invalidateDashboardQueries(queryClient, { projects: true, inbox: true }),
+      onChanged(),
+    ]);
+  };
 
   return (
     <>
       {error && <div className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm">
-        <p role="alert" className="text-danger-700">{error === "Error: not found" ? "이 프로젝트에서 티켓을 찾을 수 없어요." : `작업 기록을 불러오지 못했어요. ${error}`}</p>
+        <p role="alert" className="text-danger-700">{notFound ? "이 프로젝트에서 티켓을 찾을 수 없어요." : `작업 기록을 불러오지 못했어요. ${error}`}</p>
         <Button size="sm" variant="secondary" onClick={() => void reload()}>다시 시도</Button>
-        {error === "Error: not found" && <a href={projectHref(projectId, "board")} className={linkClass}>프로젝트 보드 열기</a>}
+        {notFound && <a href={projectHref(projectId, "board")} className={linkClass}>프로젝트 보드 열기</a>}
       </div>}
       {history ? <TicketDetail history={history} settingsHref={settingsHref} onChanged={afterReply} />
         : !error && <p role="status" className="p-3 text-sm text-text-muted">작업 기록을 불러오는 중…</p>}

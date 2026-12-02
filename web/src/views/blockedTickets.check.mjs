@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { createElement } from "react";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { test } from "node:test";
 import { createServer } from "vite";
 
 test("project blocked tab follows the board and keeps resolved ticket links", async () => {
   const vite = await createServer({ appType: "custom", server: { middlewareMode: true, ws: false, watch: null } });
+  const clients = [];
   try {
     const { Projects } = await vite.ssrLoadModule("/src/views/Projects.tsx");
+    const { createQueryClient } = await vite.ssrLoadModule("/src/app/query.ts");
     const { TicketDetail } = await vite.ssrLoadModule("/src/views/BlockedTickets.tsx");
     const { TicketCard } = await vite.ssrLoadModule("/src/components/TicketCard.tsx");
     const { blockedTicketHref, parseHash } = await vite.ssrLoadModule("/src/app/navigation.ts");
@@ -29,9 +32,15 @@ test("project blocked tab follows the board and keeps resolved ticket links", as
     const I = indexState(s);
     const questionHref = blockedTicketHref(demo.id, question.gid);
     const setupHref = blockedTicketHref(demo.id, setup.gid);
-    const render = (hash) => renderToStaticMarkup(createElement(Projects, {
-      s, I, sub: parseHash(hash).sub, list: [demo, other], starred: [],
-    }));
+    const render = (hash) => {
+      const client = createQueryClient();
+      clients.push(client);
+      return renderToStaticMarkup(createElement(
+        QueryClientProvider,
+        { client },
+        createElement(Projects, { s, I, sub: parseHash(hash).sub, list: [demo, other], starred: [] }),
+      ));
+    };
 
     assert.deepEqual(blockedTickets(s, I, demo).map((t) => t.gid), [question.gid, setup.gid]);
     assert.deepEqual(blockedTickets(s, I, other).map((t) => t.gid), [elsewhere.gid]);
@@ -104,6 +113,7 @@ test("project blocked tab follows the board and keeps resolved ticket links", as
     assert.doesNotMatch(resolvedDetail, /답장 취소|답장하고 재실행/);
     assert.match(resolvedDetail, /현재 막힘이 해소됐어요.*어느 설정을 사용할까요\?.*기본 설정을 사용하세요/s);
   } finally {
+    for (const client of clients) client.clear();
     await vite.close();
   }
 });

@@ -1,38 +1,61 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 import { Badge, Button, Input, cn } from "../../ui";
-import { getJson, post, postJson } from "../../api";
+import { fetchAgentAccounts, fetchAgentModels, getJson, post, postJson } from "../../api";
+import { invalidateAgentQueries, queryErrorMessage, queryKeys } from "../../app/query";
 import { ConfirmButton } from "../../components/ConfirmButton";
 import type { AgentAccount, AgentAccounts, CodexLogin } from "../../types";
 import { Block, Row, Section, inputCls } from "./Form";
 
 export function useAgentAccounts(enabled = true) {
-  const [accounts, setAccounts] = useState<AgentAccounts | null>(null);
-  const [error, setError] = useState("");
-  const loadedRef = useRef(false);
-  const ctrlRef = useRef<AbortController | null>(null);
-  const load = useCallback((refresh: boolean) => {
-    ctrlRef.current?.abort();
-    const ctrl = new AbortController();
-    ctrlRef.current = ctrl;
-    setAccounts(null);
-    setError("");
-    getJson<AgentAccounts>(`/api/agents/accounts${refresh ? "?refresh=1" : ""}`, ctrl.signal).then((x) => {
-      if (ctrl.signal.aborted) return;
-      loadedRef.current = true;
-      setAccounts(x);
-      setError("");
-    }, (e) => {
-      if (ctrl.signal.aborted) return;
-      setError(String(e));
-    });
-  }, []);
-  const reload = useCallback((refresh = true) => load(refresh), [load]);
-  useEffect(() => {
-    if (enabled && !loadedRef.current) load(false);
-  }, [enabled, load]);
-  useEffect(() => () => ctrlRef.current?.abort(), []);
-  return { accounts, error, reload };
+  const queryClient = useQueryClient();
+  const query = useQuery<AgentAccounts>({
+    queryKey: queryKeys.agentAccounts(),
+    queryFn: ({ signal }) => fetchAgentAccounts(false, signal),
+    enabled,
+    staleTime: 30_000,
+  });
+
+  const reload = useCallback((refresh = true) => {
+    if (refresh) {
+      // Cancel any in-flight cached read so ?refresh=1 always executes against the server.
+      void (async () => {
+        await queryClient.cancelQueries({ queryKey: queryKeys.agentAccounts() });
+        await queryClient
+          .fetchQuery({
+            queryKey: queryKeys.agentAccounts(),
+            queryFn: ({ signal }) => fetchAgentAccounts(true, signal),
+            staleTime: 0,
+          })
+          .catch(() => {});
+      })();
+      const modelsQuery = queryClient.getQueryCache().find({ queryKey: queryKeys.agentModels() });
+      if (modelsQuery && modelsQuery.getObserversCount() > 0) {
+        void (async () => {
+          await queryClient.cancelQueries({ queryKey: queryKeys.agentModels() });
+          await queryClient
+            .fetchQuery({
+              queryKey: queryKeys.agentModels(),
+              queryFn: ({ signal }) => fetchAgentModels(true, signal),
+              staleTime: 0,
+            })
+            .catch(() => {});
+        })();
+      } else {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.agentModels() });
+      }
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agentUsage() });
+    } else {
+      void invalidateAgentQueries(queryClient);
+    }
+  }, [queryClient]);
+
+  return {
+    accounts: query.data ?? null,
+    error: query.error ? queryErrorMessage(query.error) : "",
+    reload,
+  };
 }
 
 const METHOD: Record<string, string> = { cli: "CLI 로그인", oauth_token: "tp 토큰", api_key: "API 키" };
@@ -220,6 +243,9 @@ export function Accounts({ a, error, onRefresh, children }: { a: AgentAccounts |
           </div>
         </Row>
       ))}
+      {a && error && (
+        <Block><p role="alert" className="text-sm text-danger-700">다시 확인하지 못했어요: {error}</p></Block>
+      )}
       {children}
     </Section>
   );

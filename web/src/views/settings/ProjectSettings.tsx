@@ -1,8 +1,10 @@
 import { useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Plus, Trash2 } from "lucide-react";
 import { Button, Input, cn } from "../../ui";
 import { ConfigError, postConfig } from "../../api";
 import { projectHref } from "../../app/navigation";
+import { invalidateConfigQueries } from "../../app/query";
 import { ConfirmButton } from "../../components/ConfirmButton";
 import { Select } from "../../components/Select";
 import { Table } from "../../components/Table";
@@ -211,9 +213,20 @@ function ProjectEditor({ project, c, s, repoParam, part, onReload, onRegister, o
 
 /** 프로젝트 > <id> > 설정 */
 export function ProjectSettings({ onChanged, ...props }: Props) {
-  const { c, error, load } = useConfig();
+  const queryClient = useQueryClient();
+  const { c, error } = useConfig();
   const { id, unsorted } = props.project;
   if (!c) return <ConfigLoading error={error} />;
   if (!unsorted && !c.config.project[id]) return <p className="text-sm text-text-muted">설정에 없는 프로젝트예요: {id}</p>;
-  return <ProjectEditor key={id} {...props} c={c} onReload={() => { load(); onChanged(); }} />;
+  return (
+    <ProjectEditor
+      key={id}
+      {...props}
+      c={c}
+      onReload={() => {
+        void invalidateConfigQueries(queryClient, { projects: true, state: true });
+        onChanged();
+      }}
+    />
+  );
 }
