@@ -376,11 +376,11 @@ function WeeklyChart({ chart, weeks, markers, headerAction, selected, onMarkerSe
     at: (Date.parse(week.start) + Date.parse(week.observed_until ?? week.end)) / 2,
     tick: day(week.start),
     label: `${dateRange(week.start, week.end)}${isPartial(week) ? " · 관측 중" : ""}`,
-    values: chart.series.map((s) => week.values[s.key].value),
+    values: chart.series.map((s) => week.values[s.key]?.value ?? null),
     notes: chart.series.map((s, i) => {
       if (!chart.stacked) return sample(week, s);
       // Each part's share of the stacked total in that week; the sample, the same tickets for both parts, goes below once.
-      const values = chart.series.map((part) => week.values[part.key].value ?? 0);
+      const values = chart.series.map((part) => week.values[part.key]?.value ?? 0);
       const total = values.reduce((sum, v) => sum + v, 0);
       return total ? display(values[i] / total, "percent") : "";
     }),
@@ -494,7 +494,7 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
 /** One tool's value in a comparison table cell, on the line of its tool name in the row header (the values keep
  * the whole cell width, so both tools stay readable side by side on a phone). */
 function ToolValue({ period, series }: { period: Period; series: Series }) {
-  const { value, n } = period.values[series.key];
+  const { value, n } = period.values[series.key] ?? { value: null, n: 0 };
   const low = series.unit !== "count" && n < 10;
   return (
     <p className={cn("text-xs leading-4 whitespace-nowrap tabular-nums", low ? "text-text-muted" : "font-semibold text-text-main")}
@@ -516,7 +516,7 @@ function PartialMark() {
 }
 
 function PeriodValue({ period, series, expanded }: { period: Period; series: Series; expanded?: boolean }) {
-  const { value, n } = period.values[series.key];
+  const { value, n } = period.values[series.key] ?? { value: null, n: 0 };
   const count = sample(period, series);
   // Sums (work_tokens, review_tokens) are not estimates, so a small sample does not dim them.
   const low = series.unit !== "count" && !(series.metric ?? series.key).endsWith("_tokens") && n < 10;
