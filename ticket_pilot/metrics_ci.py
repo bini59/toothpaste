@@ -37,7 +37,7 @@ TIME_LIMIT = 30                 # seconds one tick may spend on GitHub calls (al
 CALL_TIMEOUT = 20               # seconds per GitHub call
 CLOSE_SLACK = 600               # a PR's runs created up to this long after it closed (release on `closed`) are its own
 EXCLUDED = ("skipped", "cancelled")
-TOOLS = ("codex", "claude")
+TOOLS = ("codex", "claude", "agy")
 DEFAULT_CD_BRANCHES = ("staging", "main", "master")
 
 
