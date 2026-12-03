@@ -12,26 +12,57 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import _fast_db
 from ticket_pilot import core
 from ticket_pilot import devserver as DS
 
 GID = "ms:P1:30_Api"
 
 
-def listen_proc(port: int) -> subprocess.Popen:
-    p = subprocess.Popen([sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(100):
-        if DS.port_open(port):
-            return p
-        time.sleep(0.05)
-    raise RuntimeError("listener did not start")
+_NEXT_PORT = 20100
+
+
+def listen_proc() -> tuple[subprocess.Popen, int]:
+    global _NEXT_PORT
+    start = _NEXT_PORT
+    _NEXT_PORT += 10
+    script = (
+        "import http.server, sys\n"
+        "p = int(sys.argv[1])\n"
+        "for port in range(p, p + 500, 10):\n"
+        "    try:\n"
+        "        s = http.server.HTTPServer(('127.0.0.1', port), http.server.SimpleHTTPRequestHandler)\n"
+        "        break\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "print(s.server_port, flush=True)\n"
+        "s.serve_forever()\n"
+    )
+    p = subprocess.Popen([sys.executable, "-c", script, str(start)],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    port_line = p.stdout.readline().strip()
+    p.stdout.close()
+    if not port_line.isdigit():
+        p.kill()
+        p.wait()
+        raise RuntimeError(f"listener did not start: {port_line!r}")
+    return p, int(port_line)
 
 
 def free() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    global _NEXT_PORT
+    while True:
+        port = _NEXT_PORT
+        _NEXT_PORT += 10
+        if DS._no_listener(port) and DS._no_listener(port + 1):
+            try:
+                with socket.socket() as s:
+                    s.bind(("127.0.0.1", port))
+                with socket.socket() as s:
+                    s.bind(("127.0.0.1", port + 1))
+                return port
+            except OSError:
+                continue
 
 
 class DetectTest(unittest.TestCase):
@@ -134,14 +165,12 @@ class DetectTest(unittest.TestCase):
 
 class StartTest(unittest.TestCase):
     def setUp(self):
-        self.dbf = tempfile.mktemp(suffix=".db")
-        con = sqlite3.connect(self.dbf)
-        con.row_factory = sqlite3.Row
-        con.executescript(core.SCHEMA)
-        core._migrate(con)
-        con.commit()
-        con.close()
-        self.wt = Path(tempfile.mkdtemp())
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.dbf = str(_fast_db.seed_empty_db(root / "tp.db"))
+        self.wt = root / "wt"
+        self.wt.mkdir()
         (self.wt / "node_modules").mkdir()
         self.port = free()
         self.ps = []
@@ -151,7 +180,7 @@ class StartTest(unittest.TestCase):
             c.row_factory = sqlite3.Row
             return c
         self.patches = [mock.patch.object(DS, "db", db),
-                        mock.patch.object(DS, "LOGS", Path(tempfile.mkdtemp())),
+                        mock.patch.object(DS, "LOGS", root / "logs"),
                         mock.patch.object(DS, "worktree", lambda con, gid: (self.wt, "30_Api", "/x", [])),
                         mock.patch.object(DS, "env_check", lambda *a: {}),
                         mock.patch.object(DS, "detect", lambda repo, wt: {
@@ -169,14 +198,15 @@ class StartTest(unittest.TestCase):
             p.stop()
 
     def wait_listen(self, port):
-        for _ in range(100):
+        for _ in range(500):
             if DS.port_open(port):
                 return True
-            time.sleep(0.05)
+            time.sleep(0.01)
         return False
 
     def test_busy_port_refused_then_other_port(self):
-        self.ps.append(listen_proc(self.port))
+        proc, self.port = listen_proc()
+        self.ps.append(proc)
         with self.assertRaises(DS.PortBusy) as e:
             DS.start(GID)
         info = e.exception.info
@@ -198,7 +228,7 @@ class StartTest(unittest.TestCase):
             self.assertEqual(check["busy"][0]["cwd"], "/ticket")
 
     def test_kill_then_start_on_same_port(self):
-        other = listen_proc(self.port)
+        other, self.port = listen_proc()
         self.ps.append(other)
         s = DS.start(GID, kill=True)
         other.wait(5)
@@ -208,10 +238,10 @@ class StartTest(unittest.TestCase):
         with self.assertRaises(DS.DevError):
             DS.start(GID)  # already running
         self.assertTrue(DS.stop(GID))
-        for _ in range(50):
+        for _ in range(500):
             if not DS.port_open(self.port):
                 break
-            time.sleep(0.1)
+            time.sleep(0.01)
         self.assertFalse(DS.port_open(self.port))
 
 

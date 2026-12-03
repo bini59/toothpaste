@@ -17,6 +17,7 @@ from . import milestone as M
 from . import notifications as N
 from . import notion, notion_tickets
 from . import runner as R
+from . import wake
 from .briefs import find_brief, render_agent_brief, slug, write_brief
 from .storage.records import preserve_pending_reply
 from .core import ROOT, db, event, gh_api, now, orca_json, project_map, run, settings
@@ -164,6 +165,9 @@ def review_save(pr_url: str, sha: str, verdict: str, file: str, summary: str, po
         N.add(con, "review", f"{p['key']} PR #{p['number']} AI 리뷰: {VERDICT_KO[verdict]}", summary, pr_url, t["gid"])
     restage(con)
     con.commit()
+    wake_target = {"approve": "release", "changes": "dispatch", "blocked": "review"}[verdict]
+    wake.notify((wake_target,), reason=f"review:{verdict}", con=con,
+                ticket_gids=[p["ticket_gid"]], run_ids=[p["run_id"]])
     print(json.dumps({"saved": True, "comment_url": comment_url}))
 
 
@@ -420,6 +424,7 @@ def relaunch(con, r, brief: str, tag: str, *, ticket=None, before_relaunch=None)
         run([*git, "merge", "-q", "--ff-only", head], timeout=10, check=False)
     rp = con.execute("SELECT path FROM repos WHERE name=?", (r["repo"],)).fetchone()
     handle = R.launch(r["worktree_path"], brief, tag, repo_path=rp["path"] if rp else None,
-                      agent=R.repo_extra(r["repo"]).get("agent"), capture_final=True, repo=r["repo"])
+                      agent=R.repo_extra(r["repo"]).get("agent"), capture_final=True, repo=r["repo"],
+                      wake_targets=("review",))
     MU.register(con, handle, "work", r["ticket_gid"], track_ws_set=True)
     return handle

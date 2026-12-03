@@ -1,6 +1,8 @@
 """Local performance report over pipeline records and completed execution summaries."""
 from __future__ import annotations
 
+import bisect
+import json
 import re
 import time
 from collections import defaultdict
@@ -21,6 +23,7 @@ TOKEN_STAGES = ("work", "review")  # 실행 = work runs (first work, rework, con
 # Agent CLIs a metric can be split by (metric_agent_runs.tool). Each period also reports `<metric>_<tool>`.
 TOOLS = ("codex", "claude", "agy")
 STATS = ("mean", "p50", "p75", "p99")
+WAIT_SEGMENTS = ("dispatch", "review_start", "rework", "merge", "deploy")
 
 
 def iso(at):
@@ -121,7 +124,7 @@ def _records(con, rules):
         if gid and at is not None and _reported_block(row["body"]):
             intervention[gid] = min(at, intervention.get(gid, at))
 
-    first_reviews, reviews = {}, []
+    first_reviews, reviews, review_waits = {}, [], []
     for row in con.execute("""SELECT r.pr_url,r.ticket_gid,r.created_at,r.verdict,r.rework_at,r.source,r.manual,p.number
                               FROM reviews r LEFT JOIN prs p ON p.url=r.pr_url ORDER BY r.id"""):
         at, rework = timestamp(row["created_at"]), timestamp(row["rework_at"])
@@ -130,6 +133,8 @@ def _records(con, rules):
         if rework is not None and any((row["ticket_gid"], row["number"], rework + offset) in caps for offset in (0, 1)):
             rework = None
         reviews.append((row["pr_url"], at, rework, row["ticket_gid"]))
+        if row["verdict"] == "changes" and at is not None and rework is not None and rework >= at:
+            review_waits.append((at, rework, row["ticket_gid"]))
 
     usage = defaultdict(list)
     # Cache reads re-count the whole conversation on every API call (96~98% of the total), so the token metric is the
@@ -173,7 +178,227 @@ def _records(con, rules):
                               ORDER BY started_at,rowid"""):
         first_tool.setdefault(row["ticket_gid"], row["tool"])
     active = _active_records(con, agents, first_tool)
-    return prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool, active
+    waits = _wait_records(con, review_waits, active)
+    return prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool, active, waits
+
+
+def _wait_records(con, review_waits, active):
+    """Non-prompt pipeline transition wait durations in seconds.
+
+    Five per-transition segments (dispatch, review_start, rework, merge, deploy) plus per-ticket
+    accumulations used for wait_total across produced tickets."""
+    first_seen = {}
+    ticket_approve = {}
+    for row in con.execute("SELECT gid,first_seen,approve_requested_at FROM tickets"):
+        gid = row["gid"]
+        if (at := timestamp(row["first_seen"])) is not None:
+            first_seen[gid] = at
+        if (at := timestamp(row["approve_requested_at"])) is not None:
+            ticket_approve[gid] = at
+
+    dispatch_runs = defaultdict(list)
+    for row in con.execute("""SELECT ticket_gid,origin,created_at FROM runs
+                              WHERE ticket_gid IS NOT NULL AND created_at IS NOT NULL ORDER BY id"""):
+        if row["origin"] in ("dispatch", None) and (at := timestamp(row["created_at"])) is not None:
+            dispatch_runs[row["ticket_gid"]].append(at)
+
+    review_targets = defaultdict(list)
+    for row in con.execute("SELECT ticket_gid,created_at FROM checks WHERE ticket_gid IS NOT NULL AND created_at IS NOT NULL"):
+        if (at := timestamp(row["created_at"])) is not None:
+            review_targets[row["ticket_gid"]].append(at)
+    for row in con.execute("SELECT ticket_gid,at FROM metric_review_starts WHERE ticket_gid IS NOT NULL"):
+        if row["at"] is not None:
+            review_targets[row["ticket_gid"]].append(float(row["at"]))
+    for gid, spans in active[1].items():
+        for start, _, _ in spans:
+            review_targets[gid].append(start)
+
+    dispatch_events = defaultdict(list)
+    ready_events = defaultdict(list)
+    done_primary = defaultdict(list)
+    done_stage = defaultdict(list)
+    work_launches = defaultdict(list)
+    approvals = defaultdict(list)
+    merge_events = defaultdict(list)
+    merge_failures = defaultdict(list)
+
+    for row in con.execute("""SELECT kind,ts,ticket_gid,message FROM events
+                              WHERE ticket_gid IS NOT NULL
+                                AND kind IN ('dispatch','assign','stage','agent_message','agent_exit',
+                                             'rework','conflict_rework','unblock','approve','merge','error')
+                              ORDER BY id"""):
+        at = timestamp(row["ts"])
+        if at is None:
+            continue
+        gid, kind, msg = row["ticket_gid"], row["kind"], row["message"] or ""
+        if kind == "dispatch":
+            dispatch_events[gid].append(at)
+            work_launches[gid].append(at)
+        elif kind in ("rework", "conflict_rework", "unblock"):
+            work_launches[gid].append(at)
+        elif kind == "assign":
+            ready_events[gid].append(at)
+        elif kind == "stage":
+            if msg.endswith(" -> queued"):
+                ready_events[gid].append(at)
+            elif msg.endswith((" -> pr_open", " -> agent_done")):
+                done_stage[gid].append(at)
+        elif kind == "agent_message" and msg == "ws-set --status in-review":
+            done_primary[gid].append(at)
+        elif kind == "agent_exit" and "ready (agent exited)" in msg:
+            done_primary[gid].append(at)
+        elif kind == "approve":
+            approvals[gid].append(at)
+        elif kind == "merge":
+            merge_events[gid].append(at)
+        elif kind == "error" and "staging merge failed" in msg:
+            merge_failures[gid].append(at)
+
+    pr_ticket = {}
+    pr_merges = defaultdict(list)
+    release_prs = defaultdict(list)
+    for row in con.execute("SELECT url,ticket_gid,merged_at,release_id FROM prs WHERE ticket_gid IS NOT NULL"):
+        pr_ticket[row["url"]] = row["ticket_gid"]
+        if (m := timestamp(row["merged_at"])) is not None:
+            pr_merges[row["ticket_gid"]].append(m)
+        if row["release_id"] is not None:
+            release_prs[row["release_id"]].append(row["ticket_gid"])
+
+    segments = {name: [] for name in WAIT_SEGMENTS[:4]}
+    by_ticket = defaultdict(list)
+
+    # 1. Queue / assign -> dispatch
+    for gid in set(dispatch_events) | set(dispatch_runs):
+        dispatches = sorted(dispatch_events[gid]) if dispatch_events[gid] else sorted(dispatch_runs[gid])
+        cands = list(ready_events.get(gid, ()))
+        prev_d = None
+        for d in dispatches:
+            pool = cands if prev_d is not None else ([*cands, first_seen[gid]] if gid in first_seen else cands)
+            r = max((c for c in pool if (prev_d is None or c > prev_d) and c <= d), default=None)
+            if r is not None:
+                dur = d - r
+                segments["dispatch"].append((d, dur, gid))
+                by_ticket[gid].append((d, dur))
+            prev_d = d
+
+    # 2. Work done -> check / AI review start
+    for gid in set(done_primary) | set(done_stage):
+        targets = sorted(review_targets.get(gid, ()))
+        if not targets:
+            continue
+        prim = sorted(done_primary.get(gid, ()))
+        launches = sorted(work_launches.get(gid, ()))
+        done_times = list(prim)
+        for s in sorted(done_stage.get(gid, ())):
+            # Suppress a stage fallback that immediately follows a primary done signal without a rework launch between them.
+            suppressed = False
+            idx = bisect.bisect_right(prim, s) - 1
+            if idx >= 0 and s - prim[idx] <= 60:
+                p = prim[idx]
+                w_idx = bisect.bisect_right(launches, p)
+                if w_idx >= len(launches) or launches[w_idx] > s:
+                    suppressed = True
+            if not suppressed:
+                done_times.append(s)
+        done_times.sort()
+        last_next = None
+        for d in done_times:
+            if last_next is not None and d <= last_next:
+                continue
+            idx = bisect.bisect_left(targets, d)
+            if idx >= len(targets):
+                break
+            nxt = targets[idx]
+            w_idx = bisect.bisect_right(launches, d)
+            if w_idx < len(launches) and launches[w_idx] < nxt:
+                continue
+            dur = nxt - d
+            segments["review_start"].append((nxt, dur, gid))
+            by_ticket[gid].append((nxt, dur))
+            last_next = nxt
+
+    # 3. Review ('changes') -> rework dispatch
+    for created, rework_at, gid in review_waits:
+        dur = rework_at - created
+        segments["rework"].append((rework_at, dur, gid))
+        if gid:
+            by_ticket[gid].append((rework_at, dur))
+
+    # 4. Approval requested -> staging merge
+    for gid in set(merge_events) | set(pr_merges):
+        merges = sorted(merge_events[gid]) if merge_events[gid] else sorted(pr_merges[gid])
+        apps = list(approvals.get(gid, ()))
+        if gid in ticket_approve and all(abs(a - ticket_approve[gid]) > 1 for a in apps):
+            apps.append(ticket_approve[gid])
+        apps.sort()
+        if not apps:
+            continue
+        fails = sorted(merge_failures.get(gid, ()))
+        prev_m = None
+        for m in merges:
+            a = max((x for x in apps if (prev_m is None or x > prev_m) and x <= m), default=None)
+            if a is not None:
+                f_idx = bisect.bisect_right(fails, a)
+                if f_idx >= len(fails) or fails[f_idx] >= m:
+                    dur = m - a
+                    segments["merge"].append((m, dur, gid))
+                    by_ticket[gid].append((m, dur))
+            prev_m = m
+
+    # 5. Release requested -> merged / production verified
+    deploy_segments = []
+    ticket_deploys = defaultdict(list)
+    for row in con.execute("""SELECT id,repo,status,mode,ticket_gid,prs_json,requested_at,started_at,merged_at,finished_at
+                              FROM releases
+                              WHERE repo!='' AND (mode IS NULL OR mode!='preview')
+                                AND (status='done' OR (status='deploying' AND merged_at IS NOT NULL))
+                              ORDER BY id"""):
+        start = timestamp(row["requested_at"]) or timestamp(row["started_at"])
+        end = (timestamp(row["finished_at"]) if row["status"] == "done" and row["finished_at"]
+               else timestamp(row["merged_at"]))
+        if start is None or end is None or end < start:
+            continue
+        dur = end - start
+        deploy_segments.append((end, dur))
+        linked = set(release_prs.get(row["id"], ()))
+        if row["ticket_gid"]:
+            linked.add(row["ticket_gid"])
+        if row["prs_json"]:
+            try:
+                items = json.loads(row["prs_json"])
+            except ValueError:
+                items = []
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        gid = item.get("ticket_gid") or pr_ticket.get(item.get("url"))
+                        if gid:
+                            linked.add(gid)
+        for gid in linked:
+            ticket_deploys[gid].append((start, dur))
+
+    return {"segments": segments, "deploy": deploy_segments, "by_ticket": dict(by_ticket),
+            "ticket_deploys": dict(ticket_deploys)}
+
+
+def _wait_time(waits, cohort, first_tool, start, observed_end, tool=None):
+    """Non-prompt wait durations in seconds for each transition segment and per-ticket total."""
+    ours = (lambda gid: True) if tool is None else (lambda gid: gid is not None and first_tool.get(gid) == tool)
+    values = {}
+    for seg in WAIT_SEGMENTS[:4]:
+        durations = [dur for at, dur, gid in waits["segments"][seg] if _inside(at, start, observed_end) and ours(gid)]
+        values |= {f"wait_{seg}_{stat}": metric for stat, metric in _spread(durations).items()}
+    if tool is None:
+        durations = [dur for at, dur in waits["deploy"] if _inside(at, start, observed_end)]
+        values |= {f"wait_deploy_{stat}": metric for stat, metric in _spread(durations).items()}
+    totals = []
+    for gid, prod_at in cohort.items():
+        items = [dur for at, dur in waits["by_ticket"].get(gid, ()) if at <= prod_at]
+        items += [dur for rel_start, dur in waits["ticket_deploys"].get(gid, ()) if rel_start <= prod_at]
+        if items:
+            totals.append(sum(items))
+    values |= {f"wait_total_{stat}": metric for stat, metric in _spread(totals).items()}
+    return values
 
 
 def _active_records(con, agents, first_tool):
@@ -254,7 +479,7 @@ def _values(records, start, observed_end, tool=None):
 
     Ticket and PR metrics follow the tool of the ticket's first work run, run metrics the tool of each run. Items
     whose tool is unknown, and event metrics (errors, conflict_rework), only count when tool is None."""
-    prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool, active = records
+    prs, production, intervention, stability, first_reviews, reviews, usage, agents, first_tool, active, waits = records
     ours = (lambda gid: True) if tool is None else (lambda gid: gid is not None and first_tool.get(gid) == tool)
     produced = {gid: at for gid, at in production.items() if _inside(at, start, observed_end)}
     cohort = {gid: at for gid, at in produced.items() if ours(gid)}
@@ -359,6 +584,7 @@ def _values(records, start, observed_end, tool=None):
         values[key] = _metric(count if start < observed_end else None, samples)
     # Active time takes every produced ticket: run values follow each run's tool, not the ticket's.
     values |= _active_time(active, produced, tool)
+    values |= _wait_time(waits, cohort, first_tool, start, observed_end, tool)
     return values, {"token_sources": sorted(sources), "token_runs": measured, "linked_runs": linked,
                     "execution_count": len(finished), "work_execution_count": len(work)}
 

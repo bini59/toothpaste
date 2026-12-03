@@ -7,6 +7,7 @@ import { CiCd } from "./metrics/CiCd";
 import { MetricChart } from "./metrics/MetricChart";
 import { MetricsDialog, MetricsStatus, MetricsTable } from "./metrics/MetricsTable";
 import { Method } from "./metrics/Method";
+import { SystemWaitSummary } from "./metrics/SystemWaitSummary";
 import { cacheRead, chartsFor, comparisonRowsFor, counts, dateRange, day, defaultWeekRange, display, integer, isPartial, markerDate,
   overviewCards, overviewChartsFor, overviewSeriesFor, partialSplit, production, sample, selectSpreadStat, seriesFor, sliceWeeks,
   spreadLine, spreadSummary, stats, tokenSplit, views, weekDelta, weekRanges, type Chart, type Marker, type OverviewScope, type Period,
@@ -141,6 +142,12 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
     }
   }
 
+  const openWeeklyChart = useCallback((title: string) => {
+    const idx = charts.findIndex((c) => c.title === title || c.title.startsWith(`${title} · `));
+    if (idx >= 0) setChartIndex(idx);
+    location.hash = "#metrics/weekly";
+  }, [charts]);
+
   const comparisonAction = (
     <Button size="sm" variant="secondary" className="shrink-0 whitespace-nowrap" disabled={selected === null}
       onClick={() => { location.hash = "#metrics/comparison"; }}>비교 열기</Button>
@@ -210,6 +217,8 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
               <Button key={card.id} size="sm" variant={mobileCard === card.id ? "primary" : "secondary"}
                 aria-pressed={mobileCard === card.id} onClick={() => setMobileCard(card.id)}>{card.shortLabel}</Button>
             ))}
+            <Button size="sm" variant={mobileCard === "system-wait" ? "primary" : "secondary"}
+              aria-pressed={mobileCard === "system-wait"} onClick={() => setMobileCard("system-wait")}>시스템 대기</Button>
           </div>
           <div className="grid min-w-0 gap-3 md:grid-cols-2">
             {overviewCards.map((card) => {
@@ -260,6 +269,13 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
               );
             })}
           </div>
+          <SystemWaitSummary
+            period={report.period}
+            weeks={report.weeks}
+            view={view}
+            onOpenWeekly={openWeeklyChart}
+            className={mobileCard !== "all" && mobileCard !== "system-wait" ? "hidden md:flex" : "flex"}
+          />
         </>
       )}
       {report && section === "weekly" && (
@@ -385,7 +401,7 @@ function WeeklyChart({ chart, weeks, markers, headerAction, selected, onMarkerSe
       return total ? display(values[i] / total, "percent") : "";
     }),
     footnote: chart.stacked ? sample(week, chart.series[0])
-      : chart.spread && chart.series.length === 1 ? spreadSummary(week, chart.spread, chart.series[0].tool)
+      : chart.spread && chart.series.length === 1 ? spreadSummary(week, chart.spread, chart.series[0].tool, unit)
         : undefined,
   })), [weeks, chart]);
   const markerLines = useMemo(() => markers.map((m) => ({

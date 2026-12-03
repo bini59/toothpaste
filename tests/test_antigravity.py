@@ -211,7 +211,7 @@ class TestAntigravity(unittest.TestCase):
             alive, code = runner.agent_state(handle)
             if not alive:
                 return code
-            time.sleep(0.05)
+            time.sleep(0.01)
         self.fail("agy did not exit")
 
     def test_saved_key_is_only_in_agy_environment(self):

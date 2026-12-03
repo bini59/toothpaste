@@ -18,8 +18,7 @@ def relation(*ids):
 class NotionMilestones(NotionDashboard):
     def setUp(self):
         super().setUp()
-        notion.save_app("app-id", "app-secret")
-        self.cfg = {"connection_id": self.connect("team"), "data_source_id": TEAM_DB, "people_property": "people-id",
+        self.cfg = {"connection_id": self.seed_connection("team"), "data_source_id": TEAM_DB, "people_property": "people-id",
                     "tag_property": "tag-id", "status_property": "status-id", "status_option": "todo-id",
                     "milestone_data_source_id": DOCS_DB, "milestone_property": "ms-rel", "stage_statuses": {"done": "done-id"}}
         self.fixture.props["출시"] = {"id": "ms-rel", "type": "relation", "relation": {"data_source_id": DOCS_DB}}
@@ -31,8 +30,15 @@ class NotionMilestones(NotionDashboard):
         self.child, self.other = self.fixture.pages[TEAM_DB][0], self.fixture.pages[TEAM_DB][3]
         self.child["properties"]["출시"] = relation(self.parent["id"])
         self.gid = "notion:" + self.child["id"]
-        self.save(self.cfg)
-        self.add_repo("app")
+        self.post("/api/config", {"updates": [
+            {"scope": "global", "value": {"asana_enabled": False}},
+            {"scope": "repo.app", "value": {
+                "path": str(self.root), "github": "example/app", "deploy": {
+                    "modes": ["staging", "direct", "promote"], "staging": {"branch": "staging"},
+                    "prod": {"branch": "main"}}}},
+            {"scope": "project.example", "value": {
+                "name": "example", "source": "notion", "notion": self.cfg,
+                "repos": [{"repo": "app", "role": "app"}]}}]})
 
     def add_repo(self, name, **deploy):
         self.post("/api/config", {"scope": f"repo.{name}", "value": {

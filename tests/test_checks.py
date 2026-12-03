@@ -4,12 +4,14 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
 from ticket_pilot import dispatch as D
-from ticket_pilot import checks as K, core, pipeline as P, release as R, review
+from ticket_pilot import checks as K, core, pipeline as P, release as R, review, wake
 
 CFG = {"r": {"ci": False, "checks": [{"name": "lint", "cmd": "run lint"}, {"name": "test", "cmd": "run test"}]},
        "m": {"ci": True, "checks": []}}
@@ -301,6 +303,91 @@ class CheckGateTest(unittest.TestCase):
             self.con.execute("UPDATE checks SET finished_at='2026-01-01T00:00:00+00:00'")
             K.sync_ci(self.con, self.pr())
         self.assertEqual([r["status"] for r in K.head_rows(self.con, "uA", "s0")], ["pass"])
+
+    def test_ci_reread_adaptive_backoff_and_force(self):
+        self.con.execute("UPDATE prs SET repo='m', github='o/m' WHERE url='uA'")
+        failed = mock.Mock(stdout='[{"name":"test","bucket":"fail","link":"https://gh/1","workflow":"CI"}]', stderr="")
+        passed = mock.Mock(stdout='[{"name":"test","bucket":"pass","link":"https://gh/2","workflow":"CI"}]', stderr="")
+        age = {"min": 0.5}
+        with mock.patch.object(K, "run", side_effect=[failed, failed, failed, passed]) as gh, \
+                mock.patch.object(K, "_age_min", side_effect=lambda _ts: age["min"]):
+            # 1st read: records attempt=1 (1.0m backoff).
+            K.sync_ci(self.con, self.pr())
+            self.assertEqual(K.head_rows(self.con, "uA", "s0")[0]["attempt"], 1)
+            self.assertEqual(K.ci_reread_min(K.head_rows(self.con, "uA", "s0")), 1.0)
+            # 0.5m < 1.0m: skipped; 1.1m >= 1.0m: 2nd read -> attempt=2 (2.0m backoff).
+            K.sync_ci(self.con, self.pr())
+            self.assertEqual(gh.call_count, 1)
+            age["min"] = 1.1
+            K.sync_ci(self.con, self.pr())
+            self.assertEqual(gh.call_count, 2)
+            self.assertEqual(K.head_rows(self.con, "uA", "s0")[0]["attempt"], 2)
+            self.assertEqual(K.ci_reread_min(K.head_rows(self.con, "uA", "s0")), 2.0)
+            # 1.5m < 2.0m: skipped; 2.1m >= 2.0m: 3rd read -> attempt=3 (5.0m backoff).
+            age["min"] = 1.5
+            K.sync_ci(self.con, self.pr())
+            self.assertEqual(gh.call_count, 2)
+            age["min"] = 2.1
+            K.sync_ci(self.con, self.pr())
+            self.assertEqual(gh.call_count, 3)
+            self.assertEqual(K.head_rows(self.con, "uA", "s0")[0]["attempt"], 3)
+            self.assertEqual(K.ci_reread_min(K.head_rows(self.con, "uA", "s0")), 5.0)
+            # force=True bypasses backoff on failed heads, then stops once passed.
+            age["min"] = 0.1
+            K.sync_ci(self.con, self.pr(), force=True)
+            self.assertEqual(gh.call_count, 4)
+            self.assertEqual(K.head_rows(self.con, "uA", "s0")[0]["status"], "pass")
+            K.sync_ci(self.con, self.pr(), force=True)
+            self.assertEqual(gh.call_count, 4)
+
+    def test_tick_ci_parallel_and_adaptive_pending_wake(self):
+        db_path = self.tmp / "tp.db"
+        fcon = sqlite3.connect(db_path)
+        fcon.row_factory = sqlite3.Row
+        fcon.executescript(core.SCHEMA)
+        core._migrate(fcon)
+        self.addCleanup(fcon.close)
+        for gid, num in (("A", 1), ("B", 2)):
+            fcon.execute("INSERT INTO tickets(gid,key,name,has_tag,assigned,repo_override) VALUES (?,?,'t',1,1,'m')",
+                         (gid, gid))
+            rid = fcon.execute("""INSERT INTO runs(ticket_gid,repo,worktree_path,ws_status,state)
+                                  VALUES (?,'m','/wt','in-review','active')""", (gid,)).lastrowid
+            fcon.execute("""INSERT INTO prs(url,run_id,ticket_gid,repo,github,number,state,head_sha,base,mergeable)
+                            VALUES (?,?,?,?,?,?,'OPEN','s0','staging','MERGEABLE')""",
+                         (f"u{gid}", rid, gid, "m", "o/m", num))
+        fcon.commit()
+
+        barrier = threading.Barrier(2, timeout=3)
+        mode = {"status": "pending"}
+
+        def fake_gh(cmd, **_kw):
+            if mode["status"] == "pending":
+                barrier.wait()
+            bucket = mode["status"]
+            return mock.Mock(stdout=f'[{{"name":"test","bucket":"{bucket}","link":"https://gh/1","workflow":"CI"}}]',
+                             stderr="")
+
+        with mock.patch.object(K, "db", lambda: fcon), \
+                mock.patch.object(K, "run", side_effect=fake_gh), \
+                mock.patch.object(wake, "notify", wraps=wake.notify) as notify:
+            K.tick(log=lambda *_: None, spawn=mock.Mock())
+            self.assertEqual(core.meta_get(fcon, wake.ADAPTIVE_POLL_META_KEY)["ci_pending"]["step"], 0)
+            sig = wake.peek(base=db_path)
+            self.assertEqual(sig["targets"], ["review"])
+            self.assertEqual(sig["reasons"], ["poll:ci-pending"])
+            self.assertEqual(sig["scope"]["ticket_gids"], ["A", "B"])
+
+            # Same pending fingerprint steps backoff forward (3s -> 5s -> 10s).
+            K.tick(log=lambda *_: None, spawn=mock.Mock())
+            self.assertEqual(core.meta_get(fcon, wake.ADAPTIVE_POLL_META_KEY)["ci_pending"]["step"], 1)
+            self.assertAlmostEqual(notify.call_args.kwargs["delay_s"], 5.0)
+            wake.consume(base=db_path, include_delayed=True)
+
+            # Once all CI passes, ci_pending adaptive polling clears.
+            mode["status"] = "pass"
+            K.tick(log=lambda *_: None, spawn=mock.Mock())
+            self.assertNotIn("ci_pending", core.meta_get(fcon, wake.ADAPTIVE_POLL_META_KEY))
+            self.assertIsNone(wake.peek(base=db_path))
 
     def test_ci_repo_subtask_into_milestone_is_not_gated(self):
         self.con.execute("UPDATE prs SET repo='m', github='o/m', base='milestone/123' WHERE url='uA'")
