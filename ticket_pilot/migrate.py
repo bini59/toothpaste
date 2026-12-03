@@ -28,12 +28,13 @@ from pathlib import Path
 
 # everything this needs is imported here: once the checkout has moved, a lazy import from the old path fails
 from . import config as G
-from . import core, notion_stages, runner, worktree_dev
+from . import core, notion_stages, runner, tick, worktree_dev
 
 # the pre-TP-131 names too: a host that migrates before install.sh renamed its agents must still find and stop them
 LABELS = ("com.ticket-pilot.tick", "com.ticket-pilot.dashboard", "com.bini59.ticket-pilot.tick", "com.bini59.ticket-pilot.dashboard")
 STATE = "migrate-state.json"
 TICK_WAIT_S = 300
+MAINTENANCE_BUSY = "백그라운드 유지보수"
 
 
 def _tilde(p: str) -> str:
@@ -84,6 +85,8 @@ def busy(con, fix=lambda s: s) -> list[str]:
     out = []
     if notion_stages.worker_running():
         out.append("Notion 상태 반영")
+    if tick.maintenance_running():
+        out.append(MAINTENANCE_BUSY)
     day_ago = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
     # Active runs, and runs touched in the last day (a rework agent may still run on a finished one). Not older ones:
     # an agent that was killed leaves no exit file, and its pid may belong to something else by now.
@@ -114,6 +117,27 @@ def busy(con, fix=lambda s: s) -> list[str]:
         if runner._alive(r["pid"]):
             out.append(f"설정 시험 실행 {r['repo']}")
     return out
+
+
+def wait_busy(con, fix=lambda s: s, *, timeout: float = tick.MAINTENANCE_WAIT_S,
+              poll: float = tick.MAINTENANCE_POLL_S) -> list[str]:
+    """Like busy(), but if only background maintenance (`maintenance.lock`) is running, wait up to `timeout` seconds."""
+    items = busy(con, fix)
+    if items != [MAINTENANCE_BUSY] or timeout <= 0:
+        return items
+    deadline = time.monotonic() + timeout
+    while items == [MAINTENANCE_BUSY]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if not tick.maintenance_running():
+                items = busy(con, fix)
+            break
+        if not tick.maintenance_running():
+            items = busy(con, fix)
+            if items != [MAINTENANCE_BUSY]:
+                break
+        time.sleep(min(poll, remaining))
+    return items
 
 
 def tick_lock():
@@ -360,7 +384,7 @@ def migrate(to: str, apply: bool = False, confirm=input):
     _show(j, con, resumed)
 
     # ---- checks: any problem stops here, with nothing changed
-    problems = [f"실행 중: {b}" for b in busy(con, fix)]
+    problems = [f"실행 중: {b}" for b in wait_busy(con, fix)]
     for o, n in pending:
         if os.path.lexists(n):
             problems.append(f"대상에 이미 있어요: {n}")
@@ -414,7 +438,7 @@ def migrate(to: str, apply: bool = False, confirm=input):
         if j["launchd"]:
             print("- launchd 멈춤 (tick, dashboard)")
             _launchd_stop()
-        again = busy(con, fix)  # the last tick may have started one
+        again = wait_busy(con, fix)  # the last tick may have started one
         if again:
             raise RuntimeError("그 사이에 시작된 작업이 있어요: " + ", ".join(again))
         step("backup", "DB 백업", backup)

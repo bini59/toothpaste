@@ -20,6 +20,7 @@ from .core import meta_get, meta_set, run
 
 KEY = "worktree_dev_servers"
 READY_TIMEOUT = 60
+TERM_GRACE = 5
 
 
 def _version(value: str) -> tuple[int, ...]:
@@ -201,15 +202,18 @@ def _terminate(rec: dict):
                 # Darwin can report EPERM for a group that exited just before the signal.
                 if group in _session_members(session).values():
                     raise
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + (TERM_GRACE if sig == signal.SIGTERM else 5)
+        delay = 0.02
         while True:
             live = _session_members(session)
             if not live or (members.keys().isdisjoint(live) and managed_pid(rec) is None):
                 return
             members = live
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 break
-            time.sleep(0.1)
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.1)
     raise RuntimeError(f"{rec['port']} 포트의 dev 서버를 종료하지 못했어요")
 
 
@@ -256,8 +260,13 @@ def start(con, path: Path, port: int | None = None) -> dict:
         rec, reused = _start_or_reuse(con, wt, port)
         if deadline is None:
             deadline = time.monotonic() + READY_TIMEOUT
-        while (state := _state(rec)) == "starting" and time.monotonic() < deadline:
-            time.sleep(0.2)
+        delay = 0.02
+        while (state := _state(rec)) == "starting":
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.2)
         if state == "running":
             return {**rec, "status": state, "url": f"http://localhost:{rec['port']}", "reused": reused}
         if not stop(con, wt, expected=rec):

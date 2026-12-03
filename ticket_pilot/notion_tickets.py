@@ -4,11 +4,14 @@ from __future__ import annotations
 import hashlib
 import json
 import shlex
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from . import notion, notion_membership
 from .core import ROOT, effective_config, event, meta_get, meta_set, read_config
 from .notion_membership import MILESTONE_KIND_FIELDS
+
+FETCH_MAX_WORKERS = 4
 
 FILTER_TYPES = {"people": ("people",), "tag": ("select", "multi_select"), "status": ("status", "select")}
 FIELDS = {"connection_id", "data_source_id", "assignee", "people_property", "tag_property", "tag_option",
@@ -16,7 +19,7 @@ FIELDS = {"connection_id", "data_source_id", "assignee", "people_property", "tag
           "milestone_property", "blocked_by_property"} | notion_membership.FIELDS
 # Stages of an actual Notion run. Filter membership and the pre-dispatch queue are read-only.
 WRITE_STAGES = {"dispatched", "in_progress", "blocked", "agent_done", "pr_open", "rework", "conflict",
-                "reviewed", "approving", "staged", "merged", "deploying", "closed", "done"}
+                "reviewed", "approving", "milestone", "staged", "merged", "deploying", "closed", "done"}
 SYNC_STATE = "notion_sync"
 
 
@@ -288,10 +291,10 @@ def _blocked_by_deps(client, page, col, cfg, schema, cache):
     return deps
 
 
-def matches(con, project, work_tag, rules, *, track_runs=False):
+def matches(con, project, work_tag, rules, *, track_runs=False, account=notion._UNSET, running_rows=None):
     cfg = project["notion"]
     validate(cfg)
-    client = notion.Client(con, cfg["connection_id"])
+    client = notion.Client(con, cfg["connection_id"], account=account)
     pages, schema = _query(client, cfg)
     pages = list(pages)
     milestone_col = notion_membership.relation_column(schema, cfg, "milestone")
@@ -364,11 +367,16 @@ def matches(con, project, work_tag, rules, *, track_runs=False):
                              "deps_json": json.dumps(deps, ensure_ascii=False), "open_deps": open_deps}
     if track_runs:
         # A stage write may exclude a running page from the import query. Its owner still needs current routing.
-        running = con.execute("""SELECT t.gid FROM tickets t WHERE project_gid=? AND completed=0
-                                 AND gid LIKE 'notion:%' AND (? OR in_milestone=1 OR milestone_error IS NOT NULL)
-                                 AND (SELECT state FROM runs WHERE ticket_gid=t.gid ORDER BY id DESC LIMIT 1) != 'abandoned'""",
-                              ("notion:" + project["id"], bool(milestone_col or tag_filters)))
-        for gid, in running.fetchall():
+        has_ms_rule = bool(milestone_col or tag_filters)
+        if running_rows is not None:
+            gids = [gid for gid, needs_check in running_rows if has_ms_rule or needs_check]
+        else:
+            running = con.execute("""SELECT t.gid FROM tickets t WHERE project_gid=? AND completed=0
+                                     AND gid LIKE 'notion:%' AND (? OR in_milestone=1 OR milestone_error IS NOT NULL)
+                                     AND (SELECT state FROM runs WHERE ticket_gid=t.gid ORDER BY id DESC LIMIT 1) != 'abandoned'""",
+                                  ("notion:" + project["id"], has_ms_rule))
+            gids = [gid for gid, in running.fetchall()]
+        for gid in gids:
             if gid not in listing.parents and gid not in listing.milestones:
                 read_parent(gid)
     return listing
@@ -418,19 +426,58 @@ def page_edited(con, gid, page, source, schema):
                     {**fields, "gid": gid})
 
 
+def prepare_fetch(con, projects, *, track_runs: bool = True) -> tuple[dict[str, dict], dict[str, list[tuple[str, bool]]]]:
+    """Pre-read connection accounts and active run ticket GIDs on the main thread before parallel HTTP fetches."""
+    accounts = {row["id"]: dict(row) for row in con.execute("SELECT * FROM notion_connections").fetchall()}
+    running_by_project: dict[str, list[tuple[str, bool]]] = {}
+    if track_runs and projects:
+        rows = con.execute(
+            """SELECT t.project_gid, t.gid, (t.in_milestone=1 OR t.milestone_error IS NOT NULL) AS needs_check
+               FROM tickets t WHERE t.completed=0 AND t.gid LIKE 'notion:%'
+                 AND (SELECT state FROM runs WHERE ticket_gid=t.gid ORDER BY id DESC LIMIT 1) != 'abandoned'"""
+        ).fetchall()
+        for row in rows:
+            running_by_project.setdefault(row["project_gid"], []).append((row["gid"], bool(row["needs_check"])))
+    return accounts, running_by_project
+
+
+def fetch_project(project, projects, work_tag, accounts, running_by_project, *, track_runs: bool = True):
+    rules = notion_membership.settings(projects, project["notion"]["data_source_id"])
+    key = (project["id"], _version(project, work_tag, rules))
+    account = accounts.get((project.get("notion") or {}).get("connection_id"))
+    running_rows = running_by_project.get("notion:" + project["id"], ())
+    try:
+        listing = matches(None, project, work_tag, rules, track_runs=track_runs, account=account, running_rows=running_rows)
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError) as e:
+        listing = Listing(error=str(e))
+    return key, listing
+
+
 def fetch(con, projects, work_tag, *, through=None):
     """Finish each remote listing before taking the sync writer lock. Keep only complete project results."""
-    listings = {}
+    selected = []
     for p in projects:
+        selected.append(p)
+        if p is through:
+            break
+    if not selected:
+        return {}
+    if len(selected) == 1:
+        p = selected[0]
         rules = notion_membership.settings(projects, p["notion"]["data_source_id"])
         key = (p["id"], _version(p, work_tag, rules))
         try:
-            listings[key] = matches(con, p, work_tag, rules, track_runs=through is None)
+            return {key: matches(con, p, work_tag, rules, track_runs=through is None)}
         except (RuntimeError, OSError, ValueError, KeyError, TypeError) as e:
-            listings[key] = Listing(error=str(e))
-        if p is through:
-            break
-    return listings
+            return {key: Listing(error=str(e))}
+    accounts, running_by_project = prepare_fetch(con, selected, track_runs=through is None)
+    track_runs = through is None
+    with ThreadPoolExecutor(max_workers=min(FETCH_MAX_WORKERS, len(selected))) as pool:
+        results = pool.map(
+            lambda p: fetch_project(p, projects, work_tag, accounts, running_by_project, track_runs=track_runs),
+            selected,
+        )
+        return dict(results)
 
 
 def _run_owners(con):

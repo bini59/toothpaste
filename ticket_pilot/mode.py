@@ -44,6 +44,9 @@ DISK_NEED = 6 * 2**30  # the image (~3GB: node, gh, claude, codex) and its build
 MAC_SHARED = ["/Users", "/Volumes", "/private", "/tmp", "/var/folders"]  # Docker Desktop's default file sharing
 ADMINS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*(,[A-Za-z0-9][A-Za-z0-9-]*)*")  # GitHub logins
 UP_WAIT_S = 120
+WAIT_POLL_S = 0.2
+MAINTENANCE_WAIT_S = 15.0
+MAINTENANCE_POLL_S = 0.2
 MAC = sys.platform == "darwin"
 CONTAINER_HOME = "/home/node"  # HOME in the image (Dockerfile); tp mode docker sets the host home instead
 HOME_VOLUME = "tp-host-home"  # HOME after tp mode docker: the container's own agent logins, apart from the host's
@@ -382,7 +385,37 @@ SECRETS_IN = ("import json, sys\nfrom ticket_pilot import core\n"
               "for s, a in json.load(sys.stdin).items():\n    for k, v in a.items():\n        core.secret_set(s, k, v)\n"
               "print('ok')")
 SECRETS_OUT = "import json\nfrom ticket_pilot import core\nprint(json.dumps(core._secrets_read()))"
-BUSY_PY = "from ticket_pilot import core, migrate\nprint('\\n'.join(migrate.busy(core.db())))"
+BUSY_PY = """
+import sys, time
+from ticket_pilot import core, migrate
+
+wait_s = float(sys.argv[1]) if len(sys.argv) > 1 else 15.0
+poll_s = float(sys.argv[2]) if len(sys.argv) > 2 else 0.2
+
+def _check_busy():
+    con = core.db()
+    try:
+        return migrate.busy(con)
+    finally:
+        core.close_db(con)
+
+busy = _check_busy()
+if busy == ['백그라운드 유지보수'] and wait_s > 0:
+    from ticket_pilot import tick
+    deadline = time.monotonic() + wait_s
+    while busy == ['백그라운드 유지보수']:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if not tick.maintenance_running():
+                busy = _check_busy()
+            break
+        if not tick.maintenance_running():
+            busy = _check_busy()
+            if busy != ['백그라운드 유지보수']:
+                break
+        time.sleep(min(poll_s, remaining))
+print('\\n'.join(busy))
+"""
 
 
 def _json_hits(v, pattern, key="") -> list[str]:
@@ -451,7 +484,8 @@ def warnings(agent=(), home: str = CONTAINER_HOME) -> list[str]:
 def _wait(port: int, want: int, secs=UP_WAIT_S):
     url = f"http://127.0.0.1:{port}/api/state"
     code = None
-    for _ in range(secs):
+    deadline = time.monotonic() + secs
+    while True:
         try:
             with urllib.request.urlopen(url, timeout=5) as r:
                 code = r.status
@@ -461,7 +495,9 @@ def _wait(port: int, want: int, secs=UP_WAIT_S):
             code = None
         if code == want:
             return
-        time.sleep(1)
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(WAIT_POLL_S)
     raise RuntimeError(f"{url}이 {secs}초 안에 {want}로 답하지 않았어요 (마지막: {code}). cd docker && docker compose logs tp")
 
 
@@ -502,7 +538,9 @@ def _container_running() -> bool:
 def _container_busy() -> list[str]:
     if not _container_running():
         return []
-    p = _dc("exec", "-T", "tp", "python3", "-P", "-c", BUSY_PY)
+    wait_s = max(0.0, float(MAINTENANCE_WAIT_S))
+    poll_s = max(0.01, float(MAINTENANCE_POLL_S))
+    p = _dc("exec", "-T", "tp", "python3", "-P", "-c", BUSY_PY, str(wait_s), str(poll_s))
     return [ln for ln in p.stdout.splitlines() if ln.strip()]
 
 
@@ -600,7 +638,7 @@ def _plan_docker(j: dict, admins: str | None) -> tuple[list[str], list[str], lis
     if not ADMINS_RE.fullmatch(j["admins"]):
         problems.append("관리자 GitHub 아이디가 없어요: --admins <아이디,아이디> (GitHub 연결이 있으면 그 계정이 기본값)")
     if "up" not in j.get("done", []):  # once the DB is in the volume, the host one is not the live one anymore
-        problems += [f"실행 중: {b}" for b in migrate.busy(core.db())]
+        problems += [f"실행 중: {b}" for b in migrate.wait_busy(core.db(), timeout=MAINTENANCE_WAIT_S, poll=MAINTENANCE_POLL_S)]
     if not j.get("legacy") and "files" not in j.get("done", []):
         problems += _overlap_problems(j["mounts"])
     problems += [f"Docker 환경: {c['title']}: {c['detail']} → {c['fix']}"
@@ -654,7 +692,7 @@ def _steps_docker(j: dict) -> list:
         if j["services"]:
             _stop_services()
         con = core.db()
-        again = migrate.busy(con)  # the last tick may have started one
+        again = migrate.wait_busy(con, timeout=MAINTENANCE_WAIT_S, poll=MAINTENANCE_POLL_S)  # the last tick may have started one
         core.close_db(con)  # nothing below writes the host DB
         if again:
             raise RuntimeError("그 사이에 시작된 작업이 있어요: " + ", ".join(again))

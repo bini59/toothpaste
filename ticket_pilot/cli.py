@@ -30,7 +30,7 @@ from . import setup as S
 from . import runner
 from . import track as T
 from . import update as U
-from . import worktree_dev
+from . import wake, worktree_dev
 from .core import DOCKER_OFF, db, docker, event, load_map
 
 
@@ -128,13 +128,38 @@ def cmd_list(a):
     print(f"({len(rows)})")
 
 
+def _milestone_parent_gid(con, ref: str) -> str | None:
+    if page_id := notion_write.parse_page_id(ref):
+        return f"notion:{page_id}"
+    text = (ref or "").strip()
+    if not text:
+        return None
+    if text[:3].upper() == "AS-" and text[3:].isdigit():
+        return text[3:]
+    if text.isdigit():
+        return text
+    if text.lower().startswith("gh:"):
+        row = con.execute(
+            "SELECT parent_gid FROM tickets WHERE lower(parent_gid)=lower(?) AND (gid LIKE 'ms:%' OR in_milestone=1) LIMIT 1",
+            (text,),
+        ).fetchone()
+        return row["parent_gid"] if row else text
+    return None
+
+
 def cmd_show(a):
     con = db()
-    t = P.find_ticket(con, a.ticket)
-    runs = [dict(r) | {"raw_json": None} for r in con.execute("SELECT * FROM runs WHERE ticket_gid=?", (t["gid"],))]
-    prs = [dict(r) for r in con.execute("SELECT * FROM prs WHERE ticket_gid=?", (t["gid"],))]
-    revs = [dict(r) for r in con.execute("SELECT * FROM reviews WHERE ticket_gid=?", (t["gid"],))]
-    print(json.dumps({"ticket": dict(t), "runs": runs, "prs": prs, "reviews": revs}, ensure_ascii=False, indent=1))
+    ref = a.ticket
+    t = con.execute("SELECT * FROM tickets WHERE gid=? OR lower(key)=lower(?)", (ref, ref)).fetchone()
+    if not t and (page_id := notion_write.parse_page_id(ref)):
+        t = con.execute("SELECT * FROM tickets WHERE gid=?", (f"notion:{page_id}",)).fetchone()
+    if t:
+        print(json.dumps(MS.ticket_detail(con, t), ensure_ascii=False, indent=1))
+        return
+    if (parent_gid := _milestone_parent_gid(con, ref)) and (ms := MS.detail(con, parent_gid)):
+        print(json.dumps(ms, ensure_ascii=False, indent=1))
+        return
+    raise SystemExit(f"ticket not found: {ref}")
 
 
 def _print_changes(ch):
@@ -230,8 +255,20 @@ def main(argv=None):
     sp.add_parser("precheck-cleanup").set_defaults(fn=cmd_precheck_cleanup)
     tk = sp.add_parser("tick", help="run the automations that are due (launchd, every minute)")
     tk.add_argument("--only", nargs="+", choices=[x[0] for x in automation.AUTOMATIONS], help="run just these, due or not")
+    tk.add_argument("--wake", nargs="+", choices=list(wake.TARGETS), help="run woken targets now")
     tk.add_argument("--force", action="store_true", help="run every automation now")
-    tk.set_defaults(fn=lambda a: tick.run_tick(only=a.only or (), force=a.force))
+    tk.add_argument("--maintenance", action="store_true", help=argparse.SUPPRESS)
+    tk.set_defaults(fn=lambda a: tick.run_maintenance() if a.maintenance else tick.run_tick(
+        only=a.only or (), force=a.force, wake_targets=a.wake or (),
+        wake_only=bool(a.wake) and not a.only and not a.force))
+    wk = sp.add_parser("wake", help="signal an immediate automation wake (dispatch, review, diff, cleanup, release)")
+    wk.add_argument("targets", nargs="*", choices=list(wake.TARGETS))
+    wk.add_argument("--reason", default="cli")
+    wk.add_argument("--no-spawn", action="store_true", help="record the signal without spawning a host trigger")
+    wk.add_argument("--drain", action="store_true", help=argparse.SUPPRESS)
+    wk.set_defaults(fn=lambda a: wake.drain() if a.drain else (
+        ap.error("at least one wake target is required") if not a.targets else
+        print(json.dumps(wake.request(a.targets, reason=a.reason, spawn=not a.no_spawn), ensure_ascii=False))))
     ws = sp.add_parser("ws-set", help="agent completion signal from inside its worktree")
     ws.add_argument("--status", required=True, choices=["in-review", "todo"])
     ws.add_argument("--comment", required=True, help='"PR #<n> ready: ..." or "BLOCKED: <question for the owner>"')
@@ -320,10 +357,12 @@ def main(argv=None):
     ck.add_argument("--sha", help="with --pr: only if this is still the head")
     ck.add_argument("--repo", help="with --ref: run the repo's checks on a ref of its host checkout, no DB writes")
     ck.add_argument("--ref", help="e.g. origin/staging")
+    ck.add_argument("--force", action="store_true", help="re-read GitHub CI checks immediately without waiting for backoff")
     ck.add_argument("--record", type=int, help=argparse.SUPPRESS)  # 설정 page trial run id (config.start_check_run)
     ck.set_defaults(fn=_log_errors(lambda a: G.record_check_run(a.record, a.repo, a.ref) if a.record else
                                    K.baseline(a.repo, a.ref) if a.repo else
-                                   K.run_pr(a.pr, a.sha) if a.pr else K.tick()))
+                                   K.run_pr(a.pr, a.sha) if a.pr else
+                                   (K.tick(force_ci=True) if a.force else K.tick())))
     rst = sp.add_parser("review-start", help="자동 리뷰의 PR별 지표 집계를 시작해요")
     rst.add_argument("--pr", required=True)
     rst.set_defaults(fn=lambda a: MU.start_review(db(), a.pr))
@@ -422,7 +461,7 @@ def main(argv=None):
     ls.add_argument("--stage", nargs="*")
     ls.add_argument("--json", action="store_true")
     ls.set_defaults(fn=cmd_list)
-    sh = sp.add_parser("show")
+    sh = sp.add_parser("show", help="show a ticket or milestone as JSON")
     sh.add_argument("ticket")
     sh.set_defaults(fn=cmd_show)
     up = sp.add_parser("update", help="move this checkout to the latest release tag, rebuild what changed, restart (update.py)")

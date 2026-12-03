@@ -11,9 +11,10 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import docker_update as DU
 from . import lan as L
+from . import wake
 from .config import ConfigError
 from .core import DATA, ROOT, docker, set_actor, settings
-from .http_api import Forbidden, routes
+from .http_api import Forbidden, routes, stream
 from .notion import NotionError
 
 # Existing Python entry points used by the CLI, integrations and tests.
@@ -64,7 +65,11 @@ class H(BaseHTTPRequestHandler):
         ctype = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype in ("application/javascript", "image/svg+xml"):
             ctype += "; charset=utf-8"
-        b = f.read_bytes()
+        try:
+            b = f.read_bytes()
+        except FileNotFoundError:
+            return self._send(503, b"web/dist missing: run `cd web && npm ci && npm run build`",
+                              "text/plain; charset=utf-8")
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         # hashed assets are immutable; index.html must always revalidate
@@ -181,7 +186,7 @@ class H(BaseHTTPRequestHandler):
 
     def _post(self, body):
         try:
-            return self._dispatch(body)
+            out = self._dispatch(body)
         except ConfigError as e:
             return self._send(400, {"error": str(e), "errors": e.errors})
         except NotionError as e:
@@ -194,19 +199,65 @@ class H(BaseHTTPRequestHandler):
             return self._send(400, {"error": str(e)})
         except Exception as e:  # noqa: BLE001
             return self._send(500, {"error": str(e)})
+        if self.path.split("?", 1)[0] != "/api/view":
+            stream.notify(self.server)
+        return out
 
 
-def serve(port: int | None = None, block: bool = True) -> ThreadingHTTPServer:
+class DashboardHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that closes active SSE streams cleanly on shutdown."""
+
+    allow_reuse_address = True
+
+    def __init__(self, *args, **kwargs):
+        self.stream_hub = stream.StreamHub(self)
+        super().__init__(*args, **kwargs)
+
+    def shutdown(self):
+        hub = getattr(self, "stream_hub", None)
+        if hub is not None:
+            hub.close()
+        super().shutdown()
+
+    def server_close(self):
+        hub = getattr(self, "stream_hub", None)
+        if hub is not None:
+            hub.close()
+        super().server_close()
+
+
+def serve(port: int | None = None, block: bool = True, *, watch_wake: bool | None = None) -> ThreadingHTTPServer:
     """block False (tp run): serve in a daemon thread and return the server."""
     why = L.docker_problem()
     if why:
         raise SystemExit(why)
     port = port or int(os.environ.get("TP_PORT") or settings()["dashboard_port"])
     host = os.environ.get("TP_HOST", "127.0.0.1")
-    srv = ThreadingHTTPServer((host, port), H)
+    srv = DashboardHTTPServer((host, port), H)
     print(f"ticket-pilot dashboard on http://{host}:{port}" + (" (Docker 모드: 모든 접속에 GitHub 로그인)" if docker() else ""),
           flush=True)
+    if watch_wake is None:
+        watch_wake = (not docker()) and block
+    wake_stop = None
+    if watch_wake:
+        wake_stop = threading.Event()
+        wake.start_watcher(wake_stop)
     if block:
-        srv.serve_forever()
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            srv.serve_forever()
+        finally:
+            if wake_stop is not None:
+                wake_stop.set()
+                wake.nudge()
+    else:
+        if wake_stop is not None:
+            orig_shutdown = srv.shutdown
+
+            def shutdown_with_wake():
+                wake_stop.set()
+                wake.nudge()
+                return orig_shutdown()
+
+            srv.shutdown = shutdown_with_wake
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv

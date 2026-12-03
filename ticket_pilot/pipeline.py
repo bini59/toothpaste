@@ -15,7 +15,7 @@ from . import runner as R
 from . import metrics_usage as MU
 from . import milestone as M
 from . import notifications as N
-from . import notion, notion_stages, notion_tickets, pr_tracking, review
+from . import notion, notion_stages, notion_tickets, pr_tracking, review, wake
 from .briefs import slug
 from .dispatch import chosen_repo, dispatch, resume_staging_error
 from .pr_tracking import VIOLATION, latest_run, legacy, repo_paths, run_pr
@@ -59,6 +59,23 @@ def active_deploy(con, gid: str):
                        (*ACTIVE_DEPLOY, gid, f'%"ticket_gid": "{gid}"%')).fetchone()
 
 
+def _active_deploy_pr(con, pr) -> bool:
+    if pr["url"] in active_release_pr_urls(con):
+        return True
+    return bool(con.execute(f"""SELECT 1 FROM releases WHERE status IN ({','.join('?' * len(ACTIVE_DEPLOY))})
+                                AND ticket_gid=? AND (prs_json IS NULL OR prs_json='' OR prs_json='[]') LIMIT 1""",
+                            (*ACTIVE_DEPLOY, pr["ticket_gid"])).fetchone())
+
+
+def _merged_pr_stage(pr) -> str:
+    rr = repo_rules(pr["repo"])
+    # staging == target (32_Ticket_pilot: approval merges into main) means the merge already is the deploy
+    if rr and rr["staging"] and pr["base"] == rr["staging"]["branch"] != rr["target"]:
+        return "staged"  # in staging; prod via the weekday train (train repos) or the 배포 page
+    # merged but not verified in production yet (track.py checks the deployed sha); merge != deploy
+    return "merged"
+
+
 def compute_stage(con, t, *, repos=None) -> str:
     if t["completed"]:
         return "done"
@@ -80,13 +97,15 @@ def compute_stage(con, t, *, repos=None) -> str:
         if pr:
             if pr["state"] == "MERGED":
                 if (pr["base"] or "").startswith(M.PREFIX):
-                    return "milestone"  # in its milestone branch; ships with the milestone PR (milestone.py)
-                rr = repo_rules(pr["repo"])
-                # staging == target (32_Ticket_pilot: approval merges into main) means the merge already is the deploy
-                if rr and rr["staging"] and pr["base"] == rr["staging"]["branch"] != rr["target"]:
-                    return "staged"  # in staging; prod via the weekday train (train repos) or the 배포 page
-                # merged but not verified in production yet (track.py checks the deployed sha); merge != deploy
-                return "merged"
+                    mpr = M.carrying_pr(con, t, pr)
+                    if not mpr:
+                        return "milestone"  # in its milestone branch; ships with the milestone PR (milestone.py)
+                    if mpr["release_id"] or mpr["prod_at"]:
+                        return "done"
+                    if _active_deploy_pr(con, mpr):
+                        return "deploying"
+                    return _merged_pr_stage(mpr)
+                return _merged_pr_stage(pr)
             if pr["state"] == "CLOSED":
                 return "closed"
             if (r["ws_comment"] or "").startswith(VIOLATION):
@@ -295,7 +314,12 @@ def adopt(ticket_ref: str, worktree_ref: str, repo_name: str | None = None):
 # ---------------------------------------------------------------- scan and review entry points
 # Supply the shared stage update so tracking and review can persist atomically without importing pipeline.
 
-def scan(log=print) -> dict:
+def scan(log=print, *, ticket_gids=None, run_ids=None, ticket_keys=None) -> dict:
+    if ticket_gids or run_ids or ticket_keys:
+        return pr_tracking.scan(
+            log=log, restage=restage,
+            ticket_gids=ticket_gids, run_ids=run_ids, ticket_keys=ticket_keys,
+        )
     return pr_tracking.scan(log=log, restage=restage)
 
 
@@ -342,6 +366,7 @@ def assign(ticket_ref: str, repo: str | None):
         con.execute("UPDATE tickets SET repo_override=? WHERE gid=?", (repo, t["gid"]))
         event(con, "assign", f"{t['key']} -> {repo}", t["gid"])
         restage(con)
+    wake.notify(("dispatch",), reason="pipeline:assign", con=con)
 
 
 def set_skip(ticket_ref: str, skip: bool):
@@ -351,6 +376,7 @@ def set_skip(ticket_ref: str, skip: bool):
     event(con, "skip", f"{t['key']}: {'skipped' if skip else 'unskipped'}", t["gid"])
     restage(con)
     con.commit()
+    wake.notify(("cleanup",) if skip else ("dispatch",), reason="pipeline:skip" if skip else "pipeline:unskip", con=con)
 
 
 def request_reply(ticket_ref: str, text: str, *, db=lambda: db()):
@@ -400,3 +426,4 @@ def drop(ticket_ref: str):
           block_id=block_id)
     restage(con)
     con.commit()
+    wake.notify(("dispatch", "cleanup"), reason="pipeline:drop", con=con)

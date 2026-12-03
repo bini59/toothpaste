@@ -10,7 +10,8 @@ metric_ci_runs, once per (run, attempt). `period()` turns them into two separate
   to the PR whose merge commit it ran on and whose base is the run's branch; runs on those branches with no such
   release PR (direct pushes, manual runs, the workflows after a ticket PR merge) count as CD workflow runs only.
 
-A run's time is run_started_at -> updated_at of that attempt (queue time before the start is left out).
+A run's execution time is run_started_at -> updated_at of that attempt; queue time is created_at -> run_started_at
+on the first attempt (run_attempt == 1, since GitHub keeps attempt 1's created_at across later re-runs).
 Skipped and cancelled runs are stored (so they are not fetched again) but never counted.
 """
 from __future__ import annotations
@@ -172,12 +173,12 @@ class _Pass:
     def _insert(self, run, number, base):
         with self.con:
             self.con.execute("""INSERT OR IGNORE INTO metric_ci_runs(repo,run_id,run_attempt,workflow,event,
-                                  head_branch,head_sha,pr_number,pr_base,run_started_at,updated_at,conclusion)
-                                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                  head_branch,head_sha,pr_number,pr_base,created_at,run_started_at,updated_at,conclusion)
+                                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                              (self.repo, run["id"], run["run_attempt"], _workflow(run), run.get("event"),
                               run.get("head_branch"), run.get("head_sha"), number, base,
-                              timestamp(run.get("run_started_at")), timestamp(run.get("updated_at")),
-                              run.get("conclusion")))
+                              timestamp(run.get("created_at")), timestamp(run.get("run_started_at")),
+                              timestamp(run.get("updated_at")), run.get("conclusion")))
 
 
 def _ticket_branches(con, repo):
@@ -346,10 +347,12 @@ def records(con, rules):
     placeholders = ",".join("?" for _ in EXCLUDED)
     for row in con.execute(f"""SELECT * FROM metric_ci_runs WHERE conclusion IS NOT NULL
                                AND conclusion NOT IN ({placeholders})""", EXCLUDED):
-        start, end = row["run_started_at"], row["updated_at"]
+        created, start, end = row["created_at"], row["run_started_at"], row["updated_at"]
         if start is None or end is None or end < start:
             continue
         minutes = (end - start) / 60
+        # GitHub keeps attempt 1's created_at on re-runs, so queue time only applies to run_attempt == 1.
+        queue = (start - created) / 60 if row["run_attempt"] == 1 and created is not None and start >= created else None
         repo, branch, number, base = row["repo"], row["head_branch"], row["pr_number"], row["pr_base"]
         cd = _cd_branches(repo, rules)
         # The ticket's PR first (by repo and number), then the work branch.
@@ -360,14 +363,14 @@ def records(con, rules):
             continue
         if gid is not None and branch not in cd:
             kind = "ci"
-            tickets[gid].append((end, minutes))
+            tickets[gid].append((end, minutes, queue, row["run_attempt"]))
         elif branch in cd or base in cd:
             kind = "cd"
             if number and base in cd and (repo, number) not in pr_ticket:
-                releases[repo, number].append((end, minutes))
+                releases[repo, number].append((end, minutes, queue, row["run_attempt"]))
         else:
             kind = None
-        runs.append((end, minutes, repo, row["workflow"], kind))
+        runs.append((end, minutes, queue, repo, row["workflow"], kind))
     tickets = {gid: items for gid, items in tickets.items() if gid not in partial}
     return {"status": "ok", "failed": failed, "runs": runs, "tickets": tickets, "releases": dict(releases),
             "production": production, "first_tool": first_tool}
@@ -375,9 +378,9 @@ def records(con, rules):
 
 def period(data, start, end):
     """(values, ci) for one period: values in the report's {value, n} shape (minutes / run counts), ci with the
-    mean and percentiles of every measure and of every workflow."""
-    keys = ["ci_per_ticket", "ci_runs_per_ticket", "cd_per_release"]
-    keys += [f"{key}_{tool}" for key in keys[:2] for tool in TOOLS]
+    mean and percentiles of every measure and of every workflow (including queue times)."""
+    keys = ["ci_per_ticket", "ci_queue_per_ticket", "ci_runs_per_ticket", "cd_per_release", "cd_queue_per_release"]
+    keys += [f"{key}_{tool}" for key in ("ci_per_ticket", "ci_queue_per_ticket", "ci_runs_per_ticket") for tool in TOOLS]
     if data["status"] != "ok":
         values = {key: {"value": None, "n": 0} for key in keys}
         return values, {"status": data["status"], "message": data.get("message"), "failed": [], "measures": {},
@@ -388,21 +391,35 @@ def period(data, start, end):
         if at is None or not start <= at < end:
             continue
         tool = data["first_tool"].get(gid)
+        attempt1 = [item for item in items if item[3] == 1]
+        queued = [q for _, _, q, a in items if a == 1 and q is not None]
+        # Skip partial queue sums when a ticket mixes pre- and post-migration attempt-1 runs.
+        full_queue = bool(queued) and len(queued) == len(attempt1)
         for suffix in ("", *([f"_{tool}"] if tool in TOOLS else [])):
-            samples["ci_per_ticket" + suffix].append(sum(minutes for _, minutes in items))
+            samples["ci_per_ticket" + suffix].append(sum(minutes for _, minutes, _, _ in items))
             samples["ci_runs_per_ticket" + suffix].append(len(items))
+            if full_queue:
+                samples["ci_queue_per_ticket" + suffix].append(sum(queued))
     for items in data["releases"].values():
-        if start <= max(at for at, _ in items) < end:
-            samples["cd_per_release"].append(sum(minutes for _, minutes in items))
+        if start <= max(at for at, _, _, _ in items) < end:
+            samples["cd_per_release"].append(sum(minutes for _, minutes, _, _ in items))
+            attempt1 = [item for item in items if item[3] == 1]
+            queued = [q for _, _, q, a in items if a == 1 and q is not None]
+            if queued and len(queued) == len(attempt1):
+                samples["cd_queue_per_release"].append(sum(queued))
     workflows = defaultdict(list)
+    workflow_queues = defaultdict(list)
     kinds = defaultdict(set)
-    for at, minutes, repo, workflow, kind in data["runs"]:
+    for at, minutes, queue, repo, workflow, kind in data["runs"]:
         if start <= at < end:
             workflows[repo, workflow].append(minutes)
+            if queue is not None:
+                workflow_queues[repo, workflow].append(queue)
             if kind:
                 kinds[repo, workflow].add(kind)
     measures = {key: stats(values) for key, values in samples.items()}
     values = {key: {"value": measure["mean"], "n": measure["n"]} for key, measure in measures.items()}
     return values, {"status": "ok", "message": None, "failed": data.get("failed", []), "measures": measures,
                     "workflows": [{"repo": repo, "workflow": workflow, "kinds": sorted(kinds[repo, workflow]),
-                                   **stats(items)} for (repo, workflow), items in sorted(workflows.items())]}
+                                   **stats(items), "queue": stats(workflow_queues[repo, workflow])}
+                                  for (repo, workflow), items in sorted(workflows.items())]}

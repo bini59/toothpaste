@@ -1,85 +1,320 @@
 """Process and storage adapters for host ticks and the Docker tick loop."""
 from __future__ import annotations
 
+import contextlib
 import fcntl
+import io
+import json
 import os
 import signal
 import subprocess
 import sys
 import threading
+import time
+import traceback
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from . import automation, chat, metrics_ci, metrics_usage, notion_stages, runner, update
+from . import automation, chat, core, metrics_ci, metrics_usage, notion_stages, precheck, runner, update, wake
 from .core import DATA, ROOT, db, docker, event, meta_get, meta_set
 
+MAX_DRAIN_PASSES = 3
+MAINTENANCE_WAIT_S = 15.0
+MAINTENANCE_POLL_S = 0.2
 
-def _cli_command(command):
+
+def _docker_switching() -> bool:
+    if not docker():
+        return False
+    from .docker_update import maintenance
+    return maintenance()
+
+
+def _cli_command(*args):
     # launchd's /bin/sh can be denied access to scripts under ~/Desktop (TCC).
-    return [sys.executable, "-m", "ticket_pilot.cli", command]
+    return [sys.executable, "-m", "ticket_pilot.cli", *args]
 
 
 def _cli_env():
     return {**os.environ, "PYTHONPATH": str(ROOT)}
 
 
-def _precheck(con, aid):
+def _precheck(con, aid, *, release_state=None, wake_context=None):
     con.commit()
-    result = subprocess.run(_cli_command(f"precheck-{aid}"), cwd=ROOT, env=_cli_env(),
-                            capture_output=True, text=True, timeout=1800)
-    print(f"{aid}: precheck exit {result.returncode} {result.stdout.strip()[-300:]}", flush=True)
-    if result.returncode not in (0, 1):
-        print(result.stderr[-2000:], file=sys.stderr, flush=True)
-    return result.returncode
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            if wake_context is not None and getattr(precheck.run, "_supports_wake_context", False) is True:
+                code, summary = precheck.run(aid, release_state=release_state, wake_context=wake_context)
+            else:
+                code, summary = precheck.run(aid, release_state=release_state)
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc()
+        try:
+            con.rollback()
+            event(con, "error", f"precheck-{aid}: {e}")
+            con.commit()
+        except Exception:  # noqa: BLE001
+            pass
+        print(f"{aid}: precheck exit 2", flush=True)
+        return 2
+    combined = "\n".join(part for part in (buf.getvalue().strip(), summary) if part).strip()
+    print(f"{aid}: precheck exit {code} {combined[-300:]}".rstrip(), flush=True)
+    return code
 
 
 def _launch(con, aid, prompt):
     handle = runner.launch(str(ROOT), (ROOT / "prompts" / prompt).read_text(), f"auto-{aid}",
-                           role=runner.AUTOMATION_ROLES[aid])
+                           role=runner.AUTOMATION_ROLES[aid], wake_targets=(aid,))
     if aid == "review":
         metrics_usage.register(con, handle, "review")
     return handle
 
 
-def _run_automations(con, *, only, force):
+def _merge_wake_context(a: dict | None, b: dict | None) -> dict | None:
+    if not a and not b:
+        return None
+    reasons: list[str] = []
+    target_reasons: dict[str, list[str]] = {}
+    for src in (a or {}, b or {}):
+        for r in src.get("reasons") or ():
+            reasons = wake._append_reason(reasons, r)
+        for tgt, rs in (src.get("target_reasons") or {}).items():
+            cur = target_reasons.get(tgt, [])
+            for r in rs or ():
+                cur = wake._append_reason(cur, r)
+            if cur:
+                target_reasons[tgt] = cur
+    review_full = bool((a or {}).get("review_full") or (b or {}).get("review_full"))
+    out: dict = {}
+    if reasons:
+        out["reasons"] = reasons
+    if target_reasons:
+        out["target_reasons"] = target_reasons
+    if review_full:
+        out["review_full"] = True
+    else:
+        sa = (a or {}).get("scope") or {}
+        sb = (b or {}).get("scope") or {}
+        scope: dict = {}
+        gids = sorted(set(sa.get("ticket_gids") or ()) | set(sb.get("ticket_gids") or ()))
+        rids = sorted({int(x) for x in (sa.get("run_ids") or ())} | {int(x) for x in (sb.get("run_ids") or ())})
+        keys = sorted(set(sa.get("ticket_keys") or ()) | set(sb.get("ticket_keys") or ()))
+        if gids:
+            scope["ticket_gids"] = gids
+        if rids:
+            scope["run_ids"] = rids
+        if keys:
+            scope["ticket_keys"] = keys
+        if scope:
+            out["scope"] = scope
+    return out or None
+
+
+def _run_release_with_context(release_state, wake_context):
+    if wake_context is not None:
+        precheck._run_release(release_state, wake_context=wake_context)
+    else:
+        precheck._run_release(release_state)
+
+
+def _run_automations(con, *, only, force, wake_targets=(), wake_only=False, wake_context=None):
+    want_release = "release" in wake_targets
+    wake_aids = tuple(t for t in wake_targets if t != "release")
+    release_state = {"done": False}
+    if want_release and (wake_only or (not only and "dispatch" not in wake_aids)):
+        con.commit()
+        try:
+            _run_release_with_context(release_state, wake_context if wake_only else None)
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            try:
+                con.rollback()
+                event(con, "error", f"release: {e}")
+                con.commit()
+            except Exception:  # noqa: BLE001
+                pass
+        if wake_only and not wake_aids:
+            return
+    step_ctx = wake_context if wake_only else None
     snapshot, history = automation.advance(
         meta_get(con, "automations") or {}, meta_get(con, "automation_runs") or [],
-        only=only, force=force, clock=lambda: datetime.now(timezone.utc), runner=runner,
-        precheck=lambda aid: _precheck(con, aid), launch=lambda aid, prompt: _launch(con, aid, prompt),
+        only=wake_aids if wake_only else only, force=force, wake=wake_aids,
+        clock=lambda: datetime.now(timezone.utc), runner=runner,
+        precheck=lambda aid: _precheck(con, aid, release_state=release_state, wake_context=step_ctx),
+        launch=lambda aid, prompt: _launch(con, aid, prompt),
         on_timeout=lambda aid: event(con, "error", f"automation {aid}: AI step ran over {automation.AI_STEP_MAX_MIN} min, stopped"),
     )
     meta_set(con, "automations", snapshot)
     meta_set(con, "automation_runs", history)
     con.commit()
-
-
-def run_tick(*, only=(), force=False):
-    """Run one tick with the shared host and Docker maintenance lock held."""
-    with (DATA / "tick.lock").open("w") as lock:
+    if want_release and not release_state["done"]:
+        con.commit()
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("tick: another tick is running")
-            return
-        if docker():
-            from .docker_update import maintenance
-            if maintenance():
-                return
-
-        con = db()
-        try:
-            chat.compact_idle(con)
-        except Exception as e:  # keep the regular tick running if chat compaction fails
-            con.rollback()
-            print(f"chat compaction: {e}", file=sys.stderr, flush=True)
-        _run_automations(con, only=only, force=force)
-        _after_automations(con)
+            _run_release_with_context(release_state, wake_context if wake_only else None)
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            try:
+                con.rollback()
+                event(con, "error", f"release: {e}")
+                con.commit()
+            except Exception:  # noqa: BLE001
+                pass
 
 
-def _after_automations(con):
+def _merge_targets(*groups) -> tuple[str, ...]:
+    merged = set()
+    for group in groups:
+        for item in group or ():
+            merged.add(item)
+    return tuple(t for t in wake.TARGETS if t in merged)
+
+
+def _start_notion_worker(con) -> None:
     try:
         notion_stages.start_worker(con)
     except OSError as e:
         print(f"Notion 상태 반영 작업 시작 실패: {e}", file=sys.stderr, flush=True)
+
+
+def run_tick(*, only=(), force=False, wake_targets=(), wake_only=False, wake_context=None):
+    """Run one tick with the shared host and Docker maintenance lock held."""
+    requested = tuple(wake.normalize_targets(wake_targets)) if wake_targets else ()
+    raw_env_ctx = os.environ.pop("TP_WAKE_CONTEXT", None)
+    if wake_context is None and raw_env_ctx:
+        try:
+            parsed = json.loads(raw_env_ctx)
+            if isinstance(parsed, dict):
+                wake_context = parsed
+        except ValueError:
+            wake_context = None
+    DATA.mkdir(parents=True, exist_ok=True)
+    with (DATA / "tick.lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if requested:
+                scope = (wake_context or {}).get("scope") if wake_context and not wake_context.get("review_full") else None
+                wake.notify(
+                    requested, reason="requeue:tick-busy",
+                    ticket_gids=(scope or {}).get("ticket_gids"),
+                    run_ids=(scope or {}).get("run_ids"),
+                    ticket_keys=(scope or {}).get("ticket_keys"),
+                )
+            print("tick: another tick is running")
+            return
+        if _docker_switching():
+            return
+
+        con = db()
+        pending = wake.consume(con=con) if not only else None
+        merged = _merge_targets(requested, pending["targets"] if pending else ())
+        merged_ctx = _merge_wake_context(wake_context, pending)
+        _run_automations(con, only=only, force=force, wake_targets=merged,
+                         wake_only=wake_only and not only and not force, wake_context=merged_ctx)
+        _start_notion_worker(con)
+        for _ in range(MAX_DRAIN_PASSES if not only else 0):
+            more = wake.consume(con=con)
+            if not more:
+                break
+            _run_automations(con, only=(), force=False, wake_targets=tuple(more["targets"]),
+                             wake_only=True, wake_context=more)
+            _start_notion_worker(con)
+
+    if not wake_only:
+        try:
+            start_maintenance()
+        except OSError as e:
+            print(f"maintenance start failed: {e}", file=sys.stderr, flush=True)
+
+
+@contextmanager
+def _maintenance_lock(mode: str = "a"):
+    DATA.mkdir(parents=True, exist_ok=True)
+    with (DATA / "maintenance.lock").open(mode) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield None
+        else:
+            yield lock
+
+
+def maintenance_running() -> bool:
+    try:
+        with _maintenance_lock("r") as lock:
+            return lock is None
+    except FileNotFoundError:
+        return False
+
+
+def wait_maintenance(timeout: float = MAINTENANCE_WAIT_S, poll: float = MAINTENANCE_POLL_S) -> bool:
+    """Wait up to `timeout` seconds for detached background maintenance (`DATA/maintenance.lock`) to finish.
+    Returns True when maintenance is not running, False if it is still running after `timeout`."""
+    if not maintenance_running():
+        return True
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return not maintenance_running()
+        time.sleep(min(poll, remaining))
+        if not maintenance_running():
+            return True
+
+
+def _execute_maintenance() -> None:
+    if _docker_switching():
+        return
+    con = db()
+    try:
+        chat.compact_idle(con)
+    except Exception as e:  # keep the regular tick running if chat compaction fails
+        con.rollback()
+        print(f"chat compaction: {e}", file=sys.stderr, flush=True)
+    _after_automations(con)
+
+
+def run_maintenance() -> None:
+    """Run non-critical background maintenance outside tick.lock."""
+    inherited = os.environ.pop("TP_MAINT_LOCK_FD", None)
+    if inherited and inherited.isdigit():
+        try:
+            _execute_maintenance()
+        finally:
+            try:
+                os.close(int(inherited))
+            except OSError:
+                pass
+        return
+    if _docker_switching():
+        return
+    with _maintenance_lock("a") as lock:
+        if lock is None:
+            return
+        _execute_maintenance()
+
+
+def start_maintenance():
+    """Start detached background maintenance outside tick.lock if not already running."""
+    if _docker_switching():
+        return None
+    DATA.mkdir(parents=True, exist_ok=True)
+    with _maintenance_lock("a") as lock:
+        if lock is None or _docker_switching():
+            return None
+        env = {**_cli_env(), "TP_DB": str(core.DB_PATH.resolve()), "TP_MAINT_LOCK_FD": str(lock.fileno())}
+        with (DATA / "maintenance.log").open("a") as log:
+            return subprocess.Popen(
+                _cli_command("tick", "--maintenance"),
+                cwd=ROOT, env=env, pass_fds=(lock.fileno(),),
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+
+
+def _after_automations(con):
+    _start_notion_worker(con)
     try:
         # every update.check_min: fetch the tags, keep the latest release for the dashboard's 업데이트 item
         update.record_installed(con)
@@ -104,27 +339,89 @@ def _after_automations(con):
         print(f"metrics (GitHub Actions): {e}", file=sys.stderr, flush=True)
 
 
-def run_loop(stop: threading.Event, spawn, every: float = 60.0):
+def run_loop(stop: threading.Event, spawn, every: float = 60.0, *, wake_enabled: bool = False,
+             spawn_wake=None, debounce_s: float = wake.DEBOUNCE_S, max_wait_s: float = wake.MAX_DEBOUNCE_S,
+             poll_s: float = wake.POLL_S):
     """Start a tick every `every` seconds when the previous tick has finished. Wait for it on shutdown."""
-    proc = None
-    while not stop.is_set():
-        if proc is None or proc.poll() is not None:
-            proc = spawn()
-        else:
-            print("tick: the last tick is still running, skipped", flush=True)
-        stop.wait(every)
-    if proc is not None and proc.poll() is None:
-        print("tp run: waiting for the running tick", flush=True)
-        proc.wait()
+    if not wake_enabled:
+        proc = None
+        while not stop.is_set():
+            if proc is None or proc.poll() is not None:
+                proc = spawn()
+            else:
+                print("tick: the last tick is still running, skipped", flush=True)
+            stop.wait(every)
+        if proc is not None and proc.poll() is None:
+            print("tp run: waiting for the running tick", flush=True)
+            proc.wait()
+        return
+
+    wake_spawner = spawn_wake or (lambda _targets: spawn())
+    accepts_context = getattr(wake_spawner, "_accepts_context", False)
+    with wake.hold_watcher_lock():
+        proc = None
+        next_periodic = time.monotonic()
+        while not stop.is_set():
+            wake._LOCAL_EVENT.clear()
+            if stop.is_set():
+                break
+            if proc is not None and proc.poll() is not None:
+                proc = None
+            now_m = time.monotonic()
+            if now_m >= next_periodic:
+                next_periodic = now_m + every
+                if proc is None:
+                    proc = spawn()
+                else:
+                    print("tick: the last tick is still running, skipped", flush=True)
+            rem = None
+            if proc is None and (payload := wake.peek()):
+                rem = wake.wait_remaining(payload, debounce_s=debounce_s, max_wait_s=max_wait_s)
+                if rem == 0.0:
+                    consumed = wake.consume(only_if_ready=True, debounce_s=debounce_s, max_wait_s=max_wait_s)
+                    if consumed:
+                        proc = wake_spawner(consumed["targets"], consumed) if accepts_context else wake_spawner(consumed["targets"])
+                        continue
+                    payload = wake.peek()
+                    rem = wake.wait_remaining(payload, debounce_s=debounce_s, max_wait_s=max_wait_s) if payload else None
+            if stop.is_set():
+                break
+            wait_s = max(0.0, min(poll_s, next_periodic - time.monotonic()))
+            if rem is not None:
+                wait_s = min(wait_s, max(0.02, rem))
+            wake._LOCAL_EVENT.wait(wait_s)
+        if proc is not None and proc.poll() is None:
+            print("tp run: waiting for the running tick", flush=True)
+            proc.wait()
 
 
 def run():
     """Docker starts the dashboard and periodic ticks together."""
     from . import server
-    srv = server.serve(block=False)  # refuses to start in Docker mode when nobody could log in
+    srv = server.serve(block=False, watch_wake=False)  # refuses to start in Docker mode when nobody could log in
     stop = threading.Event()
+
+    def handle_sig(*_):
+        stop.set()
+        wake.nudge()
+
+    def spawn_wake(targets, context=None):
+        env = _cli_env()
+        if context:
+            ctx = {k: context[k] for k in ("reasons", "target_reasons", "scope", "review_full") if k in context}
+            if ctx:
+                env["TP_WAKE_CONTEXT"] = json.dumps(ctx, ensure_ascii=False)
+        return subprocess.Popen(_cli_command("tick", "--wake", *targets), cwd=ROOT, env=env)
+
+    spawn_wake._accepts_context = True
+
     for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stop.set())
-    run_loop(stop, lambda: subprocess.Popen(_cli_command("tick"), cwd=ROOT, env=_cli_env()))
+        signal.signal(sig, handle_sig)
+    run_loop(
+        stop,
+        lambda: subprocess.Popen(_cli_command("tick"), cwd=ROOT, env=_cli_env()),
+        wake_enabled=True,
+        spawn_wake=spawn_wake,
+    )
     srv.shutdown()
     print("tp run: stopped", flush=True)

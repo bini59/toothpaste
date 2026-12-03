@@ -10,7 +10,7 @@ import subprocess
 import sys
 import urllib.parse
 
-from . import asana_write, core, milestone, notion, notion_tickets, notion_write, pipeline
+from . import asana_write, core, milestone, notion, notion_tickets, notion_write, pipeline, wake
 
 
 class CreateError(Exception):
@@ -243,27 +243,30 @@ def run(args):
         raise CreateError("project_not_found", f"프로젝트를 찾을 수 없어요: {args.project}")
     is_milestone = args.cmd == "milestone"
     result = {"source": project["source"], **create(project, args, is_milestone=is_milestone)}
-    if is_milestone:
-        result["subtasks"] = []
-        failed, warnings = [], []
-        for title in args.subtask or []:
-            child = argparse.Namespace(**{**vars(args), "title": title, "body": None, "assignee": None, "milestone": result["gid"]})
-            try:
-                created = create(project, child)
-            except CreateError as e:
-                detail = {"title": title, **e.result}
-                created = e.result.get("created")
-                if created is None:
-                    failed.append(detail)
-                    continue
-                warnings.append(detail)
-            result["subtasks"].append({"key": created["key"], "url": created["url"]})
-        if failed or warnings:
-            code = "upstream_error" if warnings or any(e["code"] == "upstream_error" for e in failed) else failed[0]["code"]
-            if warnings:
-                result["warnings"] = warnings
-            message = f"하위 티켓 {len(failed)}개 생성 실패, 생성 후 오류 {len(warnings)}개"
-            raise CreateError(code, message, **result, failed=failed)
+    try:
+        if is_milestone:
+            result["subtasks"] = []
+            failed, warnings = [], []
+            for title in args.subtask or []:
+                child = argparse.Namespace(**{**vars(args), "title": title, "body": None, "assignee": None, "milestone": result["gid"]})
+                try:
+                    created = create(project, child)
+                except CreateError as e:
+                    detail = {"title": title, **e.result}
+                    created = e.result.get("created")
+                    if created is None:
+                        failed.append(detail)
+                        continue
+                    warnings.append(detail)
+                result["subtasks"].append({"key": created["key"], "url": created["url"]})
+            if failed or warnings:
+                code = "upstream_error" if warnings or any(e["code"] == "upstream_error" for e in failed) else failed[0]["code"]
+                if warnings:
+                    result["warnings"] = warnings
+                message = f"하위 티켓 {len(failed)}개 생성 실패, 생성 후 오류 {len(warnings)}개"
+                raise CreateError(code, message, **result, failed=failed)
+    finally:
+        wake.notify(("dispatch",), reason=f"ticket-write:{args.cmd}")
     return {"ok": True, **result}
 
 

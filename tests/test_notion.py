@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
+import _fast_db
 from ticket_pilot import dispatch, ticket_sync
 from ticket_pilot import cli, core, mode, notion, pipeline, release, server
 from ticket_pilot.storage import connection
@@ -229,10 +230,31 @@ class FixtureHandler(BaseHTTPRequestHandler):
 
 
 class NotionDashboard(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._upstream = cls._start_server(FixtureHandler)
+        cls._dashboard = cls._start_server(server.H)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._dashboard.shutdown()
+        cls._dashboard.server_close()
+        cls._upstream.shutdown()
+        cls._upstream.server_close()
+        super().tearDownClass()
+
+    @staticmethod
+    def _start_server(handler):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, args=(0.005,), daemon=True).start()
+        return srv
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        _fast_db.seed_empty_db(self.root / "tp.db")
         self.addCleanup(mock.patch.stopall)
         for patch in (mock.patch.object(core, "DB_PATH", self.root / "tp.db"), mock.patch.object(connection, "_main_connections", {}),
                       mock.patch.object(core, "KEYCHAIN", False), mock.patch.object(core, "SECRETS_FILE", self.root / "keys" / "secrets.json"),
@@ -243,18 +265,30 @@ class NotionDashboard(unittest.TestCase):
         self.con = core.db()
         self.addCleanup(self.con.close)
         self.fixture = NotionFixture()
-        upstream = self.serve(FixtureHandler)
-        upstream.fixture = self.fixture
-        mock.patch.object(notion, "API", f"http://127.0.0.1:{upstream.server_port}").start()
-        self.port = self.serve(server.H).server_port
+        self._upstream.fixture = self.fixture
+        mock.patch.object(notion, "API", f"http://127.0.0.1:{self._upstream.server_port}").start()
+        self.port = self._dashboard.server_port
         self.origin = f"http://127.0.0.1:{self.port}"
 
-    def serve(self, handler):
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
-        return srv
+    def seed_connection(self, name="team"):
+        workspace, owner, wid = self.fixture.names[name]
+        key = f"{wid}:{owner}"
+        encode = lambda value: base64.b64encode(json.dumps(value).encode()).decode()
+        core.SECRETS_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        core.SECRETS_FILE.parent.chmod(0o700)
+        data = json.loads(core.SECRETS_FILE.read_text()) if core.SECRETS_FILE.exists() else {}
+        data.setdefault(notion.SERVICE, {}).update({
+            "oauth-app": encode(["app-id", "app-secret"]),
+            key: encode([f"access-{name}", f"refresh-{name}"]),
+        })
+        core.SECRETS_FILE.write_text(json.dumps(data))
+        core.SECRETS_FILE.chmod(0o600)
+        self.con.execute(
+            "INSERT INTO notion_connections(id,workspace_id,workspace_name,user_id,user_name) VALUES(?,?,?,?,?)",
+            (key, wid, workspace, owner, "민지" if name == "team" else "하늘"),
+        )
+        self.con.commit()
+        return key
 
     def call(self, action, body=None, cookie=""):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -361,8 +395,7 @@ class NotionAppTest(NotionDashboard):
 class NotionTest(NotionDashboard):
     def setUp(self):
         super().setUp()
-        notion.save_app("app-id", "app-secret")
-        self.team = self.connect("team")
+        self.team = self.seed_connection("team")
         self.cfg = {"connection_id": self.team, "data_source_id": TEAM_DB, "people_property": "people-id",
                     "tag_property": "tag-id", "tag_option": "tp-id", "status_property": "status-id", "status_option": "todo-id"}
 

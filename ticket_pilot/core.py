@@ -79,6 +79,7 @@ DEFAULT_SETTINGS = {
 DEFAULT_MAP = {"repos": {}, "projects": [], "hidden_projects": {}}
 CONFIG_TTL_S = 2.0  # long-running processes (dashboard) see a change made elsewhere within this many seconds
 _CFG_CACHE: dict = {}
+_CFG_LOCK = threading.Lock()
 
 
 def _merge(base, over):
@@ -185,7 +186,8 @@ PROJECT_COLS = ("id", "name", "source", "asana_gid", "repos")
 
 
 def config_cache_clear():
-    _CFG_CACHE.clear()
+    with _CFG_LOCK:
+        _CFG_CACHE.clear()
 
 
 def _config_con():
@@ -197,16 +199,17 @@ def config() -> dict:
     import time
     t = time.monotonic()
     db_key = (os.getpid(), str(DB_PATH))
-    if _CFG_CACHE.get("db") == db_key and t - _CFG_CACHE.get("at", -1e9) < CONFIG_TTL_S:
-        return _CFG_CACHE["val"]
-    con = _config_con()
-    try:
-        val = effective_config(read_config(con))
-    finally:
-        if threading.current_thread() is not threading.main_thread():
-            con.close()  # db() opens a fresh connection per call outside the main thread
-    _CFG_CACHE.update(db=db_key, at=t, val=val)
-    return val
+    with _CFG_LOCK:
+        if _CFG_CACHE.get("db") == db_key and t - _CFG_CACHE.get("at", -1e9) < CONFIG_TTL_S:
+            return _CFG_CACHE["val"]
+        con = _config_con()
+        try:
+            val = effective_config(read_config(con))
+        finally:
+            if threading.current_thread() is not threading.main_thread():
+                con.close()  # db() opens a fresh connection per call outside the main thread
+        _CFG_CACHE.update(db=db_key, at=t, val=val)
+        return val
 
 
 def settings() -> dict:
@@ -363,15 +366,18 @@ def asana_token() -> str:
 
 
 _FIXTURE: dict | None = None
+_FIXTURE_LOCK = threading.Lock()
 
 
 def _fixture(path: str):
     """Offline testing: TP_ASANA_FIXTURE=<json file mapping API path -> response>."""
     global _FIXTURE
-    if _FIXTURE is None:
-        _FIXTURE = json.loads(Path(os.environ["TP_ASANA_FIXTURE"]).read_text())
-    if path in _FIXTURE:
-        return _FIXTURE[path]
+    with _FIXTURE_LOCK:
+        if _FIXTURE is None:
+            _FIXTURE = json.loads(Path(os.environ["TP_ASANA_FIXTURE"]).read_text())
+        fixture = _FIXTURE
+    if path in fixture:
+        return fixture[path]
     if path.endswith("/stories"):
         return {"data": []}
     raise AsanaError(f"fixture miss: {path}")

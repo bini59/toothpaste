@@ -16,8 +16,7 @@ class NotionWrites(NotionDashboard):
     def setUp(self):
         super().setUp()
         self.enterContext(mock.patch.dict(os.environ, {"TP_AGENT": ""}))
-        notion.save_app("app-id", "app-secret")
-        self.cfg = {"connection_id": self.connect("team"), "data_source_id": TEAM_DB, "people_property": "people-id",
+        self.cfg = {"connection_id": self.seed_connection("team"), "data_source_id": TEAM_DB, "people_property": "people-id",
                     "tag_property": "tag-id", "tag_option": "tp-id", "status_property": "status-id",
                     "status_option": "todo-id"}
         self.save(self.cfg)

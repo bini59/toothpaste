@@ -1,13 +1,15 @@
 """Milestones (milestone.py): subtasks of an Asana parent tagged the milestone tag (default tp-milestone) go into milestone/<parent gid>,
 and the milestone ticket ms:<parent>:<repo> ships them to staging as one ticket.
 Run: python3 -m unittest discover tests"""
+import contextlib
+import io
 import json
 import sqlite3
 import tempfile
 import unittest
 from unittest import mock
 
-from ticket_pilot import core, deploy, pr_tracking, review
+from ticket_pilot import cli, core, deploy, pr_tracking, review
 from ticket_pilot import milestone as M
 from ticket_pilot import notifications as N
 from ticket_pilot import pipeline as P
@@ -198,6 +200,75 @@ class MilestoneTest(unittest.TestCase):
         self.ticket(MS, in_ms=0)
         self.pr(MS, "MERGED", "staging")
         self.assertEqual(self.stage(MS), "staged")
+
+    def test_subtask_follows_carrying_milestone_pr_stages(self):
+        self.ticket("A")
+        self.pr("A", "MERGED", "milestone/P1", merged_at="2026-10-30T01")
+        self.ticket(MS, in_ms=0)
+        self.assertEqual(self.stage("A"), "milestone")
+        ms_url = self.pr(MS, "OPEN", "staging")
+        self.assertEqual(self.stage("A"), "milestone")
+        self.con.execute("UPDATE prs SET state='MERGED', merged_at='2026-10-30T02' WHERE url=?", (ms_url,))
+        self.assertEqual(self.stage("A"), "staged")
+        rid = self.con.execute(
+            "INSERT INTO releases(day,repo,status,mode,ticket_gid,prs_json) VALUES ('2026-10-30',?,'deploying','promote',?,?)",
+            (API, MS, json.dumps([{"url": ms_url, "ticket_gid": MS}])),
+        ).lastrowid
+        self.assertEqual(self.stage("A"), "deploying")
+        self.con.execute("UPDATE releases SET status='cancelled' WHERE id=?", (rid,))
+        self.assertEqual(self.stage("A"), "staged")
+        self.con.execute("UPDATE prs SET prod_at='2026-10-30T03' WHERE url=?", (ms_url,))
+        self.assertEqual(self.stage("A"), "done")
+
+    def test_subtask_follows_its_own_milestone_round(self):
+        self.ticket("A")
+        self.pr("A", "MERGED", "milestone/P1", merged_at="2026-10-30T01")
+        self.ticket("B")
+        self.pr("B", "MERGED", "milestone/P1", merged_at="2026-10-30T04")
+        self.ticket(MS, in_ms=0)
+        r1 = self.pr(MS, "MERGED", "staging", merged_at="2026-10-30T02")
+        self.restage()
+        self.assertEqual(self.stage("A"), "staged")
+        self.assertEqual(self.stage("B"), "milestone")
+        self.assertTrue(M.ready(self.con, "P1"))
+        self.con.execute(
+            "INSERT INTO releases(day,repo,status,prs_json) VALUES ('2026-10-30',?,'deploying',?)",
+            (API, json.dumps([{"url": r1, "ticket_gid": MS}])),
+        )
+        self.assertEqual(self.stage("A"), "deploying")
+        self.assertEqual(self.stage("B"), "milestone")
+        r2 = self.pr(MS, "MERGED", "staging", merged_at="2026-10-30T05")
+        self.assertEqual(self.stage("A"), "deploying")
+        self.assertEqual(self.stage("B"), "staged")
+        self.con.execute("UPDATE releases SET status='done'")
+        self.con.execute("UPDATE prs SET prod_at='2026-10-30T03' WHERE url=?", (r1,))
+        self.con.execute(
+            "INSERT INTO releases(day,repo,status,prs_json) VALUES ('2026-10-30',?,'deploying',?)",
+            (API, json.dumps([{"url": r2, "ticket_gid": MS}])),
+        )
+        self.assertEqual(self.stage("A"), "done")
+        self.assertEqual(self.stage("B"), "deploying")
+
+    def test_subtask_merged_stage_when_milestone_pr_targets_main_directly(self):
+        self.ticket("A", repo="32_Ticket_pilot")
+        self.pr("A", "MERGED", "milestone/P1", repo="32_Ticket_pilot", merged_at="2026-10-30T01")
+        self.ticket("ms:P1:32_Ticket_pilot", in_ms=0, repo="32_Ticket_pilot")
+        self.pr("ms:P1:32_Ticket_pilot", "MERGED", "main", repo="32_Ticket_pilot", merged_at="2026-10-30T02")
+        self.assertEqual(self.stage("A"), "merged")
+
+    def test_github_subtask_follows_milestone_pr_after_relation_cleared(self):
+        parent, child = "gh:o/api#12", "gh:o/api#13"
+        self.ticket(parent, parent=None, in_ms=0, tags=("tp-milestone",))
+        self.ticket(child, parent=parent)
+        with mock.patch.object(M, "_gh"):
+            base = M.ensure(self.con, self.row(child), API)
+        self.pr(child, "MERGED", base, merged_at="2026-11-01T01")
+        self.con.execute("UPDATE tickets SET parent_gid=NULL, in_milestone=0, assigned=0 WHERE gid=?", (child,))
+        self.assertEqual(self.stage(child), "milestone")
+        ms_url = self.pr(M.ms_gid(parent, API), "MERGED", "staging", merged_at="2026-11-01T02")
+        self.assertEqual(self.stage(child), "staged")
+        self.con.execute("UPDATE prs SET prod_at='2026-11-01T03' WHERE url=?", (ms_url,))
+        self.assertEqual(self.stage(child), "done")
 
     # ------------------------------------------------------------ auto-merge
 
@@ -585,6 +656,56 @@ class MilestoneTest(unittest.TestCase):
         for bad in (None, "3", -1, True):
             with self.assertRaises(SystemExit):
                 N.read(bad)
+
+    def _show(self, ref):
+        out = io.StringIO()
+        with mock.patch.object(cli, "db", lambda: self.con), contextlib.redirect_stdout(out):
+            cli.main(["show", ref])
+        return json.loads(out.getvalue())
+
+    def test_show_unassigned_asana_and_github_milestone_parents(self):
+        # Unassigned Asana parent (no row in tickets for 1001): both AS-1001 and 1001 work.
+        ms_1001 = M.ms_gid("1001", API)
+        self.ticket("A", parent="1001", in_ms=1, repo=API)
+        self.ticket(ms_1001, parent="1001", in_ms=0, repo=API)
+        pr_url = self.pr(ms_1001, "OPEN", "staging", verdict="approve")
+        self.con.execute("UPDATE reviews SET ticket_gid=? WHERE pr_url=?", (ms_1001, pr_url))
+        self.con.execute("UPDATE tickets SET url='https://app.asana.com/0/1/1001' WHERE gid=?", (ms_1001,))
+
+        # Non-milestone parent (in_milestone=0, no ms: row) returns None / ticket not found.
+        self.ticket("N1", parent="1002", in_ms=0, repo=API)
+        self.assertIsNone(M.detail(self.con, "1002"))
+        with self.assertRaisesRegex(SystemExit, "ticket not found"):
+            self._show("AS-1002")
+
+        for ref in ("AS-1001", "1001"):
+            shown = self._show(ref)
+            self.assertEqual(shown["milestone"]["gid"], "1001")
+            self.assertEqual(shown["milestone"]["key"], "AS-1001")
+            self.assertEqual(shown["milestone"]["name"], "#13 PR mail")
+            self.assertEqual(shown["milestone"]["url"], "https://app.asana.com/0/1/1001")
+            self.assertEqual(shown["milestone"]["branch"], "milestone/1001")
+            self.assertEqual([s["gid"] for s in shown["subtasks"]], ["A"])
+            self.assertEqual(len(shown["repos"]), 1)
+            self.assertEqual(shown["repos"][0]["repo"], API)
+            self.assertEqual(shown["repos"][0]["ticket"]["gid"], ms_1001)
+            self.assertEqual([p["url"] for p in shown["repos"][0]["prs"]], [pr_url])
+            self.assertEqual([r["verdict"] for r in shown["repos"][0]["reviews"]], ["approve"])
+
+        # Cross-repo GitHub milestone parent (no row in tickets for gh:other/repo#12) with multiple sorted repos.
+        self.con.execute("INSERT INTO repos(name, github) VALUES ('14_Shop', 'o/shop')")
+        gh_parent = "gh:other/repo#12"
+        self.ticket("gh:o/shop#1", parent=gh_parent, in_ms=1, repo="14_Shop")
+        self.ticket("gh:o/api#2", parent=gh_parent, in_ms=1, repo=API)
+        self.ticket(M.ms_gid(gh_parent, API), parent=gh_parent, in_ms=0, repo=API)
+        self.ticket(M.ms_gid(gh_parent, "14_Shop"), parent=gh_parent, in_ms=0, repo="14_Shop")
+
+        shown = self._show("GH:Other/Repo#12")
+        self.assertEqual(shown["milestone"]["gid"], gh_parent)
+        self.assertEqual(shown["milestone"]["key"], gh_parent)
+        self.assertEqual(shown["milestone"]["branch"], M.branch(gh_parent))
+        self.assertEqual({s["gid"] for s in shown["subtasks"]}, {"gh:o/shop#1", "gh:o/api#2"})
+        self.assertEqual([r["repo"] for r in shown["repos"]], ["14_Shop", API])
 
 if __name__ == "__main__":
     unittest.main()

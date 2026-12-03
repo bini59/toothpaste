@@ -963,6 +963,138 @@ class MetricsTests(unittest.TestCase):
                     "subagent_ticket_rate", "subagent_token_share"):
             self.assertEqual(empty[key], {"value": None, "n": 0}, key)
 
+    def test_system_wait_metrics_segments_tools_weeks_and_comparison(self):
+        mark = metrics_usage.timestamp(MONDAY)
+        day = 86400
+        self.con.execute("INSERT INTO metric_markers(at,label,kind) VALUES(?,'wake-trigger','manual')", (mark,))
+
+        # Before marker (previous week): slow 5-10 min fixed polling waits for ticket "old-t" (codex)
+        # Timeline around mark - 3*day:
+        t0 = mark - 3 * day
+        self.con.execute("INSERT INTO tickets(gid,key,first_seen,approve_requested_at) VALUES(?,?,?,?)",
+                         ("old-t", "TP-10", metrics.iso(t0), None))
+        self.con.execute("INSERT INTO runs(ticket_gid,repo,origin,created_at) VALUES('old-t','repo','dispatch',?)",
+                         (metrics.iso(t0 + 300),))
+        self.con.execute("INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,tool) VALUES(?,?,?,?,?,?)",
+                         ("old.log", "work", "old-t", t0 + 300, t0 + 400, "codex"))
+        # Dispatch wait: 300s (first_seen -> dispatch)
+        self.event("old-t", "dispatch", metrics.iso(t0 + 300))
+        # Work done -> review_start: ws-set + duplicate stage fallback within 60s -> checks at +720 (420s)
+        self.event("old-t", "agent_message", metrics.iso(t0 + 400), "ws-set --status in-review")
+        self.event("old-t", "stage", metrics.iso(t0 + 405), "TP-10: in_progress -> pr_open")
+        self.con.execute("INSERT INTO checks(pr_url,ticket_gid,head_sha,name,status,created_at) VALUES(?,?,?,?,?,?)",
+                         ("pr-old", "old-t", "s1", "lint", "fail", metrics.iso(t0 + 720)))
+        # Rework wait: review changes at +800 -> rework_at +1100 (300s)
+        self.con.execute("""INSERT INTO reviews(pr_url,ticket_gid,verdict,created_at,rework_at)
+                            VALUES('pr-old','old-t','changes',?,?)""",
+                         (metrics.iso(t0 + 800), metrics.iso(t0 + 1100)))
+        self.event("old-t", "rework", metrics.iso(t0 + 1100))
+        # Merge wait: failed approve at +1200 ignored; second approve at +1400 -> merge at +2000 (600s)
+        self.event("old-t", "approve", metrics.iso(t0 + 1200))
+        self.event("old-t", "error", metrics.iso(t0 + 1250), "TP-10: staging merge failed: conflict")
+        self.event("old-t", "approve", metrics.iso(t0 + 1400))
+        self.event("old-t", "merge", metrics.iso(t0 + 2000))
+        # Deploy wait: release requested +2100 -> finished +2700 (600s); prod_at at +2699
+        rel_old = self.con.execute("""INSERT INTO releases(day,repo,status,prs_json,requested_at,started_at,merged_at,finished_at)
+                                      VALUES('2026-11-13','repo','done',?,?,?,?,?)""",
+                                   (json.dumps([{"url": "pr-old", "ticket_gid": "old-t"}]),
+                                    metrics.iso(t0 + 2100), metrics.iso(t0 + 2105),
+                                    metrics.iso(t0 + 2500), metrics.iso(t0 + 2700))).lastrowid
+        self.pr("old-t", metrics.iso(t0 + 2699), url="pr-old", merged=metrics.iso(t0 + 2000))
+        self.con.execute("UPDATE prs SET release_id=? WHERE url='pr-old'", (rel_old,))
+
+        # After marker (current week): fast 1-2s wake waits for "new-c" (claude) and "new-a" (agy)
+        t1 = mark + day
+        self.con.execute("INSERT INTO tickets(gid,key,first_seen,approve_requested_at) VALUES(?,?,?,?)",
+                         ("new-c", "TP-11", metrics.iso(t1), metrics.iso(t1 + 50)))
+        self.con.execute("INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,tool) VALUES(?,?,?,?,?,?)",
+                         ("newc.log", "work", "new-c", t1 + 2, t1 + 20, "claude"))
+        self.event("new-c", "assign", metrics.iso(t1 + 1))
+        self.event("new-c", "stage", metrics.iso(t1 + 2), "TP-11: open -> queued")
+        # Dispatch uses latest ready (queued at t1+2) -> dispatch at t1+4 (2s)
+        self.event("new-c", "dispatch", metrics.iso(t1 + 4))
+        # Review start via stage fallback -> metric_review_starts (1s), plus superseded done before rework launch (ignored)
+        self.event("new-c", "stage", metrics.iso(t1 + 10), "TP-11: in_progress -> agent_done")
+        self.event("new-c", "rework", metrics.iso(t1 + 12))
+        self.event("new-c", "agent_exit", metrics.iso(t1 + 20), "TP-11: PR #2 ready (agent exited)")
+        self.con.execute("INSERT INTO metric_review_starts VALUES('rev.log',?,'new-c')", (t1 + 21,))
+        # Rework with rework_cap should be excluded
+        self.con.execute("""INSERT INTO reviews(pr_url,ticket_gid,verdict,created_at,rework_at)
+                            VALUES('pr-newc','new-c','changes',?,?)""",
+                         (metrics.iso(t1 + 30), metrics.iso(t1 + 40)))
+        self.event("new-c", "rework_cap", metrics.iso(t1 + 40), "TP-11: PR #1 still needs changes")
+        # Merge uses approve_requested_at fallback (t1+50) -> prs.merged_at fallback (t1+53 -> 3s)
+        self.pr("new-c", metrics.iso(t1 + 60), url="pr-newc", merged=metrics.iso(t1 + 53))
+
+        # Second ticket after marker: "new-a" (agy), also test adopt run skipped and preview release excluded
+        t2 = mark + 2 * day
+        self.con.execute("INSERT INTO tickets(gid,key,first_seen) VALUES('new-a','TP-12',?)", (metrics.iso(t2),))
+        self.con.execute("INSERT INTO runs(ticket_gid,repo,origin,created_at) VALUES('new-a','repo','adopt',?)",
+                         (metrics.iso(t2 + 100),))
+        self.con.execute("INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,tool) VALUES(?,?,?,?,?,?)",
+                         ("newa.log", "work", "new-a", t2 + 1, t2 + 10, "agy"))
+        self.event("new-a", "dispatch", metrics.iso(t2 + 1))  # 1s dispatch wait
+        self.event("new-a", "agent_message", metrics.iso(t2 + 10), "ws-set --status in-review")
+        self.con.execute("INSERT INTO metric_agent_runs(log,kind,started_at,finished_at,tool) VALUES('rev-a.log','review',?,?,'agy')",
+                         (t2 + 12, t2 + 20))
+        self.con.execute("INSERT INTO metric_review_starts VALUES('rev-a.log',?,'new-a')", (t2 + 12,))  # 2s review start wait
+        self.event("new-a", "approve", metrics.iso(t2 + 25))
+        self.event("new-a", "merge", metrics.iso(t2 + 27))  # 2s merge wait
+        rel_new = self.con.execute("""INSERT INTO releases(day,repo,status,mode,ticket_gid,prs_json,requested_at,finished_at)
+                                      VALUES('2026-11-18','repo','done','direct','new-a',?,?,?)""",
+                                   (json.dumps([{"url": "pr-newa", "ticket_gid": "new-a"}]),
+                                    metrics.iso(t2 + 30), metrics.iso(t2 + 35))).lastrowid  # 5s deploy wait
+        # Preview release and empty release marker must be ignored
+        self.con.execute("""INSERT INTO releases(day,repo,status,mode,ticket_gid,requested_at,finished_at)
+                            VALUES('2026-11-18','repo','done','preview','new-a',?,?),
+                                  ('2026-11-18','','empty',NULL,NULL,?,?)""",
+                         (metrics.iso(t2 + 31), metrics.iso(t2 + 500), metrics.iso(t2 + 31), metrics.iso(t2 + 400)))
+        self.pr("new-a", metrics.iso(t2 + 34), url="pr-newa", merged=metrics.iso(t2 + 27))
+        self.con.execute("UPDATE prs SET release_id=? WHERE url='pr-newa'", (rel_new,))
+
+        # Produced ticket with zero wait records should not enter wait_total
+        self.pr("no-waits", metrics.iso(t2 + 50), url="pr-nowait")
+
+        report = metrics.report(self.con, mark_id=1, days=7, at=mark + 5 * day)
+        before = report["comparison"]["before"]["values"]
+        after = report["comparison"]["after"]["values"]
+
+        # Before: old-t had 300 + 320 + 300 + 600 + 600 = 2120s
+        for key, val, n in (
+            ("wait_dispatch_mean", 300.0, 1),
+            ("wait_review_start_mean", 320.0, 1),
+            ("wait_rework_mean", 300.0, 1),
+            ("wait_merge_mean", 600.0, 1),
+            ("wait_deploy_mean", 600.0, 1),
+            ("wait_total_mean", 2120.0, 1),
+            ("wait_total_p50_codex", 2120.0, 1),
+        ):
+            self.assertEqual(before[key], {"value": val, "n": n}, key)
+
+        # After: new-c (2 + 1 + 3 = 6s), new-a (1 + 2 + 2 + 5 = 10s), no-waits excluded from wait_total
+        for key, val, n in (
+            ("wait_dispatch_mean", 1.5, 2),
+            ("wait_review_start_mean", 1.5, 2),
+            ("wait_rework_mean", None, 0),
+            ("wait_merge_mean", 2.5, 2),
+            ("wait_deploy_mean", 5.0, 1),
+            ("wait_total_mean", 8.0, 2),
+            ("wait_total_p50", 8.0, 2),
+            ("wait_total_p99", 9.96, 2),
+            ("wait_total_mean_claude", 6.0, 1),
+            ("wait_total_mean_agy", 10.0, 1),
+            ("wait_dispatch_mean_claude", 2.0, 1),
+            ("wait_merge_mean_agy", 2.0, 1),
+        ):
+            self.assertEqual(after[key], {"value": val, "n": n}, key)
+        for tool in metrics.TOOLS:
+            self.assertNotIn(f"wait_deploy_mean_{tool}", after)
+
+        # Weekly buckets match the comparison windows
+        prev_week, curr_week = report["weeks"][-2]["values"], report["weeks"][-1]["values"]
+        self.assertEqual(prev_week["wait_total_mean"], {"value": 2120.0, "n": 1})
+        self.assertEqual(curr_week["wait_total_mean"], {"value": 8.0, "n": 2})
+
 
 if __name__ == "__main__":
     unittest.main()

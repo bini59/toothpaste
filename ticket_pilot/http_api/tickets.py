@@ -13,6 +13,7 @@ from .. import release as R
 from .. import runner
 from .. import ticket_history
 from .. import update as UP
+from .. import wake
 from ..core import ROOT, db, meta_get, meta_set, project_map, repo_rules, settings
 
 _sync_lock = threading.Lock()
@@ -157,11 +158,14 @@ def get_check_log(req):
 
 def post_assign(req, body):
     P.assign(body["ticket"], body.get("repo") or None)
+    wake.notify(("dispatch",), reason="http:assign")
     return req._send(200, {"ok": True})
 
 
 def post_skip(req, body):
-    P.set_skip(body["ticket"], bool(body.get("skip", True)))
+    skip = bool(body.get("skip", True))
+    P.set_skip(body["ticket"], skip)
+    wake.notify(("cleanup",) if skip else ("dispatch",), reason="http:skip" if skip else "http:unskip")
     return req._send(200, {"ok": True})
 
 
@@ -183,6 +187,8 @@ def post_reply(req, body):
     ticket, answer = body["ticket"], body.get("text") or ""
     if "record_id" not in body and "project" not in body:
         P.request_reply(ticket, answer)
+        if answer.strip():
+            wake.notify(("dispatch",), reason="http:reply")
         return req._send(200, {"ok": True})
 
     project, record_id = body.get("project"), body.get("record_id")
@@ -206,17 +212,23 @@ def post_reply(req, body):
             P.request_reply(ticket, answer, db=lambda: con)
     if target != record_id:
         return req._send(409, {"error": "막힘 상태가 바뀌었어요. 최신 기록을 확인해 주세요."})
+    if answer.strip():
+        wake.notify(("dispatch",), reason="http:reply")
     return req._send(200, {"ok": True})
 
 
 def post_drop(req, body):
     P.drop(body["ticket"])
+    wake.notify(("dispatch", "cleanup"), reason="http:drop")
     return req._send(200, {"ok": True})
 
 
 def post_milestone_done(req, body):
     # only records it; the host tick opens the milestone PRs (milestone.py)
-    MS.mark_done(body["parent"], cancel=bool(body.get("cancel")))
+    cancel = bool(body.get("cancel"))
+    MS.mark_done(body["parent"], cancel=cancel)
+    if not cancel:
+        wake.notify(("release", "review"), reason="http:milestone-done")
     return req._send(200, {"ok": True})
 
 
@@ -224,20 +236,26 @@ def post_approve(req, body):
     # only records the request; the host prechecks (every 5 min) do the actual staging merge
     # override: the owner's reason to merge although tp checks did not pass (stored + logged as check_override)
     # override_review: their reason to merge although the AI review said blocked/changes (TP-99, that head only)
-    R.request_approval(body["ticket"], cancel=bool(body.get("cancel")), override=body.get("override") or None,
+    cancel = bool(body.get("cancel"))
+    R.request_approval(body["ticket"], cancel=cancel, override=body.get("override") or None,
                        override_review=body.get("override_review") or None)
+    if not cancel:
+        wake.notify(("release",), reason="http:approve")
     return req._send(200, {"ok": True})
 
 
 def post_check_override(req, body):
     # The owner ignores the tp checks of the open head with a reason: it goes to the AI review, not back to the agent
     R.override_checks(body["ticket"], body.get("reason") or "")
+    wake.notify(("review",), reason="http:check-override",
+                ticket_gids=[body["ticket"]], ticket_keys=[body["ticket"]])
     return req._send(200, {"ok": True})
 
 
 def post_deploy(req, body):
     # only records the request; the host prechecks (every 5 min) run it
     D.request_deploy(body["mode"], body.get("ticket") or None, body.get("repo") or None, pr_url=body.get("pr_url"))
+    wake.notify(("release",), reason="http:deploy")
     return req._send(200, {"ok": True})
 
 
@@ -247,9 +265,12 @@ def post_deploy_cancel(req, body):
 
 
 def post_release_hold(req, body):
+    hold = bool(body.get("hold"))
     con = db()
-    meta_set(con, "release_hold", bool(body.get("hold")))
+    meta_set(con, "release_hold", hold)
     con.commit()
+    if not hold:
+        wake.notify(("release",), reason="http:release-unhold", con=con)
     return req._send(200, {"ok": True})
 
 

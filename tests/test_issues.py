@@ -1,11 +1,12 @@
 """GitHub issue tickets (TP-92): repos of a `source: github` project sync open issues labeled `tp`; legacy
 github_issues repos sync every open issue. Run: python3 -m unittest discover tests"""
 import sqlite3
+import threading
 import unittest
 from unittest import mock
 
 from ticket_pilot import ticket_sync as S
-from ticket_pilot import core, milestone
+from ticket_pilot import core, milestone, notion_tickets
 
 
 def issue(n, *labels):
@@ -152,6 +153,77 @@ class SyncIssuesTest(unittest.TestCase):
         with mock.patch.object(S, "run", return_value=fake):
             issues = S._open_issues("o/tp")
         self.assertEqual(issues[0]["blockedBy"], [{"number": 4, "title": "t4", "state": "OPEN", "repository": {"nameWithOwner": "o/tp"}}])
+
+    def test_sync_issues_fetches_multiple_repos_in_parallel(self):
+        barrier = threading.Barrier(2, timeout=3)
+
+        def fake_open(gh):
+            barrier.wait()
+            return [issue(1, "tp")]
+
+        self.pm["projects"].append({"id": "z", "source": "github", "repos": [{"repo": "old"}]})
+        with mock.patch.object(S, "_open_issues", side_effect=fake_open):
+            new = self.sync()
+        self.assertEqual(new, ["TP-1", "OLD-1"])
+        self.assertEqual(self.row("gh:o/tp#1"), ("TP-1", 0, 1))
+        self.assertEqual(self.row("gh:o/old#1"), ("OLD-1", 0, 1))
+
+    def test_sync_fetches_asana_github_and_notion_concurrently_and_skips_when_idle(self):
+        from ticket_pilot import pipeline
+
+        pm = {
+            "repos": {"tp": {"github": "o/tp", "path": "/tmp"}},
+            "projects": [
+                {"id": "ghp", "name": "GH", "source": "github", "repos": [{"repo": "tp"}]},
+                {"id": "np", "name": "NP", "source": "notion", "notion": {"data_source_id": "ds1", "connection_id": "c1"}},
+            ],
+            "hidden_projects": {},
+        }
+        st = {"asana_enabled": True, "asana_tag": "tp", "github_issues": {}}
+        barrier = threading.Barrier(3, timeout=3)
+
+        def fake_asana_fetch(ws, mapped, hidden, existing):
+            barrier.wait()
+            return {"tasks": [], "dep_cache": {}, "me": None, "gone": {}}
+
+        def fake_gh_open(gh):
+            barrier.wait()
+            return [issue(42, "tp")]
+
+        def fake_notion_fetch_project(p, projects, tag, accounts, running, *, track_runs=True):
+            barrier.wait()
+            return (p["id"], "v1"), notion_tickets.Listing()
+
+        with mock.patch.object(S, "db", lambda: self.con), \
+                mock.patch.object(S, "settings", lambda: st), \
+                mock.patch.object(S, "project_map", lambda: pm), \
+                mock.patch.object(S, "asana_workspace", lambda: "ws1"), \
+                mock.patch.object(S, "_fetch_asana", side_effect=fake_asana_fetch), \
+                mock.patch.object(S, "_open_issues", side_effect=fake_gh_open), \
+                mock.patch.object(notion_tickets, "prepare_fetch", return_value=({}, {})), \
+                mock.patch.object(notion_tickets, "fetch_project", side_effect=fake_notion_fetch_project), \
+                mock.patch.object(notion_tickets, "sync", return_value={}), \
+                mock.patch.object(pipeline, "record_configuration_errors"), \
+                mock.patch.object(pipeline, "restage"):
+            res = S.sync(log=lambda *_: None)
+        self.assertEqual(res["new_tagged"], ["TP-42"])
+        self.assertEqual(self.row("gh:o/tp#42"), ("TP-42", 0, 1))
+
+        # Idle guard: with all sources disabled/empty, sync makes zero network calls.
+        idle_pm = {"repos": {}, "projects": [], "hidden_projects": {}}
+        idle_st = {"asana_enabled": False, "asana_tag": "tp", "github_issues": {}}
+        with mock.patch.object(S, "db", lambda: self.con), \
+                mock.patch.object(S, "settings", lambda: idle_st), \
+                mock.patch.object(S, "project_map", lambda: idle_pm), \
+                mock.patch.object(S, "_fetch_asana") as fa, \
+                mock.patch.object(S, "_open_issues") as fo, \
+                mock.patch.object(notion_tickets, "fetch_project") as fn, \
+                mock.patch.object(pipeline, "record_configuration_errors"), \
+                mock.patch.object(pipeline, "restage"):
+            S.sync(log=lambda *_: None)
+        fa.assert_not_called()
+        fo.assert_not_called()
+        fn.assert_not_called()
 
 
 if __name__ == "__main__":

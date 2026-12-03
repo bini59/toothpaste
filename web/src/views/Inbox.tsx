@@ -5,6 +5,7 @@ import { Button } from "../ui";
 import { getJson, postJson } from "../api";
 import { projectHref } from "../app/navigation";
 import { invalidateNotificationQueries, queryErrorMessage, queryKeys } from "../app/query";
+import { streamPollingInterval, useStreamConnected } from "../app/stream";
 import { ago } from "../lib";
 import type { InboxItem, InboxNotification } from "../types";
 import { UnreadBadge } from "./chat/ConversationList";
@@ -22,6 +23,7 @@ type Row = { at: string; chat?: InboxItem; alert?: InboxNotification };
  * 모두 읽음 marks only what is listed here. */
 export function Inbox({ onChanged }: { onChanged: () => void }) {
   const queryClient = useQueryClient();
+  const streamConnected = useStreamConnected();
   const [actionError, setActionError] = useState("");
   const [busy, setBusy] = useState(false);
   // Browser notification permission (TP-134). The app checks for new alerts across all screens.
@@ -29,7 +31,7 @@ export function Inbox({ onChanged }: { onChanged: () => void }) {
   const query = useQuery<{ items: InboxItem[]; notifications: InboxNotification[] }>({
     queryKey: queryKeys.inbox(),
     queryFn: ({ signal }) => getJson<{ items: InboxItem[]; notifications: InboxNotification[] }>("/api/chat/inbox", signal),
-    refetchInterval: 15_000,
+    refetchInterval: streamPollingInterval(streamConnected, 15_000),
   });
   const items = query.data?.items ?? null;
   const alerts = query.data?.notifications ?? [];
