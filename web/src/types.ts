@@ -628,11 +628,11 @@ export interface InboxItem {
   failed: boolean;
   at: string;
 }
-/** 수신함 alert (TP-105, notifications table): review = AI review of an ordinary ticket, ms_ready = 마일스톤 작업 완료 needed */
+/** 수신함 alert (TP-105, notifications table): review, ms_ready, deploy, blocked, or routine */
 export interface InboxNotification {
   id: number;
   ts: string;
-  kind: "review" | "ms_ready" | "deploy" | "blocked";
+  kind: "review" | "ms_ready" | "deploy" | "blocked" | "routine";
   ticket_gid: string | null;
   title: string;
   body: string;

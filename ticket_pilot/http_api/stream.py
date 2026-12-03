@@ -14,7 +14,7 @@ from pathlib import Path
 from .. import core
 from .. import lan as L
 
-TOPICS = ("state", "projects", "monitoring", "chat")
+TOPICS = ("state", "projects", "monitoring", "chat", "automations")
 MAX_CONNECTIONS = 32
 POLL_INTERVAL = 0.2
 HEARTBEAT_INTERVAL = 20.0
@@ -66,6 +66,19 @@ _TOPIC_QUERIES: dict[str, tuple[str, ...]] = {
         "COALESCE(MAX(finished_at), '') FROM chat_messages",
         "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN read_at IS NULL THEN 1 ELSE 0 END), "
         "COALESCE(MAX(read_at), '') FROM notifications",
+    ),
+    "automations": (
+        "SELECT id, name, description, enabled, schedule_kind, schedule_spec, timezone, prompt, "
+        "project_id, repo, agent_json, timeout_min, notify_mode, builder_chat_id, "
+        "last_run_at, next_run_at, last_status, updated_at FROM routines ORDER BY id",
+        "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), "
+        "COALESCE(MAX(finished_at), '') FROM routine_runs",
+        "SELECT id, routine_id, status, started_at, finished_at, summary, error, notify_skipped "
+        "FROM routine_runs ORDER BY id DESC LIMIT 50",
+        "SELECT id, routine_id, title, draft_json, updated_at FROM routine_builder_chats ORDER BY id",
+        "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN text IS NULL THEN 1 ELSE 0 END), "
+        "COALESCE(MAX(finished_at), ''), SUM(CASE WHEN failed != 0 THEN 1 ELSE 0 END) "
+        "FROM routine_builder_messages",
     ),
 }
 
