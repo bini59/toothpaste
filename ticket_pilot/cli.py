@@ -26,6 +26,7 @@ from . import automation, dispatch, notion, notion_write, precheck, tick, ticket
 from . import pipeline as P
 from . import release as R
 from . import review
+from . import routines
 from . import setup as S
 from . import runner
 from . import track as T
@@ -224,6 +225,46 @@ def cmd_dev(a):
         worktree_dev.stop(con, a.worktree)
         result = {"status": "stopped"}
     print(json.dumps(result, ensure_ascii=False))
+
+
+def cmd_routine(a):
+    con = db()
+    try:
+        if a.op == "list":
+            rows = routines.list_routines(con)
+            if a.json:
+                print(json.dumps(rows, ensure_ascii=False, indent=1))
+                return
+            for r in rows:
+                state = "running" if r["running"] else ("enabled" if r["enabled"] else "disabled")
+                print(f"{r['id']:<16} {state:<9} {r['schedule_kind']:<9} {(r['next_run_at'] or '-'):<25} "
+                      f"{(r['last_status'] or '-'):<10} {r['name']}")
+            print(f"({len(rows)})")
+        elif a.op == "show":
+            print(json.dumps(routines.get_routine(con, a.id), ensure_ascii=False, indent=1))
+        elif a.op == "run":
+            run = routines.trigger_run(con, a.id, trigger="manual")
+            if a.json:
+                print(json.dumps(run, ensure_ascii=False, indent=1))
+            else:
+                print(f"started run #{run['id']} for {run['routine_id']} ({run['handle'] or '-'})")
+        elif a.op in ("enable", "disable"):
+            updated = routines.set_enabled(con, a.id, a.op == "enable")
+            print(f"{updated['id']}: {'enabled' if updated['enabled'] else 'disabled'} "
+                  f"(next: {updated['next_run_at'] or '-'})")
+        elif a.op == "runs":
+            rows = routines.list_runs(con, a.id, limit=a.limit)
+            if a.json:
+                print(json.dumps(rows, ensure_ascii=False, indent=1))
+                return
+            for r in rows:
+                dur = f"{r['duration_s']:.1f}s" if r["duration_s"] is not None else "-"
+                print(f"#{r['id']:<5} {r['routine_id']:<16} {r['trigger']:<9} {r['status']:<10} "
+                      f"{dur:<8} {r['started_at']} {r['summary'] or ''}")
+            print(f"({len(rows)})")
+    except routines.RoutineError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
 
 
 def main(argv=None):
@@ -480,6 +521,24 @@ def main(argv=None):
     sv = sp.add_parser("serve")
     sv.add_argument("--port", type=int)
     sv.set_defaults(fn=lambda a: __import__("ticket_pilot.server", fromlist=["serve"]).serve(a.port))
+    rt_cmd = sp.add_parser("routine", help="사용자 정의 자동화(루틴) 조회·실행·활성화 관리")
+    rt_cmd.set_defaults(fn=cmd_routine)
+    rt_ops = rt_cmd.add_subparsers(dest="op", required=True)
+    x = rt_ops.add_parser("list", help="등록된 루틴 목록 조회")
+    x.add_argument("--json", action="store_true")
+    x = rt_ops.add_parser("show", help="루틴 상세 조회 (JSON)")
+    x.add_argument("id")
+    x = rt_ops.add_parser("run", help="루틴 즉시 수동 실행")
+    x.add_argument("id")
+    x.add_argument("--json", action="store_true")
+    x = rt_ops.add_parser("enable", help="루틴 활성화")
+    x.add_argument("id")
+    x = rt_ops.add_parser("disable", help="루틴 비활성화")
+    x.add_argument("id")
+    x = rt_ops.add_parser("runs", help="루틴 실행 이력 조회")
+    x.add_argument("id", nargs="?")
+    x.add_argument("--limit", type=int, default=20)
+    x.add_argument("--json", action="store_true")
     sp.add_parser("run", help="dashboard + a tick every minute in one process (the Docker image's command)").set_defaults(
         fn=lambda a: tick.run())
 

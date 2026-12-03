@@ -15,7 +15,7 @@ import traceback
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from . import automation, chat, core, metrics_ci, metrics_usage, notion_stages, precheck, runner, update, wake
+from . import automation, chat, core, metrics_ci, metrics_usage, notion_stages, precheck, routines, runner, update, wake
 from .core import DATA, ROOT, db, docker, event, meta_get, meta_set
 
 MAX_DRAIN_PASSES = 3
@@ -177,6 +177,19 @@ def _start_notion_worker(con) -> None:
         print(f"Notion 상태 반영 작업 시작 실패: {e}", file=sys.stderr, flush=True)
 
 
+def _run_routines(con) -> None:
+    try:
+        routines.advance(con)
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc()
+        try:
+            con.rollback()
+            event(con, "error", f"routines: {e}")
+            con.commit()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def run_tick(*, only=(), force=False, wake_targets=(), wake_only=False, wake_context=None):
     """Run one tick with the shared host and Docker maintenance lock held."""
     requested = tuple(wake.normalize_targets(wake_targets)) if wake_targets else ()
@@ -210,9 +223,12 @@ def run_tick(*, only=(), force=False, wake_targets=(), wake_only=False, wake_con
         pending = wake.consume(con=con) if not only else None
         merged = _merge_targets(requested, pending["targets"] if pending else ())
         merged_ctx = _merge_wake_context(wake_context, pending)
+        effective_wake_only = wake_only and not only and not force
         _run_automations(con, only=only, force=force, wake_targets=merged,
-                         wake_only=wake_only and not only and not force, wake_context=merged_ctx)
+                         wake_only=effective_wake_only, wake_context=merged_ctx)
         _start_notion_worker(con)
+        if not effective_wake_only and not only:
+            _run_routines(con)
         for _ in range(MAX_DRAIN_PASSES if not only else 0):
             more = wake.consume(con=con)
             if not more:
