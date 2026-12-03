@@ -1,18 +1,17 @@
-"""Tick policy, CLI exit codes, and the persisted automation state."""
+"""Tick policy, CLI exit codes, in-process prechecks, lock separation, and persisted automation state."""
 import contextlib
 import fcntl
 import io
 import json
 import os
 import subprocess
-import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import automation, cli, core, precheck, tick
+from ticket_pilot import automation, cli, core, precheck, tick, wake
 from ticket_pilot.storage import connection
 
 
@@ -29,9 +28,10 @@ class ScheduleTest(unittest.TestCase):
         self.launch = mock.Mock(return_value="new-handle")
         self.on_timeout = mock.Mock()
 
-    def advance(self, snapshot, history=(), *, only=(), force=False):
-        return automation.advance(snapshot, history, only=only, force=force, clock=lambda: AT, runner=self.runner,
-                                  precheck=self.precheck, launch=self.launch, on_timeout=self.on_timeout)
+    def advance(self, snapshot, history=(), *, only=(), force=False, wake=()):
+        return automation.advance(snapshot, history, only=only, force=force, wake=wake, clock=lambda: AT,
+                                  runner=self.runner, precheck=self.precheck, launch=self.launch,
+                                  on_timeout=self.on_timeout)
 
     def test_due_at_interval_minus_thirty_seconds_and_explicit_selection(self):
         last = (AT - timedelta(seconds=270)).isoformat()
@@ -47,6 +47,12 @@ class ScheduleTest(unittest.TestCase):
         self.precheck.reset_mock()
         self.advance(snapshot, only=["diff", "review"], force=True)
         self.assertEqual(self.precheck.call_args_list, [mock.call("review"), mock.call("diff")])
+
+    def test_wake_runs_requested_automations_without_waiting_for_interval(self):
+        recent = (AT - timedelta(seconds=10)).isoformat()
+        snapshot = {"automations": [{"id": aid, "lastRunAt": recent} for aid in IDS]}
+        self.advance(snapshot, wake=("review", "dispatch"))
+        self.assertEqual(self.precheck.call_args_list, [mock.call("dispatch"), mock.call("review")])
 
     def test_running_step_blocks_relaunch_and_finished_steps_update_history_even_when_excluded(self):
         snapshot = {"items": [{"automationId": aid, "usageSummary": {"handle": aid, "knownRuns": 1}}
@@ -158,39 +164,58 @@ class CliTest(unittest.TestCase):
         self.assertEqual([r[0] for r in con.execute("SELECT message FROM events ORDER BY id")],
                          ["milestones: milestone failed", "milestones: milestone failed", "track: tracking failed"])
 
-    def test_tick_writes_snapshot_history_and_logs_by_precheck_exit_code(self):
+    def test_tick_runs_in_process_prechecks_records_errors_and_starts_maintenance_after_unlock(self):
         con = self.db()
         clock = self.enterContext(mock.patch.object(tick, "datetime"))
         clock.now.return_value = AT
-        self.enterContext(mock.patch.object(tick.chat, "compact_idle", side_effect=lambda con: core.meta_set(con, "probe", 1)))
-        after = self.enterContext(mock.patch.object(tick, "_after_automations"))
         launch = self.enterContext(mock.patch.object(tick.runner, "launch", return_value=f"123 {self.data / 'review.log'}"))
-        codes = dict(zip(IDS, [1, 0, 2, -15]))
+        notion_worker = self.enterContext(mock.patch.object(tick.notion_stages, "start_worker"))
+        lock_free_on_maintenance = []
 
-        def child(argv, **options):
+        def fake_start_maintenance():
+            with (self.data / "tick.lock").open("w") as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_free_on_maintenance.append(True)
+
+        maint = self.enterContext(mock.patch.object(tick, "start_maintenance", side_effect=fake_start_maintenance))
+        seen_release_states = []
+
+        def fake_precheck(aid, *, release_state=None):
             self.assertFalse(con.in_transaction)
-            aid = argv[-1].removeprefix("precheck-")
-            return subprocess.CompletedProcess(argv, codes[aid], stdout="a" * 310 + "\n", stderr=aid + ":" + "e" * 2000)
+            seen_release_states.append(release_state)
+            if aid == "dispatch":
+                print("a" * 310)
+                return 1, ""
+            if aid == "review":
+                return 0, "review queue: 1"
+            if aid == "diff":
+                raise RuntimeError("diff crashed")
+            return 3, "cleanup queue: 0"
 
-        with mock.patch.object(tick.subprocess, "run", side_effect=child) as run, \
+        with mock.patch.object(precheck, "run", side_effect=fake_precheck) as run_fn, \
+                mock.patch.object(tick.subprocess, "run") as cold_subproc, \
                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
             cli.main(["tick", "--force"])
 
-        self.assertEqual(out.getvalue().splitlines(), [f"{aid}: precheck exit {codes[aid]} " + "a" * 300 for aid in IDS])
-        self.assertEqual(err.getvalue(), ("e" * 2000 + "\n") * 2)
-        self.assertEqual(run.call_count, 4)
-        for call, aid in zip(run.call_args_list, IDS):
-            self.assertEqual(call.args[0], [sys.executable, "-m", "ticket_pilot.cli", f"precheck-{aid}"])
-            self.assertEqual(call.kwargs["timeout"], 1800)
-            self.assertEqual(call.kwargs["cwd"], core.ROOT)
-            self.assertTrue(call.kwargs["capture_output"])
-            self.assertTrue(call.kwargs["text"])
-            self.assertEqual(call.kwargs["env"]["PYTHONPATH"], str(core.ROOT))
+        cold_subproc.assert_not_called()
+        self.assertEqual(run_fn.call_count, 4)
+        self.assertTrue(all(rs is seen_release_states[0] for rs in seen_release_states))
+        self.assertEqual(out.getvalue().splitlines(), [
+            "dispatch: precheck exit 1 " + "a" * 300,
+            "review: precheck exit 0 review queue: 1",
+            "diff: precheck exit 2",
+            "cleanup: precheck exit 3 cleanup queue: 0",
+        ])
+        self.assertIn("RuntimeError: diff crashed", err.getvalue())
         launch.assert_called_once_with(str(core.ROOT), (core.ROOT / "prompts/automation_review.md").read_text(),
-                                       "auto-review", role="review")
+                                       "auto-review", role="review", wake_targets=("review",))
         handle = launch.return_value
-        after.assert_called_once_with(con)
+        notion_worker.assert_called_once_with(con)
+        maint.assert_called_once_with()
+        self.assertEqual(lock_free_on_maintenance, [True])
         self.assertEqual(con.execute("SELECT handle, kind FROM metric_agent_runs").fetchone()[:], (handle, "review"))
+        self.assertEqual([tuple(r) for r in con.execute("SELECT kind, message FROM events")],
+                         [("error", "precheck-diff: diff crashed")])
         snapshot = core.meta_get(con, "automations")
         self.assertEqual(snapshot, {
             "automations": [{"id": aid, "name": name, "rrule": f"{every}분마다", "enabled": True,
@@ -200,7 +225,7 @@ class CliTest(unittest.TestCase):
                 {"knownRuns": 0, "lastRunStatus": "skipped_precheck"},
                 {"knownRuns": 1, "handle": handle, "lastRunStatus": "running"},
                 {"knownRuns": 0, "lastRunStatus": "precheck failed (2)"},
-                {"knownRuns": 0, "lastRunStatus": "precheck failed (-15)"},
+                {"knownRuns": 0, "lastRunStatus": "precheck failed (3)"},
             ])],
             "captured_at": AT.isoformat(),
         })
@@ -209,12 +234,73 @@ class CliTest(unittest.TestCase):
              "status": "running", "handle": handle},
         ])
 
-    def test_duplicate_tick_and_docker_maintenance_skip_the_database(self):
+    def test_release_steps_deduplicated_within_single_tick_and_recovers_if_dispatch_fails(self):
+        con = self.db()
+        rel_calls = []
+
+        def fake_release_steps():
+            rel_calls.append("release")
+
+        self.enterContext(mock.patch.object(tick, "start_maintenance"))
+        self.enterContext(mock.patch.object(tick.notion_stages, "start_worker"))
+        self.enterContext(mock.patch.object(precheck, "release_steps", side_effect=fake_release_steps))
+        self.enterContext(mock.patch.object(precheck.ticket_sync, "sync"))
+        self.enterContext(mock.patch.object(precheck, "dispatch_tickets"))
+        self.enterContext(mock.patch.object(precheck.pipeline, "triage_list", return_value=[]))
+        self.enterContext(mock.patch.object(precheck.pipeline, "scan"))
+        self.enterContext(mock.patch.object(precheck.track, "track_deploys"))
+        self.enterContext(mock.patch.object(precheck.checks, "tick"))
+        self.enterContext(mock.patch.object(precheck.pipeline, "review_queue", return_value=[]))
+        self.enterContext(mock.patch.object(precheck.diffs, "precheck", return_value=False))
+        self.enterContext(mock.patch.object(precheck.cleanup, "cleanup_scan"))
+        self.enterContext(mock.patch.object(precheck.cleanup, "cleanup_queue", return_value=[]))
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.main(["tick", "--force"])
+        self.assertEqual(len(rel_calls), 1)
+
+        rel_calls.clear()
+        with mock.patch.object(precheck.ticket_sync, "sync", side_effect=RuntimeError("sync down")), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            cli.main(["tick", "--force"])
+        self.assertEqual(len(rel_calls), 1)
+        self.assertEqual(con.execute("SELECT message FROM events").fetchone()[0], "precheck-dispatch: sync down")
+
+    def test_maintenance_lock_does_not_block_tick_and_tick_does_not_block_maintenance(self):
+        self.db()
+        rel_calls = []
+        self.enterContext(mock.patch.object(precheck, "release_steps", side_effect=lambda: rel_calls.append(1)))
+        self.enterContext(mock.patch.object(tick.notion_stages, "start_worker"))
+        maint_spawn = self.enterContext(mock.patch.object(tick, "start_maintenance"))
+
+        with (self.data / "maintenance.lock").open("w") as mlock:
+            fcntl.flock(mlock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            cli.main(["tick", "--wake", "release"])
+        self.assertEqual(rel_calls, [1])
+        maint_spawn.assert_not_called()
+
+        with mock.patch.object(tick.chat, "compact_idle") as compact, \
+                mock.patch.object(tick.update, "record_installed"), \
+                mock.patch.object(tick.update, "check_latest", return_value=None) as upd, \
+                mock.patch.object(tick.update, "auto_update"), \
+                mock.patch.object(tick.metrics_usage, "collect") as mu, \
+                mock.patch.object(tick.metrics_ci, "collect") as mci:
+            with (self.data / "tick.lock").open("w") as tlock:
+                fcntl.flock(tlock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                cli.main(["tick", "--maintenance"])
+        compact.assert_called_once()
+        upd.assert_called_once()
+        mu.assert_called_once()
+        mci.assert_called_once()
+
+    def test_duplicate_tick_requeues_wake_and_docker_maintenance_skips_database(self):
         with mock.patch.object(tick, "db") as db, contextlib.redirect_stdout(io.StringIO()) as out:
             with (self.data / "tick.lock").open("w") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                cli.main(["tick"])
+                cli.main(["tick", "--wake", "review"])
             self.assertEqual(out.getvalue(), "tick: another tick is running\n")
+            self.assertEqual(wake.peek(base=self.data / "tp.db")["targets"], ["review"])
+            wake.consume(base=self.data / "tp.db")
             status = self.data / "state" / "status.json"
             status.parent.mkdir()
             status.write_text(json.dumps({"state": "switching", "heartbeat": AT.timestamp()}))
@@ -223,21 +309,106 @@ class CliTest(unittest.TestCase):
             self.assertEqual(out.getvalue(), "tick: another tick is running\n")
             db.assert_not_called()
 
-    def test_precheck_subprocess_timeout_leaves_previous_snapshot_and_releases_tick_lock(self):
+    def test_run_tick_drains_newly_arrived_wakes_within_same_tick(self):
+        self.db()
+        seen = []
+        self.enterContext(mock.patch.object(tick.notion_stages, "start_worker"))
+
+        def fake_precheck(aid, *, release_state=None):
+            seen.append(aid)
+            if aid == "dispatch":
+                wake.request(("review",), reason="mid-tick", base=self.data / "tp.db", spawn=False)
+            return 1, ""
+
+        with mock.patch.object(precheck, "run", side_effect=fake_precheck), \
+                contextlib.redirect_stdout(io.StringIO()):
+            tick.run_tick(wake_targets=("dispatch",), wake_only=True)
+        self.assertEqual(seen, ["dispatch", "review"])
+        self.assertIsNone(wake.peek(base=self.data / "tp.db"))
+
+    def test_tick_only_preserves_unrelated_pending_wake(self):
+        self.db()
+        wake.request(("review",), reason="keep-me", base=self.data / "tp.db", spawn=False)
+        self.enterContext(mock.patch.object(tick, "start_maintenance"))
+        self.enterContext(mock.patch.object(tick.notion_stages, "start_worker"))
+        with mock.patch.object(precheck, "run", return_value=(1, "")) as run_fn, \
+                contextlib.redirect_stdout(io.StringIO()):
+            cli.main(["tick", "--only", "diff"])
+        run_fn.assert_called_once()
+        self.assertEqual(wake.peek(base=self.data / "tp.db")["targets"], ["review"])
+
+    def test_tick_exception_leaves_previous_snapshot_and_releases_tick_lock(self):
         con = self.db()
         snapshot = {"captured_at": AT.isoformat(), "automations": [], "items": []}
         history = [{"status": "completed"}]
         core.meta_set(con, "automations", snapshot)
         core.meta_set(con, "automation_runs", history)
         con.commit()
-        error = subprocess.TimeoutExpired("precheck-diff", 1800)
-        with mock.patch.object(tick.chat, "compact_idle"), mock.patch.object(tick.subprocess, "run", side_effect=error), \
-                mock.patch.object(tick.runner, "launch") as launch, mock.patch.object(tick, "_after_automations") as after:
-            with self.assertRaises(subprocess.TimeoutExpired):
+        with mock.patch.object(tick.automation, "advance", side_effect=RuntimeError("boom")), \
+                mock.patch.object(tick, "start_maintenance") as maint:
+            with self.assertRaises(RuntimeError):
                 cli.main(["tick", "--only", "diff"])
-            launch.assert_not_called()
-            after.assert_not_called()
+            maint.assert_not_called()
         self.assertEqual(core.meta_get(con, "automations"), snapshot)
         self.assertEqual(core.meta_get(con, "automation_runs"), history)
         with (self.data / "tick.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_run_tick_leaves_future_delayed_wake_intact(self):
+        self.db()
+        self.enterContext(mock.patch.object(tick.notion_stages, "start_worker"))
+        wake.request(("release",), reason="poll:deploy", base=self.data / "tp.db", spawn=False, delay_s=30.0)
+        with mock.patch.object(precheck, "run", return_value=(1, "")) as run_fn, \
+                contextlib.redirect_stdout(io.StringIO()):
+            tick.run_tick(wake_targets=("dispatch",), wake_only=True)
+        run_fn.assert_called_once()
+        # Delayed release wake was not consumed early during run_tick or its drain passes.
+        pending = wake.peek(base=self.data / "tp.db")
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending["targets"], ["release"])
+
+    def test_poll_only_wake_fast_paths_skip_unrelated_work(self):
+        with mock.patch.object(precheck.milestone, "tick") as ms_tick, \
+                mock.patch.object(precheck.release, "process_approvals") as approvals, \
+                mock.patch.object(precheck.deploy, "deploy_tick") as dep_tick, \
+                mock.patch.object(precheck.release, "release_tick") as rel_tick:
+            state = {"done": False}
+            ctx = {"reasons": ["poll:deploy", "http:assign"],
+                   "target_reasons": {"release": ["poll:deploy"], "dispatch": ["http:assign"]}}
+            precheck._run_release(state, wake_context=ctx)
+            # A second call in the same tick is deduplicated via poll_done.
+            precheck._run_release(state, wake_context=ctx)
+            ms_tick.assert_not_called()
+            approvals.assert_called_once()
+            dep_tick.assert_called_once()
+            rel_tick.assert_called_once()
+            self.assertFalse(state["done"])
+            self.assertTrue(state["poll_done"])
+
+        with mock.patch.object(precheck.pipeline, "scan") as scan, \
+                mock.patch.object(precheck, "_run_release") as run_rel, \
+                mock.patch.object(precheck.track, "track_deploys") as track_fn, \
+                mock.patch.object(precheck.checks, "tick") as chk_tick, \
+                mock.patch.object(precheck.pipeline, "review_queue", return_value=[]):
+            precheck.review(wake_context={
+                "reasons": ["poll:ci-pending", "http:assign"],
+                "target_reasons": {"review": ["poll:ci-pending"], "dispatch": ["http:assign"]},
+                "scope": {"ticket_gids": ["T-1"], "run_ids": [7]},
+            })
+        scan.assert_called_once_with(ticket_gids=["T-1"], run_ids=[7], ticket_keys=None)
+        run_rel.assert_not_called()
+        track_fn.assert_not_called()
+        chk_tick.assert_called_once_with(force_ci=False, ticket_gids=["T-1"], run_ids=[7])
+
+        # agent-exit:<KEY> wakes scope checks.tick by ticket_keys as well.
+        with mock.patch.object(precheck.pipeline, "scan") as scan, \
+                mock.patch.object(precheck, "_run_release"), \
+                mock.patch.object(precheck.track, "track_deploys"), \
+                mock.patch.object(precheck.checks, "tick") as chk_tick, \
+                mock.patch.object(precheck.pipeline, "review_queue", return_value=[]):
+            precheck.review(wake_context={
+                "reasons": ["agent-exit:APP-1"],
+                "target_reasons": {"review": ["agent-exit:APP-1"]},
+                "scope": {"ticket_keys": ["APP-1"]},
+            })
+        chk_tick.assert_called_once_with(force_ci=True, ticket_keys=["APP-1"])

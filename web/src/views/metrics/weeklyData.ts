@@ -1,6 +1,6 @@
 type Metric = { value: number | null; n: number };
 export type CiStats = { mean: number | null; p50: number | null; p75: number | null; p99: number | null; n: number };
-export type CiWorkflow = CiStats & { repo: string; workflow: string; kinds: ("ci" | "cd")[] };
+export type CiWorkflow = CiStats & { repo: string; workflow: string; kinds: ("ci" | "cd")[]; queue?: CiStats };
 // GitHub Actions times in minutes. status is "ok", or why the values are empty
 // ("pending" before the first collection, "not_connected" without GitHub, "no_repos" without a repo with a GitHub
 // slug, "api" when every repo failed); failed = repos whose last GitHub call failed while others worked.
@@ -19,7 +19,7 @@ export type Report = {
   comparison: { before: Period; after: Period; complete: boolean } | null;
 };
 
-type Unit = "percent" | "tokens" | "hours" | "minutes" | "rounds" | "calls" | "count";
+export type Unit = "percent" | "tokens" | "hours" | "minutes" | "seconds" | "queue_minutes" | "rounds" | "calls" | "count";
 // `metric` is the report key without the tool suffix; `key` is the value to read (`<metric>_<tool>` for one tool).
 // `totalOnly` metrics come from events not tied to a run, so the report has no per-tool values for them.
 // `spread` names an active-time metric reported as `<spread>_mean|p50|p75|p99` (plus `_<tool>` for one tool).
@@ -59,9 +59,24 @@ export const cacheRead: Series = {
   key: "cache_read_per_ticket", label: "프로덕션 티켓당 캐시 읽기 토큰", short: "티켓당 캐시 읽기", unit: "tokens", sample: "티켓",
 };
 export const stats = [["mean", "평균"], ["p50", "p50"], ["p75", "p75"], ["p99", "p99"]] as const;
-function spreadSeries(key: string, sample: string): Series[] {
-  return stats.map(([stat, label]) => ({ key: `${key}_${stat}`, label, unit: "minutes", sample }));
+function spreadSeries(key: string, sample: string, unit: Unit = "minutes", totalOnly = false, short?: string): Series[] {
+  return stats.map(([stat, label]) => ({
+    key: `${key}_${stat}`, label, unit, sample,
+    ...(totalOnly ? { totalOnly } : {}),
+    ...(short ? { short } : {}),
+  }));
 }
+export type WaitMetric = {
+  key: string; label: string; short: string; sample: string; totalOnly?: boolean; better?: "down";
+};
+export const waitMetrics: WaitMetric[] = [
+  { key: "wait_total", label: "비프롬프트 대기시간 합계 (티켓당)", short: "티켓당 대기 합계", sample: "티켓", better: "down" },
+  { key: "wait_dispatch", label: "대기: 큐/배정 → 작업 착수", short: "큐 → 착수 대기", sample: "투입", better: "down" },
+  { key: "wait_review_start", label: "대기: 작업 완료 → 체크·리뷰 시작", short: "완료 → 리뷰 대기", sample: "전이", better: "down" },
+  { key: "wait_rework", label: "대기: 리뷰 → 재작업 착수", short: "리뷰 → 재작업 대기", sample: "재작업", better: "down" },
+  { key: "wait_merge", label: "대기: 승인 요청 → staging 머지", short: "승인 → 머지 대기", sample: "머지", better: "down" },
+  { key: "wait_deploy", label: "대기: 배포 요청 → 머지·반영", short: "배포 → 반영 대기", sample: "배포", totalOnly: true, better: "down" },
+];
 const targets = ["milestone", "staging", "main", "기타"];
 function durationSeries(key: string): Series[] {
   return targets.map((label, i) => ({
@@ -108,9 +123,15 @@ export const charts: Chart[] = [
   { title: "하위 에이전트 토큰 사용률", series: [
     { key: "subagent_token_share", label: "하위 에이전트 토큰 사용률", short: "하위 토큰 사용률", unit: "percent", sample: "실행" },
   ] },
+  ...waitMetrics.map((m) => ({
+    title: m.label, spread: m.key,
+    series: spreadSeries(m.key, m.sample, "seconds", !!m.totalOnly, m.short),
+  })),
   { title: "티켓당 CI 시간", series: [{ key: "ci_per_ticket", label: "티켓당 CI 시간", unit: "minutes", sample: "티켓" }] },
+  { title: "티켓당 CI 대기열 시간", series: [{ key: "ci_queue_per_ticket", label: "티켓당 CI 대기열 시간", short: "티켓당 CI 대기열", unit: "queue_minutes", sample: "티켓", better: "down" }] },
   { title: "티켓당 CI 실행 횟수", series: [{ key: "ci_runs_per_ticket", label: "티켓당 CI 실행 횟수", unit: "rounds", sample: "티켓" }] },
   { title: "릴리스 PR당 CD 시간", series: [{ key: "cd_per_release", label: "릴리스 PR당 CD 시간", unit: "minutes", sample: "릴리스 PR", totalOnly: true }] },
+  { title: "릴리스 PR당 CD 대기열 시간", series: [{ key: "cd_queue_per_release", label: "릴리스 PR당 CD 대기열 시간", short: "릴리스 CD 대기열", unit: "queue_minutes", sample: "릴리스 PR", totalOnly: true, better: "down" }] },
   { title: "안정성", series: [
     { key: "errors", label: "고유 오류", unit: "count", sample: "오류 이벤트", totalOnly: true },
     { key: "missing_ws_set", label: "ws-set 없이 종료 (확인된 건수)", unit: "count", sample: "" },
@@ -181,16 +202,17 @@ export function spreadLine(period: Period, series: Series) {
   return stats.slice(1).map(([stat, label]) => `${label} ${display(period.values[`${series.spread}_${stat}${suffix}`].value, series.unit)}`).join(" · ");
 }
 
-/** All four active-time statistics (평균 · p50 · p75 · p99) for one period, shown in a chart's week footnote. */
-export function spreadSummary(period: Period, spread: string, tool?: AgentTool) {
+/** All four spread statistics (평균 · p50 · p75 · p99) for one period, shown in a chart's week footnote. */
+export function spreadSummary(period: Period, spread: string, tool?: AgentTool, unit: Unit = "minutes") {
   const suffix = tool ? `_${tool}` : "";
-  return stats.map(([stat, label]) => `${label} ${display(period.values[`${spread}_${stat}${suffix}`]?.value ?? null, "minutes")}`).join(" · ");
+  return stats.map(([stat, label]) => `${label} ${display(period.values[`${spread}_${stat}${suffix}`]?.value ?? null, unit)}`).join(" · ");
 }
 
 /** Rows of the marker comparison table, one per metric; in the comparison view a row holds all agent-tool series. */
 export function comparisonRowsFor(view: View) {
   return charts.flatMap((chart) => chart.series.map((base) => {
-    const line = base.unit === "hours" || base.unit === "minutes" || !!chart.scoped;
+    const line = chart.series.length > 1
+      && (base.unit === "hours" || base.unit === "minutes" || base.unit === "seconds" || base.unit === "queue_minutes" || !!chart.scoped);
     return {
       key: base.key, series: seriesFor(base, view),
       label: line ? `${chart.title} · ${base.label}`
@@ -222,6 +244,17 @@ export function display(value: number | null, unit: Unit, axis = false) {
   if (unit === "percent") return `${format.format(value * 100)}%`;
   if (unit === "hours") return `${format.format(value)}시간`;
   if (unit === "minutes") return `${format.format(value)}분`;
+  if (unit === "seconds") {
+    if (value < 60) return `${format.format(value)}초`;
+    if (value < 3600) return `${format.format(value / 60)}분`;
+    return `${format.format(value / 3600)}시간`;
+  }
+  if (unit === "queue_minutes") {
+    if (value === 0) return "0초";
+    if (value < 1) return `${format.format(value * 60)}초`;
+    if (value < 60) return `${format.format(value)}분`;
+    return `${format.format(value / 60)}시간`;
+  }
   if (unit === "tokens") return (axis ? compact : integer).format(value);
   return format.format(value);
 }

@@ -1,6 +1,7 @@
 """PR scan contracts with isolated worktree, GitHub and agent fixtures."""
 import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -105,3 +106,90 @@ class PullRequestTrackingTest(unittest.TestCase):
         self.assertEqual(self.count_events("agent_timeout"), 1)
         self.assertEqual(self.con.execute("SELECT exit_event FROM metric_agent_runs").fetchone()[0],
                          self.con.execute("SELECT id FROM events WHERE kind='agent_timeout'").fetchone()[0])
+
+    def test_scan_parallelizes_pr_fetches_and_deduplicates_repo_git_audits(self):
+        tmp2 = self.enterContext(tempfile.TemporaryDirectory())
+        repo2 = str(Path(tmp2).resolve())
+        wt2 = str((Path(self.path) / "wt2").resolve())
+        wt3 = str((Path(repo2) / "wt3").resolve())
+        Path(wt2).mkdir()
+        Path(wt3).mkdir()
+        self.con.execute("INSERT INTO repos(name,path,github) VALUES ('web',?,'example/web')", (repo2,))
+        self.con.execute("INSERT INTO tickets(gid,key,name,has_tag,assigned) VALUES ('B','APP-2','task2',1,1)")
+        self.con.execute("INSERT INTO tickets(gid,key,name,has_tag,assigned) VALUES ('C','WEB-1','task3',1,1)")
+        self.con.execute("""INSERT INTO runs(ticket_gid,repo,worktree_path,worktree_name,ws_status,state)
+                            VALUES ('B','app',?,'app-2','in-progress','active')""", (wt2,))
+        self.con.execute("""INSERT INTO runs(ticket_gid,repo,worktree_path,worktree_name,ws_status,state)
+                            VALUES ('C','web',?,'web-1','in-progress','active')""", (wt3,))
+        self.con.commit()
+
+        pr_barrier = threading.Barrier(3, timeout=3)
+        repo_barrier = threading.Barrier(2, timeout=3)
+        git_calls = []
+
+        def fake_gh(args):
+            pr_barrier.wait()
+            branch = args[args.index("--head") + 1]
+            repo = args[args.index("--repo") + 1]
+            num = {"tp/app-1": 7, "tp/app-2": 8, "tp/web-1": 9}[branch]
+            return [{**self.pr, "number": num, "url": f"https://github.com/{repo}/pull/{num}",
+                     "mergeable": "MERGEABLE"}]
+
+        def fake_git(cmd, **_kw):
+            git_calls.append(cmd)
+            if "ls-remote" in cmd:
+                repo_barrier.wait()
+                return SimpleNamespace(stdout="deadbeef\trefs/heads/main\n")
+            if "log" in cmd:
+                return SimpleNamespace(stdout="")
+            return SimpleNamespace(stdout="")
+
+        with mock.patch.object(pr_tracking.R, "worktrees", return_value=[
+            {"path": self.path, "branch": "tp/app-1"},
+            {"path": wt2, "branch": "tp/app-2"},
+            {"path": wt3, "branch": "tp/web-1"},
+        ]), mock.patch.object(pr_tracking, "gh_json", side_effect=fake_gh), \
+                mock.patch.object(pr_tracking, "run", side_effect=fake_git), \
+                mock.patch.object(pr_tracking.R, "agent_state", return_value=(True, None)):
+            res = pipeline.scan(log=lambda *_: None)
+
+        self.assertEqual(res, {"active_runs": 3, "prs": 3})
+        self.assertEqual(self.con.execute("SELECT count(*) FROM prs").fetchone()[0], 3)
+        # ls-remote and fetch run once per unique repo checkout (2 repos, not 3 runs).
+        ls_calls = [c for c in git_calls if "ls-remote" in c]
+        fetch_calls = [c for c in git_calls if "fetch" in c]
+        self.assertEqual(len(ls_calls), 2)
+        self.assertEqual(len(fetch_calls), 2)
+
+    def test_scan_fast_path_scope_and_idle_guard(self):
+        tmp2 = self.enterContext(tempfile.TemporaryDirectory())
+        repo2 = str(Path(tmp2).resolve())
+        self.con.execute("INSERT INTO repos(name,path,github) VALUES ('web',?,'example/web')", (repo2,))
+        self.con.execute("INSERT INTO tickets(gid,key,name,has_tag,assigned) VALUES ('B','WEB-1','task2',1,1)")
+        self.con.execute("""INSERT INTO runs(ticket_gid,repo,worktree_path,worktree_name,ws_status,state)
+                            VALUES ('B','web',?,'web-1','in-progress','active')""", (repo2,))
+        self.con.commit()
+
+        with mock.patch.object(pr_tracking.R, "worktrees", return_value=[
+            {"path": repo2, "branch": "tp/web-1"}]) as wts, \
+                mock.patch.object(pr_tracking, "gh_json", return_value=[{
+                    **self.pr, "number": 11, "url": "https://github.com/example/web/pull/11",
+                    "mergeable": "MERGEABLE"}]) as gh, \
+                mock.patch.object(pr_tracking, "run", return_value=SimpleNamespace(stdout="")), \
+                mock.patch.object(pr_tracking.R, "agent_state", return_value=(True, None)):
+            res = pipeline.scan(log=lambda *_: None, ticket_gids=["B"])
+        self.assertEqual(res, {"active_runs": 1, "prs": 1})
+        wts.assert_called_once_with([("web", repo2)])
+        gh.assert_called_once()
+        self.assertIn("example/web", gh.call_args.args[0])
+
+        # Idle guard: when no active runs exist, scan makes zero worktree/GitHub/git calls.
+        self.con.execute("UPDATE runs SET state='finished'")
+        self.con.commit()
+        with mock.patch.object(pr_tracking.R, "worktrees") as wts, \
+                mock.patch.object(pr_tracking, "gh_json") as gh, \
+                mock.patch.object(pr_tracking, "run") as git:
+            self.assertEqual(pipeline.scan(log=lambda *_: None), {"active_runs": 0, "prs": 0})
+        wts.assert_not_called()
+        gh.assert_not_called()
+        git.assert_not_called()

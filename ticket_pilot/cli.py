@@ -30,7 +30,7 @@ from . import setup as S
 from . import runner
 from . import track as T
 from . import update as U
-from . import worktree_dev
+from . import wake, worktree_dev
 from .core import DOCKER_OFF, db, docker, event, load_map
 
 
@@ -255,8 +255,20 @@ def main(argv=None):
     sp.add_parser("precheck-cleanup").set_defaults(fn=cmd_precheck_cleanup)
     tk = sp.add_parser("tick", help="run the automations that are due (launchd, every minute)")
     tk.add_argument("--only", nargs="+", choices=[x[0] for x in automation.AUTOMATIONS], help="run just these, due or not")
+    tk.add_argument("--wake", nargs="+", choices=list(wake.TARGETS), help="run woken targets now")
     tk.add_argument("--force", action="store_true", help="run every automation now")
-    tk.set_defaults(fn=lambda a: tick.run_tick(only=a.only or (), force=a.force))
+    tk.add_argument("--maintenance", action="store_true", help=argparse.SUPPRESS)
+    tk.set_defaults(fn=lambda a: tick.run_maintenance() if a.maintenance else tick.run_tick(
+        only=a.only or (), force=a.force, wake_targets=a.wake or (),
+        wake_only=bool(a.wake) and not a.only and not a.force))
+    wk = sp.add_parser("wake", help="signal an immediate automation wake (dispatch, review, diff, cleanup, release)")
+    wk.add_argument("targets", nargs="*", choices=list(wake.TARGETS))
+    wk.add_argument("--reason", default="cli")
+    wk.add_argument("--no-spawn", action="store_true", help="record the signal without spawning a host trigger")
+    wk.add_argument("--drain", action="store_true", help=argparse.SUPPRESS)
+    wk.set_defaults(fn=lambda a: wake.drain() if a.drain else (
+        ap.error("at least one wake target is required") if not a.targets else
+        print(json.dumps(wake.request(a.targets, reason=a.reason, spawn=not a.no_spawn), ensure_ascii=False))))
     ws = sp.add_parser("ws-set", help="agent completion signal from inside its worktree")
     ws.add_argument("--status", required=True, choices=["in-review", "todo"])
     ws.add_argument("--comment", required=True, help='"PR #<n> ready: ..." or "BLOCKED: <question for the owner>"')
@@ -345,10 +357,12 @@ def main(argv=None):
     ck.add_argument("--sha", help="with --pr: only if this is still the head")
     ck.add_argument("--repo", help="with --ref: run the repo's checks on a ref of its host checkout, no DB writes")
     ck.add_argument("--ref", help="e.g. origin/staging")
+    ck.add_argument("--force", action="store_true", help="re-read GitHub CI checks immediately without waiting for backoff")
     ck.add_argument("--record", type=int, help=argparse.SUPPRESS)  # 설정 page trial run id (config.start_check_run)
     ck.set_defaults(fn=_log_errors(lambda a: G.record_check_run(a.record, a.repo, a.ref) if a.record else
                                    K.baseline(a.repo, a.ref) if a.repo else
-                                   K.run_pr(a.pr, a.sha) if a.pr else K.tick()))
+                                   K.run_pr(a.pr, a.sha) if a.pr else
+                                   (K.tick(force_ci=True) if a.force else K.tick())))
     rst = sp.add_parser("review-start", help="자동 리뷰의 PR별 지표 집계를 시작해요")
     rst.add_argument("--pr", required=True)
     rst.set_defaults(fn=lambda a: MU.start_review(db(), a.pr))

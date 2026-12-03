@@ -3,20 +3,27 @@ import { Select } from "../../components/Select";
 import { Button, Card } from "../../ui";
 import { MetricChart } from "./MetricChart";
 import { MetricsStatus } from "./MetricsTable";
-import { dateRange, day, display, integer, isPartial, type AgentTool, type CiPeriod, type CiStats, type Period, type Report, type View } from "./weeklyData";
+import { dateRange, day, display, integer, isPartial, type AgentTool, type CiPeriod, type CiStats, type Period, type Report, type Unit, type View } from "./weeklyData";
 
-const measures: { key: string; label: string; count: boolean; sample: string; tool?: AgentTool }[] = [
-  { key: "ci_per_ticket", label: "티켓당 CI 시간", count: false, sample: "티켓" },
-  { key: "ci_per_ticket_codex", label: "티켓당 CI 시간 · Codex", count: false, sample: "티켓", tool: "codex" },
-  { key: "ci_per_ticket_claude", label: "티켓당 CI 시간 · Claude", count: false, sample: "티켓", tool: "claude" },
-  { key: "ci_per_ticket_agy", label: "티켓당 CI 시간 · Antigravity", count: false, sample: "티켓", tool: "agy" },
-  { key: "ci_runs_per_ticket", label: "티켓당 CI 실행 횟수", count: true, sample: "티켓" },
-  { key: "ci_runs_per_ticket_codex", label: "티켓당 CI 실행 횟수 · Codex", count: true, sample: "티켓", tool: "codex" },
-  { key: "ci_runs_per_ticket_claude", label: "티켓당 CI 실행 횟수 · Claude", count: true, sample: "티켓", tool: "claude" },
-  { key: "ci_runs_per_ticket_agy", label: "티켓당 CI 실행 횟수 · Antigravity", count: true, sample: "티켓", tool: "agy" },
-  { key: "cd_per_release", label: "릴리스 PR당 CD 시간", count: false, sample: "릴리스 PR" },
+type CiUnit = Extract<Unit, "minutes" | "queue_minutes" | "rounds">;
+
+const measures: { key: string; label: string; unit: CiUnit; sample: string; tool?: AgentTool }[] = [
+  { key: "ci_per_ticket", label: "티켓당 CI 시간", unit: "minutes", sample: "티켓" },
+  { key: "ci_per_ticket_codex", label: "티켓당 CI 시간 · Codex", unit: "minutes", sample: "티켓", tool: "codex" },
+  { key: "ci_per_ticket_claude", label: "티켓당 CI 시간 · Claude", unit: "minutes", sample: "티켓", tool: "claude" },
+  { key: "ci_per_ticket_agy", label: "티켓당 CI 시간 · Antigravity", unit: "minutes", sample: "티켓", tool: "agy" },
+  { key: "ci_queue_per_ticket", label: "티켓당 CI 대기열 시간", unit: "queue_minutes", sample: "티켓" },
+  { key: "ci_queue_per_ticket_codex", label: "티켓당 CI 대기열 시간 · Codex", unit: "queue_minutes", sample: "티켓", tool: "codex" },
+  { key: "ci_queue_per_ticket_claude", label: "티켓당 CI 대기열 시간 · Claude", unit: "queue_minutes", sample: "티켓", tool: "claude" },
+  { key: "ci_queue_per_ticket_agy", label: "티켓당 CI 대기열 시간 · Antigravity", unit: "queue_minutes", sample: "티켓", tool: "agy" },
+  { key: "ci_runs_per_ticket", label: "티켓당 CI 실행 횟수", unit: "rounds", sample: "티켓" },
+  { key: "ci_runs_per_ticket_codex", label: "티켓당 CI 실행 횟수 · Codex", unit: "rounds", sample: "티켓", tool: "codex" },
+  { key: "ci_runs_per_ticket_claude", label: "티켓당 CI 실행 횟수 · Claude", unit: "rounds", sample: "티켓", tool: "claude" },
+  { key: "ci_runs_per_ticket_agy", label: "티켓당 CI 실행 횟수 · Antigravity", unit: "rounds", sample: "티켓", tool: "agy" },
+  { key: "cd_per_release", label: "릴리스 PR당 CD 시간", unit: "minutes", sample: "릴리스 PR" },
+  { key: "cd_queue_per_release", label: "릴리스 PR당 CD 대기열 시간", unit: "queue_minutes", sample: "릴리스 PR" },
 ];
-const totalOnly = new Set(["cd_per_release"]);
+const totalOnly = new Set(["cd_per_release", "cd_queue_per_release"]);
 
 // The tool buttons above the tabs: 전체 shows the totals, Codex / Claude / Antigravity that tool's CI rows, 비교 every row. CD and
 // the workflow rows have no tool split and stay as totals.
@@ -32,7 +39,7 @@ const stats = [
 ] as const;
 const kindLabel = { ci: "CI", cd: "CD" };
 
-type Row = { id: string; label: string; count: boolean; sample: string; pick: (ci: CiPeriod | undefined) => CiStats | undefined };
+type Row = { id: string; label: string; unit: CiUnit; sample: string; pick: (ci: CiPeriod | undefined) => CiStats | undefined };
 
 function statusText(ci: CiPeriod | undefined) {
   if (!ci || ci.status === "pending") return "아직 GitHub Actions 실행을 받아 오지 않았어요. tick이 10분마다 가져와요.";
@@ -51,15 +58,22 @@ export function CiCd({ report, weeks, view }: { report: Report; weeks: Period[];
       for (const w of period.ci?.workflows ?? []) {
         const id = `workflow:${w.repo}/${w.workflow}`;
         const kinds = [...w.kinds].sort().reverse().map((k) => kindLabel[k]).join("·");
+        const baseLabel = `${repos.size > 1 ? `${w.repo} · ` : ""}${w.workflow}${kinds ? ` (${kinds})` : ""}`;
         if (!workflows.has(id)) workflows.set(id, {
-          id, label: `${repos.size > 1 ? `${w.repo} · ` : ""}${w.workflow}${kinds ? ` (${kinds})` : ""}`,
-          count: false, sample: "실행",
+          id, label: baseLabel,
+          unit: "minutes", sample: "실행",
           pick: (p) => p?.workflows.find((x) => x.repo === w.repo && x.workflow === w.workflow),
+        });
+        const queueId = `workflow-queue:${w.repo}/${w.workflow}`;
+        if ((w.queue?.n ?? 0) > 0 && !workflows.has(queueId)) workflows.set(queueId, {
+          id: queueId, label: `${baseLabel} · 대기열`,
+          unit: "queue_minutes", sample: "실행",
+          pick: (p) => p?.workflows.find((x) => x.repo === w.repo && x.workflow === w.workflow)?.queue,
         });
       }
     }
     return [
-      ...measuresFor(view).map((m) => ({ id: m.key, label: m.label, count: m.count, sample: m.sample,
+      ...measuresFor(view).map((m) => ({ id: m.key, label: m.label, unit: m.unit, sample: m.sample,
         pick: (p: CiPeriod | undefined) => p?.measures[m.key] })),
       ...[...workflows.values()].sort((a, b) => a.label.localeCompare(b.label)),
     ];
@@ -70,7 +84,7 @@ export function CiCd({ report, weeks, view }: { report: Report; weeks: Period[];
   return (
     <>
       <p className="shrink-0 text-xs text-text-muted">
-        GitHub Actions 실행 시간(시작 → 종료, 대기열 제외)이에요. 건너뜀·취소된 실행은 빼고, 재실행과 실패는 포함해요.
+        GitHub Actions 실행 시간(시작 → 종료)과 대기열 시간(생성 → 시작, 첫 시도 기준)이에요. 건너뜀·취소된 실행은 빼고, 재실행과 실패는 포함해요.
         CI는 프로덕션에 도달한 주의 티켓별 합계, CD는 마지막 실행이 끝난 주의 릴리스 PR별 합계예요.
         표는 {dateRange(report.period.start, report.period.end)} 값이에요.
         {view !== "all" && " CD와 워크플로별 시간은 도구로 나누지 않은 전체 값이에요."}
@@ -93,7 +107,7 @@ export function CiCd({ report, weeks, view }: { report: Report; weeks: Period[];
               return (
                 <tr key={r.id} className="h-10 border-t border-border">
                   <th scope="row" className="px-2 font-medium sm:px-3">{r.label}</th>
-                  {stats.map((s) => <td key={s.key} className="whitespace-nowrap px-2">{show(value?.[s.key] ?? null, r.count)}</td>)}
+                  {stats.map((s) => <td key={s.key} className="whitespace-nowrap px-2">{show(value?.[s.key] ?? null, r.unit)}</td>)}
                   <td className="whitespace-nowrap px-2 text-text-muted">{r.sample} {integer.format(value?.n ?? 0)}개</td>
                 </tr>
               );
@@ -112,8 +126,8 @@ export function CiCd({ report, weeks, view }: { report: Report; weeks: Period[];
   );
 }
 
-function show(value: number | null, count: boolean) {
-  return count ? display(value, "rounds") + (value === null ? "" : "회") : display(value, "minutes");
+function show(value: number | null, unit: CiUnit) {
+  return unit === "rounds" ? display(value, "rounds") + (value === null ? "" : "회") : display(value, unit);
 }
 
 function CiChart({ row, weeks }: { row: Row; weeks: Period[] }) {
@@ -127,10 +141,10 @@ function CiChart({ row, weeks }: { row: Row; weeks: Period[] }) {
       label: `${dateRange(week.start, week.end)}${isPartial(week) ? " · 관측 중" : ""}`,
       values: [value?.[stat.key] ?? null],
       notes: [`${row.sample} ${integer.format(value?.n ?? 0)}개`],
-      footnote: stats.map((s) => `${s.label} ${show(value?.[s.key] ?? null, row.count)}`).join(" · "),
+      footnote: stats.map((s) => `${s.label} ${show(value?.[s.key] ?? null, row.unit)}`).join(" · "),
     };
   }), [weeks, row, stat]);
-  const series = useMemo(() => [{ label: stat.label, format: (v: number | null) => show(v, row.count) }], [row, stat]);
+  const series = useMemo(() => [{ label: stat.label, format: (v: number | null) => show(v, row.unit) }], [row, stat]);
   const headerAction = (
     <div className="flex shrink-0 flex-wrap gap-1" role="group" aria-label={`${row.label} 통계`}>
       {stats.map((s, i) => (
@@ -142,6 +156,6 @@ function CiChart({ row, weeks }: { row: Row; weeks: Period[] }) {
   if (!weeks.length) return null;
   return <MetricChart title={`${row.label} · ${stat.label}`} headerAction={headerAction}
     start={Date.parse(weeks[0].start)} end={Date.parse(weeks[weeks.length - 1].end)}
-    points={points} series={series} axis={(v) => display(v, row.count ? "rounds" : "minutes", true)}
+    points={points} series={series} axis={(v) => display(v, row.unit, true)}
     periodLabel="주간 값" />;
 }

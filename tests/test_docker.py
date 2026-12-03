@@ -3,6 +3,7 @@ host install steps off, and tp run's tick loop. GitHub is faked. Run: python3 -m
 import contextlib
 import io
 import os
+from pathlib import Path
 import subprocess
 import threading
 import unittest
@@ -12,6 +13,8 @@ from unittest import mock
 import test_lan  # module import: its LanTest must not be collected twice
 
 from ticket_pilot import cli, core, lan as L, server as S, sysjobs as SJ, tick, update
+
+ROOT = Path(__file__).resolve().parent.parent
 
 LOCAL = "127.0.0.1"
 
@@ -295,6 +298,51 @@ class RunLoopTest(unittest.TestCase):
         spawn = mock.Mock()
         tick.run_loop(stop, spawn)
         spawn.assert_not_called()
+
+
+class DockerfileContractTest(unittest.TestCase):
+    def setUp(self):
+        self.dockerfile = (ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
+
+    def test_web_stage_uses_buildplatform_cache_and_named_context_stage(self):
+        self.assertIn("# syntax=docker/dockerfile:1", self.dockerfile)
+        self.assertIn("FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS web", self.dockerfile)
+        self.assertIn("RUN --mount=type=cache,target=/root/.npm \\\n    npm ci --no-audit --no-fund", self.dockerfile)
+        self.assertIn("FROM scratch AS web-dist\nCOPY --from=web /web/dist /", self.dockerfile)
+        self.assertIn("COPY --from=web-dist --chown=node:node . /opt/tp/web/dist", self.dockerfile)
+
+    def test_runtime_layers_separate_deps_from_source_and_preserve_contract(self):
+        apt_pos = self.dockerfile.index("--mount=type=cache,target=/var/cache/apt,sharing=locked")
+        lists_pos = self.dockerfile.index("--mount=type=cache,target=/var/lib/apt/lists,sharing=locked")
+        npm_pos = self.dockerfile.index("@anthropic-ai/claude-code @openai/codex")
+        uid_pos = self.dockerfile.index("ARG TP_UID=1000")
+        copy_pos = self.dockerfile.index("COPY --chown=node:node . /opt/tp")
+        ver_pos = self.dockerfile.index("ARG TP_RELEASE_VERSION")
+        self.assertLess(apt_pos, lists_pos)
+        self.assertLess(lists_pos, npm_pos)
+        self.assertLess(npm_pos, uid_pos)
+        self.assertLess(uid_pos, copy_pos)
+        self.assertLess(copy_pos, ver_pos)
+
+        for required in (
+            "ARG TP_UID=1000",
+            "ARG TP_GID=1000",
+            "ARG TP_HOME=/home/node",
+            "ENV HOME=/home/node",
+            "USER node",
+            "WORKDIR /opt/tp",
+            "EXPOSE 3032",
+            'CMD ["python3", "-P", "-m", "ticket_pilot.cli", "run"]',
+            "/opt/tp/data",
+            "/home/node/tp-work/worktrees",
+            "/home/node/tp-work/repos",
+            ".claude",
+            ".codex",
+            ".agents",
+            ".gemini/config",
+            ".gemini/antigravity-cli",
+        ):
+            self.assertIn(required, self.dockerfile)
 
 
 if __name__ == "__main__":

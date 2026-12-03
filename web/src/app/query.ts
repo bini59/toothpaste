@@ -22,7 +22,9 @@ export const queryKeys = {
   state: () => ["state"] as const,
   projects: () => ["projects"] as const,
   inbox: () => ["inbox"] as const,
+  monitoringAll: () => ["monitoring"] as const,
   monitoring: (path: string) => ["monitoring", path] as const,
+  ticketHistoryAll: () => ["tickets", "history"] as const,
   ticketHistory: (projectId: string, gid: string) => ["tickets", "history", projectId, gid] as const,
   config: () => ["config", "current"] as const,
   configHistoryAll: () => ["config", "history"] as const,
@@ -106,4 +108,28 @@ export function invalidateNotificationQueries(qc: QueryClient) {
     qc.invalidateQueries({ queryKey: queryKeys.projects() }),
     qc.invalidateQueries({ queryKey: queryKeys.inbox() }),
   ]);
+}
+
+export const STREAM_TOPICS = ["state", "projects", "monitoring", "chat"] as const;
+export type StreamTopic = (typeof STREAM_TOPICS)[number];
+
+/** Invalidate React Query caches matching pushed SSE topics, deduplicating shared keys. */
+export function invalidateStreamTopics(qc: QueryClient, topics: readonly string[]) {
+  const keys = new Map<string, readonly unknown[]>();
+  const add = (key: readonly unknown[]) => keys.set(JSON.stringify(key), key);
+  for (const topic of topics) {
+    if (topic === "state") {
+      add(queryKeys.state());
+      add(queryKeys.ticketHistoryAll());
+    } else if (topic === "projects") {
+      add(queryKeys.projects());
+      add(queryKeys.inbox());
+    } else if (topic === "monitoring") {
+      add(queryKeys.monitoringAll());
+    } else if (topic === "chat") {
+      add(queryKeys.inbox());
+      add(queryKeys.projects());
+    }
+  }
+  return Promise.all([...keys.values()].map((queryKey) => qc.invalidateQueries({ queryKey })));
 }

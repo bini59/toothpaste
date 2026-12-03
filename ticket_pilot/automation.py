@@ -15,13 +15,15 @@ AI_STEP_MAX_MIN = 60
 RUN_HISTORY = 40
 
 
-def _due(aid, last, every, at, only, force):
+def _due(aid, last, every, at, only, force, wake=()):
     if only:
         return aid in only
+    if aid in wake:
+        return True
     return force or not last or (at - datetime.fromisoformat(last)).total_seconds() >= every * 60 - 30
 
 
-def advance(snapshot, history, *, only, force, clock, runner, precheck, launch, on_timeout):
+def advance(snapshot, history, *, only, force, clock, runner, precheck, launch, on_timeout, wake=()):
     """Advance each automation in order and return its dashboard snapshot and run history.
 
     The caller supplies the UTC clock and the effects. `precheck(aid)` returns an exit code,
@@ -54,7 +56,7 @@ def advance(snapshot, history, *, only, force, clock, runner, precheck, launch, 
                     row["status"] = status
             summary.pop("handle")
 
-        if not _due(aid, schedule.get("lastRunAt"), every, tick_at, only, force):
+        if not _due(aid, schedule.get("lastRunAt"), every, tick_at, only, force, wake):
             continue
         schedule["lastRunAt"] = clock().isoformat(timespec="seconds")
         schedule["nextRunAt"] = (tick_at + timedelta(minutes=every)).isoformat(timespec="seconds")

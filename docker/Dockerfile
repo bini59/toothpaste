@@ -1,26 +1,35 @@
+# syntax=docker/dockerfile:1
 # ticket-pilot in Docker (TP-164), optional: the default is still the host install (launchd / systemd).
 # Build from the repository root: cd docker && docker compose up -d --build (also loads compose.override.yaml)
 # No secrets in the image: GitHub / Asana tokens go to the data volume from the dashboard, agent logins to the home volume.
 
-# web/dist
-FROM node:24-bookworm-slim AS web
+# web/dist (architecture-independent static assets; release.yml overrides web-dist via --build-context)
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS web
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
+FROM scratch AS web-dist
+COPY --from=web /web/dist /
+
 FROM node:24-bookworm-slim
-RUN apt-get update \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+ && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache \
+ && apt-get update \
  && apt-get install -y --no-install-recommends python3 git ca-certificates curl gnupg openssh-client procps zstd \
  && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
  && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
     > /etc/apt/sources.list.d/github-cli.list \
- && apt-get update && apt-get install -y --no-install-recommends gh \
- && rm -rf /var/lib/apt/lists/* \
- && corepack enable \
- && npm install -g --no-audit --no-fund @anthropic-ai/claude-code @openai/codex \
- && npm cache clean --force
+ && apt-get update && apt-get install -y --no-install-recommends gh
+
+RUN --mount=type=cache,target=/root/.npm \
+    corepack enable \
+ && npm install -g --no-audit --no-fund @anthropic-ai/claude-code @openai/codex
 
 # the image's non-root user is node (uid 1000); the volumes take these folders' owner when they are first created.
 # tp mode docker (TP-165, docker/compose.override.yaml) builds with the host user's uid/gid and home path, so the
@@ -36,7 +45,7 @@ RUN groupmod -o -g "$TP_GID" node && usermod -o -u "$TP_UID" -g "$TP_GID" node \
  && for h in /home/node "$TP_HOME"; do (cd "$h" && mkdir -p .claude .codex .agents .gemini/config .gemini/antigravity-cli); done \
  && chown -R node:node /opt/tp /home/node "$TP_HOME"
 COPY --chown=node:node . /opt/tp
-COPY --from=web --chown=node:node /web/dist /opt/tp/web/dist
+COPY --from=web-dist --chown=node:node . /opt/tp/web/dist
 
 ARG TP_RELEASE_VERSION
 USER node

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
-  charts, chartsFor, comparisonRowsFor, defaultWeekRange, overviewCards, overviewChartsFor, overviewSeriesFor, partialSplit,
-  production, sample, selectSpreadStat, seriesFor, sliceWeeks, spreadLine, spreadSummary, tokenSplit, views, weekDelta,
+  charts, chartsFor, comparisonRowsFor, defaultWeekRange, display, overviewCards, overviewChartsFor, overviewSeriesFor, partialSplit,
+  production, sample, selectSpreadStat, seriesFor, sliceWeeks, spreadLine, spreadSummary, tokenSplit, views, waitMetrics, weekDelta,
 } from "./weeklyData.ts";
 
 assert.deepEqual(views.map((v) => [v.key, v.label]), [
@@ -22,7 +22,8 @@ assert.deepEqual(byTitle(chartsFor("agy"), "PR 생성 → 머지 중앙값").ser
 const compare = chartsFor("compare");
 assert.equal(compare.length, charts.reduce((n, chart) => n + chart.series.length, 0));
 for (const chart of compare) {
-  if (["errors", "conflict_rework", "cd_per_release"].includes(chart.series[0].key)) {
+  if (["errors", "conflict_rework", "cd_per_release", "cd_queue_per_release"].includes(chart.series[0].key)
+      || chart.series[0].key.startsWith("wait_deploy_")) {
     assert.deepEqual(chart.series.map((s) => [s.key, s.label]), [[chart.series[0].key, chart.series[0].label]]);
     assert.match(chart.series[0].label, /\(전체만\)$/);
     assert.match(chart.title, /\(전체만\)$/);
@@ -30,9 +31,9 @@ for (const chart of compare) {
 }
 // CI per ticket follows the ticket's tool; CD per release PR has no tool.
 assert.deepEqual(chartsFor("codex").flatMap((c) => c.series.map((s) => s.key)).filter((k) => /^(ci|cd)_/.test(k)),
-  ["ci_per_ticket_codex", "ci_runs_per_ticket_codex", "cd_per_release"]);
+  ["ci_per_ticket_codex", "ci_queue_per_ticket_codex", "ci_runs_per_ticket_codex", "cd_per_release", "cd_queue_per_release"]);
 assert.deepEqual(chartsFor("agy").flatMap((c) => c.series.map((s) => s.key)).filter((k) => /^(ci|cd)_/.test(k)),
-  ["ci_per_ticket_agy", "ci_runs_per_ticket_agy", "cd_per_release"]);
+  ["ci_per_ticket_agy", "ci_queue_per_ticket_agy", "ci_runs_per_ticket_agy", "cd_per_release", "cd_queue_per_release"]);
 assert.deepEqual(chartsFor("codex").at(-1).series.map((s) => s.key), ["errors", "missing_ws_set_codex", "conflict_rework"]);
 assert.deepEqual(byTitle(compare, "PR 생성 → 머지 중앙값 · milestone").series.map((s) => s.key),
   ["pr_to_merge_milestone_codex", "pr_to_merge_milestone_claude", "pr_to_merge_milestone_agy"]);
@@ -289,4 +290,35 @@ assert.equal(sample(subPeriod, byTitle(codex, "하위 에이전트 요청 횟수
 assert.equal(sample(subPeriod, byTitle(agy, "하위 에이전트 사용 비율").series[0]), "실행 1/1개");
 assert.equal(sample(subPeriod, byTitle(agy, "하위 에이전트 사용 비율").series[1]), "티켓 1개");
 assert.equal(sample(subPeriod, byTitle(chartsFor("claude"), "하위 에이전트 토큰 사용률").series[0]), "실행 4/9개");
+
+// Display formatting for wait seconds and CI/CD queue minutes, plus wait charts and comparison rows.
+assert.equal(display(1.4, "seconds"), "1.4초");
+assert.equal(display(120, "seconds"), "2분");
+assert.equal(display(7200, "seconds"), "2시간");
+assert.equal(display(0, "queue_minutes"), "0초");
+assert.equal(display(0.25, "queue_minutes"), "15초");
+assert.equal(display(2.5, "queue_minutes"), "2.5분");
+assert.equal(display(90, "queue_minutes"), "1.5시간");
+assert.equal(waitMetrics.length, 6);
+for (const m of waitMetrics) {
+  const c = byTitle(chartsFor("all"), m.label);
+  assert.ok(c, `missing wait chart ${m.label}`);
+  assert.equal(c.spread, m.key);
+  assert.deepEqual(c.series.map((s) => s.unit), ["seconds", "seconds", "seconds", "seconds"]);
+  const row = rows.find((r) => r.key === `${m.key}_mean`);
+  assert.ok(row, `missing comparison row for ${m.key}`);
+  assert.equal(row.short, m.short);
+  assert.equal(row.scope, m.totalOnly ? "전체만" : null);
+}
+const waitSpreadPeriod = {
+  ...period,
+  values: {
+    wait_total_mean_claude: { value: 12, n: 2 }, wait_total_p50_claude: { value: 10, n: 2 },
+    wait_total_p75_claude: { value: 120, n: 2 }, wait_total_p99_claude: { value: null, n: 0 },
+  },
+};
+assert.equal(spreadSummary(waitSpreadPeriod, "wait_total", "claude", "seconds"), "평균 12초 · p50 10초 · p75 2분 · p99 —");
+assert.equal(rows.find((r) => r.key === "ci_queue_per_ticket").short, "티켓당 CI 대기열");
+assert.equal(rows.find((r) => r.key === "cd_queue_per_release").scope, "전체만");
+assert.equal(charts.length, 31);
 console.log("weekly data checks ok");

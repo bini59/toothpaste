@@ -355,10 +355,16 @@ def _kill(pids: list[int], port: int) -> None:
                 os.kill(pid, sig)
             except (ProcessLookupError, PermissionError):
                 pass
-        for _ in range(50):
+        deadline = time.monotonic() + 5
+        delay = 0.02
+        while True:
             if not port_open(port) and not listeners(port):
                 return
-            time.sleep(0.1)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.1)
     raise DevError(f"{port} 포트의 프로세스를 끄지 못했어요")
 
 
