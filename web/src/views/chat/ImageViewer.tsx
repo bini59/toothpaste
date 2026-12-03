@@ -17,7 +17,7 @@ import {
   type ViewerPoint,
   type ViewerSize,
   type ViewerZoomMode,
-} from "./imageViewer";
+} from "./imageViewerHelpers";
 
 export interface ImageViewerStageContext {
   image: ViewerImage;

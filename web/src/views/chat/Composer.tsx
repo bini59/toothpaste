@@ -8,7 +8,7 @@ import {
   validateReplaceAttachment,
   type ComposerAttachResult,
 } from "./imageAnnotation";
-import { viewerImagesFromDrafts } from "./imageViewer";
+import { viewerImagesFromDrafts } from "./imageViewerHelpers";
 import type { Upload } from "./types";
 
 export type { ComposerAttachResult };

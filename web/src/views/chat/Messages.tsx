@@ -9,7 +9,7 @@ import { cn } from "../../ui";
 import type { Project } from "../../types";
 import { AnnotatedImageViewer } from "./AnnotatedImageViewer";
 import type { ComposerAttachResult } from "./imageAnnotation";
-import { viewerImagesFromAttachments, type ViewerImage } from "./imageViewer";
+import { viewerImagesFromAttachments, type ViewerImage } from "./imageViewerHelpers";
 import type { ChatAttachment, ChatMessage, ChatThread, Draft } from "./types";
 
 /** Messages are Markdown (GFM; a single newline is a line break, as typed). Raw HTML is not rendered: react-markdown

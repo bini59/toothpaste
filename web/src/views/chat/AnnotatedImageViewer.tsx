@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ArrowUpRight, Check, Hand, Paperclip, Pen, Trash2, Type, Undo2 } from "lucide-react";
 import { Button, cn } from "../../ui";
 import { ImageViewer, type ImageViewerStageContext } from "./ImageViewer";
-import { clampImageIndex, type ViewerImage, type ViewerSize } from "./imageViewer";
+import { clampImageIndex, type ViewerImage, type ViewerSize } from "./imageViewerHelpers";
 import {
   ANNOTATION_PALETTE,
   ANNOTATION_SIZES,

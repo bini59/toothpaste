@@ -1,4 +1,4 @@
-import type { ViewerPoint, ViewerSize } from "./imageViewer";
+import type { ViewerPoint, ViewerSize } from "./imageViewerHelpers";
 
 export type AnnotationTool = "none" | "pen" | "arrow" | "text";
 export type AnnotationColorId = "red" | "blue" | "yellow" | "green" | "black" | "white";

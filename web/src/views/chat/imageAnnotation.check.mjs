@@ -19,7 +19,7 @@ import {
   validateAddAttachments,
   validateReplaceAttachment,
 } from "./imageAnnotation.ts";
-import { viewerImagesFromDrafts } from "./imageViewer.ts";
+import { viewerImagesFromDrafts } from "./imageViewerHelpers.ts";
 
 test("clientToNaturalPoint maps zoomed/panned rect coordinates into clamped natural coordinates", () => {
   const natural = { width: 1200, height: 800 };

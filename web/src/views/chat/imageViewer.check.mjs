@@ -18,7 +18,7 @@ import {
   viewerImagesFromDrafts,
   wheelZoom,
   zoomAroundPoint,
-} from "./imageViewer.ts";
+} from "./imageViewerHelpers.ts";
 
 test("computeFitScale fits large images inside the stage and caps small images at 1:1", () => {
   assert.equal(computeFitScale({ width: 0, height: 600 }, { width: 1000, height: 500 }), 1);
