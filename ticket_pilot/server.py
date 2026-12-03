@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import docker_update as DU
 from . import lan as L
+from . import wake
 from .config import ConfigError
 from .core import DATA, ROOT, docker, set_actor, settings
 from .http_api import Forbidden, routes
@@ -196,7 +197,7 @@ class H(BaseHTTPRequestHandler):
             return self._send(500, {"error": str(e)})
 
 
-def serve(port: int | None = None, block: bool = True) -> ThreadingHTTPServer:
+def serve(port: int | None = None, block: bool = True, *, watch_wake: bool | None = None) -> ThreadingHTTPServer:
     """block False (tp run): serve in a daemon thread and return the server."""
     why = L.docker_problem()
     if why:
@@ -206,7 +207,28 @@ def serve(port: int | None = None, block: bool = True) -> ThreadingHTTPServer:
     srv = ThreadingHTTPServer((host, port), H)
     print(f"ticket-pilot dashboard on http://{host}:{port}" + (" (Docker 모드: 모든 접속에 GitHub 로그인)" if docker() else ""),
           flush=True)
+    if watch_wake is None:
+        watch_wake = (not docker()) and block
+    wake_stop = None
+    if watch_wake:
+        wake_stop = threading.Event()
+        wake.start_watcher(wake_stop)
     if block:
-        srv.serve_forever()
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            srv.serve_forever()
+        finally:
+            if wake_stop is not None:
+                wake_stop.set()
+                wake.nudge()
+    else:
+        if wake_stop is not None:
+            orig_shutdown = srv.shutdown
+
+            def shutdown_with_wake():
+                wake_stop.set()
+                wake.nudge()
+                return orig_shutdown()
+
+            srv.shutdown = shutdown_with_wake
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv

@@ -10,6 +10,7 @@ from . import metrics_usage as MU
 from . import milestone as M
 from . import notifications as N
 from . import runner as R
+from . import wake
 from .core import db, event, feature_base, gh_json, meta_set, now, orca_json, repo_rules, run, settings
 
 
@@ -319,4 +320,9 @@ def ws_set(status: str, comment: str, path: str = ".", *, restage) -> None:
             pass
     restage(con)
     con.commit()
+    targets = ["review"]
+    if any((row := con.execute("SELECT stage FROM tickets WHERE gid=?", (r["ticket_gid"],)).fetchone())
+           and row["stage"] == "conflict" for r in rows):
+        targets.append("dispatch")
+    wake.notify(targets, reason=f"ws-set:{status}", con=con)
     print(f"{status}: {comment}")

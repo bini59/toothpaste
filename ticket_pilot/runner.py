@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from subprocess import TimeoutExpired
 
-from . import agents, antigravity, chat_usage
+from . import agents, antigravity, chat_usage, core, wake
 from .asana_write import rules as asana_rules
 from .core import DATA, ROOT, feature_base, gh_env, project_map, run, settings
 
@@ -298,7 +298,7 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
            agent: dict | None = None, resume: str | None = None, split_stderr: bool = False,
            images: list[str] | None = None, add_dirs: list[str] | None = None, role: str = "work",
            compact: bool = False, chat_turn: tuple[str, int] | None = None, capture_final: bool = False,
-           repo: str | None = None) -> str:
+           repo: str | None = None, wake_targets: tuple[str, ...] | list[str] = ()) -> str:
     """Start the agent (agent = a repo's agent settings, see resolve()) in cwd with the prompt on stdin, detached;
     returns the handle "<pid> <log>". setup (a repo's worktree setup script) runs first in the same wrapper; its
     failure is logged, the agent still runs. resume = a session id of the same tool to continue. split_stderr
@@ -348,12 +348,21 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     if capture_final and a["tool"] == "claude" and not compact:
         invoke = '"$@" < "$TP_PROMPT" > "$TP_FINAL_ANSWER"; code=$?; cat "$TP_FINAL_ANSWER"; echo "$code" > "$TP_EXIT"'
         final_env["TP_FINAL_ANSWER"] = f"{log}.last"
-    script = SETUP_WRAPPER + invoke
+    script = WAKE_PREAMBLE + SETUP_WRAPPER + invoke + WAKE_POST
     # TP_AGENT marks the agent's processes for `tp asana` (asana_write.py); the PAT stays with tp (keychain).
     # gh_env: gh and https git push use tp's GitHub token (TP-112); without one they fail instead of using the owner's login
     parent_env = {k: v for k, v in os.environ.items()
-                  if k not in ("ASANA_PAT", "TP_CHAT_ID", "TP_CHAT_TURN_ID", "TP_REVIEW_LOG")}
-    env = gh_env({**parent_env, **final_env, "TP_PROMPT": str(prompt_file),
+                  if k not in ("ASANA_PAT", "TP_CHAT_ID", "TP_CHAT_TURN_ID", "TP_REVIEW_LOG",
+                               "TP_WAKE_TARGETS", "TP_WAKE_DB", "TP_WAKE_PYTHON", "TP_WAKE_ROOT")}
+    wake_env = {}
+    if wake_targets:
+        wake_env = {
+            "TP_WAKE_TARGETS": " ".join(wake.normalize_targets(wake_targets)),
+            "TP_WAKE_DB": str(Path(parent_env.get("TP_DB") or core.DB_PATH).resolve()),
+            "TP_WAKE_PYTHON": sys.executable,
+            "TP_WAKE_ROOT": str(ROOT),
+        }
+    env = gh_env({**parent_env, **final_env, **wake_env, "TP_PROMPT": str(prompt_file),
                   "TP_EXIT": f"{log}.exit", "TP_SETUP": setup or "", "TP_MARK": uuid.uuid4().hex,
                   "TP_BIN": str(ROOT / "bin" / "tp"),
                   "PATH": agent_path(), "TP_AGENT": tag}, required=False)
@@ -491,6 +500,12 @@ def log_session(log: Path, meta: dict) -> tuple[str | None, str | None]:
 # Runs a repo's worktree setup before the agent in the same log. Both markers carry TP_MARK, a random token per
 # launch that setup never sees (unset before it runs), so setup output cannot end setup early by printing a line
 # like "--- agent". The agent marker starts with a newline because setup output need not end with one.
+WAKE_PREAMBLE = ('tp_wake=$TP_WAKE_TARGETS; tp_wake_db=$TP_WAKE_DB; tp_wake_py=$TP_WAKE_PYTHON; '
+                 'tp_wake_root=$TP_WAKE_ROOT; '
+                 'unset TP_WAKE_TARGETS TP_WAKE_DB TP_WAKE_PYTHON TP_WAKE_ROOT; ')
+WAKE_POST = ('; if [ -n "$tp_wake" ]; then '
+             'PYTHONPATH="$tp_wake_root" TP_DB="$tp_wake_db" "$tp_wake_py" -m ticket_pilot.cli wake '
+             '--reason "agent-exit:$TP_AGENT" $tp_wake >/dev/null 2>&1 || true; fi')
 SETUP_WRAPPER = ('tp_mark=$TP_MARK; unset TP_MARK; if [ -n "$TP_SETUP" ]; then '
                  'echo "--- worktree setup ($tp_mark)"; sh -c "$TP_SETUP" < /dev/null '
                  '|| printf \'\\n--- worktree setup failed (%s), starting the agent anyway\\n\' "$?"; '

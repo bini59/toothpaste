@@ -30,7 +30,7 @@ from . import setup as S
 from . import runner
 from . import track as T
 from . import update as U
-from . import worktree_dev
+from . import wake, worktree_dev
 from .core import DOCKER_OFF, db, docker, event, load_map
 
 
@@ -230,8 +230,20 @@ def main(argv=None):
     sp.add_parser("precheck-cleanup").set_defaults(fn=cmd_precheck_cleanup)
     tk = sp.add_parser("tick", help="run the automations that are due (launchd, every minute)")
     tk.add_argument("--only", nargs="+", choices=[x[0] for x in automation.AUTOMATIONS], help="run just these, due or not")
+    tk.add_argument("--wake", nargs="+", choices=list(wake.TARGETS), help="run woken targets now")
     tk.add_argument("--force", action="store_true", help="run every automation now")
-    tk.set_defaults(fn=lambda a: tick.run_tick(only=a.only or (), force=a.force))
+    tk.add_argument("--maintenance", action="store_true", help=argparse.SUPPRESS)
+    tk.set_defaults(fn=lambda a: tick.run_maintenance() if a.maintenance else tick.run_tick(
+        only=a.only or (), force=a.force, wake_targets=a.wake or (),
+        wake_only=bool(a.wake) and not a.only and not a.force))
+    wk = sp.add_parser("wake", help="signal an immediate automation wake (dispatch, review, diff, cleanup, release)")
+    wk.add_argument("targets", nargs="*", choices=list(wake.TARGETS))
+    wk.add_argument("--reason", default="cli")
+    wk.add_argument("--no-spawn", action="store_true", help="record the signal without spawning a host trigger")
+    wk.add_argument("--drain", action="store_true", help=argparse.SUPPRESS)
+    wk.set_defaults(fn=lambda a: wake.drain() if a.drain else (
+        ap.error("at least one wake target is required") if not a.targets else
+        print(json.dumps(wake.request(a.targets, reason=a.reason, spawn=not a.no_spawn), ensure_ascii=False))))
     ws = sp.add_parser("ws-set", help="agent completion signal from inside its worktree")
     ws.add_argument("--status", required=True, choices=["in-review", "todo"])
     ws.add_argument("--comment", required=True, help='"PR #<n> ready: ..." or "BLOCKED: <question for the owner>"')

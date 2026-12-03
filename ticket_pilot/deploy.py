@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import milestone as M
+from . import wake
 from .core import db, event, gh_json, now, repo_rules, run
 from .briefs import slug
 from .pipeline import restage
@@ -185,6 +186,7 @@ def request_deploy(mode: str, ticket: str | None = None, repo: str | None = None
     event(con, "deploy", f"deploy #{cur.lastrowid} requested: {MODES[mode]} {t['key'] if t else info['repo']}", t and t["gid"])
     restage(con)
     con.commit()
+    wake.notify(("release",), reason="deploy:request", con=con)
     return cur.lastrowid
 
 
