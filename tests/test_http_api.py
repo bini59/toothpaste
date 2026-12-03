@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import urlencode
 
+import _fast_db
 from ticket_pilot import chat, config, core, dispatch, mcp_config, notifications, pipeline, pr_tracking, review, runner, server, ticket_history
 from ticket_pilot.briefs import write_brief
 from ticket_pilot.http_api import operations, stream
@@ -30,6 +31,7 @@ from ticket_pilot.storage import connection
 class DashboardHTTPTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _fast_db.seed_empty_db(self.root / "tp.db")
         self.enterContext(mock.patch.dict(os.environ, TP_MODE="host"))
         self.enterContext(mock.patch.object(core, "DB_PATH", self.root / "tp.db"))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
@@ -57,7 +59,7 @@ class DashboardHTTPTest(unittest.TestCase):
                 super().finish()
 
         self.srv = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Handler))
-        threading.Thread(target=self.srv.serve_forever, args=(0.05,), daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, args=(0.005,), daemon=True).start()
         self.addCleanup(self.srv.shutdown)
 
     def call(self, method, path, body=None, **headers):

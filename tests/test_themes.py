@@ -84,7 +84,7 @@ class ThemesTest(unittest.TestCase):
         self.put("corp.json", {"name": "Corp", "base": "light", "tokens": {"color-primary": "#112233"}})
         self.theme = "corp"
         srv = ThreadingHTTPServer(("127.0.0.1", 0), S.H)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, args=(0.005,), daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         c = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)

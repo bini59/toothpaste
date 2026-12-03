@@ -64,7 +64,11 @@ class H(BaseHTTPRequestHandler):
         ctype = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype in ("application/javascript", "image/svg+xml"):
             ctype += "; charset=utf-8"
-        b = f.read_bytes()
+        try:
+            b = f.read_bytes()
+        except FileNotFoundError:
+            return self._send(503, b"web/dist missing: run `cd web && npm ci && npm run build`",
+                              "text/plain; charset=utf-8")
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         # hashed assets are immutable; index.html must always revalidate
