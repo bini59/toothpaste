@@ -26,7 +26,7 @@ import re
 from .core import db, default_repo, event, feature_base, meta_get, meta_set, now, project_map, repo_rules, run, settings
 from . import notifications as N
 from . import runner as R
-from . import notion_membership, notion_stages, notion_tickets
+from . import notion_membership, notion_stages, notion_tickets, wake
 
 PREFIX = "milestone/"
 # subtask stages that no longer hold the milestone back
@@ -320,6 +320,8 @@ def mark_done(parent_gid: str, cancel: bool = False) -> None:
     event(con, "milestone", f"{name}: 마일스톤 작업 {'완료 취소' if cancel else '완료'} (dashboard)", rows[0]["gid"])
     restage(con)
     con.commit()
+    if not cancel:
+        wake.notify(("release", "review"), reason="milestone:done", con=con)
 
 
 def reset_done(con, log=print) -> int:

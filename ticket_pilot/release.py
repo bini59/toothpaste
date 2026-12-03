@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 from . import checks as K
 from . import milestone as M
 from . import notifications as N
+from . import wake
 from .core import asana, current_actor, db, event, gh_json, meta_get, now, repo_rules, run, settings, train_repos
 from .pipeline import active_deploy, active_release_pr_urls, restage
 from .pr_tracking import VIOLATION, latest_run, mirror_orca, run_pr
@@ -155,6 +156,7 @@ def override_checks(ticket_gid: str, reason: str):
     _override(con, _ticket(con, ticket_gid), reason)
     restage(con)
     con.commit()
+    wake.notify(("review",), reason="release:check-override", con=con)
 
 
 def _override_review(con, t, reason: str):
@@ -222,6 +224,8 @@ def request_approval(ticket_gid: str, cancel: bool = False, override: str | None
     if not cancel and overrode:
         _comment_review_override(con, *overrode, override_review)
     con.commit()
+    if not cancel:
+        wake.notify(("release",), reason="release:approve", con=con)
 
 
 def _mark_conflict(con, pr):

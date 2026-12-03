@@ -33,6 +33,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import wake
 from .core import DATA, ROOT, db, event, now, project_map, run, settings
 
 OK = ("pass", "flaky")
@@ -319,9 +320,13 @@ def tick(log=print, spawn=None) -> dict:
                 spawn(p["url"], p["head_sha"])
                 started.append(p["key"])
                 busy += 1
+        had_fail = bool(con.execute("SELECT 1 FROM reviews WHERE pr_url=? AND head_sha=? AND source='check'",
+                                    (p["url"], p["head_sha"])).fetchone())
         st = settle(con, p, log=log)
         if st == "fail":
-            _escalate_unchanged(con, p, log=log)
+            escalated = _escalate_unchanged(con, p, log=log)
+            if not had_fail and not escalated:
+                wake.notify(("dispatch",), reason="check:fail", con=con)
         out[p["key"]] = st
     log(f"check: started={started} states={out}")
     return {"started": started, "states": out}
@@ -520,7 +525,12 @@ def run_pr(pr_url: str, sha: str | None = None, log=print) -> str:
     log(f"check {p['key']} PR #{p['number']} {sha[:7]}")
     run_checks([p["worktree_path"], p["repo_path"]], sha, cfg, logs, on_done, fetch=fetch)
     p = con.execute(_PR_SQL, (pr_url,)).fetchone()
-    return settle(con, p, log=log) if p["head_sha"] == sha else "stale"
+    state = settle(con, p, log=log) if p["head_sha"] == sha else "stale"
+    if state == "fail":
+        wake.notify(("dispatch",), reason="check:fail", con=con)
+    elif state in ("pass", "error", "override"):
+        wake.notify(("review",), reason=f"check:{state}", con=con)
+    return state
 
 
 def baseline(repo: str, ref: str, log=print) -> list[dict]:
