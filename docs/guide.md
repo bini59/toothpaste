@@ -298,6 +298,8 @@ tp milestone create --project app --title "모바일 로그인" --subtask "화�
 
 `tp milestone list`는 프로젝트 출처(Notion/Asana/GitHub)에 따라 아직 하위 티켓이 없는 빈 마일스톤까지 기존 마일스톤 목록과 키·gid·URL을 조회합니다. 검색어를 주면 제목에 포함된 항목만 걸러요.
 
+동기화된 마일스톤은 `tp show <마일스톤 키>`로 마일스톤 정보와 하위 작업, 레포별 마일스톤 티켓·실행·PR·리뷰를 함께 조회할 수 있어요(Notion에서는 `NT-…`, `notion:…`, UUID, 페이지 URL 모두 가능). 특정 레포의 마일스톤 티켓만 보려면 조회 결과의 `repos[].ticket.key`(Notion은 `<마일스톤 키>-<레포>`)로 `tp show`를 실행하세요.
+
 `tp milestone create`는 부모를 먼저 만들고 각 제목을 하위 티켓으로 연결해요. 부모만 만들려면 `--subtask`를 생략하세요. 나중에 추가하려면 `tp ticket create --project app --title "추가 검증" --milestone <부모 gid>`를 사용하세요(Notion에서는 키 `NT-…`, `notion:…`, UUID, 페이지 URL, 마일스톤 제목을 모두 받습니다). Asana 하위 티켓에는 작업 태그와 담당자 `me`를 적용해요. Notion 하위 티켓에는 담당자와 상태를 가져오기 조건에 맞추고, 태그 열에 가져오기 태그와 작업 태그를 함께 넣습니다. 태그 열을 골라야 하며 두 태그가 다르면 다중 선택 열이 필요해요. 마일스톤 판별 태그는 하위 티켓의 태그와 구분하세요. `--subtask`나 `--milestone`으로 하위 티켓을 요청할 때 이 조건을 충족하지 않으면 페이지를 만들기 전에 `milestone_unsupported`를 반환합니다. 동기화 후 첫 하위 티켓이 투입되면 브랜치가 생겨요.
 
 결과의 `subtasks`에 생성이 확인된 하위 티켓의 키와 링크가 나옵니다. 하위 티켓 생성 후 로컬 저장 등에 문제가 생기면 오류 JSON의 `warnings`에 사유와 `created` 정보가 나와요. `failed` 항목은 사유와 원격 생성 여부를 확인한 뒤 필요한 하위 티켓만 추가하세요. 부모의 생성 직후 오류가 발생하면 `created`에 부모 정보가 나와요. 오류 사유를 확인한 뒤 그 `gid`로 하위 티켓을 추가하세요.

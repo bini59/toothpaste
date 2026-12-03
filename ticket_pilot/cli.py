@@ -128,13 +128,38 @@ def cmd_list(a):
     print(f"({len(rows)})")
 
 
+def _milestone_parent_gid(con, ref: str) -> str | None:
+    if page_id := notion_write.parse_page_id(ref):
+        return f"notion:{page_id}"
+    text = (ref or "").strip()
+    if not text:
+        return None
+    if text[:3].upper() == "AS-" and text[3:].isdigit():
+        return text[3:]
+    if text.isdigit():
+        return text
+    if text.lower().startswith("gh:"):
+        row = con.execute(
+            "SELECT parent_gid FROM tickets WHERE lower(parent_gid)=lower(?) AND (gid LIKE 'ms:%' OR in_milestone=1) LIMIT 1",
+            (text,),
+        ).fetchone()
+        return row["parent_gid"] if row else text
+    return None
+
+
 def cmd_show(a):
     con = db()
-    t = P.find_ticket(con, a.ticket)
-    runs = [dict(r) | {"raw_json": None} for r in con.execute("SELECT * FROM runs WHERE ticket_gid=?", (t["gid"],))]
-    prs = [dict(r) for r in con.execute("SELECT * FROM prs WHERE ticket_gid=?", (t["gid"],))]
-    revs = [dict(r) for r in con.execute("SELECT * FROM reviews WHERE ticket_gid=?", (t["gid"],))]
-    print(json.dumps({"ticket": dict(t), "runs": runs, "prs": prs, "reviews": revs}, ensure_ascii=False, indent=1))
+    ref = a.ticket
+    t = con.execute("SELECT * FROM tickets WHERE gid=? OR lower(key)=lower(?)", (ref, ref)).fetchone()
+    if not t and (page_id := notion_write.parse_page_id(ref)):
+        t = con.execute("SELECT * FROM tickets WHERE gid=?", (f"notion:{page_id}",)).fetchone()
+    if t:
+        print(json.dumps(MS.ticket_detail(con, t), ensure_ascii=False, indent=1))
+        return
+    if (parent_gid := _milestone_parent_gid(con, ref)) and (ms := MS.detail(con, parent_gid)):
+        print(json.dumps(ms, ensure_ascii=False, indent=1))
+        return
+    raise SystemExit(f"ticket not found: {ref}")
 
 
 def _print_changes(ch):
@@ -422,7 +447,7 @@ def main(argv=None):
     ls.add_argument("--stage", nargs="*")
     ls.add_argument("--json", action="store_true")
     ls.set_defaults(fn=cmd_list)
-    sh = sp.add_parser("show")
+    sh = sp.add_parser("show", help="show a ticket or milestone as JSON")
     sh.add_argument("ticket")
     sh.set_defaults(fn=cmd_show)
     up = sp.add_parser("update", help="move this checkout to the latest release tag, rebuild what changed, restart (update.py)")

@@ -1,13 +1,15 @@
 """Milestones (milestone.py): subtasks of an Asana parent tagged the milestone tag (default tp-milestone) go into milestone/<parent gid>,
 and the milestone ticket ms:<parent>:<repo> ships them to staging as one ticket.
 Run: python3 -m unittest discover tests"""
+import contextlib
+import io
 import json
 import sqlite3
 import tempfile
 import unittest
 from unittest import mock
 
-from ticket_pilot import core, deploy, pr_tracking, review
+from ticket_pilot import cli, core, deploy, pr_tracking, review
 from ticket_pilot import milestone as M
 from ticket_pilot import notifications as N
 from ticket_pilot import pipeline as P
@@ -585,6 +587,56 @@ class MilestoneTest(unittest.TestCase):
         for bad in (None, "3", -1, True):
             with self.assertRaises(SystemExit):
                 N.read(bad)
+
+    def _show(self, ref):
+        out = io.StringIO()
+        with mock.patch.object(cli, "db", lambda: self.con), contextlib.redirect_stdout(out):
+            cli.main(["show", ref])
+        return json.loads(out.getvalue())
+
+    def test_show_unassigned_asana_and_github_milestone_parents(self):
+        # Unassigned Asana parent (no row in tickets for 1001): both AS-1001 and 1001 work.
+        ms_1001 = M.ms_gid("1001", API)
+        self.ticket("A", parent="1001", in_ms=1, repo=API)
+        self.ticket(ms_1001, parent="1001", in_ms=0, repo=API)
+        pr_url = self.pr(ms_1001, "OPEN", "staging", verdict="approve")
+        self.con.execute("UPDATE reviews SET ticket_gid=? WHERE pr_url=?", (ms_1001, pr_url))
+        self.con.execute("UPDATE tickets SET url='https://app.asana.com/0/1/1001' WHERE gid=?", (ms_1001,))
+
+        # Non-milestone parent (in_milestone=0, no ms: row) returns None / ticket not found.
+        self.ticket("N1", parent="1002", in_ms=0, repo=API)
+        self.assertIsNone(M.detail(self.con, "1002"))
+        with self.assertRaisesRegex(SystemExit, "ticket not found"):
+            self._show("AS-1002")
+
+        for ref in ("AS-1001", "1001"):
+            shown = self._show(ref)
+            self.assertEqual(shown["milestone"]["gid"], "1001")
+            self.assertEqual(shown["milestone"]["key"], "AS-1001")
+            self.assertEqual(shown["milestone"]["name"], "#13 PR mail")
+            self.assertEqual(shown["milestone"]["url"], "https://app.asana.com/0/1/1001")
+            self.assertEqual(shown["milestone"]["branch"], "milestone/1001")
+            self.assertEqual([s["gid"] for s in shown["subtasks"]], ["A"])
+            self.assertEqual(len(shown["repos"]), 1)
+            self.assertEqual(shown["repos"][0]["repo"], API)
+            self.assertEqual(shown["repos"][0]["ticket"]["gid"], ms_1001)
+            self.assertEqual([p["url"] for p in shown["repos"][0]["prs"]], [pr_url])
+            self.assertEqual([r["verdict"] for r in shown["repos"][0]["reviews"]], ["approve"])
+
+        # Cross-repo GitHub milestone parent (no row in tickets for gh:other/repo#12) with multiple sorted repos.
+        self.con.execute("INSERT INTO repos(name, github) VALUES ('14_Shop', 'o/shop')")
+        gh_parent = "gh:other/repo#12"
+        self.ticket("gh:o/shop#1", parent=gh_parent, in_ms=1, repo="14_Shop")
+        self.ticket("gh:o/api#2", parent=gh_parent, in_ms=1, repo=API)
+        self.ticket(M.ms_gid(gh_parent, API), parent=gh_parent, in_ms=0, repo=API)
+        self.ticket(M.ms_gid(gh_parent, "14_Shop"), parent=gh_parent, in_ms=0, repo="14_Shop")
+
+        shown = self._show("GH:Other/Repo#12")
+        self.assertEqual(shown["milestone"]["gid"], gh_parent)
+        self.assertEqual(shown["milestone"]["key"], gh_parent)
+        self.assertEqual(shown["milestone"]["branch"], M.branch(gh_parent))
+        self.assertEqual({s["gid"] for s in shown["subtasks"]}, {"gh:o/shop#1", "gh:o/api#2"})
+        self.assertEqual([r["repo"] for r in shown["repos"]], ["14_Shop", API])
 
 if __name__ == "__main__":
     unittest.main()

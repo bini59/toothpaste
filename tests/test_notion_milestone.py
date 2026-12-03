@@ -1,4 +1,6 @@
 """Notion milestone settings, dispatch and verified completion against the local HTTP fixture."""
+import contextlib
+import io
 import json
 from unittest import mock
 from urllib.parse import urlencode
@@ -1239,3 +1241,103 @@ class NotionMilestones(NotionDashboard):
         self.assertEqual((normal_row["in_milestone"], normal_row["parent_gid"], normal_row["milestone_error"], normal_row["stage"]),
                          (0, None, None, "queued"))
         self.assertIsNone(self.ticket(ms["gid"]))
+
+    def _show(self, ref):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.main(["show", ref])
+        return json.loads(out.getvalue())
+
+    def test_tp_show_resolves_notion_milestone_and_per_repo_ticket(self):
+        self.cfg["parent_property"] = "parent-rel"
+        self.cfg["tag_option"] = "docs-id"
+        self.fixture.props["부모"] = {"id": "parent-rel", "type": "relation", "relation": {"data_source_id": TEAM_DB}}
+        self.save_project()
+        result = command("milestone", "create", "--project", "example", "--title", "Release", "--subtask", "a", "--subtask", "b")
+        ms_gid = result["gid"]
+        ms_uuid = ms_gid.removeprefix("notion:")
+        ms_hex = ms_uuid.replace("-", "")
+        pipeline.sync()
+
+        # Before dispatch: no ms: ticket or run exists yet, but milestone key/gid/UUID/URL all work.
+        for ref in (
+            result["key"],
+            result["key"].lower(),
+            ms_gid,
+            ms_uuid,
+            result["url"],
+            f"https://www.notion.so/workspace/Release-{ms_hex}",
+        ):
+            with self.subTest(ref=ref):
+                shown = self._show(ref)
+                self.assertEqual(shown["milestone"]["gid"], ms_gid)
+                self.assertEqual(shown["milestone"]["key"], result["key"])
+                self.assertEqual(shown["milestone"]["name"], "Release")
+                self.assertEqual(shown["milestone"]["url"], result["url"])
+                self.assertEqual(shown["milestone"]["branch"], f"milestone/{ms_uuid}")
+                self.assertFalse(shown["milestone"]["ready"])
+                self.assertIsNone(shown["milestone"]["ms_done_at"])
+                self.assertEqual([s["name"] for s in shown["subtasks"]], ["a", "b"])
+                self.assertEqual(shown["repos"], [])
+
+        # Regular Notion ticket lookup by key and URL still returns single-ticket shape.
+        sub_a = pipeline.find_ticket(self.con, result["subtasks"][0]["key"])
+        sub_hex = sub_a["gid"].removeprefix("notion:").replace("-", "")
+        for ref in (sub_a["key"], f"https://www.notion.so/workspace/Sub-{sub_hex}"):
+            shown = self._show(ref)
+            self.assertEqual(shown["ticket"]["gid"], sub_a["gid"])
+            self.assertIn("runs", shown)
+            self.assertNotIn("milestone", shown)
+
+        # After milestone.ensure() creates ms:notion:<uuid>:app and runs/PRs/reviews exist:
+        with mock.patch.object(milestone, "_gh"):
+            base = milestone.ensure(self.con, sub_a, "app")
+        ms_ticket_gid = milestone.ms_gid(ms_gid, "app")
+        ms_ticket_key = f"{result['key']}-app"
+        rid = self.con.execute(
+            "INSERT INTO runs(ticket_gid,repo,worktree_name,branch,state,ws_status,raw_json) VALUES (?,?,?,?,?,?,?)",
+            (ms_ticket_gid, "app", "app-ms", base, "active", "in-review", '{"secret":"raw"}'),
+        ).lastrowid
+        pr_url = "https://github.com/example/app/pull/77"
+        self.con.execute(
+            "INSERT INTO prs(url,run_id,ticket_gid,repo,github,number,state,base,head_sha) VALUES (?,?,?,?,?,?,?,?,?)",
+            (pr_url, rid, ms_ticket_gid, "app", "example/app", 77, "OPEN", "staging", "sha1"),
+        )
+        self.con.execute(
+            "INSERT INTO reviews(pr_url,ticket_gid,head_sha,verdict,summary) VALUES (?,?,?,?,?)",
+            (pr_url, ms_ticket_gid, "sha1", "approve", "looks good"),
+        )
+        # Also test a landed subtask whose relation was later cleared.
+        sub_b = pipeline.find_ticket(self.con, result["subtasks"][1]["key"])
+        sub_b_rid = self.con.execute(
+            "INSERT INTO runs(ticket_gid,repo,state,ws_status) VALUES (?,'app','finished','completed')",
+            (sub_b["gid"],),
+        ).lastrowid
+        self.con.execute(
+            "INSERT INTO prs(url,run_id,ticket_gid,repo,github,number,state,base,merged_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            ("https://github.com/example/app/pull/78", sub_b_rid, sub_b["gid"], "app", "example/app", 78, "MERGED", base, "2026-12-01"),
+        )
+        self.con.execute("UPDATE tickets SET parent_gid=NULL,in_milestone=0,assigned=0 WHERE gid=?", (sub_b["gid"],))
+        self.con.commit()
+
+        shown = self._show(result["key"])
+        self.assertEqual(len(shown["repos"]), 1)
+        repo_entry = shown["repos"][0]
+        self.assertEqual(repo_entry["repo"], "app")
+        self.assertEqual(repo_entry["ticket"]["gid"], ms_ticket_gid)
+        self.assertEqual(repo_entry["ticket"]["key"], ms_ticket_key)
+        self.assertEqual(len(repo_entry["runs"]), 1)
+        self.assertIsNone(repo_entry["runs"][0]["raw_json"])
+        self.assertEqual([p["number"] for p in repo_entry["prs"]], [77])
+        self.assertEqual([r["verdict"] for r in repo_entry["reviews"]], ["approve"])
+        self.assertEqual({s["gid"] for s in shown["subtasks"]}, {sub_a["gid"], sub_b["gid"]})
+
+        # Direct lookup of -<repo> milestone ticket returns single-ticket shape.
+        repo_shown = self._show(ms_ticket_key)
+        self.assertEqual(repo_shown["ticket"]["gid"], ms_ticket_gid)
+        self.assertIsNone(repo_shown["runs"][0]["raw_json"])
+        self.assertNotIn("milestone", repo_shown)
+
+        # Unknown Notion key still fails with ticket not found.
+        with self.assertRaisesRegex(SystemExit, "ticket not found"):
+            self._show("NT-00000000000000000000000000000999")
