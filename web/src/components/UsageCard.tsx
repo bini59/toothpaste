@@ -21,10 +21,11 @@ const windowName = (minutes: number | null) => {
 const isExcludedAgyGroup = (name: string) => /claude|gpt/i.test(name);
 const agyLabel = (name: string) => {
   if (/\b(?:five\s*hour|5\s*h(?:our)?s?)\b/i.test(name)) return "5시간";
-  if (/\b(?:week(?:ly)?|7\s*d(?:ay)?s?)\b/i.test(name)) return "주간";
+  if (/\b(?:week(?:ly)?|7\s*d(?:ay)?s?)\b/i.test(name)) return "7일";
   if (/\b(?:daily|24\s*h(?:our)?s?|1\s*d(?:ay)?)\b/i.test(name)) return "1일";
   return name;
 };
+const agyOrder = (label: string) => (label === "5시간" ? 0 : label === "7일" ? 1 : 2);
 const REASON: Record<string, string> = {
   no_token: "Claude Code 토큰 없음",
   token_expired: "Claude Code 토큰 만료",
@@ -117,6 +118,7 @@ export function UsageCard({ usage: { claude, codex, agy }, collapsed }: { usage:
       remaining: w.remaining,
       resetAt: iso(w.reset_at),
     })))
+    .sort((a, b) => agyOrder(a.label) - agyOrder(b.label))
     .slice(0, 2);
   const am: Meter[] = agyEntries.length
     ? agyEntries.map(({ id, label, used, resetAt }) => ({ id, label, used, resetAt }))

@@ -88,6 +88,7 @@ export function Sidebar({ serviceName, version, logo, items, pinnedItems, collap
             {flat.map((it) => <li key={it.label}><NavLink item={it} rail /></li>)}
           </ul>
         </nav>
+        {footer}
         {pinnedItems?.length ? (
           <nav aria-label="보조 메뉴" className="shrink-0 border-t border-border px-2 py-2">
             <ul className="flex flex-col gap-1">
@@ -95,7 +96,6 @@ export function Sidebar({ serviceName, version, logo, items, pinnedItems, collap
             </ul>
           </nav>
         ) : null}
-        {footer}
       </aside>
     </>
   );
