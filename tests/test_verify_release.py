@@ -433,19 +433,21 @@ class ReleaseWorkflowTest(unittest.TestCase):
         ):
             self.assertIn(required, self.workflow)
 
-    def test_uses_native_multiarch_runners_gha_cache_and_single_web_build(self):
+    def test_uses_native_multiarch_runners_registry_cache_and_single_web_build(self):
         self.assertNotIn("setup-qemu-action", self.workflow)
         self.assertNotIn("linux/amd64,linux/arm64", self.workflow)
+        self.assertNotIn("type=gha", self.workflow)
         self.assertEqual(len(re.findall(r"\bnpm run build\b", self.workflow)), 1)
         for required in (
+            "packages: write",
             "arch: amd64",
             "platform: linux/amd64",
             "runner: ubuntu-latest",
             "arch: arm64",
             "platform: linux/arm64",
             "runner: ubuntu-24.04-arm",
-            "cache-from: type=gha,scope=release-${{ matrix.arch }}",
-            "cache-to: type=gha,mode=max,scope=release-${{ matrix.arch }}",
+            "cache-from: type=registry,ref=ghcr.io/bini59/toothpaste:buildcache-${{ matrix.arch }}",
+            "cache-to: type=registry,ref=ghcr.io/bini59/toothpaste:buildcache-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true",
             "build-contexts: web-dist=./web/dist",
             "outputs: type=image,name=ghcr.io/bini59/toothpaste,push-by-digest=true,name-canonical=true,push=true",
             "docker buildx imagetools create",
@@ -474,11 +476,13 @@ class TestWorkflowTest(unittest.TestCase):
             self.assertIn(required, self.workflow)
 
     def test_uses_buildx_gha_cache_image_reuse_and_short_polling(self):
+        self.assertNotIn("release-amd64", self.workflow)
+        self.assertEqual(self.workflow.count("type=registry,ref=ghcr.io/bini59/toothpaste:buildcache-amd64"), 2)
         for required in (
             "docker/setup-buildx-action@v3",
             "docker/build-push-action@v6",
             "type=gha,scope=ci-docker",
-            "type=gha,scope=release-amd64",
+            "type=registry,ref=ghcr.io/bini59/toothpaste:buildcache-amd64",
             "cache-to: type=gha,mode=max,scope=ci-docker",
             "type=gha,scope=ci-docker-mode",
             "cache-to: type=gha,mode=max,scope=ci-docker-mode",

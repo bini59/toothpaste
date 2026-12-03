@@ -77,7 +77,7 @@ jobs:
           load: true
           cache-from: |
             type=gha,scope=ci-docker
-            type=gha,scope=release-amd64
+            type=registry,ref=ghcr.io/bini59/toothpaste:buildcache-amd64
           cache-to: type=gha,mode=max,scope=ci-docker
       - name: no TP_ADMINS, no TP_ORG -> does not start
         run: |
@@ -132,7 +132,7 @@ jobs:
           cache-from: |
             type=gha,scope=ci-docker-mode
             type=gha,scope=ci-docker
-            type=gha,scope=release-amd64
+            type=registry,ref=ghcr.io/bini59/toothpaste:buildcache-amd64
           cache-to: type=gha,mode=max,scope=ci-docker-mode
       - name: prepare web-dist context from warmed image
         run: |
