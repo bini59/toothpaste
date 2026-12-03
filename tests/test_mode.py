@@ -683,6 +683,28 @@ class PiecesTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     S._mode_argv(*bad)
 
+    def test_wait_polls_with_short_interval_and_times_out(self):
+        import urllib.error
+
+        self.assertLessEqual(M.WAIT_POLL_S, 0.2)
+        sleeps = []
+        clock = iter([0.0, 0.2, 0.4])
+        unauth = urllib.error.HTTPError("http://127.0.0.1:3032/api/state", 401, "Unauthorized", {}, None)
+        with mock.patch.object(M.time, "monotonic", side_effect=lambda: next(clock)), \
+             mock.patch.object(M.time, "sleep", side_effect=sleeps.append), \
+             mock.patch.object(M.urllib.request, "urlopen", side_effect=[OSError("refused"), unauth]):
+            M._wait(3032, 401, secs=1)
+        self.assertEqual(sleeps, [M.WAIT_POLL_S])
+
+        sleeps.clear()
+        clock = iter([0.0, 0.2, 0.5])
+        with mock.patch.object(M.time, "monotonic", side_effect=lambda: next(clock)), \
+             mock.patch.object(M.time, "sleep", side_effect=sleeps.append), \
+             mock.patch.object(M.urllib.request, "urlopen", side_effect=OSError("refused")):
+            with self.assertRaisesRegex(RuntimeError, "401로 답하지 않았어요"):
+                M._wait(3032, 401, secs=0.5)
+        self.assertEqual(sleeps, [M.WAIT_POLL_S])
+
 
 if __name__ == "__main__":
     unittest.main()
