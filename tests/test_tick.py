@@ -1,11 +1,14 @@
 """Tick policy, CLI exit codes, in-process prechecks, lock separation, and persisted automation state."""
 import contextlib
+import errno
 import fcntl
 import io
 import json
 import os
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -308,6 +311,56 @@ class CliTest(unittest.TestCase):
                 cli.main(["tick", "--force"])
             self.assertEqual(out.getvalue(), "tick: another tick is running\n")
             db.assert_not_called()
+
+    def test_wait_maintenance_waits_for_release_and_times_out(self):
+        self.assertTrue(tick.wait_maintenance(timeout=0.1, poll=0.01))
+
+        lock_path = self.data / "maintenance.lock"
+        lock_file = lock_path.open("w")
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        release = threading.Timer(0.08, lock_file.close)
+        release.start()
+        try:
+            self.assertTrue(tick.wait_maintenance(timeout=2.0, poll=0.02))
+        finally:
+            release.cancel()
+            lock_file.close()
+
+        with lock_path.open("w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse(tick.wait_maintenance(timeout=0.08, poll=0.02))
+
+        sleeps = []
+        clock = iter([0.0, 0.0, 0.5, 0.75])
+        with mock.patch.object(tick, "maintenance_running", side_effect=[True, True, True, False]), \
+                mock.patch.object(tick.time, "monotonic", side_effect=lambda: next(clock)), \
+                mock.patch.object(tick.time, "sleep", side_effect=sleeps.append):
+            self.assertTrue(tick.wait_maintenance(timeout=0.75, poll=0.5))
+        self.assertEqual(sleeps, [0.5, 0.25])
+
+    def test_maintenance_skips_when_docker_switching(self):
+        status = self.data / "state" / "status.json"
+        status.parent.mkdir()
+        status.write_text(json.dumps({"state": "switching", "heartbeat": time.time()}))
+        with mock.patch.dict(os.environ, {"TP_MODE": "docker", "TP_DOCKER_UPDATE_DIR": str(self.data)}), \
+                mock.patch.object(tick, "db") as db, \
+                mock.patch.object(tick.subprocess, "Popen") as popen:
+            self.assertIsNone(tick.start_maintenance())
+            popen.assert_not_called()
+            self.assertFalse((self.data / "maintenance.lock").exists())
+
+            cli.main(["tick", "--maintenance"])
+            db.assert_not_called()
+            self.assertFalse((self.data / "maintenance.lock").exists())
+
+            rfd, wfd = os.pipe()
+            os.close(wfd)
+            with mock.patch.dict(os.environ, {"TP_MAINT_LOCK_FD": str(rfd)}):
+                tick.run_maintenance()
+            db.assert_not_called()
+            with self.assertRaises(OSError) as err:
+                os.fstat(rfd)
+            self.assertEqual(err.exception.errno, errno.EBADF)
 
     def test_run_tick_drains_newly_arrived_wakes_within_same_tick(self):
         self.db()

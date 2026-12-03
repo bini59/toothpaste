@@ -2,13 +2,17 @@
 "volume": its tp.db and secrets); launchd / systemd, the 401 wait and the tick lock are mocks; the host secrets use the
 file store. Run: python3 -m unittest discover tests"""
 import contextlib
+import fcntl
 import io
 import json
 import os
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -601,6 +605,44 @@ class ModeTest(unittest.TestCase):
         self.run_mode("host", apply=True)
         self.install.assert_not_called()
 
+    def test_to_docker_waits_for_transient_maintenance_and_times_out(self):
+        lock_path = self.db.parent / "maintenance.lock"
+        with mock.patch.object(M.migrate.tick, "DATA", self.db.parent):
+            with mock.patch.object(M, "MAINTENANCE_WAIT_S", 0.08), mock.patch.object(M, "MAINTENANCE_POLL_S", 0.02):
+                with lock_path.open("w") as held:
+                    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    with self.assertRaises(SystemExit) as e:
+                        self.run_mode("docker", apply=True)
+                self.assertIn("실행 중: 백그라운드 유지보수", str(e.exception))
+
+            with mock.patch.object(M, "MAINTENANCE_WAIT_S", 2.0), mock.patch.object(M, "MAINTENANCE_POLL_S", 0.02):
+                lock = lock_path.open("w")
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                release = threading.Timer(0.1, lock.close)
+                release.start()
+                try:
+                    self.to_docker()
+                finally:
+                    release.cancel()
+                    lock.close()
+                self.assertEqual(M.current(), "docker")
+
+    def test_container_busy_passes_wait_args_and_handles_timeout(self):
+        self.to_docker()
+        self.docker.running = True
+        self.docker.busy = []
+        self.docker.calls.clear()
+        self.assertEqual(M._container_busy(), [])
+        self.assertEqual(
+            self.docker.calls[-1][0],
+            ["docker", "compose", "exec", "-T", "tp", "python3", "-P", "-c", M.BUSY_PY,
+             str(M.MAINTENANCE_WAIT_S), str(M.MAINTENANCE_POLL_S)],
+        )
+        self.docker.busy = ["백그라운드 유지보수"]
+        with self.assertRaises(SystemExit) as e:
+            self.run_mode("host", apply=True)
+        self.assertIn("실행 중 (컨테이너): 백그라운드 유지보수", str(e.exception))
+
 
 class CheckTest(unittest.TestCase):
     def check(self, which="/usr/bin/docker", info=0, compose="2.29.1", free=100, arch="x86_64", mac=False, shared=None,
@@ -705,6 +747,67 @@ class PiecesTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "401로 답하지 않았어요"):
                 M._wait(3032, 401, secs=0.5)
         self.assertEqual(sleeps, [M.WAIT_POLL_S])
+
+
+class BusyPyTest(unittest.TestCase):
+    def _run_busy_py(self, data: Path, wait_s: float, poll_s: float) -> subprocess.CompletedProcess[str]:
+        wrapper = (
+            "import pathlib, sys\n"
+            "from ticket_pilot import core, tick\n"
+            "data = pathlib.Path(sys.argv[1])\n"
+            "core.DATA = data\n"
+            "core.DB_PATH = data / 'tp.db'\n"
+            "tick.DATA = data\n"
+            "sys.argv = ['busy', *sys.argv[2:]]\n"
+            + M.BUSY_PY
+        )
+        env = {**os.environ, "TP_MODE": "", "PYTHONPATH": os.pathsep.join([str(core.ROOT), os.environ.get("PYTHONPATH", "")]).strip(os.pathsep)}
+        return subprocess.run(
+            [sys.executable, "-c", wrapper, str(data), str(wait_s), str(poll_s)],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+
+    def test_busy_py_waits_for_transient_maintenance_and_times_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            _fast_db.seed_empty_db(data / "tp.db")
+            lock = (data / "maintenance.lock").open("w")
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            release = threading.Timer(0.15, lock.close)
+            release.start()
+            try:
+                proc = self._run_busy_py(data, 2.0, 0.03)
+            finally:
+                release.cancel()
+                lock.close()
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "")
+
+            with (data / "maintenance.lock").open("w") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                proc = self._run_busy_py(data, 0.12, 0.03)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip().splitlines(), ["백그라운드 유지보수"])
+
+    def test_busy_py_returns_immediately_when_other_work_is_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            db_path = _fast_db.seed_empty_db(data / "tp.db")
+            from datetime import datetime, timezone
+            with sqlite3.connect(db_path) as con:
+                con.execute(
+                    "INSERT INTO checks(pr_url,head_sha,name,status,created_at) VALUES('u','s','lint','running',?)",
+                    (datetime.now(timezone.utc).isoformat(timespec="seconds"),),
+                )
+                con.commit()
+            with (data / "maintenance.lock").open("w") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                started = time.monotonic()
+                proc = self._run_busy_py(data, 10.0, 0.05)
+                elapsed = time.monotonic() - started
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertLess(elapsed, 2.0)
+            self.assertEqual(proc.stdout.strip().splitlines(), ["백그라운드 유지보수", "tp check (PR 1개)"])
 
 
 if __name__ == "__main__":
