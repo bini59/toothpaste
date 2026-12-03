@@ -11,6 +11,16 @@ on:
         required: false
         default: ""
 permissions: {}
+concurrency:
+  group: >-
+    ${{ (github.repository == 'bini59/toothpaste' && (
+          (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+          (github.event_name == 'pull_request' &&
+           github.event.pull_request.merged == true &&
+           github.event.pull_request.head.ref == 'staging' &&
+           github.event.pull_request.head.repo.full_name == github.repository)
+        )) && 'release' || format('release-noop-{0}', github.run_id) }}
+  cancel-in-progress: false
 jobs:
   verify:
     if: >-
@@ -47,67 +57,174 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -m ticket_pilot.release_checks
 
-  release:
+  prepare:
     needs: verify
     if: needs.verify.outputs.sha != ''
-    concurrency:
-      group: release
-      cancel-in-progress: false
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 15
     permissions:
-      contents: write
-      packages: write
-      pull-requests: read  # the merged PR's labels
+      contents: read
+      pull-requests: read  # release-tag reads the merged PR's labels
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     env:
       SHA: ${{ needs.verify.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SHA }}
-          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: build web/dist (attached as web-dist.tar.gz)
-        working-directory: web
-        run: npm ci --no-audit --no-fund && npm run build
       - name: resolve release version
-        id: image
+        id: version
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
         run: |
           tag=$(bin/tp release-tag --sha "$SHA" --repo "$GITHUB_REPOSITORY" --print-version ${VERSION:+--version "$VERSION"})
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-qemu-action@v3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: build web/dist (reused by images and web-dist.tar.gz)
+        working-directory: web
+        run: npm ci --no-audit --no-fund && npm run build
+      - name: upload web/dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 1
+          if-no-files-found: error
+
+  build-image:
+    needs: [verify, prepare]
+    if: needs.verify.outputs.sha != '' && needs.prepare.outputs.tag != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      SHA: ${{ needs.verify.outputs.sha }}
+      VERSION: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - name: download web/dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - name: verify web/dist artifact
+        run: test -f web/dist/index.html
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: publish release image
+      - name: build and push ${{ matrix.platform }} image by digest
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: docker/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ghcr.io/bini59/toothpaste:${{ steps.image.outputs.tag }}
-          build-args: TP_RELEASE_VERSION=${{ steps.image.outputs.tag }}
+          platforms: ${{ matrix.platform }}
+          build-contexts: web-dist=./web/dist
+          build-args: TP_RELEASE_VERSION=${{ env.VERSION }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ env.SHA }}
-            org.opencontainers.image.version=${{ steps.image.outputs.tag }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+          outputs: type=image,name=ghcr.io/bini59/toothpaste,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=release-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.arch }}
+      - name: export image digest
+        env:
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected image digest for $ARCH: '$DIGEST'"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/digests"
+          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digests/$ARCH"
+      - name: upload image digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.arch }}
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    needs: [verify, prepare, build-image]
+    if: needs.verify.outputs.sha != '' && needs.prepare.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+      pull-requests: read  # release-tag reads the merged PR's labels
+    env:
+      SHA: ${{ needs.verify.outputs.sha }}
+      VERSION: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - name: download web/dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - name: download image digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: digests-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: publish multi-arch release manifest
+        shell: bash
+        run: |
+          amd64=$(tr -d '\r\n' < "$RUNNER_TEMP/digests/amd64")
+          arm64=$(tr -d '\r\n' < "$RUNNER_TEMP/digests/arm64")
+          for digest in "$amd64" "$arm64"; do
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid image digest: '$digest'"
+              exit 1
+            fi
+          done
+          docker buildx imagetools create \
+            -t "ghcr.io/bini59/toothpaste:${VERSION}" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --annotation "index:org.opencontainers.image.revision=${SHA}" \
+            --annotation "index:org.opencontainers.image.version=${VERSION}" \
+            "ghcr.io/bini59/toothpaste@${amd64}" \
+            "ghcr.io/bini59/toothpaste@${arm64}"
+          docker buildx imagetools inspect "ghcr.io/bini59/toothpaste:${VERSION}"
       - name: tag and release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.image.outputs.tag }}
         run: bin/tp release-tag --sha "$SHA" --repo "$GITHUB_REPOSITORY" --version "$VERSION"
