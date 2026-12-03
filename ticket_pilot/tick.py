@@ -19,6 +19,15 @@ from . import automation, chat, core, metrics_ci, metrics_usage, notion_stages, 
 from .core import DATA, ROOT, db, docker, event, meta_get, meta_set
 
 MAX_DRAIN_PASSES = 3
+MAINTENANCE_WAIT_S = 15.0
+MAINTENANCE_POLL_S = 0.2
+
+
+def _docker_switching() -> bool:
+    if not docker():
+        return False
+    from .docker_update import maintenance
+    return maintenance()
 
 
 def _cli_command(*args):
@@ -194,10 +203,8 @@ def run_tick(*, only=(), force=False, wake_targets=(), wake_only=False, wake_con
                 )
             print("tick: another tick is running")
             return
-        if docker():
-            from .docker_update import maintenance
-            if maintenance():
-                return
+        if _docker_switching():
+            return
 
         con = db()
         pending = wake.consume(con=con) if not only else None
@@ -241,11 +248,24 @@ def maintenance_running() -> bool:
         return False
 
 
+def wait_maintenance(timeout: float = MAINTENANCE_WAIT_S, poll: float = MAINTENANCE_POLL_S) -> bool:
+    """Wait up to `timeout` seconds for detached background maintenance (`DATA/maintenance.lock`) to finish.
+    Returns True when maintenance is not running, False if it is still running after `timeout`."""
+    if not maintenance_running():
+        return True
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return not maintenance_running()
+        time.sleep(min(poll, remaining))
+        if not maintenance_running():
+            return True
+
+
 def _execute_maintenance() -> None:
-    if docker():
-        from .docker_update import maintenance
-        if maintenance():
-            return
+    if _docker_switching():
+        return
     con = db()
     try:
         chat.compact_idle(con)
@@ -267,6 +287,8 @@ def run_maintenance() -> None:
             except OSError:
                 pass
         return
+    if _docker_switching():
+        return
     with _maintenance_lock("a") as lock:
         if lock is None:
             return
@@ -275,9 +297,11 @@ def run_maintenance() -> None:
 
 def start_maintenance():
     """Start detached background maintenance outside tick.lock if not already running."""
+    if _docker_switching():
+        return None
     DATA.mkdir(parents=True, exist_ok=True)
     with _maintenance_lock("a") as lock:
-        if lock is None:
+        if lock is None or _docker_switching():
             return None
         env = {**_cli_env(), "TP_DB": str(core.DB_PATH.resolve()), "TP_MAINT_LOCK_FD": str(lock.fileno())}
         with (DATA / "maintenance.log").open("a") as log:
