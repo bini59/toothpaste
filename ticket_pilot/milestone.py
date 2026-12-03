@@ -253,6 +253,99 @@ def unfinished(con, parent_gid: str) -> list:
     return [s for s in subtasks(con, parent_gid) if s["stage"] not in FINISHED and not s["completed"]]
 
 
+def ticket_detail(con, t) -> dict:
+    """Return a single ticket row along with its runs, PRs, and reviews."""
+    runs = [dict(r) | {"raw_json": None} for r in con.execute("SELECT * FROM runs WHERE ticket_gid=?", (t["gid"],))]
+    prs = [dict(r) for r in con.execute("SELECT * FROM prs WHERE ticket_gid=?", (t["gid"],))]
+    revs = [dict(r) for r in con.execute("SELECT * FROM reviews WHERE ticket_gid=?", (t["gid"],))]
+    return {"ticket": dict(t), "runs": runs, "prs": prs, "reviews": revs}
+
+
+def detail(con, parent_gid: str) -> dict | None:
+    """Return milestone metadata, subtasks, and per-repo milestone tickets/runs for a parent gid."""
+    if not parent_gid:
+        return None
+    ms_rows = con.execute(
+        "SELECT * FROM tickets WHERE gid LIKE 'ms:%' AND parent_gid=? ORDER BY repo_override, gid",
+        (parent_gid,),
+    ).fetchall()
+    if parent_gid.startswith(("notion:", "gh:")):
+        subtask_rows = con.execute(
+            f"""SELECT t.* FROM tickets t LEFT JOIN ({LANDED_PRS}) landed ON landed.ticket_gid=t.gid
+                WHERE t.gid LIKE :source AND (
+                    (landed.base IS NULL AND t.parent_gid=:parent AND t.in_milestone=1) OR
+                    (landed.base=:base AND EXISTS (SELECT 1 FROM tickets ms WHERE ms.gid LIKE 'ms:%'
+                       AND ms.parent_gid=:parent AND ms.repo_override=landed.repo)))
+                  AND (t.assigned=1 OR t.completed=1 OR EXISTS (
+                       SELECT 1 FROM runs r WHERE r.ticket_gid=t.gid AND r.state!='abandoned'))
+                ORDER BY t.first_seen, t.gid""",
+            {"source": parent_gid.partition(":")[0] + ":%", "parent": parent_gid, "base": branch(parent_gid)},
+        ).fetchall()
+    else:
+        subtask_rows = con.execute(
+            """SELECT * FROM tickets WHERE parent_gid=? AND in_milestone=1 AND gid NOT LIKE 'ms:%'
+               AND (assigned=1 OR completed=1 OR EXISTS (
+                    SELECT 1 FROM runs r WHERE r.ticket_gid=tickets.gid AND r.state!='abandoned'))
+               ORDER BY first_seen, gid""",
+            (parent_gid,),
+        ).fetchall()
+    if not ms_rows and not subtask_rows:
+        return None
+    if parent_gid.startswith("notion:"):
+        key = notion_tickets.ticket_key(parent_gid.removeprefix("notion:"))
+    elif parent_gid.startswith("gh:"):
+        key = parent_gid
+    else:
+        key = f"AS-{parent_gid}"
+    name = next((r["parent_name"] for r in (*subtask_rows, *ms_rows) if r["parent_gid"] == parent_gid and r["parent_name"]), None) or key
+    url = (next((r["parent_url"] for r in subtask_rows if r["parent_gid"] == parent_gid and r["parent_url"]), None)
+           or next((r["url"] for r in ms_rows if r["url"]), None))
+    project_gid = next((r["project_gid"] for r in (*ms_rows, *subtask_rows) if r["project_gid"]), None)
+    project_name = next((r["project_name"] for r in (*ms_rows, *subtask_rows) if r["project_name"]), None)
+    ms_done_at = next((r["ms_done_at"] for r in ms_rows if not r["completed"] and r["ms_done_at"]), None)
+    subtask_items = []
+    for s in subtask_rows:
+        run_row = con.execute(
+            "SELECT repo FROM runs WHERE ticket_gid=? AND state!='abandoned' ORDER BY id DESC LIMIT 1",
+            (s["gid"],),
+        ).fetchone()
+        repo = (run_row["repo"] if run_row else None) or s["repo_override"]
+        subtask_items.append({
+            "gid": s["gid"],
+            "key": s["key"],
+            "name": s["name"],
+            "url": s["url"],
+            "stage": s["stage"],
+            "repo": repo,
+            "completed": s["completed"],
+            "assigned": s["assigned"],
+            "skip": s["skip"],
+            "has_tag": s["has_tag"],
+            "open_deps": s["open_deps"],
+            "due_on": s["due_on"],
+            "milestone_error": s["milestone_error"],
+        })
+    repos = [
+        {"repo": m["repo_override"] or parse(m["gid"])[1], **ticket_detail(con, m)}
+        for m in ms_rows
+    ]
+    return {
+        "milestone": {
+            "gid": parent_gid,
+            "key": key,
+            "name": name,
+            "url": url,
+            "project_gid": project_gid,
+            "project_name": project_name,
+            "branch": branch(parent_gid),
+            "ready": ready(con, parent_gid),
+            "ms_done_at": ms_done_at,
+        },
+        "subtasks": subtask_items,
+        "repos": repos,
+    }
+
+
 def last_pr(con, gid: str):
     return con.execute("SELECT * FROM prs WHERE ticket_gid=? ORDER BY number DESC LIMIT 1", (gid,)).fetchone()
 
