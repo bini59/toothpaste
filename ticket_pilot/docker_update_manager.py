@@ -22,9 +22,22 @@ POLL_SECONDS = 3
 PROBE_SECONDS = 75
 PROBE_INTERVAL = 0.5
 REQUEST_MAX_AGE = 120
+MAINTENANCE_WAIT_S = 15.0
+MAINTENANCE_POLL_S = 0.2
 PREFLIGHT = """
-import fcntl
+import fcntl, sys, time
 from ticket_pilot import core, migrate
+
+wait_s = float(sys.argv[1]) if len(sys.argv) > 1 else 15.0
+poll_s = float(sys.argv[2]) if len(sys.argv) > 2 else 0.2
+
+def _check_busy():
+    con = core.db()
+    try:
+        return migrate.busy(con)
+    finally:
+        core.close_db(con)
+
 with (core.DATA / 'tick.lock').open('a') as lock:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -35,11 +48,21 @@ with (core.DATA / 'tick.lock').open('a') as lock:
             fcntl.flock(writes, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit('대시보드 요청을 처리 중이에요. 잠시 뒤 다시 시도하세요')
-        con = core.db()
-        try:
-            busy = migrate.busy(con)
-        finally:
-            con.close()
+        busy = _check_busy()
+        if busy == ['백그라운드 유지보수'] and wait_s > 0:
+            from ticket_pilot import tick
+            deadline = time.monotonic() + wait_s
+            while busy == ['백그라운드 유지보수']:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if not tick.maintenance_running():
+                        busy = _check_busy()
+                    break
+                if not tick.maintenance_running():
+                    busy = _check_busy()
+                    if busy != ['백그라운드 유지보수']:
+                        break
+                time.sleep(min(poll_s, remaining))
         if busy:
             raise SystemExit('실행 중인 작업이 있어요: ' + ', '.join(busy))
 """
@@ -158,8 +181,14 @@ class Manager:
             raise RuntimeError("업데이트할 tp 컨테이너를 하나 찾을 수 있어야 해요")
         return containers[0]
 
-    def exec(self, container, *args):
-        return _run(self.docker, "exec", container, *args, timeout=12)
+    def exec(self, container, *args, timeout=12):
+        return _run(self.docker, "exec", container, *args, timeout=timeout)
+
+    def preflight(self, container):
+        wait_s = max(0.0, float(MAINTENANCE_WAIT_S))
+        poll_s = max(0.01, float(MAINTENANCE_POLL_S))
+        timeout = max(12, int(wait_s) + 15)
+        return self.exec(container, "python3", "-c", PREFLIGHT, str(wait_s), str(poll_s), timeout=timeout)
 
     def wait(self, tag=None):
         until = time.monotonic() + PROBE_SECONDS
@@ -229,7 +258,7 @@ USER node
             self.publish(**job, state="switching", message="대시보드를 새 이미지로 교체하는 중이에요")
             if container != self.container():
                 raise RuntimeError("업데이트 준비 중 tp 컨테이너가 바뀌었어요")
-            self.exec(container, "python3", "-c", PREFLIGHT)
+            self.preflight(container)
             channel.atomic_json(self.journal, {"image": old, "name": name, "job": job})
             self.replace(candidate, name)
             self.wait(tag)
@@ -301,7 +330,7 @@ def install(manager):
     # Build the first managed container from the checkout. Subsequent dashboard updates pull published images.
     if not managed:
         if container:
-            manager.exec(container, "python3", "-c", PREFLIGHT)
+            manager.preflight(container)
         manager.compose("up", "-d", "--build", "--no-deps", "tp", timeout=1800)
     manager.wait()
     install_service(manager)

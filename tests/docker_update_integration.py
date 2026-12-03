@@ -29,12 +29,14 @@ def api(method, token, path="/api/update"):
 
 
 def set_latest(manager, container, version):
-    # A tick may still be fetching release tags after the dashboard is ready.
+    # A tick or detached maintenance worker may still be fetching release tags after the dashboard is ready.
     updater._run(manager.docker, "exec", container, "python3", "-c", """
 import sys
-from ticket_pilot import core, migrate
-with migrate.tick_lock(), core.db() as con:
-    core.meta_set(con, 'update_check', {'latest': sys.argv[1], 'at': core.now()})
+from ticket_pilot import core, migrate, tick
+with migrate.tick_lock():
+    tick.wait_maintenance(timeout=30)
+    with core.db() as con:
+        core.meta_set(con, 'update_check', {'latest': sys.argv[1], 'at': core.now()})
 """, version)
 
 
@@ -135,7 +137,9 @@ for login in ('ci-admin', 'ci-member'):
                     while True:
                         manager.apply(request(version))
                         state = manager.snapshot()
-                        if state["state"] != "failed" or "자동화가 실행 중" not in state["message"]:
+                        transient = ("자동화가 실행 중" in state["message"]
+                                     or state["message"] == "실행 중인 작업이 있어요: 백그라운드 유지보수")
+                        if state["state"] != "failed" or not transient:
                             return state
                         if time.monotonic() >= deadline:
                             raise AssertionError(state)
