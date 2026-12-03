@@ -109,14 +109,16 @@ export function viewerImagesFromAttachments(
 
 export function viewerImagesFromDrafts(
   drafts: readonly { url: string | null; file: { name: string; size: number } }[],
-): { images: ViewerImage[]; indexByDraft: Map<number, number> } {
+): { images: ViewerImage[]; indexByDraft: Map<number, number>; draftIndices: number[] } {
   const images: ViewerImage[] = [];
   const indexByDraft = new Map<number, number>();
+  const draftIndices: number[] = [];
   for (let i = 0; i < drafts.length; i++) {
     const draft = drafts[i];
     if (!draft.url) continue;
     indexByDraft.set(i, images.length);
+    draftIndices.push(i);
     images.push({ url: draft.url, name: draft.file.name, size: draft.file.size });
   }
-  return { images, indexByDraft };
+  return { images, indexByDraft, draftIndices };
 }
