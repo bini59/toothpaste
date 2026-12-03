@@ -9,6 +9,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 import tomllib
 import unittest
 import zipfile
@@ -22,7 +23,7 @@ from urllib.parse import urlencode
 
 from ticket_pilot import chat, config, core, dispatch, mcp_config, notifications, pipeline, pr_tracking, review, runner, server, ticket_history
 from ticket_pilot.briefs import write_brief
-from ticket_pilot.http_api import operations
+from ticket_pilot.http_api import operations, stream
 from ticket_pilot.storage import connection
 
 
@@ -1407,3 +1408,148 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual({r["scope"] for r in multi["rows"]}, {"global", "dashboard"})
         self.assertEqual(self.call("GET", "/api/config/history?limit=bad")[0], 400)
+
+    def _open_stream(self, port=None, **headers):
+        conn = http.client.HTTPConnection("127.0.0.1", port or self.srv.server_port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/api/stream", None, headers)
+        resp = conn.getresponse()
+        self.addCleanup(resp.close)
+        return conn, resp
+
+    @staticmethod
+    def _read_sse_frame(resp):
+        event = None
+        data = None
+        comments = []
+        while True:
+            line = resp.fp.readline()
+            if not line:
+                return None, None, comments
+            text = line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if text == "":
+                if event is not None or data is not None or comments:
+                    return event or "message", data, comments
+                continue
+            if text.startswith(":"):
+                comments.append(text)
+            elif text.startswith("event:"):
+                event = text[6:].strip()
+            elif text.startswith("data:"):
+                raw = text[5:].strip()
+                data = json.loads(raw) if raw else None
+
+    def test_sse_stream_pushes_topic_updates_and_ignores_view_events(self):
+        conn, resp = self._open_stream()
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(resp.getheader("Content-Type", "").startswith("text/event-stream"))
+        self.assertEqual(resp.getheader("Cache-Control"), "no-cache")
+
+        ev, data, _ = self._read_sse_frame(resp)
+        self.assertEqual(ev, "ready")
+        self.assertEqual(data["topics"], list(stream.TOPICS))
+
+        # External DB ticket transition pushes "state" in well under 0.5s.
+        t0 = time.monotonic()
+        self.con.execute(
+            "INSERT INTO tickets(gid, key, name, project_gid, assigned, completed, stage) "
+            "VALUES('t1', 'DASH-1', 'Test ticket', 'p1', 1, 0, 'queued')"
+        )
+        self.con.commit()
+        ev, data, _ = self._read_sse_frame(resp)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(ev, "update")
+        self.assertIn("state", data["topics"])
+        self.assertLess(elapsed, 0.5)
+
+        # Tab view events (POST /api/view) must not trigger monitoring/state updates;
+        # a subsequent non-view event arrives as the next update without view noise.
+        self.assertEqual(self.call("POST", "/api/view", {"tab": "board"})[:2], (200, {"ok": True}))
+        time.sleep(0.25)
+        core.event(self.con, "tick", "background tick completed")
+        self.con.commit()
+        ev, data, _ = self._read_sse_frame(resp)
+        self.assertEqual(ev, "update")
+        self.assertEqual(data["topics"], ["monitoring"])
+
+        # A review insert affects both state and monitoring.
+        self.con.execute(
+            "INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, summary) "
+            "VALUES('https://github.com/example/dashboard/pull/1', 't1', 'abc', 'approve', 'ok')"
+        )
+        self.con.commit()
+        ev, data, _ = self._read_sse_frame(resp)
+        self.assertEqual(ev, "update")
+        self.assertEqual(set(data["topics"]), {"state", "monitoring"})
+
+        # A notification insert affects projects and chat.
+        notifications.add(self.con, "review", "DASH-1", "approved", "#board", "t1")
+        self.con.commit()
+        ev, data, _ = self._read_sse_frame(resp)
+        self.assertEqual(ev, "update")
+        self.assertEqual(set(data["topics"]), {"projects", "chat"})
+
+        # In-process POST mutation pushes immediately.
+        t1 = time.monotonic()
+        self.assertEqual(self.call("POST", "/api/skip", {"ticket": "t1", "skip": True})[:2], (200, {"ok": True}))
+        ev, data, _ = self._read_sse_frame(resp)
+        self.assertEqual(ev, "update")
+        self.assertIn("state", data["topics"])
+        self.assertLess(time.monotonic() - t1, 0.5)
+
+    def test_sse_stream_heartbeat_connection_cap_and_clean_shutdown(self):
+        self.enterContext(mock.patch.object(stream, "HEARTBEAT_INTERVAL", 0.15))
+        self.enterContext(mock.patch.object(stream, "MAX_CONNECTIONS", 2))
+        srv = self.enterContext(server.DashboardHTTPServer(("127.0.0.1", 0), server.H))
+        threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
+
+        conn1, resp1 = self._open_stream(port=srv.server_port)
+        self.assertEqual(resp1.status, 200)
+        self.assertEqual(self._read_sse_frame(resp1)[0], "ready")
+
+        conn2, resp2 = self._open_stream(port=srv.server_port)
+        self.assertEqual(resp2.status, 200)
+        self.assertEqual(self._read_sse_frame(resp2)[0], "ready")
+
+        # Exceeding MAX_CONNECTIONS returns 503 with Retry-After instead of exhausting threads.
+        with closing(http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)) as c3:
+            c3.request("GET", "/api/stream")
+            r3 = c3.getresponse()
+            raw3 = r3.read()
+            self.assertEqual(r3.status, 503)
+            self.assertEqual(r3.getheader("Retry-After"), "5")
+            self.assertIn("error", json.loads(raw3))
+
+        # Idle stream emits keep-alive comment frames.
+        ev, data, comments = self._read_sse_frame(resp1)
+        self.assertEqual((ev, data, comments), ("message", None, [": keep-alive"]))
+
+        # Closing one stream frees a slot for another subscriber.
+        resp2.close()
+        conn2.close()
+        deadline = time.monotonic() + 2.0
+        resp3 = None
+        while time.monotonic() < deadline:
+            _, candidate = self._open_stream(port=srv.server_port)
+            if candidate.status == 200:
+                resp3 = candidate
+                break
+            candidate.read()
+            time.sleep(0.05)
+        self.assertIsNotNone(resp3)
+        self.assertEqual(self._read_sse_frame(resp3)[0], "ready")
+
+        # Shutdown closes active SSE streams without hanging.
+        t0 = time.monotonic()
+        srv.shutdown()
+        self.assertLess(time.monotonic() - t0, 1.0)
+        # Drain any pending keep-alive until EOF.
+        for resp in (resp1, resp3):
+            eof = False
+            for _ in range(5):
+                ev, _, _ = self._read_sse_frame(resp)
+                if ev is None:
+                    eof = True
+                    break
+            self.assertTrue(eof)
+        conn1.close()

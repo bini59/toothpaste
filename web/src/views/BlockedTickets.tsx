@@ -4,6 +4,7 @@ import { ArrowLeft } from "lucide-react";
 import { getJson, post } from "../api";
 import { blockedTicketHref, projectHref } from "../app/navigation";
 import { invalidateDashboardQueries, queryErrorMessage, queryKeys, withTimeout } from "../app/query";
+import { streamPollingInterval, useStreamConnected } from "../app/stream";
 import { StageBadge } from "../components/StageBadge";
 import type { Project, Ticket } from "../types";
 import { Button, cn } from "../ui";
@@ -78,13 +79,14 @@ function TicketHistoryView({ projectId, gid, settingsHref, onChanged }: {
   projectId: string; gid: string; settingsHref: string; onChanged: () => Promise<void>;
 }) {
   const queryClient = useQueryClient();
+  const streamConnected = useStreamConnected();
   const query = useQuery<TicketHistory>({
     queryKey: queryKeys.ticketHistory(projectId, gid),
     queryFn: ({ signal }) => {
       const params = new URLSearchParams({ project: projectId, ticket: gid });
       return withTimeout((s) => getJson<TicketHistory>(`/api/tickets/history?${params}`, s), signal);
     },
-    refetchInterval: 15_000,
+    refetchInterval: streamPollingInterval(streamConnected, 15_000),
     refetchOnWindowFocus: true,
   });
   const error = query.error ? queryErrorMessage(query.error) : "";

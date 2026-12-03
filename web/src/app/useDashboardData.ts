@@ -10,16 +10,18 @@ import {
   queryKeys,
   withTimeout,
 } from "./query";
+import { streamPollingInterval, useStreamConnected } from "./stream";
 
 const EMPTY_USAGE: AgentUsage = {};
 
 export function useDashboardState(tab: Tab, blockedView: boolean) {
   const queryClient = useQueryClient();
+  const streamConnected = useStreamConnected();
   const [syncing, setSyncing] = useState(false);
   const query = useQuery<State>({
     queryKey: queryKeys.state(),
     queryFn: ({ signal }) => withTimeout((s) => fetchState(s), signal),
-    refetchInterval: tab === "office" || blockedView ? 15_000 : 60_000,
+    refetchInterval: streamPollingInterval(streamConnected, tab === "office" || blockedView ? 15_000 : 60_000),
   });
 
   // Keep previous behavior: switching tabs triggers a background refresh while showing cached state immediately.
@@ -80,10 +82,11 @@ type ProjectSummary = { projects: Project[]; notifications_unread: number };
 
 export function useDashboardProjects() {
   const queryClient = useQueryClient();
+  const streamConnected = useStreamConnected();
   const query = useQuery<ProjectSummary>({
     queryKey: queryKeys.projects(),
     queryFn: ({ signal }) => withTimeout((s) => getJson<ProjectSummary>("/api/projects", s), signal),
-    refetchInterval: 15_000,
+    refetchInterval: streamPollingInterval(streamConnected, 15_000),
   });
   const loadProjects = useCallback(
     () => queryClient.invalidateQueries({ queryKey: queryKeys.projects() }),
