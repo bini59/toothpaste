@@ -153,10 +153,11 @@ def override_checks(ticket_gid: str, reason: str):
     if not reason:
         raise SystemExit("사유를 적어 주세요")
     con = db()
-    _override(con, _ticket(con, ticket_gid), reason)
+    t = _ticket(con, ticket_gid)
+    _override(con, t, reason)
     restage(con)
     con.commit()
-    wake.notify(("review",), reason="release:check-override", con=con)
+    wake.notify(("review",), reason="release:check-override", con=con, ticket_gids=[t["gid"]])
 
 
 def _override_review(con, t, reason: str):
@@ -303,6 +304,11 @@ def process_approvals(log=print) -> int:
         log(f"ERROR approve {t['key']}: {err}")
         con.commit()
     restage(con)
+    pending_rows = con.execute(
+        "SELECT gid, approve_requested_at FROM tickets WHERE approve_requested_at IS NOT NULL ORDER BY gid"
+    ).fetchall()
+    fp = "|".join(f"{r['gid']}:{r['approve_requested_at']}" for r in pending_rows) if pending_rows else None
+    wake.schedule_adaptive(con, "approvals", ("release",), fp, reason="poll:approving")
     con.commit()
     return merged
 
@@ -358,12 +364,21 @@ def expire_stale_train(con) -> int:
     return len(rows)
 
 
-def release_tick(log=print, force: bool = False) -> str:
-    """Advance today's release train by one step. Safe to call every few minutes."""
+def _schedule_train_poll(con, day: str) -> float | None:
+    rels = con.execute("SELECT id, status, merge_sha, release_pr_url FROM releases WHERE day=? AND mode IS NULL ORDER BY id",
+                       (day,)).fetchall()
+    if any(r["status"] in ("aborted", "failed") for r in rels):
+        fp = None
+    else:
+        live = [r for r in rels if r["status"] in ("pending", "deploying")]
+        fp = "|".join(f"{r['id']}:{r['status']}:{r['merge_sha'] or ''}:{r['release_pr_url'] or ''}" for r in live) if live else None
+    delay = wake.schedule_adaptive(con, "release_train", ("release",), fp, reason="poll:release")
+    con.commit()
+    return delay
+
+
+def _release_tick_body(con, day: str, log, force: bool) -> str:
     c = cfg()
-    con = db()
-    expire_stale_train(con)
-    day = _today()
     # mode IS NULL = the train; dashboard deploys (deploy.py) have a mode and their own tick
     rels = con.execute("SELECT * FROM releases WHERE day=? AND mode IS NULL ORDER BY id", (day,)).fetchall()
     if any(r["status"] in ("aborted", "failed") for r in rels):
@@ -404,6 +419,16 @@ def release_tick(log=print, force: bool = False) -> str:
     if pending:
         return _start(con, pending, log)
     return "done for today"
+
+
+def release_tick(log=print, force: bool = False) -> str:
+    """Advance today's release train by one step. Safe to call every few minutes."""
+    con = db()
+    expire_stale_train(con)
+    day = _today()
+    out = _release_tick_body(con, day, log, force)
+    _schedule_train_poll(con, day)
+    return out
 
 
 def _open_pr(gh, base, head, title, body) -> str:

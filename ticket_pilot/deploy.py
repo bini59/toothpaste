@@ -47,7 +47,7 @@ MODES = {
 }
 LIVE = ("requested", "running", "deploying")
 LOCK_MIN = 15
-POLL_S = 30  # how long one tick waits for GitHub mergeability / checks before yielding to the next tick
+POLL_S = 0  # non-blocking: yield immediately when checks/mergeability are pending and reschedule via wake
 _FAILED_CHECK = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
 
 
@@ -181,7 +181,7 @@ def request_deploy(mode: str, ticket: str | None = None, repo: str | None = None
     t = info.get("t")
     cur = con.execute("""INSERT INTO releases(day,repo,github,status,mode,ticket_gid,step,prs_json,requested_at,started_at)
                          VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                      (_today(), info["repo"], gh and gh["github"], "requested", mode, t and t["gid"], "요청됨 (5분 안에 시작)",
+                      (_today(), info["repo"], gh and gh["github"], "requested", mode, t and t["gid"], "요청됨 (곧 시작)",
                        json.dumps(info["prs"], ensure_ascii=False), now(), now()))
     event(con, "deploy", f"deploy #{cur.lastrowid} requested: {MODES[mode]} {t['key'] if t else info['repo']}", t and t["gid"])
     restage(con)
@@ -230,6 +230,12 @@ def deploy_tick(log=print) -> int:
         log(f"deploy #{rel['id']} {rel['mode']} {rel['repo']}: {res}")
         moved += 1
     restage(con)
+    live_rows = con.execute(
+        f"SELECT id, status, step, merge_sha FROM releases WHERE mode IS NOT NULL AND status IN ({','.join('?' * len(LIVE))}) ORDER BY id",
+        LIVE,
+    ).fetchall()
+    fp = "|".join(f"{r['id']}:{r['status']}:{r['step'] or ''}:{r['merge_sha'] or ''}" for r in live_rows) if live_rows else None
+    wake.schedule_adaptive(con, "deploy", ("release",), fp, reason="poll:deploy")
     con.commit()
     return moved
 
@@ -414,6 +420,7 @@ def _merge(con, rel, rr, st, log) -> str:
     fields = "state,isDraft,mergeable,statusCheckRollup,mergeCommit,baseRefName,number,headRefName,isCrossRepository"
     deadline = datetime.fromisoformat(st["since"]) + timedelta(minutes=deploy_timeout_min())
     t0 = time.time()
+    merged_now = False
     while True:
         info = gh_json(["pr", "view", url, "--json", fields])
         if info["baseRefName"] != into:
@@ -426,29 +433,34 @@ def _merge(con, rel, rr, st, log) -> str:
             break
         if info["state"] == "CLOSED":
             raise RuntimeError(f"PR #{info['number']}이 닫혔어요")
-        _ready_for_merge(con, rel, url, info)
-        if info["mergeable"] == "CONFLICTING":
-            raise RuntimeError(f"PR #{info['number']}이 {into}와 충돌해요")
-        failed, pending = _checks(info)
-        if failed:
-            raise RuntimeError(f"PR #{info['number']} 체크 실패: {', '.join(failed[:5])}")
-        if info["mergeable"] == "MERGEABLE" and not pending:
-            try:
-                sha = merge_deployment_pr(rel["github"], info["number"], base=into, method=st["method"])
-            except AwaitingTests as error:
-                pending.append(str(error))
-            else:
-                if sha:
-                    break  # the API merge has already been verified
-                _gh(["pr", "merge", url, f"--{st['method']}"])
-                continue  # re-read the merge commit
+        failed, pending = [], []
+        if merged_now:
+            merged_now = False
+        else:
+            _ready_for_merge(con, rel, url, info)
+            if info["mergeable"] == "CONFLICTING":
+                raise RuntimeError(f"PR #{info['number']}이 {into}와 충돌해요")
+            failed, pending = _checks(info)
+            if failed:
+                raise RuntimeError(f"PR #{info['number']} 체크 실패: {', '.join(failed[:5])}")
+            if info["mergeable"] == "MERGEABLE" and not pending:
+                try:
+                    sha = merge_deployment_pr(rel["github"], info["number"], base=into, method=st["method"])
+                except AwaitingTests as error:
+                    pending.append(str(error))
+                else:
+                    if sha:
+                        break  # the API merge has already been verified
+                    _gh(["pr", "merge", url, f"--{st['method']}"])
+                    merged_now = True
+                    continue  # re-read the merge commit immediately
         if datetime.now(timezone.utc) > deadline:
             raise RuntimeError(f"PR #{info['number']}: {deploy_timeout_min()}분 동안 머지할 수 없었어요 "
                                f"(mergeable={info['mergeable']}, 대기 체크: {', '.join(pending[:5]) or '-'})")
-        if time.time() - t0 > POLL_S:
+        if POLL_S <= 0 or time.time() - t0 >= POLL_S:
             _save(con, rel["id"], step=f"PR #{info['number']} 체크/머지 가능 여부 대기" + (f" ({', '.join(pending[:3])})" if pending else ""))
             return "waiting for checks"
-        time.sleep(5)
+        time.sleep(min(1, POLL_S))
     notes = []
     if st.get("backsync"):  # the ticket PR also lands where it was aimed (staging/dev) so branches do not drift
         try:

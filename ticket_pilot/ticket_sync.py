@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 
 from . import milestone as M
@@ -10,6 +11,8 @@ from . import notion_tickets
 from .core import (
     AsanaError, TASK_FIELDS, asana, asana_all, asana_workspace, db, event, load_map, meta_set, now, project_map, run, settings,
 )
+
+SYNC_MAX_WORKERS = 6
 
 
 def field(task: dict, name: str):
@@ -70,7 +73,28 @@ def issue_repos() -> dict:
     return out
 
 
-def sync_issues(con, ts: str, new_tagged: list) -> None:
+def _fetch_github_issues(gh_slugs: list[str]) -> dict[str, object]:
+    unique = list(dict.fromkeys(gh_slugs))
+    if not unique:
+        return {}
+    if len(unique) == 1:
+        gh = unique[0]
+        try:
+            return {gh: _open_issues(gh)}
+        except Exception as exc:  # noqa: BLE001
+            return {gh: exc}
+
+    def fetch_one(gh: str):
+        try:
+            return gh, _open_issues(gh)
+        except Exception as exc:  # noqa: BLE001
+            return gh, exc
+
+    with ThreadPoolExecutor(max_workers=min(SYNC_MAX_WORKERS, len(unique))) as pool:
+        return dict(pool.map(fetch_one, unique))
+
+
+def sync_issues(con, ts: str, new_tagged: list, *, prefetched: dict[str, object] | None = None) -> None:
     """Open issues of issue_repos() are tagged tickets for their repo. A closed (or deleted) issue completes the
     ticket; ticket-pilot closes it itself once the change is live. An open issue whose `tp` label was removed drops
     out like an Asana task assigned to someone else (assigned=0; re-labeling brings it back)."""
@@ -80,17 +104,24 @@ def sync_issues(con, ts: str, new_tagged: list) -> None:
     con.executemany("UPDATE tickets SET assigned=0 WHERE completed=0 AND assigned=1 AND gid LIKE 'gh:%' AND repo_override=?",
                     [(r[0],) for r in con.execute("SELECT DISTINCT repo_override FROM tickets WHERE gid LIKE 'gh:%'")
                      if r[0] not in sources])
+    targets = []
     for repo, (prefix, label) in sources.items():
         r = con.execute("SELECT github FROM repos WHERE name=?", (repo,)).fetchone()
         if not r or not r["github"]:
             continue
-        gh = r["github"]
-        try:
-            # all open issues, label filtered here: an unlabeled open issue must not look closed
-            issues = _open_issues(gh)
-        except Exception as e:  # noqa: BLE001  (keep the Asana sync going; do not close tickets on a failed read)
-            event(con, "error", f"github issues {gh}: {str(e)[:300]}")
+        targets.append((repo, r["github"], prefix, label))
+    if not targets:
+        return
+    fetched = _fetch_github_issues([gh for _, gh, _, _ in targets]) if prefetched is None else dict(prefetched)
+    missing = [gh for _, gh, _, _ in targets if gh not in fetched]
+    if missing:
+        fetched.update(_fetch_github_issues(missing))
+    for repo, gh, prefix, label in targets:
+        raw = fetched.get(gh)
+        if isinstance(raw, Exception):  # keep the Asana sync going; do not close tickets on a failed read
+            event(con, "error", f"github issues {gh}: {str(raw)[:300]}")
             continue
+        issues = raw or []
         seen, still_open = set(), set()
         for i in issues:
             gid, key = f"gh:{gh}#{i['number']}", f"{prefix}-{i['number']}"
@@ -137,11 +168,73 @@ def sync_issues(con, ts: str, new_tagged: list) -> None:
                 con.execute(f"UPDATE tickets SET {col} WHERE gid=?", (row["gid"],))
 
 
-def _sync_asana(con, st, mapped, names, hidden, ts, new_tagged):
+def _fetch_asana(workspace: str, mapped: set[str], hidden: set[str], existing_gids: list[str]) -> dict:
     tasks = asana_all("/tasks", {
-        "assignee": "me", "workspace": asana_workspace(), "completed_since": "now", "opt_fields": TASK_FIELDS,
+        "assignee": "me", "workspace": workspace, "completed_since": "now", "opt_fields": TASK_FIELDS,
     })
+    dep_gids: list[str] = []
+    dep_seen: set[str] = set()
+    seen: set[str] = set()
+    for t in tasks:
+        if t.get("completed"):
+            continue
+        parent = t.get("parent") or {}
+        projects = t.get("projects") or parent.get("projects") or []
+        proj = next((p for p in projects if p["gid"] in mapped), projects[0] if projects else None)
+        if proj and proj["gid"] in hidden:
+            continue
+        seen.add(t["gid"])
+        for d in t.get("dependencies") or []:
+            dgid = d["gid"]
+            if dgid not in dep_seen:
+                dep_seen.add(dgid)
+                dep_gids.append(dgid)
+
     dep_cache: dict[str, dict] = {}
+    if len(dep_gids) == 1:
+        dgid = dep_gids[0]
+        dep_cache[dgid] = asana("GET", f"/tasks/{dgid}", {"opt_fields": "name,completed"})["data"]
+    elif len(dep_gids) > 1:
+        def fetch_dep(dgid: str):
+            return dgid, asana("GET", f"/tasks/{dgid}", {"opt_fields": "name,completed"})["data"]
+
+        with ThreadPoolExecutor(max_workers=min(SYNC_MAX_WORKERS, len(dep_gids))) as pool:
+            dep_cache = dict(pool.map(fetch_dep, dep_gids))
+
+    gone = [gid for gid in existing_gids if gid not in seen]
+    me = asana("GET", "/users/me", {"opt_fields": "gid"})["data"]["gid"] if gone else None
+    gone_results: dict[str, dict | None] = {}
+    if gone:
+        def fetch_gone(gid: str):
+            try:
+                return gid, asana("GET", f"/tasks/{gid}", {"opt_fields": "completed,assignee"})["data"]
+            except AsanaError as e:
+                if e.status not in (403, 404):
+                    raise  # A failed lookup cannot tell us whether the ticket is still assigned.
+                return gid, None
+
+        if len(gone) == 1:
+            gid, val = fetch_gone(gone[0])
+            gone_results[gid] = val
+        else:
+            with ThreadPoolExecutor(max_workers=min(SYNC_MAX_WORKERS, len(gone))) as pool:
+                gone_results = dict(pool.map(fetch_gone, gone))
+    return {"tasks": tasks, "dep_cache": dep_cache, "me": me, "gone": gone_results}
+
+
+def _sync_asana(con, st, mapped, names, hidden, ts, new_tagged, *, prefetched=None):
+    if prefetched is None:
+        existing_gids = [
+            r["gid"] for r in con.execute(
+                "SELECT gid FROM tickets WHERE completed=0 AND assigned=1 "
+                "AND gid NOT LIKE 'gh:%' AND gid NOT LIKE 'ms:%' AND gid NOT LIKE 'notion:%'"
+            ).fetchall()
+        ]
+        prefetched = _fetch_asana(asana_workspace(), mapped, set(hidden), existing_gids)
+    elif isinstance(prefetched, Exception):
+        raise prefetched
+    tasks = prefetched["tasks"]
+    dep_cache = prefetched["dep_cache"]
     seen = set()
     for t in tasks:
         if t.get("completed"):
@@ -157,8 +250,6 @@ def _sync_asana(con, st, mapped, names, hidden, ts, new_tagged):
         tags = [g["name"] for g in t.get("tags") or []]
         deps = []
         for d in t.get("dependencies") or []:
-            if d["gid"] not in dep_cache:
-                dep_cache[d["gid"]] = asana("GET", f"/tasks/{d['gid']}", {"opt_fields": "name,completed"})["data"]
             dd = dep_cache[d["gid"]]
             deps.append({"gid": d["gid"], "name": dd.get("name"), "completed": dd.get("completed")})
         has_tag = 1 if st["asana_tag"] in [x.lower() for x in tags] else 0
@@ -182,22 +273,21 @@ def _sync_asana(con, st, mapped, names, hidden, ts, new_tagged):
               section, parent.get("gid"), parent.get("name"), t.get("due_on"), t.get("notes"), json.dumps(tags),
               has_tag, json.dumps(deps), sum(1 for d in deps if not d["completed"]), t.get("modified_at"), ts, ts, in_ms))
         seen.add(t["gid"])
-    gone = [r["gid"] for r in con.execute("SELECT gid FROM tickets WHERE completed=0 AND assigned=1 "
-                                          "AND gid NOT LIKE 'gh:%' AND gid NOT LIKE 'ms:%' AND gid NOT LIKE 'notion:%'")
-            if r["gid"] not in seen]
-    me = asana("GET", "/users/me", {"opt_fields": "gid"})["data"]["gid"] if gone else None
-    for gid in gone:
-        try:
-            d = asana("GET", f"/tasks/{gid}", {"opt_fields": "completed,assignee"})["data"]
-            if d.get("completed"):
-                con.execute("UPDATE tickets SET completed=1 WHERE gid=?", (gid,))
-            elif (d.get("assignee") or {}).get("gid") != me:
-                con.execute("UPDATE tickets SET assigned=0 WHERE gid=?", (gid,))
-        except AsanaError as e:
-            if e.status not in (403, 404):
-                raise  # A failed lookup cannot tell us whether the ticket is still assigned.
+    me = prefetched["me"]
+    gone_results = prefetched["gone"]
+    for gid, d in gone_results.items():
+        if d is None:
             con.execute("UPDATE tickets SET assigned=0 WHERE gid=?", (gid,))
-    return len(seen), len(gone)
+        elif d.get("completed"):
+            con.execute("UPDATE tickets SET completed=1 WHERE gid=?", (gid,))
+        elif (d.get("assignee") or {}).get("gid") != me:
+            con.execute("UPDATE tickets SET assigned=0 WHERE gid=?", (gid,))
+    return len(seen), len(gone_results)
+
+
+_DEFAULT_SYNC_ASANA = _sync_asana
+_DEFAULT_SYNC_ISSUES = sync_issues
+_DEFAULT_NOTION_FETCH = notion_tickets.fetch
 
 
 def sync(log=print) -> dict:
@@ -210,18 +300,101 @@ def sync(log=print) -> dict:
     sources = [p for p in mapping["projects"] if p["source"] == "notion"]
     notion_generation = notion_tickets.begin_sync(con, sources)
     con.commit()
-    notion_listings = notion_tickets.fetch(con, sources, st["asana_tag"])
+
     mapped = {r["project_gid"] for r in con.execute("SELECT project_gid FROM project_map WHERE repo IS NOT NULL")}
     names = {r["project_gid"]: r["project_name"] for r in con.execute("SELECT project_gid, project_name FROM project_map")}
     hidden = list(mapping.get("hidden_projects") or {})
+    asana_on = bool(st.get("asana_enabled", True))
+    use_asana_prefetch = asana_on and (_sync_asana is _DEFAULT_SYNC_ASANA)
+    use_issues_prefetch = (sync_issues is _DEFAULT_SYNC_ISSUES)
+    use_notion_prefetch = bool(sources) and (notion_tickets.fetch is _DEFAULT_NOTION_FETCH)
+
+    # Pre-read all lookup inputs on the main thread before concurrent network reads.
+    existing_asana_gids = [
+        r["gid"] for r in con.execute(
+            "SELECT gid FROM tickets WHERE completed=0 AND assigned=1 "
+            "AND gid NOT LIKE 'gh:%' AND gid NOT LIKE 'ms:%' AND gid NOT LIKE 'notion:%'"
+        ).fetchall()
+    ] if use_asana_prefetch else []
+    gh_slugs = []
+    if use_issues_prefetch:
+        for repo in issue_repos():
+            r = con.execute("SELECT github FROM repos WHERE name=?", (repo,)).fetchone()
+            if r and r["github"]:
+                gh_slugs.append(r["github"])
+        gh_slugs = list(dict.fromkeys(gh_slugs))
+    notion_accounts, notion_running = (
+        notion_tickets.prepare_fetch(con, sources, track_runs=True) if use_notion_prefetch else ({}, {})
+    )
+
+    asana_prefetched = None
+    work = []
+    if use_asana_prefetch:
+        try:
+            ws = asana_workspace()
+        except (AsanaError, OSError, HTTPException, ValueError) as exc:
+            asana_prefetched = exc
+        else:
+            def fetch_asana_task(workspace=ws):
+                try:
+                    return ("asana", None, _fetch_asana(workspace, mapped, set(hidden), existing_asana_gids))
+                except (AsanaError, OSError, HTTPException, ValueError) as exc:
+                    return ("asana", None, exc)
+
+            work.append(fetch_asana_task)
+    for slug in gh_slugs:
+        def fetch_gh_task(gh=slug):
+            try:
+                return ("gh", gh, _open_issues(gh))
+            except Exception as exc:  # noqa: BLE001
+                return ("gh", gh, exc)
+
+        work.append(fetch_gh_task)
+    if use_notion_prefetch:
+        for p in sources:
+            def fetch_notion_task(proj=p):
+                key, listing = notion_tickets.fetch_project(
+                    proj, sources, st["asana_tag"], notion_accounts, notion_running, track_runs=True,
+                )
+                return ("notion", key, listing)
+
+            work.append(fetch_notion_task)
+
+    gh_prefetched: dict[str, object] = {}
+    notion_listings = {} if not sources else (
+        notion_tickets.fetch(con, sources, st["asana_tag"]) if not use_notion_prefetch else {}
+    )
+    if len(work) == 1:
+        results = [work[0]()]
+    elif len(work) > 1:
+        with ThreadPoolExecutor(max_workers=min(SYNC_MAX_WORKERS, len(work))) as pool:
+            results = list(pool.map(lambda fn: fn(), work))
+    else:
+        results = []
+    for kind, key, val in results:
+        if kind == "asana":
+            asana_prefetched = val
+        elif kind == "gh":
+            gh_prefetched[key] = val
+        elif kind == "notion":
+            notion_listings[key] = val
+
+    # Single-thread, single-transaction SQLite apply phase.
+    if not con.in_transaction:
+        con.execute("BEGIN IMMEDIATE")
     con.executemany("UPDATE tickets SET assigned=0 WHERE completed=0 AND project_gid=?", [(g,) for g in hidden])
     record_configuration_errors(con)
     ts, new_tagged = now(), []
     incomplete, dropped, asana_error = 0, 0, None
-    if st.get("asana_enabled", True):
+    if asana_on:
         con.execute("SAVEPOINT asana_sync")
         try:
-            incomplete, dropped = _sync_asana(con, st, mapped, names, hidden, ts, new_tagged)
+            if use_asana_prefetch:
+                incomplete, dropped = _sync_asana(
+                    con, st, mapped, names, hidden, ts, new_tagged, prefetched=asana_prefetched,
+                )
+            else:
+                incomplete, dropped = _sync_asana(con, st, mapped, names, hidden, ts, new_tagged)
             con.execute("RELEASE asana_sync")
         except (AsanaError, OSError, HTTPException, ValueError) as e:
             con.execute("ROLLBACK TO asana_sync")
@@ -229,7 +402,10 @@ def sync(log=print) -> dict:
             new_tagged.clear()
             asana_error = str(e)
             event(con, "error", f"Asana 동기화: {asana_error}")
-    sync_issues(con, ts, new_tagged)
+    if use_issues_prefetch:
+        sync_issues(con, ts, new_tagged, prefetched=gh_prefetched)
+    else:
+        sync_issues(con, ts, new_tagged)
     notion_errors = notion_tickets.sync(con, notion_generation, notion_listings, ts, new_tagged)
     for k in new_tagged:
         event(con, "tagged", f"{k} tagged")

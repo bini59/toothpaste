@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import io
+import json
 import os
 import signal
 import subprocess
@@ -29,12 +30,15 @@ def _cli_env():
     return {**os.environ, "PYTHONPATH": str(ROOT)}
 
 
-def _precheck(con, aid, *, release_state=None):
+def _precheck(con, aid, *, release_state=None, wake_context=None):
     con.commit()
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf):
-            code, summary = precheck.run(aid, release_state=release_state)
+            if wake_context is not None and getattr(precheck.run, "_supports_wake_context", False) is True:
+                code, summary = precheck.run(aid, release_state=release_state, wake_context=wake_context)
+            else:
+                code, summary = precheck.run(aid, release_state=release_state)
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         try:
@@ -58,14 +62,61 @@ def _launch(con, aid, prompt):
     return handle
 
 
-def _run_automations(con, *, only, force, wake_targets=(), wake_only=False):
+def _merge_wake_context(a: dict | None, b: dict | None) -> dict | None:
+    if not a and not b:
+        return None
+    reasons: list[str] = []
+    target_reasons: dict[str, list[str]] = {}
+    for src in (a or {}, b or {}):
+        for r in src.get("reasons") or ():
+            reasons = wake._append_reason(reasons, r)
+        for tgt, rs in (src.get("target_reasons") or {}).items():
+            cur = target_reasons.get(tgt, [])
+            for r in rs or ():
+                cur = wake._append_reason(cur, r)
+            if cur:
+                target_reasons[tgt] = cur
+    review_full = bool((a or {}).get("review_full") or (b or {}).get("review_full"))
+    out: dict = {}
+    if reasons:
+        out["reasons"] = reasons
+    if target_reasons:
+        out["target_reasons"] = target_reasons
+    if review_full:
+        out["review_full"] = True
+    else:
+        sa = (a or {}).get("scope") or {}
+        sb = (b or {}).get("scope") or {}
+        scope: dict = {}
+        gids = sorted(set(sa.get("ticket_gids") or ()) | set(sb.get("ticket_gids") or ()))
+        rids = sorted({int(x) for x in (sa.get("run_ids") or ())} | {int(x) for x in (sb.get("run_ids") or ())})
+        keys = sorted(set(sa.get("ticket_keys") or ()) | set(sb.get("ticket_keys") or ()))
+        if gids:
+            scope["ticket_gids"] = gids
+        if rids:
+            scope["run_ids"] = rids
+        if keys:
+            scope["ticket_keys"] = keys
+        if scope:
+            out["scope"] = scope
+    return out or None
+
+
+def _run_release_with_context(release_state, wake_context):
+    if wake_context is not None:
+        precheck._run_release(release_state, wake_context=wake_context)
+    else:
+        precheck._run_release(release_state)
+
+
+def _run_automations(con, *, only, force, wake_targets=(), wake_only=False, wake_context=None):
     want_release = "release" in wake_targets
     wake_aids = tuple(t for t in wake_targets if t != "release")
     release_state = {"done": False}
     if want_release and (wake_only or (not only and "dispatch" not in wake_aids)):
         con.commit()
         try:
-            precheck._run_release(release_state)
+            _run_release_with_context(release_state, wake_context if wake_only else None)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             try:
@@ -76,11 +127,12 @@ def _run_automations(con, *, only, force, wake_targets=(), wake_only=False):
                 pass
         if wake_only and not wake_aids:
             return
+    step_ctx = wake_context if wake_only else None
     snapshot, history = automation.advance(
         meta_get(con, "automations") or {}, meta_get(con, "automation_runs") or [],
         only=wake_aids if wake_only else only, force=force, wake=wake_aids,
         clock=lambda: datetime.now(timezone.utc), runner=runner,
-        precheck=lambda aid: _precheck(con, aid, release_state=release_state),
+        precheck=lambda aid: _precheck(con, aid, release_state=release_state, wake_context=step_ctx),
         launch=lambda aid, prompt: _launch(con, aid, prompt),
         on_timeout=lambda aid: event(con, "error", f"automation {aid}: AI step ran over {automation.AI_STEP_MAX_MIN} min, stopped"),
     )
@@ -90,7 +142,7 @@ def _run_automations(con, *, only, force, wake_targets=(), wake_only=False):
     if want_release and not release_state["done"]:
         con.commit()
         try:
-            precheck._run_release(release_state)
+            _run_release_with_context(release_state, wake_context if wake_only else None)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             try:
@@ -116,16 +168,30 @@ def _start_notion_worker(con) -> None:
         print(f"Notion 상태 반영 작업 시작 실패: {e}", file=sys.stderr, flush=True)
 
 
-def run_tick(*, only=(), force=False, wake_targets=(), wake_only=False):
+def run_tick(*, only=(), force=False, wake_targets=(), wake_only=False, wake_context=None):
     """Run one tick with the shared host and Docker maintenance lock held."""
     requested = tuple(wake.normalize_targets(wake_targets)) if wake_targets else ()
+    raw_env_ctx = os.environ.pop("TP_WAKE_CONTEXT", None)
+    if wake_context is None and raw_env_ctx:
+        try:
+            parsed = json.loads(raw_env_ctx)
+            if isinstance(parsed, dict):
+                wake_context = parsed
+        except ValueError:
+            wake_context = None
     DATA.mkdir(parents=True, exist_ok=True)
     with (DATA / "tick.lock").open("w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             if requested:
-                wake.notify(requested, reason="requeue:tick-busy")
+                scope = (wake_context or {}).get("scope") if wake_context and not wake_context.get("review_full") else None
+                wake.notify(
+                    requested, reason="requeue:tick-busy",
+                    ticket_gids=(scope or {}).get("ticket_gids"),
+                    run_ids=(scope or {}).get("run_ids"),
+                    ticket_keys=(scope or {}).get("ticket_keys"),
+                )
             print("tick: another tick is running")
             return
         if docker():
@@ -136,14 +202,16 @@ def run_tick(*, only=(), force=False, wake_targets=(), wake_only=False):
         con = db()
         pending = wake.consume(con=con) if not only else None
         merged = _merge_targets(requested, pending["targets"] if pending else ())
+        merged_ctx = _merge_wake_context(wake_context, pending)
         _run_automations(con, only=only, force=force, wake_targets=merged,
-                         wake_only=wake_only and not only and not force)
+                         wake_only=wake_only and not only and not force, wake_context=merged_ctx)
         _start_notion_worker(con)
         for _ in range(MAX_DRAIN_PASSES if not only else 0):
             more = wake.consume(con=con)
             if not more:
                 break
-            _run_automations(con, only=(), force=False, wake_targets=tuple(more["targets"]), wake_only=True)
+            _run_automations(con, only=(), force=False, wake_targets=tuple(more["targets"]),
+                             wake_only=True, wake_context=more)
             _start_notion_worker(con)
 
     if not wake_only:
@@ -265,6 +333,7 @@ def run_loop(stop: threading.Event, spawn, every: float = 60.0, *, wake_enabled:
         return
 
     wake_spawner = spawn_wake or (lambda _targets: spawn())
+    accepts_context = getattr(wake_spawner, "_accepts_context", False)
     with wake.hold_watcher_lock():
         proc = None
         next_periodic = time.monotonic()
@@ -287,7 +356,7 @@ def run_loop(stop: threading.Event, spawn, every: float = 60.0, *, wake_enabled:
                 if rem == 0.0:
                     consumed = wake.consume(only_if_ready=True, debounce_s=debounce_s, max_wait_s=max_wait_s)
                     if consumed:
-                        proc = wake_spawner(consumed["targets"])
+                        proc = wake_spawner(consumed["targets"], consumed) if accepts_context else wake_spawner(consumed["targets"])
                         continue
                     payload = wake.peek()
                     rem = wake.wait_remaining(payload, debounce_s=debounce_s, max_wait_s=max_wait_s) if payload else None
@@ -312,13 +381,23 @@ def run():
         stop.set()
         wake.nudge()
 
+    def spawn_wake(targets, context=None):
+        env = _cli_env()
+        if context:
+            ctx = {k: context[k] for k in ("reasons", "target_reasons", "scope", "review_full") if k in context}
+            if ctx:
+                env["TP_WAKE_CONTEXT"] = json.dumps(ctx, ensure_ascii=False)
+        return subprocess.Popen(_cli_command("tick", "--wake", *targets), cwd=ROOT, env=env)
+
+    spawn_wake._accepts_context = True
+
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, handle_sig)
     run_loop(
         stop,
         lambda: subprocess.Popen(_cli_command("tick"), cwd=ROOT, env=_cli_env()),
         wake_enabled=True,
-        spawn_wake=lambda targets: subprocess.Popen(_cli_command("tick", "--wake", *targets), cwd=ROOT, env=_cli_env()),
+        spawn_wake=spawn_wake,
     )
     srv.shutdown()
     print("tp run: stopped", flush=True)

@@ -20,6 +20,8 @@ DEBOUNCE_S = 0.5
 MAX_DEBOUNCE_S = 1.5
 POLL_S = 0.25
 MAX_REASONS = 10
+ADAPTIVE_BACKOFF_S = (3, 5, 10, 15)
+ADAPTIVE_POLL_META_KEY = "adaptive_poll"
 
 _LOCAL_EVENT = threading.Event()
 
@@ -78,14 +80,36 @@ def nudge() -> None:
     _LOCAL_EVENT.set()
 
 
+def _target_ready_at(payload: dict, target: str, *, debounce_s: float = DEBOUNCE_S,
+                     max_wait_s: float = MAX_DEBOUNCE_S) -> float:
+    due_at = payload.get("due_at") or {}
+    if target in due_at:
+        return float(due_at[target])
+    first_at = float(payload.get("first_at", payload.get("last_at", 0.0)))
+    last_at = float(payload.get("last_at", first_at))
+    return min(last_at + debounce_s, first_at + max_wait_s)
+
+
+def ready_targets(payload: dict | None, *, now_ts: float | None = None, debounce_s: float = DEBOUNCE_S,
+                  max_wait_s: float = MAX_DEBOUNCE_S, respect_debounce: bool = True) -> list[str]:
+    if not payload or not payload.get("targets"):
+        return []
+    t = time.time() if now_ts is None else now_ts
+    due_at = payload.get("due_at") or {}
+    out: list[str] = []
+    for tgt in payload["targets"]:
+        if tgt in due_at:
+            if t >= float(due_at[tgt]):
+                out.append(tgt)
+        elif not respect_debounce or t >= _target_ready_at(payload, tgt, debounce_s=debounce_s, max_wait_s=max_wait_s):
+            out.append(tgt)
+    return out
+
+
 def ready(payload: dict | None, *, now_ts: float | None = None, debounce_s: float = DEBOUNCE_S,
           max_wait_s: float = MAX_DEBOUNCE_S) -> bool:
-    if not payload or not payload.get("targets"):
-        return False
-    t = time.time() if now_ts is None else now_ts
-    first_at = float(payload.get("first_at", t))
-    last_at = float(payload.get("last_at", first_at))
-    return (t - last_at) >= debounce_s or (t - first_at) >= max_wait_s
+    return bool(ready_targets(payload, now_ts=now_ts, debounce_s=debounce_s, max_wait_s=max_wait_s,
+                              respect_debounce=True))
 
 
 def wait_remaining(payload: dict | None, *, now_ts: float | None = None, debounce_s: float = DEBOUNCE_S,
@@ -93,11 +117,8 @@ def wait_remaining(payload: dict | None, *, now_ts: float | None = None, debounc
     if not payload or not payload.get("targets"):
         return None
     t = time.time() if now_ts is None else now_ts
-    first_at = float(payload.get("first_at", t))
-    last_at = float(payload.get("last_at", first_at))
-    rem_last = debounce_s - (t - last_at)
-    rem_first = max_wait_s - (t - first_at)
-    rem = min(rem_last, rem_first)
+    rem = min(_target_ready_at(payload, tgt, debounce_s=debounce_s, max_wait_s=max_wait_s) - t
+              for tgt in payload["targets"])
     return 0.0 if rem <= 0 else rem
 
 
@@ -115,6 +136,35 @@ def _read_signal(sig: Path) -> dict | None:
     if not valid:
         return None
     data["targets"] = valid
+    raw_due = data.get("due_at")
+    if isinstance(raw_due, dict):
+        due = {t: float(raw_due[t]) for t in valid if isinstance(raw_due.get(t), (int, float))}
+        if due:
+            data["due_at"] = due
+        else:
+            data.pop("due_at", None)
+    else:
+        data.pop("due_at", None)
+    if not isinstance(data.get("scope"), dict):
+        data.pop("scope", None)
+    raw_tr = data.get("target_reasons")
+    if isinstance(raw_tr, dict):
+        tr = {
+            t: [r for r in raw_tr[t] if isinstance(r, str) and r][-MAX_REASONS:]
+            for t in valid if isinstance(raw_tr.get(t), list) and raw_tr[t]
+        }
+        tr = {t: rs for t, rs in tr.items() if rs}
+        if tr:
+            data["target_reasons"] = tr
+        else:
+            data.pop("target_reasons", None)
+    else:
+        data.pop("target_reasons", None)
+    if isinstance(data.get("review_full"), bool):
+        if not data["review_full"]:
+            data.pop("review_full", None)
+    else:
+        data.pop("review_full", None)
     return data
 
 
@@ -146,33 +196,115 @@ def peek(*, con=None, base=None) -> dict | None:
     return _read_signal(sig)
 
 
+def _merge_scope(existing: dict, *, normalized: list[str], reason: str,
+                 ticket_gids=None, run_ids=None, ticket_keys=None) -> tuple[dict | None, bool]:
+    review_full = bool(existing.get("review_full"))
+    scope = {k: list(v) for k, v in (existing.get("scope") or {}).items() if isinstance(v, list) and v}
+    if "review" not in normalized:
+        return (scope or None), review_full
+    gids = [str(x) for x in (ticket_gids or ()) if x]
+    rids = [int(x) for x in (run_ids or ()) if x is not None]
+    keys = [str(x) for x in (ticket_keys or ()) if x]
+    if not (gids or rids or keys) and reason.startswith("agent-exit:"):
+        suffix = reason.split(":", 1)[1].strip()
+        if suffix and not suffix.startswith("auto-"):
+            keys = [suffix]
+    if gids or rids or keys:
+        if not review_full:
+            if gids:
+                scope["ticket_gids"] = sorted(set(scope.get("ticket_gids") or []) | set(gids))
+            if rids:
+                scope["run_ids"] = sorted({int(x) for x in (scope.get("run_ids") or [])} | set(rids))
+            if keys:
+                scope["ticket_keys"] = sorted(set(scope.get("ticket_keys") or []) | set(keys))
+    else:
+        review_full = True
+        scope = {}
+    return (scope or None), review_full
+
+
+def _append_reason(reasons: list[str], reason: str) -> list[str]:
+    out = [r for r in reasons if isinstance(r, str) and r]
+    if reason:
+        if reason in out:
+            out.remove(reason)
+        out.append(reason)
+    return out[-MAX_REASONS:]
+
+
+def _union_target_reasons(target_reasons: dict[str, list[str]], targets: list[str], fallback: list[str]) -> list[str]:
+    if not target_reasons:
+        return list(fallback)
+    out: list[str] = []
+    for t in targets:
+        for r in target_reasons.get(t, ()):
+            out = _append_reason(out, r)
+    return out
+
+
 def request(targets, reason: str = "", *, con=None, base=None, spawn: bool = False,
-            now_ts: float | None = None) -> dict | None:
+            now_ts: float | None = None, delay_s: float = 0.0,
+            ticket_gids=None, run_ids=None, ticket_keys=None) -> dict | None:
     normalized = normalize_targets(targets)
     p = _resolve_base(con=con, base=base)
     if p is None:
         return None
     sig = signal_path(base=p)
     ts = time.time() if now_ts is None else float(now_ts)
+    delay = float(delay_s or 0.0)
     with _signal_lock(p):
         existing = _read_signal(sig) or {}
-        merged_set = set(existing.get("targets") or []) | set(normalized)
+        existing_targets = set(existing.get("targets") or [])
+        existing_due = dict(existing.get("due_at") or {})
+        has_existing_immediate = bool(existing_targets - set(existing_due.keys()))
+        merged_set = existing_targets | set(normalized)
         merged_targets = [t for t in TARGETS if t in merged_set]
-        reasons = [r for r in (existing.get("reasons") or []) if isinstance(r, str) and r]
-        if reason:
-            if reason in reasons:
-                reasons.remove(reason)
-            reasons.append(reason)
-            reasons = reasons[-MAX_REASONS:]
-        first_at = float(existing["first_at"]) if isinstance(existing.get("first_at"), (int, float)) else ts
+        due_at = {t: float(v) for t, v in existing_due.items() if t in merged_set}
+        for t in normalized:
+            if delay > 0:
+                target_due = ts + delay
+                if t in existing_targets and t not in existing_due:
+                    continue
+                due_at[t] = min(float(due_at[t]), target_due) if t in due_at else target_due
+            else:
+                due_at.pop(t, None)
+        reasons = _append_reason(existing.get("reasons") or [], reason)
+        existing_tr = existing.get("target_reasons") or {}
+        target_reasons: dict[str, list[str]] = {}
+        for t in merged_targets:
+            cur = list(existing_tr.get(t) or ())
+            if t in normalized and reason:
+                cur = _append_reason(cur, reason)
+            else:
+                cur = _append_reason(cur, "")
+            if cur:
+                target_reasons[t] = cur
+        if delay <= 0 and not has_existing_immediate:
+            first_at = ts
+        elif isinstance(existing.get("first_at"), (int, float)):
+            first_at = float(existing["first_at"])
+        else:
+            first_at = ts
         count = int(existing.get("count") or 0) + 1
-        payload = {
+        scope, review_full = _merge_scope(
+            existing, normalized=normalized, reason=reason,
+            ticket_gids=ticket_gids, run_ids=run_ids, ticket_keys=ticket_keys,
+        )
+        payload: dict = {
             "targets": merged_targets,
             "reasons": reasons,
             "first_at": first_at,
             "last_at": ts,
             "count": count,
         }
+        if target_reasons:
+            payload["target_reasons"] = target_reasons
+        if due_at:
+            payload["due_at"] = due_at
+        if review_full:
+            payload["review_full"] = True
+        elif scope:
+            payload["scope"] = scope
         _write_atomic(sig, payload)
     nudge()
     if spawn and not core.docker() and not watcher_running(base=p):
@@ -183,15 +315,45 @@ def request(targets, reason: str = "", *, con=None, base=None, spawn: bool = Fal
     return payload
 
 
-def notify(targets, reason: str = "", *, con=None, base=None) -> dict | None:
+def notify(targets, reason: str = "", *, con=None, base=None, now_ts: float | None = None,
+           delay_s: float = 0.0, ticket_gids=None, run_ids=None, ticket_keys=None) -> dict | None:
     try:
-        return request(targets, reason=reason, con=con, base=base, spawn=False)
+        return request(targets, reason=reason, con=con, base=base, spawn=False, now_ts=now_ts,
+                       delay_s=delay_s, ticket_gids=ticket_gids, run_ids=run_ids, ticket_keys=ticket_keys)
     except (OSError, ValueError):
         return None
 
 
-def consume(*, con=None, base=None, only_if_ready: bool = False, now_ts: float | None = None,
-            debounce_s: float = DEBOUNCE_S, max_wait_s: float = MAX_DEBOUNCE_S) -> dict | None:
+def adaptive_delay(con, key: str, fingerprint: str | None, *, schedule=ADAPTIVE_BACKOFF_S) -> float | None:
+    state = dict(core.meta_get(con, ADAPTIVE_POLL_META_KEY) or {})
+    if fingerprint is None:
+        if key in state:
+            del state[key]
+            core.meta_set(con, ADAPTIVE_POLL_META_KEY, state)
+        return None
+    prev = state.get(key)
+    if isinstance(prev, dict) and prev.get("fp") == fingerprint:
+        step = min(int(prev.get("step", 0)) + 1, len(schedule) - 1)
+    else:
+        step = 0
+    state[key] = {"fp": fingerprint, "step": step}
+    core.meta_set(con, ADAPTIVE_POLL_META_KEY, state)
+    return float(schedule[step])
+
+
+def schedule_adaptive(con, key: str, targets, fingerprint: str | None, *, reason: str,
+                      schedule=ADAPTIVE_BACKOFF_S, now_ts: float | None = None,
+                      ticket_gids=None, run_ids=None) -> float | None:
+    delay = adaptive_delay(con, key, fingerprint, schedule=schedule)
+    if delay is not None:
+        notify(targets, reason=reason, con=con, now_ts=now_ts, delay_s=delay,
+               ticket_gids=ticket_gids, run_ids=run_ids)
+    return delay
+
+
+def consume(*, con=None, base=None, only_if_ready: bool = False, include_delayed: bool = False,
+            now_ts: float | None = None, debounce_s: float = DEBOUNCE_S,
+            max_wait_s: float = MAX_DEBOUNCE_S) -> dict | None:
     p = _resolve_base(con=con, base=base)
     if p is None:
         return None
@@ -200,10 +362,58 @@ def consume(*, con=None, base=None, only_if_ready: bool = False, now_ts: float |
         payload = _read_signal(sig)
         if not payload:
             return None
-        if only_if_ready and not ready(payload, now_ts=now_ts, debounce_s=debounce_s, max_wait_s=max_wait_s):
+        if include_delayed and not only_if_ready:
+            sig.unlink(missing_ok=True)
+            return payload
+        due = ready_targets(payload, now_ts=now_ts, debounce_s=debounce_s, max_wait_s=max_wait_s,
+                            respect_debounce=only_if_ready)
+        if not due:
             return None
-        sig.unlink(missing_ok=True)
-        return payload
+        remaining = [tgt for tgt in payload["targets"] if tgt not in due]
+        if not remaining:
+            sig.unlink(missing_ok=True)
+            return payload
+        due_at = payload.get("due_at") or {}
+        all_tr = payload.get("target_reasons") or {}
+        rem_tr = {t: list(all_tr[t]) for t in remaining if t in all_tr and all_tr[t]}
+        due_tr = {t: list(all_tr[t]) for t in due if t in all_tr and all_tr[t]}
+        rem_payload = {
+            "targets": remaining,
+            "reasons": _union_target_reasons(all_tr, remaining, payload.get("reasons") or []),
+            "first_at": payload.get("first_at"),
+            "last_at": payload.get("last_at"),
+            "count": payload.get("count"),
+        }
+        if rem_tr:
+            rem_payload["target_reasons"] = rem_tr
+        rem_due = {t: due_at[t] for t in remaining if t in due_at}
+        if rem_due:
+            rem_payload["due_at"] = rem_due
+        if "review" in remaining:
+            if payload.get("review_full"):
+                rem_payload["review_full"] = True
+            elif payload.get("scope"):
+                rem_payload["scope"] = payload["scope"]
+        _write_atomic(sig, rem_payload)
+
+        consumed = {
+            "targets": due,
+            "reasons": _union_target_reasons(all_tr, due, payload.get("reasons") or []),
+            "first_at": payload.get("first_at"),
+            "last_at": payload.get("last_at"),
+            "count": payload.get("count"),
+        }
+        if due_tr:
+            consumed["target_reasons"] = due_tr
+        due_subset = {t: due_at[t] for t in due if t in due_at}
+        if due_subset:
+            consumed["due_at"] = due_subset
+        if "review" in due:
+            if payload.get("review_full"):
+                consumed["review_full"] = True
+            elif payload.get("scope"):
+                consumed["scope"] = payload["scope"]
+        return consumed
 
 
 @contextmanager
@@ -247,12 +457,16 @@ def tick_busy(*, base=None) -> bool:
         return False
 
 
-def spawn_targeted_tick(targets, *, base=None) -> subprocess.Popen:
+def spawn_targeted_tick(targets, *, base=None, context: dict | None = None) -> subprocess.Popen:
     normalized = normalize_targets(targets)
     p = _resolve_base(base=base) or core.DB_PATH
     lp = log_path(base=p)
     lp.parent.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "PYTHONPATH": str(core.ROOT), "TP_DB": str(p.resolve())}
+    if context:
+        ctx = {k: context[k] for k in ("reasons", "target_reasons", "scope", "review_full") if k in context}
+        if ctx:
+            env["TP_WAKE_CONTEXT"] = json.dumps(ctx, ensure_ascii=False)
     with lp.open("a", encoding="utf-8") as log:
         return subprocess.Popen(
             [sys.executable, "-m", "ticket_pilot.cli", "tick", "--wake", *normalized],
@@ -292,6 +506,9 @@ def _drain_ready(p: Path, *, debounce_s: float, max_wait_s: float, poll_s: float
                 return ran
             rem = wait_remaining(payload, debounce_s=debounce_s, max_wait_s=max_wait_s)
             if rem is not None and rem > 0:
+                due_at = payload.get("due_at") or {}
+                if all(t in due_at for t in payload["targets"]) and rem > max(max_wait_s, debounce_s):
+                    return ran
                 time.sleep(min(rem, poll_s))
                 continue
             if tick_busy(base=p):
@@ -310,7 +527,7 @@ def _drain_ready(p: Path, *, debounce_s: float, max_wait_s: float, poll_s: float
             targets = list(consumed["targets"])
             if run_tick is None:
                 from . import tick
-                tick.run_tick(wake_targets=tuple(targets), wake_only=True)
+                tick.run_tick(wake_targets=tuple(targets), wake_only=True, wake_context=consumed)
             else:
                 run_tick(wake_targets=tuple(targets), wake_only=True)
             for t in targets:
@@ -345,7 +562,6 @@ def drain(*, base=None, debounce_s: float = DEBOUNCE_S, max_wait_s: float = MAX_
 def start_watcher(stop: threading.Event, *, spawn=None, base=None, debounce_s: float = DEBOUNCE_S,
                   max_wait_s: float = MAX_DEBOUNCE_S, poll_s: float = POLL_S) -> threading.Thread:
     p = _resolve_base(base=base) or core.DB_PATH
-    spawner = spawn or (lambda targets: spawn_targeted_tick(targets, base=p))
 
     def loop():
         with hold_watcher_lock(base=p) as lock:
@@ -365,9 +581,18 @@ def start_watcher(stop: threading.Event, *, spawn=None, base=None, debounce_s: f
                         consumed = consume(base=p, only_if_ready=True, debounce_s=debounce_s, max_wait_s=max_wait_s)
                         if consumed:
                             try:
-                                proc = spawner(consumed["targets"])
+                                if spawn is None:
+                                    proc = spawn_targeted_tick(consumed["targets"], base=p, context=consumed)
+                                else:
+                                    proc = spawn(consumed["targets"])
                             except OSError as exc:
-                                request(consumed["targets"], reason=f"requeue:spawn-error:{exc}", base=p, spawn=False)
+                                scope = consumed.get("scope") if not consumed.get("review_full") else None
+                                request(
+                                    consumed["targets"], reason=f"requeue:spawn-error:{exc}", base=p, spawn=False,
+                                    ticket_gids=(scope or {}).get("ticket_gids"),
+                                    run_ids=(scope or {}).get("run_ids"),
+                                    ticket_keys=(scope or {}).get("ticket_keys"),
+                                )
                             continue
                         payload = peek(base=p)
                         rem = wait_remaining(payload, debounce_s=debounce_s, max_wait_s=max_wait_s) if payload else None

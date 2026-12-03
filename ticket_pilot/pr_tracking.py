@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from . import metrics_usage as MU
@@ -16,6 +17,7 @@ from .core import db, event, feature_base, gh_json, meta_set, now, orca_json, re
 
 # ws_comment prefix of a run that broke a brief rule (audit_pushes / merged during the agent); shows as 막힘
 VIOLATION = "BLOCKED: 규칙 위반"
+SCAN_MAX_WORKERS = 6
 
 
 def latest_run(con, gid):
@@ -47,12 +49,45 @@ def mirror_orca(r, status: str, comment: str, unread: bool = False) -> None:
         pass
 
 
-def scan(log=print, *, restage) -> dict:
+def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None) -> dict:
     con = db()
-    by_path = {w["path"]: w for w in R.worktrees(repo_paths(con))}
+    clauses = []
+    params: list = []
+    if ticket_gids:
+        gids = list(ticket_gids)
+        clauses.append(f"r.ticket_gid IN ({','.join('?' * len(gids))})")
+        params.extend(gids)
+    if run_ids:
+        rids = [int(x) for x in run_ids]
+        clauses.append(f"r.id IN ({','.join('?' * len(rids))})")
+        params.extend(rids)
+    if ticket_keys:
+        keys = [str(k).lower() for k in ticket_keys]
+        clauses.append(f"lower(t.key) IN ({','.join('?' * len(keys))})")
+        params.extend(keys)
+    scoped = bool(clauses)
+    where_scope = f" AND ({' OR '.join(clauses)})" if scoped else ""
+    runs = con.execute(
+        f"SELECT r.*, rp.github, rp.path repo_path, t.key ticket_key "
+        f"FROM runs r LEFT JOIN repos rp ON rp.name=r.repo LEFT JOIN tickets t ON t.gid=r.ticket_gid "
+        f"WHERE r.state='active'{where_scope}",
+        params,
+    ).fetchall()
+    if not runs:
+        if not scoped:
+            agent_exits(con)
+            meta_set(con, "last_scan", now())
+        restage(con)
+        con.commit()
+        res = {"active_runs": 0, "prs": 0}
+        log(f"scan: {res}")
+        return res
+
+    active_repos = {r["repo"] for r in runs if r["repo"]}
+    wt_repos = [(name, path) for name, path in repo_paths(con) if name in active_repos]
+    by_path = {w["path"]: w for w in R.worktrees(wt_repos)} if wt_repos else {}
     orca_wts = None
-    runs = con.execute("SELECT r.*, rp.github FROM runs r LEFT JOIN repos rp ON rp.name=r.repo WHERE r.state='active'").fetchall()
-    found_prs = 0
+    live_runs = []
     for r in runs:
         path = os.path.realpath(r["worktree_path"]) if r["worktree_path"] else None
         w = by_path.get(path)
@@ -82,14 +117,79 @@ def scan(log=print, *, restage) -> dict:
                         N.read_blocked(con, r["ticket_gid"])
                 con.execute("UPDATE runs SET ws_status=?, ws_comment=? WHERE id=?",
                             (status, comment, r["id"]))
-        found_prs += refresh_prs(con, r, branch)
+        live_runs.append((r, branch))
+
+    # Phase 1: parallel GitHub PR queries (no SQLite access in worker threads)
+    pr_tasks = [(r["id"], r["github"], branch) for r, branch in live_runs if r["github"] and branch]
+    fetched_prs: dict[int, object] = {}
+    if len(pr_tasks) > 1:
+        def fetch_one_pr(spec):
+            rid, gh, br = spec
+            try:
+                return rid, _fetch_prs(gh, br)
+            except Exception as exc:  # noqa: BLE001
+                return rid, exc
+
+        with ThreadPoolExecutor(max_workers=min(SCAN_MAX_WORKERS, len(pr_tasks))) as pool:
+            for rid, val in pool.map(fetch_one_pr, pr_tasks):
+                fetched_prs[rid] = val
+
+    # Phase 2: single-thread DB updates & retargeting
+    found_prs = 0
+    for r, branch in live_runs:
+        if r["github"] and branch:
+            found_prs += refresh_prs(con, r, branch, prefetched=fetched_prs.get(r["id"]))
+
+    # Phase 3: deduplicate git ls-remote/fetch per repo checkout and run across repos in parallel
+    audit_groups: dict[str, dict] = {}
+    for r, branch in live_runs:
+        pr = run_pr(con, r["id"])
+        if pr and pr["state"] == "MERGED":
+            continue
+        rp = r["repo_path"]
+        if not (r["ticket_key"] and rp and os.path.isdir(rp)):
+            continue
+        real_rp = os.path.realpath(rp)
+        grp = audit_groups.setdefault(real_rp, {"path": rp, "bases": set(), "runs": [], "specs": []})
+        grp["bases"].update(_base_branches(r["repo"]))
+        grp["runs"].append(r)
+        grp["specs"].append((r["id"], branch, r["ticket_key"], r["created_at"]))
+
+    audit_results: dict[str, tuple[dict | None, Exception | None]] = {}
+    if len(audit_groups) > 1:
+        def audit_one_repo(item):
+            key, grp = item
+            try:
+                return key, (_audit_repo_pushes(grp["path"], grp["bases"], grp["specs"]), None)
+            except Exception as exc:  # noqa: BLE001
+                return key, (None, exc)
+
+        with ThreadPoolExecutor(max_workers=min(SCAN_MAX_WORKERS, len(audit_groups))) as pool:
+            for key, res_pair in pool.map(audit_one_repo, audit_groups.items()):
+                audit_results[key] = res_pair
+    elif len(audit_groups) == 1:
+        key, grp = next(iter(audit_groups.items()))
         try:
-            audit_pushes(con, r, branch)
-        except Exception as e:  # noqa: BLE001  (network/git trouble: try again next scan)
-            event(con, "error", f"audit {r['worktree_name']}: {str(e)[:300]}", r["ticket_gid"])
-    agent_exits(con)
+            audit_results[key] = (_audit_repo_pushes(grp["path"], grp["bases"], grp["specs"]), None)
+        except Exception as exc:  # noqa: BLE001
+            audit_results[key] = (None, exc)
+
+    for key, grp in audit_groups.items():
+        hits, err = audit_results.get(key, ({}, None))
+        if err is not None:
+            for r in grp["runs"]:
+                event(con, "error", f"audit {r['worktree_name']}: {str(err)[:300]}", r["ticket_gid"])
+            continue
+        for r in grp["runs"]:
+            if hit := (hits or {}).get(r["id"]):
+                b, sha7 = hit
+                flag_violation(con, r, f"[{r['ticket_key']}] 커밋 {sha7}이 PR 없이 {b} 브랜치에 바로 올라갔어요", sha7)
+
+    # Phase 4: single-thread agent exits, restage, and commit
+    agent_exits(con, run_ids=[r["id"] for r in runs] if scoped else None)
     restage(con)
-    meta_set(con, "last_scan", now())
+    if not scoped:
+        meta_set(con, "last_scan", now())
     con.commit()
     res = {"active_runs": len(runs), "prs": found_prs}
     log(f"scan: {res}")
@@ -128,14 +228,21 @@ def _retarget_pr(con, r, t, pr) -> None:
     event(con, "retarget", f"PR #{pr['number']} base {old_base} -> {target}", r["ticket_gid"])
 
 
-def refresh_prs(con, r, branch) -> int:
+def _fetch_prs(github: str, branch: str):
+    return gh_json(["pr", "list", "--repo", github, "--head", branch, "--state", "all",
+                    "--json", "number,url,state,isDraft,headRefOid,title,createdAt,updatedAt,baseRefName,mergedAt,mergeCommit,mergeable"])
+
+
+def refresh_prs(con, r, branch, *, prefetched=None) -> int:
     """Refresh the run's PRs from GitHub, retargeting open PRs as their ticket's base changes."""
     if not r["github"] or not branch:
         return 0
     found_prs = 0
+    if isinstance(prefetched, Exception):
+        event(con, "error", f"gh pr list {r['github']} {branch}: {prefetched}", r["ticket_gid"])
+        return 0
     try:
-        prs = gh_json(["pr", "list", "--repo", r["github"], "--head", branch, "--state", "all",
-                       "--json", "number,url,state,isDraft,headRefOid,title,createdAt,updatedAt,baseRefName,mergedAt,mergeCommit,mergeable"])
+        prs = prefetched if prefetched is not None else _fetch_prs(r["github"], branch)
     except Exception as e:  # noqa: BLE001
         event(con, "error", f"gh pr list {r['github']} {branch}: {e}", r["ticket_gid"])
         return 0
@@ -176,13 +283,15 @@ def refresh_prs(con, r, branch) -> int:
     return found_prs
 
 
-def agent_exits(con) -> None:
+def agent_exits(con, *, run_ids=None) -> None:
     """An agent whose process ended while its run is still in-progress never ran `tp ws-set`: exit 0 with an open
     PR counts as in-review, anything else as BLOCKED (with the agent's last message) so the owner sees it on the dashboard.
     An agent still running after settings agent_max_min is stopped and counts as BLOCKED too."""
     limit = int(settings().get("agent_max_min") or 0)
+    where_ids = f" AND id IN ({','.join('?' * len(run_ids))})" if run_ids else ""
+    params = tuple(int(x) for x in run_ids) if run_ids else ()
     for r in con.execute("SELECT * FROM runs WHERE state='active' AND (ws_status='in-progress' OR ws_status IS NULL) "
-                         "AND terminal IS NOT NULL").fetchall():
+                         f"AND terminal IS NOT NULL{where_ids}", params).fetchall():
         if not R.is_handle(r["terminal"]):
             continue  # legacy Orca run: Orca's workspace status (scan) decides
         alive, code = R.agent_state(r["terminal"])
@@ -255,6 +364,38 @@ def _base_branches(repo: str) -> set[str]:
     return names
 
 
+def _audit_repo_pushes(repo_path: str, base_branches: set[str],
+                       run_specs: list[tuple[int, str | None, str, str]]) -> dict[int, tuple[str, str] | None]:
+    heads = run(["git", "-C", repo_path, "ls-remote", "--heads", "origin"], timeout=60).stdout
+    remote = {ln.split("refs/heads/", 1)[1] for ln in heads.splitlines() if "refs/heads/" in ln}
+    # milestone branches take subtask PRs through tp's merge only, like a staging branch
+    targets_by_run = {
+        rid: sorted(((base_branches & remote) | {h for h in remote if h.startswith(M.PREFIX)}) - {branch or ""})
+        for rid, branch, _, _ in run_specs
+    }
+    all_targets = sorted({b for ts in targets_by_run.values() for b in ts})
+    if not all_targets:
+        return {}
+    run(["git", "-C", repo_path, "fetch", "-q", "--no-tags", "origin",
+         *[f"+refs/heads/{b}:refs/remotes/origin/{b}" for b in all_targets]], timeout=120)
+    hits: dict[int, tuple[str, str] | None] = {}
+    for rid, _, ticket_key, created_at in run_specs:
+        tag = f"[{ticket_key}]"
+        hit = None
+        for b in targets_by_run[rid]:
+            out = run(["git", "-C", repo_path, "log", "--format=%H%x1f%s", "-F", f"--grep={tag}", "-i",
+                       f"--since={created_at}", f"refs/remotes/origin/{b}"], timeout=60).stdout
+            for ln in out.splitlines():
+                sha, _, subj = ln.partition("\x1f")
+                if subj.lower().startswith(tag.lower()):
+                    hit = (b, sha[:7])
+                    break
+            if hit:
+                break
+        hits[rid] = hit
+    return hits
+
+
 def audit_pushes(con, r, branch: str | None) -> None:
     """A commit of this ticket ("[KEY] ..." subject, the brief's commit format) on a base branch while its PR is not
     merged = the agent pushed there directly. Checked on every scan of an active run."""
@@ -265,24 +406,10 @@ def audit_pushes(con, r, branch: str | None) -> None:
     rp = con.execute("SELECT path FROM repos WHERE name=?", (r["repo"],)).fetchone()
     if not (t and t["key"] and rp and rp["path"] and os.path.isdir(rp["path"])):
         return
-    heads = run(["git", "-C", rp["path"], "ls-remote", "--heads", "origin"], timeout=60).stdout
-    remote = {ln.split("refs/heads/", 1)[1] for ln in heads.splitlines() if "refs/heads/" in ln}
-    # milestone branches take subtask PRs through tp's merge only, like a staging branch
-    targets = sorted(((_base_branches(r["repo"]) & remote) | {h for h in remote if h.startswith(M.PREFIX)})
-                     - {branch or ""})
-    if not targets:
-        return
-    run(["git", "-C", rp["path"], "fetch", "-q", "--no-tags", "origin",
-         *[f"+refs/heads/{b}:refs/remotes/origin/{b}" for b in targets]], timeout=120)
-    tag = f"[{t['key']}]"
-    for b in targets:
-        out = run(["git", "-C", rp["path"], "log", "--format=%H%x1f%s", "-F", f"--grep={tag}", "-i",
-                   f"--since={r['created_at']}", f"refs/remotes/origin/{b}"], timeout=60).stdout
-        for ln in out.splitlines():
-            sha, _, subj = ln.partition("\x1f")
-            if subj.lower().startswith(tag.lower()):
-                flag_violation(con, r, f"{tag} 커밋 {sha[:7]}이 PR 없이 {b} 브랜치에 바로 올라갔어요", sha[:7])
-                return
+    hits = _audit_repo_pushes(rp["path"], _base_branches(r["repo"]), [(r["id"], branch, t["key"], r["created_at"])])
+    if hit := hits.get(r["id"]):
+        b, sha7 = hit
+        flag_violation(con, r, f"[{t['key']}] 커밋 {sha7}이 PR 없이 {b} 브랜치에 바로 올라갔어요", sha7)
 
 
 def ws_set(status: str, comment: str, path: str = ".", *, restage) -> None:
@@ -324,5 +451,6 @@ def ws_set(status: str, comment: str, path: str = ".", *, restage) -> None:
     if any((row := con.execute("SELECT stage FROM tickets WHERE gid=?", (r["ticket_gid"],)).fetchone())
            and row["stage"] == "conflict" for r in rows):
         targets.append("dispatch")
-    wake.notify(targets, reason=f"ws-set:{status}", con=con)
+    wake.notify(targets, reason=f"ws-set:{status}", con=con,
+                ticket_gids=[r["ticket_gid"] for r in rows], run_ids=[r["id"] for r in rows])
     print(f"{status}: {comment}")

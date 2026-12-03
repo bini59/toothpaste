@@ -247,7 +247,8 @@ def post_approve(req, body):
 def post_check_override(req, body):
     # The owner ignores the tp checks of the open head with a reason: it goes to the AI review, not back to the agent
     R.override_checks(body["ticket"], body.get("reason") or "")
-    wake.notify(("review",), reason="http:check-override")
+    wake.notify(("review",), reason="http:check-override",
+                ticket_gids=[body["ticket"]], ticket_keys=[body["ticket"]])
     return req._send(200, {"ok": True})
 
 

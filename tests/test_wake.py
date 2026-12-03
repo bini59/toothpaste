@@ -88,6 +88,59 @@ class WakeSignalTest(unittest.TestCase):
         self.assertEqual(got["targets"], list(wake.TARGETS))
         self.assertEqual(got["count"], 25)
 
+    def test_delayed_wakes_partial_consume_and_immediate_override(self):
+        # Delayed release wake is not consumed early, while immediate dispatch wake is consumed on its own.
+        wake.request(("release",), reason="poll:deploy", base=self.db_path, spawn=False, now_ts=100.0, delay_s=5.0)
+        self.assertIsNone(wake.consume(base=self.db_path, only_if_ready=False, now_ts=102.0))
+        self.assertAlmostEqual(wake.wait_remaining(wake.peek(base=self.db_path), now_ts=102.0), 3.0)
+
+        wake.request(("dispatch",), reason="http:assign", base=self.db_path, spawn=False, now_ts=102.0)
+        self.assertIsNone(wake.consume(base=self.db_path, only_if_ready=True, now_ts=102.1))
+        consumed = wake.consume(base=self.db_path, only_if_ready=True, now_ts=102.6)
+        self.assertEqual(consumed["targets"], ["dispatch"])
+        self.assertEqual(consumed["reasons"], ["http:assign"])
+        rem = wake.peek(base=self.db_path)
+        self.assertEqual(rem["targets"], ["release"])
+        self.assertEqual(rem["reasons"], ["poll:deploy"])
+        self.assertEqual(rem["target_reasons"], {"release": ["poll:deploy"]})
+        self.assertEqual(rem["due_at"], {"release": 105.0})
+
+        # An immediate request for the same target clears its pending due_at delay.
+        wake.request(("release",), reason="http:approve", base=self.db_path, spawn=False, now_ts=103.0)
+        self.assertNotIn("due_at", wake.peek(base=self.db_path))
+        self.assertEqual(wake.consume(base=self.db_path, only_if_ready=True, now_ts=103.6)["targets"], ["release"])
+
+    def test_adaptive_delay_and_schedule_adaptive_backoff_and_reset(self):
+        con = core.db()
+        self.addCleanup(core.close_db, con)
+        delays = [wake.schedule_adaptive(con, "deploy", ("release",), "fp1", reason="poll:deploy", now_ts=200.0 + i)
+                  for i in range(5)]
+        self.assertEqual(delays, [3.0, 5.0, 10.0, 15.0, 15.0])
+        self.assertEqual(wake.peek(base=self.db_path)["due_at"]["release"], 203.0)  # earliest due_at kept
+
+        # State fingerprint change resets backoff to 3s.
+        self.assertEqual(wake.adaptive_delay(con, "deploy", "fp2"), 3.0)
+        # Clearing fingerprint removes adaptive state.
+        self.assertIsNone(wake.schedule_adaptive(con, "deploy", ("release",), None, reason="poll:deploy"))
+        self.assertEqual(core.meta_get(con, wake.ADAPTIVE_POLL_META_KEY), {})
+        wake.consume(base=self.db_path, include_delayed=True)
+
+    def test_review_scope_coalescing_and_widening(self):
+        # Scoped review wakes union their targets and ignore unrelated dispatch wakes.
+        p1 = wake.request(("review",), reason="ws-set:in-review", base=self.db_path, spawn=False,
+                          ticket_gids=["T1"], run_ids=[10])
+        self.assertEqual(p1["scope"], {"run_ids": [10], "ticket_gids": ["T1"]})
+        p2 = wake.request(("dispatch",), reason="http:assign", base=self.db_path, spawn=False)
+        self.assertEqual(p2["scope"], {"run_ids": [10], "ticket_gids": ["T1"]})
+        p3 = wake.request(("review",), reason="agent-exit:APP-2", base=self.db_path, spawn=False)
+        self.assertEqual(p3["scope"], {"run_ids": [10], "ticket_gids": ["T1"], "ticket_keys": ["APP-2"]})
+
+        # An unscoped review wake widens to a full scan and clears narrow scope.
+        p4 = wake.request(("review",), reason="manual", base=self.db_path, spawn=False)
+        self.assertTrue(p4["review_full"])
+        self.assertNotIn("scope", p4)
+        wake.consume(base=self.db_path, include_delayed=True)
+
 
 class WakeHostAndDockerTest(unittest.TestCase):
     def setUp(self):
