@@ -96,17 +96,48 @@ test("filters out Claude/GPT groups from Antigravity and renders a single Row la
   assert.match(expanded, /class="flex min-w-0 flex-1 gap-2"/);
   assert.match(expanded, /<span class="block truncate">Antigravity<\/span>/);
   assert.equal((expanded.match(/role="progressbar"/g) || []).length, 2);
-  assert.match(expanded, /aria-label="주간 사용량"[^>]*aria-valuenow="26"/);
+  assert.deepEqual(
+    [...expanded.matchAll(/aria-label="([^"]+)"/g)].map(([, label]) => label),
+    ["에이전트 사용량", "5시간 사용량", "7일 사용량"],
+  );
   assert.match(expanded, /aria-label="5시간 사용량"[^>]*aria-valuenow="100"/);
+  assert.match(expanded, /aria-label="7일 사용량"[^>]*aria-valuenow="26"/);
   assert.deepEqual(labels(expanded).map(([, , text]) => text), ["18:30 리셋"]);
-  assert.doesNotMatch(expanded, /Claude|GPT|77%|55%|33%|11\/29/);
-  assert.match(expanded, /title="Antigravity 주간 18:30 리셋 · 5시간 잔여 0 \? 리셋"/);
+  assert.doesNotMatch(expanded, /Claude|GPT|77%|55%|33%|11\/29|주간/);
+  assert.match(expanded, /title="Antigravity 5시간 잔여 0 \? 리셋 · 7일 18:30 리셋"/);
 
   const collapsed = render(agyUsage, true);
   assert.match(collapsed, /lg:flex-col lg:items-stretch lg:gap-0\.5/);
   assert.match(collapsed, /<span class="block truncate lg:sr-only">Antigravity<\/span><span class="hidden lg:inline" aria-hidden="true">agy<\/span>/);
   assert.ok(labels(collapsed).every(([, classes]) => classes.endsWith(" lg:hidden")));
-  assert.match(collapsed, /title="Antigravity 주간 18:30 리셋 · 5시간 잔여 0 \? 리셋"/);
+  assert.match(collapsed, /title="Antigravity 5시간 잔여 0 \? 리셋 · 7일 18:30 리셋"/);
+});
+
+test("sorts Antigravity buckets so 5시간 precedes 7일 even when input is reversed or has extra buckets", ({ mock }) => {
+  mock.timers.enable({ apis: ["Date"], now });
+  const reversed = render({
+    agy: {
+      groups: [
+        {
+          name: "Gemini Models",
+          limits: [
+            { name: "Daily Limit", used: 10, remaining: null, reset_at: "2026-11-28T08:00:00Z" },
+            { name: "7d Limit", used: 40, remaining: 60, reset_at: "2026-11-29T10:00:00Z" },
+            { name: "5h Limit", used: 80, remaining: 20, reset_at: "2026-11-28T09:30:00Z" },
+          ],
+        },
+      ],
+    },
+  }, false);
+  assert.deepEqual(
+    [...reversed.matchAll(/aria-label="([^"]+)"/g)].map(([, label]) => label),
+    ["에이전트 사용량", "5시간 사용량", "7일 사용량"],
+  );
+  assert.match(reversed, /aria-label="5시간 사용량"[^>]*aria-valuenow="80"/);
+  assert.match(reversed, /aria-label="7일 사용량"[^>]*aria-valuenow="40"/);
+  assert.deepEqual(labels(reversed).map(([, , text]) => text), ["18:30 리셋", "11/29 19:00 리셋"]);
+  assert.match(reversed, /title="Antigravity 5시간 잔여 20 18:30 리셋 · 7일 잔여 60 11\/29 19:00 리셋"/);
+  assert.doesNotMatch(reversed, /1일|10%|17:00/);
 });
 
 test("renders Antigravity error states and empty filtered groups using the Row note and tooltip pattern", ({ mock }) => {
@@ -149,7 +180,7 @@ test("renders Antigravity error states and empty filtered groups using the Row n
           limits: [
             { name: "Daily Limit", used: 10, remaining: undefined, reset_at: "invalid" },
             { name: "15h Window", used: 20, remaining: null, reset_at: "2026-11-28T09:30:00Z" },
-            { name: "Weekly Limit", used: 90, remaining: null, reset_at: "2026-11-29T10:00:00Z" },
+            { name: "Monthly Limit", used: 90, remaining: null, reset_at: "2026-11-29T10:00:00Z" },
           ],
         },
       ],
