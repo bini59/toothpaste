@@ -94,6 +94,8 @@ _COLUMNS = {
     # deploy.py (배포 page): mode NULL = the weekday train. state_json = resumable step state, lock_until = tick claim
     "releases": {"mode": "TEXT", "ticket_gid": "TEXT", "step": "TEXT", "state_json": "TEXT", "version": "TEXT",
                  "requested_at": "TEXT", "lock_until": "TEXT"},
+    # TOOTHPASTE-196: GitHub Actions created_at for CI/CD queue time (created_at -> run_started_at on attempt 1)
+    "metric_ci_runs": {"created_at": "REAL"},
 }
 
 

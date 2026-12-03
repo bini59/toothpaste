@@ -382,6 +382,84 @@ class MetricsCiTests(unittest.TestCase):
         self.assertEqual(period["ci"]["measures"]["ci_runs_per_ticket_agy"],
                          {"mean": 2.0, "p50": 2.0, "p75": 2.0, "p99": 2.0, "n": 1})
 
+    def test_ci_cd_queue_time_and_migration(self):
+        # Simulate a pre-migration metric_ci_runs table without created_at, then migrate.
+        legacy = sqlite3.connect(":memory:")
+        legacy.row_factory = sqlite3.Row
+        legacy.executescript(core.SCHEMA)
+        core._migrate(legacy)
+        legacy.execute("ALTER TABLE metric_ci_runs DROP COLUMN created_at")
+        legacy.execute("INSERT INTO repos(name,github) VALUES('tp','o/tp')")
+        legacy.execute("INSERT INTO runs(ticket_gid,repo,branch) VALUES('t1','tp','tp/a-1')")
+        legacy.execute("INSERT INTO prs(url,ticket_gid,repo,number,prod_at) VALUES('t1','t1','tp',1,'2026-11-18T00:00:00Z')")
+        legacy.execute("""INSERT INTO metric_ci_runs(repo,run_id,run_attempt,workflow,head_branch,run_started_at,updated_at,conclusion)
+                          VALUES('tp',99,1,'test','tp/a-1',?,?,'success')""", (NOW - 3600, NOW - 3300))
+        core.meta_set(legacy, metrics_ci.STATUS, {"at": NOW, "ok": True, "failed": {}})
+        legacy.commit()
+        core._migrate(legacy)
+        cols = {r[1] for r in legacy.execute("PRAGMA table_info(metric_ci_runs)")}
+        self.assertIn("created_at", cols)
+        rep = metrics.report(legacy, at=NOW, rules=RULES)["period"]
+        # Legacy row retains execution time while missing created_at is omitted from queue time.
+        self.assertEqual(rep["values"]["ci_per_ticket"], {"value": 5.0, "n": 1})
+        self.assertEqual(rep["values"]["ci_queue_per_ticket"], {"value": None, "n": 0})
+        # A ticket mixing a pre-migration attempt-1 run (created_at NULL) and a post-migration attempt-1 run
+        # keeps ci_per_ticket but omits the partial queue sum.
+        legacy.execute("""INSERT INTO metric_ci_runs(repo,run_id,run_attempt,workflow,head_branch,created_at,run_started_at,updated_at,conclusion)
+                          VALUES('tp',100,1,'lint','tp/a-1',?,?,?,'success')""", (NOW - 3060, NOW - 3000, NOW - 2820))
+        legacy.commit()
+        rep_mixed = metrics.report(legacy, at=NOW, rules=RULES)["period"]
+        self.assertEqual(rep_mixed["values"]["ci_per_ticket"], {"value": 8.0, "n": 1})
+        self.assertEqual(rep_mixed["values"]["ci_queue_per_ticket"], {"value": None, "n": 0})
+        legacy.close()
+
+        # Marker comparison + attempt 1 queue time vs attempt 2 rerun exclusion
+        mark = timestamp("2026-11-18T00:00:00Z")
+        self.con.execute("INSERT INTO metric_markers(at,label,kind) VALUES(?,'ci-runner','manual')", (mark,))
+        self.con.execute("INSERT INTO runs(ticket_gid,repo,branch) VALUES('t3','tp','tp/a-3')")
+        self.con.execute("INSERT INTO prs(url,ticket_gid,repo,number,prod_at) VALUES('t3','t3','tp',3,'2026-11-19T12:00:00Z')")
+        self.con.execute("INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,tool) VALUES('d','work','t3',1,'agy')")
+        runs = [
+            # Before marker (t1 produced 2026-11-18T00:00:00Z -> strictly before mark): 90s queue + 5m exec
+            run(1, "tp/a-1", "2026-11-17T00:01:30Z", 5, created="2026-11-17T00:00:00Z"),
+            # Attempt 2 re-run created 13 days earlier: must NOT count its 13-day gap as queue time!
+            run(1, "tp/a-1", "2026-11-17T01:00:00Z", 3, attempt=2, created="2026-11-04T00:00:00Z"),
+            # Release PR #40 before marker: 60s queue + 4m exec
+            run(2, "staging", "2026-11-17T02:01:00Z", 4, workflow="release", sha="rel1", prs=[(40, "main")],
+                created="2026-11-17T02:00:00Z"),
+            # After marker (t3 produced 2026-11-19T12:00:00Z): 6s queue (0.1m) + 2m exec
+            run(3, "tp/a-3", "2026-11-19T00:00:06Z", 2, created="2026-11-19T00:00:00Z"),
+            # Release PR #41 after marker: 12s queue (0.2m) + 3m exec
+            run(4, "staging", "2026-11-19T01:00:12Z", 3, workflow="release", sha="rel2", prs=[(41, "main")],
+                created="2026-11-19T01:00:00Z"),
+        ]
+        # Update t1 prod_at slightly before mark so it falls into "before" [mark-14d, mark)
+        self.con.execute("UPDATE prs SET prod_at='2026-11-17T23:00:00Z' WHERE ticket_gid='t1'")
+        self.con.commit()
+        self.collect(FakeGitHub(runs, attempts={(1, 1): runs[0]}))
+        report = metrics.report(self.con, mark_id=1, days=7, at=NOW, rules=RULES)
+        period = report["period"]
+        self.assertEqual(period["values"]["ci_queue_per_ticket"], {"value": 0.8, "n": 2})  # (1.5 + 0.1) / 2
+        self.assertEqual(period["values"]["ci_queue_per_ticket_codex"], {"value": 1.5, "n": 1})
+        self.assertEqual(period["values"]["ci_queue_per_ticket_agy"], {"value": 0.1, "n": 1})
+        self.assertEqual(period["values"]["cd_queue_per_release"], {"value": 0.6, "n": 2})  # (1.0 + 0.2) / 2
+        workflows = {w["workflow"]: w for w in period["ci"]["workflows"]}
+        self.assertEqual(workflows["test"]["queue"], {"mean": 0.8, "p50": 0.8, "p75": 1.15, "p99": 1.486, "n": 2})
+        self.assertEqual(workflows["release"]["queue"], {"mean": 0.6, "p50": 0.6, "p75": 0.8, "p99": 0.992, "n": 2})
+        before_vals = report["comparison"]["before"]["values"]
+        after_vals = report["comparison"]["after"]["values"]
+        self.assertEqual(before_vals["ci_queue_per_ticket"], {"value": 1.5, "n": 1})
+        self.assertEqual(before_vals["cd_queue_per_release"], {"value": 1.0, "n": 1})
+        self.assertEqual(after_vals["ci_queue_per_ticket"], {"value": 0.1, "n": 1})
+        self.assertEqual(after_vals["cd_queue_per_release"], {"value": 0.2, "n": 1})
+
+        # Failed repo excludes its runs from queue metrics too
+        core.meta_set(self.con, metrics_ci.STATUS, {"at": NOW, "ok": True, "failed": {"tp": "500"}})
+        self.con.commit()
+        failed_period = metrics.report(self.con, at=NOW, rules=RULES)["period"]
+        self.assertEqual(failed_period["values"]["ci_queue_per_ticket"], {"value": None, "n": 0})
+        self.assertEqual(failed_period["values"]["cd_queue_per_release"], {"value": None, "n": 0})
+
 
 if __name__ == "__main__":
     unittest.main()

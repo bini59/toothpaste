@@ -154,7 +154,7 @@ CREATE TABLE IF NOT EXISTS metric_review_tokens (
 CREATE TABLE IF NOT EXISTS metric_ci_runs (
   repo TEXT NOT NULL, run_id INTEGER NOT NULL, run_attempt INTEGER NOT NULL,
   workflow TEXT, event TEXT, head_branch TEXT, head_sha TEXT, pr_number INTEGER, pr_base TEXT,
-  run_started_at REAL, updated_at REAL, conclusion TEXT,
+  created_at REAL, run_started_at REAL, updated_at REAL, conclusion TEXT,
   PRIMARY KEY (repo, run_id, run_attempt)
 );
 -- TOOTHPASTE-123: the split of a metric_review_tokens share (tokens = their sum). A separate table, not more columns:
