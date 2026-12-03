@@ -270,6 +270,32 @@ def merged_since(con, gid: str, since: str | None) -> list:
                        {"parent": parent, "repo": repo, "base": branch(parent), "since": since or ""}).fetchall()
 
 
+def carrying_pr(con, t, pr):
+    """Earliest merged milestone PR that shipped subtask `t`'s merged milestone-branch PR `pr`, or None."""
+    base = pr["base"] or ""
+    repo = pr["repo"]
+    if not (repo and base.startswith(PREFIX)):
+        return None
+    gid = t["gid"]
+    if gid.startswith("notion:"):
+        ms = ms_gid("notion:" + base.removeprefix(PREFIX), repo)
+    elif gid.startswith("gh:"):
+        ms = next((r["gid"] for r in con.execute(
+            "SELECT gid, parent_gid FROM tickets WHERE gid LIKE 'ms:gh:%' AND repo_override=?", (repo,)
+        ) if branch(r["parent_gid"]) == base), None)
+    else:
+        parent = t["parent_gid"]
+        ms = ms_gid(parent, repo) if parent and branch(parent) == base else None
+    if not ms:
+        return None
+    # Match complete()'s cutoff: a subtask merged at or before a milestone PR's merged_at rides with that round.
+    return con.execute("""SELECT * FROM prs
+                          WHERE ticket_gid=? AND repo=? AND state='MERGED'
+                            AND (? IS NULL OR merged_at IS NULL OR ? <= merged_at)
+                          ORDER BY COALESCE(merged_at, '9999'), number LIMIT 1""",
+                       (ms, repo, pr["merged_at"], pr["merged_at"])).fetchone()
+
+
 def stage(con, t, pr) -> str | None:
     """A milestone ticket's own stage, or None for the ordinary PR flow (pipeline.compute_stage).
     collecting (하위작업 진행 중): a subtask is still being worked on (also while the milestone PR is open: it goes back

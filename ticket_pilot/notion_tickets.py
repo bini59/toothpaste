@@ -16,7 +16,7 @@ FIELDS = {"connection_id", "data_source_id", "assignee", "people_property", "tag
           "milestone_property", "blocked_by_property"} | notion_membership.FIELDS
 # Stages of an actual Notion run. Filter membership and the pre-dispatch queue are read-only.
 WRITE_STAGES = {"dispatched", "in_progress", "blocked", "agent_done", "pr_open", "rework", "conflict",
-                "reviewed", "approving", "staged", "merged", "deploying", "closed", "done"}
+                "reviewed", "approving", "milestone", "staged", "merged", "deploying", "closed", "done"}
 SYNC_STATE = "notion_sync"
 
 
