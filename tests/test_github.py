@@ -191,7 +191,7 @@ class DeviceHttpTest(unittest.TestCase):
         self.addCleanup(mock.patch.stopall)
         connections._device.clear()
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.H)
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, args=(0.005,), daemon=True).start()
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
 

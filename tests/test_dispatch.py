@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import _fast_db
 from ticket_pilot import briefs, cleanup, core, dispatch as D, milestone, pipeline as P, review, runner
 from ticket_pilot.storage import connection
 
@@ -13,6 +14,7 @@ from ticket_pilot.storage import connection
 class DispatchFixture(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        _fast_db.seed_empty_db(self.root / "tp.db")
         self.enterContext(mock.patch.object(core, "DB_PATH", self.root / "tp.db"))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
         self.addCleanup(core.config_cache_clear)

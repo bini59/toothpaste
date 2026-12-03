@@ -28,7 +28,7 @@ D="$FAKE_DIR"
 case "$1 $2" in
   "login --device-auth")
     printf '\033[94mhttps://auth.example.test/codex/device\033[0m\n\n2. Enter this one-time code \033[90m(expires in 15 minutes)\033[0m\n   \033[94m%s\033[0m\n' "$FAKE_CODE"
-    i=0; while [ ! -f "$D/approve" ]; do sleep 0.1; i=$((i+1)); [ $i -gt 300 ] && exit 1; done
+    i=0; while [ ! -f "$D/approve" ]; do sleep 0.02; i=$((i+1)); [ $i -gt 1500 ] && exit 1; done
     [ "$(cat "$D/approve")" = deny ] && { echo "Error: denied"; exit 1; }
     touch "$D/ok"; exit 0 ;;
   "login status") [ -f "$D/ok" ] && { echo "Logged in using ChatGPT"; exit 0; }; echo "Not logged in"; exit 1 ;;
@@ -86,7 +86,7 @@ class CodexLoginTest(Base):
             st, done = A.codex_status()
             if st["state"] != "pending":
                 return st, done
-            time.sleep(0.1)
+            time.sleep(0.01)
         self.fail("still pending")
 
     def test_code_then_done(self):

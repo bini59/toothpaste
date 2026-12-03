@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import _fast_db
 from ticket_pilot import core, mode as M, server as S
 from ticket_pilot.storage import connection
 
@@ -77,7 +78,7 @@ class ModeTest(unittest.TestCase):
         self.home, self.dock, vol = t / "home", t / "docker", t / "vol"
         for d in (self.home / ".claude", self.dock, vol, t / "app" / "data", t / "repoA"):
             d.mkdir(parents=True)
-        self.db = t / "app" / "data" / "tp.db"
+        self.db = _fast_db.seed_empty_db(t / "app" / "data" / "tp.db")
         self.docker = FakeDocker(vol)
         self.addCleanup(mock.patch.stopall)
         for p in (mock.patch.object(core, "DB_PATH", self.db), mock.patch.object(connection, "_main_connections", {}),

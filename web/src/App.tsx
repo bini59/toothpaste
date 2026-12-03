@@ -3,6 +3,7 @@ import { FolderGit2, type LucideIcon, type LucideProps, LayoutGrid, RefreshCw, S
 import { Button, Header, Sidebar, cn, type BreadcrumbItem, type SidebarEntry, type SidebarItem } from "./ui";
 import { MONITORING, MONITORING_TABS, PALETTE_TABS, SECTIONS, TABS, parseProjectSub, projectHref, projectOfRepo, type Tab } from "./app/navigation";
 import { useAgentUsage, useDashboardProjects, useDashboardState } from "./app/useDashboardData";
+import { useDashboardStream } from "./app/stream";
 import { useCommandPalette, useHashNavigation } from "./app/useNavigation";
 import { CommandPalette } from "./components/CommandPalette";
 import { UsageCard } from "./components/UsageCard";
@@ -52,6 +53,7 @@ function Logo() {
 }
 
 export default function App({ me }: { me: LanMe }) {
+  useDashboardStream();
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("tp.collapsed") === "1");
   const [mobileOpen, setMobileOpen] = useState(false);
   const closeMobile = useCallback(() => setMobileOpen(false), []);

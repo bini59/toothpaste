@@ -8,6 +8,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import _fast_db
+from ticket_pilot import config, core
+from ticket_pilot.storage import connection
 
 ROOT = Path(__file__).resolve().parent.parent
 UNITS = ("ticket-pilot-dashboard.service", "ticket-pilot-tick.service", "ticket-pilot-tick.timer")
@@ -17,13 +22,20 @@ class InstallScript(unittest.TestCase):
     def prepare(self, lan: bool, linger: str = "yes", port: int | None = None, darwin: bool = False) -> tuple[Path, dict]:
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
-        db = tmp / "tp.db"
-        subprocess.run([str(ROOT / "bin" / "tp"), "config", "set", "global.lan_share",
-                        json.dumps({"enabled": lan, "org": "example-org"})], env={**os.environ, "TP_DB": str(db)},
-                       check=True, capture_output=True)
-        if port is not None:
-            subprocess.run([str(ROOT / "bin/tp"), "config", "set", "global.dashboard_port", str(port)],
-                           env={**os.environ, "TP_DB": str(db)}, check=True, capture_output=True)
+        db = _fast_db.seed_empty_db(tmp / "tp.db")
+        updates = [{"scope": "global", "value": {"lan_share": {"enabled": lan, "org": "example-org"},
+                                                 **({"dashboard_port": port} if port is not None else {})}}]
+        with mock.patch.object(core, "DB_PATH", db), \
+                mock.patch.object(connection, "_main_connections", {}), \
+                mock.patch.object(config, "backup_dir", lambda: tmp / "backups"):
+            core.config_cache_clear()
+            try:
+                config.update_many(updates, actor="cli")
+                con = connection._main_connections.get(os.getpid())
+                if con is not None:
+                    core.close_db(con)
+            finally:
+                core.config_cache_clear()
         fake = tmp / "bin"
         fake.mkdir()
         commands = {
