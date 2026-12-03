@@ -1,11 +1,11 @@
 import { useMemo, useState } from "react";
-import { ArrowDown, ArrowUp, Play, Plus, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { Badge, Button, Input, cn } from "../../ui";
 import { ConfigError, postConfig } from "../../api";
 import { Select } from "../../components/Select";
 import { Table } from "../../components/Table";
 import { ago, type Status } from "../../lib";
-import type { CheckCmd, ConfigState, DeployRule, RepoConf, State, TrialRun } from "../../types";
+import type { AgentModel, CheckCmd, ConfigState, DeployRule, RepoConf, RepoInfo, State, TrialRun } from "../../types";
 import { AgentFields } from "./AgentFields";
 import { AgentInstructions, type InstructionFileEditor } from "./AgentInstructions";
 import { AgentPreview } from "./AgentPreview";
@@ -13,7 +13,7 @@ import { Block, Check, CheckRow, Key, Row, Section, areaCls, inputCls, numCls, s
 import { SaveBar } from "./SaveBar";
 import type { SectionDef, SectionGroup } from "./Sectioned";
 import { Skills } from "./Skills";
-import { useConfigDraft } from "./useConfig";
+import { useAgentModels, useConfigDraft, useRepoInfo } from "./useConfig";
 import { num, same, text } from "./values";
 
 const TRIAL: Record<TrialRun["status"], [string, Status]> = {
@@ -28,7 +28,7 @@ const RESULT: Record<string, Status> = { pass: "success", flaky: "warning", fail
 const toRepoDraft = ({ links: _links, depends_on, ...rest }: RepoConf) => ({ ...rest, depends_on: depends_on ?? null });
 type RepoDraft = ReturnType<typeof toRepoDraft>;
 
-function Basics({ d, set, info, others }: { d: RepoDraft; set: (f: (d: RepoDraft) => void) => void; info?: ConfigState["repo_info"][string]; others: string[] }) {
+function Basics({ d, set, info, others }: { d: RepoDraft; set: (f: (d: RepoDraft) => void) => void; info?: RepoInfo | null; others: string[] }) {
   const deps = d.depends_on ?? [];
   const available = others.filter((name) => !deps.includes(name));
   const field = (k: "path" | "github" | "worktree_base" | "description", label: string, desc?: React.ReactNode) => (
@@ -88,26 +88,32 @@ const devOf = (v: NonNullable<RepoConf["dev"]>): RepoConf["dev"] => {
   return Object.keys(out).length ? out : null;
 };
 
-function AgentSection({ d, set, c }: { d: RepoDraft; set: (f: (d: RepoDraft) => void) => void; c: ConfigState }) {
+function AgentSection({ d, set, c, agentModels, modelsLoading, modelsError, agyNeonReason, onRefreshModels }: {
+  d: RepoDraft; set: (f: (d: RepoDraft) => void) => void; c: ConfigState;
+  agentModels: Record<string, AgentModel[]> | null; modelsLoading: boolean; modelsError: string;
+  agyNeonReason: string | null; onRefreshModels: () => void;
+}) {
   const g = c.config.global;
   const work = g.agents?.work?.tool ? { label: "전역 투입 카드", tool: g.agents.work.tool } : { label: "전역 설정", tool: String(g.agent || "codex") };
   return (
     <div className="flex flex-col gap-4">
-      <Section title="에이전트" desc="새로 투입하는 티켓과 수정·충돌·답장 재실행에 적용돼요. 이미 돌고 있는 에이전트는 그대로 둬요. 비우면 전역 설정 > 에이전트의 투입 카드를 따라요.">
-        <AgentFields a={d.agent || {}} c={c} inherit={work} onChange={(v) => set((x) => void (x.agent = v))} />
+      <Section title="에이전트" desc="새로 투입하는 티켓과 수정·충돌·답장 재실행에 적용돼요. 이미 돌고 있는 에이전트는 그대로 둬요. 비우면 전역 설정 > 에이전트의 투입 카드를 따라요."
+        aside={<Button size="sm" variant="secondary" onClick={onRefreshModels} loading={modelsLoading}><RefreshCw className="h-4 w-4" /> 모델 새로고침</Button>}>
+        <AgentFields a={d.agent || {}} c={c} inherit={work} agentModels={agentModels} modelsLoading={modelsLoading}
+          modelsError={modelsError} agyNeonReason={agyNeonReason} onChange={(v) => set((x) => void (x.agent = v))} />
       </Section>
       <AgentPreview draft={{ agent: g.agent, agents: g.agents?.work ? { work: g.agents.work } : {}, repo_agent: d.agent ?? null }} />
     </div>
   );
 }
 
-function TrialPanel({ name, c, dirty, onReload }: { name: string; c: ConfigState; dirty: boolean; onReload: () => void }) {
+function TrialPanel({ name, c, info, infoLoading, dirty, onReload }: { name: string; c: ConfigState; info: RepoInfo | null; infoLoading: boolean; dirty: boolean; onReload: () => void }) {
   const run = c.check_runs[name];
   const [err, setErr] = useState("");
   const [log, setLog] = useState<{ title: string; body: string } | null>(null);
   const saved = c.config.repo[name];
   const enabled = (saved.checks || []).filter((x) => !x.off).length;
-  const ref = c.repo_info[name]?.base_ref || "origin/<base>";
+  const ref = infoLoading && !info ? "확인하는 중…" : info?.base_ref || "origin/<base>";
   const start = async () => {
     setErr("");
     try {
@@ -185,7 +191,7 @@ function TrialPanel({ name, c, dirty, onReload }: { name: string; c: ConfigState
   );
 }
 
-function Checks({ name, d, set, c, onReload }: { name: string; d: RepoDraft; set: (f: (d: RepoDraft) => void) => void; c: ConfigState; onReload: () => void }) {
+function Checks({ name, d, set, c, info, infoLoading, onReload }: { name: string; d: RepoDraft; set: (f: (d: RepoDraft) => void) => void; c: ConfigState; info: RepoInfo | null; infoLoading: boolean; onReload: () => void }) {
   const upd = (i: number, k: keyof CheckCmd, v: string | boolean) =>
     set((x) => {
       const ck = x.checks[i] as unknown as Record<string, unknown>;
@@ -230,13 +236,13 @@ function Checks({ name, d, set, c, onReload }: { name: string; d: RepoDraft; set
         </Button>
       </Block>
       <Block>
-        <TrialPanel name={name} c={c} dirty={dirty} onReload={onReload} />
+        <TrialPanel name={name} c={c} info={info} infoLoading={infoLoading} dirty={dirty} onReload={onReload} />
       </Block>
     </Section>
   );
 }
 
-function Review({ d, set, c, info }: { d: RepoDraft; set: (f: (d: RepoDraft) => void) => void; c: ConfigState; info?: ConfigState["repo_info"][string] }) {
+function Review({ d, set, c, info, infoLoading }: { d: RepoDraft; set: (f: (d: RepoDraft) => void) => void; c: ConfigState; info?: RepoInfo | null; infoLoading?: boolean }) {
   const g = c.config.global.review.max_rework_rounds;
   return (
     <Section title="리뷰">
@@ -246,7 +252,7 @@ function Review({ d, set, c, info }: { d: RepoDraft; set: (f: (d: RepoDraft) => 
       </Row>
       <Row group label="REVIEW.md" desc="레포에 이 파일이 있으면 AI 리뷰가 따라요">
         <div className="flex h-9 items-center">
-          {info?.review_md ? <Badge status="success">있음</Badge> : <Badge status="draft">없음</Badge>}
+          {infoLoading && !info ? <Badge>확인하는 중…</Badge> : info?.review_md ? <Badge status="success">있음</Badge> : <Badge status="draft">없음</Badge>}
         </div>
       </Row>
     </Section>
@@ -369,7 +375,9 @@ export function RepoSettings({ name, c, s, shown, isDefault, instructionFile, on
   const saved = c.config.repo[name];
   const orig = useMemo(() => toRepoDraft(saved), [saved]);
   const { draft: d, edit: set, reset } = useConfigDraft(orig);
-  const info = c.repo_info[name];
+  const { info, loading: infoLoading, reload: reloadRepoInfo } = useRepoInfo(name, shown === "basics" || shown === "checks" || shown === "review");
+  const { models: agentModels, neonReason: agyNeonReason, loading: modelsLoading, error: modelsErr, reload: reloadModels } = useAgentModels(shown === "agent");
+  const handleReload = () => { onReload(); reloadRepoInfo(); };
   const content = REPO_SECTIONS.some(([key]) => key === shown) && (
     <>
       <div className="mb-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-xs">
@@ -381,15 +389,16 @@ export function RepoSettings({ name, c, s, shown, isDefault, instructionFile, on
       </div>
       {shown === "basics" && <Basics d={d} set={set} info={info} others={Object.keys(c.config.repo).filter((n) => n !== name)} />}
       {shown === "agent" && <div className="flex flex-col gap-4">
-        <AgentSection d={d} set={set} c={c} />
+        <AgentSection d={d} set={set} c={c} agentModels={agentModels} modelsLoading={modelsLoading}
+          modelsError={modelsErr} agyNeonReason={agyNeonReason} onRefreshModels={() => reloadModels(true)} />
         <AgentInstructions repo={name} editor={instructionFile} value={d.agent_instructions ?? ""}
           onChange={(v) => set((x) => void (x.agent_instructions = v || null))} />
       </div>}
       {shown === "skills" && <Skills repo={name} />}
-      {shown === "checks" && <Checks name={name} d={d} set={set} c={c} onReload={onReload} />}
-      {shown === "review" && <Review d={d} set={set} c={c} info={info} />}
+      {shown === "checks" && <Checks name={name} d={d} set={set} c={c} info={info} infoLoading={infoLoading} onReload={handleReload} />}
+      {shown === "review" && <Review d={d} set={set} c={c} info={info} infoLoading={infoLoading} />}
       {shown === "deploy" && <Deploy d={d} set={set} c={c} s={s} />}
-      <SaveBar dirty={!same(d, orig)} onReset={reset} onSaved={onReload}
+      <SaveBar dirty={!same(d, orig)} onReset={reset} onSaved={handleReload}
         run={(dry) => postConfig("/api/config", { scope: `repo.${name}`, value: d, dry_run: dry })} />
     </>
   );

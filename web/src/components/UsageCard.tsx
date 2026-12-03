@@ -18,6 +18,13 @@ const windowName = (minutes: number | null) => {
   if (minutes % 60 === 0) return `${minutes / 60}시간`;
   return `${minutes}분`;
 };
+const isExcludedAgyGroup = (name: string) => /claude|gpt/i.test(name);
+const agyLabel = (name: string) => {
+  if (/\b(?:five\s*hour|5\s*h(?:our)?s?)\b/i.test(name)) return "5시간";
+  if (/\b(?:week(?:ly)?|7\s*d(?:ay)?s?)\b/i.test(name)) return "주간";
+  if (/\b(?:daily|24\s*h(?:our)?s?|1\s*d(?:ay)?)\b/i.test(name)) return "1일";
+  return name;
+};
 const REASON: Record<string, string> = {
   no_token: "Claude Code 토큰 없음",
   token_expired: "Claude Code 토큰 만료",
@@ -67,12 +74,17 @@ function Bar({ m, collapsed, reset }: { m: Meter; collapsed: boolean; reset?: st
   );
 }
 
-function Row({ name, meters, note, collapsed }: { name: string; meters: Meter[]; note: string; collapsed: boolean }) {
+function Row({ name, shortName, meters, note, collapsed }: { name: string; shortName?: string; meters: Meter[]; note: string; collapsed: boolean }) {
   // collapsed (72px aside): the name moves above the bars so they stay wide enough to read
   return (
     <div className={cn("flex items-center gap-2", collapsed && "lg:flex-col lg:items-stretch lg:gap-0.5")}>
       <span className={cn("w-14 shrink-0 text-[10px] font-semibold leading-tight text-text-main", collapsed && "lg:w-full")}>
-        {name}
+        {shortName ? (
+          <>
+            <span className={cn("block truncate", collapsed && "lg:sr-only")}>{name}</span>
+            {collapsed && <span className="hidden lg:inline" aria-hidden>{shortName}</span>}
+          </>
+        ) : name}
         {note && <span className={cn("block font-normal tabular-nums text-text-muted", collapsed && "lg:hidden")}>{note}</span>}
       </span>
       <div className="flex min-w-0 flex-1 gap-2">
@@ -96,6 +108,19 @@ export function UsageCard({ usage: { claude, codex, agy }, collapsed }: { usage:
     .map((w) => ({ id: w.window, label: windowName(w.windowDurationMins),
                    used: w.remainingPercent === null ? null : 100 - w.remainingPercent,
                    resetAt: typeof w.resetAt === "number" ? w.resetAt * 1000 : null }));
+  const agyEntries = (agy?.groups || [])
+    .filter((g) => !isExcludedAgyGroup(g.name))
+    .flatMap((g) => g.limits.map((w, i) => ({
+      id: `${g.name}:${w.name}:${i}`,
+      label: agyLabel(w.name),
+      used: w.used,
+      remaining: w.remaining,
+      resetAt: iso(w.reset_at),
+    })))
+    .slice(0, 2);
+  const am: Meter[] = agyEntries.length
+    ? agyEntries.map(({ id, label, used, resetAt }) => ({ id, label, used, resetAt }))
+    : [{ id: "limit", label: "한도", used: null, resetAt: null }];
 
   // older than 15 min = at least two missed 5-minute checks; stale values keep their bars and show the last check time
   const old = (u: ClaudeUsage | CodexUsage | null | undefined) =>
@@ -106,6 +131,17 @@ export function UsageCard({ usage: { claude, codex, agy }, collapsed }: { usage:
     [`${label} ${ms.map((m) => `${m.label} ${at(m.resetAt) ?? "?"} 리셋`).join(" · ")}`,
      u?.fetched_at ? `마지막 확인 ${hhmm(u.checked_at)}` : "아직 확인 전",
      why(u)].filter(Boolean).join(" · ");
+  const agyError = agy?.error ? REASON[agy.error] ?? REASON.unavailable : "";
+  const agyTip = agyEntries.length
+    ? [
+        `Antigravity ${agyEntries.map((e) => [
+          e.label,
+          typeof e.remaining === "number" ? `잔여 ${e.remaining.toLocaleString()}` : "",
+          `${at(e.resetAt) ?? "?"} 리셋`,
+        ].filter(Boolean).join(" ")).join(" · ")}`,
+        agyError,
+      ].filter(Boolean).join(" · ")
+    : ["Antigravity", agyError || "한도 ? 리셋"].filter(Boolean).join(" · ");
 
   return (
     <div
@@ -120,37 +156,9 @@ export function UsageCard({ usage: { claude, codex, agy }, collapsed }: { usage:
       {codex !== undefined && <div title={tip("Codex", codex, xm)}>
         <Row name="Codex" meters={xm} note={note(codex) || why(codex)} collapsed={collapsed} />
       </div>}
-      {agy && (
-        <div className="space-y-1 text-[10px] leading-tight" aria-label="Antigravity 사용량">
-          <p className="font-semibold text-text-main" title="Antigravity">
-            <span className={collapsed ? "lg:hidden" : undefined}>Antigravity</span>
-            {collapsed && <span className="hidden lg:inline" aria-hidden>agy</span>}
-          </p>
-          {agy.error && <p className="text-text-muted" title={REASON[agy.error]}>
-            {agy.error === "unsupported_auth" ? "API 키는 한도 조회 미지원" : REASON[agy.error] ?? REASON.unavailable}
-          </p>}
-          {agy.groups?.map((g) => (
-            <div key={g.name} className="space-y-1">
-              <p className="truncate text-text-muted" title={g.name}>{g.name}</p>
-              {g.limits.map((w, i) => {
-                const reset = w.reset_at ? at(iso(w.reset_at)) ?? "?" : "";
-                return (
-                  <div key={i} title={`${g.name} · ${w.name}${reset ? ` · ${reset} 리셋` : ""}`}>
-                    <Bar m={{ id: w.name, label: w.name, used: w.used, resetAt: iso(w.reset_at) }} collapsed={collapsed} />
-                    {(reset || w.remaining !== null) && (
-                      <p className={cn("text-text-muted tabular-nums", collapsed && "lg:hidden")}>
-                        {w.remaining !== null && `잔여 ${w.remaining.toLocaleString()}`}
-                        {w.remaining !== null && reset && " · "}
-                        {reset && `${reset} 리셋`}
-                      </p>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          ))}
-        </div>
-      )}
+      {agy && <div title={agyTip}>
+        <Row name="Antigravity" shortName="agy" meters={am} note={agyError} collapsed={collapsed} />
+      </div>}
     </div>
   );
 }

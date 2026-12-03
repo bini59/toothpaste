@@ -116,6 +116,7 @@ class TestAntigravity(unittest.TestCase):
             mock.patch.object(runner, "gh_env", lambda env, required: env),
             mock.patch.object(accounts.U, "_creds", lambda: []),
             mock.patch.object(AGY, "_model_cache", None),
+            mock.patch.object(AGY, "_account_cache", None),
         ):
             patch.start()
             self.addCleanup(patch.stop)
@@ -168,6 +169,41 @@ class TestAntigravity(unittest.TestCase):
         self.assertEqual(body, {"agy": {"error": "unsupported_auth"}})
         self.assertEqual(self.call("POST", "/api/agents/agy/logout", {}, ip="127.0.0.1")[0], 200)
         self.assertIsNone(core.secret_get(AGY.SERVICE, AGY.API_KEY))
+
+    def test_account_cache_shared_between_accounts_and_agent_models(self):
+        from ticket_pilot import config as G
+
+        test_lan.LanTest.setUp(self)
+        self.work.joinpath("agy-login").write_text("neon")
+        calls = 0
+        real_run = AGY.subprocess.run
+
+        def counting_run(cmd, *args, **kwargs):
+            nonlocal calls
+            if cmd and cmd[-1] == "models":
+                calls += 1
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(AGY.subprocess, "run", side_effect=counting_run), \
+                mock.patch.object(G, "codex_models", return_value=[]):
+            st, acc, _ = self.call("GET", "/api/agents/accounts", ip="127.0.0.1")
+            self.assertEqual(st, 200)
+            self.assertEqual(calls, 1)
+            self.assertEqual(acc["tools"]["agy"]["account"], ["Google 계정"])
+
+            # /api/config/agent-models reuses the cached agy account/models without invoking `agy models` again.
+            st, models, _ = self.call("GET", "/api/config/agent-models", ip="127.0.0.1")
+            self.assertEqual(st, 200)
+            self.assertEqual(calls, 1)
+            self.assertIn(NEON, [m["id"] for m in models["agent_models"]["agy"]])
+
+            # Manual refresh bypasses the cache.
+            st, _, _ = self.call("GET", "/api/config/agent-models?refresh=1", ip="127.0.0.1")
+            self.assertEqual(st, 200)
+            self.assertEqual(calls, 2)
+            st, _, _ = self.call("GET", "/api/agents/accounts?refresh=1", ip="127.0.0.1")
+            self.assertEqual(st, 200)
+            self.assertEqual(calls, 3)
 
     def wait_for(self, handle):
         end = time.monotonic() + 5

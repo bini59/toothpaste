@@ -558,6 +558,16 @@ export interface ConfigChange {
   old: unknown;
   new: unknown;
 }
+export interface AgentModelsState {
+  agent_models: Record<string, AgentModel[]>;
+  agy_neon_reason?: string | null;
+}
+export interface RepoInfo {
+  repo: string;
+  path_ok: boolean;
+  review_md: boolean;
+  base_ref: string | null;
+}
 export interface ConfigState {
   config: { global: GlobalConf; repo: Record<string, RepoConf>; project: Record<string, ProjectConf> };
   read_only: string[];
@@ -566,10 +576,7 @@ export interface ConfigState {
   versions: string[];
   agents: string[];
   agent_efforts: Record<string, string[]>;
-  agent_models?: Record<string, AgentModel[]>;
-  repo_info: Record<string, { path_ok: boolean; review_md: boolean; base_ref: string | null }>;
   check_runs: Record<string, TrialRun>;
-  history: HistoryRow[];
   /** Asana projects known from the settings and synced tickets: gid -> name */
   projects: Record<string, string>;
   imported_at: string | null;

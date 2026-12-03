@@ -1,9 +1,11 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { FolderGit2, Search, Star, type LucideIcon } from "lucide-react";
 import { cn } from "../ui";
 import { getJson } from "../api";
 import type { Project } from "../types";
 import { projectHref } from "../app/navigation";
+import { queryErrorMessage, queryKeys } from "../app/query";
 
 export interface PaletteTab { key: string; label: string; group: string | null; icon: LucideIcon }
 interface Item { id: string; label: string; hint: string; href: string; icon: LucideIcon }
@@ -25,9 +27,14 @@ export function CommandPalette({ open, onClose, tabs }: { open: boolean; onClose
   const listId = useId();
   const [q, setQ] = useState("");
   const [sel, setSel] = useState(0);
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [error, setError] = useState("");
   const downOnBackdrop = useRef(false);
+  const projectsQuery = useQuery<{ projects: Project[] }>({
+    queryKey: queryKeys.projects(),
+    queryFn: ({ signal }) => getJson<{ projects: Project[] }>("/api/projects", signal),
+    enabled: open,
+  });
+  const projects = projectsQuery.data?.projects ?? [];
+  const error = projectsQuery.error ? queryErrorMessage(projectsQuery.error) : "";
 
   useEffect(() => {
     const d = ref.current;
@@ -36,8 +43,6 @@ export function CommandPalette({ open, onClose, tabs }: { open: boolean; onClose
     if (open && !d.open) {
       d.showModal(); // native modal: Esc closes, the page behind is inert (focus stays in the dialog)
       input.current?.focus();
-      getJson<{ projects: Project[] }>("/api/projects").then((r) => { setProjects(r.projects); setError(""); })
-        .catch((e) => setError(String(e)));
     } else if (!open && d.open) d.close();
   }, [open]);
 

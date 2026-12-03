@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createElement } from "react";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { prerender } from "react-dom/static";
 import { createServer } from "vite";
@@ -14,9 +15,16 @@ globalThis.localStorage = { getItem: () => null };
 globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
 
 const vite = await createServer({ appType: "custom", server: { middlewareMode: true, ws: false, watch: null } });
+const clients = [];
 try {
   const { parseHash, parseProjectSub, projectHref, routeReplacement, PALETTE_TABS } = await vite.ssrLoadModule("/src/app/navigation.ts");
+  const { createQueryClient } = await vite.ssrLoadModule("/src/app/query.ts");
   const { default: App } = await vite.ssrLoadModule("/src/App.tsx");
+  const withClient = (node) => {
+    const client = createQueryClient();
+    clients.push(client);
+    return createElement(QueryClientProvider, { client }, node);
+  };
   for (const hash of ["", "#unknown", "#toString", "#__proto__"]) {
     assert.equal(parseHash(hash).tab, "board");
   }
@@ -54,7 +62,7 @@ try {
   const render = (hash, collapsed) => {
     location.hash = hash;
     localStorage.getItem = (key) => key === "tp.collapsed" && collapsed ? "1" : null;
-    return renderToStaticMarkup(createElement(App, { me: {} }));
+    return renderToStaticMarkup(withClient(createElement(App, { me: {} })));
   };
   for (const collapsed of [false, true]) {
     const html = render("#monitoring", collapsed);
@@ -77,11 +85,12 @@ try {
   }
   for (const route of compactionRoutes) {
     location.hash = `#${route}`;
-    const { prelude } = await prerender(createElement(App, { me: {} }));
+    const { prelude } = await prerender(withClient(createElement(App, { me: {} })));
     const html = await new Response(prelude).text();
     assert.match(html, /<main\b[^]*?<a\b[^>]+href="#metrics\/chat-compactions"[^>]+aria-current="page"/);
   }
   console.log("monitoring navigation check ok");
 } finally {
+  for (const client of clients) client.clear();
   await vite.close();
 }
