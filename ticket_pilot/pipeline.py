@@ -295,7 +295,12 @@ def adopt(ticket_ref: str, worktree_ref: str, repo_name: str | None = None):
 # ---------------------------------------------------------------- scan and review entry points
 # Supply the shared stage update so tracking and review can persist atomically without importing pipeline.
 
-def scan(log=print) -> dict:
+def scan(log=print, *, ticket_gids=None, run_ids=None, ticket_keys=None) -> dict:
+    if ticket_gids or run_ids or ticket_keys:
+        return pr_tracking.scan(
+            log=log, restage=restage,
+            ticket_gids=ticket_gids, run_ids=run_ids, ticket_keys=ticket_keys,
+        )
     return pr_tracking.scan(log=log, restage=restage)
 
 

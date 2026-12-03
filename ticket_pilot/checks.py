@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -44,7 +45,9 @@ LOCKS = (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("package-lock.json"
 INSTALL = {"pnpm": "pnpm install --frozen-lockfile", "yarn": "yarn install --frozen-lockfile", "npm": "npm ci"}
 TAIL_LINES = 80
 CI_MISSING_MIN = 30  # a CI repo whose PR still reports no checks this long after its last update is an error
-CI_REREAD_MIN = 10   # a finished CI head that did not pass is read again this often (a re-run on GitHub shows up)
+CI_REREAD_BACKOFF_MIN = (1.0, 2.0, 5.0)  # adaptive backoff (minutes) for re-reading failed/cancelled CI heads
+CI_REREAD_MIN = CI_REREAD_BACKOFF_MIN[0]
+CI_MAX_WORKERS = 6
 ERROR_RETRIES = 1    # a head whose checks tp could not run (error) is run again this many times
 
 
@@ -222,17 +225,35 @@ def _escalate_unchanged(con, p, log=print) -> bool:
 CI_STATUS = {"pass": "pass", "fail": "fail", "pending": "ci_pending", "cancel": "error"}
 
 
-def sync_ci(con, p) -> None:
+def ci_reread_min(rows: list[dict]) -> float:
+    idx = min(max(_attempt(rows) - 1, 0), len(CI_REREAD_BACKOFF_MIN) - 1)
+    return CI_REREAD_BACKOFF_MIN[idx]
+
+
+def _should_sync_ci(rows: list[dict], *, force: bool = False) -> bool:
+    if not rows or any(r["status"] == "ci_pending" for r in rows):
+        return True
+    if all(r["status"] in OK for r in rows):
+        return False
+    if force:
+        return True
+    return _age_min(max(r["finished_at"] or r["created_at"] or "" for r in rows)) >= ci_reread_min(rows)
+
+
+def _fetch_ci_checks(github: str, number: int):
+    return run(["gh", "pr", "checks", str(number), "--repo", github, "--json", "name,state,bucket,link,workflow"],
+               timeout=120, check=False)
+
+
+def sync_ci(con, p, *, force: bool = False, prefetched=None) -> None:
     """Copy the PR head's GitHub checks into `checks` (same shape as local checks). Re-read while any is pending,
-    and every CI_REREAD_MIN while any did not pass (a cancelled or failed run re-run on GitHub)."""
+    with adaptive backoff (1m -> 2m -> 5m) while any did not pass, or immediately when `force` is set."""
     rows = head_rows(con, p["url"], p["head_sha"])
-    if rows and not any(r["status"] == "ci_pending" for r in rows):
-        if all(r["status"] in OK for r in rows):
-            return
-        if _age_min(max(r["finished_at"] or r["created_at"] or "" for r in rows)) < CI_REREAD_MIN:
-            return
-    res = run(["gh", "pr", "checks", str(p["number"]), "--repo", p["github"], "--json", "name,state,bucket,link,workflow"],
-              timeout=120, check=False)
+    if not _should_sync_ci(rows, force=force):
+        return
+    if isinstance(prefetched, Exception):
+        raise prefetched
+    res = prefetched if prefetched is not None else _fetch_ci_checks(p["github"], p["number"])
     try:
         items = json.loads(res.stdout or "[]")
     except json.JSONDecodeError:
@@ -249,12 +270,20 @@ def sync_ci(con, p) -> None:
             return  # gh failed (network, auth): try again next tick
         else:
             new = [("ci", "GitHub CI", "error" if _age_min(p["updated_at"]) > CI_MISSING_MIN else "ci_pending", None)]
+    has_pending = any(st == "ci_pending" for _, _, st, _ in new)
+    all_ok = all(st in OK for _, _, st, _ in new)
+    if has_pending or all_ok:
+        attempt = 1
+    elif rows and not any(r["status"] == "ci_pending" for r in rows) and not all(r["status"] in OK for r in rows):
+        attempt = min(_attempt(rows) + 1, len(CI_REREAD_BACKOFF_MIN))
+    else:
+        attempt = 1
     ts = now()
     con.execute("DELETE FROM checks WHERE pr_url=? AND head_sha=?", (p["url"], p["head_sha"]))
     for name, cmd, st, link in new:
-        con.execute("""INSERT OR REPLACE INTO checks(pr_url,ticket_gid,head_sha,name,cmd,status,log_path,created_at,finished_at)
-                       VALUES(?,?,?,?,?,?,?,?,?)""",
-                    (p["url"], p["ticket_gid"], p["head_sha"], name, cmd, st, link, ts, None if st == "ci_pending" else ts))
+        con.execute("""INSERT OR REPLACE INTO checks(pr_url,ticket_gid,head_sha,name,cmd,status,log_path,created_at,finished_at,attempt)
+                       VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    (p["url"], p["ticket_gid"], p["head_sha"], name, cmd, st, link, ts, None if st == "ci_pending" else ts, attempt))
     con.commit()
 
 
@@ -299,18 +328,42 @@ def _due(rows, cfg) -> bool:
     return any(r["status"] == "error" for r in rows) and _attempt(rows) <= ERROR_RETRIES
 
 
-def tick(log=print, spawn=None) -> dict:
+def tick(log=print, spawn=None, *, force_ci: bool = False, ticket_gids=None, run_ids=None, ticket_keys=None) -> dict:
     """Review precheck step: refresh CI results, start local checks for heads without any, send failures back."""
     con = db()
     spawn = spawn or _spawn
-    targets = [(p, pr_checks(p)) for p in _targets(con)]
-    targets = [(p, cfg) for p, cfg in targets if cfg]
-    busy = sum(1 for p, cfg in targets if not cfg["ci"] and _live(head_rows(con, p["url"], p["head_sha"]), cfg))
+    all_targets = [(p, cfg) for p in _targets(con) if (cfg := pr_checks(p))]
+    if ticket_gids or run_ids or ticket_keys:
+        gid_set = set(ticket_gids or ())
+        rid_set = {int(x) for x in (run_ids or ())}
+        key_set = {str(k).lower() for k in (ticket_keys or ())}
+        targets = [
+            (p, cfg) for p, cfg in all_targets
+            if (p["ticket_gid"] in gid_set) or (p["run_id"] in rid_set) or ((p["key"] or "").lower() in key_set)
+        ]
+    else:
+        targets = all_targets
+    busy = sum(1 for p, cfg in all_targets if not cfg["ci"] and _live(head_rows(con, p["url"], p["head_sha"]), cfg))
+    ci_due = [(p["url"], p["head_sha"], p["github"], p["number"])
+              for p, cfg in targets if cfg["ci"] and _should_sync_ci(head_rows(con, p["url"], p["head_sha"]), force=force_ci)]
+    prefetched_ci: dict[tuple[str, str], object] = {}
+    if len(ci_due) > 1:
+        def fetch_one(spec):
+            url, sha, github, number = spec
+            try:
+                return (url, sha), _fetch_ci_checks(github, number)
+            except Exception as exc:  # noqa: BLE001
+                return (url, sha), exc
+
+        with ThreadPoolExecutor(max_workers=min(CI_MAX_WORKERS, len(ci_due))) as pool:
+            for key, val in pool.map(fetch_one, ci_due):
+                prefetched_ci[key] = val
+
     started, out = [], {}
     for p, cfg in targets:
         if cfg["ci"]:
             try:
-                sync_ci(con, p)
+                sync_ci(con, p, force=force_ci, prefetched=prefetched_ci.get((p["url"], p["head_sha"])))
             except Exception as e:  # noqa: BLE001
                 event(con, "error", f"{p['key']}: gh pr checks: {str(e)[:300]}", p["ticket_gid"])
                 con.commit()
@@ -328,6 +381,40 @@ def tick(log=print, spawn=None) -> dict:
             if not had_fail and not escalated:
                 wake.notify(("dispatch",), reason="check:fail", con=con)
         out[p["key"]] = st
+
+    pending_items = []
+    reread_delays = []
+    for p, cfg in all_targets:
+        if not cfg["ci"]:
+            continue
+        rows = head_rows(con, p["url"], p["head_sha"])
+        if any(r["status"] == "ci_pending" for r in rows):
+            pending_items.append((p, rows))
+        elif rows and not all(r["status"] in OK for r in rows):
+            interval_min = ci_reread_min(rows)
+            if interval_min < CI_REREAD_BACKOFF_MIN[-1]:
+                last_ts = max(r["finished_at"] or r["created_at"] or "" for r in rows)
+                rem_s = max(1.0, (interval_min - _age_min(last_ts)) * 60.0)
+                reread_delays.append((rem_s, p["ticket_gid"], p["run_id"]))
+    if pending_items:
+        pending_fp = "|".join(
+            f"{p['url']}:{p['head_sha']}:" + ",".join(f"{r['name']}={r['status']}" for r in rows)
+            for p, rows in sorted(pending_items, key=lambda x: x[0]["url"])
+        )
+        pending_gids = [p["ticket_gid"] for p, _ in pending_items]
+        pending_rids = [p["run_id"] for p, _ in pending_items]
+    else:
+        pending_fp = None
+        pending_gids = None
+        pending_rids = None
+    wake.schedule_adaptive(con, "ci_pending", ("review",), pending_fp, reason="poll:ci-pending",
+                           ticket_gids=pending_gids, run_ids=pending_rids)
+    if reread_delays:
+        wake.notify(("review",), reason="poll:ci-reread", con=con,
+                    delay_s=min(d[0] for d in reread_delays),
+                    ticket_gids=[d[1] for d in reread_delays],
+                    run_ids=[d[2] for d in reread_delays])
+    con.commit()
     log(f"check: started={started} states={out}")
     return {"started": started, "states": out}
 
@@ -529,7 +616,8 @@ def run_pr(pr_url: str, sha: str | None = None, log=print) -> str:
     if state == "fail":
         wake.notify(("dispatch",), reason="check:fail", con=con)
     elif state in ("pass", "error", "override"):
-        wake.notify(("review",), reason=f"check:{state}", con=con)
+        wake.notify(("review",), reason=f"check:{state}", con=con,
+                    ticket_gids=[p["ticket_gid"]], run_ids=[p["run_id"]])
     return state
 
 

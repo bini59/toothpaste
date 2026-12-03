@@ -353,3 +353,62 @@ class CliTest(unittest.TestCase):
         self.assertEqual(core.meta_get(con, "automation_runs"), history)
         with (self.data / "tick.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_run_tick_leaves_future_delayed_wake_intact(self):
+        self.db()
+        self.enterContext(mock.patch.object(tick.notion_stages, "start_worker"))
+        wake.request(("release",), reason="poll:deploy", base=self.data / "tp.db", spawn=False, delay_s=30.0)
+        with mock.patch.object(precheck, "run", return_value=(1, "")) as run_fn, \
+                contextlib.redirect_stdout(io.StringIO()):
+            tick.run_tick(wake_targets=("dispatch",), wake_only=True)
+        run_fn.assert_called_once()
+        # Delayed release wake was not consumed early during run_tick or its drain passes.
+        pending = wake.peek(base=self.data / "tp.db")
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending["targets"], ["release"])
+
+    def test_poll_only_wake_fast_paths_skip_unrelated_work(self):
+        with mock.patch.object(precheck.milestone, "tick") as ms_tick, \
+                mock.patch.object(precheck.release, "process_approvals") as approvals, \
+                mock.patch.object(precheck.deploy, "deploy_tick") as dep_tick, \
+                mock.patch.object(precheck.release, "release_tick") as rel_tick:
+            state = {"done": False}
+            ctx = {"reasons": ["poll:deploy", "http:assign"],
+                   "target_reasons": {"release": ["poll:deploy"], "dispatch": ["http:assign"]}}
+            precheck._run_release(state, wake_context=ctx)
+            # A second call in the same tick is deduplicated via poll_done.
+            precheck._run_release(state, wake_context=ctx)
+            ms_tick.assert_not_called()
+            approvals.assert_called_once()
+            dep_tick.assert_called_once()
+            rel_tick.assert_called_once()
+            self.assertFalse(state["done"])
+            self.assertTrue(state["poll_done"])
+
+        with mock.patch.object(precheck.pipeline, "scan") as scan, \
+                mock.patch.object(precheck, "_run_release") as run_rel, \
+                mock.patch.object(precheck.track, "track_deploys") as track_fn, \
+                mock.patch.object(precheck.checks, "tick") as chk_tick, \
+                mock.patch.object(precheck.pipeline, "review_queue", return_value=[]):
+            precheck.review(wake_context={
+                "reasons": ["poll:ci-pending", "http:assign"],
+                "target_reasons": {"review": ["poll:ci-pending"], "dispatch": ["http:assign"]},
+                "scope": {"ticket_gids": ["T-1"], "run_ids": [7]},
+            })
+        scan.assert_called_once_with(ticket_gids=["T-1"], run_ids=[7], ticket_keys=None)
+        run_rel.assert_not_called()
+        track_fn.assert_not_called()
+        chk_tick.assert_called_once_with(force_ci=False, ticket_gids=["T-1"], run_ids=[7])
+
+        # agent-exit:<KEY> wakes scope checks.tick by ticket_keys as well.
+        with mock.patch.object(precheck.pipeline, "scan") as scan, \
+                mock.patch.object(precheck, "_run_release"), \
+                mock.patch.object(precheck.track, "track_deploys"), \
+                mock.patch.object(precheck.checks, "tick") as chk_tick, \
+                mock.patch.object(precheck.pipeline, "review_queue", return_value=[]):
+            precheck.review(wake_context={
+                "reasons": ["agent-exit:APP-1"],
+                "target_reasons": {"review": ["agent-exit:APP-1"]},
+                "scope": {"ticket_keys": ["APP-1"]},
+            })
+        chk_tick.assert_called_once_with(force_ci=True, ticket_keys=["APP-1"])

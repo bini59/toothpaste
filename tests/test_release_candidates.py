@@ -1,10 +1,12 @@
 """The train, dashboard, and production tracking select PRs independently of ticket stage."""
 import json
 import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import core, deploy, release, server, track
+from ticket_pilot import core, deploy, release, server, track, wake
 
 
 class ReleaseCandidatesTest(unittest.TestCase):
@@ -187,3 +189,80 @@ class ReleaseCandidatesTest(unittest.TestCase):
             self.assertIsNone(release.complete_asana(self.con, "T-1", pr_url=url))
         asana.assert_not_called()
         self.assertFalse(self.con.execute("SELECT completed FROM tickets WHERE gid='T-1'").fetchone()[0])
+
+    def test_process_approvals_adaptive_wake_on_unknown_mergeable_and_idle_guard(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        db_path = tmp / "tp.db"
+        fcon = sqlite3.connect(db_path)
+        fcon.row_factory = sqlite3.Row
+        fcon.executescript(core.SCHEMA)
+        core._migrate(fcon)
+        core.write_config(fcon, {"settings": {"deploy": {"repos": {
+            "api": {"train": True, "modes": ["staging"], "staging": {"branch": "dev"}, "prod": {"branch": "main"}},
+        }}}})
+        self.addCleanup(fcon.close)
+
+        # Idle: 0 pending approvals makes 0 GitHub calls and schedules nothing.
+        with mock.patch.object(release, "db", lambda: fcon), \
+                mock.patch.object(release, "gh_json") as gh, \
+                mock.patch.object(wake, "notify") as notify:
+            self.assertEqual(release.process_approvals(log=lambda *_: None), 0)
+        gh.assert_not_called()
+        notify.assert_not_called()
+
+        fcon.execute("INSERT INTO tickets(gid,key,name,stage,assigned,completed,approve_requested_at) "
+                     "VALUES ('T-1','T-1','t','approving',1,0,'2099-01-01T00:00:00+00:00')")
+        rid = fcon.execute("INSERT INTO runs(ticket_gid,repo,state) VALUES ('T-1','api','active')").lastrowid
+        url = "https://github.com/o/api/pull/1"
+        fcon.execute("""INSERT INTO prs(url,run_id,ticket_gid,repo,github,number,state,base,head_sha,mergeable)
+                        VALUES (?,?,'T-1','api','o/api',1,'OPEN','dev','head1','MERGEABLE')""", (url, rid))
+        fcon.execute("INSERT INTO reviews(pr_url,ticket_gid,head_sha,verdict) VALUES (?,'T-1','head1','approve')", (url,))
+        fcon.commit()
+
+        unknown = {"state": "OPEN", "isDraft": False, "headRefOid": "head1", "baseRefName": "dev", "mergeable": "UNKNOWN"}
+        mergeable = {**unknown, "mergeable": "MERGEABLE"}
+        merged = {"state": "MERGED", "mergedAt": "2026-11-01T00:00:00Z", "mergeCommit": {"oid": "m1"}, "baseRefName": "dev"}
+        with mock.patch.object(release, "db", lambda: fcon), \
+                mock.patch.object(core, "_config_con", return_value=fcon), \
+                mock.patch.object(release, "gh_json", side_effect=[unknown, unknown, mergeable, merged]), \
+                mock.patch.object(release, "_gh"), \
+                mock.patch.object(wake, "notify", wraps=wake.notify) as notify:
+            core.config_cache_clear()
+            self.assertEqual(release.process_approvals(log=lambda *_: None), 0)
+            self.assertAlmostEqual(notify.call_args.kwargs["delay_s"], 3.0)
+            self.assertEqual(release.process_approvals(log=lambda *_: None), 0)
+            self.assertAlmostEqual(notify.call_args.kwargs["delay_s"], 5.0)
+            wake.consume(base=db_path, include_delayed=True)
+
+            notify.reset_mock()
+            self.assertEqual(release.process_approvals(log=lambda *_: None), 1)
+            notify.assert_not_called()
+            self.assertNotIn("approvals", core.meta_get(fcon, wake.ADAPTIVE_POLL_META_KEY))
+
+    def test_release_tick_schedules_adaptive_wake_while_deploying_and_clears_when_done(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        db_path = tmp / "tp.db"
+        fcon = sqlite3.connect(db_path)
+        fcon.row_factory = sqlite3.Row
+        fcon.executescript(core.SCHEMA)
+        core._migrate(fcon)
+        self.addCleanup(fcon.close)
+
+        rid = fcon.execute("INSERT INTO releases(day,repo,status,merge_sha) VALUES ('2026-10-23','api','deploying','sha1')").lastrowid
+        fcon.commit()
+        with mock.patch.object(release, "db", lambda: fcon), \
+                mock.patch.object(release, "_today", lambda: "2026-10-23"), \
+                mock.patch.object(release, "verify_deploy", return_value="waiting for deploy workflow"), \
+                mock.patch.object(wake, "notify", wraps=wake.notify) as notify:
+            self.assertEqual(release.release_tick(), "waiting for deploy workflow")
+            self.assertAlmostEqual(notify.call_args.kwargs["delay_s"], 3.0)
+            self.assertEqual(release.release_tick(), "waiting for deploy workflow")
+            self.assertAlmostEqual(notify.call_args.kwargs["delay_s"], 5.0)
+            wake.consume(base=db_path, include_delayed=True)
+
+            notify.reset_mock()
+            fcon.execute("UPDATE releases SET status='done' WHERE id=?", (rid,))
+            fcon.commit()
+            self.assertEqual(release.release_tick(), "done for today")
+            notify.assert_not_called()
+            self.assertNotIn("release_train", core.meta_get(fcon, wake.ADAPTIVE_POLL_META_KEY))

@@ -22,6 +22,8 @@ CALLBACK = "/notion/callback"
 TTL = 600
 _pending: dict[str, tuple[float, str, str, str]] = {}
 _state_lock = threading.Lock()
+_cred_thread_lock = threading.Lock()
+_UNSET = object()
 
 
 class NotionError(RuntimeError):
@@ -94,11 +96,12 @@ def _stored(key):
 
 @contextmanager
 def _credential_lock():
-    # The dashboard and tick are separate processes. Only one may exchange a given refresh token.
+    # The dashboard and tick are separate processes; serialize both threads and processes on token refresh.
     core.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with (core.DB_PATH.parent / "notion-oauth.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+    with _cred_thread_lock:
+        with (core.DB_PATH.parent / "notion-oauth.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
 
 
 def save_app(client_id, secret):
@@ -180,8 +183,11 @@ def valid_id(value):
 
 
 class Client:
-    def __init__(self, con, connection_id):
-        self.account = con.execute("SELECT * FROM notion_connections WHERE id=?", (connection_id,)).fetchone()
+    def __init__(self, con, connection_id, *, account=_UNSET):
+        self.account = (
+            con.execute("SELECT * FROM notion_connections WHERE id=?", (connection_id,)).fetchone()
+            if account is _UNSET else account
+        )
         if not self.account:
             raise NotionError("프로젝트에 사용할 Notion 계정을 연결하세요")
         self.key = self.account["id"]

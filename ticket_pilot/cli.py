@@ -332,10 +332,12 @@ def main(argv=None):
     ck.add_argument("--sha", help="with --pr: only if this is still the head")
     ck.add_argument("--repo", help="with --ref: run the repo's checks on a ref of its host checkout, no DB writes")
     ck.add_argument("--ref", help="e.g. origin/staging")
+    ck.add_argument("--force", action="store_true", help="re-read GitHub CI checks immediately without waiting for backoff")
     ck.add_argument("--record", type=int, help=argparse.SUPPRESS)  # 설정 page trial run id (config.start_check_run)
     ck.set_defaults(fn=_log_errors(lambda a: G.record_check_run(a.record, a.repo, a.ref) if a.record else
                                    K.baseline(a.repo, a.ref) if a.repo else
-                                   K.run_pr(a.pr, a.sha) if a.pr else K.tick()))
+                                   K.run_pr(a.pr, a.sha) if a.pr else
+                                   (K.tick(force_ci=True) if a.force else K.tick())))
     rst = sp.add_parser("review-start", help="자동 리뷰의 PR별 지표 집계를 시작해요")
     rst.add_argument("--pr", required=True)
     rst.set_defaults(fn=lambda a: MU.start_review(db(), a.pr))

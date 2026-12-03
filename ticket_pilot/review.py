@@ -166,7 +166,8 @@ def review_save(pr_url: str, sha: str, verdict: str, file: str, summary: str, po
     restage(con)
     con.commit()
     wake_target = {"approve": "release", "changes": "dispatch", "blocked": "review"}[verdict]
-    wake.notify((wake_target,), reason=f"review:{verdict}", con=con)
+    wake.notify((wake_target,), reason=f"review:{verdict}", con=con,
+                ticket_gids=[p["ticket_gid"]], run_ids=[p["run_id"]])
     print(json.dumps({"saved": True, "comment_url": comment_url}))
 
 
