@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 from datetime import datetime, timedelta, timezone
@@ -20,7 +21,7 @@ from unittest import mock
 
 from ticket_pilot import config as G, core, lan as L, release as R
 from ticket_pilot import server as S, setup as SU, usage
-from ticket_pilot.http_api import connections
+from ticket_pilot.http_api import connections, stream
 from ticket_pilot.storage import connection
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -337,6 +338,88 @@ class LanTest(unittest.TestCase):
         self.addCleanup(core.set_actor, None)
         R._comment_review_override(core.db(), {"url": "u", "head_sha": "abcdef1234"}, "changes", "ok")
         self.assertIn("**ticket-pilot:** alice approved `abcdef1`", gh.call_args.args[0][4])
+
+    def _open_stream(self, ip=LAN_IP, cookie=None):
+        self.ip[0] = ip
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=5)
+        self.addCleanup(conn.close)
+        headers = {"Cookie": f"{L.COOKIE}={cookie}"} if cookie else {}
+        conn.request("GET", "/api/stream", None, headers)
+        resp = conn.getresponse()
+        self.addCleanup(resp.close)
+        return conn, resp
+
+    def test_sse_stream_enforces_lan_and_docker_auth(self):
+        sid = self.session()
+        # Public IP is refused with 403.
+        _, r_pub = self._open_stream(ip="8.8.8.8", cookie=sid)
+        r_pub.read()
+        self.assertEqual(r_pub.status, 403)
+
+        # LAN IP without session is 401; forged cookie is 401.
+        _, r_anon = self._open_stream(ip=LAN_IP)
+        r_anon.read()
+        self.assertEqual(r_anon.status, 401)
+        _, r_bad = self._open_stream(ip=LAN_IP, cookie="forged")
+        r_bad.read()
+        self.assertEqual(r_bad.status, 401)
+
+        # Valid LAN session opens the SSE stream and receives the ready frame.
+        c_ok, r_ok = self._open_stream(ip=LAN_IP, cookie=sid)
+        self.assertEqual(r_ok.status, 200)
+        self.assertTrue(r_ok.getheader("Content-Type", "").startswith("text/event-stream"))
+        self.assertEqual(r_ok.getheader("Cache-Control"), "no-cache")
+        frame = b""
+        while b"\n\n" not in frame:
+            chunk = r_ok.fp.readline()
+            if not chunk:
+                break
+            frame += chunk
+        self.assertIn(b"event: ready\n", frame)
+        c_ok.close()
+
+        # LAN IP is refused with 403 when lan_share is disabled.
+        G.update("global", {"lan_share": {"enabled": False, "org": "example-org"}}, actor="cli")
+        _, r_off = self._open_stream(ip=LAN_IP, cookie=sid)
+        r_off.read()
+        self.assertEqual(r_off.status, 403)
+
+        # Docker mode requires a session even from 127.0.0.1.
+        with mock.patch.dict(os.environ, {"TP_MODE": "docker", "TP_ADMINS": "admin1", "TP_ORG": ""}):
+            _, r_doc_anon = self._open_stream(ip="127.0.0.1")
+            r_doc_anon.read()
+            self.assertEqual(r_doc_anon.status, 401)
+
+            admin_sid = L.new_session("admin1", "", "127.0.0.1")
+            c_doc_ok, r_doc_ok = self._open_stream(ip="127.0.0.1", cookie=admin_sid)
+            self.assertEqual(r_doc_ok.status, 200)
+            self.assertTrue(r_doc_ok.getheader("Content-Type", "").startswith("text/event-stream"))
+            c_doc_ok.close()
+
+    def test_sse_stream_closes_when_session_is_revoked(self):
+        sid = self.session()
+        with mock.patch.object(stream, "HEARTBEAT_INTERVAL", 0.12), \
+                mock.patch.object(stream, "POLL_INTERVAL", 0.03):
+            c_ok, r_ok = self._open_stream(ip=LAN_IP, cookie=sid)
+            self.assertEqual(r_ok.status, 200)
+            while r_ok.fp.readline().strip():
+                pass
+            con = core.db()
+            con.execute("DELETE FROM sessions WHERE id_hash=?", (L._hash(sid),))
+            con.commit()
+            # Emit updates faster than HEARTBEAT_INTERVAL to verify active streams still re-check auth.
+            for i in range(4):
+                core.event(con, "tick", f"ping-{i}")
+                con.commit()
+                time.sleep(0.05)
+            saw_eof = False
+            for _ in range(15):
+                line = r_ok.fp.readline()
+                if not line:
+                    saw_eof = True
+                    break
+            self.assertTrue(saw_eof)
+            c_ok.close()
 
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("plutil"), "launchd/install.sh is macOS only")

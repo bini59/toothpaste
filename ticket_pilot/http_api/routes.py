@@ -5,7 +5,7 @@ from functools import partial
 from typing import Callable
 from urllib.parse import urlsplit
 
-from . import agent_mcp, chat, connections, operations, settings, skills, tickets
+from . import agent_mcp, chat, connections, operations, settings, skills, stream, tickets
 
 
 class Query(Enum):
@@ -66,6 +66,7 @@ ROUTES = {
         "/api/chat/inbox": Route(chat.get_inbox),
         "/api/chat/compactions": Route(chat.get_compactions, Query.OPTIONAL),
         "/api/state": Route(tickets.get_state),
+        "/api/stream": Route(stream.get_stream),
         "/api/tickets/history": Route(tickets.get_history, Query.OPTIONAL),
         "/api/reviews": Route(tickets.get_reviews),
         "/api/check-log": Route(tickets.get_check_log, Query.REQUIRED),

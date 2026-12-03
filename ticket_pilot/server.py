@@ -13,7 +13,7 @@ from . import docker_update as DU
 from . import lan as L
 from .config import ConfigError
 from .core import DATA, ROOT, docker, set_actor, settings
-from .http_api import Forbidden, routes
+from .http_api import Forbidden, routes, stream
 from .notion import NotionError
 
 # Existing Python entry points used by the CLI, integrations and tests.
@@ -181,7 +181,7 @@ class H(BaseHTTPRequestHandler):
 
     def _post(self, body):
         try:
-            return self._dispatch(body)
+            out = self._dispatch(body)
         except ConfigError as e:
             return self._send(400, {"error": str(e), "errors": e.errors})
         except NotionError as e:
@@ -194,6 +194,31 @@ class H(BaseHTTPRequestHandler):
             return self._send(400, {"error": str(e)})
         except Exception as e:  # noqa: BLE001
             return self._send(500, {"error": str(e)})
+        if self.path.split("?", 1)[0] != "/api/view":
+            stream.notify(self.server)
+        return out
+
+
+class DashboardHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that closes active SSE streams cleanly on shutdown."""
+
+    allow_reuse_address = True
+
+    def __init__(self, *args, **kwargs):
+        self.stream_hub = stream.StreamHub(self)
+        super().__init__(*args, **kwargs)
+
+    def shutdown(self):
+        hub = getattr(self, "stream_hub", None)
+        if hub is not None:
+            hub.close()
+        super().shutdown()
+
+    def server_close(self):
+        hub = getattr(self, "stream_hub", None)
+        if hub is not None:
+            hub.close()
+        super().server_close()
 
 
 def serve(port: int | None = None, block: bool = True) -> ThreadingHTTPServer:
@@ -203,7 +228,7 @@ def serve(port: int | None = None, block: bool = True) -> ThreadingHTTPServer:
         raise SystemExit(why)
     port = port or int(os.environ.get("TP_PORT") or settings()["dashboard_port"])
     host = os.environ.get("TP_HOST", "127.0.0.1")
-    srv = ThreadingHTTPServer((host, port), H)
+    srv = DashboardHTTPServer((host, port), H)
     print(f"ticket-pilot dashboard on http://{host}:{port}" + (" (Docker 모드: 모든 접속에 GitHub 로그인)" if docker() else ""),
           flush=True)
     if block:
