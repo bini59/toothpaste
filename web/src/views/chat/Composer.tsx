@@ -1,14 +1,22 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { FileText, Paperclip, X } from "lucide-react";
 import { Button, cn } from "../../ui";
-import { ImageViewer } from "./ImageViewer";
+import { AnnotatedImageViewer } from "./AnnotatedImageViewer";
+import {
+  COMPOSER_MAX_TOTAL,
+  validateAddAttachments,
+  validateReplaceAttachment,
+  type ComposerAttachResult,
+} from "./imageAnnotation";
 import { viewerImagesFromDrafts } from "./imageViewer";
 import type { Upload } from "./types";
 
-/** Same limits as chat.py: per file, and per message (the server takes at most 64MB of base64 JSON). */
-const MAX_FILE = 20 * 1024 * 1024;
-const MAX_FILES = 10;
-const MAX_TOTAL = 45 * 1024 * 1024;
+export type { ComposerAttachResult };
+
+export interface ComposerHandle {
+  addFiles: (files: FileList | File[]) => ComposerAttachResult;
+  replaceFile: (index: number, file: File) => ComposerAttachResult;
+}
 
 const b64 = (f: File) => new Promise<string>((ok, fail) => {
   const r = new FileReader();
@@ -23,7 +31,15 @@ function revokePreview({ url }: Attachment) {
   if (url) URL.revokeObjectURL(url);
 }
 
-export function Composer({ disabled, busy, onSend, placeholder }: { disabled: boolean; busy: boolean; onSend: (t: string, files: Upload[]) => Promise<boolean>; placeholder: string }) {
+export interface ComposerProps {
+  ref?: Ref<ComposerHandle>;
+  disabled: boolean;
+  busy: boolean;
+  onSend: (t: string, files: Upload[]) => Promise<boolean>;
+  placeholder: string;
+}
+
+export function Composer({ ref, disabled, busy, onSend, placeholder }: ComposerProps) {
   const [text, setText] = useState("");
   const [files, setFiles] = useState<Attachment[]>([]);
   const [error, setError] = useState("");
@@ -44,17 +60,48 @@ export function Composer({ disabled, busy, onSend, placeholder }: { disabled: bo
     mountedFiles.current = next;
     setFiles(next);
   };
-  const add = (list: FileList | File[]) => {
+  const addFiles = (list: FileList | File[]): ComposerAttachResult => {
     const picked = Array.from(list);
+    if (!picked.length) return { ok: true };
     const current = mountedFiles.current;
-    if (!current || !picked.length || locked) return;
-    const big = picked.find((f) => f.size > MAX_FILE);
-    if (big) return setError(`${big.name}: 파일이 너무 커요 (파일당 20MB까지)`);
-    if (current.length + picked.length > MAX_FILES) return setError(`첨부는 한 번에 ${MAX_FILES}개까지예요`);
+    if (!current || locked) {
+      return { ok: false, error: "지금은 파일을 첨부할 수 없어요" };
+    }
+    const validationError = validateAddAttachments(current.map((f) => f.file.size), picked);
+    if (validationError) {
+      return { ok: false, error: validationError };
+    }
     setError("");
     // pasted screenshots are all "image.png"; the server keeps them apart
     const added = picked.map((file) => ({ file, url: file.type.startsWith("image/") ? URL.createObjectURL(file) : null }));
     updateFiles([...current, ...added]);
+    return { ok: true };
+  };
+  const replaceFile = (index: number, file: File): ComposerAttachResult => {
+    const current = mountedFiles.current;
+    if (!current || locked) {
+      return { ok: false, error: "지금은 첨부를 바꿀 수 없어요" };
+    }
+    const validationError = validateReplaceAttachment(current.map((f) => f.file.size), index, file);
+    if (validationError) {
+      return { ok: false, error: validationError };
+    }
+    const replacement: Attachment = {
+      file,
+      url: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
+    };
+    revokePreview(current[index]);
+    const next = current.map((item, i) => (i === index ? replacement : item));
+    setError("");
+    updateFiles(next);
+    return { ok: true };
+  };
+  useImperativeHandle(ref, () => ({ addFiles, replaceFile }));
+  const add = (list: FileList | File[]) => {
+    const res = addFiles(list);
+    if (!res.ok && !locked) {
+      setError(res.error);
+    }
   };
   const remove = (i: number) => {
     const current = mountedFiles.current;
@@ -67,7 +114,7 @@ export function Composer({ disabled, busy, onSend, placeholder }: { disabled: bo
   const send = async () => {
     const batch = mountedFiles.current;
     if (!batch || (!text.trim() && !batch.length) || locked) return;
-    if (batch.reduce((n, f) => n + f.file.size, 0) > MAX_TOTAL) return setError("첨부가 너무 커요 (한 메시지에 45MB까지)");
+    if (batch.reduce((n, f) => n + f.file.size, 0) > COMPOSER_MAX_TOTAL) return setError("첨부가 너무 커요 (한 메시지에 45MB까지)");
     setReading(true);
     setText("");
     let sent = false;
@@ -96,7 +143,7 @@ export function Composer({ disabled, busy, onSend, placeholder }: { disabled: bo
       }
     }
   };
-  const { images: previewImages, indexByDraft } = viewerImagesFromDrafts(files);
+  const { images: previewImages, indexByDraft, draftIndices } = viewerImagesFromDrafts(files);
   const viewerOpen = previewIndex !== null && previewImages.length > 0;
   return (
     <div
@@ -160,12 +207,27 @@ export function Composer({ disabled, busy, onSend, placeholder }: { disabled: bo
         />
         <Button onClick={send} disabled={locked || (!text.trim() && !files.length)} loading={busy || reading}>보내기</Button>
       </div>
-      <ImageViewer
+      <AnnotatedImageViewer
         open={viewerOpen}
         images={previewImages}
         index={previewIndex ?? 0}
         onIndexChange={setPreviewIndex}
         onClose={() => setPreviewIndex(null)}
+        applyLabel="적용"
+        applyDisabled={locked}
+        applyDisabledReason={
+          busy || reading
+            ? "전송 중에는 편집을 적용할 수 없어요"
+            : disabled
+              ? "지금은 첨부를 바꿀 수 없어요"
+              : undefined
+        }
+        onApply={(file, viewerIdx) => {
+          const draftIdx = draftIndices[viewerIdx];
+          return draftIdx === undefined
+            ? { ok: false, error: "대상 첨부를 찾을 수 없어요" }
+            : replaceFile(draftIdx, file);
+        }}
       />
     </div>
   );

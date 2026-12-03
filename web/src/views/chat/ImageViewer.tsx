@@ -28,6 +28,7 @@ export interface ImageViewerStageContext {
   offset: ViewerPoint;
   natural: ViewerSize | null;
   stage: ViewerSize;
+  getImageElement: () => HTMLImageElement | null;
 }
 
 export interface ImageViewerProps {
@@ -72,6 +73,8 @@ export function ImageViewer({
   const safeIndex = clampImageIndex(index, images.length);
   const current = open && images.length > 0 ? images[safeIndex] : null;
   const isOpen = Boolean(current);
+  const isOpenRef = useRef(isOpen);
+  isOpenRef.current = isOpen;
   const activeKey = current ? `${safeIndex}:${current.url}` : "";
 
   const [stage, setStage] = useState<ViewerSize>({ width: 0, height: 0 });
@@ -324,6 +327,7 @@ export function ImageViewer({
 
   const handleImageDoubleClick = (e: React.MouseEvent<HTMLImageElement>) => {
     e.stopPropagation();
+    if (panDisabled) return;
     if (!natural || stage.width <= 0 || stage.height <= 0) return;
     if (mode !== "fit") {
       resetToFit();
@@ -340,6 +344,8 @@ export function ImageViewer({
     setOffset(nextOffset);
   };
 
+  const getImageElement = useCallback(() => imgRef.current, []);
+
   const stageCtx: ImageViewerStageContext | null = current
     ? {
         image: current,
@@ -350,6 +356,7 @@ export function ImageViewer({
         offset,
         natural,
         stage,
+        getImageElement,
       }
     : null;
 
@@ -361,7 +368,19 @@ export function ImageViewer({
     <dialog
       ref={dialogRef}
       aria-label={current ? `${current.name} 이미지 보기` : "이미지 보기"}
-      onClose={(e) => { if (!e.currentTarget.open) onClose(); }}
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+      onClose={(e) => {
+        if (!isOpenRef.current || e.currentTarget.open) return;
+        onClose();
+        queueMicrotask(() => {
+          if (isOpenRef.current && dialogRef.current && !dialogRef.current.open) {
+            dialogRef.current.showModal();
+          }
+        });
+      }}
       onPointerDown={(e) => {
         downOnBackdrop.current = e.target === dialogRef.current || e.target === stageRef.current;
         downPointRef.current = { x: e.clientX, y: e.clientY };

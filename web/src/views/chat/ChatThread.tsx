@@ -5,7 +5,7 @@ import type { Project } from "../../types";
 import { Badge, Button, Input } from "../../ui";
 import { projectHref } from "../Projects";
 import { startConversation } from "./api";
-import { Composer } from "./Composer";
+import { Composer, type ComposerHandle } from "./Composer";
 import { Empty, Messages, PendingMessage } from "./Messages";
 import type { Draft, Upload } from "./types";
 import { useChatThread } from "./useChat";
@@ -25,6 +25,7 @@ function useChatNavigation() {
 export function ChatThread({ project, id, onChanged }: { project: Project; id: string; onChanged: () => void }) {
   const { thread, busy, compacting, loadError, error, sending, send, rename, stop, remove } = useChatThread(id, onChanged);
   const [editing, setEditing] = useState<string | null>(null);
+  const composerRef = useRef<ComposerHandle>(null);
   const navigate = useChatNavigation();
   const deleteConversation = async () => {
     if (!confirm("이 대화를 지울까요? 실행 중인 답도 멈춰요.")) return;
@@ -34,6 +35,14 @@ export function ChatThread({ project, id, onChanged }: { project: Project; id: s
 
   if (!thread) return <div className="p-4 text-sm text-text-muted">{loadError || "불러오는 중…"}</div>;
   const c = thread.conversation;
+  const composerLocked = busy || !project.path_ok || sending !== null;
+  const attachDisabledReason = compacting
+    ? "대화를 압축하는 중에는 첨부할 수 없어요"
+    : busy || sending !== null
+      ? "에이전트가 응답하는 중에는 첨부할 수 없어요"
+      : !project.path_ok
+        ? "레포 경로를 확인할 수 없어 첨부할 수 없어요"
+        : undefined;
   return (
     <>
       <div className="flex flex-wrap items-center gap-2 border-b border-border p-3">
@@ -53,9 +62,16 @@ export function ChatThread({ project, id, onChanged }: { project: Project; id: s
           </>
         )}
       </div>
-      <Messages project={project} thread={thread} sending={sending} />
+      <Messages
+        project={project}
+        thread={thread}
+        sending={sending}
+        onAttachImage={(file) => composerRef.current?.addFiles([file]) ?? { ok: false, error: "입력창을 찾을 수 없어요" }}
+        attachDisabled={composerLocked}
+        attachDisabledReason={attachDisabledReason}
+      />
       {(error || loadError) && <p role="alert" className="px-3 text-sm text-danger-700">{error || loadError}</p>}
-      <Composer disabled={busy || !project.path_ok} busy={sending !== null} onSend={send}
+      <Composer ref={composerRef} disabled={busy || !project.path_ok} busy={sending !== null} onSend={send}
         placeholder={compacting ? "대화를 압축하는 중이에요" : busy ? "답을 기다리는 중이에요" : "메시지 (Enter 보내기 · Shift+Enter 줄바꿈)"} />
     </>
   );

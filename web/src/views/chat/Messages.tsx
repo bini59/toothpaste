@@ -7,7 +7,8 @@ import { md } from "../../components/markdown";
 import { ago } from "../../lib";
 import { cn } from "../../ui";
 import type { Project } from "../../types";
-import { ImageViewer } from "./ImageViewer";
+import { AnnotatedImageViewer } from "./AnnotatedImageViewer";
+import type { ComposerAttachResult } from "./imageAnnotation";
 import { viewerImagesFromAttachments, type ViewerImage } from "./imageViewer";
 import type { ChatAttachment, ChatMessage, ChatThread, Draft } from "./types";
 
@@ -133,7 +134,21 @@ export function Empty({ project }: { project: Project }) {
   );
 }
 
-export function Messages({ project, thread, sending }: { project: Project; thread: ChatThread; sending: Draft | null }) {
+export function Messages({
+  project,
+  thread,
+  sending,
+  onAttachImage,
+  attachDisabled = false,
+  attachDisabledReason,
+}: {
+  project: Project;
+  thread: ChatThread;
+  sending: Draft | null;
+  onAttachImage?: (file: File) => ComposerAttachResult;
+  attachDisabled?: boolean;
+  attachDisabledReason?: string;
+}) {
   const end = useRef<HTMLDivElement>(null);
   const [viewer, setViewer] = useState<{ images: ViewerImage[]; index: number } | null>(null);
   const count = thread.messages.length;
@@ -149,12 +164,16 @@ export function Messages({ project, thread, sending }: { project: Project; threa
       {thread.messages.map((message) => <Message key={message.id} message={message} log={thread.busy?.log} onOpenImage={openImage} />)}
       {sending !== null && !thread.busy && <PendingMessage draft={sending} />}
       <div ref={end} />
-      <ImageViewer
+      <AnnotatedImageViewer
         open={viewer !== null}
         images={viewer?.images ?? []}
         index={viewer?.index ?? 0}
         onIndexChange={(index) => setViewer((cur) => (cur ? { ...cur, index } : null))}
         onClose={() => setViewer(null)}
+        applyLabel="채팅에 첨부"
+        applyDisabled={attachDisabled}
+        applyDisabledReason={attachDisabledReason}
+        onApply={onAttachImage ? (file) => onAttachImage(file) : undefined}
       />
     </div>
   );
