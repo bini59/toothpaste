@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import _fast_db
 from ticket_pilot import dispatch
 from ticket_pilot import ticket_sync
 from ticket_pilot import asana_write, cli, core, milestone, notion, pipeline, release
@@ -33,7 +34,7 @@ class TicketWriteTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.db = Path(tmp.name) / "tp.db"
+        self.db = _fast_db.seed_empty_db(Path(tmp.name) / "tp.db")
         self.enterContext(mock.patch.object(core, "DB_PATH", self.db))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
         self.enterContext(mock.patch.dict(os.environ, TP_AGENT="chat-app"))

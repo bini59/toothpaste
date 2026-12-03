@@ -2,15 +2,17 @@ import { useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getJson } from "../api";
 import { queryErrorMessage, queryKeys } from "../app/query";
+import { streamPollingInterval, useStreamConnected } from "../app/stream";
 import type { Role } from "../lib";
 
 export function useMonitoringData<T>(path: string, syncing: boolean, role?: Role) {
   const queryClient = useQueryClient();
+  const streamConnected = useStreamConnected();
   const query = useQuery<T>({
     queryKey: queryKeys.monitoring(path),
     queryFn: ({ signal }) => getJson<T>(path, signal),
     enabled: !syncing,
-    refetchInterval: 60_000,
+    refetchInterval: streamPollingInterval(streamConnected, 60_000),
   });
 
   // Switching between role-filtered Log views keeps cached events visible while refreshing in the background.

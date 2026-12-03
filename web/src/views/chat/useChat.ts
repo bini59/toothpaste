@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useStreamTopic } from "../../app/stream";
 import { deleteConversation, getConversations, getThread, markRead, renameConversation, sendMessage, stopConversation } from "./api";
 import { pollChat } from "./pollChat";
 import type { ChatThread, Draft, Upload } from "./types";
@@ -23,6 +24,7 @@ function useChatResource<T>(read: (signal: AbortSignal) => Promise<T>, nextDelay
     };
   }, [read, nextDelay]);
   const reload = useCallback(() => poll.current?.reload(), []);
+  useStreamTopic("chat", reload);
   return { value, error, reload };
 }
 

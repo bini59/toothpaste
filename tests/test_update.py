@@ -13,6 +13,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+import _fast_db
 from ticket_pilot import core, server as S, update as U
 from ticket_pilot.storage import connection
 
@@ -335,12 +336,13 @@ class UpdateTest(unittest.TestCase):
 
     def test_check_now_endpoint(self):
         """POST /api/update/check (TP-153): fetches within the 6 hours, stamps the check, reports a failed fetch"""
-        mock.patch.object(core, "DB_PATH", self.tmp / "tp.db").start()
+        db_path = _fast_db.seed_empty_db(self.tmp / "tp.db")
+        mock.patch.object(core, "DB_PATH", db_path).start()
         mock.patch.object(connection, "_main_connections", {}).start()
         mock.patch.object(U, "check_latest", functools.partial(U.check_latest, root=self.co)).start()
         self.addCleanup(mock.patch.stopall)
         srv = ThreadingHTTPServer(("127.0.0.1", 0), S.H)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, args=(0.005,), daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
 
