@@ -44,6 +44,7 @@ DISK_NEED = 6 * 2**30  # the image (~3GB: node, gh, claude, codex) and its build
 MAC_SHARED = ["/Users", "/Volumes", "/private", "/tmp", "/var/folders"]  # Docker Desktop's default file sharing
 ADMINS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*(,[A-Za-z0-9][A-Za-z0-9-]*)*")  # GitHub logins
 UP_WAIT_S = 120
+WAIT_POLL_S = 0.2
 MAC = sys.platform == "darwin"
 CONTAINER_HOME = "/home/node"  # HOME in the image (Dockerfile); tp mode docker sets the host home instead
 HOME_VOLUME = "tp-host-home"  # HOME after tp mode docker: the container's own agent logins, apart from the host's
@@ -451,7 +452,8 @@ def warnings(agent=(), home: str = CONTAINER_HOME) -> list[str]:
 def _wait(port: int, want: int, secs=UP_WAIT_S):
     url = f"http://127.0.0.1:{port}/api/state"
     code = None
-    for _ in range(secs):
+    deadline = time.monotonic() + secs
+    while True:
         try:
             with urllib.request.urlopen(url, timeout=5) as r:
                 code = r.status
@@ -461,7 +463,9 @@ def _wait(port: int, want: int, secs=UP_WAIT_S):
             code = None
         if code == want:
             return
-        time.sleep(1)
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(WAIT_POLL_S)
     raise RuntimeError(f"{url}이 {secs}초 안에 {want}로 답하지 않았어요 (마지막: {code}). cd docker && docker compose logs tp")
 
 

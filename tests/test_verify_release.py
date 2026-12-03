@@ -454,3 +454,42 @@ class ReleaseWorkflowTest(unittest.TestCase):
             "pull-requests: read",
         ):
             self.assertIn(required, self.workflow)
+
+
+class TestWorkflowTest(unittest.TestCase):
+    def setUp(self):
+        self.workflow = (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+        self.integration = (ROOT / "tests" / "docker_update_integration.py").read_text(encoding="utf-8")
+
+    def test_preserves_release_checks_and_branch_protection_contract(self):
+        for required in (
+            "\nname: test\n",
+            "format('test PR #{0} at {1}', github.event.pull_request.number, github.sha)",
+            "github.head_ref == 'staging' && github.event.pull_request.head.repo.full_name == github.repository",
+            'if [ "$GITHUB_HEAD_REF" = staging ] && [ "$GITHUB_BASE_REF" = main ]; then',
+            "'deployment-tests-passed'",
+            "actions: read",
+            '["oss-check", "unit (ubuntu-latest)", "unit (macos-latest)", "docker", "mode"] - $passed',
+        ):
+            self.assertIn(required, self.workflow)
+
+    def test_uses_buildx_gha_cache_image_reuse_and_short_polling(self):
+        for required in (
+            "docker/setup-buildx-action@v3",
+            "docker/build-push-action@v6",
+            "type=gha,scope=ci-docker",
+            "type=gha,scope=release-amd64",
+            "cache-to: type=gha,mode=max,scope=ci-docker",
+            "type=gha,scope=ci-docker-mode",
+            "cache-to: type=gha,mode=max,scope=ci-docker-mode",
+            "BUILDX_BUILDER: default",
+            'DOCKER_BUILDKIT: "1"',
+            'COMPOSE_BAKE: "true"',
+            "COMPOSE_FILE: compose.yaml:compose.override.yaml:${{ runner.temp }}/compose.ci.yaml",
+            "sleep 0.2",
+        ):
+            self.assertIn(required, self.workflow)
+        self.assertNotIn("sleep 1", self.workflow)
+        self.assertIn("FROM {base}", self.integration)
+        self.assertIn('BASE_IMAGE = "ticket-pilot:ci"', self.integration)
+        self.assertNotIn("time.sleep(2)", self.integration)

@@ -20,6 +20,7 @@ from . import docker_update as channel, update
 ROOT = Path(__file__).resolve().parent.parent
 POLL_SECONDS = 3
 PROBE_SECONDS = 75
+PROBE_INTERVAL = 0.5
 REQUEST_MAX_AGE = 120
 PREFLIGHT = """
 import fcntl
@@ -169,7 +170,7 @@ class Manager:
                     return
             except (RuntimeError, OSError, subprocess.SubprocessError):
                 pass
-            time.sleep(2)
+            time.sleep(PROBE_INTERVAL)
         raise RuntimeError("대시보드가 제시간에 시작되지 않았어요")
 
     def pull(self, tag, container):
