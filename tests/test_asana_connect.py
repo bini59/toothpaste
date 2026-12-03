@@ -10,6 +10,7 @@ import urllib.error
 from http.server import ThreadingHTTPServer
 from unittest import mock
 
+import _fast_db
 from ticket_pilot import ticket_sync
 from ticket_pilot import config as G, core, onboard as OB, pipeline as P
 from ticket_pilot.storage import connection
@@ -36,7 +37,8 @@ class AsanaConnectTest(unittest.TestCase):
         # a throwaway DB: settings are the code defaults (asana_workspace_gid ""), saves go through config.save
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        mock.patch.object(core, "DB_PATH", core.Path(tmp.name) / "tp.db").start()
+        db_path = _fast_db.seed_empty_db(core.Path(tmp.name) / "tp.db")
+        mock.patch.object(core, "DB_PATH", db_path).start()
         mock.patch.object(connection, "_main_connections", {}).start()
         core.config_cache_clear()
         self.addCleanup(core.config_cache_clear)
@@ -46,10 +48,14 @@ class AsanaConnectTest(unittest.TestCase):
         mock.patch.object(core, "KEYCHAIN", True).start()  # the macOS path on every OS; `security` is faked below
         mock.patch.object(core, "secret_get", side_effect=lambda s, a=None: self.kc.get((s, a or "asana"))).start()
         self.sp = mock.patch.object(connections.subprocess, "run", side_effect=self._security).start()
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.H)
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
-        self.addCleanup(self.srv.server_close)
-        self.addCleanup(self.srv.shutdown)
+        self.srv = None
+
+    def _ensure_server(self):
+        if self.srv is None:
+            self.srv = ThreadingHTTPServer(("127.0.0.1", 0), S.H)
+            threading.Thread(target=self.srv.serve_forever, args=(0.005,), daemon=True).start()
+            self.addCleanup(self.srv.server_close)
+            self.addCleanup(self.srv.shutdown)
 
     def _security(self, argv, input=None, **kw):
         if argv == ["security", "-i"]:
@@ -60,6 +66,7 @@ class AsanaConnectTest(unittest.TestCase):
         return mock.Mock(returncode=0)
 
     def _call(self, method, path, body=None, origin=None):
+        self._ensure_server()
         # http.client, not urllib: the tests mock urllib.request.urlopen for the Asana side
         c = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=10)
         self.addCleanup(c.close)

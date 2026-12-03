@@ -180,9 +180,16 @@ def _env() -> dict:
     return {**os.environ, "PATH": agent_path(), "BROWSER": "true", "NO_COLOR": "1"}
 
 
+def _start_reader(s: dict, src: int):
+    s["cond"] = threading.Condition()
+    s["done"] = False
+    threading.Thread(target=_read, args=(s, src), daemon=True).start()
+
+
 def _read(s: dict, src: int):
     """Reader thread: the CLI's output into s["out"] until it closes (a pty raises OSError at the end). It closes src
     itself: closing it from _stop could hand the number to another file while this thread still reads it."""
+    cond = s["cond"]
     try:
         while True:
             try:
@@ -191,8 +198,13 @@ def _read(s: dict, src: int):
                 break
             if not b:
                 break
-            s["out"] += b.decode(errors="replace")
+            with cond:
+                s["out"] += b.decode(errors="replace")
+                cond.notify_all()
     finally:
+        with cond:
+            s["done"] = True
+            cond.notify_all()
         os.close(src)
 
 
@@ -214,15 +226,25 @@ def _stop(tool: str):
 
 def _wait(s: dict, found, secs: float):
     """found(plain text) until it returns something, the CLI exits or secs pass."""
-    end = time.time() + secs
-    while True:
-        got = found(s["out"])
-        if got or time.time() > end:
-            return got
-        if s["p"].poll() is not None:
-            time.sleep(0.3)  # the reader may not have taken its last output yet
-            return found(s["out"])
-        time.sleep(0.1)
+    cond = s["cond"]
+    end = time.monotonic() + secs
+    with cond:
+        while True:
+            got = found(s["out"])
+            if got or time.monotonic() >= end:
+                return got
+            if s["p"].poll() is not None:
+                eof_end = min(end, time.monotonic() + 0.3)
+                while not (got := found(s["out"])) and not s["done"]:
+                    rem = eof_end - time.monotonic()
+                    if rem <= 0:
+                        break
+                    cond.wait(min(rem, 0.05))
+                return got
+            rem = end - time.monotonic()
+            if rem <= 0:
+                return found(s["out"])
+            cond.wait(min(rem, 0.05))
 
 
 def _tail(text: str) -> str:
@@ -251,7 +273,7 @@ def codex_start() -> dict:
             finally:
                 os.close(w)
             s = _logins["codex"] = {"p": p, "out": "", "exp": time.time() + 15 * 60}
-            threading.Thread(target=_read, args=(s, r), daemon=True).start()
+            _start_reader(s, r)
 
             def parse(out):
                 t = ANSI.sub("", out)
@@ -307,7 +329,7 @@ def claude_start() -> dict:
             finally:
                 os.close(slave)
             s = _logins["claude"] = {"p": p, "fd": master, "out": "", "exp": time.time() + CLAUDE_EXP_S}
-            threading.Thread(target=_read, args=(s, master), daemon=True).start()
+            _start_reader(s, master)
 
             def parse(out):
                 m = OSC8.search(out) or re.search(r"https://\S*oauth/authorize\S+", ANSI.sub(" ", out))
@@ -375,7 +397,7 @@ def agy_start() -> dict:
             finally:
                 os.close(slave)
             s = _logins["agy"] = {"p": p, "fd": master, "out": "", "exp": time.time() + 60}
-            threading.Thread(target=_read, args=(s, master), daemon=True).start()
+            _start_reader(s, master)
             match = _wait(s, lambda out: GOOGLE_OAUTH_URL.search(ANSI.sub("", out)), START_WAIT_S)
             if not match:
                 _stop("agy")

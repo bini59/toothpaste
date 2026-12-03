@@ -1,5 +1,5 @@
 name: Unit and web checks
-description: Run the Python unit suite and build and check the web app.
+description: Run the Python unit suite and build and check the web app in parallel.
 runs:
   using: composite
   steps:
@@ -11,6 +11,12 @@ runs:
         node-version: "24"  # runs the .ts check directly
         cache: npm
         cache-dependency-path: web/package-lock.json
+    - name: Cache web/node_modules
+      id: web-node-modules
+      uses: actions/cache@v4
+      with:
+        path: web/node_modules
+        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/package-lock.json') }}
     - name: Skip reverse DNS in Python
       # http.server calls getfqdn on every bind, which is slow on macos-latest.
       # sitecustomize reaches servers started by test subprocesses too.
@@ -19,15 +25,46 @@ runs:
         mkdir -p "$RUNNER_TEMP/site"
         echo 'import socket; socket.getfqdn = lambda name="": name or socket.gethostname()' > "$RUNNER_TEMP/site/sitecustomize.py"
         echo "PYTHONPATH=$RUNNER_TEMP/site" >> "$GITHUB_ENV"
-    - name: Run Python unit tests
-      # Run most test files in parallel. The two port-probing suites run alone.
+    - name: Run Python unit tests and web checks in parallel
       shell: bash
+      env:
+        WEB_CACHE_HIT: ${{ steps.web-node-modules.outputs.cache-hit }}
       run: |
-        ls tests/test_*.py | xargs -n1 basename | grep -vxE 'test_(devserver|worktree_dev)\.py' | xargs -P 4 -n1 sh -c \
-          's=$(date +%s); python -m unittest discover tests -p "$1" >"$RUNNER_TEMP/$1.log" 2>&1; r=$?; echo "$1: $(($(date +%s)-s))s"; [ $r = 0 ] || { cat "$RUNNER_TEMP/$1.log"; exit 1; }' sh
-        python -m unittest discover tests -p 'test_devserver.py'
-        python -m unittest discover tests -p 'test_worktree_dev.py'
-    - name: Build and check the web app
-      working-directory: web
-      shell: bash
-      run: npm ci --no-audit --no-fund && npm run build && npm run check
+        (
+          set -e
+          cd web
+          t0=$(date +%s)
+          if [ "$WEB_CACHE_HIT" = "true" ]; then
+            echo "web/node_modules restored from cache; skipping npm ci"
+          else
+            npm ci --no-audit --no-fund
+          fi
+          npm run build
+          npm run check
+          echo "web: $(($(date +%s)-t0))s"
+        ) >"$RUNNER_TEMP/web.log" 2>&1 &
+        web_pid=$!
+
+        py_rc=0
+        python3 scripts/run_unit_tests.py || py_rc=$?
+
+        web_rc=0
+        wait "$web_pid" || web_rc=$?
+
+        if [ "$web_rc" -eq 0 ]; then
+          echo "::group::Web build and check"
+          cat "$RUNNER_TEMP/web.log"
+          echo "::endgroup::"
+        else
+          echo "::error::Web build and check failed (exit $web_rc)"
+          cat "$RUNNER_TEMP/web.log"
+        fi
+
+        if [ "$py_rc" -ne 0 ]; then
+          echo "::error::Python unit tests failed (exit $py_rc)"
+        fi
+
+        if [ "$py_rc" -ne 0 ] || [ "$web_rc" -ne 0 ]; then
+          echo "Parallel checks failed (Python exit: $py_rc, Web exit: $web_rc)"
+          exit 1
+        fi

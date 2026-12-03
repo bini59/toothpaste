@@ -18,6 +18,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+import _fast_db
 from ticket_pilot import config as G, core, lan as L, release as R
 from ticket_pilot import server as S, setup as SU, usage
 from ticket_pilot.http_api import connections
@@ -37,6 +38,7 @@ class LanTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
+        _fast_db.seed_lan_db(self.tmp / "tp.db")
         mock.patch.object(core, "DB_PATH", self.tmp / "tp.db").start()
         mock.patch.object(connection, "_main_connections", {}).start()
         # /api/state would start a real claude/codex usage fetch in a thread that outlives the test and writes to
@@ -47,7 +49,6 @@ class LanTest(unittest.TestCase):
         self.addCleanup(core.config_cache_clear)
         L._pending.clear()
         L._hits.clear()
-        G.update("global", {"lan_share": {"enabled": True, "org": "example-org"}, "owner_name": "Owner"}, actor="cli")
         self.ip = ["127.0.0.1"]
         ip = self.ip
 
@@ -57,7 +58,7 @@ class LanTest(unittest.TestCase):
                 self.client_address = (ip[0], self.client_address[1])
 
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, args=(0.005,), daemon=True).start()
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
         self.host = f"127.0.0.1:{self.srv.server_port}"

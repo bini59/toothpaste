@@ -17,10 +17,16 @@ from urllib.request import urlopen
 from ticket_pilot import cleanup, core, devserver, worktree_dev as dev
 
 
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+_NEXT_PORT = 21100
+
+
+def free_port() -> int:
+    global _NEXT_PORT
+    while True:
+        port = _NEXT_PORT
+        _NEXT_PORT += 10
+        if dev._port_available(port, reuse=False) and dev._port_available(port + 1, reuse=False):
+            return port
 
 
 class NodePathTest(unittest.TestCase):
@@ -93,7 +99,7 @@ class WorktreeDevTest(unittest.TestCase):
         dev.stop(self.con, self.wt)
 
     def test_wait_then_reuse_from_canonical_path(self):
-        self.cmd = f"sleep 0.4; {self.cmd}"
+        self.cmd = f"sleep 0.12; {self.cmd}"
         started = dev.start(self.con, self.wt)
         self.assertFalse(started["reused"])
         with urlopen(started["url"], timeout=2) as response:
@@ -194,9 +200,9 @@ if (args.includes('build')) {
             with self.subTest(command=command, body=body, explicit=explicit), socket.socket() as foreign:
                 (self.wt / "package.json").write_text(json.dumps({"scripts": {"predev": "touch prepared", "dev": body}}))
                 self.cmd = command
-                foreign.bind(("127.0.0.1", 0))
+                self.port = free_port()
+                foreign.bind(("127.0.0.1", self.port))
                 foreign.listen()
-                self.port = foreign.getsockname()[1]
                 requested = free_port() if explicit else None
                 try:
                     server = dev.start(self.con, self.wt, requested)
@@ -235,8 +241,8 @@ if (args.includes('build')) {
         self.cmd = "npm run dev"
         for listening in (True, False):
             with self.subTest(listening=listening), socket.socket() as foreign:
-                foreign.bind(("127.0.0.1", 0))
-                self.port = foreign.getsockname()[1]
+                self.port = free_port()
+                foreign.bind(("127.0.0.1", self.port))
                 if listening:
                     foreign.listen()
                 command = f"{shlex.quote(sys.executable)} serve.py --port {self.port} & wait"
@@ -292,7 +298,8 @@ if (args.includes('build')) {
         self.cmd = f"{shlex.quote(sys.executable)} serve.py >app.log 2>&1 &"
         server = dev.start(self.con, self.wt)
         self.assertTrue(dev.start(self.con, self.wt)["reused"])
-        self.stop()
+        with mock.patch.object(dev, "TERM_GRACE", 0.25):
+            self.stop()
         self.assertFalse(devserver.port_open(server["port"]))
 
     def test_listening_child_outlives_leader_and_can_still_be_stopped(self):
@@ -350,9 +357,9 @@ if (args.includes('build')) {
             "http.server.SimpleHTTPRequestHandler).serve_forever()\n")
         body = f'exec {shlex.quote(sys.executable)} serve.py "$@"'
         with socket.socket() as foreign:
-            foreign.bind(("127.0.0.1", 0))
+            self.port = free_port()
+            foreign.bind(("127.0.0.1", self.port))
             foreign.listen()
-            self.port = foreign.getsockname()[1]
             self.cmd = f"sh -c {shlex.quote(body)} -- --port {self.port}"
             started = dev.start(self.con, self.wt)
             self.assertNotEqual(started["port"], self.port)
