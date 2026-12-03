@@ -2,7 +2,8 @@
   review    tp review save of an ordinary ticket (milestone subtasks and milestone PRs left out)
   ms_ready  every subtask of a milestone is in: the owner has to press 마일스톤 작업 완료 (milestone.notify_ready)
   deploy    a release row finished done/failed (release._finish: train + 배포 page), or a PR merged elsewhere is live (track)
-  blocked   an agent stopped with BLOCKED (ws-set, rework cap, exit without ready): the owner has to answer (TP-138)"""
+  blocked   an agent stopped with BLOCKED (ws-set, rework cap, exit without ready): the owner has to answer (TP-138)
+  routine   a user-defined automation (routine) run finished (completed/failed/timeout) according to notify_mode"""
 from __future__ import annotations
 
 import json
@@ -38,6 +39,68 @@ def deploy(con, rel, status: str, reason: str | None) -> None:
         add(con, "deploy", f"{rel['repo']} {where} 배포 완료: {what}", reason or "", "#release")
     else:
         add(con, "deploy", f"{rel['repo']} {where} 배포 실패: {(reason or '')[:80]}", reason or "", "#release")
+
+
+def routine_href(routine_id: str, run_id: int | None) -> str:
+    base = f"#automations/{quote(str(routine_id), safe='')}"
+    return f"{base}/runs/{run_id}" if run_id is not None else base
+
+
+def _has_no_alert_marker(output: str | None) -> bool:
+    lines = [ln.strip() for ln in (output or "").splitlines() if ln.strip()]
+    return bool(lines and lines[-1] == "[NO_ALERT]")
+
+
+def _routine_body(run: dict) -> str:
+    status = run.get("status")
+    summary = (run.get("summary") or "").strip()
+    error = (run.get("error") or "").strip()
+    if status in ("failed", "timeout"):
+        raw = error or summary
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()][:2]
+        summary_first = summary.splitlines()[0].strip() if summary else ""
+        if summary_first and error and lines and summary_first not in lines[0]:
+            lines = [lines[0], summary_first][:2]
+    else:
+        raw = summary or error or (run.get("output") or "")
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and ln.strip() != "[NO_ALERT]"][:2]
+    return "\n".join(ln[:200] for ln in lines)
+
+
+def routine(con, routine, run, *, has_no_alert: bool | None = None, ts=None) -> int | None:
+    """Create an inbox notification for a finished routine run according to routine['notify_mode']."""
+    r = dict(routine)
+    u = dict(run)
+    status = u.get("status")
+    run_id = u.get("id")
+    if status not in ("completed", "failed", "timeout"):
+        if status == "stopped" and run_id is not None:
+            con.execute("UPDATE routine_runs SET notify_skipped=1 WHERE id=?", (run_id,))
+        return None
+
+    mode = r.get("notify_mode") or "always"
+    is_error = status in ("failed", "timeout")
+    no_alert = _has_no_alert_marker(u.get("output")) if has_no_alert is None else bool(has_no_alert)
+    skip = (
+        mode == "never"
+        or (mode == "on_error" and not is_error)
+        or (mode == "on_change" and not is_error and no_alert)
+    )
+    if skip:
+        if run_id is not None:
+            con.execute("UPDATE routine_runs SET notify_skipped=1 WHERE id=?", (run_id,))
+        return None
+
+    name = (r.get("name") or r.get("id") or "").strip()
+    if status == "completed":
+        title = f"[자동화] {name} 완료"
+    elif status == "timeout":
+        title = f"[자동화 시간 초과] {name}"
+    else:
+        title = f"[자동화 실패] {name}"
+    body = _routine_body(u)
+    href = routine_href(r["id"], run_id)
+    return add(con, "routine", title, body, href, ts=ts)
 
 
 def blocked_text(comment: str) -> str:

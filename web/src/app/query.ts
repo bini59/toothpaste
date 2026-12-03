@@ -22,6 +22,7 @@ export const queryKeys = {
   state: () => ["state"] as const,
   projects: () => ["projects"] as const,
   inbox: () => ["inbox"] as const,
+  automationsAll: () => ["automations"] as const,
   monitoringAll: () => ["monitoring"] as const,
   monitoring: (path: string) => ["monitoring", path] as const,
   ticketHistoryAll: () => ["tickets", "history"] as const,
@@ -110,7 +111,7 @@ export function invalidateNotificationQueries(qc: QueryClient) {
   ]);
 }
 
-export const STREAM_TOPICS = ["state", "projects", "monitoring", "chat"] as const;
+export const STREAM_TOPICS = ["state", "projects", "monitoring", "chat", "automations"] as const;
 export type StreamTopic = (typeof STREAM_TOPICS)[number];
 
 /** Invalidate React Query caches matching pushed SSE topics, deduplicating shared keys. */
@@ -129,6 +130,8 @@ export function invalidateStreamTopics(qc: QueryClient, topics: readonly string[
     } else if (topic === "chat") {
       add(queryKeys.inbox());
       add(queryKeys.projects());
+    } else if (topic === "automations") {
+      add(queryKeys.automationsAll());
     }
   }
   return Promise.all([...keys.values()].map((queryKey) => qc.invalidateQueries({ queryKey })));

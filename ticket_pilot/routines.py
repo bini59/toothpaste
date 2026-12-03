@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import config, core, runner
+from . import config, core, notifications, runner
 from .core import ROOT, event
 
 DATA = core.DATA
@@ -669,17 +669,33 @@ def trigger_run(con, routine_id: str, trigger: str = "manual", *, clock=None) ->
         )
     except Exception as e:  # noqa: BLE001
         err_msg = str(e)
+        fail_summary = next((ln.strip() for ln in err_msg.splitlines() if ln.strip()), err_msg)[:240]
         with _write(con):
-            con.execute(
+            cur = con.execute(
                 """UPDATE routine_runs SET status='failed', finished_at=?, duration_s=0.0, error=?, summary=?
                    WHERE id=? AND status='running'""",
-                (now_iso, err_msg, err_msg[:240], run_id),
+                (now_iso, err_msg, fail_summary, run_id),
             )
-            con.execute(
-                "UPDATE routines SET last_status='failed', updated_at=? WHERE id=?",
-                (now_iso, routine_id),
-            )
-            event(con, "error", f"routine {routine_id}: start failed: {err_msg}")
+            if cur.rowcount:
+                con.execute(
+                    "UPDATE routines SET last_status='failed', updated_at=? WHERE id=?",
+                    (now_iso, routine_id),
+                )
+                event(con, "routine", f"routine {routine_id} ({routine['name']}): failed: {fail_summary}")
+                event(con, "error", f"routine {routine_id}: start failed: {err_msg}")
+                notifications.routine(
+                    con,
+                    routine,
+                    {
+                        "id": run_id,
+                        "routine_id": routine_id,
+                        "status": "failed",
+                        "summary": fail_summary,
+                        "output": "",
+                        "error": err_msg,
+                    },
+                    has_no_alert=False,
+                )
         raise RoutineError(f"루틴 에이전트를 시작하지 못했어요: {err_msg}", 500) from e
 
     lp = runner.log_path(handle)
@@ -819,8 +835,25 @@ def finalize_running(con, *, routine_id: str | None = None, clock=None) -> list[
                     "UPDATE routines SET last_status=?, updated_at=? WHERE id=?",
                     (status, now_iso, row["routine_id"]),
                 )
+                detail = summary or error or ""
+                msg = f"routine {row['routine_id']} ({row['routine_name']}): {status}" + (f": {detail}" if detail else "")
+                event(con, "routine", msg)
                 if status in ("failed", "timeout"):
-                    event(con, "error", f"routine {row['routine_id']} ({row['routine_name']}): {status}: {summary or error}")
+                    event(con, "error", msg)
+                notifications.routine(
+                    con,
+                    {"id": row["routine_id"], "name": row["routine_name"], "notify_mode": row["notify_mode"]},
+                    {
+                        "id": row["id"],
+                        "routine_id": row["routine_id"],
+                        "status": status,
+                        "summary": summary,
+                        "output": output,
+                        "error": error,
+                        "notify_skipped": notify_skipped,
+                    },
+                    has_no_alert=has_no_alert,
+                )
         if cur.rowcount:
             finalized.append(get_run(con, row["id"]))
 

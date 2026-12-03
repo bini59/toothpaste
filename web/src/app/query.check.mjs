@@ -25,6 +25,7 @@ test("query key factory and invalidation helpers keep caches consistent", async 
       qc.setQueryData(queryKeys.state(), { ok: 1 });
       qc.setQueryData(queryKeys.projects(), { projects: [], notifications_unread: 0 });
       qc.setQueryData(queryKeys.inbox(), { items: [], notifications: [] });
+      qc.setQueryData(queryKeys.automationsAll(), { routines: [] });
       qc.setQueryData(queryKeys.config(), { config: {} });
       qc.setQueryData(queryKeys.configHistory(), { rows: [] });
       qc.setQueryData(queryKeys.configHistory(["project:demo", "project:123"], 500), { rows: [] });
@@ -102,6 +103,14 @@ test("query key factory and invalidation helpers keep caches consistent", async 
     assert.equal(isInvalid(qc5, queryKeys.inbox()), true);
     assert.equal(isInvalid(qc5, queryKeys.projects()), true);
     assert.equal(isInvalid(qc5, queryKeys.state()), false);
+    assert.equal(isInvalid(qc5, queryKeys.automationsAll()), false);
+
+    seedAll(qc5);
+    await invalidateStreamTopics(qc5, ["automations"]);
+    assert.equal(isInvalid(qc5, queryKeys.automationsAll()), true);
+    assert.equal(isInvalid(qc5, queryKeys.state()), false);
+    assert.equal(isInvalid(qc5, queryKeys.projects()), false);
+    assert.equal(isInvalid(qc5, queryKeys.monitoring("/api/events")), false);
 
     // 6. SSE stream controller switches polling to safety-net when open and backs off on error.
     assert.equal(streamPollingInterval(true, 15_000), STREAM_SAFETY_NET_MS);
@@ -157,11 +166,12 @@ test("query key factory and invalidation helpers keep caches consistent", async 
     assert.equal(stream.getConnected(), true);
     assert.equal(isInvalid(qc6, queryKeys.state()), false);
 
-    sources[0].emit("update", { data: '{"topics":["state","monitoring"],"version":2}' });
+    sources[0].emit("update", { data: '{"topics":["state","monitoring","automations"],"version":2}' });
     await Promise.resolve();
     assert.equal(isInvalid(qc6, queryKeys.state()), true);
     assert.equal(isInvalid(qc6, queryKeys.monitoring("/api/events")), true);
-    assert.deepEqual(topicCalls, ["state", "monitoring"]);
+    assert.equal(isInvalid(qc6, queryKeys.automationsAll()), true);
+    assert.deepEqual(topicCalls, ["state", "monitoring", "automations"]);
 
     // Error closes current EventSource, restores fallback polling, and backs off exponentially.
     sources[0].emit("error", {});
@@ -186,6 +196,7 @@ test("query key factory and invalidation helpers keep caches consistent", async 
     assert.equal(isInvalid(qc6, queryKeys.state()), true);
     assert.equal(isInvalid(qc6, queryKeys.projects()), true);
     assert.equal(isInvalid(qc6, queryKeys.monitoring("/api/events")), true);
+    assert.equal(isInvalid(qc6, queryKeys.automationsAll()), true);
 
     sources[2].emit("error", {});
     assert.equal(scheduled[2].ms, 1000);
