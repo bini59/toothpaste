@@ -59,6 +59,23 @@ def active_deploy(con, gid: str):
                        (*ACTIVE_DEPLOY, gid, f'%"ticket_gid": "{gid}"%')).fetchone()
 
 
+def _active_deploy_pr(con, pr) -> bool:
+    if pr["url"] in active_release_pr_urls(con):
+        return True
+    return bool(con.execute(f"""SELECT 1 FROM releases WHERE status IN ({','.join('?' * len(ACTIVE_DEPLOY))})
+                                AND ticket_gid=? AND (prs_json IS NULL OR prs_json='' OR prs_json='[]') LIMIT 1""",
+                            (*ACTIVE_DEPLOY, pr["ticket_gid"])).fetchone())
+
+
+def _merged_pr_stage(pr) -> str:
+    rr = repo_rules(pr["repo"])
+    # staging == target (32_Ticket_pilot: approval merges into main) means the merge already is the deploy
+    if rr and rr["staging"] and pr["base"] == rr["staging"]["branch"] != rr["target"]:
+        return "staged"  # in staging; prod via the weekday train (train repos) or the 배포 page
+    # merged but not verified in production yet (track.py checks the deployed sha); merge != deploy
+    return "merged"
+
+
 def compute_stage(con, t, *, repos=None) -> str:
     if t["completed"]:
         return "done"
@@ -80,13 +97,15 @@ def compute_stage(con, t, *, repos=None) -> str:
         if pr:
             if pr["state"] == "MERGED":
                 if (pr["base"] or "").startswith(M.PREFIX):
-                    return "milestone"  # in its milestone branch; ships with the milestone PR (milestone.py)
-                rr = repo_rules(pr["repo"])
-                # staging == target (32_Ticket_pilot: approval merges into main) means the merge already is the deploy
-                if rr and rr["staging"] and pr["base"] == rr["staging"]["branch"] != rr["target"]:
-                    return "staged"  # in staging; prod via the weekday train (train repos) or the 배포 page
-                # merged but not verified in production yet (track.py checks the deployed sha); merge != deploy
-                return "merged"
+                    mpr = M.carrying_pr(con, t, pr)
+                    if not mpr:
+                        return "milestone"  # in its milestone branch; ships with the milestone PR (milestone.py)
+                    if mpr["release_id"] or mpr["prod_at"]:
+                        return "done"
+                    if _active_deploy_pr(con, mpr):
+                        return "deploying"
+                    return _merged_pr_stage(mpr)
+                return _merged_pr_stage(pr)
             if pr["state"] == "CLOSED":
                 return "closed"
             if (r["ws_comment"] or "").startswith(VIOLATION):

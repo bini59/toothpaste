@@ -383,7 +383,7 @@ export function NotionSource({ projectId, value, repos, workTag, onChange }: {
             <details>
               <summary className="cursor-pointer text-sm text-primary">다른 작업 단계</summary>
               <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                {["dispatched", "blocked", "agent_done", "pr_open", "rework", "conflict", "reviewed", "approving"].map((s) => stagePicker(s))}
+                {["dispatched", "blocked", "agent_done", "pr_open", "rework", "conflict", "reviewed", "approving", "milestone"].map((s) => stagePicker(s))}
                 {stagePicker("staged", "스테이징 반영")}
                 {stagePicker("merged", "머지 후 배포 대기")}
                 {stagePicker("deploying")}

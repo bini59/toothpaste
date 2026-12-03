@@ -1,4 +1,6 @@
 """Notion milestone settings, dispatch and verified completion against the local HTTP fixture."""
+import contextlib
+import io
 import json
 from unittest import mock
 from urllib.parse import urlencode
@@ -1245,3 +1247,282 @@ class NotionMilestones(NotionDashboard):
         self.assertEqual((normal_row["in_milestone"], normal_row["parent_gid"], normal_row["milestone_error"], normal_row["stage"]),
                          (0, None, None, "queued"))
         self.assertIsNone(self.ticket(ms["gid"]))
+
+    def _add_stage_status_options(self):
+        extra = [
+            {"id": "ms-id", "name": "마일스톤"},
+            {"id": "staged-id", "name": "스테이징 QA"},
+            {"id": "deploying-id", "name": "배포 중"},
+        ]
+        self.fixture.props["상태"]["status"]["options"].extend(extra)
+
+    def test_subtask_notion_status_follows_milestone_through_staging_and_prod(self):
+        self._add_stage_status_options()
+        self.cfg["stage_statuses"] = {
+            "in_progress": "doing-id",
+            "milestone": "ms-id",
+            "staged": "staged-id",
+            "deploying": "deploying-id",
+            "done": "done-id",
+        }
+        self.save_project()
+        cli.main(["sync"])
+        with mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
+            branch = milestone.ensure(self.con, self.ticket(self.gid), "app")
+        self.con.execute("INSERT INTO runs(ticket_gid,repo,state,ws_status) VALUES (?,'app','active','in-progress')", (self.gid,))
+        pipeline.restage(self.con)
+        self.con.commit()
+        notion_stages.flush(self.con)
+        self.assertEqual(self.child["properties"]["상태"]["status"]["id"], "doing-id")
+
+        self.merged_pr(self.gid, "app", branch)
+        pipeline.restage(self.con)
+        self.con.commit()
+        notion_stages.flush(self.con)
+        self.assertEqual(self.ticket(self.gid)["stage"], "milestone")
+        self.assertEqual(self.child["properties"]["상태"]["status"]["id"], "ms-id")
+        self.assertEqual(self.parent["properties"]["상태"]["status"]["id"], "todo-id")
+
+        ms_gid = milestone.ms_gid(self.parent_gid, "app")
+        ms_run_id = self.con.execute("INSERT INTO runs(ticket_gid,repo,state,ws_status) VALUES (?,'app','active','in-review')",
+                                     (ms_gid,)).lastrowid
+        ms_url = f"https://github.com/example/app/pull/{ms_run_id}"
+        self.con.execute("""INSERT INTO prs(url,number,run_id,ticket_gid,repo,state,base,merged_at)
+                            VALUES (?,?,?,?,?,'OPEN','staging',NULL)""", (ms_url, ms_run_id, ms_run_id, ms_gid, "app"))
+        pipeline.restage(self.con)
+        self.con.commit()
+        notion_stages.flush(self.con)
+        self.assertEqual(self.ticket(self.gid)["stage"], "milestone")
+        self.assertEqual(self.child["properties"]["상태"]["status"]["id"], "ms-id")
+
+        self.con.execute("UPDATE prs SET state='MERGED', merged_at='2026-11-02' WHERE url=?", (ms_url,))
+        pipeline.restage(self.con)
+        self.con.commit()
+        notion_stages.flush(self.con)
+        self.assertEqual(self.ticket(self.gid)["stage"], "staged")
+        self.assertEqual(self.child["properties"]["상태"]["status"]["id"], "staged-id")
+
+        rid = self.con.execute(
+            "INSERT INTO releases(repo,status,prs_json) VALUES ('app','deploying',?)",
+            (json.dumps([{"url": ms_url, "ticket_gid": ms_gid}]),),
+        ).lastrowid
+        pipeline.restage(self.con)
+        self.con.commit()
+        notion_stages.flush(self.con)
+        self.assertEqual(self.ticket(self.gid)["stage"], "deploying")
+        self.assertEqual(self.child["properties"]["상태"]["status"]["id"], "deploying-id")
+
+        release.finalize(self.con, self.con.execute("SELECT * FROM releases WHERE id=?", (rid,)).fetchone())
+        notion_stages.flush(self.con)
+        self.assertEqual(self.ticket(self.gid)["stage"], "done")
+        self.assertEqual(self.child["properties"]["상태"]["status"]["id"], "done-id")
+        self.assertEqual(self.parent["properties"]["상태"]["status"]["id"], "done-id")
+
+    def test_unmapped_milestone_stage_preserves_pending_retry_and_updates_on_staging(self):
+        self._add_stage_status_options()
+        self.cfg["stage_statuses"] = {"in_progress": "doing-id", "staged": "staged-id", "done": "done-id"}
+        self.save_project()
+        cli.main(["sync"])
+        with mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
+            branch = milestone.ensure(self.con, self.ticket(self.gid), "app")
+        self.con.execute("INSERT INTO runs(ticket_gid,repo,state,ws_status) VALUES (?,'app','active','in-progress')", (self.gid,))
+        self.fixture.deny_writes.add(("PATCH", "/pages/" + self.child["id"]))
+        pipeline.restage(self.con)
+        self.con.commit()
+        notion_stages.flush(self.con)
+        queued = self.con.execute("SELECT stage, last_error FROM notion_status_queue WHERE ticket_gid=?", (self.gid,)).fetchone()
+        self.assertEqual(queued["stage"], "in_progress")
+        self.assertTrue(queued["last_error"])
+
+        self.merged_pr(self.gid, "app", branch)
+        pipeline.restage(self.con)
+        self.con.commit()
+        self.assertEqual(self.ticket(self.gid)["stage"], "milestone")
+        still = self.con.execute("SELECT stage FROM notion_status_queue WHERE ticket_gid=?", (self.gid,)).fetchone()
+        self.assertIsNotNone(still)
+        self.assertEqual(still["stage"], "in_progress")
+
+        self.fixture.deny_writes.clear()
+        ms_gid = milestone.ms_gid(self.parent_gid, "app")
+        self.merged_pr(ms_gid, "app", "staging")
+        pipeline.restage(self.con)
+        self.con.commit()
+        notion_stages.flush(self.con)
+        self.assertEqual(self.ticket(self.gid)["stage"], "staged")
+        self.assertEqual(self.child["properties"]["상태"]["status"]["id"], "staged-id")
+        self.assertIsNone(self.con.execute("SELECT 1 FROM notion_status_queue WHERE ticket_gid=?", (self.gid,)).fetchone())
+
+    def test_multi_round_and_unlinked_notion_subtasks_follow_carrying_milestone_pr(self):
+        self._add_stage_status_options()
+        self.cfg["stage_statuses"] = {"in_progress": "doing-id", "milestone": "ms-id", "staged": "staged-id", "done": "done-id"}
+        self.save_project()
+        self.other["properties"]["출시"] = relation(self.parent["id"])
+        other_gid = "notion:" + self.other["id"]
+        cli.main(["sync"])
+        with mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
+            branch = milestone.ensure(self.con, self.ticket(self.gid), "app")
+
+        u1 = self.merged_pr(self.gid, "app", branch)
+        self.con.execute("UPDATE prs SET merged_at='2026-11-01T01:00:00Z' WHERE url=?", (u1,))
+        u2 = self.merged_pr(other_gid, "app", branch)
+        self.con.execute("UPDATE prs SET merged_at='2026-11-01T04:00:00Z' WHERE url=?", (u2,))
+        pipeline.restage(self.con)
+        self.con.commit()
+        notion_stages.flush(self.con)
+
+        # Unlink child's Notion milestone relation after its PR already landed in the milestone branch.
+        self.child["properties"]["출시"] = relation()
+        cli.main(["sync"])
+
+        ms_gid = milestone.ms_gid(self.parent_gid, "app")
+        ms1 = self.merged_pr(ms_gid, "app", "staging")
+        self.con.execute("UPDATE prs SET merged_at='2026-11-01T02:00:00Z' WHERE url=?", (ms1,))
+        pipeline.restage(self.con)
+        self.con.commit()
+        notion_stages.flush(self.con)
+        self.assertEqual(self.ticket(self.gid)["stage"], "staged")
+        self.assertEqual(self.child["properties"]["상태"]["status"]["id"], "staged-id")
+        self.assertEqual(self.ticket(other_gid)["stage"], "milestone")
+        self.assertEqual(self.other["properties"]["상태"]["status"]["id"], "ms-id")
+
+        ms2 = self.merged_pr(ms_gid, "app", "staging")
+        self.con.execute("UPDATE prs SET merged_at='2026-11-01T05:00:00Z' WHERE url=?", (ms2,))
+        pipeline.restage(self.con)
+        self.con.commit()
+        notion_stages.flush(self.con)
+        self.assertEqual(self.ticket(other_gid)["stage"], "staged")
+        self.assertEqual(self.other["properties"]["상태"]["status"]["id"], "staged-id")
+
+    def test_backfill_pre_fix_milestone_subtasks_when_milestone_already_staged(self):
+        self._add_stage_status_options()
+        self.cfg["stage_statuses"] = {"in_progress": "doing-id", "staged": "staged-id", "done": "done-id"}
+        self.save_project()
+        self.other["properties"]["출시"] = relation(self.parent["id"])
+        other_gid = "notion:" + self.other["id"]
+        cli.main(["sync"])
+        with mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
+            branch = milestone.ensure(self.con, self.ticket(self.gid), "app")
+
+        for gid, page_obj in ((self.gid, self.child), (other_gid, self.other)):
+            self.merged_pr(gid, "app", branch)
+            page_obj["properties"]["상태"]["status"] = {"id": "doing-id", "name": "진행 중"}
+            self.con.execute("UPDATE tickets SET stage='milestone', assigned=0 WHERE gid=?", (gid,))
+        ms_gid = milestone.ms_gid(self.parent_gid, "app")
+        self.merged_pr(ms_gid, "app", "staging")
+        self.con.execute("UPDATE tickets SET stage='staged' WHERE gid=?", (ms_gid,))
+        self.con.commit()
+
+        pipeline.restage(self.con)
+        self.con.commit()
+        notion_stages.flush(self.con)
+        for gid, page_obj in ((self.gid, self.child), (other_gid, self.other)):
+            self.assertEqual(self.ticket(gid)["stage"], "staged")
+            self.assertEqual(page_obj["properties"]["상태"]["status"]["id"], "staged-id")
+
+    def test_milestone_stage_status_rejects_milestone_kind_option(self):
+        self.use_task_db()
+        bad = {**self.cfg, "status_property": "kind-id", "status_option": "", "stage_statuses": {"milestone": "milestone-id"}}
+        status, result, _ = self.call("/api/config", {"scope": "project.example", "value": {
+            "source": "notion", "name": "example", "notion": bad}})
+        self.assertEqual(status, 400)
+        self.assertIn("마일스톤", result["error"])
+
+    def _show(self, ref):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.main(["show", ref])
+        return json.loads(out.getvalue())
+
+    def test_tp_show_resolves_notion_milestone_and_per_repo_ticket(self):
+        self.cfg["parent_property"] = "parent-rel"
+        self.cfg["tag_option"] = "docs-id"
+        self.fixture.props["부모"] = {"id": "parent-rel", "type": "relation", "relation": {"data_source_id": TEAM_DB}}
+        self.save_project()
+        result = command("milestone", "create", "--project", "example", "--title", "Release", "--subtask", "a", "--subtask", "b")
+        ms_gid = result["gid"]
+        ms_uuid = ms_gid.removeprefix("notion:")
+        ms_hex = ms_uuid.replace("-", "")
+        pipeline.sync()
+
+        # Before dispatch: no ms: ticket or run exists yet, but milestone key/gid/UUID/URL all work.
+        for ref in (
+            result["key"],
+            result["key"].lower(),
+            ms_gid,
+            ms_uuid,
+            result["url"],
+            f"https://www.notion.so/workspace/Release-{ms_hex}",
+        ):
+            with self.subTest(ref=ref):
+                shown = self._show(ref)
+                self.assertEqual(shown["milestone"]["gid"], ms_gid)
+                self.assertEqual(shown["milestone"]["key"], result["key"])
+                self.assertEqual(shown["milestone"]["name"], "Release")
+                self.assertEqual(shown["milestone"]["url"], result["url"])
+                self.assertEqual(shown["milestone"]["branch"], f"milestone/{ms_uuid}")
+                self.assertFalse(shown["milestone"]["ready"])
+                self.assertIsNone(shown["milestone"]["ms_done_at"])
+                self.assertEqual([s["name"] for s in shown["subtasks"]], ["a", "b"])
+                self.assertEqual(shown["repos"], [])
+
+        # Regular Notion ticket lookup by key and URL still returns single-ticket shape.
+        sub_a = pipeline.find_ticket(self.con, result["subtasks"][0]["key"])
+        sub_hex = sub_a["gid"].removeprefix("notion:").replace("-", "")
+        for ref in (sub_a["key"], f"https://www.notion.so/workspace/Sub-{sub_hex}"):
+            shown = self._show(ref)
+            self.assertEqual(shown["ticket"]["gid"], sub_a["gid"])
+            self.assertIn("runs", shown)
+            self.assertNotIn("milestone", shown)
+
+        # After milestone.ensure() creates ms:notion:<uuid>:app and runs/PRs/reviews exist:
+        with mock.patch.object(milestone, "_gh"):
+            base = milestone.ensure(self.con, sub_a, "app")
+        ms_ticket_gid = milestone.ms_gid(ms_gid, "app")
+        ms_ticket_key = f"{result['key']}-app"
+        rid = self.con.execute(
+            "INSERT INTO runs(ticket_gid,repo,worktree_name,branch,state,ws_status,raw_json) VALUES (?,?,?,?,?,?,?)",
+            (ms_ticket_gid, "app", "app-ms", base, "active", "in-review", '{"secret":"raw"}'),
+        ).lastrowid
+        pr_url = "https://github.com/example/app/pull/77"
+        self.con.execute(
+            "INSERT INTO prs(url,run_id,ticket_gid,repo,github,number,state,base,head_sha) VALUES (?,?,?,?,?,?,?,?,?)",
+            (pr_url, rid, ms_ticket_gid, "app", "example/app", 77, "OPEN", "staging", "sha1"),
+        )
+        self.con.execute(
+            "INSERT INTO reviews(pr_url,ticket_gid,head_sha,verdict,summary) VALUES (?,?,?,?,?)",
+            (pr_url, ms_ticket_gid, "sha1", "approve", "looks good"),
+        )
+        # Also test a landed subtask whose relation was later cleared.
+        sub_b = pipeline.find_ticket(self.con, result["subtasks"][1]["key"])
+        sub_b_rid = self.con.execute(
+            "INSERT INTO runs(ticket_gid,repo,state,ws_status) VALUES (?,'app','finished','completed')",
+            (sub_b["gid"],),
+        ).lastrowid
+        self.con.execute(
+            "INSERT INTO prs(url,run_id,ticket_gid,repo,github,number,state,base,merged_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            ("https://github.com/example/app/pull/78", sub_b_rid, sub_b["gid"], "app", "example/app", 78, "MERGED", base, "2026-12-01"),
+        )
+        self.con.execute("UPDATE tickets SET parent_gid=NULL,in_milestone=0,assigned=0 WHERE gid=?", (sub_b["gid"],))
+        self.con.commit()
+
+        shown = self._show(result["key"])
+        self.assertEqual(len(shown["repos"]), 1)
+        repo_entry = shown["repos"][0]
+        self.assertEqual(repo_entry["repo"], "app")
+        self.assertEqual(repo_entry["ticket"]["gid"], ms_ticket_gid)
+        self.assertEqual(repo_entry["ticket"]["key"], ms_ticket_key)
+        self.assertEqual(len(repo_entry["runs"]), 1)
+        self.assertIsNone(repo_entry["runs"][0]["raw_json"])
+        self.assertEqual([p["number"] for p in repo_entry["prs"]], [77])
+        self.assertEqual([r["verdict"] for r in repo_entry["reviews"]], ["approve"])
+        self.assertEqual({s["gid"] for s in shown["subtasks"]}, {sub_a["gid"], sub_b["gid"]})
+
+        # Direct lookup of -<repo> milestone ticket returns single-ticket shape.
+        repo_shown = self._show(ms_ticket_key)
+        self.assertEqual(repo_shown["ticket"]["gid"], ms_ticket_gid)
+        self.assertIsNone(repo_shown["runs"][0]["raw_json"])
+        self.assertNotIn("milestone", repo_shown)
+
+        # Unknown Notion key still fails with ticket not found.
+        with self.assertRaisesRegex(SystemExit, "ticket not found"):
+            self._show("NT-00000000000000000000000000000999")
