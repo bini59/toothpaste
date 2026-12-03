@@ -1,6 +1,8 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { FileText, Paperclip, X } from "lucide-react";
 import { Button, cn } from "../../ui";
+import { ImageViewer } from "./ImageViewer";
+import { viewerImagesFromDrafts } from "./imageViewer";
 import type { Upload } from "./types";
 
 /** Same limits as chat.py: per file, and per message (the server takes at most 64MB of base64 JSON). */
@@ -27,6 +29,7 @@ export function Composer({ disabled, busy, onSend, placeholder }: { disabled: bo
   const [error, setError] = useState("");
   const [drag, setDrag] = useState(false);
   const [reading, setReading] = useState(false); // base64 read + send: one at a time, files frozen meanwhile
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const locked = disabled || busy || reading;
   const picker = useRef<HTMLInputElement>(null);
   const mountedFiles = useRef<Attachment[] | null>(null);
@@ -57,7 +60,9 @@ export function Composer({ disabled, busy, onSend, placeholder }: { disabled: bo
     const current = mountedFiles.current;
     if (locked || !current?.[i]) return;
     revokePreview(current[i]);
-    updateFiles(current.filter((_, j) => j !== i));
+    const next = current.filter((_, j) => j !== i);
+    updateFiles(next);
+    if (next.every((item) => !item.url)) setPreviewIndex(null);
   };
   const send = async () => {
     const batch = mountedFiles.current;
@@ -83,6 +88,7 @@ export function Composer({ disabled, busy, onSend, placeholder }: { disabled: bo
         if (sent) {
           batch.forEach(revokePreview);
           updateFiles([]);
+          setPreviewIndex(null);
           setError("");
         } else if (text) {
           setText((cur) => cur ? `${text}\n${cur}` : text);
@@ -90,6 +96,8 @@ export function Composer({ disabled, busy, onSend, placeholder }: { disabled: bo
       }
     }
   };
+  const { images: previewImages, indexByDraft } = viewerImagesFromDrafts(files);
+  const viewerOpen = previewIndex !== null && previewImages.length > 0;
   return (
     <div
       className={cn("border-t border-border p-3", drag && "bg-primary-50")}
@@ -102,7 +110,17 @@ export function Composer({ disabled, busy, onSend, placeholder }: { disabled: bo
         <ul aria-label="첨부할 파일" className="mb-2 flex flex-wrap gap-2">
           {files.map((f, i) => (
             <li key={`${f.file.name}-${i}`} className="relative flex items-center gap-1 rounded-md border border-border bg-surface p-1 pr-7 text-xs text-text-main">
-              {f.url ? <img src={f.url} alt={f.file.name} className="h-14 w-14 rounded object-cover" /> : <FileText className="h-4 w-4 text-text-muted" />}
+              {f.url ? (
+                <button
+                  type="button"
+                  onClick={() => setPreviewIndex(indexByDraft.get(i) ?? 0)}
+                  title={`${f.file.name} 미리보기`}
+                  aria-label={`${f.file.name} 미리보기`}
+                  className="shrink-0 cursor-zoom-in rounded outline-none focus-visible:ring-2 focus-visible:ring-primary-200"
+                >
+                  <img src={f.url} alt={f.file.name} className="block h-14 w-14 rounded object-cover transition-opacity hover:opacity-90" />
+                </button>
+              ) : <FileText className="h-4 w-4 text-text-muted" />}
               <span className="max-w-40 truncate">{f.file.name}</span>
               <button type="button" aria-label={`${f.file.name} 빼기`} disabled={locked} onClick={() => remove(i)}
                 className="absolute right-1 top-1 rounded p-0.5 text-text-muted hover:bg-grey-50 hover:text-text-main">
@@ -142,6 +160,13 @@ export function Composer({ disabled, busy, onSend, placeholder }: { disabled: bo
         />
         <Button onClick={send} disabled={locked || (!text.trim() && !files.length)} loading={busy || reading}>보내기</Button>
       </div>
+      <ImageViewer
+        open={viewerOpen}
+        images={previewImages}
+        index={previewIndex ?? 0}
+        onIndexChange={setPreviewIndex}
+        onClose={() => setPreviewIndex(null)}
+      />
     </div>
   );
 }
