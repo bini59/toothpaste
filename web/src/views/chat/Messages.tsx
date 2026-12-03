@@ -7,6 +7,9 @@ import { md } from "../../components/markdown";
 import { ago } from "../../lib";
 import { cn } from "../../ui";
 import type { Project } from "../../types";
+import { AnnotatedImageViewer } from "./AnnotatedImageViewer";
+import type { ComposerAttachResult } from "./imageAnnotation";
+import { viewerImagesFromAttachments, type ViewerImage } from "./imageViewerHelpers";
 import type { ChatAttachment, ChatMessage, ChatThread, Draft } from "./types";
 
 /** Messages are Markdown (GFM; a single newline is a line break, as typed). Raw HTML is not rendered: react-markdown
@@ -19,14 +22,30 @@ export function MessageBody({ text }: { text: string }) {
   );
 }
 
-function Attachments({ items }: { items: ChatAttachment[] }) {
+type OpenImage = (images: ViewerImage[], index: number) => void;
+
+function Attachments({ items, onOpenImage }: { items: ChatAttachment[]; onOpenImage?: OpenImage }) {
   if (!items.length) return null;
+  const { images, indexByAttachment } = viewerImagesFromAttachments(items);
   return (
     <div className="mb-1 flex flex-wrap items-start gap-2">
-      {items.map((a) => a.image ? (
-        <a key={a.url} href={a.url} target="_blank" rel="noreferrer" title={a.name}>
-          <img src={a.url} alt={a.name} className="h-24 max-w-48 rounded-md border border-border object-cover" />
-        </a>
+      {items.map((a, i) => a.image ? (
+        onOpenImage ? (
+          <button
+            key={a.url}
+            type="button"
+            onClick={() => onOpenImage(images, indexByAttachment.get(i) ?? 0)}
+            title={a.name}
+            aria-label={`${a.name} 크게 보기`}
+            className="cursor-zoom-in rounded-md outline-none focus-visible:ring-2 focus-visible:ring-primary-200"
+          >
+            <img src={a.url} alt={a.name} className="block h-24 max-w-48 rounded-md border border-border object-cover transition-opacity hover:opacity-90" />
+          </button>
+        ) : (
+          <a key={a.url} href={a.url} target="_blank" rel="noreferrer" title={a.name}>
+            <img src={a.url} alt={a.name} className="h-24 max-w-48 rounded-md border border-border object-cover" />
+          </a>
+        )
       ) : (
         <a key={a.url} href={a.url} target="_blank" rel="noreferrer" className="flex max-w-full items-center gap-1 rounded-md border border-border bg-surface px-2 py-1 text-xs text-primary hover:underline">
           <FileText className="h-4 w-4 shrink-0" />
@@ -38,13 +57,13 @@ function Attachments({ items }: { items: ChatAttachment[] }) {
   );
 }
 
-type BubbleProps = { text: string; attachments?: ChatAttachment[]; children?: ReactNode };
+type BubbleProps = { text: string; attachments?: ChatAttachment[]; onOpenImage?: OpenImage; children?: ReactNode };
 
-export function UserBubble({ text, attachments = [], children }: BubbleProps) {
+export function UserBubble({ text, attachments = [], onOpenImage, children }: BubbleProps) {
   return (
     <div className="flex justify-end">
       <div className="min-w-0 max-w-[85%] rounded-lg bg-primary-50 px-3 py-2 text-text-main">
-        <Attachments items={attachments} />
+        <Attachments items={attachments} onOpenImage={onOpenImage} />
         <MessageBody text={text} />
         {children}
       </div>
@@ -52,10 +71,10 @@ export function UserBubble({ text, attachments = [], children }: BubbleProps) {
   );
 }
 
-export function AgentBubble({ text, attachments = [], children, failed }: BubbleProps & { failed?: boolean }) {
+export function AgentBubble({ text, attachments = [], onOpenImage, children, failed }: BubbleProps & { failed?: boolean }) {
   return (
     <div className={cn("max-w-[85%] rounded-lg border bg-surface px-3 py-2 text-text-main", failed ? "border-danger-200" : "border-border")}>
-      <Attachments items={attachments} />
+      <Attachments items={attachments} onOpenImage={onOpenImage} />
       <MessageBody text={text} />
       {children}
     </div>
@@ -79,9 +98,9 @@ function Elapsed({ since }: { since: string }) {
   return <span className="tabular-nums">{s < 60 ? `${s}초` : `${Math.floor(s / 60)}분 ${s % 60}초`} 경과</span>;
 }
 
-function Message({ message: m, log }: { message: ChatMessage; log?: string }) {
+function Message({ message: m, log, onOpenImage }: { message: ChatMessage; log?: string; onOpenImage: OpenImage }) {
   return m.role === "user" ? (
-    <UserBubble text={m.text ?? ""} attachments={m.attachments} />
+    <UserBubble text={m.text ?? ""} attachments={m.attachments} onOpenImage={onOpenImage} />
   ) : m.role === "compaction" ? (
     <div role="status" className="flex items-center gap-3 py-2 text-xs text-text-muted">
       <span aria-hidden="true" className="flex-1 border-t border-border" />
@@ -90,7 +109,7 @@ function Message({ message: m, log }: { message: ChatMessage; log?: string }) {
     </div>
   ) : m.text === null ? (
     <div className="max-w-[85%] rounded-lg border border-border bg-surface px-3 py-2 text-text-muted">
-      <Attachments items={m.attachments} />
+      <Attachments items={m.attachments} onOpenImage={onOpenImage} />
       <p className="flex items-center gap-2"><Bot className="h-4 w-4 animate-pulse" /> 답을 쓰는 중… <Elapsed since={m.ts} /> · 다른 화면으로 가도 계속 실행돼요</p>
       {log && (
         <details className="mt-2">
@@ -100,7 +119,7 @@ function Message({ message: m, log }: { message: ChatMessage; log?: string }) {
       )}
     </div>
   ) : (
-    <AgentBubble text={m.text} attachments={m.attachments} failed={m.failed}>
+    <AgentBubble text={m.text} attachments={m.attachments} onOpenImage={onOpenImage} failed={m.failed}>
       <p className="mt-1 text-[11px] text-text-muted">{m.agent ?? "agent"} · {ago(m.finished_at ?? m.ts)}{m.failed && <span className="text-danger-700"> · 중단됨</span>}</p>
     </AgentBubble>
   );
@@ -115,20 +134,47 @@ export function Empty({ project }: { project: Project }) {
   );
 }
 
-export function Messages({ project, thread, sending }: { project: Project; thread: ChatThread; sending: Draft | null }) {
+export function Messages({
+  project,
+  thread,
+  sending,
+  onAttachImage,
+  attachDisabled = false,
+  attachDisabledReason,
+}: {
+  project: Project;
+  thread: ChatThread;
+  sending: Draft | null;
+  onAttachImage?: (file: File) => ComposerAttachResult;
+  attachDisabled?: boolean;
+  attachDisabledReason?: string;
+}) {
   const end = useRef<HTMLDivElement>(null);
+  const [viewer, setViewer] = useState<{ images: ViewerImage[]; index: number } | null>(null);
   const count = thread.messages.length;
   const lastText = thread.messages.at(-1)?.text;
   useEffect(() => {
     // Keep a block body: Chromium can return a Promise from scrollIntoView (TP-71).
     end.current?.scrollIntoView({ block: "end" });
   }, [count, lastText, sending]);
+  const openImage: OpenImage = (images, index) => setViewer({ images, index });
   return (
     <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3 text-sm">
       {count === 0 && sending === null && <Empty project={project} />}
-      {thread.messages.map((message) => <Message key={message.id} message={message} log={thread.busy?.log} />)}
+      {thread.messages.map((message) => <Message key={message.id} message={message} log={thread.busy?.log} onOpenImage={openImage} />)}
       {sending !== null && !thread.busy && <PendingMessage draft={sending} />}
       <div ref={end} />
+      <AnnotatedImageViewer
+        open={viewer !== null}
+        images={viewer?.images ?? []}
+        index={viewer?.index ?? 0}
+        onIndexChange={(index) => setViewer((cur) => (cur ? { ...cur, index } : null))}
+        onClose={() => setViewer(null)}
+        applyLabel="채팅에 첨부"
+        applyDisabled={attachDisabled}
+        applyDisabledReason={attachDisabledReason}
+        onApply={onAttachImage ? (file) => onAttachImage(file) : undefined}
+      />
     </div>
   );
 }
