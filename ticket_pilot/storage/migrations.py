@@ -7,7 +7,7 @@ import re
 from contextlib import contextmanager
 
 from .records import event, meta_get, meta_set, now
-from .schema import PROJECT_TABLES
+from .schema import PROJECT_TABLES, ROUTINE_TABLES
 
 
 UNSORTED = "unsorted"
@@ -157,6 +157,22 @@ def _missing_columns(con):
                 yield table, col, typ
 
 
+_ROUTINE_OBJECTS = frozenset(re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", ROUTINE_TABLES, re.I))
+
+
+def _ensure_routine_tables(con):
+    existing = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'index')")}
+    if _ROUTINE_OBJECTS <= existing:
+        return
+    with _write(con):
+        existing = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'index')")}
+        if _ROUTINE_OBJECTS <= existing:
+            return
+        for ddl in ROUTINE_TABLES.split(";"):  # not executescript: that commits, this must stay one transaction
+            if ddl.strip():
+                con.execute(ddl)
+
+
 def migrate_schema(con, refresh_project_map):
     """Use the presence of columns as markers. TP-152 precedes TP-91's event, and TP-91 precedes chat backfills."""
     # TP-152 records the dashboard actor. System events leave it NULL.
@@ -165,6 +181,7 @@ def migrate_schema(con, refresh_project_map):
             if "actor" not in _cols(con, "events"):
                 con.execute("ALTER TABLE events ADD COLUMN actor TEXT")
     _migrate_projects(con, refresh_project_map)
+    _ensure_routine_tables(con)
     if next(_missing_columns(con), None) is None:
         return
     with _write(con):
