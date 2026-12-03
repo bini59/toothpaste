@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Check, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { Button, Card, Input, cn } from "../ui";
 import { ConfigError, getJson, postConfig, postJson } from "../api";
+import { invalidateConfigQueries } from "../app/query";
 import { Select } from "../components/Select";
-import type { CloneJob, ConfigChange, ConfigState, GithubRepo, PathCheck, ProjectConf, ProjectSource } from "../types";
+import type { CloneJob, ConfigChange, GithubRepo, PathCheck, ProjectConf, ProjectSource } from "../types";
 import { ChangeTable, Errors } from "./settings/ConfigFeedback";
 import { ID_RE, SOURCE_LABEL, slug } from "./settings/projectFields";
+import { useConfig } from "./settings/useConfig";
 import { emptyNotion, notionError, NotionPreview, NotionSource } from "./NotionSource";
 
 const ROLES = ["fe", "be", "admin", "app"];
@@ -183,8 +186,8 @@ function RepoPicker({ taken, picked, onAdd, onPending }: {
  * 레포 step opens: new repos go into that project ("unsorted": registered without a project, 미분류).
  * Every step stays mounted (hidden), so going back keeps what was typed. Saved as one change (/api/config updates). */
 export function Onboard({ projectId, onCancel, onSaved }: { projectId?: string; onCancel?: () => void; onSaved: (projectId: string) => void }) {
-  const [c, setC] = useState<ConfigState | null>(null);
-  const [cErr, setCErr] = useState("");
+  const queryClient = useQueryClient();
+  const { c, error: cErr } = useConfig();
   const [asana, setAsana] = useState<{ projects: { gid: string; name: string }[]; error?: string } | null>(null);
   const [step, setStep] = useState(0);
   const [name, setName] = useState("");
@@ -202,7 +205,6 @@ export function Onboard({ projectId, onCancel, onSaved }: { projectId?: string; 
 
   const loadAsana = (refresh = false) => { setAsana(null); getJson<typeof asana & object>(`/api/onboard/asana-projects${refresh ? "?refresh=1" : ""}`).then(setAsana).catch((e) => setAsana({ projects: [], error: String(e) })); };
   useEffect(() => {
-    getJson<ConfigState>("/api/config").then(setC).catch((e) => setCErr(String(e)));
     if (!projectId) loadAsana();
   }, [projectId]);
 
@@ -250,7 +252,10 @@ export function Onboard({ projectId, onCancel, onSaved }: { projectId?: string; 
     try {
       const r = await postConfig("/api/config", { updates: updates(), dry_run: dry });
       if (dry) setChanges(r.changes);
-      else onSaved(unsorted ? added[0].name : pid);
+      else {
+        await invalidateConfigQueries(queryClient, { projects: true, state: true, allRepos: true });
+        onSaved(unsorted ? added[0].name : pid);
+      }
     } catch (e) {
       setChanges(null);
       setErrors(e instanceof ConfigError ? e.errors : [String(e)]);

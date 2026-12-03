@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Card, Input } from "../ui";
 import { getJson } from "../api";
+import { queryErrorMessage, queryKeys } from "../app/query";
 import { Select } from "../components/Select";
 import type { HistoryRow } from "../types";
 import { ACTOR, History } from "./settings/History";
@@ -12,8 +14,6 @@ const day = (ts: string) => { const d = new Date(ts); return `${d.getFullYear()}
 
 /** 모니터링 > 설정 이력 (TP-168): every settings_history row, filtered by scope, actor and date. `sub` = one scope (#history/<scope>). */
 export function SettingsHistory({ sub }: { sub: string }) {
-  const [rows, setRows] = useState<HistoryRow[] | null>(null);
-  const [error, setError] = useState("");
   const [kind, setKind] = useState<Kind>(sub ? kindOf(sub) : "");
   const [scope, setScope] = useState(sub);
   const [actor, setActor] = useState("");
@@ -21,7 +21,12 @@ export function SettingsHistory({ sub }: { sub: string }) {
   const [to, setTo] = useState("");
   // leaving #history/<scope> by picking another 범위 keeps that pick
   useEffect(() => { if (sub) setKind(kindOf(sub)); setScope(sub); }, [sub]);
-  useEffect(() => void getJson<{ rows: HistoryRow[] }>("/api/config/history").then((r) => setRows(r.rows), (e) => setError(String(e))), []);
+  const query = useQuery<{ rows: HistoryRow[] }>({
+    queryKey: queryKeys.configHistory(),
+    queryFn: ({ signal }) => getJson<{ rows: HistoryRow[] }>("/api/config/history", signal),
+  });
+  const rows = query.data?.rows ?? null;
+  const error = query.error ? queryErrorMessage(query.error) : "";
   const scopes = useMemo(() => [...new Set((rows ?? []).map((r) => r.scope))].filter((s) => !kind || kindOf(s) === kind).sort(), [rows, kind]);
   const actors = useMemo(() => [...new Set((rows ?? []).map((r) => r.actor))].sort(), [rows]);
   const shown = (rows ?? []).filter((r) => (!kind || kindOf(r.scope) === kind) && (!scope || r.scope === scope) && (!actor || r.actor === actor)

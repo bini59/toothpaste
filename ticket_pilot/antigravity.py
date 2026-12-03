@@ -1,12 +1,14 @@
 """Antigravity CLI account, model and quota probes, and the headless runner adapter."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -21,7 +23,16 @@ GOOGLE_SETTINGS = ("--settings", '{"modelProvider":""}')
 MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 EFFORT_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$")
 CONVERSATION = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", re.I)
+ACCOUNT_TTL_S = 600
 _model_cache: tuple[bytes, float, frozenset[str]] | None = None
+_account_lock = threading.Lock()
+_account_cache: tuple[tuple[str, bytes | None, bool], float, dict] | None = None
+
+
+def clear_account_cache() -> None:
+    global _account_cache
+    with _account_lock:
+        _account_cache = None
 
 
 def credentials() -> tuple[str | None, bool]:
@@ -78,6 +89,7 @@ def save_key(value) -> None:
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
         raise RuntimeError("Gemini API에 연결해 키를 확인하지 못했어요") from None
     secret_set(SERVICE, API_KEY, key)
+    clear_account_cache()
 
 
 def pinned_effort(slug) -> str | None:
@@ -97,36 +109,47 @@ def parse_models(output: str) -> list[dict]:
     return list(models.values())
 
 
-def account(exe: str) -> dict:
+def account(exe: str, *, refresh: bool = False) -> dict:
+    global _account_cache
     key, saved = credentials()
-    out = {"method": None, "saved": API_KEY if saved else None, "account": [],
-           "models": [], "neon_reason": None}
-    env = {**os.environ, "GEMINI_API_KEY": key} if key else None
-    try:
-        proc = subprocess.run([exe, *(SETTINGS if saved else ()), "models"], env=env,
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
-        models = parse_models(proc.stdout) if proc.returncode == 0 else []
-        if key and proc.returncode == 0:
-            api_models = _api_models(key)
-            models = [m for m in models if EFFORT_SUFFIX.sub("", m["id"]) in api_models or m["id"] in api_models]
-            out.update(method=API_KEY, account=["Gemini API"])
-        elif models:
-            out.update(method="cli", account=["Google 계정"])
-        elif not key and "please sign in" in (proc.stdout + proc.stderr).lower():
-            out["neon_reason"] = "Google 계정에 로그인하거나 Gemini API 키를 연결하세요."
-        else:
-            out["neon_reason"] = "Antigravity 계정 또는 모델 목록을 확인하지 못했어요."
-    except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.TimeoutExpired):
-        out["neon_reason"] = "계정 또는 모델 목록을 확인하지 못했어요."
+    digest = hashlib.sha256(key.encode()).digest() if key else None
+    cache_key = (exe, digest, saved)
+    started_at = time.monotonic()
+    with _account_lock:
+        cached = _account_cache
+        if cached and cached[0] == cache_key:
+            # Coalesce concurrent refresh=True callers that waited behind an in-flight probe.
+            if (not refresh and time.monotonic() - cached[1] < ACCOUNT_TTL_S) or (refresh and cached[1] >= started_at):
+                return copy.deepcopy(cached[2])
+        out = {"method": None, "saved": API_KEY if saved else None, "account": [],
+               "models": [], "neon_reason": None}
+        env = {**os.environ, "GEMINI_API_KEY": key} if key else None
+        try:
+            proc = subprocess.run([exe, *(SETTINGS if saved else ()), "models"], env=env,
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+            models = parse_models(proc.stdout) if proc.returncode == 0 else []
+            if key and proc.returncode == 0:
+                api_models = _api_models(key)
+                models = [m for m in models if EFFORT_SUFFIX.sub("", m["id"]) in api_models or m["id"] in api_models]
+                out.update(method=API_KEY, account=["Gemini API"])
+            elif models:
+                out.update(method="cli", account=["Google 계정"])
+            elif not key and "please sign in" in (proc.stdout + proc.stderr).lower():
+                out["neon_reason"] = "Google 계정에 로그인하거나 Gemini API 키를 연결하세요."
+            else:
+                out["neon_reason"] = "Antigravity 계정 또는 모델 목록을 확인하지 못했어요."
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.TimeoutExpired):
+            out["neon_reason"] = "계정 또는 모델 목록을 확인하지 못했어요."
+            return out
+        out["models"] = models
+        if key and out["method"] and not models:
+            out["neon_reason"] = "이 Gemini API 키와 호환되는 Antigravity 모델이 없어요. 프로젝트의 모델 권한과 결제 설정을 확인하세요."
+        elif out["method"] and not any(m["id"].startswith("gemini-4-neon") for m in models):
+            out["neon_reason"] = ("Gemini 4 Neon은 이 키의 모델 목록에 없어요. Neon을 제공하는 유료 Gemini API 프로젝트의 키가 필요해요."
+                                  if key else "Gemini 4 Neon은 이 계정의 모델 목록에 없어요. Google AI Free·Plus는 미지원이며, "
+                                  "유료 Pro, 대상 기기의 Pro 체험, Ultra 또는 Enterprise 권한이 필요해요.")
+        _account_cache = (cache_key, time.monotonic(), copy.deepcopy(out))
         return out
-    out["models"] = models
-    if key and out["method"] and not models:
-        out["neon_reason"] = "이 Gemini API 키와 호환되는 Antigravity 모델이 없어요. 프로젝트의 모델 권한과 결제 설정을 확인하세요."
-    elif out["method"] and not any(m["id"].startswith("gemini-4-neon") for m in models):
-        out["neon_reason"] = ("Gemini 4 Neon은 이 키의 모델 목록에 없어요. Neon을 제공하는 유료 Gemini API 프로젝트의 키가 필요해요."
-                              if key else "Gemini 4 Neon은 이 계정의 모델 목록에 없어요. Google AI Free·Plus는 미지원이며, "
-                              "유료 Pro, 대상 기기의 Pro 체험, Ultra 또는 Enterprise 권한이 필요해요.")
-    return out
 
 
 def _list(value):

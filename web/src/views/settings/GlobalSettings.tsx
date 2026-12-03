@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Download, Plus, RefreshCw, Trash2, Upload } from "lucide-react";
 import { Button, Input, cn } from "../../ui";
 import { ConfigError, postConfig } from "../../api";
+import { invalidateConfigQueries } from "../../app/query";
 import { Select } from "../../components/Select";
 import type { ConfigChange, ConfigState, GlobalConf } from "../../types";
 import { applyTheme, loadThemes, type ThemeList } from "../../theme/theme";
@@ -21,7 +23,7 @@ import { GitHubConnect } from "./GitHubConnect";
 import { SaveBar } from "./SaveBar";
 import { Sectioned, sectionOf, type SectionDef } from "./Sectioned";
 import { Skills } from "./Skills";
-import { ConfigLoading, useConfig, useConfigDraft } from "./useConfig";
+import { ConfigLoading, useAgentModels, useConfig, useConfigDraft } from "./useConfig";
 import { changed, fmt, num, same, text } from "./values";
 
 const DAYS = ["월", "화", "수", "목", "금", "토", "일"];
@@ -118,16 +120,19 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
       setImp({ ...imp!, changes: undefined, errors: e instanceof ConfigError ? e.errors : [String(e)] });
     }
   };
-  const { accounts, error: accErr, reload: loadAccounts } = useAgentAccounts();
+  const cur = sectionOf(GLOBAL_SECTIONS, OLD_SECTIONS[section] ?? section), shown = cur || GLOBAL_SECTIONS[0][0];
+  const { accounts, error: accErr, reload: loadAccounts } = useAgentAccounts(shown === "agents");
+  const { models: agentModels, neonReason: agyNeonReason, loading: modelsLoading, error: modelsErr } = useAgentModels(shown === "agents");
   const role = (r: Role, title: string, desc: React.ReactNode, children: React.ReactNode) => (
     <Section title={title} desc={desc}>
-      <AgentFields key={r + (d.agents?.[r]?.tool || d.agent)} a={d.agents?.[r] || {}} c={c} accounts={accounts} inherit={{ label: "기본 도구", tool: d.agent }}
+      <AgentFields key={r + (d.agents?.[r]?.tool || d.agent)} a={d.agents?.[r] || {}} c={c} accounts={accounts}
+        agentModels={agentModels} modelsLoading={modelsLoading} modelsError={modelsErr} agyNeonReason={agyNeonReason}
+        inherit={{ label: "기본 도구", tool: d.agent }}
         onChange={(v) => set((x) => { const n = { ...(x.agents || {}) }; if (v) n[r] = v; else delete n[r]; x.agents = n; })} />
       {children}
     </Section>
   );
   const repos = Object.keys(c.config.repo);
-  const cur = sectionOf(GLOBAL_SECTIONS, OLD_SECTIONS[section] ?? section), shown = cur || GLOBAL_SECTIONS[0][0];
   const instructionFile = useInstructionFileEditor(shown === "agents");
   return (
     <div>
@@ -143,7 +148,7 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
       <Sectioned label="설정 목록" groups={[{ defs: GLOBAL_SECTIONS, draft: d, original: orig }]} cur={cur} shown={shown} href={globalHref}>
         {shown === "agents" && (
           <div className="flex flex-col gap-4">
-            <Accounts a={accounts} error={accErr} onRefresh={() => { loadAccounts(); onReload(); }}>
+            <Accounts a={accounts} error={accErr} onRefresh={() => { loadAccounts(true); onReload(); }}>
               <Row label="기본 도구" desc="아래 카드에서 도구를 비우면 이 도구를 써요 · 티켓 작업과 프로젝트 채팅에서는 레포별 설정이 먼저 적용돼요">
                 <Select className={selectCls} value={d.agent} onChange={(e) => set((x) => void (x.agent = e.target.value))}>
                   {c.agents.map((a) => <option key={a} value={a} disabled={!!accounts?.tools[a] && !accounts.tools[a].logged_in && d.agent !== a}>{a}</option>)}
@@ -334,7 +339,17 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
 
 /** 설정 menu: global settings only; each repo's settings live on its 프로젝트 page (RepoSettings) */
 export function GlobalSettings({ sub, onChanged }: { sub: string; onChanged: () => void }) {
-  const { c, error, load } = useConfig();
+  const queryClient = useQueryClient();
+  const { c, error } = useConfig();
   if (!c) return <ConfigLoading error={error} />;
-  return <GlobalEditor c={c} section={sub} onReload={() => { load(); onChanged(); }} />;
+  return (
+    <GlobalEditor
+      c={c}
+      section={sub}
+      onReload={() => {
+        void invalidateConfigQueries(queryClient, { projects: true, state: true, allRepos: true });
+        onChanged();
+      }}
+    />
+  );
 }

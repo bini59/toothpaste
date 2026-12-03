@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button, Card } from "../ui";
 import { getJson, postJson } from "../api";
+import { invalidateConfigQueries, queryErrorMessage, queryKeys } from "../app/query";
 import { ago } from "../lib";
 import type { UpdateInfo } from "../types";
 
@@ -14,8 +16,14 @@ const GIVE_UP_MS = 15 * 60 * 1000;
  * restarts mid-way, so it polls /api/update (failures while it is down are expected) until update.log ends.
  * onDone reloads the app state (the sidebar's 업데이트 item) after a check or an update. */
 export function Update({ onDone }: { onDone: () => void }) {
-  const [info, setInfo] = useState<UpdateInfo | null>(null);
-  const [err, setErr] = useState("");
+  const queryClient = useQueryClient();
+  const query = useQuery<UpdateInfo>({
+    queryKey: queryKeys.update(),
+    queryFn: ({ signal }) => getJson<UpdateInfo>("/api/update", signal),
+  });
+  const info = query.data ?? null;
+  const [actionErr, setActionErr] = useState("");
+  const err = actionErr || (query.error ? queryErrorMessage(query.error) : "");
   const [since, setSince] = useState<number | null>(null);
   const [lines, setLines] = useState<string[]>([]);
   const [result, setResult] = useState<"" | "ok" | "fail">("");
@@ -25,8 +33,9 @@ export function Update({ onDone }: { onDone: () => void }) {
   const dockerUpdate = info?.docker_update;
   const dockerRunning = !!job || ["queued", "pulling", "switching"].includes(dockerUpdate?.state ?? "");
 
-  const load = useCallback(() => getJson<UpdateInfo>("/api/update").then((d) => { setInfo(d); setErr(""); }).catch((e) => setErr(String(e))), []);
-  useEffect(() => { load(); }, [load]);
+  const setInfo = (next: UpdateInfo | ((prev: UpdateInfo | undefined) => UpdateInfo | undefined)) => {
+    queryClient.setQueryData<UpdateInfo>(queryKeys.update(), next);
+  };
 
   useEffect(() => {
     if (since == null || result) return;
@@ -36,12 +45,17 @@ export function Update({ onDone }: { onDone: () => void }) {
         const log = d.log ?? [];
         setLines(log);
         const end = log.map((l) => END.exec(l)?.[1]).filter(Boolean).at(-1);
-        if (end) { setInfo(d); setResult(end === "실패" ? "fail" : "ok"); onDone(); }
+        if (end) {
+          setInfo(d);
+          setResult(end === "실패" ? "fail" : "ok");
+          void invalidateConfigQueries(queryClient, { state: true });
+          onDone();
+        }
       }).catch(() => {}); // the dashboard is restarting
       if (Date.now() - t0 > GIVE_UP_MS) setResult("fail");
     }, POLL_MS);
     return () => clearInterval(id);
-  }, [since, result, onDone]);
+  }, [since, result, onDone, queryClient]);
 
   useEffect(() => {
     if (!dockerRunning) return;
@@ -52,6 +66,7 @@ export function Update({ onDone }: { onDone: () => void }) {
         const state = d.docker_update?.state;
         if (state === "done" || state === "failed") {
           setJob(null);
+          void invalidateConfigQueries(queryClient, { state: true });
           onDone();
         }
       }).catch(() => {}); // the dashboard is restarting
@@ -59,13 +74,13 @@ export function Update({ onDone }: { onDone: () => void }) {
     const timeout = setTimeout(() => {
       setJob(null);
       setInfo((prev) => prev && { ...prev, docker_update: {} });
-      setErr("Docker 업데이트 상태를 확인하지 못했어요. 잠시 뒤 페이지를 새로고침해 주세요.");
+      setActionErr("Docker 업데이트 상태를 확인하지 못했어요. 잠시 뒤 페이지를 새로고침해 주세요.");
     }, 45 * 60 * 1000);
     return () => { clearInterval(id); clearTimeout(timeout); };
-  }, [dockerRunning, job, onDone]);
+  }, [dockerRunning, job, onDone, queryClient]);
 
   const start = () => {
-    setErr(""); setLines([]); setResult(""); setStarting(true);
+    setActionErr(""); setLines([]); setResult(""); setStarting(true);
     postJson<{ since?: number; job?: { id: string; tag: string } }>("/api/update", {}).then((r) => {
       if (r.job) {
         const started = r.job;
@@ -74,13 +89,17 @@ export function Update({ onDone }: { onDone: () => void }) {
       } else if (r.since !== undefined) {
         setSince(r.since);
       }
-    }).catch((e) => setErr((e as Error).message)).finally(() => setStarting(false));
+    }).catch((e) => setActionErr((e as Error).message)).finally(() => setStarting(false));
   };
 
   const check = () => {
-    setErr(""); setSince(null); setResult(""); setLines([]); setChecking(true);
-    postJson<UpdateInfo>("/api/update/check", {}).then((d) => { setInfo(d); onDone(); })
-      .catch((e) => setErr(`확인하지 못했어요: ${(e as Error).message}`)).finally(() => setChecking(false));
+    setActionErr(""); setSince(null); setResult(""); setLines([]); setChecking(true);
+    postJson<UpdateInfo>("/api/update/check", {}).then((d) => {
+      setInfo(d);
+      void invalidateConfigQueries(queryClient, { state: true });
+      onDone();
+    })
+      .catch((e) => setActionErr(`확인하지 못했어요: ${(e as Error).message}`)).finally(() => setChecking(false));
   };
 
   // the card's frame while loading (heading, version line, check row), so what sits below does not jump (TP-174)

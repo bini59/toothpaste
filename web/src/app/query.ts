@@ -1,0 +1,109 @@
+import { QueryClient } from "@tanstack/react-query";
+
+const REQUEST_TIMEOUT_MS = 30_000;
+const TIMEOUT_ERROR = new DOMException("요청 시간이 초과됐어요", "TimeoutError");
+
+/** Shared QueryClient factory so the browser app and SSR/unit checks use identical defaults. */
+export function createQueryClient() {
+  return new QueryClient({
+    defaultOptions: {
+      queries: {
+        retry: false,
+        refetchOnWindowFocus: false,
+        staleTime: 0,
+        gcTime: 5 * 60_000,
+      },
+    },
+  });
+}
+
+/** Central query key factory so caching and invalidation stay consistent across views. */
+export const queryKeys = {
+  state: () => ["state"] as const,
+  projects: () => ["projects"] as const,
+  inbox: () => ["inbox"] as const,
+  monitoring: (path: string) => ["monitoring", path] as const,
+  ticketHistory: (projectId: string, gid: string) => ["tickets", "history", projectId, gid] as const,
+  config: () => ["config", "current"] as const,
+  configHistoryAll: () => ["config", "history"] as const,
+  configHistory: (scopes?: string[], limit?: number) =>
+    ["config", "history", scopes?.length ? [...scopes].sort() : "all", limit ?? null] as const,
+  repoInfoAll: () => ["config", "repo-info"] as const,
+  repoInfo: (repo: string) => ["config", "repo-info", repo] as const,
+  agentAccounts: () => ["agents", "accounts"] as const,
+  agentModels: () => ["agents", "models"] as const,
+  agentUsage: () => ["agents", "usage"] as const,
+  lanStatus: () => ["lan", "status"] as const,
+  update: () => ["update"] as const,
+} as const;
+
+/** Run a queryFn with a 30s timeout while forwarding React Query's AbortSignal. */
+export async function withTimeout<T>(fn: (signal: AbortSignal) => Promise<T>, parentSignal?: AbortSignal, ms = REQUEST_TIMEOUT_MS): Promise<T> {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort(parentSignal?.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) controller.abort(parentSignal.reason);
+    else parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(TIMEOUT_ERROR), ms);
+  try {
+    return await fn(controller.signal);
+  } catch (e) {
+    if (controller.signal.aborted && controller.signal.reason === TIMEOUT_ERROR) {
+      throw new Error(TIMEOUT_ERROR.message);
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    parentSignal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
+export function queryErrorMessage(error: unknown): string {
+  if (!error) return "";
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Invalidate config + history queries and optionally related repo/projects/state caches. */
+export function invalidateConfigQueries(
+  qc: QueryClient,
+  opts: { projects?: boolean; state?: boolean; repo?: string; allRepos?: boolean } = {},
+) {
+  const tasks: Promise<void>[] = [
+    qc.invalidateQueries({ queryKey: queryKeys.config() }),
+    qc.invalidateQueries({ queryKey: queryKeys.configHistoryAll() }),
+  ];
+  if (opts.allRepos) tasks.push(qc.invalidateQueries({ queryKey: queryKeys.repoInfoAll() }));
+  else if (opts.repo) tasks.push(qc.invalidateQueries({ queryKey: queryKeys.repoInfo(opts.repo) }));
+  if (opts.projects) tasks.push(qc.invalidateQueries({ queryKey: queryKeys.projects() }));
+  if (opts.state) tasks.push(qc.invalidateQueries({ queryKey: queryKeys.state() }));
+  return Promise.all(tasks);
+}
+
+/** Invalidate agent account, model catalog, and usage queries together. */
+export function invalidateAgentQueries(qc: QueryClient) {
+  return Promise.all([
+    qc.invalidateQueries({ queryKey: queryKeys.agentAccounts() }),
+    qc.invalidateQueries({ queryKey: queryKeys.agentModels() }),
+    qc.invalidateQueries({ queryKey: queryKeys.agentUsage() }),
+  ]);
+}
+
+/** Invalidate dashboard state and optionally projects / inbox queries. */
+export function invalidateDashboardQueries(
+  qc: QueryClient,
+  opts: { projects?: boolean; inbox?: boolean } = {},
+) {
+  const tasks: Promise<void>[] = [qc.invalidateQueries({ queryKey: queryKeys.state() })];
+  if (opts.projects) tasks.push(qc.invalidateQueries({ queryKey: queryKeys.projects() }));
+  if (opts.inbox) tasks.push(qc.invalidateQueries({ queryKey: queryKeys.inbox() }));
+  return Promise.all(tasks);
+}
+
+/** Invalidate project unread counts and inbox notification queries. */
+export function invalidateNotificationQueries(qc: QueryClient) {
+  return Promise.all([
+    qc.invalidateQueries({ queryKey: queryKeys.projects() }),
+    qc.invalidateQueries({ queryKey: queryKeys.inbox() }),
+  ]);
+}

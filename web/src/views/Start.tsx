@@ -1,28 +1,39 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { ArrowRight } from "lucide-react";
 import { Badge, Button, Card, Input } from "../ui";
-import { ConfigError, fetchConfig, postConfig } from "../api";
-import type { GlobalConf, Project } from "../types";
+import { ConfigError, postConfig } from "../api";
+import { invalidateConfigQueries } from "../app/query";
+import type { Project } from "../types";
 import { Accounts, useAgentAccounts } from "./settings/Accounts";
 import { AsanaConnect } from "./settings/AsanaConnect";
 import { Row, Section } from "./settings/Form";
 import { GitHubConnect } from "./settings/GitHubConnect";
+import { useConfig } from "./settings/useConfig";
 
 const DEFAULT_OWNER = "the user"; // core.DEFAULT_SETTINGS owner_name
 
 /** 시작하기 (#start, TP-144): what `tp setup` leaves to the browser, each step reusing its settings screen */
 export function Start({ projects, onChanged }: { projects: Project[] | null; onChanged: () => void }) {
+  const queryClient = useQueryClient();
   const [asana, setAsana] = useState<boolean | null>(null);
   const [github, setGithub] = useState<boolean | null>(null);
-  const [g, setG] = useState<GlobalConf | null>(null);
-  const [name, setName] = useState("");
-  const [err, setErr] = useState("");
+  const { c, error: configErr } = useConfig();
+  const g = c?.config.global ?? null;
+  const serverName = g ? (g.owner_name === DEFAULT_OWNER ? "" : String(g.owner_name)) : "";
+  const [name, setName] = useState(serverName);
+  const prevServerName = useRef<string | null>(g ? serverName : null);
+  useEffect(() => {
+    if (!g) return;
+    const before = prevServerName.current;
+    prevServerName.current = serverName;
+    // Keep edits in progress if a background refetch arrives while the user is typing.
+    setName((current) => (before === null || current === before ? serverName : current));
+  }, [g, serverName]);
+  const [saveErr, setSaveErr] = useState("");
   const [busy, setBusy] = useState(false);
   const { accounts: agents, error: agentErr, reload: loadAgents } = useAgentAccounts();
-  useEffect(() => {
-    fetchConfig().then((c) => { setG(c.config.global); setName(c.config.global.owner_name === DEFAULT_OWNER ? "" : String(c.config.global.owner_name)); },
-      (e) => setErr(String(e)));
-  }, []);
+  const err = saveErr || configErr;
   const named = !!g && g.owner_name !== DEFAULT_OWNER;
   const steps: [string, string, boolean | null][] = [
     ["asana", "Asana 연결", asana],
@@ -36,14 +47,14 @@ export function Start({ projects, onChanged }: { projects: Project[] | null; onC
   const saveName = async () => {
     if (!g) return;
     setBusy(true);
-    setErr("");
+    setSaveErr("");
     try {
-      // only owner_name: g is the mount-time copy, sending it whole would undo a workspace picked above (TP-148)
+      // only owner_name: sending the whole global object would undo a workspace picked above (TP-148)
       await postConfig("/api/config", { scope: "global", value: { owner_name: name.trim() } });
-      setG({ ...g, owner_name: name.trim() });
+      await invalidateConfigQueries(queryClient, { projects: true, state: true });
       onChanged();
     } catch (e) {
-      setErr(e instanceof ConfigError ? e.errors.join("; ") : String(e));
+      setSaveErr(e instanceof ConfigError ? e.errors.join("; ") : String(e));
     } finally {
       setBusy(false);
     }

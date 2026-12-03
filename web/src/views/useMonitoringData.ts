@@ -1,35 +1,28 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getJson } from "../api";
+import { queryErrorMessage, queryKeys } from "../app/query";
 import type { Role } from "../lib";
 
 export function useMonitoringData<T>(path: string, syncing: boolean, role?: Role) {
-  const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState("");
+  const queryClient = useQueryClient();
+  const query = useQuery<T>({
+    queryKey: queryKeys.monitoring(path),
+    queryFn: ({ signal }) => getJson<T>(path, signal),
+    enabled: !syncing,
+    refetchInterval: 60_000,
+  });
 
+  // Switching between role-filtered Log views keeps cached events visible while refreshing in the background.
+  const prevRole = useRef(role);
   useEffect(() => {
-    if (syncing) return;
-    let request: AbortController | undefined;
-    const load = async () => {
-      request?.abort();
-      request = new AbortController();
-      const { signal } = request;
-      try {
-        const next = await getJson<T>(path, signal);
-        if (!signal.aborted) {
-          setData(next);
-          setError("");
-        }
-      } catch (e) {
-        if (!signal.aborted) setError(String(e));
-      }
-    };
-    void load();
-    const timer = setInterval(load, 60000);
-    return () => {
-      clearInterval(timer);
-      request?.abort();
-    };
-  }, [path, syncing, role]);
+    if (prevRole.current === role) return;
+    prevRole.current = role;
+    if (!syncing) void queryClient.invalidateQueries({ queryKey: queryKeys.monitoring(path) });
+  }, [role, path, syncing, queryClient]);
 
-  return { data, error };
+  return {
+    data: query.data ?? null,
+    error: query.error ? queryErrorMessage(query.error) : "",
+  };
 }

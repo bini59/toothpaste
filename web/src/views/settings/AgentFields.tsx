@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Input, cn } from "../../ui";
 import { Select } from "../../components/Select";
-import type { AgentAccounts, AgentConf, ConfigState } from "../../types";
+import type { AgentAccounts, AgentConf, AgentModel, ConfigState } from "../../types";
 import { CheckRow, Row, inputCls, selectCls } from "./Form";
 import { text } from "./values";
 
@@ -16,15 +16,21 @@ const agentOf = (n: AgentConf): AgentConf | null => {
  * (global.agents.<role>, TP-168). `inherit` = what an empty tool follows; a tool the account check (설정 > 에이전트)
  * found logged out is disabled, unless it is the saved value.
  */
-export function AgentFields({ a, onChange, c, inherit, accounts }: {
-  a: AgentConf; onChange: (v: AgentConf | null) => void; c: ConfigState; inherit: { label: string; tool: string }; accounts?: AgentAccounts | null;
+export function AgentFields({ a, onChange, c, inherit, accounts, agentModels, modelsLoading, modelsError, agyNeonReason }: {
+  a: AgentConf; onChange: (v: AgentConf | null) => void; c: ConfigState; inherit: { label: string; tool: string };
+  accounts?: AgentAccounts | null;
+  agentModels?: Record<string, AgentModel[]> | null;
+  modelsLoading?: boolean;
+  modelsError?: string;
+  agyNeonReason?: string | null;
 }) {
   const tool = a.tool || inherit.tool;
-  const models = (tool === "agy" ? accounts?.tools.agy?.models : undefined) ?? c.agent_models?.[tool] ?? [];
+  const models = (tool === "agy" ? accounts?.tools.agy?.models : undefined) ?? agentModels?.[tool] ?? [];
+  const waitingModels = !!modelsLoading && !models.length;
   const listed = models.find((m) => m.id === a.model);
   // a saved model the list does not have (hidden in the catalog, a full claude name) stays editable as typed text
   const [typing, setTyping] = useState(false);
-  const customModel = typing || (!!a.model && !listed);
+  const customModel = typing || (!waitingModels && !!a.model && !listed);
   const efforts = listed?.efforts?.length ? listed.efforts : c.agent_efforts[tool] || [];
   const save = (f: (n: AgentConf) => void) => { const n: AgentConf = { ...a }; f(n); onChange(agentOf(n)); };
   const pickTool = (v: string) => {
@@ -45,9 +51,12 @@ export function AgentFields({ a, onChange, c, inherit, accounts }: {
   const out = (x: string) => accounts?.tools[x] && !accounts.tools[x].logged_in;
   const defaultHint = listed?.default_effort ? " · 이 모델 기본값 " + listed.default_effort : "";
   const modelHint = {
-    claude: "별칭은 그 계열의 최신 모델 · 전체 이름은 직접 입력",
-    codex: models.length ? "codex에 로그인한 계정이 쓸 수 있는 모델 (codex debug models)" : "모델 목록을 못 불러왔어요 · 직접 입력",
-    agy: accounts?.tools.agy?.neon_reason || "연결된 Antigravity 계정의 모델 (agy models)",
+    claude: waitingModels ? "모델 목록 불러오는 중…" : "별칭은 그 계열의 최신 모델 · 전체 이름은 직접 입력",
+    codex: waitingModels ? "모델 목록 불러오는 중…"
+      : modelsError ? "모델 목록을 못 불러왔어요 · 직접 입력"
+        : models.length ? "codex에 로그인한 계정이 쓸 수 있는 모델 (codex debug models)" : "모델 목록을 못 불러왔어요 · 직접 입력",
+    agy: waitingModels ? "모델 목록 불러오는 중…"
+      : accounts?.tools.agy?.neon_reason || agyNeonReason || "연결된 Antigravity 계정의 모델 (agy models)",
   }[tool];
   const defaultModel = { claude: "Claude Code 설정 따름", codex: "~/.codex/config.toml 따름", agy: "Antigravity CLI 설정 따름" }[tool];
   return (
@@ -62,7 +71,8 @@ export function AgentFields({ a, onChange, c, inherit, accounts }: {
         <Select className={selectCls} value={tool !== "agy" && customModel ? "__typed" : a.model || ""} onChange={(e) => pickModel(e.target.value)} aria-label="모델">
           <option value="">{defaultModel}</option>
           {models.map((m) => <option key={m.id} value={m.id}>{m.name === m.id ? m.id : m.name + " (" + m.id + ")"}</option>)}
-          {tool === "agy" ? (a.model && !listed && <option value={a.model} disabled>{a.model} (현재 목록에 없음)</option>)
+          {waitingModels && a.model && !listed && <option value={a.model}>{a.model}</option>}
+          {tool === "agy" ? (!waitingModels && a.model && !listed && <option value={a.model} disabled>{a.model} (현재 목록에 없음)</option>)
             : <option value="__typed">직접 입력…</option>}
         </Select>
         {tool !== "agy" && customModel && (

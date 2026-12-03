@@ -1,82 +1,109 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { fetchState, getJson, post, postJson } from "../api";
 import type { AgentUsage, InboxNotification, Project, State } from "../types";
 import type { Tab } from "./navigation";
-import { pollingError, startPollingRequest, usePolling } from "./usePolling";
+import {
+  invalidateDashboardQueries,
+  invalidateNotificationQueries,
+  queryErrorMessage,
+  queryKeys,
+  withTimeout,
+} from "./query";
+
+const EMPTY_USAGE: AgentUsage = {};
 
 export function useDashboardState(tab: Tab, blockedView: boolean) {
-  const [s, setState] = useState<State | null>(null);
-  const [error, setError] = useState("");
+  const queryClient = useQueryClient();
   const [syncing, setSyncing] = useState(false);
-  const read = useCallback(async (signal: AbortSignal) => {
-    try {
-      const next = await fetchState(signal);
-      if (!signal.aborted) {
-        setState(next);
-        setError("");
-      }
-    } catch (e) {
-      const message = pollingError(signal, e);
-      if (message) setError(message);
-    }
-  }, []);
-  const load = usePolling(read, tab === "office" || blockedView ? 15000 : 60000, { resetOn: tab });
+  const query = useQuery<State>({
+    queryKey: queryKeys.state(),
+    queryFn: ({ signal }) => withTimeout((s) => fetchState(s), signal),
+    refetchInterval: tab === "office" || blockedView ? 15_000 : 60_000,
+  });
 
-  const act = async (path: string, body: unknown) => {
+  // Keep previous behavior: switching tabs triggers a background refresh while showing cached state immediately.
+  const prevTab = useRef(tab);
+  useEffect(() => {
+    if (prevTab.current === tab) return;
+    prevTab.current = tab;
+    void queryClient.invalidateQueries({ queryKey: queryKeys.state() });
+  }, [tab, queryClient]);
+
+  const load = useCallback(async () => {
+    await queryClient.invalidateQueries({ queryKey: queryKeys.state() });
+  }, [queryClient]);
+
+  const act = useCallback(async (path: string, body: unknown) => {
     try { await post(path, body); } catch (e) { alert((e as Error).message); }
-    await load();
-  };
-  const refresh = async () => {
+    await invalidateDashboardQueries(queryClient, { projects: true, inbox: true });
+  }, [queryClient]);
+
+  const refresh = useCallback(async () => {
     setSyncing(true);
     try {
       await act("/api/refresh", {});
     } finally {
       setSyncing(false);
     }
+  }, [act]);
+
+  return {
+    s: query.data ?? null,
+    error: query.error ? queryErrorMessage(query.error) : "",
+    syncing,
+    load,
+    act,
+    refresh,
   };
-  return { s, error, syncing, load, act, refresh };
 }
 
 export function useAgentUsage() {
-  const [usage, setUsage] = useState<AgentUsage>({});
-  const read = useCallback(async (signal: AbortSignal) => {
-    const next = await getJson<AgentUsage>("/api/agents/usage", signal).catch(() => ({}));
-    if (!signal.aborted) setUsage(next);
-  }, []);
-  const loadUsage = usePolling(read, 60000, { refreshOnFocus: true });
-  return { usage, loadUsage };
+  const queryClient = useQueryClient();
+  const query = useQuery<AgentUsage>({
+    queryKey: queryKeys.agentUsage(),
+    queryFn: ({ signal }) => withTimeout((s) => getJson<AgentUsage>("/api/agents/usage", s), signal).catch((e) => {
+      if (signal.aborted) throw e;
+      return EMPTY_USAGE;
+    }),
+    refetchInterval: 60_000,
+    refetchOnWindowFocus: true,
+  });
+  const loadUsage = useCallback(
+    () => queryClient.invalidateQueries({ queryKey: queryKeys.agentUsage() }),
+    [queryClient],
+  );
+  return { usage: query.data ?? EMPTY_USAGE, loadUsage };
 }
 
 type ProjectSummary = { projects: Project[]; notifications_unread: number };
 
 export function useDashboardProjects() {
-  const [summary, setSummary] = useState<ProjectSummary | null>(null);
-  const [projectsError, setProjectsError] = useState("");
-  const read = useCallback(async (signal: AbortSignal) => {
-    try {
-      const next = await getJson<ProjectSummary>("/api/projects", signal);
-      if (!signal.aborted) {
-        setSummary(next);
-        setProjectsError("");
-      }
-    } catch (e) {
-      const message = pollingError(signal, e);
-      if (message) setProjectsError(message);
-    }
-  }, []);
-  const loadProjects = usePolling(read, 15000);
-  useInboxNotifications(summary, loadProjects);
+  const queryClient = useQueryClient();
+  const query = useQuery<ProjectSummary>({
+    queryKey: queryKeys.projects(),
+    queryFn: ({ signal }) => withTimeout((s) => getJson<ProjectSummary>("/api/projects", s), signal),
+    refetchInterval: 15_000,
+  });
+  const loadProjects = useCallback(
+    () => queryClient.invalidateQueries({ queryKey: queryKeys.projects() }),
+    [queryClient],
+  );
+  const onNotificationRead = useCallback(() => {
+    void invalidateNotificationQueries(queryClient);
+  }, [queryClient]);
+  useInboxNotifications(query.data ?? null, onNotificationRead);
   return {
-    projects: summary?.projects ?? null,
-    nAlerts: summary?.notifications_unread || 0,
-    projectsError,
+    projects: query.data?.projects ?? null,
+    nAlerts: query.data?.notifications_unread || 0,
+    projectsError: query.error ? queryErrorMessage(query.error) : "",
     loadProjects,
   };
 }
 
 function useInboxNotifications(summary: ProjectSummary | null, onRead: () => void) {
   const baselined = useRef(false);
-  const pending = useRef<ReturnType<typeof startPollingRequest> | undefined>(undefined);
+  const pending = useRef<AbortController | undefined>(undefined);
   useEffect(() => () => {
     pending.current?.abort();
     pending.current = undefined;
@@ -91,20 +118,20 @@ function useInboxNotifications(summary: ProjectSummary | null, onRead: () => voi
     // An alert can arrive while another is read, so check on every successful poll with unread alerts.
     if (pending.current) return;
     const baseline = !baselined.current;
-    const request = startPollingRequest(async (signal) => {
-      try {
-        const { notifications } = await getJson<{ notifications: InboxNotification[] }>("/api/chat/inbox", signal);
-        if (signal.aborted) return;
+    const ctrl = new AbortController();
+    pending.current = ctrl;
+    void withTimeout((s) => getJson<{ notifications: InboxNotification[] }>("/api/chat/inbox", s), ctrl.signal)
+      .then(({ notifications }) => {
+        if (ctrl.signal.aborted) return;
         notifyNew(notifications, baseline, onRead);
         baselined.current = true;
-      } catch {
+      })
+      .catch(() => {
         // Try again on the next project poll.
-      }
-    });
-    pending.current = request;
-    void request.done.finally(() => {
-      if (pending.current === request) pending.current = undefined;
-    });
+      })
+      .finally(() => {
+        if (pending.current === ctrl) pending.current = undefined;
+      });
   }, [summary, onRead]);
 }
 
