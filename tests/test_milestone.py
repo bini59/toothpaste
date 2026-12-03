@@ -201,6 +201,75 @@ class MilestoneTest(unittest.TestCase):
         self.pr(MS, "MERGED", "staging")
         self.assertEqual(self.stage(MS), "staged")
 
+    def test_subtask_follows_carrying_milestone_pr_stages(self):
+        self.ticket("A")
+        self.pr("A", "MERGED", "milestone/P1", merged_at="2026-10-30T01")
+        self.ticket(MS, in_ms=0)
+        self.assertEqual(self.stage("A"), "milestone")
+        ms_url = self.pr(MS, "OPEN", "staging")
+        self.assertEqual(self.stage("A"), "milestone")
+        self.con.execute("UPDATE prs SET state='MERGED', merged_at='2026-10-30T02' WHERE url=?", (ms_url,))
+        self.assertEqual(self.stage("A"), "staged")
+        rid = self.con.execute(
+            "INSERT INTO releases(day,repo,status,mode,ticket_gid,prs_json) VALUES ('2026-10-30',?,'deploying','promote',?,?)",
+            (API, MS, json.dumps([{"url": ms_url, "ticket_gid": MS}])),
+        ).lastrowid
+        self.assertEqual(self.stage("A"), "deploying")
+        self.con.execute("UPDATE releases SET status='cancelled' WHERE id=?", (rid,))
+        self.assertEqual(self.stage("A"), "staged")
+        self.con.execute("UPDATE prs SET prod_at='2026-10-30T03' WHERE url=?", (ms_url,))
+        self.assertEqual(self.stage("A"), "done")
+
+    def test_subtask_follows_its_own_milestone_round(self):
+        self.ticket("A")
+        self.pr("A", "MERGED", "milestone/P1", merged_at="2026-10-30T01")
+        self.ticket("B")
+        self.pr("B", "MERGED", "milestone/P1", merged_at="2026-10-30T04")
+        self.ticket(MS, in_ms=0)
+        r1 = self.pr(MS, "MERGED", "staging", merged_at="2026-10-30T02")
+        self.restage()
+        self.assertEqual(self.stage("A"), "staged")
+        self.assertEqual(self.stage("B"), "milestone")
+        self.assertTrue(M.ready(self.con, "P1"))
+        self.con.execute(
+            "INSERT INTO releases(day,repo,status,prs_json) VALUES ('2026-10-30',?,'deploying',?)",
+            (API, json.dumps([{"url": r1, "ticket_gid": MS}])),
+        )
+        self.assertEqual(self.stage("A"), "deploying")
+        self.assertEqual(self.stage("B"), "milestone")
+        r2 = self.pr(MS, "MERGED", "staging", merged_at="2026-10-30T05")
+        self.assertEqual(self.stage("A"), "deploying")
+        self.assertEqual(self.stage("B"), "staged")
+        self.con.execute("UPDATE releases SET status='done'")
+        self.con.execute("UPDATE prs SET prod_at='2026-10-30T03' WHERE url=?", (r1,))
+        self.con.execute(
+            "INSERT INTO releases(day,repo,status,prs_json) VALUES ('2026-10-30',?,'deploying',?)",
+            (API, json.dumps([{"url": r2, "ticket_gid": MS}])),
+        )
+        self.assertEqual(self.stage("A"), "done")
+        self.assertEqual(self.stage("B"), "deploying")
+
+    def test_subtask_merged_stage_when_milestone_pr_targets_main_directly(self):
+        self.ticket("A", repo="32_Ticket_pilot")
+        self.pr("A", "MERGED", "milestone/P1", repo="32_Ticket_pilot", merged_at="2026-10-30T01")
+        self.ticket("ms:P1:32_Ticket_pilot", in_ms=0, repo="32_Ticket_pilot")
+        self.pr("ms:P1:32_Ticket_pilot", "MERGED", "main", repo="32_Ticket_pilot", merged_at="2026-10-30T02")
+        self.assertEqual(self.stage("A"), "merged")
+
+    def test_github_subtask_follows_milestone_pr_after_relation_cleared(self):
+        parent, child = "gh:o/api#12", "gh:o/api#13"
+        self.ticket(parent, parent=None, in_ms=0, tags=("tp-milestone",))
+        self.ticket(child, parent=parent)
+        with mock.patch.object(M, "_gh"):
+            base = M.ensure(self.con, self.row(child), API)
+        self.pr(child, "MERGED", base, merged_at="2026-11-01T01")
+        self.con.execute("UPDATE tickets SET parent_gid=NULL, in_milestone=0, assigned=0 WHERE gid=?", (child,))
+        self.assertEqual(self.stage(child), "milestone")
+        ms_url = self.pr(M.ms_gid(parent, API), "MERGED", "staging", merged_at="2026-11-01T02")
+        self.assertEqual(self.stage(child), "staged")
+        self.con.execute("UPDATE prs SET prod_at='2026-11-01T03' WHERE url=?", (ms_url,))
+        self.assertEqual(self.stage(child), "done")
+
     # ------------------------------------------------------------ auto-merge
 
     def test_approval_target_wants_milestone_base(self):
