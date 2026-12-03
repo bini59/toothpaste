@@ -39,11 +39,21 @@ export function Method() {
         하위 에이전트 토큰 사용률은 종료 주 기준으로 전체 토큰과 하위 에이전트 토큰을 모두 읽을 수 있는 실행에서
         <code>하위 에이전트 총 토큰 합 ÷ 전체 총 토큰 합</code>으로 계산하며(입력·캐시 읽기·캐시 쓰기·출력 모두 포함),
         하위 호출이 없는 실행은 0으로 포함합니다.</p>
-      <p>CI / CD 시간은 tick이 10분마다 받아 온 GitHub Actions 실행의 시작(<code>run_started_at</code>)부터 종료까지이며 대기열 시간은 빼고,
+      <p>비프롬프트 시스템 대기시간은 에이전트 프롬프트 실행을 뺀 파이프라인 전이 대기시간(초 단위 집계, 화면은 초·분·시간 표시)입니다.
+        ① 큐/배정 → 작업 착수(<code>first_seen</code>/<code>assign</code>/<code>queued</code> → <code>dispatch</code>),
+        ② 작업 완료 → 체크·AI 리뷰 시작(<code>ws-set --status in-review</code>/종료 → 첫 검사·리뷰 시작),
+        ③ 리뷰(<code>changes</code>) → 재작업 착수(<code>reviews.created_at</code> → <code>rework_at</code>, 재작업 상한 제외),
+        ④ 승인 요청 → staging 머지(<code>approve</code> → <code>merge</code>, 실패한 승인 제외),
+        ⑤ 배포 요청 → 머지/프로덕션 반영(<code>releases.requested_at</code>/<code>started_at</code> → <code>finished_at</code>/<code>merged_at</code>)의 5개 구간과,
+        프로덕션 도달 티켓별 합계를 평균·p50·p75·p99로 집계합니다. 구간별 전이는 전이가 끝난 주에, 티켓당 합계는 프로덕션 확인 주에 세며
+        배포 대기는 전체 값으로만 집계합니다.</p>
+      <p>CI / CD 시간은 tick이 10분마다 받아 온 GitHub Actions 실행의 시작(<code>run_started_at</code>)부터 종료까지의 실행 시간과
+        생성(<code>created_at</code>)부터 시작까지의 대기열 시간(첫 시도 <code>run_attempt = 1</code>만 집계, 재실행 제외)을 함께 계산하며,
         건너뜀·취소된 실행은 제외합니다. 티켓당 CI는 티켓 PR(레포·PR 번호)과 티켓 작업 브랜치의 실행(실패·재실행 포함)을 더해 첫 프로덕션 확인 주에 세고,
         티켓의 첫 작업 실행 도구로 Codex / Claude / Antigravity 값도 냅니다. 릴리스 PR당 CD는 배포 설정의 staging·프로덕션 브랜치로 가는 티켓 외 PR과
         머지 뒤 워크플로(그 커밋을 머지 커밋으로 대상 브랜치에 머지된 PR)를 PR마다 더해 마지막 실행이 끝난 주에 셉니다.
         릴리스 PR이 없는 직접 푸시·수동 실행은 워크플로 통계에만 넣습니다. 재실행은 GitHub가 허용하는 30일 안의 것을 모두 받습니다.
+        과거에 수집돼 <code>created_at</code>이 없는 실행은 대기열 집계에서 빠집니다.
         GitHub를 연결하지 않았거나 모든 레포의 API 호출이 실패하면 이 값만 비우고, 일부 레포만 실패하면 그 레포 이름을 표시합니다.</p>
       <p><code>ws-set</code> 누락은 직접 추적한 작업 실행과 과거 종료·시간 초과 이벤트에서 확인한 건수를 더합니다.
         확인할 수 있는 기록이 없는 기간은 비워 두며, 직접 추적한 실행 수를 전체 작업 실행 수와 함께 표시합니다.</p>
