@@ -1,10 +1,14 @@
 import json
+from pathlib import Path
+import re
 from subprocess import CompletedProcess, TimeoutExpired
 import unittest
 from unittest.mock import Mock, patch
 
 from ticket_pilot import deploy, release
 from ticket_pilot.release_checks import AwaitingTests, merge_deployment_pr, require_main_protection, verify
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 REPO = "bini59/toothpaste"
@@ -409,3 +413,44 @@ class HostMergeTest(ReleaseFixture):
             result, con, _ = self.train_merge()
             self.assertEqual(result, "deploying")
             self.assertEqual(con.execute.call_args.args[1][:2], (PR_URL, MERGED))
+
+
+class ReleaseWorkflowTest(unittest.TestCase):
+    def setUp(self):
+        self.workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+    def test_preserves_verify_security_gate_and_release_concurrency(self):
+        self.assertIn("python3 -m ticket_pilot.release_checks", self.workflow)
+        for required in (
+            "github.repository == 'bini59/toothpaste'",
+            "github.event.pull_request.merged == true",
+            "github.event.pull_request.head.ref == 'staging'",
+            "github.event.pull_request.head.repo.full_name == github.repository",
+            "actions: read",
+            "contents: read",
+            "cancel-in-progress: false",
+            "release-noop-",
+        ):
+            self.assertIn(required, self.workflow)
+
+    def test_uses_native_multiarch_runners_gha_cache_and_single_web_build(self):
+        self.assertNotIn("setup-qemu-action", self.workflow)
+        self.assertNotIn("linux/amd64,linux/arm64", self.workflow)
+        self.assertEqual(len(re.findall(r"\bnpm run build\b", self.workflow)), 1)
+        for required in (
+            "arch: amd64",
+            "platform: linux/amd64",
+            "runner: ubuntu-latest",
+            "arch: arm64",
+            "platform: linux/arm64",
+            "runner: ubuntu-24.04-arm",
+            "cache-from: type=gha,scope=release-${{ matrix.arch }}",
+            "cache-to: type=gha,mode=max,scope=release-${{ matrix.arch }}",
+            "build-contexts: web-dist=./web/dist",
+            "outputs: type=image,name=ghcr.io/bini59/toothpaste,push-by-digest=true,name-canonical=true,push=true",
+            "docker buildx imagetools create",
+            'ghcr.io/bini59/toothpaste:${VERSION}',
+            'bin/tp release-tag --sha "$SHA" --repo "$GITHUB_REPOSITORY" --version "$VERSION"',
+            "pull-requests: read",
+        ):
+            self.assertIn(required, self.workflow)
