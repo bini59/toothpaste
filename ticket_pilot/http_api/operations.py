@@ -149,14 +149,17 @@ def get_health(req):
 
 
 def get_metrics(req):
-    query = req.query()
+    query = req.query(keep_blank_values=True)
     try:
         mark_id = int(query["marker"][0]) if "marker" in query else None
         days = int(query.get("days", [MET.DEFAULT_DAYS])[0])
+        granularity = query["granularity"][0] if "granularity" in query else "week"
+        if granularity not in MET.GRANULARITIES:
+            raise ValueError("집계 단위는 week 또는 day여야 해요")
         rules = repo_rules()
         with closing(db()) as con:
             con.execute("BEGIN")
-            data = MET.report(con, mark_id=mark_id, days=days, rules=rules)
+            data = MET.report(con, mark_id=mark_id, days=days, granularity=granularity, rules=rules)
     except ValueError as e:
         return req._send(400, {"error": str(e)})
     return req._send(200, data)

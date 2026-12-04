@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { getJson, postJson } from "../api";
 import { Select } from "../components/Select";
 import { Badge, Button, Card, Input, cn } from "../ui";
@@ -8,15 +8,16 @@ import { MetricChart } from "./metrics/MetricChart";
 import { MetricsDialog, MetricsStatus, MetricsTable } from "./metrics/MetricsTable";
 import { Method } from "./metrics/Method";
 import { SystemWaitSummary } from "./metrics/SystemWaitSummary";
-import { cacheRead, chartsFor, comparisonRowsFor, counts, dateRange, day, defaultWeekRange, display, integer, isPartial, markerDate,
-  markerLabel, overviewCards, overviewChartsFor, overviewSeriesFor, partialSplit, production, sample, selectSpreadStat, seriesFor,
-  sliceWeeks, spreadLine, spreadSummary, stats, tokenSplit, views, weekDelta, weekRanges, type Chart, type Marker, type OverviewScope,
-  type Period, type Report, type Series, type View, type WeekDelta, type WeekRange,
+import { bucketLabel, cacheRead, chartsFor, comparisonRowsFor, counts, day, defaultPeriodRange, display, granularities,
+  integer, markerDate, markerLabel, overviewCards, overviewChartsFor, overviewSeriesFor, partialSplit, periodDelta,
+  periodSummaryText, production, rangesFor, reportBuckets, sample, selectSpreadStat, seriesFor, sliceBuckets, spreadLine,
+  spreadSummary, stats, tokenSplit, views, type Chart, type Granularity, type Marker, type OverviewScope, type Period,
+  type PeriodDelta, type Report, type Series, type View,
 } from "./metrics/weeklyData";
 
 const sections = [
   { key: "overview", label: "개요" },
-  { key: "weekly", label: "주간 추이" },
+  { key: "weekly", label: "추이" },
   { key: "comparison", label: "시점 비교" },
   { key: "ci-cd", label: "CI / CD" },
   { key: "chat-compactions", label: "채팅 압축" },
@@ -47,7 +48,10 @@ export function Metrics({ sub }: { sub: string }) {
 }
 
 function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compactions"> }) {
-  const [report, setReport] = useState<Report | null>(null);
+  const [granularity, setGranularity] = useState<Granularity>("week");
+  const [reports, setReports] = useState<Partial<Record<Granularity, Report>>>({});
+  const fetchedReloadRef = useRef<Partial<Record<Granularity, number>>>({});
+  const report = reports[granularity] ?? null;
   const [reportError, setReportError] = useState("");
   const [reload, setReload] = useState(0);
   const [mobileCard, setMobileCard] = useState("all");
@@ -57,9 +61,10 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
   const [weeklyStat, setWeeklyStat] = useState(0);
   const [chartIndex, setChartIndex] = useState(0);
   const [view, setView] = useState<View>("all");
-  const [selectedRange, setSelectedRange] = useState<WeekRange | null>(null);
-  const weekRange = selectedRange ?? (report ? defaultWeekRange(report.weeks) : 12);
-  const visibleWeeks = useMemo(() => (report ? sliceWeeks(report.weeks, weekRange) : []), [report, weekRange]);
+  const [selectedRanges, setSelectedRanges] = useState<Partial<Record<Granularity, number>>>({});
+  const buckets = useMemo(() => (report ? reportBuckets(report) : []), [report]);
+  const periodRange = selectedRanges[granularity] ?? (report ? defaultPeriodRange(buckets, granularity) : (granularity === "day" ? 30 : 12));
+  const visibleBuckets = useMemo(() => sliceBuckets(buckets, periodRange), [buckets, periodRange]);
   const charts = useMemo(() => chartsFor(view), [view]);
   const chart = charts[Math.min(chartIndex, charts.length - 1)];
   const activeWeeklyChart = useMemo(
@@ -81,12 +86,17 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
   const selectedMarker = report?.markers.find((m) => m.id === selected);
 
   useEffect(() => {
+    setReportError("");
+    if (fetchedReloadRef.current[granularity] === reload) return;
     let current = true;
-    getJson<Report>("/api/metrics").then((data) => {
-      if (current) { setReport(data); setReportError(""); }
+    getJson<Report>(`/api/metrics?granularity=${granularity}`).then((data) => {
+      if (!current) return;
+      fetchedReloadRef.current[granularity] = reload;
+      setReports((prev) => ({ ...prev, [granularity]: data }));
+      setReportError("");
     }).catch((err: Error) => { if (current) setReportError(err.message); });
     return () => { current = false; };
-  }, [reload]);
+  }, [granularity, reload]);
 
   useEffect(() => {
     if (section !== "comparison" || !query || activeResult) return;
@@ -129,7 +139,13 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
     setMarkError("");
     try {
       const marker = await postJson<Marker>("/api/metrics/mark", { label });
-      setReport((prev) => prev && { ...prev, markers: [marker, ...prev.markers] });
+      setReports((prev) => {
+        const next: Partial<Record<Granularity, Report>> = {};
+        for (const [k, value] of Object.entries(prev) as [Granularity, Report | undefined][]) {
+          if (value) next[k] = { ...value, markers: [marker, ...value.markers] };
+        }
+        return next;
+      });
       setSelected(marker.id);
       setLabel("");
       setDialog(null);
@@ -169,12 +185,22 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
             ))}
           </div>
           {section !== "comparison" && (
-            <div role="group" aria-label="조회 기간" className="flex flex-wrap gap-1">
-              {weekRanges.map((range) => (
-                <Button key={range} size="sm" variant={weekRange === range ? "primary" : "secondary"} aria-pressed={weekRange === range}
-                  onClick={() => setSelectedRange(range)}>{range}주</Button>
-              ))}
-            </div>
+            <>
+              <div role="group" aria-label="집계 단위" className="flex flex-wrap gap-1">
+                {granularities.map(({ key, label }) => (
+                  <Button key={key} size="sm" variant={granularity === key ? "primary" : "secondary"} aria-pressed={granularity === key}
+                    onClick={() => setGranularity(key)}>{label}</Button>
+                ))}
+              </div>
+              <div role="group" aria-label="조회 기간" className="flex flex-wrap gap-1">
+                {rangesFor(granularity).map((range) => (
+                  <Button key={range} size="sm" variant={periodRange === range ? "primary" : "secondary"} aria-pressed={periodRange === range}
+                    onClick={() => setSelectedRanges((prev) => ({ ...prev, [granularity]: range }))}>
+                    {range}{granularity === "day" ? "일" : "주"}
+                  </Button>
+                ))}
+              </div>
+            </>
           )}
         </div>
         <div className="flex flex-wrap gap-1.5">
@@ -187,13 +213,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
         <p className="text-xs font-medium text-text-muted sm:text-sm">
           {section === "comparison"
             ? "시점 전후 비교 · UTC"
-            : report
-              ? weekRange === 12
-                ? `최근 12주 (월요일 시작) · ${dateRange(report.period.start, report.period.end)}`
-                : `최근 ${weekRange}주 차트 · 요약 12주 · ${dateRange(report.period.start, report.period.end)}`
-              : weekRange === 12
-                ? "최근 12주 · UTC 월요일 시작"
-                : `최근 ${weekRange}주 차트 · 요약 12주 · UTC 월요일 시작`}
+            : periodSummaryText(granularity, periodRange, report?.period)}
         </p>
         {section === "overview" && report && (
           <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto sm:max-w-md sm:flex-1 sm:justify-end">
@@ -225,7 +245,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
               const scope = overviewScopes[card.id] ?? "ticket";
               const activeSeries = overviewSeriesFor(card, scope);
               const list = seriesFor(activeSeries, view);
-              const singleDelta = list.length === 1 ? weekDelta(report.weeks, list[0]) : null;
+              const singleDelta = list.length === 1 ? periodDelta(buckets, list[0], granularity) : null;
               const choices = overviewCharts[production.indexOf(activeSeries)];
               const stat = Math.min(overviewStats[card.id] ?? 0, choices.length - 1);
               const activeChart = choices[stat];
@@ -253,7 +273,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
                     <div className="mt-1 flex flex-wrap gap-x-6 gap-y-2">
                       {list.map((s) => (
                         <OverviewValue key={s.key} period={report.period} series={s} named={view === "compare"}
-                          delta={list.length > 1 ? weekDelta(report.weeks, s) : null} />
+                          delta={list.length > 1 ? periodDelta(buckets, s, granularity) : null} />
                       ))}
                     </div>
                   </div>
@@ -262,8 +282,9 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
                       <StatSegment value={stat} label={`${activeSeries.label} 통계`}
                         onChange={(next) => setOverviewStats((prev) => ({ ...prev, [card.id]: next }))} />
                     )}
-                    <WeeklyChart key={`${view}:${activeChart.title}`} chart={activeChart} weeks={visibleWeeks}
-                      markers={report.markers} selected={selected} onMarkerSelect={chooseMarker} syncKey="metrics-overview" embedded />
+                    <PeriodChart key={`${granularity}:${view}:${activeChart.title}`} chart={activeChart} buckets={visibleBuckets}
+                      granularity={granularity} markers={report.markers} selected={selected} onMarkerSelect={chooseMarker}
+                      syncKey="metrics-overview" embedded />
                   </div>
                 </Card>
               );
@@ -271,8 +292,9 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           </div>
           <SystemWaitSummary
             period={report.period}
-            weeks={report.weeks}
-            visibleWeeks={visibleWeeks}
+            buckets={buckets}
+            visibleBuckets={visibleBuckets}
+            granularity={granularity}
             markers={report.markers}
             selectedMarker={selected}
             onMarkerSelect={chooseMarker}
@@ -285,7 +307,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
       {report && section === "weekly" && (
         <>
           <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <Select aria-label="주간 추이 지표" size="sm" className="w-full sm:max-w-64" value={charts.indexOf(chart)}
+            <Select aria-label="추이 지표" size="sm" className="w-full sm:max-w-64" value={charts.indexOf(chart)}
               onChange={(e) => setChartIndex(Number(e.target.value))}>
               {charts.map((item, i) => <option key={item.title} value={i}>{item.title}</option>)}
             </Select>
@@ -299,7 +321,8 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
             <p className="shrink-0 text-xs text-text-muted">과거 실행은 종료·시간 초과 이벤트가 남은 누락만 확인할 수 있어요.</p>
           )}
           <div className="flex min-h-[260px] min-w-0 flex-1 flex-col">
-            <WeeklyChart key={`${view}:${activeWeeklyChart.title}`} chart={activeWeeklyChart} weeks={visibleWeeks} markers={report.markers}
+            <PeriodChart key={`${granularity}:${view}:${activeWeeklyChart.title}`} chart={activeWeeklyChart} buckets={visibleBuckets}
+              granularity={granularity} markers={report.markers}
               headerAction={chart.spread && chart.series.length > 1
                 ? <StatSegment value={weeklyStat} onChange={setWeeklyStat} label={`${chart.title} 통계`} />
                 : undefined}
@@ -307,7 +330,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           </div>
         </>
       )}
-      {report && section === "ci-cd" && <CiCd report={report} weeks={visibleWeeks} view={view} />}
+      {report && section === "ci-cd" && <CiCd report={report} buckets={visibleBuckets} view={view} granularity={granularity} />}
       {report && section === "comparison" && (
         <>
           <form className="flex shrink-0 flex-wrap items-end gap-x-2 gap-y-1" onSubmit={(event) => {
@@ -362,7 +385,7 @@ function MarkerSelect({ markers, selected, onChange, id }: {
   );
 }
 
-function DeltaBadge({ delta }: { delta: WeekDelta }) {
+function DeltaBadge({ delta }: { delta: PeriodDelta }) {
   return (
     <Badge status={delta.tone} className="shrink-0 tabular-nums" title={delta.title} aria-label={delta.ariaLabel}>
       {delta.text}
@@ -381,29 +404,29 @@ function StatSegment({ value, onChange, label }: { value: number; onChange: (nex
   );
 }
 
-function WeeklyChart({ chart, weeks, markers, headerAction, selected, onMarkerSelect, syncKey, embedded = false }: {
-  chart: Chart; weeks: Period[]; markers: Marker[]; headerAction?: ReactNode; selected: number | null;
+function PeriodChart({ chart, buckets, granularity, markers, headerAction, selected, onMarkerSelect, syncKey, embedded = false }: {
+  chart: Chart; buckets: Period[]; granularity: Granularity; markers: Marker[]; headerAction?: ReactNode; selected: number | null;
   onMarkerSelect: (id: number) => void; syncKey?: string; embedded?: boolean;
 }) {
-  const start = weeks.length ? Date.parse(weeks[0].start) : 0;
-  const end = weeks.length ? Date.parse(weeks[weeks.length - 1].end) : 0;
+  const start = buckets.length ? Date.parse(buckets[0].start) : 0;
+  const end = buckets.length ? Date.parse(buckets[buckets.length - 1].end) : 0;
   const unit = chart.series[0].unit;
-  const points = useMemo(() => weeks.map((week) => ({
-    at: (Date.parse(week.start) + Date.parse(week.observed_until ?? week.end)) / 2,
-    tick: day(week.start),
-    label: `${dateRange(week.start, week.end)}${isPartial(week) ? " · 관측 중" : ""}`,
-    values: chart.series.map((s) => week.values[s.key]?.value ?? null),
+  const points = useMemo(() => buckets.map((bucket) => ({
+    at: (Date.parse(bucket.start) + Date.parse(bucket.observed_until ?? bucket.end)) / 2,
+    tick: day(bucket.start),
+    label: bucketLabel(bucket, granularity),
+    values: chart.series.map((s) => bucket.values[s.key]?.value ?? null),
     notes: chart.series.map((s, i) => {
-      if (!chart.stacked) return sample(week, s);
-      // Each part's share of the stacked total in that week; the sample, the same tickets for both parts, goes below once.
-      const values = chart.series.map((part) => week.values[part.key]?.value ?? 0);
+      if (!chart.stacked) return sample(bucket, s);
+      // Each part's share of the stacked total in that bucket; the sample, the same tickets for both parts, goes below once.
+      const values = chart.series.map((part) => bucket.values[part.key]?.value ?? 0);
       const total = values.reduce((sum, v) => sum + v, 0);
       return total ? display(values[i] / total, "percent") : "";
     }),
-    footnote: chart.stacked ? sample(week, chart.series[0])
-      : chart.spread && chart.series.length === 1 ? spreadSummary(week, chart.spread, chart.series[0].tool, unit)
+    footnote: chart.stacked ? sample(bucket, chart.series[0])
+      : chart.spread && chart.series.length === 1 ? spreadSummary(bucket, chart.spread, chart.series[0].tool, unit)
         : undefined,
-  })), [weeks, chart]);
+  })), [buckets, chart, granularity, unit]);
   const markerLines = useMemo(() => markers.map((m) => ({
     id: m.id, at: Date.parse(m.at), label: m.label, date: day(m.at), details: markerLabel(m),
   })).filter((m) => m.at >= start && m.at < end), [markers, start, end]);
@@ -411,13 +434,14 @@ function WeeklyChart({ chart, weeks, markers, headerAction, selected, onMarkerSe
     label: s.label, format: (value: number | null) => display(value, s.unit) + (s.unit === "tokens" && value !== null ? " 토큰" : ""),
   })), [chart]);
   const axis = useMemo(() => (value: number) => display(value, unit, true), [unit]);
-  if (!weeks.length) return null;
+  if (!buckets.length) return null;
   return <MetricChart title={chart.title} headerAction={headerAction} start={start} end={end} points={points} series={series}
     axis={axis} percent={unit === "percent"} integerTicks={unit === "count"} stacked={chart.stacked} markers={markerLines}
-    selectedMarker={selected} onMarkerSelect={onMarkerSelect} periodLabel="주간 값" syncKey={syncKey} embedded={embedded} />;
+    selectedMarker={selected} onMarkerSelect={onMarkerSelect} periodLabel={granularity === "day" ? "일별 값" : "주간 값"}
+    syncKey={syncKey} embedded={embedded} />;
 }
 
-function OverviewValue({ period, series, named, delta }: { period: Period; series: Series; named: boolean; delta?: WeekDelta | null }) {
+function OverviewValue({ period, series, named, delta }: { period: Period; series: Series; named: boolean; delta?: PeriodDelta | null }) {
   const scope = counts(period, series);
   return (
     <div className="mt-1 min-w-0">
