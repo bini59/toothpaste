@@ -15,7 +15,7 @@ import traceback
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from . import automation, chat, core, metrics_ci, metrics_usage, notion_stages, precheck, routines, runner, update, wake
+from . import automation, chat, core, metrics_ci, metrics_usage, notion_stages, precheck, routine_builder, routines, runner, update, wake
 from .core import DATA, ROOT, db, docker, event, meta_get, meta_set
 
 MAX_DRAIN_PASSES = 3
@@ -288,6 +288,11 @@ def _execute_maintenance() -> None:
     except Exception as e:  # keep the regular tick running if chat compaction fails
         con.rollback()
         print(f"chat compaction: {e}", file=sys.stderr, flush=True)
+    try:
+        routine_builder.finalize_all(con)
+    except Exception as e:  # keep maintenance running if builder finalization fails
+        con.rollback()
+        print(f"routine builder finalize: {e}", file=sys.stderr, flush=True)
     _after_automations(con)
 
 
