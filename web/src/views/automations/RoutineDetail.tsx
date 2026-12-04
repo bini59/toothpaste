@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Pencil, Play, Trash2 } from "lucide-react";
+import { ArrowLeft, Pencil, Play, Sparkles, Trash2 } from "lucide-react";
 import { deleteRoutine, fetchRoutineDetail, runRoutineNow, toggleRoutine, updateRoutine } from "../../api";
-import { routineRunHref } from "../../app/navigation";
+import { routineEditHref, routineRunHref } from "../../app/navigation";
 import { invalidateRoutineQueries, queryErrorMessage, queryKeys, withTimeout } from "../../app/query";
 import { streamPollingInterval, useStreamConnected } from "../../app/stream";
 import { ConfirmButton } from "../../components/ConfirmButton";
@@ -156,6 +156,10 @@ export function RoutineDetail({ routineId, projects }: { routineId: string; proj
             <Play className="h-3.5 w-3.5" aria-hidden />
             지금 실행
           </Button>
+          <a href={routineEditHref(routine.id)} className="ui-button ui-button-sm ui-button-primary">
+            <Sparkles className="h-3.5 w-3.5" aria-hidden />
+            AI와 수정하기
+          </a>
           <Button
             size="sm"
             variant={editing ? "primary" : "secondary"}

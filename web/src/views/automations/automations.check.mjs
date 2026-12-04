@@ -9,6 +9,7 @@ import { createServer } from "vite";
 
 const UI_FILES = [
   "src/views/Automations.tsx",
+  "src/views/automations/RoutineBuilder.tsx",
   "src/views/automations/RoutineList.tsx",
   "src/views/automations/RoutineDetail.tsx",
   "src/views/automations/RoutineForm.tsx",
@@ -148,12 +149,17 @@ test("Automations UI adheres to design tokens and renders all routes cleanly", a
     assert.match(listHtml, /변경 시 알림/);
     assert.match(listHtml, /지금 실행/);
 
-    // 3. New form
+    // 3. New conversational builder
     const newHtml = renderWithData("new");
     assert.match(newHtml, /새 자동화 만들기/);
-    assert.match(newHtml, /자동화 만들기/);
+    assert.match(newHtml, /AI 자동화 빌더/);
+    assert.match(newHtml, /AI와 대화/);
+    assert.match(newHtml, /직접 입력/);
+    assert.match(newHtml, /매일 아침 9시에 열려 있는 PR 상태를 요약해서 알려줘/);
+    assert.match(newHtml, /자동화 저장/);
+    assert.match(newHtml, /저장 후 바로 실행/);
 
-    // 4. Routine detail
+    // 4. Routine detail (includes AI와 수정하기 link)
     const detailHtml = renderWithData("r_demo1", (qc) => {
       qc.setQueryData(queryKeys.routineDetail("r_demo1"), {
         routine: sampleRoutine,
@@ -162,6 +168,20 @@ test("Automations UI adheres to design tokens and renders all routes cleanly", a
     });
     assert.match(detailHtml, /열린 PR을 점검하고 요약을 작성하세요\./);
     assert.match(detailHtml, /#automations\/r_demo1\/runs\/7/);
+    assert.match(detailHtml, /href="#automations\/r_demo1\/edit"/);
+    assert.match(detailHtml, /AI와 수정하기/);
+
+    // 4b. Routine edit conversational builder
+    const editHtml = renderWithData("r_demo1/edit", (qc) => {
+      qc.setQueryData(queryKeys.routineDetail("r_demo1"), {
+        routine: sampleRoutine,
+        runs: [sampleRoutine.last_run],
+      });
+    });
+    assert.match(editHtml, /PR 정체 점검 · AI와 수정하기/);
+    assert.match(editHtml, /수정 반영/);
+    assert.match(editHtml, /저장 후 바로 실행/);
+    assert.match(editHtml, /실행 주기 미리보기/);
 
     // 5. Runs list
     const runsHtml = renderWithData("runs", (qc) => {
