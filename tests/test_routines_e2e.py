@@ -568,6 +568,69 @@ class RoutinesEndToEndTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(inbox_never["notifications"], [])
 
+    def test_routine_runs_preserve_updated_at_for_active_edit_builder_chat(self):
+        t_init = datetime.now(timezone.utc) - timedelta(minutes=10)
+        t_chat = datetime.now(timezone.utc) - timedelta(minutes=5)
+        routine = routines.create_routine(
+            self.con,
+            name="활성 빌더 보호 테스트",
+            schedule_kind="interval",
+            schedule_spec={"every_min": 60},
+            prompt="점검하세요.",
+            clock=t_init,
+        )
+        rid = routine["id"]
+        initial_updated_at = routine["updated_at"]
+
+        edit_chat = routine_builder.create_chat(self.con, routine_id=rid, clock=t_chat)
+        edit_chat_id = edit_chat["id"]
+
+        self.fake_runner.queue_launch(
+            alive=False,
+            exit_code=0,
+            output="초안을 준비했어요.",
+            window=(t_chat.timestamp() - 10.0, t_chat.timestamp()),
+            session_id="edit-sess-1",
+        )
+        routine_builder.send(self.con, edit_chat_id, "프롬프트를 다듬어줘", clock=t_chat)
+        msg_resp = routine_builder.messages(self.con, edit_chat_id, clock=t_chat)
+        chat_updated_at = msg_resp["chat"]["updated_at"]
+        self.assertGreaterEqual(chat_updated_at, initial_updated_at)
+
+        # Trigger a run, finalize completion, then start and stop another run: routine.updated_at stays unchanged.
+        self.fake_runner.queue_launch(alive=True, exit_code=None)
+        code, run1_resp = self.call("POST", "/api/routines/run", {"id": rid})
+        self.assertEqual(code, 200)
+        self.assertEqual(run1_resp["routine"]["last_status"], "running")
+        self.assertEqual(run1_resp["routine"]["updated_at"], initial_updated_at)
+
+        self.fake_runner.complete(run1_resp["run"]["handle"], exit_code=0, output="정상 완료")
+        code, detail_after_run1 = self.call("GET", f"/api/routines/detail?id={rid}")
+        self.assertEqual(code, 200)
+        self.assertEqual(detail_after_run1["routine"]["last_status"], "completed")
+        self.assertEqual(detail_after_run1["routine"]["updated_at"], initial_updated_at)
+
+        self.fake_runner.queue_launch(alive=True, exit_code=None)
+        code, run2_resp = self.call("POST", "/api/routines/run", {"id": rid})
+        self.assertEqual(code, 200)
+        code, stop_resp = self.call("POST", "/api/routines/run-stop", {"id": run2_resp["run"]["id"]})
+        self.assertEqual(code, 200)
+        self.assertEqual(stop_resp["run"]["status"], "stopped")
+
+        code, detail_after_stop = self.call("GET", f"/api/routines/detail?id={rid}")
+        self.assertEqual(code, 200)
+        self.assertEqual(detail_after_stop["routine"]["last_status"], "stopped")
+        self.assertEqual(detail_after_stop["routine"]["updated_at"], initial_updated_at)
+
+        code, active_msgs = self.call("GET", f"/api/routines/builder/messages?id={edit_chat_id}")
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(active_msgs["chat"]["updated_at"], detail_after_stop["routine"]["updated_at"])
+
+        # External configuration update advances routine.updated_at past chat.updated_at.
+        code, updated_resp = self.call("POST", "/api/routines/update", {"id": rid, "name": "외부에서 수정됨"})
+        self.assertEqual(code, 200)
+        self.assertGreater(updated_resp["routine"]["updated_at"], active_msgs["chat"]["updated_at"])
+
 
 if __name__ == "__main__":
     unittest.main()

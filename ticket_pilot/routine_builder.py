@@ -347,8 +347,19 @@ def _finalize_row(con, row, *, clock=None) -> bool:
             (reply, int(failed), finished_at, row["id"]),
         )
         if cur.rowcount:
+            chat_row = con.execute(
+                "SELECT updated_at FROM routine_builder_chats WHERE id=?",
+                (row["chat_id"],),
+            ).fetchone()
+            chat_updated_at = finished_at
+            if chat_row and chat_row["updated_at"]:
+                try:
+                    if routines._parse_iso(chat_row["updated_at"]) > routines._parse_iso(finished_at):
+                        chat_updated_at = chat_row["updated_at"]
+                except ValueError:
+                    pass
             updates = ["updated_at=?"]
-            params: list = [finished_at]
+            params: list = [chat_updated_at]
             if sid and not failed:
                 updates.append("session=?")
                 params.append(sid)

@@ -512,6 +512,7 @@ def update_routine(con, routine_id: str, *, clock=None, **fields) -> dict:
         else:
             next_run_at = existing["next_run_at"]
 
+        # updated_at tracks routine configuration changes only, not run lifecycle transitions.
         con.execute(
             """UPDATE routines SET name=?, description=?, enabled=?, schedule_kind=?, schedule_spec=?, timezone=?,
                                    prompt=?, project_id=?, repo=?, agent_json=?, timeout_min=?, notify_mode=?,
@@ -657,8 +658,8 @@ def trigger_run(con, routine_id: str, trigger: str = "manual", *, clock=None) ->
                 routine["schedule_kind"], routine["schedule_spec"], routine["timezone"], after=now_dt,
             )
         con.execute(
-            "UPDATE routines SET last_run_at=?, next_run_at=?, last_status='running', updated_at=? WHERE id=?",
-            (now_iso, next_run_at, now_iso, routine_id),
+            "UPDATE routines SET last_run_at=?, next_run_at=?, last_status='running' WHERE id=?",
+            (now_iso, next_run_at, routine_id),
         )
 
     try:
@@ -678,8 +679,8 @@ def trigger_run(con, routine_id: str, trigger: str = "manual", *, clock=None) ->
             )
             if cur.rowcount:
                 con.execute(
-                    "UPDATE routines SET last_status='failed', updated_at=? WHERE id=?",
-                    (now_iso, routine_id),
+                    "UPDATE routines SET last_status='failed' WHERE id=?",
+                    (routine_id,),
                 )
                 event(con, "routine", f"routine {routine_id} ({routine['name']}): failed: {fail_summary}")
                 event(con, "error", f"routine {routine_id}: start failed: {err_msg}")
@@ -832,8 +833,8 @@ def finalize_running(con, *, routine_id: str | None = None, clock=None) -> list[
             )
             if cur.rowcount:
                 con.execute(
-                    "UPDATE routines SET last_status=?, updated_at=? WHERE id=?",
-                    (status, now_iso, row["routine_id"]),
+                    "UPDATE routines SET last_status=? WHERE id=?",
+                    (status, row["routine_id"]),
                 )
                 detail = summary or error or ""
                 msg = f"routine {row['routine_id']} ({row['routine_name']}): {status}" + (f": {detail}" if detail else "")
@@ -895,15 +896,14 @@ def advance(con, *, clock=None, max_concurrent: int = DEFAULT_MAX_CONCURRENT) ->
                 con.rollback()
             except Exception:  # noqa: BLE001
                 pass
-            now_iso = _iso(now_dt)
             try:
                 nxt = compute_next_run(row["schedule_kind"], json.loads(row["schedule_spec"]),
                                        row["timezone"], after=now_dt)
             except Exception:  # noqa: BLE001
                 nxt = None
             with _write(con):
-                con.execute("UPDATE routines SET next_run_at=?, last_status='failed', updated_at=? WHERE id=?",
-                            (nxt, now_iso, row["id"]))
+                con.execute("UPDATE routines SET next_run_at=?, last_status='failed' WHERE id=?",
+                            (nxt, row["id"]))
                 event(con, "error", f"routine {row['id']} ({row['name']}): {e}")
 
     return {"finalized": finalized, "started": started}
@@ -953,8 +953,8 @@ def stop_run(con, run_id: int, *, clock=None) -> dict:
         )
         if not cur.rowcount:
             raise RoutineConflict("실행이 이미 종료되었어요")
-        con.execute("UPDATE routines SET last_status='stopped', updated_at=? WHERE id=?",
-                    (now_iso, row["routine_id"]))
+        con.execute("UPDATE routines SET last_status='stopped' WHERE id=?",
+                    (row["routine_id"],))
     return get_run(con, run_id)
 
 

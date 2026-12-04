@@ -401,6 +401,26 @@ class BuilderFlowTest(RoutineBuilderTestBase):
         self.assertIn("Use literal {{PROJECTS_CONTEXT}} and {{MESSAGE}}", rendered)
         self.assertEqual(rendered.count("Alpha Project"), 1)
 
+    def test_finalize_row_keeps_chat_updated_at_monotonic(self):
+        con = self.db()
+        t_earlier = datetime(2026, 12, 4, 0, 0, tzinfo=timezone.utc)
+        t_send = datetime(2026, 12, 4, 0, 5, tzinfo=timezone.utc)
+        chat = routine_builder.create_chat(con, clock=lambda: t_send)
+
+        with mock.patch.object(runner, "resolve", return_value={"tool": "codex"}), \
+                mock.patch.object(runner, "launch", return_value="501 /tmp/mono.log"):
+            routine_builder.send(con, chat["id"], "초안 생성", clock=lambda: t_send)
+
+        with mock.patch.object(runner, "agent_state", return_value=(False, 0)), \
+                mock.patch.object(runner, "last_message", return_value="응답 완료"), \
+                mock.patch.object(runner, "window", return_value=(t_earlier.timestamp(), t_earlier.timestamp())), \
+                mock.patch.object(runner, "session", return_value=("codex", "sess-mono")), \
+                mock.patch.object(runner, "settings_of", return_value={"agent": "codex"}):
+            data = routine_builder.messages(con, chat["id"], clock=lambda: t_send)
+
+        self.assertFalse(data["chat"]["running"])
+        self.assertEqual(data["chat"]["updated_at"], routine_builder._iso(t_send))
+
 
 if __name__ == "__main__":
     unittest.main()

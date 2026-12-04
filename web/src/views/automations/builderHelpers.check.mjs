@@ -7,7 +7,7 @@ test("builderHelpers schedule serialization, Korean preview, draft parsing, and 
   try {
     const {
       applyAiDraftUpdate, buildRoutinePayload, defaultScheduleForm, describeCronKorean, diffFormStates, draftToFormState,
-      emptyRoutineFormState, formatSchedulePreview, parseBuilderMessageText, routineToFormState,
+      emptyRoutineFormState, formatSchedulePreview, isEditBuilderChatStale, parseBuilderMessageText, routineToFormState,
       scheduleFromSpec, serializeAgentOverride, serializeSchedule,
     } = await vite.ssrLoadModule("/src/views/automations/builderHelpers.ts");
 
@@ -280,6 +280,38 @@ test("builderHelpers schedule serialization, Korean preview, draft parsing, and 
     assert.deepEqual(
       serializeAgentOverride({ agentTool: "", agentModel: "gpt-5.4", agentEffort: "high", agentUltracode: false }),
       { ok: true, agent: { model: "gpt-5.4", effort: "high" } },
+    );
+
+    // 8. isEditBuilderChatStale
+    assert.equal(isEditBuilderChatStale(null, fromRoutine), false);
+    assert.equal(isEditBuilderChatStale({ routine_id: "r_1", updated_at: "2026-12-01T00:00:00Z" }, null), false);
+    assert.equal(
+      isEditBuilderChatStale(
+        { routine_id: "r_1", updated_at: "2026-12-02T00:00:00+00:00" },
+        { id: "r_1", updated_at: "2026-12-01T00:00:00+00:00" },
+      ),
+      false,
+    );
+    assert.equal(
+      isEditBuilderChatStale(
+        { routine_id: "r_1", updated_at: "2026-12-01T00:00:00+00:00" },
+        { id: "r_1", updated_at: "2026-12-01T00:00:00Z" },
+      ),
+      false,
+    );
+    assert.equal(
+      isEditBuilderChatStale(
+        { routine_id: "r_1", updated_at: "2026-12-01T00:00:00+00:00" },
+        { id: "r_1", updated_at: "2026-12-02T00:00:00+00:00" },
+      ),
+      true,
+    );
+    assert.equal(
+      isEditBuilderChatStale(
+        { routine_id: "r_other", updated_at: "2026-12-05T00:00:00+00:00" },
+        { id: "r_1", updated_at: "2026-12-01T00:00:00+00:00" },
+      ),
+      true,
     );
   } finally {
     await vite.close();

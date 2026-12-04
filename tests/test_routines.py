@@ -451,6 +451,92 @@ class CrudAndLifecycleTest(RoutineTestBase):
         self.assertEqual(routines.get_routine(con, unstarted)["next_run_at"], "2026-10-21T10:00:00+00:00")
         self.assertIsNone(routines.get_routine(con, rs[3]["id"])["last_run_at"])
 
+    def test_run_lifecycle_preserves_updated_at_while_config_updates_advance_it(self):
+        con = self.db()
+        t0 = datetime(2026, 10, 21, 9, 0, tzinfo=timezone.utc)
+        t1 = datetime(2026, 10, 21, 9, 5, tzinfo=timezone.utc)
+        t2 = datetime(2026, 10, 21, 9, 10, tzinfo=timezone.utc)
+        t3 = datetime(2026, 10, 21, 9, 30, tzinfo=timezone.utc)
+        t4 = datetime(2026, 10, 21, 9, 35, tzinfo=timezone.utc)
+        t5 = datetime(2026, 10, 21, 9, 40, tzinfo=timezone.utc)
+
+        r = self._create_sample(con, timeout_min=10, clock=t0)
+        initial_updated_at = r["updated_at"]
+
+        # 1. trigger_run (start) and finalize_running (completed) preserve updated_at
+        with mock.patch.object(runner, "launch", return_value=f"301 {self.tmp / 'r1.log'}"):
+            routines.trigger_run(con, r["id"], trigger="manual", clock=t1)
+        after_start = routines.get_routine(con, r["id"])
+        self.assertEqual(after_start["last_status"], "running")
+        self.assertEqual(after_start["updated_at"], initial_updated_at)
+
+        with mock.patch.object(runner, "agent_state", return_value=(False, 0)), \
+                mock.patch.object(runner, "window", return_value=(t1.timestamp(), t2.timestamp())), \
+                mock.patch.object(runner, "last_message", return_value="ok"), \
+                mock.patch.object(runner, "turn_usage", return_value=(1, 0, 0, 1, 2)):
+            routines.finalize_running(con, routine_id=r["id"], clock=t2)
+        after_complete = routines.get_routine(con, r["id"])
+        self.assertEqual(after_complete["last_status"], "completed")
+        self.assertEqual(after_complete["updated_at"], initial_updated_at)
+
+        # 2. finalize_running (timeout) and finalize_running (failed) preserve updated_at
+        with mock.patch.object(runner, "launch", return_value=f"302 {self.tmp / 'r2.log'}"):
+            routines.trigger_run(con, r["id"], trigger="manual", clock=t2)
+        with mock.patch.object(runner, "agent_state", return_value=(True, None)), \
+                mock.patch.object(runner, "stop", return_value=True), \
+                mock.patch.object(runner, "window", return_value=(t2.timestamp(), None)), \
+                mock.patch.object(runner, "last_message", return_value=""), \
+                mock.patch.object(runner, "turn_usage", return_value=(None, None, None, None, None)):
+            routines.finalize_running(con, routine_id=r["id"], clock=t3)
+        after_timeout = routines.get_routine(con, r["id"])
+        self.assertEqual(after_timeout["last_status"], "timeout")
+        self.assertEqual(after_timeout["updated_at"], initial_updated_at)
+
+        with mock.patch.object(runner, "launch", return_value=f"303 {self.tmp / 'r3.log'}"):
+            routines.trigger_run(con, r["id"], trigger="manual", clock=t3)
+        with mock.patch.object(runner, "agent_state", return_value=(False, 1)), \
+                mock.patch.object(runner, "window", return_value=(t3.timestamp(), t4.timestamp())), \
+                mock.patch.object(runner, "last_message", return_value=""), \
+                mock.patch.object(runner, "turn_usage", return_value=(1, 0, 0, 1, 2)):
+            routines.finalize_running(con, routine_id=r["id"], clock=t4)
+        after_failed = routines.get_routine(con, r["id"])
+        self.assertEqual(after_failed["last_status"], "failed")
+        self.assertEqual(after_failed["updated_at"], initial_updated_at)
+
+        # 3. stop_run preserves updated_at
+        with mock.patch.object(runner, "launch", return_value=f"304 {self.tmp / 'r4.log'}"):
+            run_to_stop = routines.trigger_run(con, r["id"], trigger="manual", clock=t4)
+        with mock.patch.object(runner, "stop", return_value=True), \
+                mock.patch.object(runner, "window", return_value=(t4.timestamp(), None)), \
+                mock.patch.object(runner, "last_message", return_value=""), \
+                mock.patch.object(runner, "turn_usage", return_value=(None, None, None, None, None)):
+            routines.stop_run(con, run_to_stop["id"], clock=t4)
+        after_stop = routines.get_routine(con, r["id"])
+        self.assertEqual(after_stop["last_status"], "stopped")
+        self.assertEqual(after_stop["updated_at"], initial_updated_at)
+
+        # 4. trigger_run launch failure preserves updated_at
+        with mock.patch.object(runner, "launch", side_effect=RuntimeError("launch boom")):
+            with self.assertRaises(routines.RoutineError):
+                routines.trigger_run(con, r["id"], trigger="manual", clock=t4)
+        after_launch_err = routines.get_routine(con, r["id"])
+        self.assertEqual(after_launch_err["last_status"], "failed")
+        self.assertEqual(after_launch_err["updated_at"], initial_updated_at)
+
+        # 5. advance() error fallback preserves updated_at
+        r_bad = self._create_sample(con, name="Broken", repo="missing-repo", clock=t0)
+        bad_initial_updated = r_bad["updated_at"]
+        routines.advance(con, clock=datetime(2026, 10, 21, 10, 0, tzinfo=timezone.utc))
+        bad_after = routines.get_routine(con, r_bad["id"])
+        self.assertEqual(bad_after["last_status"], "failed")
+        self.assertEqual(bad_after["updated_at"], bad_initial_updated)
+
+        # 6. update_routine and set_enabled advance updated_at
+        updated = routines.update_routine(con, r["id"], name="이름 수정", clock=t4)
+        self.assertEqual(updated["updated_at"], routines._iso(t4))
+        toggled = routines.set_enabled(con, r["id"], False, clock=t5)
+        self.assertEqual(toggled["updated_at"], routines._iso(t5))
+
 
 class TickAndCliIntegrationTest(RoutineTestBase):
     def test_tick_runs_routines_only_on_regular_tick_and_isolates_failures(self):

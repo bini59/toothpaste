@@ -1,6 +1,7 @@
 import type {
   AgentConf,
   Routine,
+  RoutineBuilderChat,
   RoutineDraft,
   RoutineNotifyMode,
   RoutineScheduleKind,
@@ -475,6 +476,20 @@ export function diffFormStates(prev: RoutineDraftFormState, next: RoutineDraftFo
   if (normalizedAgentKey(prev) !== normalizedAgentKey(next)) changed.push("agent");
   if (prev.prompt.trim() !== next.prompt.trim()) changed.push("prompt");
   return changed;
+}
+
+export function isEditBuilderChatStale(
+  chat: Pick<RoutineBuilderChat, "routine_id" | "updated_at"> | null | undefined,
+  routine: Pick<Routine, "id" | "updated_at"> | null | undefined,
+): boolean {
+  if (!chat || !routine) return false;
+  if (chat.routine_id !== routine.id) return true;
+  const chatTs = Date.parse(chat.updated_at);
+  const routineTs = Date.parse(routine.updated_at);
+  if (!Number.isNaN(chatTs) && !Number.isNaN(routineTs)) {
+    return chatTs < routineTs;
+  }
+  return chat.updated_at < routine.updated_at;
 }
 
 export function applyAiDraftUpdate(

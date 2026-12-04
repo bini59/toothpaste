@@ -22,7 +22,8 @@ import { useAgentModels } from "../settings/useConfig";
 import {
   AGENT_EFFORTS_BY_TOOL, AGENT_TOOLS, BUILDER_CREATE_EXAMPLES, BUILDER_EDIT_EXAMPLES, DRAFT_FIELD_LABELS,
   SCHEDULE_PRESET_LABELS, applyAiDraftUpdate, buildRoutinePayload, diffFormStates, draftToFormState,
-  emptyRoutineFormState, formatSchedulePreview, parseBuilderMessageText, routineToDraftSnapshot, routineToFormState,
+  emptyRoutineFormState, formatSchedulePreview, isEditBuilderChatStale, parseBuilderMessageText,
+  routineToDraftSnapshot, routineToFormState,
   type DraftFieldKey, type IntervalUnit, type RoutineDraftFormState,
 } from "./builderHelpers";
 import { NOTIFY_MODE_INFO, WEEKDAY_LABELS } from "./format";
@@ -158,7 +159,7 @@ export function RoutineBuilder({
   // Discard stale edit chat from sessionStorage if the routine was updated elsewhere afterwards.
   useEffect(() => {
     if (mode !== "edit" || !routine || !chatData?.chat || !chatId) return;
-    if (chatData.chat.routine_id !== routine.id || chatData.chat.updated_at < routine.updated_at) {
+    if (isEditBuilderChatStale(chatData.chat, routine)) {
       setChatId(null);
       writeStoredChatId(storeKey, null);
     }
@@ -168,7 +169,7 @@ export function RoutineBuilder({
     if (!serverDraft) return;
     if (mode === "edit") {
       if (!routine || hydratedRoutineRef.current !== routine.id) return;
-      if (chatData?.chat && (chatData.chat.routine_id !== routine.id || chatData.chat.updated_at < routine.updated_at)) {
+      if (isEditBuilderChatStale(chatData?.chat, routine)) {
         return;
       }
     }
