@@ -37,6 +37,7 @@ export const queryKeys = {
       offset: params?.offset ?? null,
     }] as const,
   routineRunDetail: (id: number) => ["automations", "run", id] as const,
+  routineBuilderMessages: (id: string) => ["automations", "builder", id] as const,
   monitoringAll: () => ["monitoring"] as const,
   monitoring: (path: string) => ["monitoring", path] as const,
   ticketHistoryAll: () => ["tickets", "history"] as const,

@@ -74,7 +74,7 @@ export default function App({ me }: { me: LanMe }) {
   const routinesQuery = useQuery({
     queryKey: queryKeys.routines(),
     queryFn: ({ signal }) => withTimeout((sig) => fetchRoutines(undefined, sig), signal),
-    enabled: tab === "automations" && (auto?.section === "detail" || auto?.section === "run"),
+    enabled: tab === "automations" && (auto?.section === "detail" || auto?.section === "edit" || auto?.section === "run"),
   });
   const { open: palette, setOpen: setPalette, isMac } = useCommandPalette();
   const [starred, setStarred] = useState<string[]>(() => {
@@ -150,7 +150,7 @@ export default function App({ me }: { me: LanMe }) {
   ];
   const subLabel = tab === "milestones" && s ? (milestones(s).find((m) => m.gid === sub)?.name ?? sub) : sub;
   const hasSub = (tab === "milestones" || tab === "jobs" || tab === "history") && !!sub;
-  const autoRoutineId = auto && (auto.section === "detail" || auto.section === "run") ? auto.routineId : "";
+  const autoRoutineId = auto && (auto.section === "detail" || auto.section === "edit" || auto.section === "run") ? auto.routineId : "";
   const autoRoutineName = autoRoutineId
     ? (routinesQuery.data?.routines.find((r) => r.id === autoRoutineId)?.name ?? autoRoutineId)
     : "";
@@ -168,13 +168,19 @@ export default function App({ me }: { me: LanMe }) {
               : { label: "시스템 자동화" },
             ...(auto.jobId ? [{ label: auto.jobId }] : []),
           ]
-          : auto.section === "detail"
-            ? [{ label: TABS.automations.label, href: "#automations" }, { label: autoRoutineName }]
-            : [
+          : auto.section === "edit"
+            ? [
               { label: TABS.automations.label, href: "#automations" },
               { label: autoRoutineName, href: routineHref(auto.routineId) },
-              { label: `실행 #${auto.rawRunId}` },
-            ];
+              { label: "AI와 수정하기" },
+            ]
+            : auto.section === "detail"
+              ? [{ label: TABS.automations.label, href: "#automations" }, { label: autoRoutineName }]
+              : [
+                { label: TABS.automations.label, href: "#automations" },
+                { label: autoRoutineName, href: routineHref(auto.routineId) },
+                { label: `실행 #${auto.rawRunId}` },
+              ];
   const crumbs: BreadcrumbItem[] = [
     { label: "toothpaste", href: "#board" },
     ...(group ? [{ label: group, href: group === MONITORING ? "#monitoring" : undefined }] : []),

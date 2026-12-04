@@ -18,7 +18,7 @@ const vite = await createServer({ appType: "custom", server: { middlewareMode: t
 const clients = [];
 try {
   const {
-    parseHash, parseProjectSub, parseAutomationSub, projectHref, routineHref, routineRunHref,
+    parseHash, parseProjectSub, parseAutomationSub, projectHref, routineEditHref, routineHref, routineRunHref,
     routeReplacement, PALETTE_TABS,
   } = await vite.ssrLoadModule("/src/app/navigation.ts");
   const { createQueryClient } = await vite.ssrLoadModule("/src/app/query.ts");
@@ -68,6 +68,7 @@ try {
   assert.deepEqual(parseAutomationSub(parseHash("#automations/system").sub), { section: "system", jobId: "" });
   assert.deepEqual(parseAutomationSub(parseHash("#automations/system/launchd%2Ffoo").sub), { section: "system", jobId: "launchd/foo" });
   assert.deepEqual(parseAutomationSub(parseHash(routineHref("r_123")).sub), { section: "detail", routineId: "r_123" });
+  assert.deepEqual(parseAutomationSub(parseHash(routineEditHref("r_123")).sub), { section: "edit", routineId: "r_123" });
   assert.deepEqual(parseAutomationSub(parseHash(routineRunHref("r_123", 42)).sub), {
     section: "run", routineId: "r_123", runId: 42, rawRunId: "42",
   });
@@ -103,11 +104,15 @@ try {
     assert.match(html, /<a\b[^>]+href="#monitoring"[^>]+aria-current="location"/);
     assert.match(html, /<header\b[^]*?href="#monitoring"[^>]*>모니터링<\/a>/);
   }
-  for (const route of ["automations", "automations/new", "automations/runs", "automations/system", "automations/r_123", "automations/r_123/runs/42"]) {
+  for (const route of ["automations", "automations/new", "automations/runs", "automations/system", "automations/r_123", "automations/r_123/edit", "automations/r_123/runs/42"]) {
     const html = render(`#${route}`, false);
     assert.match(html, /<a\b[^>]+href="#automations"[^>]+aria-current="page"/);
     assert.match(html, /<header\b[^]*?>자동화</);
   }
+  const autoEditHtml = render("#automations/r_123/edit", false);
+  assert.match(autoEditHtml, /<header\b[^]*?href="#automations"[^>]*>자동화<\/a>/);
+  assert.match(autoEditHtml, /<header\b[^]*?href="#automations\/r_123"[^>]*>r_123<\/a>/);
+  assert.match(autoEditHtml, /<header\b[^]*?>AI와 수정하기</);
   const autoRunHtml = render("#automations/r_123/runs/42", false);
   assert.match(autoRunHtml, /<header\b[^]*?href="#automations"[^>]*>자동화<\/a>/);
   assert.match(autoRunHtml, /<header\b[^]*?href="#automations\/r_123"[^>]*>r_123<\/a>/);

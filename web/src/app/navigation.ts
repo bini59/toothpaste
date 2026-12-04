@@ -61,6 +61,7 @@ export type AutomationRoute =
   | { section: "new" }
   | { section: "runs" }
   | { section: "system"; jobId: string }
+  | { section: "edit"; routineId: string }
   | { section: "detail"; routineId: string }
   | { section: "run"; routineId: string; runId: number | null; rawRunId: string };
 
@@ -72,6 +73,9 @@ export function parseAutomationSub(sub: string): AutomationRoute {
   if (first === "new" && parts.length === 1) return { section: "new" };
   if (first === "runs" && parts.length === 1) return { section: "runs" };
   if (first === "system") return { section: "system", jobId: parts.slice(1).join("/") };
+  if (second === "edit" && parts.length === 2) {
+    return { section: "edit", routineId: first };
+  }
   if (second === "runs" && third) {
     const valid = /^\d+$/.test(third) && Number.isSafeInteger(Number(third)) && Number(third) >= 1;
     return { section: "run", routineId: first, runId: valid ? Number(third) : null, rawRunId: third };
@@ -80,6 +84,7 @@ export function parseAutomationSub(sub: string): AutomationRoute {
 }
 
 export const routineHref = (id: string) => `#automations/${encodeURIComponent(id)}`;
+export const routineEditHref = (id: string) => `#automations/${encodeURIComponent(id)}/edit`;
 export const routineRunHref = (routineId: string, runId: number) =>
   `#automations/${encodeURIComponent(routineId)}/runs/${runId}`;
 
