@@ -1,0 +1,1026 @@
+"""Mechanical repository invariants enforced on every PR (TOOTHPASTE-238)."""
+from __future__ import annotations
+
+import ast
+import re
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TICKET_PILOT_DIR = ROOT / "ticket_pilot"
+SCRIPTS_DIR = ROOT / "scripts"
+TESTS_DIR = ROOT / "tests"
+PROMPTS_DIR = ROOT / "prompts"
+
+# Python 3.14 adds top-level `compression` package; keep allowed on older CI runners too.
+STDLIB_NAMES = set(sys.stdlib_module_names) | {"compression"}
+
+FORBIDDEN_TRACKED_PREFIXES = ("data/", "web/node_modules/", "web/dist/")
+FORBIDDEN_TRACKED_FILES = {
+    "config/settings.json",
+    "config/project_map.json",
+    "docker/.env",
+    "docker/compose.override.yaml",
+}
+
+ASANA_WRITE_ALLOWLIST = {
+    "ticket_pilot/asana_write.py",
+    "ticket_pilot/release.py",
+    "ticket_pilot/ticket_write.py",
+    "ticket_pilot/core.py",
+}
+
+WORKTREE_REMOVE_ALLOWLIST = {
+    "ticket_pilot/runner.py",
+    "ticket_pilot/cleanup.py",
+}
+
+TOKEN_SINKS = {
+    "print",
+    "event",
+    "log",
+    "logging.debug",
+    "logging.info",
+    "logging.warning",
+    "logging.warn",
+    "logging.error",
+    "logging.critical",
+    "logging.exception",
+    "logging.log",
+    "logger.debug",
+    "logger.info",
+    "logger.warning",
+    "logger.warn",
+    "logger.error",
+    "logger.critical",
+    "logger.exception",
+    "logger.log",
+    "sys.stdout.write",
+    "sys.stderr.write",
+    "warnings.warn",
+    "json.dumps",
+}
+
+PORT_BIND_CALLS = {
+    "bind",
+    "HTTPServer",
+    "ThreadingHTTPServer",
+    "TCPServer",
+    "ThreadingTCPServer",
+    "UDPServer",
+    "ThreadingUDPServer",
+    "create_server",
+}
+
+_WORKTREE_REMOVE_PROMPT_PATTERNS = (
+    re.compile(r"\bgit\s+worktree\s+remove\b", re.IGNORECASE),
+    re.compile(r"\brunner\.remove\b", re.IGNORECASE),
+    re.compile(r"\borca\s+worktree\s+rm\b", re.IGNORECASE),
+)
+_WORKTREE_REMOVE_STR_RE = re.compile(r"\bgit\b.*\bworktree\b.*\bremove\b", re.IGNORECASE)
+_WITHOUT_ROWID_CREATE_RE = re.compile(
+    r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:\"?([A-Za-z_][A-Za-z0-9_]*)\"?)\s*\([^;]*?\)\s*WITHOUT\s+ROWID\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_ROWID_REF_RE = re.compile(r"(?<!_)\b(?:rowid|_rowid_|oid)\b", re.IGNORECASE)
+_WITHOUT_ROWID_CLAUSE_RE = re.compile(r"\bWITHOUT\s+ROWID\b", re.IGNORECASE)
+
+
+def _iter_py_files(*dirs: Path) -> list[Path]:
+    files: list[Path] = []
+    for d in dirs:
+        if d.exists():
+            files.extend(sorted(d.rglob("*.py")))
+    return files
+
+
+def _rel(path: Path) -> str:
+    return path.relative_to(ROOT).as_posix()
+
+
+def _dotted_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _dotted_name(node.value)
+        return f"{base}.{node.attr}" if base else node.attr
+    return ""
+
+
+def _const_str(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _const_num(node: ast.AST) -> float | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    return None
+
+
+def _is_none_const(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def check_stdlib_imports(rel_path: str, source: str, local_modules: set[str]) -> list[str]:
+    tree = ast.parse(source, rel_path)
+    allowed = STDLIB_NAMES | local_modules
+    errors: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top not in allowed:
+                    errors.append(f"{rel_path}:{node.lineno}: non-stdlib import '{alias.name}'")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module:
+                top = node.module.split(".")[0]
+                if top not in allowed:
+                    errors.append(f"{rel_path}:{node.lineno}: non-stdlib import 'from {node.module}'")
+    return errors
+
+
+def check_forbidden_tracked_paths(paths: list[str]) -> list[str]:
+    errors: list[str] = []
+    for p in paths:
+        norm = p.replace("\\", "/")
+        if norm in FORBIDDEN_TRACKED_FILES or any(norm.startswith(prefix) for prefix in FORBIDDEN_TRACKED_PREFIXES):
+            errors.append(f"forbidden tracked path: {norm}")
+    return errors
+
+
+def _collect_asana_imports(tree: ast.AST) -> tuple[set[str], set[str], set[str]]:
+    core_aliases: set[str] = set()
+    asana_fn_aliases: set[str] = set()
+    asana_tok_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "ticket_pilot.core":
+                    core_aliases.add(alias.asname or "ticket_pilot.core")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            is_core = (mod == "ticket_pilot.core") or (node.level >= 1 and mod == "core")
+            is_pkg = (mod == "ticket_pilot") or (node.level >= 1 and mod == "")
+            if is_pkg:
+                for alias in node.names:
+                    if alias.name == "core":
+                        core_aliases.add(alias.asname or "core")
+            elif is_core:
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    if alias.name == "asana":
+                        asana_fn_aliases.add(local)
+                    elif alias.name == "asana_token":
+                        asana_tok_aliases.add(local)
+    return core_aliases, asana_fn_aliases, asana_tok_aliases
+
+
+def check_asana_writes(rel_path: str, source: str) -> list[str]:
+    if rel_path in ASANA_WRITE_ALLOWLIST:
+        return []
+    tree = ast.parse(source, rel_path)
+    core_aliases, asana_fn_aliases, _ = _collect_asana_imports(tree)
+    errors: list[str] = []
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn_name = _dotted_name(node.func)
+        is_asana_call = fn_name in asana_fn_aliases or any(fn_name == f"{c}.asana" for c in core_aliases)
+        if is_asana_call:
+            method_node = node.args[0] if node.args else None
+            body_node = node.args[3] if len(node.args) >= 4 else None
+            for kw in node.keywords:
+                if kw.arg == "method":
+                    method_node = kw.value
+                elif kw.arg in ("body", "data"):
+                    body_node = kw.value
+            method_val = _const_str(method_node) if method_node is not None else None
+            if method_val is None or method_val.upper() != "GET":
+                errors.append(f"{rel_path}:{node.lineno}: non-GET Asana call outside allowlist: {ast.unparse(node)}")
+            elif body_node is not None and not _is_none_const(body_node):
+                errors.append(f"{rel_path}:{node.lineno}: Asana call with body outside allowlist: {ast.unparse(node)}")
+            continue
+
+        if fn_name in ("urllib.request.Request", "Request"):
+            url_node = node.args[0] if node.args else None
+            method_node = None
+            data_node = node.args[1] if len(node.args) >= 2 else None
+            for kw in node.keywords:
+                if kw.arg == "url":
+                    url_node = kw.value
+                elif kw.arg == "method":
+                    method_node = kw.value
+                elif kw.arg == "data":
+                    data_node = kw.value
+            url_has_asana = url_node is not None and any(
+                isinstance(sub, ast.Constant) and isinstance(sub.value, str) and "app.asana.com" in sub.value
+                for sub in ast.walk(url_node)
+            )
+            if url_has_asana:
+                method_val = _const_str(method_node) if method_node is not None else "GET"
+                has_data = data_node is not None and not _is_none_const(data_node)
+                if method_val is None or method_val.upper() != "GET" or has_data:
+                    errors.append(f"{rel_path}:{node.lineno}: non-GET Asana HTTP Request outside allowlist")
+    return errors
+
+
+def _expr_references_token(node: ast.AST, token_vars: set[str], core_aliases: set[str], tok_aliases: set[str]) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            fn = _dotted_name(sub.func)
+            if fn in tok_aliases or fn == "asana_token" or any(fn == f"{c}.asana_token" for c in core_aliases):
+                return True
+        elif isinstance(sub, ast.Name) and sub.id in token_vars:
+            return True
+    return False
+
+
+def _is_token_sink(fn_name: str) -> bool:
+    if fn_name in TOKEN_SINKS:
+        return True
+    parts = fn_name.split(".")
+    if len(parts) >= 2 and parts[-2] in ("logging", "logger", "log") and parts[-1] in (
+        "debug", "info", "warning", "warn", "error", "critical", "exception", "log"
+    ):
+        return True
+    return False
+
+
+def _assign_target_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        out: list[str] = []
+        for elt in target.elts:
+            out.extend(_assign_target_names(elt))
+        return out
+    if isinstance(target, ast.Starred):
+        return _assign_target_names(target.value)
+    return []
+
+
+def _walk_exprs_only(node: ast.AST):
+    """Yield AST nodes within expressions without descending into child statement blocks."""
+    yield node
+    for field, value in ast.iter_fields(node):
+        if field in ("body", "orelse", "finalbody", "handlers"):
+            continue
+        if isinstance(value, ast.AST):
+            yield from _walk_exprs_only(value)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, ast.AST):
+                    yield from _walk_exprs_only(item)
+
+
+def _scan_scope_for_token_leaks(
+    rel_path: str,
+    stmts: list[ast.stmt],
+    core_aliases: set[str],
+    tok_aliases: set[str],
+    errors: list[str],
+) -> None:
+    token_vars: set[str] = set()
+
+    def walk_stmt(stmt: ast.stmt) -> None:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _scan_scope_for_token_leaks(rel_path, stmt.body, core_aliases, tok_aliases, errors)
+            return
+        if isinstance(stmt, ast.ClassDef):
+            for child in stmt.body:
+                walk_stmt(child)
+            return
+
+        # Inspect only expressions belonging directly to this statement (never child blocks).
+        for sub in _walk_exprs_only(stmt):
+            if isinstance(sub, ast.NamedExpr) and _expr_references_token(sub.value, token_vars, core_aliases, tok_aliases):
+                token_vars.add(sub.target.id)
+            if isinstance(sub, ast.Call):
+                fn = _dotted_name(sub.func)
+                if _is_token_sink(fn):
+                    for arg in sub.args:
+                        if _expr_references_token(arg, token_vars, core_aliases, tok_aliases):
+                            errors.append(f"{rel_path}:{sub.lineno}: asana_token() passed to output/log sink '{fn}'")
+                    for kw in sub.keywords:
+                        if _expr_references_token(kw.value, token_vars, core_aliases, tok_aliases):
+                            errors.append(f"{rel_path}:{sub.lineno}: asana_token() passed to output/log sink '{fn}'")
+
+        # Update token_vars on assignments / `with ... as tok:` in this scope.
+        if isinstance(stmt, ast.Assign):
+            if _expr_references_token(stmt.value, token_vars, core_aliases, tok_aliases):
+                for target in stmt.targets:
+                    token_vars.update(_assign_target_names(target))
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            if _expr_references_token(stmt.value, token_vars, core_aliases, tok_aliases):
+                token_vars.update(_assign_target_names(stmt.target))
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                if item.optional_vars is not None and _expr_references_token(item.context_expr, token_vars, core_aliases, tok_aliases):
+                    token_vars.update(_assign_target_names(item.optional_vars))
+
+        # Recurse into compound statement blocks
+        for field in ("body", "orelse", "finalbody"):
+            children = getattr(stmt, field, None)
+            if isinstance(children, list):
+                for child in children:
+                    if isinstance(child, ast.stmt):
+                        walk_stmt(child)
+        if isinstance(stmt, ast.Try):
+            for h in stmt.handlers:
+                for child in h.body:
+                    walk_stmt(child)
+
+    for s in stmts:
+        walk_stmt(s)
+
+
+def check_asana_token_leaks(rel_path: str, source: str) -> list[str]:
+    tree = ast.parse(source, rel_path)
+    core_aliases, _, tok_aliases = _collect_asana_imports(tree)
+    errors: list[str] = []
+    _scan_scope_for_token_leaks(rel_path, tree.body, core_aliases, tok_aliases, errors)
+    return errors
+
+
+def check_worktree_remove_py(rel_path: str, source: str) -> list[str]:
+    if rel_path in WORKTREE_REMOVE_ALLOWLIST:
+        return []
+    tree = ast.parse(source, rel_path)
+    runner_aliases: set[str] = set()
+    remove_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "ticket_pilot.runner":
+                    runner_aliases.add(alias.asname or "ticket_pilot.runner")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            is_runner = (mod == "ticket_pilot.runner") or (node.level >= 1 and mod == "runner")
+            is_pkg = (mod == "ticket_pilot") or (node.level >= 1 and mod == "")
+            if is_pkg:
+                for alias in node.names:
+                    if alias.name == "runner":
+                        runner_aliases.add(alias.asname or "runner")
+            elif is_runner:
+                for alias in node.names:
+                    if alias.name == "remove":
+                        remove_aliases.add(alias.asname or "remove")
+
+    errors: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = _dotted_name(node.func)
+            if fn in remove_aliases or any(fn == f"{r}.remove" for r in runner_aliases):
+                errors.append(f"{rel_path}:{node.lineno}: runner.remove called outside allowlist: {ast.unparse(node)}")
+            strs = [_const_str(a) for a in node.args]
+            for a, b in zip(strs, strs[1:]):
+                if a == "worktree" and b == "remove":
+                    errors.append(f"{rel_path}:{node.lineno}: git worktree remove invocation outside allowlist")
+        elif isinstance(node, (ast.List, ast.Tuple)):
+            strs = [_const_str(e) for e in node.elts]
+            for a, b in zip(strs, strs[1:]):
+                if a == "worktree" and b == "remove":
+                    errors.append(f"{rel_path}:{node.lineno}: git worktree remove command list outside allowlist")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if _WORKTREE_REMOVE_STR_RE.search(node.value):
+                errors.append(f"{rel_path}:{node.lineno}: git worktree remove string outside allowlist")
+    return errors
+
+
+def check_worktree_remove_prompt(rel_path: str, text: str) -> list[str]:
+    errors: list[str] = []
+    for idx, line in enumerate(text.splitlines(), 1):
+        for pat in _WORKTREE_REMOVE_PROMPT_PATTERNS:
+            if pat.search(line):
+                errors.append(f"{rel_path}:{idx}: forbidden worktree removal command in automation prompt: {line.strip()}")
+                break
+    return errors
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    for i, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double and (i == 0 or line[i - 1].isspace()):
+            return line[:i]
+    return line
+
+
+def _unquote_yaml(val: str) -> str:
+    val = val.strip()
+    if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+        return val[1:-1]
+    return val
+
+
+def check_compose_data_volume(compose_text: str) -> list[str]:
+    """Ensure services.tp mounts /opt/tp/data from named volume `tp-data` (no host bind mount)."""
+    lines = [_strip_yaml_comment(ln).rstrip() for ln in compose_text.splitlines()]
+    lines = [ln for ln in lines if ln.strip()]
+
+    # Locate top-level sections and services.tp.volumes + top-level volumes.
+    tp_volumes: list[dict[str, str] | str] = []
+    top_volumes: set[str] = set()
+
+    section = None
+    service = None
+    svc_key = None
+    tp_vol_indent: int | None = None
+    cur_long_vol: dict[str, str] | None = None
+
+    for raw in lines:
+        indent = len(raw) - len(raw.lstrip(" "))
+        stripped = raw.strip()
+        if indent == 0 and stripped.endswith(":"):
+            section = stripped[:-1].strip()
+            service = None
+            svc_key = None
+            tp_vol_indent = None
+            cur_long_vol = None
+            continue
+
+        if section == "volumes" and indent == 2 and ":" in stripped:
+            vol_name = stripped.split(":", 1)[0].strip()
+            top_volumes.add(vol_name)
+            continue
+
+        if section != "services":
+            continue
+
+        if indent == 2 and stripped.endswith(":"):
+            service = stripped[:-1].strip()
+            svc_key = None
+            tp_vol_indent = None
+            cur_long_vol = None
+            continue
+
+        if service != "tp":
+            continue
+
+        if indent == 4 and ":" in stripped:
+            svc_key = stripped.split(":", 1)[0].strip()
+            tp_vol_indent = None
+            cur_long_vol = None
+            continue
+
+        if svc_key != "volumes":
+            continue
+
+        if stripped.startswith("- "):
+            if tp_vol_indent is None:
+                tp_vol_indent = indent
+            item = stripped[2:].strip()
+            if ":" in item and not any(item.startswith(k + ":") for k in ("type", "source", "target")):
+                tp_volumes.append(_unquote_yaml(item))
+                cur_long_vol = None
+            else:
+                cur_long_vol = {}
+                tp_volumes.append(cur_long_vol)
+                if ":" in item:
+                    k, v = item.split(":", 1)
+                    cur_long_vol[k.strip()] = _unquote_yaml(v)
+        elif cur_long_vol is not None and tp_vol_indent is not None and indent > tp_vol_indent and ":" in stripped:
+            k, v = stripped.split(":", 1)
+            cur_long_vol[k.strip()] = _unquote_yaml(v)
+
+    errors: list[str] = []
+    found_named_data = False
+    for entry in tp_volumes:
+        if isinstance(entry, str):
+            parts = entry.split(":")
+            target = parts[1].rstrip("/") or "/" if len(parts) >= 2 else ""
+            if target == "/opt/tp/data":
+                src = parts[0]
+                if src == "tp-data":
+                    found_named_data = True
+                else:
+                    errors.append(f"docker/compose.yaml: /opt/tp/data must use named volume 'tp-data', got '{entry}'")
+        elif isinstance(entry, dict) and (entry.get("target", "").rstrip("/") or "/") == "/opt/tp/data":
+            if entry.get("type") == "volume" and entry.get("source") == "tp-data":
+                found_named_data = True
+            else:
+                errors.append(f"docker/compose.yaml: /opt/tp/data must use volume 'tp-data', got {entry}")
+
+    if not found_named_data:
+        errors.append("docker/compose.yaml: services.tp.volumes must mount tp-data:/opt/tp/data")
+    if "tp-data" not in top_volumes:
+        errors.append("docker/compose.yaml: top-level volumes must declare 'tp-data'")
+    return errors
+
+
+def check_fixed_port_bindings(rel_path: str, source: str) -> list[str]:
+    tree = ast.parse(source, rel_path)
+    errors: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+        if name not in PORT_BIND_CALLS or not node.args:
+            continue
+        addr = node.args[0]
+        if isinstance(addr, (ast.Tuple, ast.List)) and len(addr.elts) == 2:
+            port = addr.elts[1]
+            if isinstance(port, ast.Constant) and isinstance(port.value, int) and not isinstance(port.value, bool) and port.value != 0:
+                errors.append(f"{rel_path}:{node.lineno}: fixed port binding ({port.value}); use port 0")
+    return errors
+
+
+def discover_without_rowid_tables(root: Path = TICKET_PILOT_DIR) -> set[str]:
+    tables: set[str] = set()
+    for p in _iter_py_files(root):
+        text = p.read_text(encoding="utf-8")
+        for m in _WITHOUT_ROWID_CREATE_RE.finditer(text):
+            tables.add(m.group(1))
+    return tables
+
+
+def check_without_rowid_queries(rel_path: str, source: str, tables: set[str]) -> list[str]:
+    if not tables:
+        return []
+    table_re = re.compile(r"\b(?:" + "|".join(re.escape(t) for t in sorted(tables)) + r")\b", re.IGNORECASE)
+    tree = ast.parse(source, rel_path)
+    errors: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if not (isinstance(node.func, ast.Attribute) and node.func.attr in ("execute", "executemany", "executescript")):
+            continue
+        if not node.args:
+            continue
+        sql = _const_str(node.args[0])
+        if not sql:
+            continue
+        if _WITHOUT_ROWID_CLAUSE_RE.search(sql):
+            continue
+        if table_re.search(sql) and _ROWID_REF_RE.search(sql):
+            errors.append(f"{rel_path}:{node.lineno}: rowid referenced on WITHOUT ROWID table: {sql.strip()[:80]}")
+    return errors
+
+
+def _is_tempfile_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    fn = _dotted_name(node.func)
+    return fn in (
+        "tempfile.TemporaryDirectory",
+        "tempfile.mkdtemp",
+        "tempfile.NamedTemporaryFile",
+        "TemporaryDirectory",
+        "mkdtemp",
+        "NamedTemporaryFile",
+    )
+
+
+def _has_resolve_call(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            if isinstance(sub.func, ast.Attribute) and sub.func.attr in ("resolve", "realpath"):
+                return True
+            if isinstance(sub.func, ast.Name) and sub.func.id == "realpath":
+                return True
+    return False
+
+
+def _is_path_derivation(val: ast.AST, locals_set: set[str], attrs_set: set[str]) -> bool:
+    for sub in ast.walk(val):
+        if _is_tempfile_call(sub):
+            return True
+    uses_tmp = False
+    for sub in ast.walk(val):
+        if isinstance(sub, ast.Name) and sub.id in locals_set:
+            uses_tmp = True
+            break
+        if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id == "self" and sub.attr in attrs_set:
+            uses_tmp = True
+            break
+    if not uses_tmp:
+        return False
+    if isinstance(val, ast.Name) and val.id in locals_set:
+        return True
+    if isinstance(val, ast.BinOp) and isinstance(val.op, ast.Div):
+        return True
+    if isinstance(val, ast.Attribute) and val.attr == "name":
+        return True
+    if isinstance(val, ast.Call):
+        fn = _dotted_name(val.func)
+        if fn in ("Path", "str", "os.path.join"):
+            return True
+    return False
+
+
+def check_unresolved_tempfile_assertions(rel_path: str, source: str) -> list[str]:
+    tree = ast.parse(source, rel_path)
+    errors: list[str] = []
+
+    def check_method(fn: ast.FunctionDef, class_attrs: set[str]) -> None:
+        local_tmp: set[str] = set()
+
+        def is_unresolved_expr(expr: ast.AST) -> bool:
+            if _has_resolve_call(expr):
+                return False
+            if isinstance(expr, ast.Name) and expr.id in local_tmp:
+                return True
+            if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name) and expr.value.id == "self" and expr.attr in class_attrs:
+                return True
+            if isinstance(expr, ast.Attribute) and expr.attr == "name":
+                return is_unresolved_expr(expr.value)
+            if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id in ("str", "Path") and expr.args:
+                return is_unresolved_expr(expr.args[0])
+            if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+                return is_unresolved_expr(expr.left)
+            if isinstance(expr, ast.JoinedStr):
+                return any(isinstance(v, ast.FormattedValue) and is_unresolved_expr(v.value) for v in expr.values)
+            return False
+
+        def walk_stmt(stmt: ast.stmt) -> None:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                return
+            if isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    if _is_tempfile_call(item.context_expr) and isinstance(item.optional_vars, ast.Name):
+                        local_tmp.add(item.optional_vars.id)
+            elif isinstance(stmt, ast.Assign):
+                resolved = _has_resolve_call(stmt.value)
+                derived = _is_path_derivation(stmt.value, local_tmp, class_attrs)
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        if resolved:
+                            local_tmp.discard(target.id)
+                        elif derived:
+                            local_tmp.add(target.id)
+            for sub in _walk_exprs_only(stmt):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "assertEqual":
+                    for arg in sub.args[:2]:
+                        if is_unresolved_expr(arg):
+                            errors.append(
+                                f"{rel_path}:{sub.lineno}: assertEqual uses unresolved tempfile path without .resolve()/realpath(): {ast.unparse(sub)}"
+                            )
+                            break
+            for field in ("body", "orelse", "finalbody"):
+                children = getattr(stmt, field, None)
+                if isinstance(children, list):
+                    for child in children:
+                        if isinstance(child, ast.stmt):
+                            walk_stmt(child)
+            if isinstance(stmt, ast.Try):
+                for h in stmt.handlers:
+                    for child in h.body:
+                        walk_stmt(child)
+
+        for s in fn.body:
+            walk_stmt(s)
+
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            unresolved_attrs: set[str] = set()
+            for fn in node.body:
+                if isinstance(fn, ast.FunctionDef) and fn.name in ("setUp", "setUpClass"):
+                    local_tmp: set[str] = set()
+                    for sub in ast.walk(fn):
+                        if isinstance(sub, ast.Assign):
+                            resolved = _has_resolve_call(sub.value)
+                            derived = _is_path_derivation(sub.value, local_tmp, unresolved_attrs)
+                            for target in sub.targets:
+                                if isinstance(target, ast.Name):
+                                    if resolved:
+                                        local_tmp.discard(target.id)
+                                    elif derived:
+                                        local_tmp.add(target.id)
+                                elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
+                                    if resolved:
+                                        unresolved_attrs.discard(target.attr)
+                                    elif derived:
+                                        unresolved_attrs.add(target.attr)
+            for fn in node.body:
+                if isinstance(fn, ast.FunctionDef):
+                    check_method(fn, unresolved_attrs)
+        elif isinstance(node, ast.FunctionDef):
+            check_method(node, set())
+    return errors
+
+
+def check_long_sleeps(rel_path: str, source: str, threshold: float = 0.5) -> list[str]:
+    tree = ast.parse(source, rel_path)
+    sleep_names: set[str] = set()
+    time_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "time":
+                    time_aliases.add(alias.asname or "time")
+        elif isinstance(node, ast.ImportFrom) and node.module == "time":
+            for alias in node.names:
+                if alias.name == "sleep":
+                    sleep_names.add(alias.asname or "sleep")
+
+    errors: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = _dotted_name(node.func)
+        if fn in sleep_names or any(fn == f"{t}.sleep" for t in time_aliases):
+            dur = _const_num(node.args[0]) if node.args else None
+            if dur is not None and dur >= threshold:
+                errors.append(f"{rel_path}:{node.lineno}: fixed sleep >= {threshold}s ({dur}s); poll until deadline instead")
+    return errors
+
+
+def _parse_workflow_jobs(yml_text: str) -> dict[str, dict[str, object]]:
+    """Extract job IDs, `needs`, and `strategy.matrix.os` from a GitHub Actions workflow."""
+    jobs: dict[str, dict[str, object]] = {}
+    in_jobs = False
+    cur_job: str | None = None
+    in_needs_block = False
+
+    for raw in yml_text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        stripped = raw.strip()
+        if indent == 0:
+            in_jobs = stripped == "jobs:"
+            cur_job = None
+            in_needs_block = False
+            continue
+        if not in_jobs:
+            continue
+        if indent == 2 and stripped.endswith(":"):
+            cur_job = stripped[:-1].strip()
+            jobs[cur_job] = {"needs": [], "os_matrix": []}
+            in_needs_block = False
+            continue
+        if cur_job is None:
+            continue
+        if indent == 4:
+            in_needs_block = False
+            if stripped.startswith("needs:"):
+                rest = stripped.split(":", 1)[1].strip()
+                if rest.startswith("[") and rest.endswith("]"):
+                    items = [x.strip() for x in rest[1:-1].split(",") if x.strip()]
+                    jobs[cur_job]["needs"] = items
+                elif rest:
+                    jobs[cur_job]["needs"] = [rest]
+                else:
+                    in_needs_block = True
+        elif in_needs_block and indent == 6 and stripped.startswith("- "):
+            jobs[cur_job]["needs"].append(stripped[2:].strip())
+        elif indent >= 6 and stripped.startswith("os:") and "[" in stripped and "]" in stripped:
+            inner = stripped[stripped.index("[") + 1 : stripped.rindex("]")]
+            jobs[cur_job]["os_matrix"] = [x.strip().strip("'\"") for x in inner.split(",") if x.strip()]
+    return jobs
+
+
+def check_ci_workflows(test_yml: str, staging_yml: str) -> list[str]:
+    errors: list[str] = []
+    meta_conc = "github.event.action == 'edited' && !github.event.changes.base.ref.from && github.run_id || github.ref"
+
+    # 1. run-name shapes
+    if "format('test PR #{0} at {1}', github.event.pull_request.number, github.sha)" not in test_yml or "'PR metadata edited'" not in test_yml:
+        errors.append("test.yml: run-name must match 'test PR #{0} at {1}' / 'PR metadata edited'")
+    if "format('staging-ci PR #{0}', github.event.pull_request.number)" not in staging_yml or "'PR metadata edited'" not in staging_yml:
+        errors.append("staging-ci.yml: run-name must match 'staging-ci PR #{0}' / 'PR metadata edited'")
+
+    # 2. metadata-edit concurrency isolation & required check rename
+    if meta_conc not in test_yml:
+        errors.append("test.yml: concurrency.group must isolate metadata-only edits with github.run_id")
+    if meta_conc not in staging_yml:
+        errors.append("staging-ci.yml: concurrency.group must isolate metadata-only edits with github.run_id")
+    if "'deployment-tests-passed'" not in test_yml or "'deployment-tests-metadata-edit'" not in test_yml:
+        errors.append("test.yml: deployment-tests-passed must rename to deployment-tests-metadata-edit on metadata edits")
+    if "'staging-ci-passed'" not in staging_yml or "'staging-ci-metadata-edit'" not in staging_yml:
+        errors.append("staging-ci.yml: staging-ci-passed must rename to staging-ci-metadata-edit on metadata edits")
+
+    # 3. test.yml: gate needs & jq list stay in sync with all workflow jobs
+    test_jobs = _parse_workflow_jobs(test_yml)
+    gate = test_jobs.get("deployment-tests-passed")
+    if not gate:
+        errors.append("test.yml: missing deployment-tests-passed gate job")
+    else:
+        gate_needs = set(gate["needs"])  # type: ignore[arg-type]
+        expected_needs = set(test_jobs) - {"deployment-tests-passed"}
+        if gate_needs != expected_needs:
+            errors.append(f"test.yml: deployment-tests-passed needs {sorted(gate_needs)} != workflow jobs {sorted(expected_needs)}")
+
+        # Expand needs (excluding eligibility pre-check `deployment-pr`) to job display names
+        expanded_required: list[str] = []
+        for jname in gate["needs"]:  # type: ignore[attr-defined]
+            if jname == "deployment-pr":
+                continue
+            os_list = test_jobs.get(jname, {}).get("os_matrix") or []
+            if os_list:
+                for os_val in os_list:  # type: ignore[attr-defined]
+                    expanded_required.append(f"{jname} ({os_val})")
+            else:
+                expanded_required.append(jname)
+
+        jq_m = re.search(r"\[([^\]]+)\]\s*-\s*\$passed", test_yml)
+        if not jq_m:
+            errors.append("test.yml: missing jq required-jobs array '[...] - $passed' in deployment-tests-passed")
+        else:
+            jq_jobs = [x.strip().strip("'\"") for x in jq_m.group(1).split(",") if x.strip()]
+            if sorted(jq_jobs) != sorted(expanded_required):
+                errors.append(f"test.yml: jq required jobs {jq_jobs} out of sync with needs {expanded_required}")
+
+    # 4. staging-ci.yml: gate needs all platform jobs and checks every one
+    staging_jobs = _parse_workflow_jobs(staging_yml)
+    sgate = staging_jobs.get("staging-ci-passed")
+    if not sgate:
+        errors.append("staging-ci.yml: missing staging-ci-passed gate job")
+    else:
+        sgate_needs = set(sgate["needs"])  # type: ignore[arg-type]
+        expected_sneeds = set(staging_jobs) - {"staging-ci-passed"}
+        if sgate_needs != expected_sneeds:
+            errors.append(f"staging-ci.yml: staging-ci-passed needs {sorted(sgate_needs)} != workflow jobs {sorted(expected_sneeds)}")
+        for jname in sorted(expected_sneeds):
+            if f"needs.{jname}.result" not in staging_yml:
+                errors.append(f"staging-ci.yml: staging-ci-passed does not check needs.{jname}.result")
+
+    return errors
+
+
+class RepoInvariantsTest(unittest.TestCase):
+    def test_python_stdlib_only(self):
+        script_locals = {"ticket_pilot"} | {p.stem for p in SCRIPTS_DIR.glob("*.py")}
+        errors: list[str] = []
+        for p in _iter_py_files(TICKET_PILOT_DIR):
+            errors.extend(check_stdlib_imports(_rel(p), p.read_text(encoding="utf-8"), {"ticket_pilot"}))
+        for p in _iter_py_files(SCRIPTS_DIR):
+            errors.extend(check_stdlib_imports(_rel(p), p.read_text(encoding="utf-8"), script_locals))
+        self.assertEqual(errors, [])
+
+    def test_stdlib_negative_self_test(self):
+        bad = "import requests\nfrom yaml import safe_load\n"
+        errs = check_stdlib_imports("ticket_pilot/example.py", bad, {"ticket_pilot"})
+        self.assertEqual(len(errs), 2)
+        good = "import compression.zstd\nfrom . import core\nfrom ticket_pilot import cli\n"
+        self.assertEqual(check_stdlib_imports("ticket_pilot/example.py", good, {"ticket_pilot"}), [])
+
+    def test_no_forbidden_tracked_paths(self):
+        proc = subprocess.run(
+            ["git", "ls-files", "-z"],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        tracked = [p for p in proc.stdout.decode("utf-8", errors="replace").split("\0") if p]
+        self.assertEqual(check_forbidden_tracked_paths(tracked), [])
+
+    def test_forbidden_tracked_paths_negative_self_test(self):
+        bad = [
+            "data/tp.db",
+            "web/node_modules/react/index.js",
+            "web/dist/index.html",
+            "config/settings.json",
+            "config/project_map.json",
+            "docker/.env",
+            "docker/compose.override.yaml",
+        ]
+        self.assertEqual(len(check_forbidden_tracked_paths(bad)), len(bad))
+        good = [
+            "config/settings.example.json",
+            "config/project_map.example.json",
+            "docker/.env.example",
+            "docker/compose.yaml",
+        ]
+        self.assertEqual(check_forbidden_tracked_paths(good), [])
+
+    def test_asana_write_boundary_and_token_leaks(self):
+        errors: list[str] = []
+        for p in _iter_py_files(TICKET_PILOT_DIR, SCRIPTS_DIR):
+            rel = _rel(p)
+            src = p.read_text(encoding="utf-8")
+            errors.extend(check_asana_writes(rel, src))
+            errors.extend(check_asana_token_leaks(rel, src))
+        self.assertEqual(errors, [])
+
+    def test_asana_negative_self_test(self):
+        bad_write = "from ticket_pilot import core\ncore.asana('POST', '/tasks/1/stories', body={'text': 'hi'})\n"
+        self.assertEqual(len(check_asana_writes("ticket_pilot/other.py", bad_write)), 1)
+        bad_write_2 = "from .core import asana\nasana('PUT', '/tasks/1')\n"
+        self.assertEqual(len(check_asana_writes("ticket_pilot/other.py", bad_write_2)), 1)
+        bad_write_3 = "import urllib.request\nurllib.request.Request(f'https://app.asana.com/api/1.0/tasks/{gid}', method='POST')\n"
+        self.assertEqual(len(check_asana_writes("ticket_pilot/other.py", bad_write_3)), 1)
+        good_read = "from .core import asana\nasana('GET', '/users/me')\n"
+        self.assertEqual(check_asana_writes("ticket_pilot/other.py", good_read), [])
+
+        bad_leak = (
+            "import logging\n"
+            "from .core import asana_token\n"
+            "def f(cond):\n"
+            "    print(asana_token())\n"
+            "    tok = asana_token()\n"
+            "    if cond:\n"
+            "        logging.info(f'pat={tok}')\n"
+        )
+        self.assertEqual(len(check_asana_token_leaks("ticket_pilot/other.py", bad_leak)), 2)
+
+    def test_worktree_removal_boundary(self):
+        errors: list[str] = []
+        for p in _iter_py_files(TICKET_PILOT_DIR, SCRIPTS_DIR):
+            errors.extend(check_worktree_remove_py(_rel(p), p.read_text(encoding="utf-8")))
+        for p in sorted(PROMPTS_DIR.glob("automation_*.md")):
+            errors.extend(check_worktree_remove_prompt(_rel(p), p.read_text(encoding="utf-8")))
+        self.assertEqual(errors, [])
+
+    def test_worktree_removal_negative_self_test(self):
+        bad_py = (
+            "import subprocess\n"
+            "from . import runner as R\n"
+            "def f(rp, wt):\n"
+            "    R.remove(rp, wt)\n"
+            "    subprocess.run(['git', 'worktree', 'remove', wt])\n"
+        )
+        self.assertEqual(len(check_worktree_remove_py("ticket_pilot/other.py", bad_py)), 2)
+        self.assertEqual(check_worktree_remove_py("ticket_pilot/cleanup.py", bad_py), [])
+        bad_prompt = "Run `git worktree remove /tmp/wt` or runner.remove()."
+        self.assertEqual(len(check_worktree_remove_prompt("prompts/automation_cleanup.md", bad_prompt)), 1)
+
+    def test_docker_compose_named_data_volume(self):
+        compose = (ROOT / "docker" / "compose.yaml").read_text(encoding="utf-8")
+        self.assertEqual(check_compose_data_volume(compose), [])
+
+    def test_docker_compose_negative_self_test(self):
+        bind_compose = (
+            "services:\n"
+            "  tp:\n"
+            "    volumes:\n"
+            "      - ../data:/opt/tp/data\n"
+            "volumes:\n"
+            "  tp-data:\n"
+        )
+        self.assertTrue(check_compose_data_volume(bind_compose))
+        missing_top = (
+            "services:\n"
+            "  tp:\n"
+            "    volumes:\n"
+            "      - tp-data:/opt/tp/data\n"
+            "volumes:\n"
+            "  tp-home:\n"
+        )
+        self.assertTrue(check_compose_data_volume(missing_top))
+
+    def test_test_hygiene_invariants(self):
+        without_rowid_tables = discover_without_rowid_tables(TICKET_PILOT_DIR)
+        self.assertIn("ticket_history_event_details", without_rowid_tables)
+
+        errors: list[str] = []
+        for p in _iter_py_files(TICKET_PILOT_DIR):
+            errors.extend(check_without_rowid_queries(_rel(p), p.read_text(encoding="utf-8"), without_rowid_tables))
+        for p in sorted(TESTS_DIR.glob("test_*.py")):
+            rel = _rel(p)
+            src = p.read_text(encoding="utf-8")
+            errors.extend(check_fixed_port_bindings(rel, src))
+            errors.extend(check_without_rowid_queries(rel, src, without_rowid_tables))
+            errors.extend(check_unresolved_tempfile_assertions(rel, src))
+            errors.extend(check_long_sleeps(rel, src))
+        self.assertEqual(errors, [])
+
+    def test_hygiene_negative_self_tests(self):
+        bad_port = "from http.server import ThreadingHTTPServer\ns = ThreadingHTTPServer(('127.0.0.1', 3032), H)\n"
+        self.assertEqual(len(check_fixed_port_bindings("tests/test_ex.py", bad_port)), 1)
+
+        bad_rowid = "con.execute('SELECT rowid FROM ticket_history_event_details WHERE event_id=1')\n"
+        self.assertEqual(len(check_without_rowid_queries("tests/test_ex.py", bad_rowid, {"ticket_history_event_details"})), 1)
+
+        bad_tmp = (
+            "import tempfile, unittest\nfrom pathlib import Path\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_x(self):\n"
+            "        with tempfile.TemporaryDirectory() as d:\n"
+            "            p = Path(d) / 'a'\n"
+            "            self.assertEqual(got, str(p))\n"
+            "            p = p.resolve()\n"
+        )
+        self.assertEqual(len(check_unresolved_tempfile_assertions("tests/test_ex.py", bad_tmp)), 1)
+
+        bad_sleep = "import time\ndef test_wait():\n    time.sleep(0.5)\n"
+        self.assertEqual(len(check_long_sleeps("tests/test_ex.py", bad_sleep)), 1)
+
+    def test_ci_workflow_contracts(self):
+        test_yml = (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+        staging_yml = (ROOT / ".github" / "workflows" / "staging-ci.yml").read_text(encoding="utf-8")
+        self.assertEqual(check_ci_workflows(test_yml, staging_yml), [])
+
+    def test_ci_workflow_negative_self_tests(self):
+        test_yml = (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+        staging_yml = (ROOT / ".github" / "workflows" / "staging-ci.yml").read_text(encoding="utf-8")
+
+        self.assertTrue(check_ci_workflows(test_yml.replace("test PR #{0} at {1}", "other #{0}"), staging_yml))
+        self.assertTrue(check_ci_workflows(test_yml.replace("github.run_id", "github.ref"), staging_yml))
+        self.assertTrue(check_ci_workflows(test_yml.replace('"mode"', '"extra"'), staging_yml))
+        self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace("needs: [staging-ubuntu, staging-macos]", "needs: [staging-ubuntu]")))
+
+
+if __name__ == "__main__":
+    unittest.main()

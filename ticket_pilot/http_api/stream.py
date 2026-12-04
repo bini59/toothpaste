@@ -14,7 +14,7 @@ from pathlib import Path
 from .. import core
 from .. import lan as L
 
-TOPICS = ("state", "projects", "monitoring", "chat")
+TOPICS = ("state", "projects", "monitoring", "chat", "automations")
 MAX_CONNECTIONS = 32
 POLL_INTERVAL = 0.2
 HEARTBEAT_INTERVAL = 20.0
@@ -66,6 +66,19 @@ _TOPIC_QUERIES: dict[str, tuple[str, ...]] = {
         "COALESCE(MAX(finished_at), '') FROM chat_messages",
         "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN read_at IS NULL THEN 1 ELSE 0 END), "
         "COALESCE(MAX(read_at), '') FROM notifications",
+    ),
+    "automations": (
+        "SELECT id, name, description, enabled, schedule_kind, schedule_spec, timezone, prompt, "
+        "project_id, repo, agent_json, timeout_min, notify_mode, builder_chat_id, "
+        "last_run_at, next_run_at, last_status, updated_at FROM routines ORDER BY id",
+        "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), "
+        "COALESCE(MAX(finished_at), '') FROM routine_runs",
+        "SELECT id, routine_id, status, started_at, finished_at, summary, error, notify_skipped "
+        "FROM routine_runs ORDER BY id DESC LIMIT 50",
+        "SELECT id, routine_id, title, draft_json, updated_at FROM routine_builder_chats ORDER BY id",
+        "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN text IS NULL THEN 1 ELSE 0 END), "
+        "COALESCE(MAX(finished_at), ''), SUM(CASE WHEN failed != 0 THEN 1 ELSE 0 END) "
+        "FROM routine_builder_messages",
     ),
 }
 
@@ -137,7 +150,17 @@ def _hash_queries(con: sqlite3.Connection, queries: tuple[str, ...]) -> bytes:
 def _fingerprints(con: sqlite3.Connection | None) -> dict[str, bytes]:
     if con is None:
         return {topic: b"" for topic in TOPICS}
-    return {topic: _hash_queries(con, queries) for topic, queries in _TOPIC_QUERIES.items()}
+    started = not con.in_transaction
+    if started:
+        con.execute("BEGIN")
+    try:
+        return {topic: _hash_queries(con, queries) for topic, queries in _TOPIC_QUERIES.items()}
+    finally:
+        if started and con.in_transaction:
+            try:
+                con.rollback()
+            except sqlite3.Error:
+                pass
 
 
 def _capture_baseline() -> dict[str, bytes]:

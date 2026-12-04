@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "check": "node src/views/factory/layout.check.ts && node src/views/settings.check.mjs && node src/ui/button.check.mjs && node src/monitoring.check.mjs && node --test src/app/query.check.mjs src/components/usage-card.check.mjs src/views/chat/pollChat.check.mjs src/views/chat/imageViewer.check.mjs src/views/chat/imageAnnotation.check.mjs src/views/blockedTickets.check.mjs && node src/views/metrics/chartHelpers.check.mjs && node src/views/metrics/compactionData.check.mjs && node src/views/metrics/weeklyData.check.mjs",
+    "check": "node src/views/factory/layout.check.ts && node src/views/settings.check.mjs && node src/ui/button.check.mjs && node src/ui/design.check.mjs && node src/monitoring.check.mjs && node --test src/app/query.check.mjs src/components/usage-card.check.mjs src/views/chat/pollChat.check.mjs src/views/chat/imageViewer.check.mjs src/views/chat/imageAnnotation.check.mjs src/views/blockedTickets.check.mjs src/views/automations/automations.check.mjs src/views/automations/builderHelpers.check.mjs && node src/views/metrics/chartHelpers.check.mjs && node src/views/metrics/compactionData.check.mjs && node src/views/metrics/weeklyData.check.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

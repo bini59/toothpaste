@@ -1095,6 +1095,103 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(prev_week["wait_total_mean"], {"value": 2120.0, "n": 1})
         self.assertEqual(curr_week["wait_total_mean"], {"value": 8.0, "n": 2})
 
+        # Per-ticket wait shares sum to wait_total_mean across all 5 segments (0s for absent segments, including deploy per tool)
+        for seg, val, n in (
+            ("dispatch", 300.0, 1), ("review_start", 320.0, 1), ("rework", 300.0, 1),
+            ("merge", 600.0, 1), ("deploy", 600.0, 1),
+        ):
+            self.assertEqual(prev_week[f"wait_share_{seg}_mean"], {"value": val, "n": n}, seg)
+            self.assertEqual(prev_week[f"wait_share_{seg}_mean_codex"], {"value": val, "n": n}, seg)
+        self.assertAlmostEqual(
+            sum(prev_week[f"wait_share_{seg}_mean"]["value"] for seg in metrics.WAIT_SEGMENTS),
+            prev_week["wait_total_mean"]["value"],
+            places=3,
+        )
+
+        # Current week: new-c (2, 1, 0, 3, 0 = 6s), new-a (1, 2, 0, 2, 5 = 10s), no-waits excluded -> n=2
+        for seg, val, n in (
+            ("dispatch", 1.5, 2), ("review_start", 1.5, 2), ("rework", 0.0, 2),
+            ("merge", 2.5, 2), ("deploy", 2.5, 2),
+        ):
+            self.assertEqual(curr_week[f"wait_share_{seg}_mean"], {"value": val, "n": n}, f"curr {seg}")
+        self.assertAlmostEqual(
+            sum(curr_week[f"wait_share_{seg}_mean"]["value"] for seg in metrics.WAIT_SEGMENTS),
+            curr_week["wait_total_mean"]["value"],
+            places=3,
+        )
+        # Tool-level shares include deploy (via ticket_deploys) and match per-tool wait_total_mean
+        for tool, expected_shares in (
+            ("claude", {"dispatch": 2.0, "review_start": 1.0, "rework": 0.0, "merge": 3.0, "deploy": 0.0}),
+            ("agy", {"dispatch": 1.0, "review_start": 2.0, "rework": 0.0, "merge": 2.0, "deploy": 5.0}),
+        ):
+            for seg, val in expected_shares.items():
+                self.assertEqual(curr_week[f"wait_share_{seg}_mean_{tool}"], {"value": val, "n": 1}, f"{tool}:{seg}")
+            self.assertAlmostEqual(
+                sum(curr_week[f"wait_share_{seg}_mean_{tool}"]["value"] for seg in metrics.WAIT_SEGMENTS),
+                curr_week[f"wait_total_mean_{tool}"]["value"],
+                places=3,
+            )
+
+        # Overall 12-week period combines old-t, new-c, new-a (n=3) and matches wait_total_mean across all 5 segments
+        period_vals = report["period"]["values"]
+        self.assertEqual(period_vals["wait_total_mean"], {"value": round((2120 + 6 + 10) / 3, 3), "n": 3})
+        for seg, expected_total in (
+            ("dispatch", 303.0), ("review_start", 323.0), ("rework", 300.0), ("merge", 605.0), ("deploy", 605.0),
+        ):
+            self.assertEqual(
+                period_vals[f"wait_share_{seg}_mean"],
+                {"value": round(expected_total / 3, 3), "n": 3},
+                f"period {seg}",
+            )
+        self.assertAlmostEqual(
+            sum(period_vals[f"wait_share_{seg}_mean"]["value"] for seg in metrics.WAIT_SEGMENTS),
+            period_vals["wait_total_mean"]["value"],
+            places=2,
+        )
+
+        # Empty week returns None and n=0 for every wait_share_*_mean
+        empty_week = report["weeks"][0]["values"]
+        for seg in metrics.WAIT_SEGMENTS:
+            self.assertEqual(empty_week[f"wait_share_{seg}_mean"], {"value": None, "n": 0})
+            for tool in metrics.TOOLS:
+                self.assertEqual(empty_week[f"wait_share_{seg}_mean_{tool}"], {"value": None, "n": 0})
+
+    def test_system_wait_share_means_sum_with_multi_transition_ticket(self):
+        start = metrics_usage.timestamp(MONDAY)
+        # Ticket with multiple rework/review_start/dispatch cycles and a post-prod release (excluded by rel_start <= prod_at)
+        self.con.execute("INSERT INTO tickets(gid,key,first_seen) VALUES('multi','TP-99',?)", (metrics.iso(start),))
+        self.con.execute("INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at,tool) VALUES(?,?,?,?,?,?)",
+                         ("m.log", "work", "multi", start + 10, start + 50, "codex"))
+        self.event("multi", "dispatch", metrics.iso(start + 10))  # dispatch: 10s
+        self.event("multi", "assign", metrics.iso(start + 20))
+        self.event("multi", "dispatch", metrics.iso(start + 25))  # dispatch: +5s -> 15s total
+        self.event("multi", "agent_message", metrics.iso(start + 30), "ws-set --status in-review")
+        self.con.execute("INSERT INTO metric_review_starts VALUES('r1.log',?,'multi')", (start + 34,))  # review_start: 4s
+        self.con.execute("INSERT INTO reviews(pr_url,ticket_gid,verdict,created_at,rework_at) VALUES('p1','multi','changes',?,?)",
+                         (metrics.iso(start + 40), metrics.iso(start + 52)))  # rework: 12s
+        self.event("multi", "agent_message", metrics.iso(start + 60), "ws-set --status in-review")
+        self.con.execute("INSERT INTO metric_review_starts VALUES('r2.log',?,'multi')", (start + 66,))  # review_start: +6s -> 10s total
+        self.event("multi", "approve", metrics.iso(start + 70))
+        self.event("multi", "merge", metrics.iso(start + 78))  # merge: 8s
+        self.pr("multi", metrics.iso(start + 100), url="p1", merged=metrics.iso(start + 78))
+        # Post-prod release should not be included in prod_at cohort wait shares
+        self.con.execute("""INSERT INTO releases(day,repo,status,mode,ticket_gid,requested_at,finished_at)
+                            VALUES('2026-11-16','repo','done','direct','multi',?,?)""",
+                         (metrics.iso(start + 110), metrics.iso(start + 120)))
+
+        vals = metrics.report(self.con, at=start + 3600)["weeks"][-1]["values"]
+        self.assertEqual(vals["wait_total_mean"], {"value": 45.0, "n": 1})
+        self.assertEqual(vals["wait_share_dispatch_mean"], {"value": 15.0, "n": 1})
+        self.assertEqual(vals["wait_share_review_start_mean"], {"value": 10.0, "n": 1})
+        self.assertEqual(vals["wait_share_rework_mean"], {"value": 12.0, "n": 1})
+        self.assertEqual(vals["wait_share_merge_mean"], {"value": 8.0, "n": 1})
+        self.assertEqual(vals["wait_share_deploy_mean"], {"value": 0.0, "n": 1})
+        self.assertAlmostEqual(
+            sum(vals[f"wait_share_{seg}_mean_codex"]["value"] for seg in metrics.WAIT_SEGMENTS),
+            vals["wait_total_mean_codex"]["value"],
+            places=3,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

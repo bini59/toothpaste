@@ -31,40 +31,44 @@ def free_port() -> int:
 
 class NodePathTest(unittest.TestCase):
     def test_nvmrc_selects_the_newest_matching_installed_version(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, NVM_DIR=tmp), \
-                mock.patch.object(dev.R, "agent_path", return_value="/usr/bin"):
-            wt = Path(tmp)
-            self.assertEqual(dev.node_path(wt), "/usr/bin")
-            for ver in ("v2.9.0", "v20.1.9", "v20.1.10", "v20.11.1", "v20.11.12", "v22.1.0"):
-                node = wt / "versions" / "node" / ver / "bin" / "node"
-                node.parent.mkdir(parents=True)
-                node.touch(mode=0o755)
-            alias = wt / "alias" / "lts" / "*"
-            alias.parent.mkdir(parents=True)
-            alias.write_text("lts/example\n")
-            (alias.parent / "example").write_text("20.1\n")
-            for want, got in [("2", "v2.9.0"), ("v20", "v20.11.12"), ("20.1", "v20.1.10"),
-                              ("v20.1.9", "v20.1.9"), ("lts/*", "v20.1.10")]:
-                with self.subTest(want=want):
-                    (wt / ".nvmrc").write_text(f"# project version\n{want} # local\n")
-                    self.assertEqual(dev.node_path(wt), f"{wt}/versions/node/{got}/bin:/usr/bin")
-            (wt / ".nvmrc").write_text("24")
-            system_bin = wt / "system" / "bin"
-            system_bin.mkdir(parents=True)
-            node = system_bin / "node"
-            node.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo v24.22.3; else echo Krypton; fi\n')
-            node.chmod(0o755)
-            with mock.patch.object(dev.R, "agent_path", return_value=str(system_bin)), \
-                    mock.patch.dict(os.environ, NVM_DIR=str(wt / "empty-nvm")):
-                for want in ("24", "lts/*", "lts/krypton"):
-                    (wt / ".nvmrc").write_text(want)
-                    self.assertEqual(dev.node_path(wt), str(system_bin))
-                (wt / ".nvmrc").write_text("lts/other")
-                with self.assertRaisesRegex(devserver.DevError, "Node lts/other"):
-                    dev.node_path(wt)
-                (wt / ".nvmrc").write_text("21")
-                with self.assertRaisesRegex(devserver.DevError, "Node 21"):
-                    dev.node_path(wt)
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp).resolve()
+            with mock.patch.dict(os.environ, NVM_DIR=str(wt)), \
+                    mock.patch.object(dev.R, "agent_path", return_value="/usr/bin"):
+                self._run_nvmrc_check(wt)
+
+    def _run_nvmrc_check(self, wt: Path):
+        self.assertEqual(dev.node_path(wt), "/usr/bin")
+        for ver in ("v2.9.0", "v20.1.9", "v20.1.10", "v20.11.1", "v20.11.12", "v22.1.0"):
+            node = wt / "versions" / "node" / ver / "bin" / "node"
+            node.parent.mkdir(parents=True)
+            node.touch(mode=0o755)
+        alias = wt / "alias" / "lts" / "*"
+        alias.parent.mkdir(parents=True)
+        alias.write_text("lts/example\n")
+        (alias.parent / "example").write_text("20.1\n")
+        for want, got in [("2", "v2.9.0"), ("v20", "v20.11.12"), ("20.1", "v20.1.10"),
+                          ("v20.1.9", "v20.1.9"), ("lts/*", "v20.1.10")]:
+            with self.subTest(want=want):
+                (wt / ".nvmrc").write_text(f"# project version\n{want} # local\n")
+                self.assertEqual(dev.node_path(wt), f"{wt}/versions/node/{got}/bin:/usr/bin")
+        (wt / ".nvmrc").write_text("24")
+        system_bin = wt / "system" / "bin"
+        system_bin.mkdir(parents=True)
+        node = system_bin / "node"
+        node.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo v24.22.3; else echo Krypton; fi\n')
+        node.chmod(0o755)
+        with mock.patch.object(dev.R, "agent_path", return_value=str(system_bin)), \
+                mock.patch.dict(os.environ, NVM_DIR=str(wt / "empty-nvm")):
+            for want in ("24", "lts/*", "lts/krypton"):
+                (wt / ".nvmrc").write_text(want)
+                self.assertEqual(dev.node_path(wt), str(system_bin))
+            (wt / ".nvmrc").write_text("lts/other")
+            with self.assertRaisesRegex(devserver.DevError, "Node lts/other"):
+                dev.node_path(wt)
+            (wt / ".nvmrc").write_text("21")
+            with self.assertRaisesRegex(devserver.DevError, "Node 21"):
+                dev.node_path(wt)
 
 
 class WorktreeDevTest(unittest.TestCase):

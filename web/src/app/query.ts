@@ -22,6 +22,22 @@ export const queryKeys = {
   state: () => ["state"] as const,
   projects: () => ["projects"] as const,
   inbox: () => ["inbox"] as const,
+  automationsAll: () => ["automations"] as const,
+  routines: (params?: { enabled?: boolean; project_id?: string }) =>
+    params && (params.enabled !== undefined || params.project_id)
+      ? (["automations", "routines", { enabled: params.enabled ?? null, project_id: params.project_id || null }] as const)
+      : (["automations", "routines"] as const),
+  routineDetail: (id: string, limit?: number) =>
+    limit === undefined ? (["automations", "routine", id] as const) : (["automations", "routine", id, limit] as const),
+  routineRuns: (params?: { routine_id?: string; status?: string; limit?: number; offset?: number }) =>
+    ["automations", "runs", {
+      routine_id: params?.routine_id || null,
+      status: params?.status || null,
+      limit: params?.limit ?? null,
+      offset: params?.offset ?? null,
+    }] as const,
+  routineRunDetail: (id: number) => ["automations", "run", id] as const,
+  routineBuilderMessages: (id: string) => ["automations", "builder", id] as const,
   monitoringAll: () => ["monitoring"] as const,
   monitoring: (path: string) => ["monitoring", path] as const,
   ticketHistoryAll: () => ["tickets", "history"] as const,
@@ -110,7 +126,12 @@ export function invalidateNotificationQueries(qc: QueryClient) {
   ]);
 }
 
-export const STREAM_TOPICS = ["state", "projects", "monitoring", "chat"] as const;
+/** Invalidate all user-defined automation (routine) queries. */
+export function invalidateRoutineQueries(qc: QueryClient) {
+  return qc.invalidateQueries({ queryKey: queryKeys.automationsAll() });
+}
+
+export const STREAM_TOPICS = ["state", "projects", "monitoring", "chat", "automations"] as const;
 export type StreamTopic = (typeof STREAM_TOPICS)[number];
 
 /** Invalidate React Query caches matching pushed SSE topics, deduplicating shared keys. */
@@ -129,6 +150,8 @@ export function invalidateStreamTopics(qc: QueryClient, topics: readonly string[
     } else if (topic === "chat") {
       add(queryKeys.inbox());
       add(queryKeys.projects());
+    } else if (topic === "automations") {
+      add(queryKeys.automationsAll());
     }
   }
   return Promise.all([...keys.values()].map((queryKey) => qc.invalidateQueries({ queryKey })));

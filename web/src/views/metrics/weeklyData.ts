@@ -1,3 +1,5 @@
+import { stackedShares, stackedTotal } from "./chartHelpers.ts";
+
 type Metric = { value: number | null; n: number };
 export type CiStats = { mean: number | null; p50: number | null; p75: number | null; p99: number | null; n: number };
 export type CiWorkflow = CiStats & { repo: string; workflow: string; kinds: ("ci" | "cd")[]; queue?: CiStats };
@@ -32,7 +34,7 @@ export type Series = {
 // stacked: bars whose series add up (실행 + 검증 = 전체 토큰). The comparison view splits them into per-tool lines.
 // spread: active-time chart whose 4 series correspond to `stats` (평균, p50, p75, p99) so the UI can switch between them.
 // scoped: multi-series chart whose series labels are scopes (실행당/티켓당 등) that belong under the chart title in tables.
-export type Chart = { title: string; series: Series[]; stacked?: boolean; spread?: string; scoped?: boolean };
+export type Chart = { title: string; series: Series[]; stacked?: boolean; stackedArea?: boolean; spread?: string; scoped?: boolean };
 export const production: Series[] = [
   { key: "intervention_free", label: "무개입 프로덕션 도달률", unit: "percent", sample: "티켓", better: "up" },
   { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰 (캐시 제외)", short: "티켓당 토큰 (캐시 제외)", unit: "tokens", sample: "티켓", better: "down" },
@@ -77,6 +79,21 @@ export const waitMetrics: WaitMetric[] = [
   { key: "wait_merge", label: "대기: 승인 요청 → staging 머지", short: "승인 → 머지 대기", sample: "머지", better: "down" },
   { key: "wait_deploy", label: "대기: 배포 요청 → 머지·반영", short: "배포 → 반영 대기", sample: "배포", totalOnly: true, better: "down" },
 ];
+export const waitShareSegments: { key: string; label: string }[] = [
+  { key: "wait_share_dispatch_mean", label: "큐 → 착수" },
+  { key: "wait_share_review_start_mean", label: "완료 → 리뷰" },
+  { key: "wait_share_rework_mean", label: "리뷰 → 재작업" },
+  { key: "wait_share_merge_mean", label: "승인 → 머지" },
+  { key: "wait_share_deploy_mean", label: "배포 → 반영" },
+];
+export const waitTotalSeries: Series = {
+  key: "wait_total_mean",
+  label: "티켓당 대기 합계",
+  unit: "seconds",
+  sample: "티켓",
+  spread: "wait_total",
+  better: "down",
+};
 const targets = ["milestone", "staging", "main", "기타"];
 function durationSeries(key: string): Series[] {
   return targets.map((label, i) => ({
@@ -187,6 +204,47 @@ export function overviewChartsFor(view: View): Chart[][] {
   });
 }
 
+/** Overview chart for non-prompt system wait time: 5-segment stacked area for one scope, or per-tool total lines in compare view. */
+export function waitOverviewChartFor(view: View): Chart {
+  if (view === "compare") {
+    return { title: "비프롬프트 시스템 대기시간 · 평균", series: seriesFor(waitTotalSeries, view) };
+  }
+  return {
+    title: "비프롬프트 시스템 대기시간 · 평균",
+    stackedArea: true,
+    series: waitShareSegments.map(({ key, label }) => {
+      const base: Series = { key, label, unit: "seconds", sample: "티켓", better: "down" };
+      return view === "all" ? base : scoped(base, view);
+    }),
+  };
+}
+
+/** Build MetricChart points for the overview non-prompt system wait chart. */
+export function waitOverviewPoints(chart: Chart, weeks: Period[]) {
+  return weeks.map((week) => {
+    const values = chart.series.map((s) => week.values[s.key]?.value ?? null);
+    const base = {
+      at: (Date.parse(week.start) + Date.parse(week.observed_until ?? week.end)) / 2,
+      tick: day(week.start),
+      label: `${dateRange(week.start, week.end)}${isPartial(week) ? " · 관측 중" : ""}`,
+      values,
+    };
+    if (chart.stackedArea) {
+      const totalVal = stackedTotal(values);
+      return {
+        ...base,
+        total: { label: "합계", value: display(totalVal, "seconds") },
+        notes: stackedShares(values).map((share) => (share === null ? "" : display(share, "percent"))),
+        footnote: sample(week, chart.series[0]),
+      };
+    }
+    return {
+      ...base,
+      notes: chart.series.map((s) => sample(week, s)),
+    };
+  });
+}
+
 /** Pick one statistic (0 = 평균, 1 = p50, 2 = p75, 3 = p99) out of a spread chart so p99 does not compress the y-axis. */
 export function selectSpreadStat(chart: Chart, statIndex: number): Chart {
   if (!chart.spread || chart.series.length <= 1) return chart;
@@ -199,7 +257,7 @@ export function selectSpreadStat(chart: Chart, statIndex: number): Chart {
 export function spreadLine(period: Period, series: Series) {
   if (!series.spread) return null;
   const suffix = series.tool ? `_${series.tool}` : "";
-  return stats.slice(1).map(([stat, label]) => `${label} ${display(period.values[`${series.spread}_${stat}${suffix}`].value, series.unit)}`).join(" · ");
+  return stats.slice(1).map(([stat, label]) => `${label} ${display(period.values[`${series.spread}_${stat}${suffix}`]?.value ?? null, series.unit)}`).join(" · ");
 }
 
 /** All four spread statistics (평균 · p50 · p75 · p99) for one period, shown in a chart's week footnote. */
@@ -237,6 +295,9 @@ export const markerDate = new Intl.DateTimeFormat("ko", {
   year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "UTC",
 });
 export const day = (s: string) => shortDate.format(new Date(s));
+export function markerLabel(marker: Marker) {
+  return `${marker.kind === "version" ? "버전" : "수동"} · ${marker.label} · ${markerDate.format(new Date(marker.at))} UTC`;
+}
 
 export function display(value: number | null, unit: Unit, axis = false) {
   if (value === null) return "—";

@@ -278,7 +278,7 @@ def _wait_records(con, review_waits, active):
             if r is not None:
                 dur = d - r
                 segments["dispatch"].append((d, dur, gid))
-                by_ticket[gid].append((d, dur))
+                by_ticket[gid].append((d, dur, "dispatch"))
             prev_d = d
 
     # 2. Work done -> check / AI review start
@@ -314,7 +314,7 @@ def _wait_records(con, review_waits, active):
                 continue
             dur = nxt - d
             segments["review_start"].append((nxt, dur, gid))
-            by_ticket[gid].append((nxt, dur))
+            by_ticket[gid].append((nxt, dur, "review_start"))
             last_next = nxt
 
     # 3. Review ('changes') -> rework dispatch
@@ -322,7 +322,7 @@ def _wait_records(con, review_waits, active):
         dur = rework_at - created
         segments["rework"].append((rework_at, dur, gid))
         if gid:
-            by_ticket[gid].append((rework_at, dur))
+            by_ticket[gid].append((rework_at, dur, "rework"))
 
     # 4. Approval requested -> staging merge
     for gid in set(merge_events) | set(pr_merges):
@@ -342,7 +342,7 @@ def _wait_records(con, review_waits, active):
                 if f_idx >= len(fails) or fails[f_idx] >= m:
                     dur = m - a
                     segments["merge"].append((m, dur, gid))
-                    by_ticket[gid].append((m, dur))
+                    by_ticket[gid].append((m, dur, "merge"))
             prev_m = m
 
     # 5. Release requested -> merged / production verified
@@ -392,12 +392,25 @@ def _wait_time(waits, cohort, first_tool, start, observed_end, tool=None):
         durations = [dur for at, dur in waits["deploy"] if _inside(at, start, observed_end)]
         values |= {f"wait_deploy_{stat}": metric for stat, metric in _spread(durations).items()}
     totals = []
+    shares = {seg: [] for seg in WAIT_SEGMENTS}
     for gid, prod_at in cohort.items():
-        items = [dur for at, dur in waits["by_ticket"].get(gid, ()) if at <= prod_at]
-        items += [dur for rel_start, dur in waits["ticket_deploys"].get(gid, ()) if rel_start <= prod_at]
-        if items:
-            totals.append(sum(items))
+        seg_sums = {seg: 0.0 for seg in WAIT_SEGMENTS}
+        has_any = False
+        for at, dur, seg in waits["by_ticket"].get(gid, ()):
+            if at <= prod_at:
+                seg_sums[seg] += dur
+                has_any = True
+        for rel_start, dur in waits["ticket_deploys"].get(gid, ()):
+            if rel_start <= prod_at:
+                seg_sums["deploy"] += dur
+                has_any = True
+        if has_any:
+            totals.append(sum(seg_sums.values()))
+            for seg in WAIT_SEGMENTS:
+                shares[seg].append(seg_sums[seg])
     values |= {f"wait_total_{stat}": metric for stat, metric in _spread(totals).items()}
+    for seg in WAIT_SEGMENTS:
+        values[f"wait_share_{seg}_mean"] = _sample(shares[seg])
     return values
 
 

@@ -9,9 +9,9 @@ import { MetricsDialog, MetricsStatus, MetricsTable } from "./metrics/MetricsTab
 import { Method } from "./metrics/Method";
 import { SystemWaitSummary } from "./metrics/SystemWaitSummary";
 import { cacheRead, chartsFor, comparisonRowsFor, counts, dateRange, day, defaultWeekRange, display, integer, isPartial, markerDate,
-  overviewCards, overviewChartsFor, overviewSeriesFor, partialSplit, production, sample, selectSpreadStat, seriesFor, sliceWeeks,
-  spreadLine, spreadSummary, stats, tokenSplit, views, weekDelta, weekRanges, type Chart, type Marker, type OverviewScope, type Period,
-  type Report, type Series, type View, type WeekDelta, type WeekRange,
+  markerLabel, overviewCards, overviewChartsFor, overviewSeriesFor, partialSplit, production, sample, selectSpreadStat, seriesFor,
+  sliceWeeks, spreadLine, spreadSummary, stats, tokenSplit, views, weekDelta, weekRanges, type Chart, type Marker, type OverviewScope,
+  type Period, type Report, type Series, type View, type WeekDelta, type WeekRange,
 } from "./metrics/weeklyData";
 
 const sections = [
@@ -272,6 +272,10 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           <SystemWaitSummary
             period={report.period}
             weeks={report.weeks}
+            visibleWeeks={visibleWeeks}
+            markers={report.markers}
+            selectedMarker={selected}
+            onMarkerSelect={chooseMarker}
             view={view}
             onOpenWeekly={openWeeklyChart}
             className={mobileCard !== "all" && mobileCard !== "system-wait" ? "hidden md:flex" : "flex"}
@@ -343,10 +347,6 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
       )}
     </>
   );
-}
-
-function markerLabel(marker: Marker) {
-  return `${marker.kind === "version" ? "버전" : "수동"} · ${marker.label} · ${markerDate.format(new Date(marker.at))} UTC`;
 }
 
 function MarkerSelect({ markers, selected, onChange, id }: {

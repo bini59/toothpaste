@@ -31,7 +31,7 @@ function status(j: SystemJob): [string, Status] {
 }
 const lastWrite = (j: SystemJob) => j.logs.map((l) => l.mtime).filter(Boolean).sort().at(-1) ?? null;
 
-export function SystemJobs({ sub }: { sub: string }) {
+export function SystemJobs({ sub, baseHash = "jobs" }: { sub: string; baseHash?: string }) {
   const [data, setData] = useState<SystemJobsResponse | null>(null);
   const [err, setErr] = useState("");
   const [source, setSource] = useState<"" | SystemJob["source"]>("");
@@ -53,7 +53,7 @@ export function SystemJobs({ sub }: { sub: string }) {
   const jobs = (data?.jobs || []).filter((j) => (showApps || !j.app_item) && (!source || j.source === source));
   const hidden = (data?.jobs || []).filter((j) => j.app_item).length;
   const selected = data?.jobs.find((j) => j.id === sub) || null;
-  const open = (id: string, i: number) => { location.hash = `jobs/${encodeURIComponent(id)}`; sessionStorage.setItem("tp.jobs.file", String(i)); };
+  const open = (id: string, i: number) => { location.hash = `${baseHash}/${encodeURIComponent(id)}`; sessionStorage.setItem("tp.jobs.file", String(i)); };
 
   return (
     <>
@@ -120,12 +120,12 @@ export function SystemJobs({ sub }: { sub: string }) {
       ) : (
         <p className="text-sm text-text-muted">해당하는 자동화가 없어요.</p>
       )}
-      {sub && (selected ? <LogPanel key={selected.id} job={selected} /> : data && <p className="mt-4 text-sm text-text-muted">자동화를 찾지 못했어요: {sub}</p>)}
+      {sub && (selected ? <LogPanel key={selected.id} job={selected} baseHash={baseHash} /> : data && <p className="mt-4 text-sm text-text-muted">자동화를 찾지 못했어요: {sub}</p>)}
     </>
   );
 }
 
-function LogPanel({ job }: { job: SystemJob }) {
+function LogPanel({ job, baseHash }: { job: SystemJob; baseHash: string }) {
   const [i, setI] = useState(() => Math.min(Number(sessionStorage.getItem("tp.jobs.file") || 0), Math.max(job.logs.length - 1, 0)));
   const [log, setLog] = useState<SystemJobLog | null>(null);
   const [err, setErr] = useState("");
@@ -162,7 +162,7 @@ function LogPanel({ job }: { job: SystemJob }) {
             <Button size="sm" variant="secondary" onClick={load}>
               <RefreshCw className="h-4 w-4" /> 새로고침
             </Button>
-            <a href="#jobs" className="text-sm text-primary hover:underline">닫기</a>
+            <a href={`#${baseHash}`} className="text-sm text-primary hover:underline">닫기</a>
           </div>
         </div>
         {job.logs.length > 1 && (

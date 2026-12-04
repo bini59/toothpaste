@@ -5,7 +5,7 @@ from functools import partial
 from typing import Callable
 from urllib.parse import urlsplit
 
-from . import agent_mcp, chat, connections, operations, settings, skills, stream, tickets
+from . import agent_mcp, chat, connections, operations, routines, settings, skills, stream, tickets
 
 
 class Query(Enum):
@@ -80,6 +80,11 @@ ROUTES = {
         "/api/automation-runs": Route(operations.get_automation_runs),
         "/api/system-automations": Route(operations.get_system_automations),
         "/api/system-automations/log": Route(operations.get_system_automation_log, Query.REQUIRED),
+        "/api/routines": Route(routines.get_routines, Query.OPTIONAL),
+        "/api/routines/detail": Route(routines.get_routine_detail, Query.REQUIRED),
+        "/api/routines/runs": Route(routines.get_routine_runs, Query.OPTIONAL),
+        "/api/routines/run-detail": Route(routines.get_routine_run_detail, Query.REQUIRED),
+        "/api/routines/builder/messages": Route(routines.get_builder_messages, Query.REQUIRED),
     },
     "POST": {
         "/api/lan/login": Route(connections.post_login, public=True),  # LAN and Docker login only
@@ -145,6 +150,16 @@ ROUTES = {
         "/api/dev/stop": Route(operations.post_dev_stop),
         "/api/metrics/mark": Route(operations.post_metric_marker),
         "/api/view": Route(operations.post_view),
+        "/api/routines": Route(routines.post_create),
+        "/api/routines/update": Route(routines.post_update),
+        "/api/routines/toggle": Route(routines.post_toggle),
+        "/api/routines/delete": Route(routines.post_delete),
+        "/api/routines/run": Route(routines.post_run),
+        "/api/routines/run-stop": Route(routines.post_run_stop),
+        "/api/routines/builder/create": Route(routines.post_builder_create),
+        "/api/routines/builder/send": Route(routines.post_builder_send),
+        "/api/routines/builder/stop": Route(routines.post_builder_stop),
+        "/api/routines/builder/apply": Route(routines.post_builder_apply),
     },
 }
 

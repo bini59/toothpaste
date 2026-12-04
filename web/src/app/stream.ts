@@ -99,6 +99,7 @@ export function createDashboardStream(opts: DashboardStreamOptions): DashboardSt
     if (reconnected) {
       void invalidateStreamTopics(queryClient, STREAM_TOPICS);
       onTopic?.("chat");
+      onTopic?.("automations");
     }
   };
 
