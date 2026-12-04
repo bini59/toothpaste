@@ -341,6 +341,18 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertEqual(data["label"], "Snapshot")
         self.assertEqual(self.call("GET", "/api/metrics?days=7")[0], 200)
         self.assertEqual(self.call("GET", "/api/metrics?days=bad")[0], 400)
+        code, day_rep, _ = self.call("GET", "/api/metrics?granularity=day")
+        self.assertEqual(code, 200)
+        self.assertEqual(day_rep["granularity"], "day")
+        self.assertEqual(len(day_rep["buckets"]), 30)
+        self.assertNotIn("weeks", day_rep)
+        code, week_rep, _ = self.call("GET", "/api/metrics?granularity=week")
+        self.assertEqual(code, 200)
+        self.assertEqual(week_rep["granularity"], "week")
+        self.assertEqual(len(week_rep["weeks"]), 12)
+        self.assertEqual(len(week_rep["buckets"]), 12)
+        self.assertEqual(self.call("GET", "/api/metrics?granularity=month")[0], 400)
+        self.assertEqual(self.call("GET", "/api/metrics?granularity=")[0], 400)
         self.assertEqual(self.call("GET", "/api/reviews")[:2], (200, {"reviews": []}))
 
     def test_methods_and_query_matching(self):

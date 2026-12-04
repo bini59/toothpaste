@@ -1192,6 +1192,51 @@ class MetricsTests(unittest.TestCase):
             places=3,
         )
 
+    def test_daily_granularity_utc_boundaries_and_validation(self):
+        # Record at 2026-11-16 23:59:59Z belongs to 2026-11-16, and 2026-11-17 00:00:00Z belongs to 2026-11-17.
+        self.pr("d1", "2026-11-16T23:59:59Z")
+        self.pr("d2", "2026-11-17T00:00:00Z")
+        self.event("d2", "reply", "2026-11-16T20:00:00Z", "human reply")
+
+        at = metrics_usage.timestamp("2026-11-17T12:34:56Z")
+        daily = metrics.report(self.con, granularity="day", at=at)
+        self.assertEqual(daily["granularity"], "day")
+        self.assertNotIn("weeks", daily)
+        self.assertEqual(len(daily["buckets"]), metrics.DAYS)
+        self.assertEqual(daily["period"]["start"], "2026-10-19T00:00:00+00:00")
+        self.assertEqual(daily["period"]["end"], metrics.iso(at))
+        self.assertEqual(daily["period"]["values"]["intervention_free"], {"value": 0.5, "n": 2})
+
+        yesterday = daily["buckets"][-2]
+        today = daily["buckets"][-1]
+        self.assertEqual((yesterday["start"], yesterday["end"]),
+                         ("2026-11-16T00:00:00+00:00", "2026-11-17T00:00:00+00:00"))
+        self.assertEqual(yesterday["observed_until"], yesterday["end"])
+        self.assertEqual(yesterday["values"]["intervention_free"], {"value": 1.0, "n": 1})
+
+        self.assertEqual((today["start"], today["end"]),
+                         ("2026-11-17T00:00:00+00:00", "2026-11-18T00:00:00+00:00"))
+        self.assertEqual(today["observed_until"], metrics.iso(at))
+        self.assertLess(today["observed_until"], today["end"])
+        self.assertEqual(today["values"]["intervention_free"], {"value": 0.0, "n": 1})
+
+        # Exact UTC midnight: today has start == observed_end so observed_until is None; yesterday is complete.
+        midnight = metrics_usage.timestamp("2026-11-17T00:00:00Z")
+        at_midnight = metrics.report(self.con, granularity="day", at=midnight)
+        self.assertIsNone(at_midnight["buckets"][-1]["observed_until"])
+        self.assertEqual(at_midnight["buckets"][-2]["observed_until"], at_midnight["buckets"][-2]["end"])
+        self.assertEqual(at_midnight["buckets"][-2]["values"]["intervention_free"], {"value": 1.0, "n": 1})
+
+        # Default week granularity keeps both `weeks` and `buckets` with identical 12-week content.
+        weekly = metrics.report(self.con, at=at)
+        self.assertEqual(weekly["granularity"], "week")
+        self.assertEqual(len(weekly["weeks"]), metrics.WEEKS)
+        self.assertEqual(weekly["buckets"], weekly["weeks"])
+
+        for bad in ("month", "", None, 123):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                metrics.report(self.con, granularity=bad)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import {
-  charts, chartsFor, comparisonRowsFor, defaultWeekRange, display, markerLabel, overviewCards, overviewChartsFor, overviewSeriesFor,
-  partialSplit, production, sample, selectSpreadStat, seriesFor, sliceWeeks, spreadLine, spreadSummary, tokenSplit, views,
-  waitMetrics, waitOverviewChartFor, waitOverviewPoints, waitShareSegments, weekDelta,
+  bucketLabel, charts, chartsFor, comparisonRowsFor, dayRanges, defaultPeriodRange, defaultWeekRange, display, granularities,
+  markerLabel, overviewCards, overviewChartsFor, overviewSeriesFor, partialSplit, periodDelta, periodSummaryText, production,
+  rangesFor, reportBuckets, sample, selectSpreadStat, seriesFor, sliceBuckets, sliceWeeks, spreadLine, spreadSummary, tokenSplit,
+  views, waitMetrics, waitOverviewChartFor, waitOverviewPoints, waitShareSegments, weekDelta,
 } from "./weeklyData.ts";
 
 assert.deepEqual(views.map((v) => [v.key, v.label]), [
@@ -391,4 +392,65 @@ assert.equal(
   markerLabel({ id: 1, at: "2026-11-16T01:02:00Z", label: "wake-trigger", kind: "manual" }),
   "수동 · wake-trigger · 2026년 11월 16일 오전 01:02 UTC",
 );
+
+// Daily granularity helpers: ranges, bucket selection, labels, delta badges, and system-wait points.
+assert.deepEqual(granularities.map((g) => [g.key, g.label]), [["week", "주별"], ["day", "일별"]]);
+assert.deepEqual(dayRanges, [7, 14, 30]);
+assert.deepEqual(rangesFor("week"), [4, 8, 12]);
+assert.deepEqual(rangesFor("day"), [7, 14, 30]);
+
+function makeDay(index, { values = {}, execution_count = 0, partial = false, unobserved = false } = {}) {
+  const start = new Date(Date.UTC(2026, 10, 1 + index)).toISOString();
+  const end = new Date(Date.UTC(2026, 10, 2 + index)).toISOString();
+  const observed_until = unobserved ? null : partial ? new Date(Date.UTC(2026, 10, 1 + index, 12)).toISOString() : end;
+  return {
+    start, end, observed_until, ...counts, execution_count,
+    values: { errors: { value: 0, n: 0 }, conflict_rework: { value: 0, n: 0 }, ...values },
+    tools: { codex: counts, claude: counts, agy: counts },
+  };
+}
+
+const empty30 = Array.from({ length: 30 }, (_, i) => makeDay(i, { partial: i === 29 }));
+assert.equal(defaultPeriodRange(empty30, "day"), 7);
+assert.equal(defaultPeriodRange(empty30.map((d, i) => (i >= 25 ? makeDay(i, { execution_count: 1 }) : d)), "day"), 7);
+assert.equal(defaultPeriodRange(empty30.map((d, i) => (i >= 18 ? makeDay(i, { values: { intervention_free: { value: 1, n: 1 } } }) : d)), "day"), 14);
+assert.equal(defaultPeriodRange(empty30.map((d, i) => (i >= 5 ? makeDay(i, { execution_count: 1 }) : d)), "day"), 30);
+assert.equal(sliceBuckets(empty30, 14).length, 14);
+assert.equal(reportBuckets({ period, buckets: empty30 }).length, 30);
+assert.equal(reportBuckets({ period, weeks: empty12 }).length, 12);
+
+assert.equal(bucketLabel(empty12[0], "week"), "2026-09-14 ~ 2026-09-21 UTC");
+assert.equal(bucketLabel(empty12[11], "week"), "2026-11-30 ~ 2026-12-07 UTC · 관측 중");
+assert.equal(bucketLabel(empty30[0], "day"), "2026-11-01 UTC");
+assert.equal(bucketLabel(empty30[29], "day"), "2026-11-30 UTC · 관측 중");
+
+const summaryPeriod = { ...period, start: "2026-11-01T00:00:00Z", end: "2026-11-30T12:00:00Z" };
+assert.equal(periodSummaryText("week", 12, summaryPeriod), "최근 12주 (월요일 시작) · 2026-11-01 ~ 2026-11-30 UTC");
+assert.equal(periodSummaryText("week", 4, summaryPeriod), "최근 4주 차트 · 요약 12주 · 2026-11-01 ~ 2026-11-30 UTC");
+assert.equal(periodSummaryText("day", 30, summaryPeriod), "최근 30일 (일 단위) · 2026-11-01 ~ 2026-11-30 UTC");
+assert.equal(periodSummaryText("day", 14, summaryPeriod), "최근 14일 차트 · 요약 30일 · 2026-11-01 ~ 2026-11-30 UTC");
+assert.equal(periodSummaryText("day", 7, null), "최근 7일 차트 · 요약 30일 · UTC 일 단위");
+
+const deltaDays = [
+  makeDay(26, { values: { intervention_free: { value: 0.5, n: 2 }, tokens_per_ticket: { value: 200, n: 2 } } }),
+  makeDay(27, { values: { intervention_free: { value: 0.75, n: 2 }, tokens_per_ticket: { value: 150, n: 2 } } }),
+  makeDay(28, { partial: true, values: { intervention_free: { value: 0.1, n: 1 }, tokens_per_ticket: { value: 900, n: 1 } } }),
+  makeDay(29, { unobserved: true, values: { intervention_free: { value: 0.1, n: 1 } } }),
+];
+const dayRate = periodDelta(deltaDays, production[0], "day");
+assert.equal(dayRate.text, "+25%p");
+assert.equal(dayRate.tone, "success");
+assert.equal(dayRate.title, "직전 완료 일 대비 (11. 27. → 11. 28.)");
+assert.equal(dayRate.ariaLabel, "직전 완료 일 대비 +25%p");
+const dayTokens = periodDelta(deltaDays, production[1], "day");
+assert.equal(dayTokens.text, "-25%");
+assert.equal(dayTokens.tone, "success");
+
+const waitDailyPoints = waitOverviewPoints(allWaitChart, [
+  makeDay(28, { values: { wait_share_dispatch_mean: { value: 10, n: 1 }, wait_share_review_start_mean: { value: 20, n: 1 },
+    wait_share_rework_mean: { value: 0, n: 1 }, wait_share_merge_mean: { value: 0, n: 1 }, wait_share_deploy_mean: { value: 0, n: 1 } } }),
+  makeDay(29, { partial: true }),
+], "day");
+assert.equal(waitDailyPoints[0].label, "2026-11-29 UTC");
+assert.equal(waitDailyPoints[1].label, "2026-11-30 UTC · 관측 중");
 console.log("weekly data checks ok");

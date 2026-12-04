@@ -15,6 +15,8 @@ from .metrics_usage import TOKEN_RETRY, _review_windows, review_saves, timestamp
 
 UTC = timezone.utc
 WEEKS = 12
+DAYS = 30
+GRANULARITIES = ("week", "day")
 DEFAULT_DAYS = 14
 MAX_DAYS = 90
 INTERVENTIONS = ("ws_set_blocked", "reply", "unblock", "review_override", "check_override", "manual_rework")
@@ -40,8 +42,12 @@ def create_marker(con, label):
     return {"id": key, "at": iso(at), "label": label, "kind": "manual"}
 
 
+def day_start(at):
+    return datetime.fromtimestamp(at, UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
 def week_start(at):
-    day = datetime.fromtimestamp(at, UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    day = day_start(at)
     return day - timedelta(days=day.weekday())
 
 
@@ -616,19 +622,27 @@ def _period(records, start, end, observed_until, ci=None):
             "values": values, "ci": ci, **counts, "tools": tools}
 
 
-def report(con, *, mark_id=None, days=DEFAULT_DAYS, at=None, rules=None):
+def report(con, *, mark_id=None, days=DEFAULT_DAYS, granularity="week", at=None, rules=None):
     if type(days) is not int or not 1 <= days <= MAX_DAYS:
         raise ValueError(f"비교 기간은 1~{MAX_DAYS}일로 입력해 주세요")
+    if granularity not in GRANULARITIES:
+        raise ValueError("집계 단위는 week 또는 day여야 해요")
     at = time.time() if at is None else at
-    monday = week_start(at)
-    start = monday - timedelta(weeks=WEEKS - 1)
     markers = [dict(row) for row in con.execute("SELECT * FROM metric_markers ORDER BY at DESC,id DESC")]
     marker = next((row for row in markers if row["id"] == mark_id), None)
     if mark_id is not None and marker is None:
         raise ValueError("시점을 찾을 수 없어요")
     records = _records(con, rules or {})
     ci = metrics_ci.records(con, rules or {})
-    weeks = [(start + timedelta(weeks=i)).timestamp() for i in range(WEEKS + 1)]
+    if granularity == "day":
+        today = day_start(at)
+        start = today - timedelta(days=DAYS - 1)
+        edges = [(start + timedelta(days=i)).timestamp() for i in range(DAYS + 1)]
+    else:
+        monday = week_start(at)
+        start = monday - timedelta(weeks=WEEKS - 1)
+        edges = [(start + timedelta(weeks=i)).timestamp() for i in range(WEEKS + 1)]
+    buckets = [_period(records, lo, hi, at, ci) for lo, hi in zip(edges, edges[1:])]
     comparison = None
     if marker:
         before, after = comparison_windows(marker["at"], days)
@@ -640,9 +654,10 @@ def report(con, *, mark_id=None, days=DEFAULT_DAYS, at=None, rules=None):
             after = (after[0], after[0] + elapsed)
         comparison = {"before": _period(records, *before, at, ci), "after": _period(records, *after, at, ci),
                       "complete": complete}
-    return {
-        "period": _period(records, weeks[0], at, at, ci),
-        "weeks": [_period(records, lo, hi, at, ci) for lo, hi in zip(weeks, weeks[1:])],
+    out = {
+        "granularity": granularity,
+        "period": _period(records, edges[0], at, at, ci),
+        "buckets": buckets,
         "markers": [row | {"at": iso(row["at"])} for row in markers],
         "comparison": comparison,
         # Runs still to be measured, including finished ones whose tokens wait for a decoder.
@@ -650,3 +665,6 @@ def report(con, *, mark_id=None, days=DEFAULT_DAYS, at=None, rules=None):
         + len(meta_get(con, TOKEN_RETRY) or []),
         "initialized": bool(meta_get(con, "metrics_history_discovered")),
     }
+    if granularity == "week":
+        out["weeks"] = buckets
+    return out
