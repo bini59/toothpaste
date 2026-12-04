@@ -16,7 +16,7 @@ export function Header({ breadcrumbs, onMenuClick, actions }: { breadcrumbs: Bre
           {breadcrumbs.map((b, i) => {
             const last = i === breadcrumbs.length - 1;
             return (
-              <li key={b.label} className="flex items-center gap-1.5">
+              <li key={`${i}:${b.label}`} className="flex items-center gap-1.5">
                 {i > 0 && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-text-muted" />}
                 {last || !b.href ? (
                   <span aria-current={last ? "page" : undefined} className={cn("truncate text-sm", last ? "font-semibold text-text-main" : "text-text-muted")}>{b.label}</span>

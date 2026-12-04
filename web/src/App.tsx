@@ -1,7 +1,13 @@
 import { forwardRef, lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { FolderGit2, type LucideIcon, type LucideProps, LayoutGrid, RefreshCw, Search, Star } from "lucide-react";
 import { Button, Header, Sidebar, cn, type BreadcrumbItem, type SidebarEntry, type SidebarItem } from "./ui";
-import { MONITORING, MONITORING_TABS, PALETTE_TABS, SECTIONS, TABS, parseProjectSub, projectHref, projectOfRepo, type Tab } from "./app/navigation";
+import { fetchRoutines } from "./api";
+import {
+  MONITORING, MONITORING_TABS, PALETTE_TABS, SECTIONS, TABS, parseAutomationSub, parseProjectSub,
+  projectHref, projectOfRepo, routineHref, type Tab,
+} from "./app/navigation";
+import { queryKeys, withTimeout } from "./app/query";
 import { useAgentUsage, useDashboardProjects, useDashboardState } from "./app/useDashboardData";
 import { useDashboardStream } from "./app/stream";
 import { useCommandPalette, useHashNavigation } from "./app/useNavigation";
@@ -9,6 +15,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { UsageCard } from "./components/UsageCard";
 import { ago, deployable, indexState, milestones } from "./lib";
 import type { DeployRequest, LanMe } from "./types";
+import { Automations } from "./views/Automations";
 import { Board } from "./views/Board";
 import { Help } from "./views/Help";
 import { Inbox } from "./views/Inbox";
@@ -60,9 +67,15 @@ export default function App({ me }: { me: LanMe }) {
   const { projects, projectsError, nAlerts, loadProjects } = useDashboardProjects();
   const { tab, sub } = useHashNavigation(projects, closeMobile);
   const proj = parseProjectSub(sub);
+  const auto = tab === "automations" ? parseAutomationSub(sub) : null;
   const blockedView = tab === "projects" && proj.section === "blocked";
   const { s, error, syncing, load, act, refresh } = useDashboardState(tab, blockedView);
   const { usage, loadUsage } = useAgentUsage();
+  const routinesQuery = useQuery({
+    queryKey: queryKeys.routines(),
+    queryFn: ({ signal }) => withTimeout((sig) => fetchRoutines(undefined, sig), signal),
+    enabled: tab === "automations" && (auto?.section === "detail" || auto?.section === "run"),
+  });
   const { open: palette, setOpen: setPalette, isMac } = useCommandPalette();
   const [starred, setStarred] = useState<string[]>(() => {
     try { return JSON.parse(localStorage.getItem("tp.projects.starred") || "[]"); } catch { return []; }
@@ -121,6 +134,7 @@ export default function App({ me }: { me: LanMe }) {
     leaf("milestones"),
     leaf("office"),
     { ...leaf("release"), label: nReady ? `배포 · ${nReady}` : "배포" },
+    leaf("automations"),
     { label: "프로젝트", items: projectItems },
     leaf("tickets"),
     // until the first project exists (afterwards 설정 and the ⌘K palette still open it)
@@ -136,6 +150,31 @@ export default function App({ me }: { me: LanMe }) {
   ];
   const subLabel = tab === "milestones" && s ? (milestones(s).find((m) => m.gid === sub)?.name ?? sub) : sub;
   const hasSub = (tab === "milestones" || tab === "jobs" || tab === "history") && !!sub;
+  const autoRoutineId = auto && (auto.section === "detail" || auto.section === "run") ? auto.routineId : "";
+  const autoRoutineName = autoRoutineId
+    ? (routinesQuery.data?.routines.find((r) => r.id === autoRoutineId)?.name ?? autoRoutineId)
+    : "";
+  const autoCrumbs: BreadcrumbItem[] = !auto || auto.section === "list"
+    ? [{ label: TABS.automations.label }]
+    : auto.section === "new"
+      ? [{ label: TABS.automations.label, href: "#automations" }, { label: "새 자동화 만들기" }]
+      : auto.section === "runs"
+        ? [{ label: TABS.automations.label, href: "#automations" }, { label: "실행 모니터링" }]
+        : auto.section === "system"
+          ? [
+            { label: TABS.automations.label, href: "#automations" },
+            auto.jobId
+              ? { label: "시스템 자동화", href: "#automations/system" }
+              : { label: "시스템 자동화" },
+            ...(auto.jobId ? [{ label: auto.jobId }] : []),
+          ]
+          : auto.section === "detail"
+            ? [{ label: TABS.automations.label, href: "#automations" }, { label: autoRoutineName }]
+            : [
+              { label: TABS.automations.label, href: "#automations" },
+              { label: autoRoutineName, href: routineHref(auto.routineId) },
+              { label: `실행 #${auto.rawRunId}` },
+            ];
   const crumbs: BreadcrumbItem[] = [
     { label: "toothpaste", href: "#board" },
     ...(group ? [{ label: group, href: group === MONITORING ? "#monitoring" : undefined }] : []),
@@ -143,7 +182,9 @@ export default function App({ me }: { me: LanMe }) {
       ? [{ label: TABS.projects.label, href: "#projects" },
          { label: projects?.find((p) => p.id === proj.id)?.name ?? proj.id, href: projectHref(proj.id) },
          { label: SECTIONS[proj.section] }]
-      : [hasSub ? { label: TABS[tab].label, href: `#${tab}` } : { label: TABS[tab].label }, ...(hasSub ? [{ label: subLabel }] : [])]),
+      : tab === "automations"
+        ? autoCrumbs
+        : [hasSub ? { label: TABS[tab].label, href: `#${tab}` } : { label: TABS[tab].label }, ...(hasSub ? [{ label: subLabel }] : [])]),
   ];
 
   return (
@@ -196,6 +237,8 @@ export default function App({ me }: { me: LanMe }) {
           tab === "metrics" && "flex min-h-0 flex-col")}>
           {tab === "monitoring" ? (
             <Monitoring title={MONITORING} items={MONITORING_TABS} />
+          ) : tab === "automations" ? (
+            <Automations sub={sub} projects={projects} />
           ) : tab === "metrics" ? (
             <Suspense fallback={<p role="status" className="text-sm text-text-muted">지표를 불러오는 중…</p>}>
               <Metrics sub={sub} />

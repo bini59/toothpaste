@@ -23,6 +23,20 @@ export const queryKeys = {
   projects: () => ["projects"] as const,
   inbox: () => ["inbox"] as const,
   automationsAll: () => ["automations"] as const,
+  routines: (params?: { enabled?: boolean; project_id?: string }) =>
+    params && (params.enabled !== undefined || params.project_id)
+      ? (["automations", "routines", { enabled: params.enabled ?? null, project_id: params.project_id || null }] as const)
+      : (["automations", "routines"] as const),
+  routineDetail: (id: string, limit?: number) =>
+    limit === undefined ? (["automations", "routine", id] as const) : (["automations", "routine", id, limit] as const),
+  routineRuns: (params?: { routine_id?: string; status?: string; limit?: number; offset?: number }) =>
+    ["automations", "runs", {
+      routine_id: params?.routine_id || null,
+      status: params?.status || null,
+      limit: params?.limit ?? null,
+      offset: params?.offset ?? null,
+    }] as const,
+  routineRunDetail: (id: number) => ["automations", "run", id] as const,
   monitoringAll: () => ["monitoring"] as const,
   monitoring: (path: string) => ["monitoring", path] as const,
   ticketHistoryAll: () => ["tickets", "history"] as const,
@@ -109,6 +123,11 @@ export function invalidateNotificationQueries(qc: QueryClient) {
     qc.invalidateQueries({ queryKey: queryKeys.projects() }),
     qc.invalidateQueries({ queryKey: queryKeys.inbox() }),
   ]);
+}
+
+/** Invalidate all user-defined automation (routine) queries. */
+export function invalidateRoutineQueries(qc: QueryClient) {
+  return qc.invalidateQueries({ queryKey: queryKeys.automationsAll() });
 }
 
 export const STREAM_TOPICS = ["state", "projects", "monitoring", "chat", "automations"] as const;

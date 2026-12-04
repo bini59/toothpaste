@@ -11,6 +11,7 @@ test("query key factory and invalidation helpers keep caches consistent", async 
       invalidateConfigQueries,
       invalidateDashboardQueries,
       invalidateNotificationQueries,
+      invalidateRoutineQueries,
       invalidateStreamTopics,
       queryKeys,
     } = await vite.ssrLoadModule("/src/app/query.ts");
@@ -26,6 +27,10 @@ test("query key factory and invalidation helpers keep caches consistent", async 
       qc.setQueryData(queryKeys.projects(), { projects: [], notifications_unread: 0 });
       qc.setQueryData(queryKeys.inbox(), { items: [], notifications: [] });
       qc.setQueryData(queryKeys.automationsAll(), { routines: [] });
+      qc.setQueryData(queryKeys.routines(), { routines: [], stats: { total: 0, enabled: 0, running: 0, recent_24h_completed: 0, recent_24h_failed: 0 } });
+      qc.setQueryData(queryKeys.routineDetail("r_1"), { routine: { id: "r_1" }, runs: [] });
+      qc.setQueryData(queryKeys.routineRuns({ routine_id: "r_1", status: "running" }), { runs: [], total: 0 });
+      qc.setQueryData(queryKeys.routineRunDetail(42), { run: { id: 42 }, routine: { id: "r_1" }, log_tail: {} });
       qc.setQueryData(queryKeys.config(), { config: {} });
       qc.setQueryData(queryKeys.configHistory(), { rows: [] });
       qc.setQueryData(queryKeys.configHistory(["project:demo", "project:123"], 500), { rows: [] });
@@ -108,9 +113,21 @@ test("query key factory and invalidation helpers keep caches consistent", async 
     seedAll(qc5);
     await invalidateStreamTopics(qc5, ["automations"]);
     assert.equal(isInvalid(qc5, queryKeys.automationsAll()), true);
+    assert.equal(isInvalid(qc5, queryKeys.routines()), true);
+    assert.equal(isInvalid(qc5, queryKeys.routineDetail("r_1")), true);
+    assert.equal(isInvalid(qc5, queryKeys.routineRuns({ routine_id: "r_1", status: "running" })), true);
+    assert.equal(isInvalid(qc5, queryKeys.routineRunDetail(42)), true);
     assert.equal(isInvalid(qc5, queryKeys.state()), false);
     assert.equal(isInvalid(qc5, queryKeys.projects()), false);
     assert.equal(isInvalid(qc5, queryKeys.monitoring("/api/events")), false);
+
+    seedAll(qc5);
+    await invalidateRoutineQueries(qc5);
+    assert.equal(isInvalid(qc5, queryKeys.routines()), true);
+    assert.equal(isInvalid(qc5, queryKeys.routineDetail("r_1")), true);
+    assert.equal(isInvalid(qc5, queryKeys.routineRuns({ routine_id: "r_1", status: "running" })), true);
+    assert.equal(isInvalid(qc5, queryKeys.routineRunDetail(42)), true);
+    assert.equal(isInvalid(qc5, queryKeys.state()), false);
 
     // 6. SSE stream controller switches polling to safety-net when open and backs off on error.
     assert.equal(streamPollingInterval(true, 15_000), STREAM_SAFETY_NET_MS);
