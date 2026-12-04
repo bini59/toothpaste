@@ -17,7 +17,10 @@ globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
 const vite = await createServer({ appType: "custom", server: { middlewareMode: true, ws: false, watch: null } });
 const clients = [];
 try {
-  const { parseHash, parseProjectSub, projectHref, routeReplacement, PALETTE_TABS } = await vite.ssrLoadModule("/src/app/navigation.ts");
+  const {
+    parseHash, parseProjectSub, parseAutomationSub, projectHref, routineHref, routineRunHref,
+    routeReplacement, PALETTE_TABS,
+  } = await vite.ssrLoadModule("/src/app/navigation.ts");
   const { createQueryClient } = await vite.ssrLoadModule("/src/app/query.ts");
   const { default: App } = await vite.ssrLoadModule("/src/App.tsx");
   const withClient = (node) => {
@@ -59,6 +62,23 @@ try {
     assert.deepEqual({ tab, sub, view }, { tab: "metrics", sub: "chat-compactions", view: compaction.key });
   }
 
+  assert.deepEqual(parseAutomationSub(parseHash("#automations").sub), { section: "list" });
+  assert.deepEqual(parseAutomationSub(parseHash("#automations/new").sub), { section: "new" });
+  assert.deepEqual(parseAutomationSub(parseHash("#automations/runs").sub), { section: "runs" });
+  assert.deepEqual(parseAutomationSub(parseHash("#automations/system").sub), { section: "system", jobId: "" });
+  assert.deepEqual(parseAutomationSub(parseHash("#automations/system/launchd%2Ffoo").sub), { section: "system", jobId: "launchd/foo" });
+  assert.deepEqual(parseAutomationSub(parseHash(routineHref("r_123")).sub), { section: "detail", routineId: "r_123" });
+  assert.deepEqual(parseAutomationSub(parseHash(routineRunHref("r_123", 42)).sub), {
+    section: "run", routineId: "r_123", runId: 42, rawRunId: "42",
+  });
+  assert.deepEqual(parseAutomationSub(parseHash("#automations/r_123/runs/bad").sub), {
+    section: "run", routineId: "r_123", runId: null, rawRunId: "bad",
+  });
+  const paletteRuns = PALETTE_TABS.find(({ key }) => key === "automations/runs");
+  const paletteNew = PALETTE_TABS.find(({ key }) => key === "automations/new");
+  assert.equal(paletteRuns?.group, "자동화");
+  assert.equal(paletteNew?.group, "자동화");
+
   const render = (hash, collapsed) => {
     location.hash = hash;
     localStorage.getItem = (key) => key === "tp.collapsed" && collapsed ? "1" : null;
@@ -72,7 +92,7 @@ try {
     const [expanded, rail, pinned] = [...sidebar.matchAll(/<nav\b.*?<\/nav>/gs)].map(([nav]) => nav);
     for (const nav of [expanded, rail]) {
       const links = hrefs(nav);
-      assert.deepEqual(links.slice(0, 6), ["inbox", "board", "milestones", "office", "release", "projects"]);
+      assert.deepEqual(links.slice(0, 7), ["inbox", "board", "milestones", "office", "release", "automations", "projects"]);
       assert(links.every((href) => !["monitoring", ...routes, ...compactionRoutes].includes(href)));
     }
     assert.deepEqual(hrefs(pinned), ["monitoring", "settings", "help"]);
@@ -83,6 +103,15 @@ try {
     assert.match(html, /<a\b[^>]+href="#monitoring"[^>]+aria-current="location"/);
     assert.match(html, /<header\b[^]*?href="#monitoring"[^>]*>모니터링<\/a>/);
   }
+  for (const route of ["automations", "automations/new", "automations/runs", "automations/system", "automations/r_123", "automations/r_123/runs/42"]) {
+    const html = render(`#${route}`, false);
+    assert.match(html, /<a\b[^>]+href="#automations"[^>]+aria-current="page"/);
+    assert.match(html, /<header\b[^]*?>자동화</);
+  }
+  const autoRunHtml = render("#automations/r_123/runs/42", false);
+  assert.match(autoRunHtml, /<header\b[^]*?href="#automations"[^>]*>자동화<\/a>/);
+  assert.match(autoRunHtml, /<header\b[^]*?href="#automations\/r_123"[^>]*>r_123<\/a>/);
+  assert.match(autoRunHtml, /<header\b[^]*?>실행 #42</);
   for (const route of compactionRoutes) {
     location.hash = `#${route}`;
     const { prelude } = await prerender(withClient(createElement(App, { me: {} })));
