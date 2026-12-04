@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import {
-  charts, chartsFor, comparisonRowsFor, defaultWeekRange, display, overviewCards, overviewChartsFor, overviewSeriesFor, partialSplit,
-  production, sample, selectSpreadStat, seriesFor, sliceWeeks, spreadLine, spreadSummary, tokenSplit, views, waitMetrics, weekDelta,
+  charts, chartsFor, comparisonRowsFor, defaultWeekRange, display, markerLabel, overviewCards, overviewChartsFor, overviewSeriesFor,
+  partialSplit, production, sample, selectSpreadStat, seriesFor, sliceWeeks, spreadLine, spreadSummary, tokenSplit, views,
+  waitMetrics, waitOverviewChartFor, waitOverviewPoints, waitShareSegments, weekDelta,
 } from "./weeklyData.ts";
 
 assert.deepEqual(views.map((v) => [v.key, v.label]), [
@@ -321,4 +322,73 @@ assert.equal(spreadSummary(waitSpreadPeriod, "wait_total", "claude", "seconds"),
 assert.equal(rows.find((r) => r.key === "ci_queue_per_ticket").short, "티켓당 CI 대기열");
 assert.equal(rows.find((r) => r.key === "cd_queue_per_release").scope, "전체만");
 assert.equal(charts.length, 31);
+
+// Overview non-prompt system wait Stacked Area (all / per-tool) and compare line chart.
+const allWaitChart = waitOverviewChartFor("all");
+assert.equal(allWaitChart.stackedArea, true);
+assert.deepEqual(allWaitChart.series.map((s) => s.key), waitShareSegments.map((seg) => seg.key));
+const codexWaitChart = waitOverviewChartFor("codex");
+assert.equal(codexWaitChart.stackedArea, true);
+assert.deepEqual(codexWaitChart.series.map((s) => s.key), waitShareSegments.map((seg) => `${seg.key}_codex`));
+const compareWaitChart = waitOverviewChartFor("compare");
+assert.equal(compareWaitChart.stackedArea, undefined);
+assert.deepEqual(compareWaitChart.series.map((s) => [s.key, s.label]), [
+  ["wait_total_mean_codex", "Codex"],
+  ["wait_total_mean_claude", "Claude"],
+  ["wait_total_mean_agy", "Antigravity"],
+]);
+
+const waitWeeks = [
+  makeWeek(9, { values: {
+    wait_share_dispatch_mean: { value: 30, n: 4 },
+    wait_share_review_start_mean: { value: 60, n: 4 },
+    wait_share_rework_mean: { value: 0, n: 4 },
+    wait_share_merge_mean: { value: 90, n: 4 },
+    wait_share_deploy_mean: { value: 120, n: 4 },
+    wait_share_dispatch_mean_codex: { value: 10, n: 2 },
+    wait_share_review_start_mean_codex: { value: 20, n: 2 },
+    wait_share_rework_mean_codex: { value: 0, n: 2 },
+    wait_share_merge_mean_codex: { value: 10, n: 2 },
+    wait_share_deploy_mean_codex: { value: 10, n: 2 },
+    wait_total_mean_codex: { value: 50, n: 2 },
+    wait_total_mean_claude: { value: 100, n: 1 },
+    wait_total_mean_agy: { value: null, n: 0 },
+  } }),
+  makeWeek(10, { values: {
+    wait_share_dispatch_mean: { value: 0, n: 1 },
+    wait_share_review_start_mean: { value: 0, n: 1 },
+    wait_share_rework_mean: { value: 0, n: 1 },
+    wait_share_merge_mean: { value: 0, n: 1 },
+    wait_share_deploy_mean: { value: 0, n: 1 },
+  } }),
+  makeWeek(11, { partial: true, values: {} }),
+];
+const allWaitPoints = waitOverviewPoints(allWaitChart, waitWeeks);
+assert.deepEqual(allWaitPoints[0].values, [30, 60, 0, 90, 120]);
+assert.deepEqual(allWaitPoints[0].total, { label: "합계", value: "5분" });
+assert.deepEqual(allWaitPoints[0].notes, ["10%", "20%", "0%", "30%", "40%"]);
+assert.equal(allWaitPoints[0].footnote, "티켓 4개");
+assert.deepEqual(allWaitPoints[1].total, { label: "합계", value: "0초" });
+assert.deepEqual(allWaitPoints[1].notes, ["", "", "", "", ""]);
+assert.equal(allWaitPoints[1].footnote, "티켓 1개");
+assert.deepEqual(allWaitPoints[2].values, [null, null, null, null, null]);
+assert.deepEqual(allWaitPoints[2].total, { label: "합계", value: "—" });
+assert.deepEqual(allWaitPoints[2].notes, ["", "", "", "", ""]);
+assert.match(allWaitPoints[2].label, /관측 중$/);
+
+const codexWaitPoints = waitOverviewPoints(codexWaitChart, waitWeeks.slice(0, 1));
+assert.deepEqual(codexWaitPoints[0].values, [10, 20, 0, 10, 10]);
+assert.deepEqual(codexWaitPoints[0].total, { label: "합계", value: "50초" });
+assert.deepEqual(codexWaitPoints[0].notes, ["20%", "40%", "0%", "20%", "20%"]);
+assert.equal(codexWaitPoints[0].footnote, "티켓 2개");
+
+const compareWaitPoints = waitOverviewPoints(compareWaitChart, waitWeeks.slice(0, 1));
+assert.deepEqual(compareWaitPoints[0].values, [50, 100, null]);
+assert.deepEqual(compareWaitPoints[0].notes, ["티켓 2개", "티켓 1개", "티켓 0개"]);
+assert.equal(compareWaitPoints[0].total, undefined);
+
+assert.equal(
+  markerLabel({ id: 1, at: "2026-11-16T01:02:00Z", label: "wake-trigger", kind: "manual" }),
+  "수동 · wake-trigger · 2026년 11월 16일 오전 01:02 UTC",
+);
 console.log("weekly data checks ok");

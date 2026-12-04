@@ -8,6 +8,8 @@ import {
 
 export type ChartPoint = {
   at: number; tick: string; label: string; values: (number | null)[]; notes?: string[];
+  /** Optional summary total shown at the top of the tooltip (e.g. stacked area total). */
+  total?: { label: string; value: string };
   /** One line below the legend for what all series share (the sample of stacked parts). */
   footnote?: string;
 };
@@ -16,7 +18,8 @@ type MarkerLine = { id: number; at: number; label: string; date: string; details
 type MarkerPin = { marker: MarkerLine; x: number; top: number; bottom: number };
 type HoverState = { idx: number; anchorX: number; containerWidth: number; pinned?: boolean };
 
-const colors = ["primary", "secondary", "success-700", "warning-700"];
+const colors = ["primary", "secondary", "success-700", "warning-700", "info-600"];
+const paletteColor = (i: number) => colors[i % colors.length];
 const integerIncrements = Array.from({ length: 12 }, (_, power) => [1, 2, 5].map((n) => n * 10 ** power)).flat();
 const tooltipMaxWidth = 224;
 const markerTooltipMaxWidth = 240;
@@ -30,12 +33,12 @@ function loadPlot() {
 }
 
 export function MetricChart({
-  title, headerAction, points, series, start, end, axis, percent, integerTicks, bars, stacked, markers,
+  title, headerAction, points, series, start, end, axis, percent, integerTicks, bars, stacked, stackedArea, markers,
   selectedMarker, onMarkerSelect, periodLabel = "차트 집계 구간", syncKey, embedded = false,
 }: {
   title: string; headerAction?: ReactNode; points: ChartPoint[]; series: ChartSeries[]; start: number; end: number;
   axis: (value: number) => string; percent?: boolean; integerTicks?: boolean; bars?: boolean; stacked?: boolean;
-  periodLabel?: string; syncKey?: string; embedded?: boolean;
+  stackedArea?: boolean; periodLabel?: string; syncKey?: string; embedded?: boolean;
   markers?: MarkerLine[]; selectedMarker?: number | null; onMarkerSelect?: (id: number) => void;
 }) {
   const plotArea = useRef<HTMLDivElement>(null);
@@ -67,11 +70,13 @@ export function MetricChart({
     const font = `11px ${style.fontFamily}`;
     const order = series.map((_, i) => i);
     if (stacked) order.reverse();
-    const isLine = !(bars || stacked);
-    const isSingleLine = isLine && series.length === 1;
+    const isBar = !!(bars || stacked);
+    const isLine = !isBar;
+    const isSingleLine = isLine && !stackedArea && series.length === 1;
+    const isStacked = !!(stacked || stackedArea);
     const data: uPlot.AlignedData = [
       points.map((p) => p.at),
-      ...order.map((i) => points.map((p) => stacked ? stackedValues(p.values, i) : p.values[i])),
+      ...order.map((i) => points.map((p) => isStacked ? stackedValues(p.values, i) : p.values[i])),
     ];
     const ticks = new Map(points.map((p) => [p.at, p.tick]));
     let disposed = false;
@@ -129,7 +134,7 @@ export function MetricChart({
           points: {
             show: isLine,
             size: 7,
-            fill: (_u, seriesIdx) => color(colors[order[seriesIdx - 1]]),
+            fill: (_u, seriesIdx) => color(paletteColor(order[seriesIdx - 1])),
             stroke: () => color("surface"),
             width: 2,
           },
@@ -163,17 +168,23 @@ export function MetricChart({
             values: (_u, values) => values.map(axis),
           },
         ],
+        ...(stackedArea && series.length > 1 ? {
+          bands: series.slice(1).map((_, idx) => ({
+            series: [idx + 2, idx + 1] as [number, number],
+            fill: withAlpha(color(paletteColor(idx + 1)), 0.28),
+          })),
+        } : {}),
         series: [{}, ...order.map((i): uPlot.Series => ({
           label: series[i].label,
-          stroke: color(colors[i]),
-          width: isSingleLine ? 2.25 : 2,
+          stroke: color(paletteColor(i)),
+          width: isSingleLine ? 2.25 : stackedArea ? 1.5 : 2,
           spanGaps: false,
           points: isLine
             ? {
               show: true,
-              size: isSingleLine ? 5 : 4,
+              size: isSingleLine ? 5 : stackedArea ? 3.5 : 4,
               fill: color("surface"),
-              stroke: color(colors[i]),
+              stroke: color(paletteColor(i)),
               width: isSingleLine ? 2 : 1.5,
             }
             : { show: false },
@@ -182,12 +193,13 @@ export function MetricChart({
               const { ctx, bbox } = u;
               if (!bbox.height) return "transparent";
               const grad = ctx.createLinearGradient(0, bbox.top, 0, bbox.top + bbox.height);
-              grad.addColorStop(0, withAlpha(color(colors[i]), 0.16));
-              grad.addColorStop(1, withAlpha(color(colors[i]), 0));
+              grad.addColorStop(0, withAlpha(color(paletteColor(i)), 0.16));
+              grad.addColorStop(1, withAlpha(color(paletteColor(i)), 0));
               return grad;
             },
           } : {}),
-          ...(bars || stacked ? { fill: color(colors[i]), paths: Plot.paths.bars!({ size: [0.68, 36] }) } : {}),
+          ...(stackedArea && i === 0 ? { fill: withAlpha(color(paletteColor(0)), 0.28) } : {}),
+          ...(isBar ? { fill: color(paletteColor(i)), paths: Plot.paths.bars!({ size: [0.68, 36] }) } : {}),
         }))],
         hooks: {
           setSize: [(u) => {
@@ -295,7 +307,7 @@ export function MetricChart({
     };
   }, [
     axis, bars, end, integerTicks, markers, onMarkerSelect, percent, plotFailed, points,
-    selectedMarker, series, showPlot, stacked, start, syncKey, theme,
+    selectedMarker, series, showPlot, stacked, stackedArea, start, syncKey, theme,
   ]);
 
   function selectIndexByKeyboard(idx: number) {
@@ -345,6 +357,7 @@ export function MetricChart({
   const plotContainerWidth = container.current?.clientWidth ?? 320;
   const activeMarkerPin = hoveredMarker?.pin;
   const showDataTooltip = !plotFailed && !!activePoint && !activeMarkerPin && !!hoverState;
+  const activeTooltipMaxWidth = stackedArea ? 256 : tooltipMaxWidth;
 
   const content = (
     <>
@@ -358,7 +371,7 @@ export function MetricChart({
                   {series.map((s, i) => (
                     <li key={s.label} className="flex items-center gap-1.5">
                       <span aria-hidden="true" className="inline-block size-2 shrink-0 rounded-full"
-                        style={{ backgroundColor: `var(--color-${colors[i]})` }} />
+                        style={{ backgroundColor: `var(--color-${paletteColor(i)})` }} />
                       <span>{s.label}</span>
                     </li>
                   ))}
@@ -380,7 +393,10 @@ export function MetricChart({
         onFocus={handleFocus}
         onBlur={handleBlur}
         onKeyDown={handleKeyDown}
-        className="metric-chart-plot relative min-h-[200px] flex-1 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-primary-200"
+        className={cn(
+          "metric-chart-plot relative flex-1 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-primary-200",
+          stackedArea ? "min-h-[220px]" : "min-h-[200px]",
+        )}
       >
         <div ref={container} aria-hidden="true" className="absolute inset-0 overflow-hidden" />
 
@@ -449,24 +465,38 @@ export function MetricChart({
         {showDataTooltip && (
           <div
             role="tooltip"
-            className="pointer-events-none absolute top-2 z-30 w-max max-w-56 rounded-lg border border-border bg-surface px-3 py-2 text-xs shadow-md"
+            className={cn(
+              "pointer-events-none absolute top-2 z-30 w-max rounded-lg border border-border bg-surface px-3 py-2 text-xs shadow-md",
+              stackedArea ? "max-w-64" : "max-w-56",
+            )}
             style={{
-              left: clampTooltipLeft(hoverState.anchorX, hoverState.containerWidth, tooltipMaxWidth),
+              left: clampTooltipLeft(hoverState.anchorX, hoverState.containerWidth, activeTooltipMaxWidth),
             }}
           >
             <p className="font-semibold text-text-main">{activePoint.label}</p>
+            {activePoint.total && (
+              <div className="mt-1 flex items-center justify-between gap-3 border-b border-border pb-1">
+                <span className="text-text-muted">{activePoint.total.label}</span>
+                <strong className="tabular-nums text-text-main">{activePoint.total.value}</strong>
+              </div>
+            )}
             <ul className="mt-1.5 space-y-1.5">
               {series.map((s, i) => (
                 <li key={s.label} className="min-w-0">
                   <div className={cn("flex items-center", series.length > 1 ? "justify-between gap-3" : "gap-1.5")}>
                     <span className="flex min-w-0 items-center gap-1.5 text-text-muted">
                       <span aria-hidden="true" className="inline-block size-2 shrink-0 rounded-full"
-                        style={{ backgroundColor: `var(--color-${colors[i]})` }} />
+                        style={{ backgroundColor: `var(--color-${paletteColor(i)})` }} />
                       {series.length > 1 && <span className="truncate">{s.label}</span>}
                     </span>
-                    <strong className="shrink-0 tabular-nums text-text-main">{s.format(activePoint.values[i])}</strong>
+                    <span className="flex shrink-0 items-baseline gap-1.5 tabular-nums">
+                      <strong className="text-text-main">{s.format(activePoint.values[i])}</strong>
+                      {stackedArea && activePoint.notes?.[i] && (
+                        <span className="text-text-muted">{activePoint.notes[i]}</span>
+                      )}
+                    </span>
                   </div>
-                  {activePoint.notes?.[i] && (
+                  {!stackedArea && activePoint.notes?.[i] && (
                     <p className="mt-0.5 pl-3.5 text-text-muted [overflow-wrap:anywhere]">{activePoint.notes[i]}</p>
                   )}
                 </li>
@@ -487,7 +517,8 @@ export function MetricChart({
 
       {activePoint && (
         <p aria-live="polite" className="sr-only">
-          {activePoint.label}: {series.map((s, i) => (
+          {activePoint.label}: {activePoint.total ? `${activePoint.total.label} ${activePoint.total.value} · ` : ""}
+          {series.map((s, i) => (
             `${s.label} ${s.format(activePoint.values[i])}${activePoint.notes?.[i] ? ` (${activePoint.notes[i]})` : ""}`
           )).join(", ")}
           {activePoint.footnote ? ` · ${activePoint.footnote}` : ""}
@@ -496,12 +527,14 @@ export function MetricChart({
 
       {plotFailed && latestPoint && (
         <div className="shrink-0 border-t border-border pt-2 text-xs text-text-muted">
-          <p className="font-medium text-text-main">{latestPoint.label}</p>
+          <p className="font-medium text-text-main">
+            {latestPoint.label}{latestPoint.total ? ` · ${latestPoint.total.label} ${latestPoint.total.value}` : ""}
+          </p>
           <ul className="mt-1 flex flex-wrap gap-x-4 gap-y-1">
             {series.map((s, i) => (
               <li key={s.label} className="flex items-baseline gap-1.5">
                 <span aria-hidden="true" className="inline-block size-2 shrink-0 rounded-full"
-                  style={{ backgroundColor: `var(--color-${colors[i]})` }} />
+                  style={{ backgroundColor: `var(--color-${paletteColor(i)})` }} />
                 {series.length > 1 && <span>{s.label}</span>}
                 <strong className="tabular-nums text-text-main">{s.format(latestPoint.values[i])}</strong>
                 {latestPoint.notes?.[i] && <span>· {latestPoint.notes[i]}</span>}

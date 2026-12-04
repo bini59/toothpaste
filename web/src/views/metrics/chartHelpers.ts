@@ -1,7 +1,19 @@
-// Stacked bars draw the running totals, the topmost first, so each lower bar covers the one above it.
+// Stacked bars and stacked areas draw the running totals.
 export function stackedValues(values: (number | null)[], upTo: number): number | null {
   const part = values.slice(0, upTo + 1);
   return part.every((v) => v === null) ? null : part.reduce<number>((sum, v) => sum + (v ?? 0), 0);
+}
+
+/** Sum of non-null series values at one point, or null when every value is null. */
+export function stackedTotal(values: (number | null)[]): number | null {
+  return stackedValues(values, values.length - 1);
+}
+
+/** Share (0..1) of each value in the stacked total, or null when total is null/0 or the value is null. */
+export function stackedShares(values: (number | null)[]): (number | null)[] {
+  const total = stackedTotal(values);
+  if (total === null || total <= 0) return values.map(() => null);
+  return values.map((v) => (v === null ? null : v / total));
 }
 
 /** Converts a 6-digit CSS token hex value to an rgba() string for translucent canvas gradients. */
