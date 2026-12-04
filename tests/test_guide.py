@@ -2,6 +2,7 @@
 Run: python3 -m unittest discover tests"""
 import http.client
 import json
+import os
 import subprocess
 import tempfile
 import threading
@@ -16,7 +17,7 @@ from ticket_pilot import server as S
 ROOT = Path(__file__).resolve().parent.parent
 TP = str(ROOT / "bin" / "tp")
 LINE = f"`{TP} guide`로 주제를 보고 `{TP} guide <주제>`로 읽으세요."
-TOPICS = ["start", "metrics", "ticket", "milestone", "review", "blocked", "deploy", "agent", "update", "lan", "theme"]
+TOPICS = ["start", "metrics", "ticket", "milestone", "review", "blocked", "deploy", "automations", "agent", "update", "lan", "theme"]
 
 
 def tp(*args):
@@ -38,6 +39,14 @@ class GuideCliTest(unittest.TestCase):
         self.assertTrue(p.stdout.startswith("## milestone · 마일스톤\n"))
         self.assertIn("tp-milestone", p.stdout)
         self.assertNotIn("## ", p.stdout[3:])  # only that section
+
+    def test_automations_topic(self):
+        p = tp("automations")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(p.stdout.startswith("## automations · 자동화 (루틴)\n"))
+        for needle in ("실행 모니터링", "interval", "daily", "weekly", "cron", "[NO_ALERT]"):
+            self.assertIn(needle, p.stdout)
+        self.assertNotIn("## ", p.stdout[3:])
 
     def test_unknown_topic(self):
         p = tp("nope")
@@ -82,11 +91,12 @@ class GuideApiTest(unittest.TestCase):
         threading.Thread(target=srv.serve_forever, args=(0.005,), daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
-        c = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
-        c.request("GET", "/api/guide")
-        r = c.getresponse()
-        self.assertEqual(r.status, 200)
-        self.assertEqual(json.loads(r.read())["text"], (ROOT / "docs" / "guide.md").read_text(encoding="utf-8"))
+        with mock.patch.dict(os.environ, TP_MODE="host"):
+            c = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+            c.request("GET", "/api/guide")
+            r = c.getresponse()
+            self.assertEqual(r.status, 200)
+            self.assertEqual(json.loads(r.read())["text"], (ROOT / "docs" / "guide.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
