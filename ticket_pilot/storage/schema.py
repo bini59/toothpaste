@@ -250,3 +250,72 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 CREATE INDEX IF NOT EXISTS chat_messages_conv ON chat_messages(conversation_id, id);
 """
+
+ROUTINE_TABLES = """
+CREATE TABLE IF NOT EXISTS routines (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  schedule_kind TEXT NOT NULL,
+  schedule_spec TEXT NOT NULL,
+  timezone TEXT NOT NULL DEFAULT 'Asia/Seoul',
+  prompt TEXT NOT NULL,
+  project_id TEXT,
+  repo TEXT,
+  agent_json TEXT,
+  timeout_min INTEGER NOT NULL DEFAULT 30,
+  notify_mode TEXT NOT NULL DEFAULT 'always',
+  builder_chat_id TEXT,
+  last_run_at TEXT,
+  next_run_at TEXT,
+  last_status TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS routine_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  routine_id TEXT NOT NULL,
+  trigger TEXT NOT NULL,
+  status TEXT NOT NULL,
+  handle TEXT,
+  log_path TEXT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  duration_s REAL,
+  exit_code INTEGER,
+  summary TEXT,
+  output TEXT,
+  error TEXT,
+  notify_skipped INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER,
+  cache_read_input_tokens INTEGER,
+  cache_creation_input_tokens INTEGER,
+  output_tokens INTEGER
+);
+CREATE INDEX IF NOT EXISTS routine_runs_routine ON routine_runs(routine_id, id DESC);
+CREATE INDEX IF NOT EXISTS routine_runs_status ON routine_runs(status);
+CREATE TABLE IF NOT EXISTS routine_builder_chats (
+  id TEXT PRIMARY KEY,
+  routine_id TEXT,
+  title TEXT NOT NULL DEFAULT '',
+  session TEXT,
+  tool TEXT,
+  draft_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS routine_builder_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  text TEXT,
+  ts TEXT NOT NULL,
+  handle TEXT,
+  failed INTEGER NOT NULL DEFAULT 0,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS routine_builder_messages_chat ON routine_builder_messages(chat_id, id);
+"""
+
+SCHEMA = SCHEMA + ROUTINE_TABLES

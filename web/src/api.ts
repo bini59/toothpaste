@@ -1,4 +1,9 @@
-import type { AgentAccounts, AgentModelsState, AutomationsResponse, ConfigChange, ConfigState, DevCheck, DevConflict, DevServer, HistoryRow, RepoInfo, State, SystemJobLog, SystemJobsResponse } from "./types";
+import type {
+  AgentAccounts, AgentModelsState, AutomationsResponse, ConfigChange, ConfigState, DevCheck, DevConflict, DevServer,
+  HistoryRow, RepoInfo, Routine, RoutineBuilderChat, RoutineBuilderMessagesResponse, RoutineCreatePayload,
+  RoutineDetailResponse, RoutineDraft, RoutineRun, RoutineRunDetailResponse, RoutineRunStatus, RoutineRunsResponse,
+  RoutinesResponse, RoutineUpdatePayload, State, SystemJobLog, SystemJobsResponse,
+} from "./types";
 
 export async function fetchState(signal?: AbortSignal): Promise<State> {
   const r = await fetch("/api/state", { signal });
@@ -93,4 +98,85 @@ export async function postJson<T>(path: string, body: unknown): Promise<T> {
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || "실패");
   return j as T;
+}
+
+// ---------------------------------------------------------------- 사용자 정의 자동화(루틴) (/api/routines*)
+export function fetchRoutines(params?: { enabled?: boolean; project_id?: string }, signal?: AbortSignal): Promise<RoutinesResponse> {
+  const q = new URLSearchParams();
+  if (params?.enabled !== undefined) q.set("enabled", String(params.enabled));
+  if (params?.project_id) q.set("project_id", params.project_id);
+  const qs = q.toString();
+  return getJson<RoutinesResponse>(`/api/routines${qs ? `?${qs}` : ""}`, signal);
+}
+
+export function fetchRoutineDetail(id: string, limit = 20, signal?: AbortSignal): Promise<RoutineDetailResponse> {
+  const q = new URLSearchParams({ id, limit: String(limit) });
+  return getJson<RoutineDetailResponse>(`/api/routines/detail?${q.toString()}`, signal);
+}
+
+export function fetchRoutineRuns(
+  params?: { routine_id?: string; status?: RoutineRunStatus | ""; limit?: number; offset?: number },
+  signal?: AbortSignal,
+): Promise<RoutineRunsResponse> {
+  const q = new URLSearchParams();
+  if (params?.routine_id) q.set("routine_id", params.routine_id);
+  if (params?.status) q.set("status", params.status);
+  if (params?.limit !== undefined) q.set("limit", String(params.limit));
+  if (params?.offset !== undefined) q.set("offset", String(params.offset));
+  const qs = q.toString();
+  return getJson<RoutineRunsResponse>(`/api/routines/runs${qs ? `?${qs}` : ""}`, signal);
+}
+
+export function fetchRoutineRunDetail(id: number, tailBytes?: number, signal?: AbortSignal): Promise<RoutineRunDetailResponse> {
+  const q = new URLSearchParams({ id: String(id) });
+  if (tailBytes !== undefined) q.set("tail_bytes", String(tailBytes));
+  return getJson<RoutineRunDetailResponse>(`/api/routines/run-detail?${q.toString()}`, signal);
+}
+
+export function createRoutine(body: RoutineCreatePayload): Promise<{ ok: true; routine: Routine; run?: RoutineRun }> {
+  return postJson("/api/routines", body);
+}
+
+export function updateRoutine(body: RoutineUpdatePayload): Promise<{ ok: true; routine: Routine }> {
+  return postJson("/api/routines/update", body);
+}
+
+export function toggleRoutine(id: string, enabled?: boolean): Promise<{ ok: true; routine: Routine }> {
+  return postJson("/api/routines/toggle", enabled === undefined ? { id } : { id, enabled });
+}
+
+export function deleteRoutine(id: string): Promise<{ ok: true; id: string }> {
+  return postJson("/api/routines/delete", { id });
+}
+
+export function runRoutineNow(id: string): Promise<{ ok: true; run: RoutineRun; routine: Routine }> {
+  return postJson("/api/routines/run", { id });
+}
+
+export function stopRoutineRun(id: number): Promise<{ ok: true; run: RoutineRun }> {
+  return postJson("/api/routines/run-stop", { id });
+}
+
+export function createRoutineBuilder(routineId?: string | null): Promise<{ ok: true; id: string; chat: RoutineBuilderChat; draft: RoutineDraft | null }> {
+  return postJson("/api/routines/builder/create", routineId ? { routine_id: routineId } : {});
+}
+
+export function fetchRoutineBuilderMessages(id: string, signal?: AbortSignal): Promise<RoutineBuilderMessagesResponse> {
+  return getJson<RoutineBuilderMessagesResponse>(`/api/routines/builder/messages?id=${encodeURIComponent(id)}`, signal);
+}
+
+export function sendRoutineBuilderMessage(id: string, text: string): Promise<{ ok: true; turn: number; chat_id: string }> {
+  return postJson("/api/routines/builder/send", { id, text });
+}
+
+export function stopRoutineBuilder(id: string): Promise<{ ok: true; chat: RoutineBuilderChat }> {
+  return postJson("/api/routines/builder/stop", { id });
+}
+
+export function applyRoutineBuilder(
+  id: string,
+  overrides?: Partial<RoutineDraft>,
+  runNow = false,
+): Promise<{ ok: true; routine: Routine; run: RoutineRun | null }> {
+  return postJson("/api/routines/builder/apply", { id, ...(overrides ? { overrides } : {}), run_now: runNow });
 }

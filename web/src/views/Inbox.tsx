@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bell, Bot, CheckCheck, CircleHelp, MessageSquare, Milestone, Rocket } from "lucide-react";
+import { Bell, Bot, CheckCheck, CircleHelp, MessageSquare, Milestone, Rocket, Timer } from "lucide-react";
 import { Button } from "../ui";
 import { getJson, postJson } from "../api";
 import { projectHref } from "../app/navigation";
@@ -15,6 +15,7 @@ const KIND = {
   ms_ready: { label: "마일스톤", icon: Milestone },
   deploy: { label: "배포", icon: Rocket },
   blocked: { label: "답변 필요", icon: CircleHelp },
+  routine: { label: "자동화", icon: Timer },
 } as const;
 type Row = { at: string; chat?: InboxItem; alert?: InboxNotification };
 

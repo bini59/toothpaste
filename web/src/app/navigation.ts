@@ -1,7 +1,7 @@
 import {
   Activity, Armchair, ArrowUpCircle, Brush, ChartNoAxesCombined, CircleHelp, ClipboardList, Flag,
   FolderGit2, GitPullRequest, History as HistoryIcon, Inbox as InboxIcon, LayoutDashboard, ListChecks,
-  Milestone, Minimize2, Package, Rocket, ScrollText, Settings as SettingsIcon, Timer,
+  Milestone, Minimize2, Package, Plus, Rocket, ScrollText, Settings as SettingsIcon, Timer,
 } from "lucide-react";
 import { ROLES } from "../lib";
 import type { Project } from "../types";
@@ -14,6 +14,7 @@ export const TABS = {
   milestones: { label: "마일스톤", icon: Milestone, group: null },
   office: { label: "작업실", icon: Armchair, group: null },
   release: { label: "배포", icon: Rocket, group: null },
+  automations: { label: "자동화", icon: Timer, group: null },
   projects: { label: "프로젝트", icon: FolderGit2, group: null },
   tickets: { label: "전체 티켓", icon: ListChecks, group: null },
   monitoring: { label: MONITORING, icon: Activity, group: null },
@@ -35,6 +36,8 @@ export type Tab = keyof typeof TABS;
 export const PALETTE_TABS = [
   ...Object.entries(TABS).map(([key, t]) => ({ key, ...t })),
   { key: COMPACTIONS_ROUTE, label: "채팅 압축", icon: Minimize2, group: `${MONITORING} → ${TABS.metrics.label}` },
+  { key: "automations/runs", label: "자동화 실행 모니터링", icon: Activity, group: TABS.automations.label },
+  { key: "automations/new", label: "새 자동화 만들기", icon: Plus, group: TABS.automations.label },
 ];
 export const MONITORING_TABS = PALETTE_TABS.filter((t) => t.group === MONITORING);
 
@@ -45,13 +48,45 @@ export function parseHash(hash: string) {
   const tab = Object.hasOwn(TABS, key) ? (key as Tab) : "board";
   const view = key === tab && segments[0] ? `${tab}/${segments[0]}` : tab;
   const rawSub = segments.join("/");
-  const sub = tab === "projects" ? rawSub : decodeSegment(rawSub);
+  const sub = tab === "projects" || tab === "automations" ? rawSub : decodeSegment(rawSub);
   return { hash, tab, sub, view };
 }
 
 function decodeSegment(segment: string) {
   try { return decodeURIComponent(segment); } catch { return segment; }
 }
+
+export type AutomationRoute =
+  | { section: "list" }
+  | { section: "new" }
+  | { section: "runs" }
+  | { section: "system"; jobId: string }
+  | { section: "edit"; routineId: string }
+  | { section: "detail"; routineId: string }
+  | { section: "run"; routineId: string; runId: number | null; rawRunId: string };
+
+export function parseAutomationSub(sub: string): AutomationRoute {
+  if (!sub) return { section: "list" };
+  const parts = sub.split("/").map(decodeSegment);
+  const [first = "", second = "", third = ""] = parts;
+  if (!first) return { section: "list" };
+  if (first === "new" && parts.length === 1) return { section: "new" };
+  if (first === "runs" && parts.length === 1) return { section: "runs" };
+  if (first === "system") return { section: "system", jobId: parts.slice(1).join("/") };
+  if (second === "edit" && parts.length === 2) {
+    return { section: "edit", routineId: first };
+  }
+  if (second === "runs" && third) {
+    const valid = /^\d+$/.test(third) && Number.isSafeInteger(Number(third)) && Number(third) >= 1;
+    return { section: "run", routineId: first, runId: valid ? Number(third) : null, rawRunId: third };
+  }
+  return { section: "detail", routineId: first };
+}
+
+export const routineHref = (id: string) => `#automations/${encodeURIComponent(id)}`;
+export const routineEditHref = (id: string) => `#automations/${encodeURIComponent(id)}/edit`;
+export const routineRunHref = (routineId: string, runId: number) =>
+  `#automations/${encodeURIComponent(routineId)}/runs/${runId}`;
 
 /** Project subroutes can select a conversation, a blocked ticket, or a repo's settings. */
 export const SECTIONS = { chat: "채팅", blocked: "막힘", board: "보드", milestones: "마일스톤", tickets: "전체 티켓", settings: "설정" } as const;

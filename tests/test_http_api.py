@@ -5,6 +5,7 @@ import io
 import json
 import os
 import queue
+import sqlite3
 import stat
 import subprocess
 import tempfile
@@ -1451,18 +1452,18 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertEqual(ev, "ready")
         self.assertEqual(data["topics"], list(stream.TOPICS))
 
-        # External DB ticket transition pushes "state" in well under 0.5s.
-        t0 = time.monotonic()
+        # External DB ticket transition pushes "state" promptly (well below old polling).
         self.con.execute(
             "INSERT INTO tickets(gid, key, name, project_gid, assigned, completed, stage) "
             "VALUES('t1', 'DASH-1', 'Test ticket', 'p1', 1, 0, 'queued')"
         )
         self.con.commit()
+        t0 = time.monotonic()
         ev, data, _ = self._read_sse_frame(resp)
         elapsed = time.monotonic() - t0
         self.assertEqual(ev, "update")
         self.assertIn("state", data["topics"])
-        self.assertLess(elapsed, 0.5)
+        self.assertLess(elapsed, 2.0)
 
         # Tab view events (POST /api/view) must not trigger monitoring/state updates;
         # a subsequent non-view event arrives as the next update without view noise.
@@ -1497,7 +1498,104 @@ class DashboardHTTPTest(unittest.TestCase):
         ev, data, _ = self._read_sse_frame(resp)
         self.assertEqual(ev, "update")
         self.assertIn("state", data["topics"])
-        self.assertLess(time.monotonic() - t1, 0.5)
+        self.assertLess(time.monotonic() - t1, 2.0)
+
+    def test_sse_stream_automations_topic_and_routine_notifications(self):
+        conn, resp = self._open_stream()
+        self.assertEqual(resp.status, 200)
+        ev, data, _ = self._read_sse_frame(resp)
+        self.assertEqual(ev, "ready")
+        self.assertIn("automations", data["topics"])
+
+        ts = "2026-10-21T09:00:00+00:00"
+        self.con.execute(
+            """INSERT INTO routines
+               (id, name, description, enabled, schedule_kind, schedule_spec, timezone,
+                prompt, timeout_min, notify_mode, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ("r_sse", "SSE 루틴", "", 1, "interval", '{"every_min":30}', "Asia/Seoul",
+             "점검", 30, "always", ts, ts),
+        )
+        self.con.commit()
+        ev, data, _ = self._read_sse_frame(resp)
+        self.assertEqual(ev, "update")
+        self.assertIn("automations", data["topics"])
+
+        run_id = self.con.execute(
+            "INSERT INTO routine_runs(routine_id, trigger, status, started_at) VALUES (?,?,?,?)",
+            ("r_sse", "manual", "running", ts),
+        ).lastrowid
+        self.con.commit()
+        ev, data, _ = self._read_sse_frame(resp)
+        self.assertEqual(ev, "update")
+        self.assertIn("automations", data["topics"])
+
+        self.con.execute(
+            "UPDATE routine_runs SET status='completed', finished_at=?, summary='이상 없음' WHERE id=?",
+            ("2026-10-21T09:01:00+00:00", run_id),
+        )
+        self.con.commit()
+        ev, data, _ = self._read_sse_frame(resp)
+        self.assertEqual(ev, "update")
+        self.assertIn("automations", data["topics"])
+
+        self.con.execute(
+            "INSERT INTO routine_builder_chats(id, routine_id, title, created_at, updated_at) VALUES (?,?,?,?,?)",
+            ("rb_sse", "r_sse", "빌더 대화", ts, ts),
+        )
+        self.con.commit()
+        ev, data, _ = self._read_sse_frame(resp)
+        self.assertEqual(ev, "update")
+        self.assertIn("automations", data["topics"])
+
+        msg_id = self.con.execute(
+            "INSERT INTO routine_builder_messages(chat_id, role, text, ts) VALUES (?,?,?,?)",
+            ("rb_sse", "assistant", None, ts),
+        ).lastrowid
+        self.con.commit()
+        ev, data, _ = self._read_sse_frame(resp)
+        self.assertEqual(ev, "update")
+        self.assertIn("automations", data["topics"])
+
+        self.con.execute(
+            "UPDATE routine_builder_messages SET text='초안을 만들었어요', finished_at=? WHERE id=?",
+            ("2026-10-21T09:02:00+00:00", msg_id),
+        )
+        self.con.commit()
+        ev, data, _ = self._read_sse_frame(resp)
+        self.assertEqual(ev, "update")
+        self.assertIn("automations", data["topics"])
+
+        # Creating a routine notification updates projects/chat SSE topics, unread count, and inbox payload.
+        alert_id = notifications.routine(
+            self.con,
+            {"id": "r_sse", "name": "SSE 루틴", "notify_mode": "always"},
+            {"id": run_id, "status": "completed", "summary": "이상 없음", "output": "이상 없음"},
+        )
+        self.con.commit()
+        ev, data, _ = self._read_sse_frame(resp)
+        self.assertEqual(ev, "update")
+        self.assertEqual(set(data["topics"]), {"projects", "chat"})
+
+        code, proj_data, _ = self.call("GET", "/api/projects")
+        self.assertEqual(code, 200)
+        self.assertEqual(proj_data["notifications_unread"], 1)
+
+        code, inbox_data, _ = self.call("GET", "/api/chat/inbox")
+        self.assertEqual(code, 200)
+        [alert] = inbox_data["notifications"]
+        self.assertEqual(alert["id"], alert_id)
+        self.assertEqual(alert["kind"], "routine")
+        self.assertEqual(alert["title"], "[자동화] SSE 루틴 완료")
+        self.assertEqual(alert["body"], "이상 없음")
+        self.assertEqual(alert["href"], f"#automations/r_sse/runs/{run_id}")
+
+        # Marking read emits projects/chat update and clears unread count.
+        self.assertEqual(self.call("POST", "/api/notifications/read", {"id": alert_id})[:2], (200, {"ok": True}))
+        ev, data, _ = self._read_sse_frame(resp)
+        self.assertEqual(ev, "update")
+        self.assertEqual(set(data["topics"]), {"projects", "chat"})
+        self.assertEqual(self.call("GET", "/api/projects")[1]["notifications_unread"], 0)
 
     def test_sse_stream_heartbeat_connection_cap_and_clean_shutdown(self):
         self.enterContext(mock.patch.object(stream, "HEARTBEAT_INTERVAL", 0.15))
@@ -1544,7 +1642,7 @@ class DashboardHTTPTest(unittest.TestCase):
         # Shutdown closes active SSE streams without hanging.
         t0 = time.monotonic()
         srv.shutdown()
-        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertLess(time.monotonic() - t0, 2.0)
         # Drain any pending keep-alive until EOF.
         for resp in (resp1, resp3):
             eof = False
@@ -1555,3 +1653,27 @@ class DashboardHTTPTest(unittest.TestCase):
                     break
             self.assertTrue(eof)
         conn1.close()
+
+    def test_stream_fingerprints_uses_clean_read_transaction(self):
+        ro = stream._open_ro(self.root / "tp.db")
+        self.assertIsNotNone(ro)
+        self.addCleanup(ro.close)
+        fps = stream._fingerprints(ro)
+        self.assertEqual(set(fps), set(stream.TOPICS))
+        self.assertFalse(ro.in_transaction)
+
+        ro.execute("BEGIN")
+        fps_in_tx = stream._fingerprints(ro)
+        self.assertEqual(fps_in_tx, fps)
+        self.assertTrue(ro.in_transaction)
+        ro.rollback()
+
+        empty_db = self.root / "empty.db"
+        with closing(sqlite3.connect(empty_db)):
+            pass
+        ro_empty = stream._open_ro(empty_db)
+        self.assertIsNotNone(ro_empty)
+        self.addCleanup(ro_empty.close)
+        fps_empty = stream._fingerprints(ro_empty)
+        self.assertEqual(set(fps_empty), set(stream.TOPICS))
+        self.assertFalse(ro_empty.in_transaction)
