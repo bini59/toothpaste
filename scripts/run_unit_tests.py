@@ -26,7 +26,6 @@ SLOW_FIRST = (
     "test_cleanup_docker.py",
     "test_ticket_write.py",
     "test_checks.py",
-    "test_architecture_map.py",
     "test_antigravity.py",
     "test_mode.py",
     "test_milestone.py",

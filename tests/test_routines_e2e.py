@@ -173,7 +173,7 @@ class FakeRunner:
 
 class RoutinesEndToEndTest(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.db_path = self.root / "data" / "tp.db"
         self.data_dir = self.root / "data"
         _fast_db.seed_empty_db(self.db_path)
