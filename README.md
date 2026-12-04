@@ -22,7 +22,6 @@ gh repo clone bini59/toothpaste ~/tp-work/app
 <!-- TODO: screenshot of the dashboard (board + review) -->
 
 Agents run without a sandbox, with your gh login: read [SECURITY.md](SECURITY.md) before sharing the dashboard.
-Contributing: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## How it works
 
@@ -511,8 +510,7 @@ A version is a git tag `vX.Y.Z` with a GitHub Release (`web/package.json`'s `ver
 (OSS, Linux and macOS unit and web checks, Docker, and mode switching) runs when a same-repository `staging → main` PR
 opens, reopens, receives a new commit, or is retargeted to `main`. Title and description edits leave the test run alone.
 `deployment-tests-passed` requires every job in the suite to pass on deployment PRs. On other PRs targeting `main`,
-GitHub accepts the skipped `deployment-tests-passed` job as satisfying the required check. The lightweight
-architecture map check runs on all PRs, including milestone subtasks, and checks the new diff when a PR is retargeted.
+GitHub accepts the skipped `deployment-tests-passed` job as satisfying the required check.
 
 Keep the first deployment PR in draft until protection is set up. Once `deployment-tests-passed` succeeds, add a branch
 protection rule for `main` in GitHub **Settings → Branches**. Require a pull request and `deployment-tests-passed` from
