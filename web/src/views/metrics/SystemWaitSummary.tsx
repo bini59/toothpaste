@@ -2,11 +2,11 @@ import { useMemo } from "react";
 import { Badge, Button, Card, cn } from "../../ui";
 import { MetricChart } from "./MetricChart";
 import {
-  day, display, markerLabel, sample, seriesFor, spreadLine, waitMetrics, waitOverviewChartFor, waitOverviewPoints,
-  waitTotalSeries, weekDelta, type Marker, type Period, type View, type WeekDelta,
+  day, display, markerLabel, periodDelta, sample, seriesFor, spreadLine, waitMetrics, waitOverviewChartFor, waitOverviewPoints,
+  waitTotalSeries, type Granularity, type Marker, type Period, type PeriodDelta, type View,
 } from "./weeklyData";
 
-function WaitDeltaBadge({ delta }: { delta: WeekDelta }) {
+function WaitDeltaBadge({ delta }: { delta: PeriodDelta }) {
   return (
     <Badge status={delta.tone} className="shrink-0 tabular-nums" title={delta.title} aria-label={delta.ariaLabel}>
       {delta.text}
@@ -15,17 +15,17 @@ function WaitDeltaBadge({ delta }: { delta: WeekDelta }) {
 }
 
 export function SystemWaitSummary({
-  period, weeks, visibleWeeks, markers, selectedMarker, onMarkerSelect, view, onOpenWeekly, className,
+  period, buckets, visibleBuckets, granularity, markers, selectedMarker, onMarkerSelect, view, onOpenWeekly, className,
 }: {
-  period: Period; weeks: Period[]; visibleWeeks: Period[]; markers: Marker[]; selectedMarker: number | null;
+  period: Period; buckets: Period[]; visibleBuckets: Period[]; granularity: Granularity; markers: Marker[]; selectedMarker: number | null;
   onMarkerSelect: (id: number) => void; view: View; onOpenWeekly: (chartTitle: string) => void; className?: string;
 }) {
   const list = useMemo(() => seriesFor(waitTotalSeries, view), [view]);
-  const singleDelta = list.length === 1 ? weekDelta(weeks, list[0]) : null;
+  const singleDelta = list.length === 1 ? periodDelta(buckets, list[0], granularity) : null;
   const chart = useMemo(() => waitOverviewChartFor(view), [view]);
-  const points = useMemo(() => waitOverviewPoints(chart, visibleWeeks), [chart, visibleWeeks]);
-  const start = visibleWeeks.length ? Date.parse(visibleWeeks[0].start) : 0;
-  const end = visibleWeeks.length ? Date.parse(visibleWeeks[visibleWeeks.length - 1].end) : 0;
+  const points = useMemo(() => waitOverviewPoints(chart, visibleBuckets, granularity), [chart, visibleBuckets, granularity]);
+  const start = visibleBuckets.length ? Date.parse(visibleBuckets[0].start) : 0;
+  const end = visibleBuckets.length ? Date.parse(visibleBuckets[visibleBuckets.length - 1].end) : 0;
   const markerLines = useMemo(() => markers.map((m) => ({
     id: m.id, at: Date.parse(m.at), label: m.label, date: day(m.at), details: markerLabel(m),
   })).filter((m) => m.at >= start && m.at < end), [markers, start, end]);
@@ -45,12 +45,12 @@ export function SystemWaitSummary({
             {singleDelta && <WaitDeltaBadge delta={singleDelta} />}
           </div>
           <Button size="sm" variant="secondary" className="shrink-0" onClick={() => onOpenWeekly(waitMetrics[0].label)}>
-            주간 추이
+            추이
           </Button>
         </div>
         <div className="mt-1 flex flex-wrap gap-x-6 gap-y-2">
           {list.map((s) => {
-            const delta = list.length > 1 ? weekDelta(weeks, s) : null;
+            const delta = list.length > 1 ? periodDelta(buckets, s, granularity) : null;
             return (
               <div key={s.key} className="mt-1 min-w-0">
                 {view === "compare" && (
@@ -70,9 +70,9 @@ export function SystemWaitSummary({
         </div>
       </div>
       <div className="flex min-w-0 flex-1 flex-col gap-2 border-t border-border pt-3">
-        {visibleWeeks.length > 0 && (
+        {visibleBuckets.length > 0 && (
           <MetricChart
-            key={`${view}:${chart.stackedArea ? "stacked" : "compare"}`}
+            key={`${granularity}:${view}:${chart.stackedArea ? "stacked" : "compare"}`}
             title={chart.title}
             start={start}
             end={end}
@@ -83,7 +83,7 @@ export function SystemWaitSummary({
             markers={markerLines}
             selectedMarker={selectedMarker}
             onMarkerSelect={onMarkerSelect}
-            periodLabel="주간 값"
+            periodLabel={granularity === "day" ? "일별 값" : "주간 값"}
             syncKey="metrics-overview"
             embedded
           />
