@@ -150,7 +150,17 @@ def _hash_queries(con: sqlite3.Connection, queries: tuple[str, ...]) -> bytes:
 def _fingerprints(con: sqlite3.Connection | None) -> dict[str, bytes]:
     if con is None:
         return {topic: b"" for topic in TOPICS}
-    return {topic: _hash_queries(con, queries) for topic, queries in _TOPIC_QUERIES.items()}
+    started = not con.in_transaction
+    if started:
+        con.execute("BEGIN")
+    try:
+        return {topic: _hash_queries(con, queries) for topic, queries in _TOPIC_QUERIES.items()}
+    finally:
+        if started and con.in_transaction:
+            try:
+                con.rollback()
+            except sqlite3.Error:
+                pass
 
 
 def _capture_baseline() -> dict[str, bytes]:
