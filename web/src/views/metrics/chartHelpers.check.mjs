@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
 import {
-  clampTooltipLeft, nearestMarker, percentSplits, stackedValues, stepPointIndex, withAlpha,
+  clampTooltipLeft, nearestMarker, percentSplits, stackedShares, stackedTotal, stackedValues, stepPointIndex, withAlpha,
 } from "./chartHelpers.ts";
 
 assert.equal(stackedValues([null, null], 1), null);
 assert.equal(stackedValues([10, null, 5], 2), 15);
 assert.equal(stackedValues([10, 20], 0), 10);
+
+assert.equal(stackedTotal([null, null, null]), null);
+assert.equal(stackedTotal([0, 0, 0]), 0);
+assert.equal(stackedTotal([10, null, 5]), 15);
+assert.deepEqual(stackedShares([null, null]), [null, null]);
+assert.deepEqual(stackedShares([0, 0]), [null, null]);
+assert.deepEqual(stackedShares([10, 30, null]), [0.25, 0.75, null]);
 
 assert.equal(withAlpha("#4e60c0", 0.14), "rgba(78, 96, 192, 0.14)");
 assert.equal(withAlpha(" #ffffff ", 0), "rgba(255, 255, 255, 0)");

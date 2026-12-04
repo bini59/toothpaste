@@ -45,8 +45,11 @@ export function Method() {
         ③ 리뷰(<code>changes</code>) → 재작업 착수(<code>reviews.created_at</code> → <code>rework_at</code>, 재작업 상한 제외),
         ④ 승인 요청 → staging 머지(<code>approve</code> → <code>merge</code>, 실패한 승인 제외),
         ⑤ 배포 요청 → 머지/프로덕션 반영(<code>releases.requested_at</code>/<code>started_at</code> → <code>finished_at</code>/<code>merged_at</code>)의 5개 구간과,
-        프로덕션 도달 티켓별 합계를 평균·p50·p75·p99로 집계합니다. 구간별 전이는 전이가 끝난 주에, 티켓당 합계는 프로덕션 확인 주에 세며
-        배포 대기는 전체 값으로만 집계합니다.</p>
+        프로덕션 도달 티켓별 합계를 평균·p50·p75·p99로 집계합니다. <strong>주간 추이</strong>·<strong>시점 비교</strong>의 구간별 전이는
+        전이가 끝난 주에 세며 배포 대기는 전체 값으로만 집계합니다. <strong>개요</strong>의 Stacked Area 차트는 프로덕션 확인 주(cohort)
+        기준으로 각 티켓이 겪은 5개 구간의 대기시간을 구간별로 합산하되(해당 전이가 없던 티켓은 0초로 포함, <code>배포 → 반영</code>도
+        <code>ticket_deploys</code>로 도구별 cohort에 포함), 5개 구간 기여 평균의 합이 <code>티켓당 대기 합계</code> 평균과 정확히 일치하도록
+        집계합니다. <strong>비교</strong> 보기에서는 도구별 <code>티켓당 대기 합계</code> 평균 선 차트를 표시합니다.</p>
       <p>CI / CD 시간은 tick이 10분마다 받아 온 GitHub Actions 실행의 시작(<code>run_started_at</code>)부터 종료까지의 실행 시간과
         생성(<code>created_at</code>)부터 시작까지의 대기열 시간(첫 시도 <code>run_attempt = 1</code>만 집계, 재실행 제외)을 함께 계산하며,
         건너뜀·취소된 실행은 제외합니다. 티켓당 CI는 티켓 PR(레포·PR 번호)과 티켓 작업 브랜치의 실행(실패·재실행 포함)을 더해 첫 프로덕션 확인 주에 세고,

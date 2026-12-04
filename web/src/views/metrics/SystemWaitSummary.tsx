@@ -1,108 +1,93 @@
+import { useMemo } from "react";
 import { Badge, Button, Card, cn } from "../../ui";
-import { display, integer, stats, waitMetrics, weekDelta, type AgentTool, type Period, type Series, type View, type WaitMetric } from "./weeklyData";
+import { MetricChart } from "./MetricChart";
+import {
+  day, display, markerLabel, sample, seriesFor, spreadLine, waitMetrics, waitOverviewChartFor, waitOverviewPoints,
+  waitTotalSeries, weekDelta, type Marker, type Period, type View, type WeekDelta,
+} from "./weeklyData";
 
-const tools: { tool: AgentTool; label: string }[] = [
-  { tool: "codex", label: "Codex" },
-  { tool: "claude", label: "Claude" },
-  { tool: "agy", label: "Antigravity" },
-];
-
-type SummaryRow = {
-  id: string;
-  label: string;
-  chartTitle: string;
-  metric: string;
-  sample: string;
-  totalOnly?: boolean;
-  emphasis?: boolean;
-  toolLabel?: string;
-  suffix: string;
-};
-
-function rowsFor(view: View): SummaryRow[] {
-  return waitMetrics.flatMap((m: WaitMetric) => {
-    const emphasis = m.key === "wait_total";
-    if (view === "all") {
-      return [{ id: m.key, label: m.short, chartTitle: m.label, metric: m.key, sample: m.sample, emphasis, suffix: "" }];
-    }
-    if (m.totalOnly) {
-      return [{
-        id: m.key, label: `${m.short} (전체만)`, chartTitle: m.label, metric: m.key,
-        sample: m.sample, totalOnly: true, emphasis, suffix: "",
-      }];
-    }
-    if (view === "compare") {
-      return tools.map(({ tool, label }) => ({
-        id: `${m.key}_${tool}`, label: m.short, chartTitle: m.label, metric: m.key,
-        sample: m.sample, emphasis, toolLabel: label, suffix: `_${tool}`,
-      }));
-    }
-    return [{
-      id: `${m.key}_${view}`, label: m.short, chartTitle: m.label, metric: m.key,
-      sample: m.sample, emphasis, suffix: `_${view}`,
-    }];
-  });
+function WaitDeltaBadge({ delta }: { delta: WeekDelta }) {
+  return (
+    <Badge status={delta.tone} className="shrink-0 tabular-nums" title={delta.title} aria-label={delta.ariaLabel}>
+      {delta.text}
+    </Badge>
+  );
 }
 
 export function SystemWaitSummary({
-  period, weeks, view, onOpenWeekly, className,
+  period, weeks, visibleWeeks, markers, selectedMarker, onMarkerSelect, view, onOpenWeekly, className,
 }: {
-  period: Period; weeks: Period[]; view: View; onOpenWeekly: (chartTitle: string) => void; className?: string;
+  period: Period; weeks: Period[]; visibleWeeks: Period[]; markers: Marker[]; selectedMarker: number | null;
+  onMarkerSelect: (id: number) => void; view: View; onOpenWeekly: (chartTitle: string) => void; className?: string;
 }) {
-  const rows = rowsFor(view);
-  const totalSeries: Series | null = view === "compare" ? null : {
-    key: view === "all" ? "wait_total_mean" : `wait_total_mean_${view}`,
-    label: "티켓당 대기 합계", unit: "seconds", sample: "티켓", better: "down",
-  };
-  const totalDelta = totalSeries ? weekDelta(weeks, totalSeries) : null;
+  const list = useMemo(() => seriesFor(waitTotalSeries, view), [view]);
+  const singleDelta = list.length === 1 ? weekDelta(weeks, list[0]) : null;
+  const chart = useMemo(() => waitOverviewChartFor(view), [view]);
+  const points = useMemo(() => waitOverviewPoints(chart, visibleWeeks), [chart, visibleWeeks]);
+  const start = visibleWeeks.length ? Date.parse(visibleWeeks[0].start) : 0;
+  const end = visibleWeeks.length ? Date.parse(visibleWeeks[visibleWeeks.length - 1].end) : 0;
+  const markerLines = useMemo(() => markers.map((m) => ({
+    id: m.id, at: Date.parse(m.at), label: m.label, date: day(m.at), details: markerLabel(m),
+  })).filter((m) => m.at >= start && m.at < end), [markers, start, end]);
+  const series = useMemo(() => chart.series.map((s) => ({
+    label: s.label, format: (value: number | null) => display(value, s.unit),
+  })), [chart]);
+  const axis = useMemo(() => (value: number) => display(value, "seconds", true), []);
 
   return (
     <Card className={cn("min-w-0 shrink-0 flex-col gap-3 p-3 sm:p-4", className)}>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <h2 className="text-sm font-bold text-text-main">비프롬프트 시스템 대기시간</h2>
-          {totalDelta && (
-            <Badge status={totalDelta.tone} className="shrink-0 tabular-nums" title={totalDelta.title} aria-label={totalDelta.ariaLabel}>
-              {totalDelta.text}
-            </Badge>
-          )}
+      <div className="shrink-0">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <h2 className="text-sm font-bold text-text-main">
+              비프롬프트 시스템 대기시간<span className="font-normal text-text-muted"> · 평균</span>
+            </h2>
+            {singleDelta && <WaitDeltaBadge delta={singleDelta} />}
+          </div>
+          <Button size="sm" variant="secondary" className="shrink-0" onClick={() => onOpenWeekly(waitMetrics[0].label)}>
+            주간 추이
+          </Button>
         </div>
-        <p className="text-xs text-text-muted">에이전트 프롬프트 실행을 제외한 파이프라인 전이 대기시간</p>
+        <div className="mt-1 flex flex-wrap gap-x-6 gap-y-2">
+          {list.map((s) => {
+            const delta = list.length > 1 ? weekDelta(weeks, s) : null;
+            return (
+              <div key={s.key} className="mt-1 min-w-0">
+                {view === "compare" && (
+                  <div className="flex items-center gap-1.5">
+                    <p className="text-xs font-semibold text-text-main">{s.label}</p>
+                    {delta && <WaitDeltaBadge delta={delta} />}
+                  </div>
+                )}
+                <p className="text-2xl font-bold tabular-nums text-text-main">
+                  {display(period.values[s.key]?.value ?? null, s.unit)}
+                </p>
+                <p className="mt-1 text-xs tabular-nums text-text-main">{spreadLine(period, s)}</p>
+                <p className="mt-1 text-xs text-text-muted">{sample(period, s)}</p>
+              </div>
+            );
+          })}
+        </div>
       </div>
-      <div className="overflow-x-auto">
-        <table aria-label="비프롬프트 시스템 대기시간 요약" className="w-full min-w-[34rem] text-left text-sm tabular-nums">
-          <thead className="whitespace-nowrap bg-grey-50 text-xs text-text-muted">
-            <tr className="h-9">
-              <th scope="col" className="px-2 sm:px-3">구간</th>
-              {stats.map(([stat, label]) => <th key={stat} scope="col" className="px-2">{label}</th>)}
-              <th scope="col" className="px-2">표본</th>
-              <th scope="col" className="px-2 text-right">추이</th>
-            </tr>
-          </thead>
-          <tbody className="text-text-main">
-            {rows.map((row) => {
-              const sampleCount = period.values[`${row.metric}_mean${row.suffix}`]?.n ?? 0;
-              return (
-                <tr key={row.id} className={cn("h-10 border-t border-border", row.emphasis && "bg-grey-50")}>
-                  <th scope="row" className={cn("px-2 sm:px-3", row.emphasis ? "font-semibold" : "font-medium")}>
-                    <span>{row.label}</span>
-                    {row.toolLabel && <span className="ml-1.5 text-xs font-normal text-text-muted">{row.toolLabel}</span>}
-                  </th>
-                  {stats.map(([stat]) => (
-                    <td key={stat} className={cn("whitespace-nowrap px-2", row.emphasis && "font-semibold")}>
-                      {display(period.values[`${row.metric}_${stat}${row.suffix}`]?.value ?? null, "seconds")}
-                    </td>
-                  ))}
-                  <td className="whitespace-nowrap px-2 text-text-muted">{row.sample} {integer.format(sampleCount)}개</td>
-                  <td className="whitespace-nowrap px-2 text-right">
-                    <Button size="sm" variant="secondary" className="h-7 px-2"
-                      onClick={() => onOpenWeekly(row.chartTitle)}>주간 추이</Button>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+      <div className="flex min-w-0 flex-1 flex-col gap-2 border-t border-border pt-3">
+        {visibleWeeks.length > 0 && (
+          <MetricChart
+            key={`${view}:${chart.stackedArea ? "stacked" : "compare"}`}
+            title={chart.title}
+            start={start}
+            end={end}
+            points={points}
+            series={series}
+            axis={axis}
+            stackedArea={chart.stackedArea}
+            markers={markerLines}
+            selectedMarker={selectedMarker}
+            onMarkerSelect={onMarkerSelect}
+            periodLabel="주간 값"
+            syncKey="metrics-overview"
+            embedded
+          />
+        )}
       </div>
     </Card>
   );
