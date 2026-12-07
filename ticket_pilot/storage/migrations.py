@@ -7,7 +7,7 @@ import re
 from contextlib import contextmanager
 
 from .records import event, meta_get, meta_set, now
-from .schema import PROJECT_TABLES, REVIEW_FINDINGS_TABLES, ROUTINE_TABLES
+from .schema import GARDENER_TABLES, PROJECT_TABLES, REVIEW_FINDINGS_TABLES, ROUTINE_TABLES
 
 
 UNSORTED = "unsorted"
@@ -161,6 +161,9 @@ _ROUTINE_OBJECTS = frozenset(re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+
 _REVIEW_FINDINGS_OBJECTS = frozenset(
     re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", REVIEW_FINDINGS_TABLES, re.I)
 )
+_GARDENER_OBJECTS = frozenset(
+    re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", GARDENER_TABLES, re.I)
+)
 
 
 def _ensure_tables(con, ddl_sql: str, objects: frozenset[str]):
@@ -184,6 +187,10 @@ def _ensure_review_findings_tables(con):
     _ensure_tables(con, REVIEW_FINDINGS_TABLES, _REVIEW_FINDINGS_OBJECTS)
 
 
+def _ensure_gardener_tables(con):
+    _ensure_tables(con, GARDENER_TABLES, _GARDENER_OBJECTS)
+
+
 def migrate_schema(con, refresh_project_map):
     """Use the presence of columns as markers. TP-152 precedes TP-91's event, and TP-91 precedes chat backfills."""
     # TP-152 records the dashboard actor. System events leave it NULL.
@@ -194,6 +201,7 @@ def migrate_schema(con, refresh_project_map):
     _migrate_projects(con, refresh_project_map)
     _ensure_routine_tables(con)
     _ensure_review_findings_tables(con)
+    _ensure_gardener_tables(con)
     if next(_missing_columns(con), None) is None:
         return
     with _write(con):

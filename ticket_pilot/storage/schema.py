@@ -339,4 +339,49 @@ CREATE INDEX IF NOT EXISTS review_findings_review_id ON review_findings(review_i
 CREATE INDEX IF NOT EXISTS review_findings_pr_url ON review_findings(pr_url);
 """
 
-SCHEMA = SCHEMA + ROUTINE_TABLES + REVIEW_FINDINGS_TABLES
+GARDENER_TABLES = """
+CREATE TABLE IF NOT EXISTS gardener_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  trigger TEXT NOT NULL DEFAULT 'schedule',
+  status TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  tickets_json TEXT NOT NULL DEFAULT '[]',
+  proposal_ids_json TEXT NOT NULL DEFAULT '[]',
+  handle TEXT,
+  log_path TEXT,
+  error TEXT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  duration_s REAL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS gardener_runs_repo ON gardener_runs(repo, id DESC);
+CREATE INDEX IF NOT EXISTS gardener_runs_status ON gardener_runs(status);
+CREATE TABLE IF NOT EXISTS gardener_proposals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER REFERENCES gardener_runs(id),
+  repo TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT '',
+  path TEXT NOT NULL DEFAULT '',
+  symbol TEXT NOT NULL DEFAULT '',
+  pr_count INTEGER NOT NULL DEFAULT 0,
+  finding_ids_json TEXT NOT NULL DEFAULT '[]',
+  evidence_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'pending',
+  ticket_key TEXT,
+  ticket_gid TEXT,
+  ticket_url TEXT,
+  decided_at TEXT,
+  decided_by TEXT,
+  dismiss_reason TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS gardener_proposals_repo_status ON gardener_proposals(repo, status);
+CREATE INDEX IF NOT EXISTS gardener_proposals_status_id ON gardener_proposals(status, id DESC);
+"""
+
+SCHEMA = SCHEMA + ROUTINE_TABLES + REVIEW_FINDINGS_TABLES + GARDENER_TABLES

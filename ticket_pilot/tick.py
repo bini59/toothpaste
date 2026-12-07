@@ -15,7 +15,7 @@ import traceback
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from . import automation, chat, core, metrics_ci, metrics_usage, notion_stages, precheck, routine_builder, routines, runner, skills, update, wake
+from . import automation, chat, core, gardener, metrics_ci, metrics_usage, notion_stages, precheck, routine_builder, routines, runner, skills, update, wake
 from .core import DATA, ROOT, db, docker, event, meta_get, meta_set
 
 MAX_DRAIN_PASSES = 3
@@ -190,6 +190,19 @@ def _run_routines(con) -> None:
             pass
 
 
+def _finalize_gardener(con) -> None:
+    try:
+        gardener.finalize_running(con)
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc()
+        try:
+            con.rollback()
+            event(con, "error", f"gardener: {e}")
+            con.commit()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def run_tick(*, only=(), force=False, wake_targets=(), wake_only=False, wake_context=None):
     """Run one tick with the shared host and Docker maintenance lock held."""
     requested = tuple(wake.normalize_targets(wake_targets)) if wake_targets else ()
@@ -224,6 +237,7 @@ def run_tick(*, only=(), force=False, wake_targets=(), wake_only=False, wake_con
         merged = _merge_targets(requested, pending["targets"] if pending else ())
         merged_ctx = _merge_wake_context(wake_context, pending)
         effective_wake_only = wake_only and not only and not force
+        _finalize_gardener(con)
         _run_automations(con, only=only, force=force, wake_targets=merged,
                          wake_only=effective_wake_only, wake_context=merged_ctx)
         _start_notion_worker(con)

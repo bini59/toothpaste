@@ -503,21 +503,24 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
 - 생성된 알림은 사이드바 **수신함**(`/api/chat/inbox`)에 표시되고 실시간 SSE(`automations`·`projects`·`chat` 토픽)로 자동 갱신돼요. 브라우저 알림을 허용해 두면 새 실행 알림이 바로 뜨며, 수신함 항목이나 브라우저 알림을 누르면 읽음 처리되고 해당 실행 상세(`#automations/<id>/runs/<run_id>`)로 이동해요.
 
 ## gardener · 코드베이스 정원사
-반복 실수를 주기적으로 분석해 구조적 강제 장치 도입 티켓을 발행하는 내장 자동화.
+반복 실수를 주기적으로 분석해 구조적 강제 장치 도입 제안을 등록하거나 티켓을 발행하는 내장 자동화.
 
-- **역할과 경계**: 정원사(`gardener`, 60분마다 precheck)는 **읽기·분석 + `tp ticket create` + `tp gardener record` 전용**이에요. 대상 레포 코드를 직접 수정하거나, PR을 직접 열거나, 머지·배포·워크트리 삭제를 하지 않아요. 발행된 티켓은 일반 파이프라인(`dispatch → worktree → tp check → AI 리뷰 → 승인 → cleanup`)을 그대로 탑니다.
+- **역할과 경계**: 정원사(`gardener`, 60분마다 precheck)는 **읽기·분석 전용**이에요. 대상 레포 코드를 직접 수정하거나, PR을 직접 열거나, 머지·배포·워크트리 삭제를 하지 않아요.
+  - 기본 모드(`mode: "propose"`): `tp gardener propose`로 `gardener_proposals`에 **승인 대기 제안**을 등록하고 수신함 알림(`#gardener`)을 보냅니다. 사람이 **정원사** 화면이나 `tp gardener approve <id>`로 승인할 때만 `ticket_write`로 티켓이 발행되며, 기각(`dismiss`) 시 사유와 함께 닫힙니다. (`propose` 모드에서는 `auto-gardener`의 `tp ticket create` 직접 호출이 차단됩니다.)
+  - 자동 발행 모드(`mode: "auto_ticket"`): `tp ticket create`로 즉시 티켓을 발행해 일반 파이프라인(`dispatch → worktree → tp check → AI 리뷰 → 승인 → cleanup`)으로 넘깁니다.
 - **전역·레포 2중 opt-in**:
   - 전역 스위치: **설정 → 정원사**(`global.garden.enabled`, 기본 `false`). Mac·서버 이중 설치본에서 중복 실행을 막기 위해 담당 설치본에서만 켜세요.
-  - 레포별 설정: **프로젝트 → 설정 → 레포별 설정 → 정원사**(`repo.<이름>.garden`, 기본 `enabled: false`, `interval: "weekly"`, `max_prs: 1`, `min_occurrences: 2`, `min_merged_prs: 1`, `scope: ["findings", "checks", "reverts"]`, `prose_audit: false`).
+  - 레포별 설정: **프로젝트 → 설정 → 레포별 설정 → 정원사**(`repo.<이름>.garden`, 기본 `enabled: false`, `mode: "propose"`, `interval: "weekly"`, `max_prs: 1`, `min_occurrences: 2`, `min_merged_prs: 1`, `scope: ["findings", "checks", "reverts"]`, `prose_audit: false`).
 - **Precheck 조건**(`tp precheck-gardener`): 아래 4가지를 모두 만족하는 레포가 1개 이상일 때만 AI 분석을 실행해요.
   1. `global.garden.enabled`와 `repo.<이름>.garden.enabled`가 모두 `true`
-  2. 마지막 실행(`gardener_runs.<레포>.last_run_at`) 이후 `interval`(`daily` 1일 / `weekly` 7일 / `biweekly` 14일 / `monthly` 30일) 경과
+  2. 마지막 완료 실행(`gardener_runs` / `meta.gardener_runs.<레포>.last_run_at`) 이후 `interval`(`daily` 1일 / `weekly` 7일 / `biweekly` 14일 / `monthly` 30일) 경과
   3. 지난 실행 이후 머지된 PR 수 ≥ `min_merged_prs`이거나 새 `open` 상태 `review_findings` 존재
-  4. 해당 레포에 현재 열린 정원사 티켓(`[gardener]` 또는 `gardener` 태그)과 열린 정원사 PR이 없음
-- **분석과 티켓 발행**: `open` 상태 `review_findings`, `verdict='changes'` 리뷰, `checks` 실패/소요시간 이력(실수 차단 없이 시간만 쓰는 체크 제거 제안 포함), 리버트 커밋, `AGENTS.md` 규칙↔강제 장치 표를 함께 보고 `(category, path, symbol)` 기준으로 **서로 다른 PR 수 ≥ `min_occurrences`** 인 반복 실수만 선별해요. 티켓 본문에는 `/correct` 5단계 지침(가장 높은 강제 단계 선택, 과거 실수 커밋/diff 실패 증명 로그 첨부, `repos.<이름>.checks` 등록 제안, `AGENTS.md` 표 갱신·중복 문장 제거·예외 표기, `review_findings`를 `encoded`로 갱신)이 포함돼요.
-- **무알림 no-op**: 발행할 티켓이 없으면 `tp gardener record --repo <레포> --note "..."`만 기록하고 수신함 알림을 보내지 않아요.
+  4. 해당 레포에 현재 열린 정원사 티켓(`[gardener]` 또는 `gardener` 태그), 열린 정원사 PR, 승인 대기(`pending`) 정원사 제안, 실행 중(`running`) 정원사 작업이 모두 없음
+- **실행 이력 누적 및 수동 실행**: 매 실행 결과는 `gardener_runs` 테이블에 레포별로 누적 저장되며, 특정 레포에 대해 즉시 분석을 수동 실행(`POST /api/gardener/run` 또는 `tp gardener run --repo <레포>`)할 수 있어요.
+- **분석과 제안·티켓 내용**: `open` 상태 `review_findings`, `verdict='changes'` 리뷰, `checks` 실패/소요시간 이력(실수 차단 없이 시간만 쓰는 체크 제거 제안 포함), 리버트 커밋, `AGENTS.md` 규칙↔강제 장치 표를 함께 보고 `(category, path, symbol)` 기준으로 **서로 다른 PR 수 ≥ `min_occurrences`** 인 반복 실수만 선별해요. 제안/티켓 본문에는 `/correct` 5단계 지침(가장 높은 강제 단계 선택, 과거 실수 커밋/diff 실패 증명 로그 첨부, `repos.<이름>.checks` 등록 제안, `AGENTS.md` 표 갱신·중복 문장 제거·예외 표기, `review_findings`를 `encoded`로 갱신)이 포함돼요.
+- **무알림 no-op**: 발행할 제안이나 티켓이 없으면 `tp gardener record --repo <레포> --note "..."`만 기록하고 수신함 알림을 보내지 않아요.
 - **수동 `/no-prose` 감사**: `prose_audit`는 기본 `false`이며 정기 자동화에서는 실행하지 않아요. 레포 설정에서 **수동 `/no-prose` 감사 허용**을 켜고 저장한 뒤 대시보드의 **/no-prose 감사 티켓 발행** 버튼 또는 `bin/tp gardener prose-audit --repo <레포>`(강제 실행 `--force`)로 별도 티켓을 1건 발행해요.
-- **CLI**: `bin/tp gardener status [--json]`, `bin/tp gardener queue [--repo R] [--all] [--json]`, `bin/tp gardener record --repo R [--ticket KEY ...] [--url URL] [--note "..."]`, `bin/tp gardener prose-audit --repo R [--force]`, `bin/tp precheck-gardener`.
+- **CLI**: `bin/tp gardener status [--json]`, `bin/tp gardener queue [--repo R] [--all] [--json]`, `bin/tp gardener propose --repo R --title "..." --body "..." [--json]`, `bin/tp gardener proposals [--repo R] [--status pending|approved|dismissed|all] [--json]`, `bin/tp gardener runs [--repo R] [--json]`, `bin/tp gardener approve <id>`, `bin/tp gardener dismiss <id> [--reason "..."]`, `bin/tp gardener run --repo R [--force]`, `bin/tp gardener record --repo R [--ticket KEY ...] [--proposal-id ID ...] [--status ...] [--url URL] [--note "..."]`, `bin/tp gardener prose-audit --repo R [--force]`, `bin/tp precheck-gardener`.
 
 ## agent · 에이전트 규칙
 에이전트(티켓, 채팅)가 해도 되는 것과 안 되는 것.

@@ -542,6 +542,9 @@ def validate(doc: dict, old: dict | None = None, *, con=None) -> list[str]:
                          f"{', '.join(gardener.GARDEN_SCOPES)} 중에서 하나 이상, 겹치지 않게 골라요")
                 if "prose_audit" in rg:
                     need(isinstance(rg["prose_audit"], bool), f"{p}.garden.prose_audit", "true 또는 false여야 해요")
+                if "mode" in rg:
+                    need(rg["mode"] in gardener.GARDEN_MODES, f"{p}.garden.mode",
+                         f"{', '.join(gardener.GARDEN_MODES)} 중 하나여야 해요")
 
     for name, d in st["deploy"]["repos"].items():
         p = f"repo.{name}.deploy"
