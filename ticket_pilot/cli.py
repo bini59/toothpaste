@@ -26,6 +26,7 @@ from . import automation, dispatch, notion, notion_write, precheck, tick, ticket
 from . import pipeline as P
 from . import release as R
 from . import review
+from . import review_findings
 from . import routines
 from . import setup as S
 from . import runner
@@ -267,6 +268,58 @@ def cmd_routine(a):
         sys.exit(1)
 
 
+def cmd_review_findings(a):
+    con = db()
+    try:
+        if a.op == "list":
+            rows = review_findings.list_findings(
+                con,
+                repo=a.repo,
+                status=a.status,
+                category=a.category,
+                pr_url=a.pr,
+                dedup_pr=a.dedup_pr,
+                limit=a.limit,
+            )
+            if a.json:
+                print(json.dumps(rows, ensure_ascii=False, indent=1))
+                return
+            for r in rows:
+                loc = f"{r['path'] or '-'}::{r['symbol'] or '-'}"
+                print(f"#{r['id']:<4} {r['status']:<8} {r['category']:<13} {(r['repo'] or '-'):<18} {loc}  {r['summary']}")
+            print(f"({len(rows)})")
+        elif a.op == "summary":
+            rows = review_findings.summarize_findings(
+                con,
+                repo=a.repo,
+                status=a.status,
+                min_occurrences=a.min_occurrences,
+            )
+            if a.json:
+                print(json.dumps(rows, ensure_ascii=False, indent=1))
+                return
+            for r in rows:
+                loc = f"{r['path'] or '-'}::{r['symbol'] or '-'}"
+                first_summary = r["summaries"][0] if r["summaries"] else ""
+                print(f"{r['pr_count']} PRs ({r['finding_count']} rows)  {r['category']:<13} {loc}  {first_summary}")
+            print(f"({len(rows)})")
+        elif a.op == "update":
+            rows = review_findings.update_findings_status(
+                con,
+                a.ids,
+                a.status,
+                encoded_by=a.encoded_by,
+            )
+            if a.json:
+                print(json.dumps(rows, ensure_ascii=False, indent=1))
+                return
+            for r in rows:
+                print(f"#{r['id']}: {r['status']} (encoded_by={r['encoded_by'] or '-'})")
+    except review_findings.FindingError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     parser = ticket_write.CreateParser if argv and argv[0] in ("ticket", "milestone") else argparse.ArgumentParser
@@ -414,9 +467,32 @@ def main(argv=None):
     rs.add_argument("--summary", required=True)
     rs.add_argument("--file", required=True)
     rs.add_argument("--shot", action="append", default=[], help="PNG to embed in the PR comment (repeatable)")
+    rs.add_argument("--findings", help="JSON file of structured review findings (overrides ```findings block in --file)")
     rs.add_argument("--no-post", action="store_true")
     rs.set_defaults(fn=lambda a: P.review_save(a.pr, a.sha, a.verdict, a.file, a.summary, post=not a.no_post,
-                                               shots=a.shot, manual=not os.environ.get("TP_AGENT")))
+                                               shots=a.shot, findings_file=a.findings,
+                                               manual=not os.environ.get("TP_AGENT")))
+    rf = sp.add_parser("review-findings", help="AI 리뷰 구조화 지적(review_findings) 조회 및 상태 갱신")
+    rf.set_defaults(fn=cmd_review_findings)
+    rf_ops = rf.add_subparsers(dest="op", required=True)
+    x = rf_ops.add_parser("list", help="저장된 review_findings 목록 조회")
+    x.add_argument("--repo")
+    x.add_argument("--status", choices=list(review_findings.FINDING_STATUSES))
+    x.add_argument("--category", choices=list(review_findings.FINDING_CATEGORIES))
+    x.add_argument("--pr", help="PR URL 필터")
+    x.add_argument("--dedup-pr", action="store_true", help="PR 단위 중복 제거 후 조회")
+    x.add_argument("--limit", type=int)
+    x.add_argument("--json", action="store_true")
+    x = rf_ops.add_parser("summary", help="PR 단위 반복 실수 패턴 집계")
+    x.add_argument("--repo")
+    x.add_argument("--status", default="open", choices=[*review_findings.FINDING_STATUSES, "all"])
+    x.add_argument("--min-occurrences", type=int, default=1)
+    x.add_argument("--json", action="store_true")
+    x = rf_ops.add_parser("update", help="review_findings 상태 변경 (open | encoded | wontfix)")
+    x.add_argument("ids", nargs="+", type=int)
+    x.add_argument("--status", required=True, choices=list(review_findings.FINDING_STATUSES))
+    x.add_argument("--encoded-by", help="규칙화 PR URL / 커밋 / 체크 이름 등 근거 기록")
+    x.add_argument("--json", action="store_true")
     dev = sp.add_parser("dev", help="start, inspect or stop a ticket worktree's dev server")
     dev.set_defaults(fn=cmd_dev)
     ops = dev.add_subparsers(dest="op", required=True)
