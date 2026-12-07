@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -105,6 +106,34 @@ class CodexLoginTest(Base):
         A.codex_start()
         (self.fake / "approve").write_text("deny")
         st, done = self.wait("failed")
+        self.assertEqual((st["state"], done), ("failed", False))
+        self.assertIn("denied", st["error"])
+        self.assertNotIn(CODE, st["error"])
+
+    def test_failed_waits_for_reader_drain(self):
+        cond = threading.Condition()
+        p = mock.MagicMock()
+        p.poll.return_value = 1
+        p.pid = 999999
+        s = {"p": p, "out": f"https://auth.example.test/codex/device\n{CODE}\n",
+             "url": "https://auth.example.test/codex/device", "code": CODE,
+             "exp": time.time() + 60, "cond": cond, "done": False}
+        A._logins["codex"] = s
+
+        def finish_read():
+            time.sleep(0.05)
+            with cond:
+                s["out"] += "Error: denied\n"
+                s["done"] = True
+                cond.notify_all()
+
+        t = threading.Thread(target=finish_read)
+        t.start()
+        try:
+            with mock.patch.object(A.os, "killpg"):
+                st, done = A.codex_status()
+        finally:
+            t.join(timeout=2)
         self.assertEqual((st["state"], done), ("failed", False))
         self.assertIn("denied", st["error"])
         self.assertNotIn(CODE, st["error"])

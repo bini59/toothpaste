@@ -247,6 +247,19 @@ def _wait(s: dict, found, secs: float):
             cond.wait(min(rem, 0.05))
 
 
+def _drain(s: dict, secs: float = 0.3) -> str:
+    """Wait briefly for the reader thread to reach EOF after the process has exited, then return s["out"]."""
+    cond = s["cond"]
+    end = time.monotonic() + secs
+    with cond:
+        while not s["done"]:
+            rem = end - time.monotonic()
+            if rem <= 0:
+                break
+            cond.wait(min(rem, 0.05))
+        return s["out"]
+
+
 def _tail(text: str) -> str:
     lines = [" ".join(ln.split()) for ln in ANSI.sub(" ", text).splitlines() if ln.strip()]
     return " / ".join(lines[-3:])[:300] or "출력 없음"
@@ -300,10 +313,12 @@ def codex_status() -> tuple[dict, bool]:
         if rc is None and s["exp"] > time.time():
             return {"state": "pending", "url": s["url"], "code": s["code"],
                     "expires_in": int(s["exp"] - time.time())}, False
-        why = _tail(s["out"].replace(s["code"], "…"))
-        _stop("codex")
         if rc is None:
+            _stop("codex")
             return {"state": "expired", "error": "코드가 만료됐어요. 다시 로그인해 주세요"}, False
+        out = _drain(s)
+        why = _tail(out.replace(s["code"], "…"))
+        _stop("codex")
     st = subprocess.run([_exe("codex"), "login", "status"], capture_output=True, text=True, timeout=30, env=_env())
     if rc == 0 and st.returncode == 0:
         return {"state": "done"}, True
