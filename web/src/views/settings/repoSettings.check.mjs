@@ -21,6 +21,7 @@ test("RepoSettings Garden numeric inputs preserve null, zero, and explicit edits
     // 1. Defaults when garden config is null or undefined
     const expectedDefaults = {
       enabled: false,
+      mode: "propose",
       interval: "weekly",
       max_prs: 1,
       min_occurrences: 2,
@@ -51,10 +52,10 @@ test("RepoSettings Garden numeric inputs preserve null, zero, and explicit edits
     assert.equal(text(cleared.min_occurrences), "");
     assert.equal(text(cleared.min_merged_prs), "");
 
-    // 4. Zero, positive numbers, and non-numeric strings are preserved
+    // 4. Zero, positive numbers, mode, and non-numeric strings are preserved
     assert.deepEqual(
-      gardenOf({ max_prs: 3, min_occurrences: 5, min_merged_prs: 0 }),
-      { ...expectedDefaults, max_prs: 3, min_occurrences: 5, min_merged_prs: 0 },
+      gardenOf({ mode: "auto_ticket", max_prs: 3, min_occurrences: 5, min_merged_prs: 0 }),
+      { ...expectedDefaults, mode: "auto_ticket", max_prs: 3, min_occurrences: 5, min_merged_prs: 0 },
     );
     assert.equal(gardenOf({ max_prs: "abc" }).max_prs, "abc");
     assert.equal(text(gardenOf({ min_merged_prs: 0 }).min_merged_prs), "0");
@@ -139,18 +140,20 @@ test("RepoSettings Garden numeric inputs preserve null, zero, and explicit edits
       })),
       ["", "", ""],
     );
-    assert.deepEqual(
-      numericInputValues(renderGarden({
-        enabled: true,
-        interval: "weekly",
-        max_prs: 3,
-        min_occurrences: 5,
-        min_merged_prs: 0,
-        scope: ["findings"],
-        prose_audit: false,
-      })),
-      ["3", "5", "0"],
-    );
+    const gardenHtml = renderGarden({
+      enabled: true,
+      mode: "auto_ticket",
+      interval: "weekly",
+      max_prs: 3,
+      min_occurrences: 5,
+      min_merged_prs: 0,
+      scope: ["findings"],
+      prose_audit: false,
+    });
+    assert.deepEqual(numericInputValues(gardenHtml), ["3", "5", "0"]);
+    assert.match(gardenHtml, /value="propose"/);
+    assert.match(gardenHtml, /value="auto_ticket" selected=""|value="auto_ticket"/);
+    assert.match(gardenHtml, /#gardener\/demo/);
   } finally {
     for (const client of clients) client.clear();
     await vite.close();
