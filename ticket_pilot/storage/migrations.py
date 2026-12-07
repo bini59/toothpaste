@@ -7,7 +7,7 @@ import re
 from contextlib import contextmanager
 
 from .records import event, meta_get, meta_set, now
-from .schema import PROJECT_TABLES, ROUTINE_TABLES
+from .schema import PROJECT_TABLES, REVIEW_FINDINGS_TABLES, ROUTINE_TABLES
 
 
 UNSORTED = "unsorted"
@@ -158,19 +158,30 @@ def _missing_columns(con):
 
 
 _ROUTINE_OBJECTS = frozenset(re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", ROUTINE_TABLES, re.I))
+_REVIEW_FINDINGS_OBJECTS = frozenset(
+    re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", REVIEW_FINDINGS_TABLES, re.I)
+)
 
 
-def _ensure_routine_tables(con):
+def _ensure_tables(con, ddl_sql: str, objects: frozenset[str]):
     existing = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'index')")}
-    if _ROUTINE_OBJECTS <= existing:
+    if objects <= existing:
         return
     with _write(con):
         existing = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'index')")}
-        if _ROUTINE_OBJECTS <= existing:
+        if objects <= existing:
             return
-        for ddl in ROUTINE_TABLES.split(";"):  # not executescript: that commits, this must stay one transaction
+        for ddl in ddl_sql.split(";"):  # not executescript: that commits, this must stay one transaction
             if ddl.strip():
                 con.execute(ddl)
+
+
+def _ensure_routine_tables(con):
+    _ensure_tables(con, ROUTINE_TABLES, _ROUTINE_OBJECTS)
+
+
+def _ensure_review_findings_tables(con):
+    _ensure_tables(con, REVIEW_FINDINGS_TABLES, _REVIEW_FINDINGS_OBJECTS)
 
 
 def migrate_schema(con, refresh_project_map):
@@ -182,6 +193,7 @@ def migrate_schema(con, refresh_project_map):
                 con.execute("ALTER TABLE events ADD COLUMN actor TEXT")
     _migrate_projects(con, refresh_project_map)
     _ensure_routine_tables(con)
+    _ensure_review_findings_tables(con)
     if next(_missing_columns(con), None) is None:
         return
     with _write(con):
