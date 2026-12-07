@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import antigravity, core, notion, notion_stages, notion_tickets
+from . import antigravity, core, notion, notion_stages, notion_tickets, skills
 from .core import ROOT, db, event, now
 from .storage import settings_backup
 from .storage.settings_backup import BACKUP_KEEP
@@ -412,6 +412,20 @@ def validate(doc: dict, old: dict | None = None, *, con=None) -> list[str]:
         need(not set(upd) - {"auto", "check_min"}, "global.update", "auto, check_min만 쓸 수 있어요")
     else:
         err.append("global.update: 객체여야 해요")
+    sk = st.get("skills")
+    if isinstance(sk, dict):
+        need(not set(sk) - {"bundled"}, "global.skills", "bundled만 쓸 수 있어요")
+        bundled = sk.get("bundled")
+        if isinstance(bundled, list) and all(isinstance(x, str) for x in bundled):
+            need(len(set(bundled)) == len(bundled), "global.skills.bundled", "같은 팩이 두 번 있어요")
+            avail = skills.available_bundled_packs()
+            bad = [x for x in bundled if x not in avail]
+            need(not bad, "global.skills.bundled",
+                 f"알 수 없는 번들 팩이에요: {', '.join(bad)} (사용 가능: {', '.join(avail) or '없음'})")
+        else:
+            err.append("global.skills.bundled: 번들 스킬 팩 이름 목록이어야 해요")
+    else:
+        err.append("global.skills: 객체여야 해요")
     need(_int((st.get("deploy") or {}).get("deploy_timeout_min"), 5, 240), "global.deploy.deploy_timeout_min",
          "5~240분 사이 정수여야 해요")
     gi = st.get("github_issues")

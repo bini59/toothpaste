@@ -30,6 +30,7 @@ from . import review_findings
 from . import routines
 from . import setup as S
 from . import runner
+from . import skills as SK
 from . import track as T
 from . import update as U
 from . import wake, worktree_dev
@@ -317,6 +318,20 @@ def cmd_review_findings(a):
                 print(f"#{r['id']}: {r['status']} (encoded_by={r['encoded_by'] or '-'})")
     except review_findings.FindingError as e:
         print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_skills(a):
+    try:
+        report = SK.sync_bundled(check=a.check)
+    except SK.SkillError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+    if a.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(SK.format_sync_report(report))
+    if report["has_errors"]:
         sys.exit(1)
 
 
@@ -615,6 +630,12 @@ def main(argv=None):
     x.add_argument("id", nargs="?")
     x.add_argument("--limit", type=int, default=20)
     x.add_argument("--json", action="store_true")
+    sk = sp.add_parser("skills", help="번들 스킬을 에이전트 전역 스킬 경로에 동기화해요")
+    sk.set_defaults(fn=cmd_skills)
+    sk_ops = sk.add_subparsers(dest="op", required=True)
+    x = sk_ops.add_parser("sync", help="번들 스킬 동기화 (사용자 수정 스킬은 보존)")
+    x.add_argument("--check", action="store_true", help="실제 변경 없이 적용 예정 상태와 diff만 출력")
+    x.add_argument("--json", action="store_true", help="JSON 형식으로 출력")
     sp.add_parser("run", help="dashboard + a tick every minute in one process (the Docker image's command)").set_defaults(
         fn=lambda a: tick.run())
 

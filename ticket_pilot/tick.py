@@ -15,7 +15,7 @@ import traceback
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from . import automation, chat, core, metrics_ci, metrics_usage, notion_stages, precheck, routine_builder, routines, runner, update, wake
+from . import automation, chat, core, metrics_ci, metrics_usage, notion_stages, precheck, routine_builder, routines, runner, skills, update, wake
 from .core import DATA, ROOT, db, docker, event, meta_get, meta_set
 
 MAX_DRAIN_PASSES = 3
@@ -416,10 +416,19 @@ def run_loop(stop: threading.Event, spawn, every: float = 60.0, *, wake_enabled:
             proc.wait()
 
 
+def _sync_bundled_skills_on_startup() -> None:
+    try:
+        report = skills.sync_bundled()
+        print(skills.format_sync_report(report), flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"번들 스킬 동기화 건너뜀: {e}", file=sys.stderr, flush=True)
+
+
 def run():
     """Docker starts the dashboard and periodic ticks together."""
     from . import server
     srv = server.serve(block=False, watch_wake=False)  # refuses to start in Docker mode when nobody could log in
+    _sync_bundled_skills_on_startup()
     stop = threading.Event()
 
     def handle_sig(*_):
