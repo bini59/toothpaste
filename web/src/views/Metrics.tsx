@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { getJson, postJson } from "../api";
-import { Select } from "../components/Select";
+import { CommandSelect, type CommandSelectOption } from "../components/CommandSelect";
 import { Badge, Button, Card, Input, SegmentedControl, cn, type SegmentedOption } from "../ui";
 import { ChatCompactions } from "./ChatCompactions";
 import { CiCd } from "./metrics/CiCd";
@@ -116,6 +116,11 @@ function PipelineMetrics({
   const visibleBuckets = useMemo(() => sliceBuckets(buckets, periodRange), [buckets, periodRange]);
   const charts = useMemo(() => chartsFor(view), [view]);
   const chart = charts[Math.min(chartIndex, charts.length - 1)];
+  const chartOptions = useMemo<CommandSelectOption<number>[]>(() => charts.map((item, i) => ({
+    value: i,
+    label: item.title,
+    keywords: item.series.flatMap((s) => [s.label, s.short ?? "", s.metric ?? s.key].filter(Boolean)),
+  })), [charts]);
   const activeWeeklyChart = useMemo(
     () => (chart.spread && chart.series.length > 1 ? selectSpreadStat(chart, weeklyStat) : chart),
     [chart, weeklyStat],
@@ -331,10 +336,17 @@ function PipelineMetrics({
       {report && section === "weekly" && (
         <>
           <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <Select aria-label="추이 지표" size="sm" className="w-full sm:max-w-64" value={charts.indexOf(chart)}
-              onChange={(e) => setChartIndex(Number(e.target.value))}>
-              {charts.map((item, i) => <option key={item.title} value={i}>{item.title}</option>)}
-            </Select>
+            <CommandSelect
+              aria-label="추이 지표"
+              size="sm"
+              className="w-full sm:max-w-64"
+              value={charts.indexOf(chart)}
+              onChange={setChartIndex}
+              options={chartOptions}
+              placeholder="추이 지표 선택"
+              searchPlaceholder="지표명 검색…"
+              emptyText="일치하는 지표가 없어요"
+            />
             <div className="flex min-w-0 flex-1 gap-2">
               <MarkerSelect markers={report.markers} selected={selected} onChange={chooseMarker} />
               {comparisonAction}
@@ -399,13 +411,32 @@ function PipelineMetrics({
 function MarkerSelect({ markers, selected, onChange, id }: {
   markers: Marker[]; selected: number | null; onChange: (value: number | null) => void; id?: string;
 }) {
+  const options = useMemo<CommandSelectOption<number>[]>(() => markers.map((m) => ({
+    value: m.id,
+    label: m.label,
+    triggerLabel: `${m.label} · ${day(m.at)}`,
+    badge: m.kind === "version" ? "버전" : "수동",
+    badgeStatus: m.kind === "version" ? "info" : "draft",
+    hint: `${markerDate.format(new Date(m.at))} UTC`,
+    keywords: [m.at.slice(0, 10), m.at.slice(0, 10).replace(/-/g, "."), m.at.slice(5, 10), day(m.at), m.kind, markerLabel(m)],
+  })), [markers]);
+
   return (
-    <Select id={id} aria-label={id ? undefined : "버전 또는 수동 시점"} size={id ? "md" : "sm"}
-      className={cn("w-full min-w-0", id && "mt-1")} value={selected ?? ""} disabled={!markers.length}
-      onChange={(e) => onChange(e.target.value ? Number(e.target.value) : null)}>
-      <option value="">{markers.length ? "비교할 시점 선택" : "기록된 시점 없음"}</option>
-      {markers.map((m) => <option key={m.id} value={m.id}>{markerLabel(m)}</option>)}
-    </Select>
+    <CommandSelect
+      id={id}
+      aria-label={id ? undefined : "버전 또는 수동 시점"}
+      size={id ? "md" : "sm"}
+      className={cn("w-full min-w-0", id && "mt-1")}
+      value={selected}
+      onChange={onChange}
+      options={options}
+      clearable
+      clearLabel="시점 선택 해제"
+      placeholder={markers.length ? "비교할 시점 선택" : "기록된 시점 없음"}
+      searchPlaceholder="날짜·버전·시점 검색…"
+      emptyText="일치하는 시점이 없어요"
+      disabled={!markers.length}
+    />
   );
 }
 
