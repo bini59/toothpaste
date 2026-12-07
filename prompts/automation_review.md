@@ -48,8 +48,15 @@ Work in this repo (329_ticket_pilot). Use `bin/tp`.
    d. Write the review in Markdown to `data/reviews/<github with / replaced by _>-<number>-<head_sha first 7>.md`:
       sections "What it does", "Findings" (each with file:line and severity: high/medium/low), "Tests", "Verdict".
       Write it in Korean, keeping code identifiers and file paths as-is.
+      At the end of the same Markdown file, append a ```` ```findings ```` fenced JSON array of the real findings you actually raised in "Findings" (excluding `pre-existing`; output `[]` if there are none; on round 2+, list only new findings from the new diff so earlier rounds are not duplicated). Keep the existing review strictness above unchanged — do not invent nit findings just to fill this block. Each item must be an object with:
+      - `category`: one of `type-safety`, `dead-code`, `test-missing`, `boundary`, `naming`, `comment`, `security`, `other`
+      - `path`: repo-relative file path without line numbers (e.g. `"ticket_pilot/review.py"`, or `""` if repo-wide)
+      - `symbol`: affected function/class/endpoint/key name if applicable, else `""`
+      - `summary`: concise one-line description of the bug or rule violation
+      - `rule_candidate`: short suggestion for a structural/type/lint/test check that would catch this class of bug, or `""`
+      `tp review-save` parses this block into `review_findings` and strips it from the Markdown before posting the GitHub PR comment (you may also pass a separate JSON file with `--findings <file>`).
    e. Save and post: `bin/tp review-save --pr <pr_url> --sha <head_sha> --verdict <approve|changes|blocked> --summary "<one line>" --file <that file>`
-      plus one `--shot <png>` per screenshot from c2 (this stores it in the DB and posts it as a PR comment with the images embedded;
+      plus one `--shot <png>` per screenshot from c2 and optionally `--findings <json>` (this stores the review and structured findings in the DB, strips any ```` ```findings ```` block, and posts the Markdown PR comment with the images embedded;
       tp uploads them to the repo's `ticket-pilot-screenshots` branch).
 2. Never approve/merge via GitHub, never push (tp's screenshot upload is the only allowed write), never edit the PR branch, never touch Asana.
 3. Finish with a short list: PR -> verdict -> one-line summary.

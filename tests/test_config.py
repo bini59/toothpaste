@@ -76,7 +76,7 @@ def old_repo_rules(st):
 
 # settings added after the pre-TP-49 files (local runner, milestones): an imported file without them reads the code defaults
 RUNNER_KEYS = ("asana_enabled", "worktree_root", "clone_root", "branch_prefix", "agent_max_min", "milestone_tag", "agent_asana_write",
-               "owner_name", "lan_share", "theme", "agents", "agent_instructions", "update")
+               "owner_name", "lan_share", "theme", "agents", "agent_instructions", "update", "skills", "garden")
 
 
 def tp91(pm):
@@ -219,6 +219,9 @@ class ConfigTest(unittest.TestCase):
                ("repo.site.depends_on", "shop", "목록"), ("repo.site.depends_on", ["ghost"], "레포 목록"),
                ("repo.site.depends_on", ["site"], "자기 자신"), ("repo.site.depends_on", ["shop", "shop"], "두 번"),
                ("global.update.check_min", 9, "10~10080"), ("global.update.auto", "yes", "true 또는 false"),
+               ("global.skills", ["pstack"], "객체"), ("global.skills.bundled", "pstack", "목록"),
+               ("global.skills.bundled", ["pstack", "pstack"], "두 번"),
+               ("global.skills.bundled", ["unknown-pack"], "알 수 없는 번들 팩"),
                ("repo.shop.deploy.prod.release", False, "true만"),
                ("repo.shop.deploy.staging", None, None)]  # shop has no staging: removing nothing is no change
         for path, val, why in bad:
@@ -237,6 +240,10 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(K.repo_checks("shop"), {"ci": True, "checks": []})
         G.set_path("global.update.check_min", 10)  # TP-186: the shortest interval
         self.assertEqual(core.settings()["update"], {"auto": False, "check_min": 10})
+        G.set_path("global.skills.bundled", [])
+        self.assertEqual(core.settings()["skills"], {"bundled": []})
+        G.set_path("global.skills.bundled", ["pstack"])
+        self.assertEqual(core.settings()["skills"], {"bundled": ["pstack"]})
 
     def test_depends_on_reaches_diff_queue(self):
         from ticket_pilot import diffs as F

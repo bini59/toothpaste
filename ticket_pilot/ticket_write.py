@@ -8,6 +8,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import urllib.parse
 
 from . import asana_write, core, milestone, notion, notion_tickets, notion_write, pipeline, wake
@@ -49,7 +50,7 @@ def _asana_result(task, project_gid):
             "url": task.get("permalink_url") or f"https://app.asana.com/0/{project_gid}/{gid}"}
 
 
-def _asana_create(con, project, args, parent, deps, is_milestone):
+def _asana_create(con, project, args, parent, deps, is_milestone, *, allow_gardener=False):
     st = core.settings()
     pg = project.get("asana_gid")
     if not pg or not st.get("asana_enabled", True):
@@ -88,7 +89,7 @@ def _asana_create(con, project, args, parent, deps, is_milestone):
     if tags and not st.get("asana_workspace_gid"):
         raise CreateError("invalid_argument", core.NO_WORKSPACE)
     try:
-        task = asana_write.create(pg, args.title, args.body, assignee, tags, parent, log=None)
+        task = asana_write.create(pg, args.title, args.body, assignee, tags, parent, log=None, allow_gardener=allow_gardener)
     except asana_write.CreateRecordError as e:
         raise CreateError("upstream_error", str(e), created=_asana_result(e.task, pg)) from e
     result = _asana_result(task, pg)
@@ -112,7 +113,7 @@ def _asana_create(con, project, args, parent, deps, is_milestone):
     return result
 
 
-def _notion_create(project, args, parent, deps, is_milestone, *, with_subtasks):
+def _notion_create(project, args, parent, deps, is_milestone, *, with_subtasks, allow_gardener=False):
     cfg = project.get("notion") or {}
     if not cfg.get("data_source_id") or not cfg.get("connection_id"):
         raise CreateError("source_unsupported", "프로젝트에 Notion 작업 DB를 연결하세요")
@@ -128,7 +129,7 @@ def _notion_create(project, args, parent, deps, is_milestone, *, with_subtasks):
                                 tag=args.tag, status=None, due=None, parent=parent if args.parent else None,
                                 depends_on=deps or None)
     return notion_write.run(values, milestone=parent if args.milestone else None, milestone_parent=is_milestone,
-                            with_subtasks=with_subtasks)
+                            with_subtasks=with_subtasks, allow_gardener=allow_gardener)
 
 
 def _github_issue_ref(ref, *, error_code, label):
@@ -160,10 +161,10 @@ def _github_issue(ref, *, error_code, label, check_owner=None, for_milestone=Fal
 
 
 def _github_create(con, project, args, parent, deps, is_milestone, actor):
-    repo = core.default_repo(project)
+    repo = getattr(args, "repo", None) or core.default_repo(project)
     gh = core.project_map()["repos"].get(repo, {}).get("github")
     if not gh:
-        raise CreateError("source_unsupported", "프로젝트의 기본 레포에 GitHub 저장소를 설정하세요")
+        raise CreateError("source_unsupported", "프로젝트의 대상 레포에 GitHub 저장소를 설정하세요")
     prefix = pipeline.issue_repos()[repo][0]
     tags = [core.settings()["milestone_tag"]] if is_milestone else [pipeline.ISSUE_LABEL, *(args.tag or [])]
     body = {"title": args.title, "body": args.body or "", "labels": list(dict.fromkeys(tags))}
@@ -195,7 +196,8 @@ def _github_create(con, project, args, parent, deps, is_milestone, actor):
 
 def create(project, args, *, is_milestone=False):
     try:
-        actor = asana_write.write_actor(agents_only=False)
+        allow_gardener = not is_milestone
+        actor = asana_write.write_actor(agents_only=False, allow_gardener=allow_gardener)
         with_subtasks = is_milestone and bool(args.subtask)
         if is_milestone or args.milestone is not None:
             supported, reason = milestone.supported(project, for_subtasks=with_subtasks or args.milestone is not None)
@@ -207,18 +209,27 @@ def create(project, args, *, is_milestone=False):
                 or any(not d.strip() for d in deps_raw)
                 or (ref is not None and not ref.strip())):
             raise CreateError("invalid_argument", "제목, 태그, 부모와 선행 작업 값은 비워 둘 수 없어요")
+        target_repo = getattr(args, "repo", None)
+        if target_repo is not None:
+            if not target_repo.strip() or not any(r.get("repo") == target_repo for r in project.get("repos") or []):
+                raise CreateError("invalid_argument", f"프로젝트 '{project['id']}'에 연결되지 않은 레포예요: {target_repo}")
         source = project["source"]
         if source not in ("asana", "notion", "github"):
             raise CreateError("source_unsupported", "이 프로젝트에 티켓 출처를 설정하세요")
         con = core.db()
-        parent = _resolve_gid(con, ref, source, for_milestone=bool(args.milestone)) if ref else None
-        deps = list(dict.fromkeys(_resolve_gid(con, d.strip(), source, error_code="dep_not_found", label="선행 작업")
-                                  for d in deps_raw))
-        if source == "asana":
-            return _asana_create(con, project, args, parent, deps, is_milestone)
-        if source == "notion":
-            return _notion_create(project, args, parent, deps, is_milestone, with_subtasks=with_subtasks)
-        return _github_create(con, project, args, parent, deps, is_milestone, actor)
+        try:
+            parent = _resolve_gid(con, ref, source, for_milestone=bool(args.milestone)) if ref else None
+            deps = list(dict.fromkeys(_resolve_gid(con, d.strip(), source, error_code="dep_not_found", label="선행 작업")
+                                      for d in deps_raw))
+            if source == "asana":
+                return _asana_create(con, project, args, parent, deps, is_milestone, allow_gardener=allow_gardener)
+            if source == "notion":
+                return _notion_create(project, args, parent, deps, is_milestone, with_subtasks=with_subtasks,
+                                      allow_gardener=allow_gardener)
+            return _github_create(con, project, args, parent, deps, is_milestone, actor)
+        finally:
+            if threading.current_thread() is not threading.main_thread():
+                con.close()
     except notion_write.DepNotFound as e:
         raise CreateError("dep_not_found", str(e)) from e
     except notion.PageNotFound as e:
@@ -394,7 +405,7 @@ def register(parsers):
         group = parsers.add_parser(name, help="프로젝트 설정에 따라 티켓 또는 마일스톤 생성·조회")
         sub = group.add_subparsers(dest="op", required=True)
         p = sub.add_parser("create")
-        p.set_defaults(fn=command, parent=None, milestone=None, tag=None, depends_on=None)
+        p.set_defaults(fn=command, parent=None, milestone=None, tag=None, depends_on=None, repo=None)
         p.add_argument("--project", required=True, help="프로젝트 설정의 ID")
         p.add_argument("--title", required=True)
         p.add_argument("--body")
@@ -408,6 +419,7 @@ def register(parsers):
             ls.add_argument("--query", "-q", dest="query_opt", help="제목 검색어 (선택)")
             ls.add_argument("--json", action="store_true", help="JSON 형식으로 출력")
         else:
+            p.add_argument("--repo", help="GitHub 출처 프로젝트에서 이슈를 생성할 레포 (기본: 기본 레포)")
             p.add_argument("--tag", action="append")
             p.add_argument("--depends-on", action="append", help="선행 작업 티켓 키 또는 gid (반복 가능)")
             parent = p.add_mutually_exclusive_group()

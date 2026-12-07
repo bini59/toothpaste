@@ -318,4 +318,25 @@ CREATE TABLE IF NOT EXISTS routine_builder_messages (
 CREATE INDEX IF NOT EXISTS routine_builder_messages_chat ON routine_builder_messages(chat_id, id);
 """
 
-SCHEMA = SCHEMA + ROUTINE_TABLES
+REVIEW_FINDINGS_TABLES = """
+CREATE TABLE IF NOT EXISTS review_findings (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  review_id INTEGER NOT NULL REFERENCES reviews(id),
+  repo TEXT NOT NULL DEFAULT '',
+  pr_url TEXT NOT NULL,
+  head_sha TEXT NOT NULL,
+  category TEXT NOT NULL,
+  path TEXT NOT NULL DEFAULT '',
+  symbol TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL,
+  rule_candidate TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open',
+  encoded_by TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS review_findings_repo_status ON review_findings(repo, status);
+CREATE INDEX IF NOT EXISTS review_findings_review_id ON review_findings(review_id);
+CREATE INDEX IF NOT EXISTS review_findings_pr_url ON review_findings(pr_url);
+"""
+
+SCHEMA = SCHEMA + ROUTINE_TABLES + REVIEW_FINDINGS_TABLES

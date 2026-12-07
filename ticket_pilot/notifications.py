@@ -3,7 +3,8 @@
   ms_ready  every subtask of a milestone is in: the owner has to press 마일스톤 작업 완료 (milestone.notify_ready)
   deploy    a release row finished done/failed (release._finish: train + 배포 page), or a PR merged elsewhere is live (track)
   blocked   an agent stopped with BLOCKED (ws-set, rework cap, exit without ready): the owner has to answer (TP-138)
-  routine   a user-defined automation (routine) run finished (completed/failed/timeout) according to notify_mode"""
+  routine   a user-defined automation (routine) run finished (completed/failed/timeout) according to notify_mode
+  gardener  codebase gardener created one or more structural-enforcement tickets (no-op runs send no alert)"""
 from __future__ import annotations
 
 import json
@@ -18,6 +19,16 @@ from .storage.records import preserve_pending_reply
 def add(con, kind: str, title: str, body: str, href: str, ticket_gid: str | None = None, *, ts=None) -> int:
     return con.execute("INSERT INTO notifications(ts,kind,ticket_gid,title,body,href) VALUES(?,?,?,?,?,?)",
                        (ts or now(), kind, ticket_gid, title, body, href)).lastrowid
+
+
+def gardener(con, repo: str, tickets: list[str], note: str = "", *, href: str = "#gardener", ts=None) -> int | None:
+    """Create an inbox notification only when gardener created at least one ticket (no-op sends nothing)."""
+    keys = [t.strip() for t in (tickets or []) if isinstance(t, str) and t.strip()]
+    if not keys:
+        return None
+    shown = ", ".join(keys[:3]) + (f" 외 {len(keys) - 3}건" if len(keys) > 3 else "")
+    title = f"[정원사] {repo}: 티켓 {len(keys)}건 발행 ({shown})"
+    return add(con, "gardener", title, (note or "").strip(), href or "#gardener", ts=ts)
 
 
 def milestone_href(parent_gid: str) -> str:

@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -16,6 +17,7 @@ from . import metrics_usage as MU
 from . import milestone as M
 from . import notifications as N
 from . import notion, notion_tickets
+from . import review_findings as RF
 from . import runner as R
 from . import wake
 from .briefs import find_brief, render_agent_brief, slug, write_brief
@@ -128,7 +130,7 @@ def screenshot(url: str, out: str, wait_ms: int = 3000, device: str | None = Non
 
 
 def review_save(pr_url: str, sha: str, verdict: str, file: str, summary: str, post: bool = True, shots: list[str] = (),
-                *, manual=False, restage):
+                findings_file: str | None = None, *, manual=False, restage):
     if verdict not in VERDICT_LABEL:
         raise SystemExit("verdict must be approve|changes|blocked")
     if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):  # a bad sha (e.g. "undefined") hides the approve button
@@ -137,10 +139,25 @@ def review_save(pr_url: str, sha: str, verdict: str, file: str, summary: str, po
     p = con.execute("SELECT p.*, t.key FROM prs p JOIN tickets t ON t.gid=p.ticket_gid WHERE p.url=?", (pr_url,)).fetchone()
     if not p:
         raise SystemExit(f"unknown PR {pr_url}; run `tp scan` first")
-    body = Path(file).read_text().strip()
+    raw_body = Path(file).read_text(encoding="utf-8").strip()
+    body, raw_blocks = RF.extract_findings_blocks(raw_body)
     for f in shots:
         if not Path(f).is_file():
             raise SystemExit(f"screenshot not found: {f}")
+    if findings_file is not None and not Path(findings_file).is_file():
+        raise SystemExit(f"findings file not found: {findings_file}")
+    if findings_file is not None:
+        try:
+            findings_text = Path(findings_file).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            parsed_findings, warnings = [], [f"cannot read findings file {findings_file}: {e}"]
+        else:
+            parsed_findings, warnings = RF.parse_findings_payload(findings_text)
+    else:
+        parsed_findings, warnings = RF.parse_findings_blocks(raw_blocks)
+    warn_msg = "; ".join(warnings) if warnings else None
+    if warn_msg:
+        print(f"warning: review findings parse issue: {warn_msg}", file=sys.stderr)
     comment_url = None
     if post:
         if shots:  # upload before posting so a failure leaves the PR unreviewed and the next run retries
@@ -153,10 +170,13 @@ def review_save(pr_url: str, sha: str, verdict: str, file: str, summary: str, po
         out = run(["gh", "pr", "comment", pr_url, "--body-file", f.name], timeout=120)
         comment_url = out.stdout.strip().splitlines()[-1] if out.stdout.strip() else None
     review_log = os.environ.get("TP_REVIEW_LOG") if os.environ.get("TP_AGENT") == "auto-review" else None
-    con.execute("""INSERT INTO reviews(pr_url,ticket_gid,head_sha,verdict,summary,body,comment_url,posted,created_at,
-                                       manual,agent_log) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                (pr_url, p["ticket_gid"], sha, verdict, summary, body, comment_url, int(bool(comment_url)), now(),
-                 int(manual), review_log))
+    ts = now()
+    cur = con.execute("""INSERT INTO reviews(pr_url,ticket_gid,head_sha,verdict,summary,body,comment_url,posted,created_at,
+                                           manual,agent_log) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                      (pr_url, p["ticket_gid"], sha, verdict, summary, body, comment_url, int(bool(comment_url)), ts,
+                       int(manual), review_log))
+    saved_info = RF.save_findings(con, cur.lastrowid, parsed_findings, repo=p["repo"] or "", pr_url=pr_url,
+                                  head_sha=sha, created_at=ts)
     event(con, "review", f"{p['key']} PR #{p['number']}: {verdict}", p["ticket_gid"])
     if manual and verdict == "changes":
         event(con, "manual_rework", f"{p['key']} PR #{p['number']}: 수정 요청", p["ticket_gid"])
@@ -168,7 +188,12 @@ def review_save(pr_url: str, sha: str, verdict: str, file: str, summary: str, po
     wake_target = {"approve": "release", "changes": "dispatch", "blocked": "review"}[verdict]
     wake.notify((wake_target,), reason=f"review:{verdict}", con=con,
                 ticket_gids=[p["ticket_gid"]], run_ids=[p["run_id"]])
-    print(json.dumps({"saved": True, "comment_url": comment_url}))
+    result = {"saved": True, "comment_url": comment_url, "findings_saved": saved_info["saved"]}
+    if saved_info["skipped_duplicate"]:
+        result["findings_skipped_duplicate"] = saved_info["skipped_duplicate"]
+    if warn_msg:
+        result["findings_warning"] = warn_msg
+    print(json.dumps(result))
 
 
 # ---------------------------------------------------------------- retries
