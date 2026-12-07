@@ -37,6 +37,7 @@ Docker로 실행하기(선택, 기본은 위의 호스트 설치):
 - `--apply`는 `docker/compose.override.yaml`을 쓰고, 컨테이너에서 실행 중인 작업이 없으면 컨테이너를 다시 만들어요(있으면 나중에 실행할 명령을 알려 줘요). 다시 만들기가 실패하면 전의 override로 되돌려요. 컨테이너가 꺼져 있었다면 시작한 뒤 한 번 더 실행하세요(폴더 권한). 직접 만들었거나 tp가 쓴 뒤 고친 override(`tp mode docker`가 쓴 것 포함)는 바꾸지 않고 옮겨 넣을 줄(또는 새 파일 내용)과 그 설치의 compose 파일(업데이트 관리자가 있으면 `compose.update.yaml` 포함)로 컨테이너를 다시 만드는 명령을 보여 줘요. tp가 쓴 파일은 마지막 줄의 `# tp-sha256:`로 알아봐요. 이 서명이 없는 예전 `tp mode docker` 파일에 등록 경로 하나가 빠져 있고 그 경로가 지금 있으면, 전환 때 없었는지 직접 지웠는지 알 수 없어 바꾸지 않고 새 파일 내용을 보여 줘요(지운 경로면 거기서도 빼고 넣으세요).
 - 호스트에서 고치면 폴더 안의 변경은 바로 보여요. 파일 하나로 연결된 것(`CLAUDE.md` 등)을 새 파일로 바꿔 저장하는 편집기로 고치면 컨테이너를 다시 시작해야 보여요. 호스트에 새 대상을 만들면 `bin/tp mode agents --apply`를 다시 실행하세요.
 - 연결한 파일은 읽기 전용이라 컨테이너 대시보드의 스킬·지침·MCP 편집으로는 바꿀 수 없어요. 호스트에서 고치세요.
+- `tp mode agents`로 호스트의 스킬 폴더를 `:ro`로 연결한 경우 컨테이너 시작 시 해당 경로의 번들 스킬 자동 동기화는 건너뛰어요. 호스트에서 `bin/tp skills sync`를 실행하세요.
 
 Docker 모드 외부 공개(선택, Cloudflare Tunnel). 모든 접속이 GitHub 로그인을 거치는 Docker 모드에서만 써요(호스트 설치는 공개하지 마세요):
 1. Cloudflare Zero Trust → Networks → Tunnels → 터널 만들기 → 토큰을 복사해 `docker/.env`의 `TUNNEL_TOKEN`에 넣습니다.
@@ -541,6 +542,7 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
   - **스킬 설치**에서 이름과 위치를 고르고 `SKILL.md` 내용을 입력하거나 UTF-8 Markdown 파일을 올리세요. 지원 파일이 있으면 스킬 폴더 하나를 ZIP으로 올리세요. `SKILL.md`는 256KB, ZIP은 압축을 풀었을 때 10MB와 항목 256개까지 받을 수 있어요. `SKILL.md`의 첫 부분에 `name`과 `description`을 적으세요.
   - 스킬을 선택하면 내용을 읽고 **내용 저장**으로 편집할 수 있어요. **비활성화**는 패키지를 옆의 `skills.disabled` 폴더로 옮겨 검색 경로에서 빼고, **활성화**는 원래 위치로 돌려보내요. 표시되는 상태는 폴더의 위치를 기준으로 하며 CLI에 설정한 별도 규칙도 적용돼요. **삭제**는 확인 후 지원 파일까지 포함한 스킬 폴더를 지워요. 지원 폴더를 읽을 수 없을 때도 `SKILL.md`는 편집할 수 있어요. 활성화·비활성화와 삭제는 스킬 폴더 전체를 읽을 수 있어야 해요. 작업 중 변경 충돌이 발생하거나 폴더의 읽기 권한을 복구했다면 **내용 다시 불러오기**를 누른 후 다시 시도하세요. 심볼릭 링크는 링크만 이동하거나 삭제할 수 있고, 내용은 원본에서 관리해요.
   - 변경은 파일에 바로 저장돼요. 현재 에이전트 세션이 변경 사항을 다시 읽지 않으면 새 세션을 시작하세요. 저장소 변경을 새 티켓 워크트리에도 적용하려면 해당 티켓이 사용하는 기준 브랜치에 스킬 변경을 반영하세요.
+  - **번들 스킬 (`skills_bundled/pstack` · `tp skills sync`)**: toothpaste는 `pstack`의 단독 실행 가능한 핵심 스킬(`correct`, `no-comments`, `tdd`, `blast-radius`, `principle-*`)을 기본 번들(`skills_bundled/pstack`, 설정 `global.skills.bundled = ["pstack"]`)로 포함해요. `tp setup`과 Docker 컨테이너 기동(`tp run`) 시 각 에이전트 전역 스킬 경로(`codex`: `~/.agents/skills`, `claude`: `$CLAUDE_CONFIG_DIR/skills` 또는 `~/.claude/skills`, `agy`: `~/.gemini/config/skills`)로 자동 동기화되며, 수동 실행은 `bin/tp skills sync`(미리보기·diff 확인은 `bin/tp skills sync --check`, 비활성화는 `tp config set global.skills.bundled '[]'`)를 사용해요. 파일 체크섬 매니페스트(`.tp-bundled-manifest.json`)를 비교해 사용자가 수정한 스킬, 기존 커스텀 스킬, 심볼릭 링크, `skills.disabled`로 비활성화한 스킬은 덮어쓰지 않고 보존해요. `tp mode agents` 등으로 읽기 전용(`:ro`) 마운트된 경로는 오류 없이 건너뛰고 호스트에서 `tp skills sync`를 실행하도록 안내해요.
 - **에이전트 로그인**(활성 계정, 시작하기에서 같은 화면): 이 컴퓨터(127.0.0.1)에서만, Docker 모드에서는 `TP_ADMINS`만 할 수 있어요.
   - **codex**: 로그인을 누르면 코드와 주소가 나와요. 주소를 열어 코드를 넣으면 자동으로 끝나요(15분 안). 로그아웃은 `codex logout`과 같아요.
   - **claude**: 로그인을 누르면 Claude 로그인 주소가 나와요(`claude setup-token`, Claude 구독 필요). 브라우저에서 받은 코드를 붙여넣으면 1년짜리 토큰을 tp에 저장해요.
