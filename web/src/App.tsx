@@ -288,7 +288,7 @@ export default function App({ me }: { me: LanMe }) {
               </section>
               <Log s={s} role="reviews" syncing={syncing} />
             </>
-          ) : tab === "dispatch" || tab === "deploy" || tab === "cleanup" ? (
+          ) : tab === "dispatch" || tab === "deploy" || tab === "cleanup" || tab === "gardener" ? (
             <Log s={s} role={tab} syncing={syncing} />
           ) : (
             <Log s={s} syncing={syncing} />

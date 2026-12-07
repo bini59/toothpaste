@@ -14,8 +14,8 @@ from pathlib import Path
 
 from . import core
 
-AUTOMATION_TARGETS = ("dispatch", "review", "diff", "cleanup")
-TARGETS = ("dispatch", "review", "diff", "cleanup", "release")
+AUTOMATION_TARGETS = ("dispatch", "review", "diff", "cleanup", "gardener")
+TARGETS = ("dispatch", "review", "diff", "cleanup", "gardener", "release")
 DEBOUNCE_S = 0.5
 MAX_DEBOUNCE_S = 1.5
 POLL_S = 0.25

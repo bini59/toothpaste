@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import urllib.parse
 import uuid
 from contextlib import contextmanager
@@ -379,69 +380,74 @@ def list_milestones(con, cfg, query=None):
     return items
 
 
-def run(args, *, milestone=None, milestone_parent=False, with_subtasks=False):
-    if os.environ.get("TP_AGENT", "").startswith("auto-"):
+def run(args, *, milestone=None, milestone_parent=False, with_subtasks=False, allow_gardener=False):
+    tag = os.environ.get("TP_AGENT", "")
+    if tag.startswith("auto-") and not (allow_gardener and args.op == "create" and tag == "auto-gardener"):
         raise notion.NotionError("자동화 에이전트는 Notion 페이지를 수정할 수 없어요")
     con = core.db()
-    pid = args.project
-    if args.op != "create":
-        ticket = con.execute("""SELECT gid, key, project_gid, url FROM tickets WHERE gid LIKE 'notion:%'
-                                AND (lower(key)=lower(?) OR gid=?)""", (args.ticket, args.ticket)).fetchone()
-        if not ticket:
-            raise notion.NotionError(f"Notion 티켓을 찾을 수 없어요: {args.ticket}")
-        # Shared databases can have several projects; dispatch ownership does not select the chat's account.
-        if pid is None:
-            pid = ticket["project_gid"].removeprefix("notion:")
-    cfg = notion_tickets.project_config(con, pid)
-    if not cfg:
-        raise notion.NotionError(f"프로젝트 {pid}에 연결된 Notion 데이터베이스가 없어요")
-    pages = ProjectPages(con, cfg)
-    if milestone_parent:
-        if with_subtasks:
-            pages.milestone_task_filters()
-        if cfg["milestone_data_source_id"] != pages.source:
-            pages = ProjectPages(con, cfg, source=cfg["milestone_data_source_id"])
-    if args.op == "create":
-        page = pages.create(args, milestone=milestone, milestone_parent=milestone_parent)
-        page_id = page.get("id")
-        if not notion.valid_id(page_id):
-            raise notion.NotionError("생성 응답의 페이지 ID를 확인할 수 없어요. 프로젝트 DB를 확인하세요")
-        gid, key = "notion:" + page_id, notion_tickets.ticket_key(page_id)
-        url = page.get("url") or "https://www.notion.so/" + page_id.replace("-", "")
-    else:
-        gid, key, url = ticket["gid"], ticket["key"], ticket["url"]
-        page_id = gid.removeprefix("notion:")
-        with page_lock(page_id):
-            page = pages.client.page(page_id, pages.source)
-            if args.op == "update":
-                pages.update(page, args)
-            elif args.op == "tag":
-                pages.apply_properties(page, pages.tag_change(page, args.name, args.remove))
-            elif args.op == "status":
-                if args.value is None:
-                    return {"key": key, "options": pages.column("status")["options"]}
-                pages.apply_properties(page, pages.status_change(page, args.value))
-            else:
-                pages.comment(page_id, args.text)
-    result = {"key": key, "gid": gid, "url": url}
-    actor = os.environ.get("TP_AGENT") or "cli"
     try:
-        with con:
-            if args.op == "create" and not milestone_parent:
-                # Return a usable key before sync, including when the page doesn't match the import filter.
-                ts = core.now()
-                inserted = con.execute("""INSERT INTO tickets(gid,key,name,url,project_gid,assigned,first_seen,last_seen)
-                                          VALUES(?,?,?,?,?,0,?,?) ON CONFLICT(gid) DO NOTHING""",
-                                       (gid, key, args.title, url, "notion:" + pid, ts, ts))
-                if inserted.rowcount:
-                    notion_tickets.page_edited(con, gid, page, pages.source, pages.schema)
-            core.event(con, "notion_write", f"{actor} · {pid} · {key} · {args.op}", gid)
-    except sqlite3.Error as e:
-        message = f"Notion 요청은 처리됐어요 ({key} {url}). 로컬 DB 기록을 저장할 수 없어요"
+        pid = args.project
+        if args.op != "create":
+            ticket = con.execute("""SELECT gid, key, project_gid, url FROM tickets WHERE gid LIKE 'notion:%'
+                                    AND (lower(key)=lower(?) OR gid=?)""", (args.ticket, args.ticket)).fetchone()
+            if not ticket:
+                raise notion.NotionError(f"Notion 티켓을 찾을 수 없어요: {args.ticket}")
+            # Shared databases can have several projects; dispatch ownership does not select the chat's account.
+            if pid is None:
+                pid = ticket["project_gid"].removeprefix("notion:")
+        cfg = notion_tickets.project_config(con, pid)
+        if not cfg:
+            raise notion.NotionError(f"프로젝트 {pid}에 연결된 Notion 데이터베이스가 없어요")
+        pages = ProjectPages(con, cfg)
+        if milestone_parent:
+            if with_subtasks:
+                pages.milestone_task_filters()
+            if cfg["milestone_data_source_id"] != pages.source:
+                pages = ProjectPages(con, cfg, source=cfg["milestone_data_source_id"])
         if args.op == "create":
-            raise CreateRecordError(message, result) from e
-        raise notion.NotionError(message) from e
-    return result
+            page = pages.create(args, milestone=milestone, milestone_parent=milestone_parent)
+            page_id = page.get("id")
+            if not notion.valid_id(page_id):
+                raise notion.NotionError("생성 응답의 페이지 ID를 확인할 수 없어요. 프로젝트 DB를 확인하세요")
+            gid, key = "notion:" + page_id, notion_tickets.ticket_key(page_id)
+            url = page.get("url") or "https://www.notion.so/" + page_id.replace("-", "")
+        else:
+            gid, key, url = ticket["gid"], ticket["key"], ticket["url"]
+            page_id = gid.removeprefix("notion:")
+            with page_lock(page_id):
+                page = pages.client.page(page_id, pages.source)
+                if args.op == "update":
+                    pages.update(page, args)
+                elif args.op == "tag":
+                    pages.apply_properties(page, pages.tag_change(page, args.name, args.remove))
+                elif args.op == "status":
+                    if args.value is None:
+                        return {"key": key, "options": pages.column("status")["options"]}
+                    pages.apply_properties(page, pages.status_change(page, args.value))
+                else:
+                    pages.comment(page_id, args.text)
+        result = {"key": key, "gid": gid, "url": url}
+        actor = os.environ.get("TP_AGENT") or "cli"
+        try:
+            with con:
+                if args.op == "create" and not milestone_parent:
+                    # Return a usable key before sync, including when the page doesn't match the import filter.
+                    ts = core.now()
+                    inserted = con.execute("""INSERT INTO tickets(gid,key,name,url,project_gid,assigned,first_seen,last_seen)
+                                              VALUES(?,?,?,?,?,0,?,?) ON CONFLICT(gid) DO NOTHING""",
+                                           (gid, key, args.title, url, "notion:" + pid, ts, ts))
+                    if inserted.rowcount:
+                        notion_tickets.page_edited(con, gid, page, pages.source, pages.schema)
+                core.event(con, "notion_write", f"{actor} · {pid} · {key} · {args.op}", gid)
+        except sqlite3.Error as e:
+            message = f"Notion 요청은 처리됐어요 ({key} {url}). 로컬 DB 기록을 저장할 수 없어요"
+            if args.op == "create":
+                raise CreateRecordError(message, result) from e
+            raise notion.NotionError(message) from e
+        return result
+    finally:
+        if threading.current_thread() is not threading.main_thread():
+            con.close()
 
 
 def command(args):

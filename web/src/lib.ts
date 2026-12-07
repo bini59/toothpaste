@@ -89,6 +89,7 @@ export const ROLES = {
     err: /^(cmd_\w*diff|approvals|track|release|deploys?)\b|staging merge failed/,
   },
   cleanup: { label: "청소부", re: /cleanup/i, kinds: ["cleanup"], err: /^(cmd_\w*cleanup|cleanup)\b/ },
+  gardener: { label: "정원사", re: /gardener/i, kinds: ["gardener"], err: /^(cmd_\w*gardener|precheck-gardener|gardener)\b/ },
 } as const;
 export type Role = keyof typeof ROLES;
 export const ofRole = (role: Role, e: { kind: string; message: string }) =>

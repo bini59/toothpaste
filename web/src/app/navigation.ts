@@ -1,7 +1,7 @@
 import {
   Activity, Armchair, ArrowUpCircle, Brush, ChartNoAxesCombined, CircleHelp, ClipboardList, Flag,
   FolderGit2, GitPullRequest, History as HistoryIcon, Inbox as InboxIcon, LayoutDashboard, ListChecks,
-  Milestone, Minimize2, Package, Plus, Rocket, ScrollText, Settings as SettingsIcon, Timer,
+  Milestone, Minimize2, Package, Plus, Rocket, ScrollText, Settings as SettingsIcon, Sprout, Timer,
 } from "lucide-react";
 import { ROLES } from "../lib";
 import type { Project } from "../types";
@@ -23,6 +23,7 @@ export const TABS = {
   reviews: { label: ROLES.reviews.label, icon: GitPullRequest, group: MONITORING },
   deploy: { label: ROLES.deploy.label, icon: Package, group: MONITORING },
   cleanup: { label: ROLES.cleanup.label, icon: Brush, group: MONITORING },
+  gardener: { label: ROLES.gardener.label, icon: Sprout, group: MONITORING },
   log: { label: "전체 로그", icon: ScrollText, group: MONITORING },
   jobs: { label: "시스템 자동화", icon: Timer, group: MONITORING },
   history: { label: "설정 이력", icon: HistoryIcon, group: MONITORING },

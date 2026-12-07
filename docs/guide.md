@@ -66,7 +66,7 @@ Docker로 바꾼 동안에는 호스트 설치용 `tp update`, `tp setup`, `tp m
 4. 사용자 이름: 에이전트가 질문하거나 보고할 때 부르는 이름.
 5. 첫 프로젝트를 추가할 때 GitHub 레포와 티켓 출처(Asana 프로젝트, GitHub 이슈, Notion 데이터베이스)를 고릅니다.
 
-`tp tick`이 1분마다 안전망으로 돌며, 티켓 생성·에이전트 종료·`tp ws-set`·체크/리뷰 완료·대시보드 승인/배포/답장 같은 상태 변화가 생기면 이벤트 기반 즉시 트리거(`tp wake`)가 1~2초 안에 다음 단계를 바로 이어서 실행합니다. (터미널에서 수동으로 깨울 때는 `tp wake <dispatch|review|diff|cleanup|release>`를 사용해요.)
+`tp tick`이 1분마다 안전망으로 돌며, 티켓 생성·에이전트 종료·`tp ws-set`·체크/리뷰 완료·대시보드 승인/배포/답장 같은 상태 변화가 생기면 이벤트 기반 즉시 트리거(`tp wake`)가 1~2초 안에 다음 단계를 바로 이어서 실행합니다. (터미널에서 수동으로 깨울 때는 `tp wake <dispatch|review|diff|cleanup|gardener|release>`를 사용해요.)
 
 대시보드 화면:
 
@@ -95,11 +95,11 @@ Docker로 바꾼 동안에는 호스트 설치용 `tp update`, `tp setup`, `tp m
     **대화가 압축됐어요** 구분선이 생기고, 다음 메시지는 요약을 담은 새 세션에서 시작해요.
     이전 메시지는 화면에서 계속 볼 수 있어요.
 - **전체 티켓**: 모든 티켓 목록. 프로젝트와 레포 연결은 프로젝트 → 설정에서 보고 고쳐요.
-- **모니터링**: 사이드바에서 **모니터링**을 열면 **지표**, **배차 담당**, **리뷰어**, **배포 담당**, **청소부**, **전체 로그**, **시스템 자동화**, **설정 이력**으로 이동할 수 있어요.
+- **모니터링**: 사이드바에서 **모니터링**을 열면 **지표**, **배차 담당**, **리뷰어**, **배포 담당**, **청소부**, **정원사**, **전체 로그**, **시스템 자동화**, **설정 이력**으로 이동할 수 있어요.
   상세 화면 상단의 **모니터링**을 누르면 목록으로 돌아가요. 검색(`⌘K` / `Ctrl+K`)과 저장해 둔 주소로도 각 화면을 바로 열 수 있어요.
   **설정 이력**에서 누가 언제 어떤 설정을 바꿨는지 보고 범위·사람·기간으로 걸러요.
   **지표**에서 핵심 수치, 일별 추이, 시점 전후 비교, GitHub Actions CI / CD 시간, Claude 채팅 압축 집계와 기록을 확인해요.
-- **설정**: 전역 값. 메뉴는 **에이전트**(활성 계정, 투입·리뷰·검사 카드), **Git · GitHub**(연결, 경로, GitHub 이슈), **Asana**(연결, 태그, 숨김 프로젝트), **Notion**(로그인, 연결 계정·워크스페이스), **배포 열차**, **테마**, **고급**(사용자 이름, 업데이트, 내보내기, 실행 방식, 로컬망 공유). 레포 설정은 **프로젝트 → 설정 → 레포별 설정**에서 열어요.
+- **설정**: 전역 값. 메뉴는 **에이전트**(활성 계정, 투입·리뷰·검사 카드), **스킬**, **MCP**, **Git · GitHub**(연결, 경로, GitHub 이슈), **Asana**(연결, 태그, 숨김 프로젝트), **Notion**(로그인, 연결 계정·워크스페이스), **배포 열차**, **정원사**, **테마**, **고급**(사용자 이름, 업데이트, 내보내기, 실행 방식, 로컬망 공유). 레포 설정은 **프로젝트 → 설정 → 레포별 설정**에서 열어요.
 - **업데이트**: 새 버전이 있을 때만 사이드바에 나옵니다.
 - **도움말**: 이 설명서.
 
@@ -502,6 +502,23 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
 - 사용자가 직접 중지한 실행(`stopped`)은 모든 정책에서 알림을 생략해요.
 - 생성된 알림은 사이드바 **수신함**(`/api/chat/inbox`)에 표시되고 실시간 SSE(`automations`·`projects`·`chat` 토픽)로 자동 갱신돼요. 브라우저 알림을 허용해 두면 새 실행 알림이 바로 뜨며, 수신함 항목이나 브라우저 알림을 누르면 읽음 처리되고 해당 실행 상세(`#automations/<id>/runs/<run_id>`)로 이동해요.
 
+## gardener · 코드베이스 정원사
+반복 실수를 주기적으로 분석해 구조적 강제 장치 도입 티켓을 발행하는 내장 자동화.
+
+- **역할과 경계**: 정원사(`gardener`, 60분마다 precheck)는 **읽기·분석 + `tp ticket create` + `tp gardener record` 전용**이에요. 대상 레포 코드를 직접 수정하거나, PR을 직접 열거나, 머지·배포·워크트리 삭제를 하지 않아요. 발행된 티켓은 일반 파이프라인(`dispatch → worktree → tp check → AI 리뷰 → 승인 → cleanup`)을 그대로 탑니다.
+- **전역·레포 2중 opt-in**:
+  - 전역 스위치: **설정 → 정원사**(`global.garden.enabled`, 기본 `false`). Mac·서버 이중 설치본에서 중복 실행을 막기 위해 담당 설치본에서만 켜세요.
+  - 레포별 설정: **프로젝트 → 설정 → 레포별 설정 → 정원사**(`repo.<이름>.garden`, 기본 `enabled: false`, `interval: "weekly"`, `max_prs: 1`, `min_occurrences: 2`, `min_merged_prs: 1`, `scope: ["findings", "checks", "reverts"]`, `prose_audit: false`).
+- **Precheck 조건**(`tp precheck-gardener`): 아래 4가지를 모두 만족하는 레포가 1개 이상일 때만 AI 분석을 실행해요.
+  1. `global.garden.enabled`와 `repo.<이름>.garden.enabled`가 모두 `true`
+  2. 마지막 실행(`gardener_runs.<레포>.last_run_at`) 이후 `interval`(`daily` 1일 / `weekly` 7일 / `biweekly` 14일 / `monthly` 30일) 경과
+  3. 지난 실행 이후 머지된 PR 수 ≥ `min_merged_prs`이거나 새 `open` 상태 `review_findings` 존재
+  4. 해당 레포에 현재 열린 정원사 티켓(`[gardener]` 또는 `gardener` 태그)과 열린 정원사 PR이 없음
+- **분석과 티켓 발행**: `open` 상태 `review_findings`, `verdict='changes'` 리뷰, `checks` 실패/소요시간 이력(실수 차단 없이 시간만 쓰는 체크 제거 제안 포함), 리버트 커밋, `AGENTS.md` 규칙↔강제 장치 표를 함께 보고 `(category, path, symbol)` 기준으로 **서로 다른 PR 수 ≥ `min_occurrences`** 인 반복 실수만 선별해요. 티켓 본문에는 `/correct` 5단계 지침(가장 높은 강제 단계 선택, 과거 실수 커밋/diff 실패 증명 로그 첨부, `repos.<이름>.checks` 등록 제안, `AGENTS.md` 표 갱신·중복 문장 제거·예외 표기, `review_findings`를 `encoded`로 갱신)이 포함돼요.
+- **무알림 no-op**: 발행할 티켓이 없으면 `tp gardener record --repo <레포> --note "..."`만 기록하고 수신함 알림을 보내지 않아요.
+- **수동 `/no-prose` 감사**: `prose_audit`는 기본 `false`이며 정기 자동화에서는 실행하지 않아요. 레포 설정에서 **수동 `/no-prose` 감사 허용**을 켜고 저장한 뒤 대시보드의 **/no-prose 감사 티켓 발행** 버튼 또는 `bin/tp gardener prose-audit --repo <레포>`(강제 실행 `--force`)로 별도 티켓을 1건 발행해요.
+- **CLI**: `bin/tp gardener status [--json]`, `bin/tp gardener queue [--repo R] [--all] [--json]`, `bin/tp gardener record --repo R [--ticket KEY ...] [--url URL] [--note "..."]`, `bin/tp gardener prose-audit --repo R [--force]`, `bin/tp precheck-gardener`.
+
 ## agent · 에이전트 규칙
 에이전트(티켓, 채팅)가 해도 되는 것과 안 되는 것.
 
@@ -519,7 +536,7 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
   `tp dev status --worktree .`으로 상태를 확인하고, `tp screenshot --url <출력된 URL> --repo . --out shot.png`로 캡처한 뒤
   `tp dev stop --worktree .`으로 종료해요. 티켓 worktree를 자동으로 정리할 때도 tp가 띄운 서버를 함께 꺼요.
 - **채팅 에이전트**: 레포 checkout은 읽기 전용입니다. 실험은 /tmp clone에서. 티켓과 마일스톤을 만들어 달라고 하면 `tp ticket create`와 `tp milestone create`만 사용합니다(`tp asana create`, `tp notion create`, `gh issue create`, 외부 MCP 도구 사용 금지; 일반 문서 작성은 허용).
-- **티켓·마일스톤 생성 경로**: 채팅·티켓 에이전트(`TP_AGENT` 설정 시)에서는 `tp asana create`와 `tp notion create`가 차단됩니다. 기존 티켓 편집(`tp asana comment|update|tag`, `tp notion update|status|tag|comment`)은 유지됩니다.
+- **티켓·마일스톤 생성 경로**: 채팅·티켓 에이전트(`TP_AGENT` 설정 시)에서는 `tp asana create`와 `tp notion create`가 차단됩니다. 기존 티켓 편집(`tp asana comment|update|tag`, `tp notion update|status|tag|comment`)은 유지됩니다. 정원사 자동화(`auto-gardener`)만 `tp ticket create`를 사용할 수 있으며 다른 `auto-*` 자동화와 직접 Asana/Notion 수정은 계속 차단됩니다.
 - 기존 Notion 티켓은 프로젝트에 연결된 DB에서 `tp notion`으로 편집하고 댓글을 답니다. 명령 예시는 `tp guide ticket`에 있어요.
 - **Asana 편집**(`tp asana comment|update|tag`): tp가 토큰을 가지고 있으니 에이전트는 토큰을 찾거나 쓰지 않습니다.
   사용자나 티켓이 요청할 때, 또는 자기 티켓에 짧은 메모를 남길 때만 씁니다. 티켓 태그(`asana_tag`)를 붙이면 바로 티켓 에이전트가 투입돼요.
