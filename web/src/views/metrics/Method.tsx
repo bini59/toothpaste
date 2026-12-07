@@ -1,8 +1,7 @@
 export function Method() {
   return (
     <div className="space-y-3 text-sm leading-relaxed text-text-muted">
-      <p>상단의 <strong>주별 / 일별</strong> 전환으로 집계 단위를 바꿀 수 있어요. 주별은 UTC 월요일 00:00 시작 기준 최근 12주(4주·8주·12주 차트),
-        일별은 UTC 00:00 ~ 다음날 00:00 기준 최근 30일(7일·14일·30일 차트)로 집계해요.</p>
+      <p>지표는 UTC 00:00 ~ 다음날 00:00 기준 일 단위로 최근 30일(7일·14일·30일 차트)을 집계해요.</p>
       <p>티켓은 PR의 첫 프로덕션 확인 시각(<code>prs.prod_at</code>)에 한 번 셉니다.
         그 시각까지 BLOCKED로 제출한 <code>ws-set --status todo</code>(과거에는 수신함과 작업 상태),
         오너 답장·재개(<code>reply</code>, <code>unblock</code>), 리뷰·검사 override(<code>review_override</code>, <code>check_override</code>),
