@@ -16,6 +16,7 @@ from . import config as G
 from . import checks as K
 from . import deploy as D
 from . import diffs as F
+from . import gardener as GA
 from . import guide as GD
 from . import migrate as M
 from . import mode as MO
@@ -26,9 +27,11 @@ from . import automation, dispatch, notion, notion_write, precheck, tick, ticket
 from . import pipeline as P
 from . import release as R
 from . import review
+from . import review_findings
 from . import routines
 from . import setup as S
 from . import runner
+from . import skills as SK
 from . import track as T
 from . import update as U
 from . import wake, worktree_dev
@@ -77,6 +80,13 @@ def cmd_precheck_diff(a):
 def cmd_precheck_cleanup(a):
     count = precheck.cleanup_worktrees()
     print(f"cleanup queue: {count}")
+    sys.exit(0 if count else 1)
+
+
+@_log_errors
+def cmd_precheck_gardener(a):
+    count = precheck.gardener()
+    print(f"gardener queue: {count}")
     sys.exit(0 if count else 1)
 
 
@@ -267,6 +277,116 @@ def cmd_routine(a):
         sys.exit(1)
 
 
+def cmd_review_findings(a):
+    con = db()
+    try:
+        if a.op == "list":
+            rows = review_findings.list_findings(
+                con,
+                repo=a.repo,
+                status=a.status,
+                category=a.category,
+                pr_url=a.pr,
+                dedup_pr=a.dedup_pr,
+                limit=a.limit,
+            )
+            if a.json:
+                print(json.dumps(rows, ensure_ascii=False, indent=1))
+                return
+            for r in rows:
+                loc = f"{r['path'] or '-'}::{r['symbol'] or '-'}"
+                print(f"#{r['id']:<4} {r['status']:<8} {r['category']:<13} {(r['repo'] or '-'):<18} {loc}  {r['summary']}")
+            print(f"({len(rows)})")
+        elif a.op == "summary":
+            rows = review_findings.summarize_findings(
+                con,
+                repo=a.repo,
+                status=a.status,
+                min_occurrences=a.min_occurrences,
+            )
+            if a.json:
+                print(json.dumps(rows, ensure_ascii=False, indent=1))
+                return
+            for r in rows:
+                loc = f"{r['path'] or '-'}::{r['symbol'] or '-'}"
+                first_summary = r["summaries"][0] if r["summaries"] else ""
+                print(f"{r['pr_count']} PRs ({r['finding_count']} rows)  {r['category']:<13} {loc}  {first_summary}")
+            print(f"({len(rows)})")
+        elif a.op == "update":
+            rows = review_findings.update_findings_status(
+                con,
+                a.ids,
+                a.status,
+                encoded_by=a.encoded_by,
+            )
+            if a.json:
+                print(json.dumps(rows, ensure_ascii=False, indent=1))
+                return
+            for r in rows:
+                print(f"#{r['id']}: {r['status']} (encoded_by={r['encoded_by'] or '-'})")
+    except review_findings.FindingError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_skills(a):
+    try:
+        report = SK.sync_bundled(check=a.check)
+    except SK.SkillError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+    if a.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(SK.format_sync_report(report))
+    if report["has_errors"]:
+        sys.exit(1)
+
+
+def cmd_gardener(a):
+    con = db()
+    try:
+        if a.op == "status":
+            data = GA.status(con)
+            if a.json:
+                print(json.dumps(data, ensure_ascii=False, indent=1))
+                return
+            print(f"global.garden.enabled={data['global_enabled']}  eligible={data['eligible_count']}")
+            for r in data["repos"]:
+                state = "eligible" if r["eligible"] else f"skip ({'; '.join(r['reasons'])})"
+                print(f"{r['repo']:<22} {state}")
+        elif a.op == "queue":
+            items = GA.queue(con, repo=a.repo, include_ineligible=a.all)
+            if a.json:
+                print(json.dumps(items, ensure_ascii=False, indent=1))
+                return
+            for item in items:
+                print(
+                    f"{item['repo']:<22} groups={len(item['findings_groups'])} "
+                    f"changes={len(item['changes_reviews'])} checks={len(item['checks_history'])} "
+                    f"reverts={len(item['reverts'])}"
+                )
+            print(f"({len(items)})")
+        elif a.op == "record":
+            res = GA.record_run(con, a.repo, tickets=a.ticket or [], url=a.url, note=a.note or "")
+            if a.json:
+                print(json.dumps(res, ensure_ascii=False, indent=1))
+            else:
+                print(f"{res['repo']}: {res['result']} (tickets={','.join(res['tickets']) or '-'}, notified={res['notified']})")
+        elif a.op == "prose-audit":
+            res = GA.trigger_prose_audit(con, a.repo, actor="cli", force=a.force)
+            if a.json:
+                print(json.dumps(res, ensure_ascii=False, indent=1))
+            else:
+                t = res["ticket"]
+                print(f"{res['repo']}: {t['key']} {t['url']}")
+    except GA.GardenerError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+    except ticket_write.CreateError as e:
+        e.exit()
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     parser = ticket_write.CreateParser if argv and argv[0] in ("ticket", "milestone") else argparse.ArgumentParser
@@ -294,6 +414,7 @@ def main(argv=None):
     sp.add_parser("precheck-review").set_defaults(fn=cmd_precheck_review)
     sp.add_parser("precheck-diff").set_defaults(fn=cmd_precheck_diff)
     sp.add_parser("precheck-cleanup").set_defaults(fn=cmd_precheck_cleanup)
+    sp.add_parser("precheck-gardener").set_defaults(fn=cmd_precheck_gardener)
     tk = sp.add_parser("tick", help="run the automations that are due (launchd, every minute)")
     tk.add_argument("--only", nargs="+", choices=[x[0] for x in automation.AUTOMATIONS], help="run just these, due or not")
     tk.add_argument("--wake", nargs="+", choices=list(wake.TARGETS), help="run woken targets now")
@@ -414,9 +535,51 @@ def main(argv=None):
     rs.add_argument("--summary", required=True)
     rs.add_argument("--file", required=True)
     rs.add_argument("--shot", action="append", default=[], help="PNG to embed in the PR comment (repeatable)")
+    rs.add_argument("--findings", help="JSON file of structured review findings (overrides ```findings block in --file)")
     rs.add_argument("--no-post", action="store_true")
     rs.set_defaults(fn=lambda a: P.review_save(a.pr, a.sha, a.verdict, a.file, a.summary, post=not a.no_post,
-                                               shots=a.shot, manual=not os.environ.get("TP_AGENT")))
+                                               shots=a.shot, findings_file=a.findings,
+                                               manual=not os.environ.get("TP_AGENT")))
+    rf = sp.add_parser("review-findings", help="AI 리뷰 구조화 지적(review_findings) 조회 및 상태 갱신")
+    rf.set_defaults(fn=cmd_review_findings)
+    rf_ops = rf.add_subparsers(dest="op", required=True)
+    x = rf_ops.add_parser("list", help="저장된 review_findings 목록 조회")
+    x.add_argument("--repo")
+    x.add_argument("--status", choices=list(review_findings.FINDING_STATUSES))
+    x.add_argument("--category", choices=list(review_findings.FINDING_CATEGORIES))
+    x.add_argument("--pr", help="PR URL 필터")
+    x.add_argument("--dedup-pr", action="store_true", help="PR 단위 중복 제거 후 조회")
+    x.add_argument("--limit", type=int)
+    x.add_argument("--json", action="store_true")
+    x = rf_ops.add_parser("summary", help="PR 단위 반복 실수 패턴 집계")
+    x.add_argument("--repo")
+    x.add_argument("--status", default="open", choices=[*review_findings.FINDING_STATUSES, "all"])
+    x.add_argument("--min-occurrences", type=int, default=1)
+    x.add_argument("--json", action="store_true")
+    x = rf_ops.add_parser("update", help="review_findings 상태 변경 (open | encoded | wontfix)")
+    x.add_argument("ids", nargs="+", type=int)
+    x.add_argument("--status", required=True, choices=list(review_findings.FINDING_STATUSES))
+    x.add_argument("--encoded-by", help="규칙화 PR URL / 커밋 / 체크 이름 등 근거 기록")
+    x.add_argument("--json", action="store_true")
+    ga = sp.add_parser("gardener", help="코드베이스 정원사(Gardener) 상태·분석 큐 조회, 실행 기록, 수동 /no-prose 감사")
+    ga.set_defaults(fn=cmd_gardener)
+    ga_ops = ga.add_subparsers(dest="op", required=True)
+    x = ga_ops.add_parser("status", help="레포별 정원사 실행 가능 여부 조회")
+    x.add_argument("--json", action="store_true")
+    x = ga_ops.add_parser("queue", help="정원사 분석 대상 레포와 반복 실수 집계 조회")
+    x.add_argument("--repo")
+    x.add_argument("--all", action="store_true", help="조건 미충족 레포도 포함해 조회")
+    x.add_argument("--json", action="store_true")
+    x = ga_ops.add_parser("record", help="정원사 분석 실행 결과 기록 (발행 티켓 없으면 무알림)")
+    x.add_argument("--repo", required=True)
+    x.add_argument("--ticket", action="append", help="발행된 티켓 키 (반복 가능; 생략 시 no-op)")
+    x.add_argument("--url", help="알림 이동 링크")
+    x.add_argument("--note", default="", help="요약 메모")
+    x.add_argument("--json", action="store_true")
+    x = ga_ops.add_parser("prose-audit", help="수동 /no-prose 산문 감사 티켓 발행")
+    x.add_argument("--repo", required=True)
+    x.add_argument("--force", action="store_true", help="prose_audit=false이거나 열린 티켓이 있어도 발행")
+    x.add_argument("--json", action="store_true")
     dev = sp.add_parser("dev", help="start, inspect or stop a ticket worktree's dev server")
     dev.set_defaults(fn=cmd_dev)
     ops = dev.add_subparsers(dest="op", required=True)
@@ -539,6 +702,12 @@ def main(argv=None):
     x.add_argument("id", nargs="?")
     x.add_argument("--limit", type=int, default=20)
     x.add_argument("--json", action="store_true")
+    sk = sp.add_parser("skills", help="번들 스킬을 에이전트 전역 스킬 경로에 동기화해요")
+    sk.set_defaults(fn=cmd_skills)
+    sk_ops = sk.add_subparsers(dest="op", required=True)
+    x = sk_ops.add_parser("sync", help="번들 스킬 동기화 (사용자 수정 스킬은 보존)")
+    x.add_argument("--check", action="store_true", help="실제 변경 없이 적용 예정 상태와 diff만 출력")
+    x.add_argument("--json", action="store_true", help="JSON 형식으로 출력")
     sp.add_parser("run", help="dashboard + a tick every minute in one process (the Docker image's command)").set_defaults(
         fn=lambda a: tick.run())
 

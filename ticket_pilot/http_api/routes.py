@@ -150,6 +150,7 @@ ROUTES = {
         "/api/dev/stop": Route(operations.post_dev_stop),
         "/api/metrics/mark": Route(operations.post_metric_marker),
         "/api/view": Route(operations.post_view),
+        "/api/gardener/prose-audit": Route(operations.post_gardener_prose_audit),
         "/api/routines": Route(routines.post_create),
         "/api/routines/update": Route(routines.post_update),
         "/api/routines/toggle": Route(routines.post_toggle),

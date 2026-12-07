@@ -328,8 +328,9 @@ def ws_set(status: str, comment: str, path: str = ".") -> None:
 
 
 def review_save(pr_url: str, sha: str, verdict: str, file: str, summary: str, post: bool = True, shots: list[str] = (),
-                *, manual=False):
-    return review.review_save(pr_url, sha, verdict, file, summary, post, shots, manual=manual, restage=restage)
+                findings_file: str | None = None, *, manual=False):
+    return review.review_save(pr_url, sha, verdict, file, summary, post, shots, findings_file, manual=manual,
+                              restage=restage)
 
 
 # ---------------------------------------------------------------- triage (multi-repo projects)

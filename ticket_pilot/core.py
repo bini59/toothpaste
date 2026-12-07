@@ -72,6 +72,10 @@ DEFAULT_SETTINGS = {
     "github_issues": {},
     # auto: tp tick runs tp update when it sees a new release; check_min: minutes between its tag fetches (TP-186)
     "update": {"auto": False, "check_min": 360},
+    # bundled skill packs synced to each agent's global skills dir (`tp skills sync`, TOOTHPASTE-256)
+    "skills": {"bundled": ["pstack"]},
+    # codebase gardener (TOOTHPASTE-258): global switch off by default so Mac/server dual installs do not duplicate runs
+    "garden": {"enabled": False},
     # 로컬망 공유 (TP-152): enabled = launchd/install.sh binds the dashboard to 0.0.0.0; LAN users log in with GitHub
     # and must be active members of org. Only a 127.0.0.1 request changes it (server.H._config)
     "lan_share": {"enabled": False, "org": ""},  # org: asked for when sharing is turned on

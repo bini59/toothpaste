@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import traceback
 
-from . import checks, cleanup, deploy, diffs, milestone, pipeline, release, ticket_sync, track
+from . import checks, cleanup, deploy, diffs, gardener as gardener_mod, milestone, pipeline, release, ticket_sync, track
 from .dispatch import dispatch as dispatch_tickets
 from .core import db, event
 
@@ -118,6 +118,11 @@ def cleanup_worktrees() -> int:
     return len(cleanup.cleanup_queue())
 
 
+def gardener() -> int:
+    """Count repositories eligible for a codebase gardener analysis run."""
+    return gardener_mod.precheck()
+
+
 def run(aid: str, *, release_state: dict | None = None, wake_context: dict | None = None) -> tuple[int, str]:
     """Run one automation's deterministic precheck in-process and return (exit_code, message)."""
     if aid == "dispatch":
@@ -131,6 +136,9 @@ def run(aid: str, *, release_state: dict | None = None, wake_context: dict | Non
     if aid == "cleanup":
         count = cleanup_worktrees()
         return (0 if count else 1), f"cleanup queue: {count}"
+    if aid == "gardener":
+        count = gardener()
+        return (0 if count else 1), f"gardener queue: {count}"
     raise ValueError(f"unknown precheck target: {aid!r}")
 
 

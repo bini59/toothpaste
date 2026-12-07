@@ -344,6 +344,24 @@ class DockerfileContractTest(unittest.TestCase):
         ):
             self.assertIn(required, self.dockerfile)
 
+    def test_bundled_skills_included_in_docker_build_context(self):
+        ignore = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        self.assertFalse(any(line.strip().rstrip("/") == "skills_bundled" for line in ignore))
+        self.assertTrue((ROOT / "skills_bundled" / "pstack" / "LICENSE").is_file())
+        self.assertTrue((ROOT / "skills_bundled" / "pstack" / "correct" / "SKILL.md").is_file())
+
+    def test_tick_run_syncs_bundled_skills_on_startup_and_handles_errors(self):
+        srv = mock.Mock()
+        with mock.patch("ticket_pilot.server.serve", return_value=srv), \
+                mock.patch.object(tick, "run_loop") as rl, \
+                mock.patch.object(tick.skills, "sync_bundled", side_effect=RuntimeError("boom")) as sb, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            tick.run()
+        sb.assert_called_once_with()
+        rl.assert_called_once()
+        srv.shutdown.assert_called_once_with()
+        self.assertIn("번들 스킬 동기화 건너뜀: boom", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

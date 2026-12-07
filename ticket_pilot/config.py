@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import antigravity, core, notion, notion_stages, notion_tickets
+from . import antigravity, core, gardener, notion, notion_stages, notion_tickets, skills
 from .core import ROOT, db, event, now
 from .storage import settings_backup
 from .storage.settings_backup import BACKUP_KEEP
@@ -100,7 +100,7 @@ READ_ONLY = ("dashboard_port", "asana_keychain_service")
 # dev: {cmd, port} for the 마일스톤 page's dev server (devserver.py); empty = package.json script / framework default
 # depends_on: repos whose production may need this repo's staging change first (diffs.diff_queue -> the diff reviewer)
 REPO_INFO = ("path", "github", "orca_repo_id", "description", "setup", "worktree_base", "agent", "agent_instructions",
-             "auto_setup", "dev", "depends_on")
+             "auto_setup", "dev", "depends_on", "garden")
 REPO_KEYS = ("checks", "ci", "review", "deploy", "links")
 DEPLOY_KEYS = {"modes", "merge", "train", "staging", "prod", "via", "version", "pr_into_staging", "preview_label",
                "retarget_since", "_note", "_comment"}
@@ -412,6 +412,26 @@ def validate(doc: dict, old: dict | None = None, *, con=None) -> list[str]:
         need(not set(upd) - {"auto", "check_min"}, "global.update", "auto, check_min만 쓸 수 있어요")
     else:
         err.append("global.update: 객체여야 해요")
+    sk = st.get("skills")
+    if isinstance(sk, dict):
+        need(not set(sk) - {"bundled"}, "global.skills", "bundled만 쓸 수 있어요")
+        bundled = sk.get("bundled")
+        if isinstance(bundled, list) and all(isinstance(x, str) for x in bundled):
+            need(len(set(bundled)) == len(bundled), "global.skills.bundled", "같은 팩이 두 번 있어요")
+            avail = skills.available_bundled_packs()
+            bad = [x for x in bundled if x not in avail]
+            need(not bad, "global.skills.bundled",
+                 f"알 수 없는 번들 팩이에요: {', '.join(bad)} (사용 가능: {', '.join(avail) or '없음'})")
+        else:
+            err.append("global.skills.bundled: 번들 스킬 팩 이름 목록이어야 해요")
+    else:
+        err.append("global.skills: 객체여야 해요")
+    gd = st.get("garden")
+    if isinstance(gd, dict):
+        need(not set(gd) - {"enabled"}, "global.garden", "enabled만 쓸 수 있어요")
+        need(isinstance(gd.get("enabled"), bool), "global.garden.enabled", "true 또는 false여야 해요")
+    else:
+        err.append("global.garden: 객체여야 해요")
     need(_int((st.get("deploy") or {}).get("deploy_timeout_min"), 5, 240), "global.deploy.deploy_timeout_min",
          "5~240분 사이 정수여야 해요")
     gi = st.get("github_issues")
@@ -496,6 +516,32 @@ def validate(doc: dict, old: dict | None = None, *, con=None) -> list[str]:
                 err.append(f"{p}.review: {{max_rework_rounds}}만 쓸 수 있어요")
             elif r.get("max_rework_rounds") is not None:
                 need(_int(r["max_rework_rounds"], 0, 20), f"{p}.review.max_rework_rounds", "0~20 사이 정수여야 해요 (비우면 전역 값)")
+        rg = e.get("garden")
+        if rg is not None:
+            if not isinstance(rg, dict):
+                err.append(f"{p}.garden: 객체여야 해요")
+            else:
+                extra = set(rg) - gardener.GARDEN_KEYS
+                need(not extra, f"{p}.garden", f"알 수 없는 키 {', '.join(sorted(extra))}")
+                if "enabled" in rg:
+                    need(isinstance(rg["enabled"], bool), f"{p}.garden.enabled", "true 또는 false여야 해요")
+                if "interval" in rg:
+                    need(rg["interval"] in gardener.GARDEN_INTERVALS, f"{p}.garden.interval",
+                         f"{', '.join(gardener.GARDEN_INTERVALS)} 중 하나여야 해요")
+                if "max_prs" in rg:
+                    need(_int(rg["max_prs"], 1, 10), f"{p}.garden.max_prs", "1~10 사이 정수여야 해요")
+                if "min_occurrences" in rg:
+                    need(_int(rg["min_occurrences"], 1, 20), f"{p}.garden.min_occurrences", "1~20 사이 정수여야 해요")
+                if "min_merged_prs" in rg:
+                    need(_int(rg["min_merged_prs"], 0, 100), f"{p}.garden.min_merged_prs", "0~100 사이 정수여야 해요")
+                if "scope" in rg:
+                    sc = rg["scope"]
+                    bad_sc = [x for x in sc if x not in gardener.GARDEN_SCOPES] if isinstance(sc, list) else ["?"]
+                    need(isinstance(sc, list) and sc and not bad_sc and len(set(sc)) == len(sc),
+                         f"{p}.garden.scope",
+                         f"{', '.join(gardener.GARDEN_SCOPES)} 중에서 하나 이상, 겹치지 않게 골라요")
+                if "prose_audit" in rg:
+                    need(isinstance(rg["prose_audit"], bool), f"{p}.garden.prose_audit", "true 또는 false여야 해요")
 
     for name, d in st["deploy"]["repos"].items():
         p = f"repo.{name}.deploy"

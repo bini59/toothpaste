@@ -61,18 +61,19 @@ class ScheduleTest(unittest.TestCase):
         snapshot = {"items": [{"automationId": aid, "usageSummary": {"handle": aid, "knownRuns": 1}}
                               for aid in IDS]}
         history = [{"handle": aid, "status": "running"} for aid in IDS]
-        self.runner.agent_state.side_effect = [(True, None), (True, None), (False, 0), (False, 7)]
-        self.runner.started_at.side_effect = [AT.timestamp() - 3600, None, None, None]
+        self.runner.agent_state.side_effect = [(True, None), (True, None), (False, 0), (False, 7), (False, 0)]
+        self.runner.started_at.side_effect = [AT.timestamp() - 3600, None, None, None, None]
 
         result, history = self.advance(snapshot, history, only=["dispatch", "review"], force=True)
 
         self.runner.stop.assert_not_called()
         self.precheck.assert_not_called()
         self.launch.assert_not_called()
-        self.assertEqual([row["status"] for row in history], ["running", "running", "completed", "failed (7)"])
+        self.assertEqual([row["status"] for row in history], ["running", "running", "completed", "failed (7)", "completed"])
         self.assertEqual([row["usageSummary"] for row in result["items"]], [
             {"handle": "dispatch", "knownRuns": 1}, {"handle": "review", "knownRuns": 1},
             {"knownRuns": 1, "lastRunStatus": "completed"}, {"knownRuns": 1, "lastRunStatus": "failed (7)"},
+            {"knownRuns": 1, "lastRunStatus": "completed"},
         ])
 
     def test_timed_out_step_stops_before_the_next_precheck_and_relaunch(self):
@@ -122,7 +123,8 @@ class CliTest(unittest.TestCase):
         for aid, name, output in (("dispatch", "dispatch", "triage needed: {}\n"),
                                   ("review", "review", "review queue: {}\n"),
                                   ("diff", "diff", ""),
-                                  ("cleanup", "cleanup_worktrees", "cleanup queue: {}\n")):
+                                  ("cleanup", "cleanup_worktrees", "cleanup queue: {}\n"),
+                                  ("gardener", "gardener", "gardener queue: {}\n")):
             for count in (0, 1):
                 with self.subTest(aid=aid, count=count), mock.patch.object(precheck, name, return_value=count):
                     self.assertEqual(self.precheck_exit(aid), (1 - count, output.format(count), ""))
@@ -193,7 +195,9 @@ class CliTest(unittest.TestCase):
                 return 0, "review queue: 1"
             if aid == "diff":
                 raise RuntimeError("diff crashed")
-            return 3, "cleanup queue: 0"
+            if aid == "cleanup":
+                return 3, "cleanup queue: 0"
+            return 1, "gardener queue: 0"
 
         with mock.patch.object(precheck, "run", side_effect=fake_precheck) as run_fn, \
                 mock.patch.object(tick.subprocess, "run") as cold_subproc, \
@@ -201,13 +205,14 @@ class CliTest(unittest.TestCase):
             cli.main(["tick", "--force"])
 
         cold_subproc.assert_not_called()
-        self.assertEqual(run_fn.call_count, 4)
+        self.assertEqual(run_fn.call_count, 5)
         self.assertTrue(all(rs is seen_release_states[0] for rs in seen_release_states))
         self.assertEqual(out.getvalue().splitlines(), [
             "dispatch: precheck exit 1 " + "a" * 300,
             "review: precheck exit 0 review queue: 1",
             "diff: precheck exit 2",
             "cleanup: precheck exit 3 cleanup queue: 0",
+            "gardener: precheck exit 1 gardener queue: 0",
         ])
         self.assertIn("RuntimeError: diff crashed", err.getvalue())
         launch.assert_called_once_with(str(core.ROOT), (core.ROOT / "prompts/automation_review.md").read_text(),
@@ -229,6 +234,7 @@ class CliTest(unittest.TestCase):
                 {"knownRuns": 1, "handle": handle, "lastRunStatus": "running"},
                 {"knownRuns": 0, "lastRunStatus": "precheck failed (2)"},
                 {"knownRuns": 0, "lastRunStatus": "precheck failed (3)"},
+                {"knownRuns": 0, "lastRunStatus": "skipped_precheck"},
             ])],
             "captured_at": AT.isoformat(),
         })
@@ -257,6 +263,7 @@ class CliTest(unittest.TestCase):
         self.enterContext(mock.patch.object(precheck.diffs, "precheck", return_value=False))
         self.enterContext(mock.patch.object(precheck.cleanup, "cleanup_scan"))
         self.enterContext(mock.patch.object(precheck.cleanup, "cleanup_queue", return_value=[]))
+        self.enterContext(mock.patch.object(precheck, "gardener", return_value=0))
 
         with contextlib.redirect_stdout(io.StringIO()):
             cli.main(["tick", "--force"])

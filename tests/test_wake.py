@@ -70,7 +70,7 @@ class WakeSignalTest(unittest.TestCase):
 
     def test_concurrent_requests_preserve_all_targets(self):
         errors = []
-        targets = [("dispatch",), ("review",), ("diff",), ("cleanup",), ("release",)]
+        targets = [(t,) for t in wake.TARGETS]
 
         def worker(i):
             try:

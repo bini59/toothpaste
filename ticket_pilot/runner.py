@@ -206,7 +206,7 @@ def checkout(repo: str, repo_path: str, name: str, branch: str) -> dict:
 
 
 # role of each automation's AI step (automation.AUTOMATIONS ids) for the agents.<role> setting (TP-168)
-AUTOMATION_ROLES = {"dispatch": "check", "review": "review", "diff": "check", "cleanup": "check"}
+AUTOMATION_ROLES = {"dispatch": "check", "review": "review", "diff": "check", "cleanup": "check", "gardener": "check"}
 
 
 def resolve(conf: dict | None, role: str = "work") -> dict:

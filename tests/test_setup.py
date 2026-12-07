@@ -141,6 +141,34 @@ class SetupTest(unittest.TestCase):
             S.web_dist(self.tmp, say=lambda m: None)
         self.assertEqual(len(calls), 4)
 
+    def test_setup_syncs_bundled_skills_and_skips_readonly(self):
+        (self.tmp / "web" / "dist").mkdir(parents=True)
+        (self.tmp / "web" / "dist" / "index.html").write_text("x", encoding="utf-8")
+        bundled = self.tmp / "skills_bundled" / "pstack" / "demo"
+        bundled.mkdir(parents=True)
+        (bundled / "SKILL.md").write_text("---\nname: demo\ndescription: d\n---\n# demo\n", encoding="utf-8")
+        home = (self.tmp / "home").resolve()
+        ro_skills = home / ".claude" / "skills"
+        ro_skills.mkdir(parents=True)
+        ro_skills.chmod(0o555)
+        self.addCleanup(lambda: ro_skills.exists() and ro_skills.chmod(0o755))
+
+        out = []
+        run = lambda cmd, **k: subprocess.CompletedProcess(cmd, 0)  # noqa: E731
+        opener = lambda url, say: None  # noqa: E731
+        with mock.patch.dict("os.environ", {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+                                            "CODEX_HOME": str(home / ".codex")}), \
+                mock.patch.object(S.subprocess, "run", side_effect=run), \
+                mock.patch.object(S, "_free", lambda p: True), \
+                mock.patch.object(S, "installed", return_value=True), \
+                mock.patch.object(S, "up", return_value=True):
+            rc = S.setup(root=self.tmp, say=out.append, install=["install.sh"], check=lambda: ([], []), opener=opener)
+        self.assertEqual(rc, 0)
+        self.assertTrue((home / ".agents" / "skills" / "demo" / "SKILL.md").is_file())
+        self.assertTrue((home / ".gemini" / "config" / "skills" / "demo" / "SKILL.md").is_file())
+        self.assertFalse((ro_skills / "demo").exists())
+        self.assertTrue(any("tp skills sync" in line for line in out), out)
+
 
 if __name__ == "__main__":
     unittest.main()

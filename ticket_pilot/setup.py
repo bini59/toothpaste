@@ -17,6 +17,7 @@ import urllib.request
 from pathlib import Path
 
 from . import config as G
+from . import skills as SK
 from . import update as U
 from .core import ROOT, db, read_config, settings
 from .runner import agent_path
@@ -166,6 +167,13 @@ def setup(root=ROOT, say=print, install=None, opener=open_browser, check=prechec
         return 1
     port, new = pick_port()
     say(f"대시보드 포트: {port}{' (dashboard_port에 저장)' if new else ''}")
+    bundled_dir = Path(root) / "skills_bundled"
+    if bundled_dir.is_dir():
+        try:
+            report = SK.sync_bundled(bundled_root=bundled_dir)
+            say(SK.format_sync_report(report))
+        except (SK.SkillError, OSError) as e:
+            say(f"주의: 번들 스킬 동기화를 건너뛰었어요: {e}")
     if installed() and up(port):
         say("백그라운드 실행: 이미 설치돼 응답함, 건너뜀")
     else:

@@ -180,3 +180,9 @@ export function applyRoutineBuilder(
 ): Promise<{ ok: true; routine: Routine; run: RoutineRun | null }> {
   return postJson("/api/routines/builder/apply", { id, ...(overrides ? { overrides } : {}), run_now: runNow });
 }
+
+export function triggerGardenerProseAudit(
+  repo: string,
+): Promise<{ ok: true; repo: string; project_id: string; ticket: { key: string; gid: string; url: string; source: string } }> {
+  return postJson("/api/gardener/prose-audit", { repo });
+}

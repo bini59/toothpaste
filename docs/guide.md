@@ -37,6 +37,7 @@ Docker로 실행하기(선택, 기본은 위의 호스트 설치):
 - `--apply`는 `docker/compose.override.yaml`을 쓰고, 컨테이너에서 실행 중인 작업이 없으면 컨테이너를 다시 만들어요(있으면 나중에 실행할 명령을 알려 줘요). 다시 만들기가 실패하면 전의 override로 되돌려요. 컨테이너가 꺼져 있었다면 시작한 뒤 한 번 더 실행하세요(폴더 권한). 직접 만들었거나 tp가 쓴 뒤 고친 override(`tp mode docker`가 쓴 것 포함)는 바꾸지 않고 옮겨 넣을 줄(또는 새 파일 내용)과 그 설치의 compose 파일(업데이트 관리자가 있으면 `compose.update.yaml` 포함)로 컨테이너를 다시 만드는 명령을 보여 줘요. tp가 쓴 파일은 마지막 줄의 `# tp-sha256:`로 알아봐요. 이 서명이 없는 예전 `tp mode docker` 파일에 등록 경로 하나가 빠져 있고 그 경로가 지금 있으면, 전환 때 없었는지 직접 지웠는지 알 수 없어 바꾸지 않고 새 파일 내용을 보여 줘요(지운 경로면 거기서도 빼고 넣으세요).
 - 호스트에서 고치면 폴더 안의 변경은 바로 보여요. 파일 하나로 연결된 것(`CLAUDE.md` 등)을 새 파일로 바꿔 저장하는 편집기로 고치면 컨테이너를 다시 시작해야 보여요. 호스트에 새 대상을 만들면 `bin/tp mode agents --apply`를 다시 실행하세요.
 - 연결한 파일은 읽기 전용이라 컨테이너 대시보드의 스킬·지침·MCP 편집으로는 바꿀 수 없어요. 호스트에서 고치세요.
+- `tp mode agents`로 호스트의 스킬 폴더를 `:ro`로 연결한 경우 컨테이너 시작 시 해당 경로의 번들 스킬 자동 동기화는 건너뛰어요. 호스트에서 `bin/tp skills sync`를 실행하세요.
 
 Docker 모드 외부 공개(선택, Cloudflare Tunnel). 모든 접속이 GitHub 로그인을 거치는 Docker 모드에서만 써요(호스트 설치는 공개하지 마세요):
 1. Cloudflare Zero Trust → Networks → Tunnels → 터널 만들기 → 토큰을 복사해 `docker/.env`의 `TUNNEL_TOKEN`에 넣습니다.
@@ -65,7 +66,7 @@ Docker로 바꾼 동안에는 호스트 설치용 `tp update`, `tp setup`, `tp m
 4. 사용자 이름: 에이전트가 질문하거나 보고할 때 부르는 이름.
 5. 첫 프로젝트를 추가할 때 GitHub 레포와 티켓 출처(Asana 프로젝트, GitHub 이슈, Notion 데이터베이스)를 고릅니다.
 
-`tp tick`이 1분마다 안전망으로 돌며, 티켓 생성·에이전트 종료·`tp ws-set`·체크/리뷰 완료·대시보드 승인/배포/답장 같은 상태 변화가 생기면 이벤트 기반 즉시 트리거(`tp wake`)가 1~2초 안에 다음 단계를 바로 이어서 실행합니다. (터미널에서 수동으로 깨울 때는 `tp wake <dispatch|review|diff|cleanup|release>`를 사용해요.)
+`tp tick`이 1분마다 안전망으로 돌며, 티켓 생성·에이전트 종료·`tp ws-set`·체크/리뷰 완료·대시보드 승인/배포/답장 같은 상태 변화가 생기면 이벤트 기반 즉시 트리거(`tp wake`)가 1~2초 안에 다음 단계를 바로 이어서 실행합니다. (터미널에서 수동으로 깨울 때는 `tp wake <dispatch|review|diff|cleanup|gardener|release>`를 사용해요.)
 
 대시보드 화면:
 
@@ -94,11 +95,11 @@ Docker로 바꾼 동안에는 호스트 설치용 `tp update`, `tp setup`, `tp m
     **대화가 압축됐어요** 구분선이 생기고, 다음 메시지는 요약을 담은 새 세션에서 시작해요.
     이전 메시지는 화면에서 계속 볼 수 있어요.
 - **전체 티켓**: 모든 티켓 목록. 프로젝트와 레포 연결은 프로젝트 → 설정에서 보고 고쳐요.
-- **모니터링**: 사이드바에서 **모니터링**을 열면 **지표**, **배차 담당**, **리뷰어**, **배포 담당**, **청소부**, **전체 로그**, **시스템 자동화**, **설정 이력**으로 이동할 수 있어요.
+- **모니터링**: 사이드바에서 **모니터링**을 열면 **지표**, **배차 담당**, **리뷰어**, **배포 담당**, **청소부**, **정원사**, **전체 로그**, **시스템 자동화**, **설정 이력**으로 이동할 수 있어요.
   상세 화면 상단의 **모니터링**을 누르면 목록으로 돌아가요. 검색(`⌘K` / `Ctrl+K`)과 저장해 둔 주소로도 각 화면을 바로 열 수 있어요.
   **설정 이력**에서 누가 언제 어떤 설정을 바꿨는지 보고 범위·사람·기간으로 걸러요.
   **지표**에서 핵심 수치, 일별 추이, 시점 전후 비교, GitHub Actions CI / CD 시간, Claude 채팅 압축 집계와 기록을 확인해요.
-- **설정**: 전역 값. 메뉴는 **에이전트**(활성 계정, 투입·리뷰·검사 카드), **Git · GitHub**(연결, 경로, GitHub 이슈), **Asana**(연결, 태그, 숨김 프로젝트), **Notion**(로그인, 연결 계정·워크스페이스), **배포 열차**, **테마**, **고급**(사용자 이름, 업데이트, 내보내기, 실행 방식, 로컬망 공유). 레포 설정은 **프로젝트 → 설정 → 레포별 설정**에서 열어요.
+- **설정**: 전역 값. 메뉴는 **에이전트**(활성 계정, 투입·리뷰·검사 카드), **스킬**, **MCP**, **Git · GitHub**(연결, 경로, GitHub 이슈), **Asana**(연결, 태그, 숨김 프로젝트), **Notion**(로그인, 연결 계정·워크스페이스), **배포 열차**, **정원사**, **테마**, **고급**(사용자 이름, 업데이트, 내보내기, 실행 방식, 로컬망 공유). 레포 설정은 **프로젝트 → 설정 → 레포별 설정**에서 열어요.
 - **업데이트**: 새 버전이 있을 때만 사이드바에 나옵니다.
 - **도움말**: 이 설명서.
 
@@ -355,6 +356,7 @@ AI 리뷰, 수정 라운드 상한, tp 검사, 사유를 적고 승인하기.
 
 - 에이전트가 PR을 열고 리뷰 준비를 알리면 리뷰 자동화가 새 head 커밋을 리뷰하고 결과를 PR 댓글과 대시보드에 남깁니다.
   판정은 괜찮음(approve), 수정 필요(changes), 막힘(blocked)입니다.
+- **구조화 지적(`review_findings`)**: AI 리뷰의 ```` ```findings ```` 블록(또는 `--findings` 파일)은 `tp review-save`가 파싱해 `review_findings` 테이블에 PR 단위로 중복 없이 저장하며, GitHub PR 댓글 게시 전에는 본문에서 제거해 원시 JSON을 노출하지 않아요. `tp review-findings list|summary|update`로 미해결(`open`) 지적을 조회·집계하고 `encoded` / `wontfix` 상태로 갱신할 수 있어요.
 - **수정 필요** → 수정 대기 → 에이전트가 같은 worktree에서 리뷰를 받아 고치고 push → 새 head를 다시 리뷰(지난 리뷰 이후 바뀐 부분만).
 - **수정 라운드 상한**: 설정 `review.max_rework_rounds`(기본 3, 0 = 무제한, 레포 리뷰 설정에서 따로 정할 수 있음)번 고친 뒤에도 수정 필요가 나오면 사람에게 막힘으로 넘어옵니다.
   답장하면 에이전트가 다시 돌고 횟수가 새로 시작돼요.
@@ -500,6 +502,23 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
 - 사용자가 직접 중지한 실행(`stopped`)은 모든 정책에서 알림을 생략해요.
 - 생성된 알림은 사이드바 **수신함**(`/api/chat/inbox`)에 표시되고 실시간 SSE(`automations`·`projects`·`chat` 토픽)로 자동 갱신돼요. 브라우저 알림을 허용해 두면 새 실행 알림이 바로 뜨며, 수신함 항목이나 브라우저 알림을 누르면 읽음 처리되고 해당 실행 상세(`#automations/<id>/runs/<run_id>`)로 이동해요.
 
+## gardener · 코드베이스 정원사
+반복 실수를 주기적으로 분석해 구조적 강제 장치 도입 티켓을 발행하는 내장 자동화.
+
+- **역할과 경계**: 정원사(`gardener`, 60분마다 precheck)는 **읽기·분석 + `tp ticket create` + `tp gardener record` 전용**이에요. 대상 레포 코드를 직접 수정하거나, PR을 직접 열거나, 머지·배포·워크트리 삭제를 하지 않아요. 발행된 티켓은 일반 파이프라인(`dispatch → worktree → tp check → AI 리뷰 → 승인 → cleanup`)을 그대로 탑니다.
+- **전역·레포 2중 opt-in**:
+  - 전역 스위치: **설정 → 정원사**(`global.garden.enabled`, 기본 `false`). Mac·서버 이중 설치본에서 중복 실행을 막기 위해 담당 설치본에서만 켜세요.
+  - 레포별 설정: **프로젝트 → 설정 → 레포별 설정 → 정원사**(`repo.<이름>.garden`, 기본 `enabled: false`, `interval: "weekly"`, `max_prs: 1`, `min_occurrences: 2`, `min_merged_prs: 1`, `scope: ["findings", "checks", "reverts"]`, `prose_audit: false`).
+- **Precheck 조건**(`tp precheck-gardener`): 아래 4가지를 모두 만족하는 레포가 1개 이상일 때만 AI 분석을 실행해요.
+  1. `global.garden.enabled`와 `repo.<이름>.garden.enabled`가 모두 `true`
+  2. 마지막 실행(`gardener_runs.<레포>.last_run_at`) 이후 `interval`(`daily` 1일 / `weekly` 7일 / `biweekly` 14일 / `monthly` 30일) 경과
+  3. 지난 실행 이후 머지된 PR 수 ≥ `min_merged_prs`이거나 새 `open` 상태 `review_findings` 존재
+  4. 해당 레포에 현재 열린 정원사 티켓(`[gardener]` 또는 `gardener` 태그)과 열린 정원사 PR이 없음
+- **분석과 티켓 발행**: `open` 상태 `review_findings`, `verdict='changes'` 리뷰, `checks` 실패/소요시간 이력(실수 차단 없이 시간만 쓰는 체크 제거 제안 포함), 리버트 커밋, `AGENTS.md` 규칙↔강제 장치 표를 함께 보고 `(category, path, symbol)` 기준으로 **서로 다른 PR 수 ≥ `min_occurrences`** 인 반복 실수만 선별해요. 티켓 본문에는 `/correct` 5단계 지침(가장 높은 강제 단계 선택, 과거 실수 커밋/diff 실패 증명 로그 첨부, `repos.<이름>.checks` 등록 제안, `AGENTS.md` 표 갱신·중복 문장 제거·예외 표기, `review_findings`를 `encoded`로 갱신)이 포함돼요.
+- **무알림 no-op**: 발행할 티켓이 없으면 `tp gardener record --repo <레포> --note "..."`만 기록하고 수신함 알림을 보내지 않아요.
+- **수동 `/no-prose` 감사**: `prose_audit`는 기본 `false`이며 정기 자동화에서는 실행하지 않아요. 레포 설정에서 **수동 `/no-prose` 감사 허용**을 켜고 저장한 뒤 대시보드의 **/no-prose 감사 티켓 발행** 버튼 또는 `bin/tp gardener prose-audit --repo <레포>`(강제 실행 `--force`)로 별도 티켓을 1건 발행해요.
+- **CLI**: `bin/tp gardener status [--json]`, `bin/tp gardener queue [--repo R] [--all] [--json]`, `bin/tp gardener record --repo R [--ticket KEY ...] [--url URL] [--note "..."]`, `bin/tp gardener prose-audit --repo R [--force]`, `bin/tp precheck-gardener`.
+
 ## agent · 에이전트 규칙
 에이전트(티켓, 채팅)가 해도 되는 것과 안 되는 것.
 
@@ -517,7 +536,7 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
   `tp dev status --worktree .`으로 상태를 확인하고, `tp screenshot --url <출력된 URL> --repo . --out shot.png`로 캡처한 뒤
   `tp dev stop --worktree .`으로 종료해요. 티켓 worktree를 자동으로 정리할 때도 tp가 띄운 서버를 함께 꺼요.
 - **채팅 에이전트**: 레포 checkout은 읽기 전용입니다. 실험은 /tmp clone에서. 티켓과 마일스톤을 만들어 달라고 하면 `tp ticket create`와 `tp milestone create`만 사용합니다(`tp asana create`, `tp notion create`, `gh issue create`, 외부 MCP 도구 사용 금지; 일반 문서 작성은 허용).
-- **티켓·마일스톤 생성 경로**: 채팅·티켓 에이전트(`TP_AGENT` 설정 시)에서는 `tp asana create`와 `tp notion create`가 차단됩니다. 기존 티켓 편집(`tp asana comment|update|tag`, `tp notion update|status|tag|comment`)은 유지됩니다.
+- **티켓·마일스톤 생성 경로**: 채팅·티켓 에이전트(`TP_AGENT` 설정 시)에서는 `tp asana create`와 `tp notion create`가 차단됩니다. 기존 티켓 편집(`tp asana comment|update|tag`, `tp notion update|status|tag|comment`)은 유지됩니다. 정원사 자동화(`auto-gardener`)만 `tp ticket create`를 사용할 수 있으며 다른 `auto-*` 자동화와 직접 Asana/Notion 수정은 계속 차단됩니다.
 - 기존 Notion 티켓은 프로젝트에 연결된 DB에서 `tp notion`으로 편집하고 댓글을 답니다. 명령 예시는 `tp guide ticket`에 있어요.
 - **Asana 편집**(`tp asana comment|update|tag`): tp가 토큰을 가지고 있으니 에이전트는 토큰을 찾거나 쓰지 않습니다.
   사용자나 티켓이 요청할 때, 또는 자기 티켓에 짧은 메모를 남길 때만 씁니다. 티켓 태그(`asana_tag`)를 붙이면 바로 티켓 에이전트가 투입돼요.
@@ -540,6 +559,7 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
   - **스킬 설치**에서 이름과 위치를 고르고 `SKILL.md` 내용을 입력하거나 UTF-8 Markdown 파일을 올리세요. 지원 파일이 있으면 스킬 폴더 하나를 ZIP으로 올리세요. `SKILL.md`는 256KB, ZIP은 압축을 풀었을 때 10MB와 항목 256개까지 받을 수 있어요. `SKILL.md`의 첫 부분에 `name`과 `description`을 적으세요.
   - 스킬을 선택하면 내용을 읽고 **내용 저장**으로 편집할 수 있어요. **비활성화**는 패키지를 옆의 `skills.disabled` 폴더로 옮겨 검색 경로에서 빼고, **활성화**는 원래 위치로 돌려보내요. 표시되는 상태는 폴더의 위치를 기준으로 하며 CLI에 설정한 별도 규칙도 적용돼요. **삭제**는 확인 후 지원 파일까지 포함한 스킬 폴더를 지워요. 지원 폴더를 읽을 수 없을 때도 `SKILL.md`는 편집할 수 있어요. 활성화·비활성화와 삭제는 스킬 폴더 전체를 읽을 수 있어야 해요. 작업 중 변경 충돌이 발생하거나 폴더의 읽기 권한을 복구했다면 **내용 다시 불러오기**를 누른 후 다시 시도하세요. 심볼릭 링크는 링크만 이동하거나 삭제할 수 있고, 내용은 원본에서 관리해요.
   - 변경은 파일에 바로 저장돼요. 현재 에이전트 세션이 변경 사항을 다시 읽지 않으면 새 세션을 시작하세요. 저장소 변경을 새 티켓 워크트리에도 적용하려면 해당 티켓이 사용하는 기준 브랜치에 스킬 변경을 반영하세요.
+  - **번들 스킬 (`skills_bundled/pstack` · `tp skills sync`)**: toothpaste는 `pstack`의 단독 실행 가능한 핵심 스킬(`correct`, `no-comments`, `tdd`, `blast-radius`, `principle-*`)을 기본 번들(`skills_bundled/pstack`, 설정 `global.skills.bundled = ["pstack"]`)로 포함해요. `tp setup`과 Docker 컨테이너 기동(`tp run`) 시 각 에이전트 전역 스킬 경로(`codex`: `~/.agents/skills`, `claude`: `$CLAUDE_CONFIG_DIR/skills` 또는 `~/.claude/skills`, `agy`: `~/.gemini/config/skills`)로 자동 동기화되며, 수동 실행은 `bin/tp skills sync`(미리보기·diff 확인은 `bin/tp skills sync --check`, 비활성화는 `tp config set global.skills.bundled '[]'`)를 사용해요. 파일 체크섬 매니페스트(`.tp-bundled-manifest.json`)를 비교해 사용자가 수정한 스킬, 기존 커스텀 스킬, 심볼릭 링크, `skills.disabled`로 비활성화한 스킬은 덮어쓰지 않고 보존해요. `tp mode agents` 등으로 읽기 전용(`:ro`) 마운트된 경로는 오류 없이 건너뛰고 호스트에서 `tp skills sync`를 실행하도록 안내해요.
 - **에이전트 로그인**(활성 계정, 시작하기에서 같은 화면): 이 컴퓨터(127.0.0.1)에서만, Docker 모드에서는 `TP_ADMINS`만 할 수 있어요.
   - **codex**: 로그인을 누르면 코드와 주소가 나와요. 주소를 열어 코드를 넣으면 자동으로 끝나요(15분 안). 로그아웃은 `codex logout`과 같아요.
   - **claude**: 로그인을 누르면 Claude 로그인 주소가 나와요(`claude setup-token`, Claude 구독 필요). 브라우저에서 받은 코드를 붙여넣으면 1년짜리 토큰을 tp에 저장해요.

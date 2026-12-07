@@ -51,7 +51,8 @@ class ResolveTest(unittest.TestCase):
                 meta = json.loads(Path(h.split(" ", 1)[1] + ".json").read_text())
                 got[aid] = (meta["agent"], meta["model"])
         self.assertEqual(got, {"dispatch": ("claude", "haiku"), "review": ("claude", None),
-                               "diff": ("claude", "haiku"), "cleanup": ("claude", "haiku")})
+                               "diff": ("claude", "haiku"), "cleanup": ("claude", "haiku"),
+                               "gardener": ("claude", "haiku")})
 
 
 class ValidateTest(unittest.TestCase):
