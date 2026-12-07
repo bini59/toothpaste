@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
-  clampTooltipLeft, nearestMarker, percentSplits, stackedShares, stackedTotal, stackedValues, stepPointIndex, withAlpha,
+  clampTooltipLeft, lineSegments, nearestMarker, percentSplits, stackedShares, stackedTotal, stackedValues,
+  stepPointIndex, withAlpha,
 } from "./chartHelpers.ts";
 
 assert.equal(stackedValues([null, null], 1), null);
@@ -42,5 +43,36 @@ assert.equal(nearestMarker(markers, 197, (at) => at * 10)?.id, 2);
 
 assert.deepEqual(percentSplits(200), [0, 0.25, 0.5, 0.75, 1]);
 assert.deepEqual(percentSplits(110), [0, 0.5, 1]);
+
+assert.deepEqual(lineSegments([]), { points: [], solidRuns: [], gapSpans: [] });
+assert.deepEqual(lineSegments([null, null, null]), { points: [], solidRuns: [], gapSpans: [] });
+assert.deepEqual(lineSegments([null, 5, null]), { points: [1], solidRuns: [], gapSpans: [] });
+assert.deepEqual(lineSegments([10, 20, 30]), { points: [0, 1, 2], solidRuns: [[0, 2]], gapSpans: [] });
+assert.deepEqual(lineSegments([10, null, 20, null, 30]), {
+  points: [0, 2, 4],
+  solidRuns: [],
+  gapSpans: [[0, 2], [2, 4]],
+});
+assert.deepEqual(lineSegments([null, 10, 20, null, 30, null, null, 40, 50, null]), {
+  points: [1, 2, 4, 7, 8],
+  solidRuns: [[1, 2], [7, 8]],
+  gapSpans: [[2, 4], [4, 7]],
+});
+assert.deepEqual(lineSegments([0, null, -5, 0]), {
+  points: [0, 2, 3],
+  solidRuns: [[2, 3]],
+  gapSpans: [[0, 2]],
+});
+assert.deepEqual(lineSegments([10, null, 20, 30, null, 40], 1, 4), {
+  points: [2, 3],
+  solidRuns: [[2, 3]],
+  gapSpans: [],
+});
+assert.deepEqual(lineSegments([10, 20], 3, 1), { points: [], solidRuns: [], gapSpans: [] });
+assert.deepEqual(lineSegments([10, undefined, Number.NaN, 20]), {
+  points: [0, 3],
+  solidRuns: [],
+  gapSpans: [[0, 3]],
+});
 
 console.log("chart helpers checks ok");

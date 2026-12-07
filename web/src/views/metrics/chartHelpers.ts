@@ -70,3 +70,50 @@ export function nearestMarker<T extends { at: number }>(
 export function percentSplits(plotHeight: number): number[] {
   return plotHeight >= 140 ? [0, 0.25, 0.5, 0.75, 1] : [0, 0.5, 1];
 }
+
+export type LineSegments = {
+  /** Ordered indices of finite non-null values (used for continuous single-line area fill). */
+  points: number[];
+  /** Inclusive [start, end] index ranges of contiguous runs with >= 2 non-null values (solid polylines). */
+  solidRuns: [start: number, end: number][];
+  /** Pairs [from, to] of consecutive non-null indices separated by one or more null/empty buckets (dashed bridges). */
+  gapSpans: [from: number, to: number][];
+};
+
+/** Splits a series into contiguous solid runs, dashed gap-spanning bridges, and ordered non-null indices. */
+export function lineSegments(
+  values: ArrayLike<number | null | undefined>,
+  fromIdx = 0,
+  toIdx = values.length - 1,
+): LineSegments {
+  const points: number[] = [];
+  const solidRuns: [number, number][] = [];
+  const gapSpans: [number, number][] = [];
+  if (!values.length) return { points, solidRuns, gapSpans };
+  const start = Math.max(0, fromIdx);
+  const end = Math.min(values.length - 1, toIdx);
+  if (start > end) return { points, solidRuns, gapSpans };
+
+  let runStart = -1;
+  let prev = -1;
+  for (let i = start; i <= end; i++) {
+    const v = values[i];
+    if (v === null || v === undefined || !Number.isFinite(v)) {
+      if (runStart !== -1) {
+        if (prev > runStart) solidRuns.push([runStart, prev]);
+        runStart = -1;
+      }
+      continue;
+    }
+    points.push(i);
+    if (prev !== -1 && i > prev + 1) {
+      gapSpans.push([prev, i]);
+    }
+    if (runStart === -1) runStart = i;
+    prev = i;
+  }
+  if (runStart !== -1 && prev > runStart) {
+    solidRuns.push([runStart, prev]);
+  }
+  return { points, solidRuns, gapSpans };
+}
