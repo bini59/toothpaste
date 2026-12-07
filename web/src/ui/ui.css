@@ -56,6 +56,25 @@
   .ui-input {
     @apply h-10 w-full text-sm placeholder:font-medium placeholder:text-text-muted disabled:cursor-not-allowed disabled:bg-grey-50 disabled:text-text-muted;
   }
+
+  .ui-segmented {
+    @apply inline-flex w-fit max-w-full flex-wrap items-center gap-0.5 rounded-lg bg-grey-100 p-0.5;
+  }
+  .ui-segmented-item {
+    @apply inline-flex cursor-pointer items-center justify-center whitespace-nowrap rounded-md font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-primary-200 disabled:pointer-events-none disabled:opacity-50;
+  }
+  .ui-segmented-item-sm {
+    @apply h-7 px-2.5 text-xs;
+  }
+  .ui-segmented-item-xs {
+    @apply h-6 px-2 text-xs;
+  }
+  .ui-segmented-item-active {
+    @apply bg-surface text-text-main shadow-xs;
+  }
+  .ui-segmented-item-inactive {
+    @apply text-text-muted hover:text-text-main;
+  }
 }
 
 /* Unlayered so higher specificity beats dynamically imported uPlot.min.css and follows the active theme token. */

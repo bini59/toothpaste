@@ -3,7 +3,7 @@ import type uPlot from "uplot";
 import { useThemeVersion } from "../../theme/theme";
 import { Card, cn } from "../../ui";
 import {
-  clampTooltipLeft, nearestMarker, percentSplits, stackedValues, stepPointIndex, withAlpha,
+  clampTooltipLeft, lineSegments, nearestMarker, percentSplits, stackedValues, stepPointIndex, withAlpha,
 } from "./chartHelpers";
 
 export type ChartPoint = {
@@ -72,12 +72,32 @@ export function MetricChart({
     if (stacked) order.reverse();
     const isBar = !!(bars || stacked);
     const isLine = !isBar;
-    const isSingleLine = isLine && !stackedArea && series.length === 1;
+    const isPlainLine = isLine && !stackedArea;
+    const isSingleLine = isPlainLine && series.length === 1;
     const isStacked = !!(stacked || stackedArea);
     const data: uPlot.AlignedData = [
       points.map((p) => p.at),
       ...order.map((i) => points.map((p) => isStacked ? stackedValues(p.values, i) : p.values[i])),
     ];
+    const plainLineSegments = isPlainLine ? order.map((_, idx) => lineSegments(data[idx + 1])) : [];
+    const solidLinePaths: uPlot.Series.PathBuilder = (u, seriesIdx, idx0, idx1) => {
+      const yData = u.data[seriesIdx];
+      const { solidRuns } = lineSegments(yData, idx0, idx1);
+      if (!solidRuns.length) return null;
+      const xData = u.data[0];
+      const stroke = new Path2D();
+      for (const [runStart, runEnd] of solidRuns) {
+        for (let i = runStart; i <= runEnd; i++) {
+          const yVal = yData[i];
+          if (yVal === null || yVal === undefined) continue;
+          const x = Math.round(u.valToPos(xData[i], "x", true));
+          const y = Math.round(u.valToPos(yVal, "y", true));
+          if (i === runStart) stroke.moveTo(x, y);
+          else stroke.lineTo(x, y);
+        }
+      }
+      return { stroke, fill: null, clip: null, band: null, flags: 0 };
+    };
     const ticks = new Map(points.map((p) => [p.at, p.tick]));
     let disposed = false;
     let plot: uPlot | undefined;
@@ -179,6 +199,7 @@ export function MetricChart({
           stroke: color(paletteColor(i)),
           width: isSingleLine ? 2.25 : stackedArea ? 1.5 : 2,
           spanGaps: false,
+          ...(isPlainLine ? { paths: solidLinePaths } : {}),
           points: isLine
             ? {
               show: true,
@@ -188,20 +209,102 @@ export function MetricChart({
               width: isSingleLine ? 2 : 1.5,
             }
             : { show: false },
-          ...(isSingleLine ? {
-            fill: (u) => {
-              const { ctx, bbox } = u;
-              if (!bbox.height) return "transparent";
-              const grad = ctx.createLinearGradient(0, bbox.top, 0, bbox.top + bbox.height);
-              grad.addColorStop(0, withAlpha(color(paletteColor(i)), 0.16));
-              grad.addColorStop(1, withAlpha(color(paletteColor(i)), 0));
-              return grad;
-            },
-          } : {}),
           ...(stackedArea && i === 0 ? { fill: withAlpha(color(paletteColor(0)), 0.28) } : {}),
           ...(isBar ? { fill: color(paletteColor(i)), paths: Plot.paths.bars!({ size: [0.68, 36] }) } : {}),
         }))],
         hooks: {
+          ...(isPlainLine ? {
+            drawAxes: [(u) => {
+              const { ctx, bbox } = u;
+              if (bbox.width <= 0 || bbox.height <= 0) return;
+
+              // Draw continuous single-line area fill and dashed gap spans before series paths/points.
+              if (isSingleLine && u.series[1]?.show) {
+                const validIdxs = plainLineSegments[0]?.points ?? [];
+                if (validIdxs.length >= 2) {
+                  const firstIdx = validIdxs[0];
+                  const lastIdx = validIdxs[validIdxs.length - 1];
+                  const firstX = Math.round(u.valToPos(points[firstIdx].at, "x", true));
+                  const lastX = Math.round(u.valToPos(points[lastIdx].at, "x", true));
+                  const baseY = Math.max(bbox.top, Math.min(bbox.top + bbox.height, Math.round(u.valToPos(0, "y", true))));
+                  const fillPath = new Path2D();
+                  let started = false;
+                  for (const idx of validIdxs) {
+                    const yVal = data[1][idx];
+                    if (typeof yVal !== "number") continue;
+                    const x = Math.round(u.valToPos(points[idx].at, "x", true));
+                    const y = Math.round(u.valToPos(yVal, "y", true));
+                    if (!started) {
+                      fillPath.moveTo(x, y);
+                      started = true;
+                    } else {
+                      fillPath.lineTo(x, y);
+                    }
+                  }
+                  if (started) {
+                    fillPath.lineTo(lastX, baseY);
+                    fillPath.lineTo(firstX, baseY);
+                    fillPath.closePath();
+
+                    const baseColor = color(paletteColor(order[0]));
+                    const grad = ctx.createLinearGradient(0, bbox.top, 0, bbox.top + bbox.height);
+                    grad.addColorStop(0, withAlpha(baseColor, 0.16));
+                    grad.addColorStop(1, withAlpha(baseColor, 0));
+
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.rect(bbox.left, bbox.top, bbox.width, bbox.height);
+                    ctx.clip();
+                    ctx.fillStyle = grad;
+                    ctx.fill(fillPath);
+                    ctx.restore();
+                  }
+                }
+              }
+
+              const dpr = u.pxRatio || devicePixelRatio || 1;
+              const dashWidth = (isSingleLine ? 1.75 : 1.5) * dpr;
+              const offset = (Math.round(dashWidth) % 2) / 2;
+
+              for (let sIdx = 0; sIdx < order.length; sIdx++) {
+                const spans = plainLineSegments[sIdx]?.gapSpans;
+                if (!u.series[sIdx + 1]?.show || !spans?.length) continue;
+                const ySeries = data[sIdx + 1];
+
+                ctx.save();
+                ctx.beginPath();
+                ctx.rect(
+                  bbox.left - dashWidth / 2,
+                  bbox.top - dashWidth / 2,
+                  bbox.width + dashWidth,
+                  bbox.height + dashWidth,
+                );
+                ctx.clip();
+                if (offset > 0) ctx.translate(offset, offset);
+
+                ctx.strokeStyle = withAlpha(color(paletteColor(order[sIdx])), 0.7);
+                ctx.lineWidth = dashWidth;
+                ctx.lineCap = "butt";
+                ctx.setLineDash([4 * dpr, 4 * dpr]);
+                ctx.beginPath();
+                for (const [from, to] of spans) {
+                  const yFrom = ySeries[from];
+                  const yTo = ySeries[to];
+                  if (typeof yFrom !== "number" || typeof yTo !== "number") continue;
+                  ctx.moveTo(
+                    Math.round(u.valToPos(points[from].at, "x", true)),
+                    Math.round(u.valToPos(yFrom, "y", true)),
+                  );
+                  ctx.lineTo(
+                    Math.round(u.valToPos(points[to].at, "x", true)),
+                    Math.round(u.valToPos(yTo, "y", true)),
+                  );
+                }
+                ctx.stroke();
+                ctx.restore();
+              }
+            }],
+          } : {}),
           setSize: [(u) => {
             updatePins(u);
             setHoverState(null);

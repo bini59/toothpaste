@@ -3,7 +3,7 @@ import { Badge, Button, Card, cn } from "../../ui";
 import { MetricChart } from "./MetricChart";
 import {
   day, display, markerLabel, periodDelta, sample, seriesFor, spreadLine, waitMetrics, waitOverviewChartFor, waitOverviewPoints,
-  waitTotalSeries, type Granularity, type Marker, type Period, type PeriodDelta, type View,
+  waitTotalSeries, type Marker, type Period, type PeriodDelta, type View,
 } from "./weeklyData";
 
 function WaitDeltaBadge({ delta }: { delta: PeriodDelta }) {
@@ -15,15 +15,15 @@ function WaitDeltaBadge({ delta }: { delta: PeriodDelta }) {
 }
 
 export function SystemWaitSummary({
-  period, buckets, visibleBuckets, granularity, markers, selectedMarker, onMarkerSelect, view, onOpenWeekly, className,
+  period, buckets, visibleBuckets, markers, selectedMarker, onMarkerSelect, view, onOpenWeekly, className,
 }: {
-  period: Period; buckets: Period[]; visibleBuckets: Period[]; granularity: Granularity; markers: Marker[]; selectedMarker: number | null;
+  period: Period; buckets: Period[]; visibleBuckets: Period[]; markers: Marker[]; selectedMarker: number | null;
   onMarkerSelect: (id: number) => void; view: View; onOpenWeekly: (chartTitle: string) => void; className?: string;
 }) {
   const list = useMemo(() => seriesFor(waitTotalSeries, view), [view]);
-  const singleDelta = list.length === 1 ? periodDelta(buckets, list[0], granularity) : null;
+  const singleDelta = list.length === 1 ? periodDelta(buckets, list[0]) : null;
   const chart = useMemo(() => waitOverviewChartFor(view), [view]);
-  const points = useMemo(() => waitOverviewPoints(chart, visibleBuckets, granularity), [chart, visibleBuckets, granularity]);
+  const points = useMemo(() => waitOverviewPoints(chart, visibleBuckets), [chart, visibleBuckets]);
   const start = visibleBuckets.length ? Date.parse(visibleBuckets[0].start) : 0;
   const end = visibleBuckets.length ? Date.parse(visibleBuckets[visibleBuckets.length - 1].end) : 0;
   const markerLines = useMemo(() => markers.map((m) => ({
@@ -50,7 +50,7 @@ export function SystemWaitSummary({
         </div>
         <div className="mt-1 flex flex-wrap gap-x-6 gap-y-2">
           {list.map((s) => {
-            const delta = list.length > 1 ? periodDelta(buckets, s, granularity) : null;
+            const delta = list.length > 1 ? periodDelta(buckets, s) : null;
             return (
               <div key={s.key} className="mt-1 min-w-0">
                 {view === "compare" && (
@@ -72,7 +72,7 @@ export function SystemWaitSummary({
       <div className="flex min-w-0 flex-1 flex-col gap-2 border-t border-border pt-3">
         {visibleBuckets.length > 0 && (
           <MetricChart
-            key={`${granularity}:${view}:${chart.stackedArea ? "stacked" : "compare"}`}
+            key={`${view}:${chart.stackedArea ? "stacked" : "compare"}`}
             title={chart.title}
             start={start}
             end={end}
@@ -83,7 +83,7 @@ export function SystemWaitSummary({
             markers={markerLines}
             selectedMarker={selectedMarker}
             onMarkerSelect={onMarkerSelect}
-            periodLabel={granularity === "day" ? "일별 값" : "주간 값"}
+            periodLabel="일별 값"
             syncKey="metrics-overview"
             embedded
           />

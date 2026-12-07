@@ -15,14 +15,9 @@ export type Period = Counts & {
   start: string; end: string; observed_until: string | null;
   values: Record<string, Metric>; tools: Record<AgentTool, Counts>; ci?: CiPeriod;
 };
-export type Granularity = "week" | "day";
-export const granularities = [
-  { key: "week", label: "주별" },
-  { key: "day", label: "일별" },
-] as const;
 export type Marker = { id: number; at: string; label: string; kind: "version" | "manual" };
 export type Report = {
-  granularity?: Granularity; period: Period; buckets?: Period[]; weeks?: Period[]; markers: Marker[];
+  granularity?: "week" | "day"; period: Period; buckets?: Period[]; weeks?: Period[]; markers: Marker[];
   pending: number; initialized: boolean;
   comparison: { before: Period; after: Period; complete: boolean } | null;
 };
@@ -35,7 +30,7 @@ export type Unit = "percent" | "tokens" | "hours" | "minutes" | "seconds" | "que
 // `totalOnly` metrics come from events not tied to a run, so the report has no per-tool values for them.
 // `spread` names an active-time metric reported as `<spread>_mean|p50|p75|p99` (plus `_<tool>` for one tool).
 // `short` is the name for the narrow comparison table, keeping the part that tells similar rows apart.
-// `better` marks whether a higher ("up") or lower ("down") value is an improvement for week-over-week Δ badges.
+// `better` marks whether a higher ("up") or lower ("down") value is an improvement for day-over-day Δ badges.
 export type Series = {
   key: string; metric?: string; tool?: AgentTool; label: string; short?: string; unit: Unit; sample: string; totalOnly?: boolean;
   color?: number; spread?: string; better?: "up" | "down";
@@ -229,13 +224,13 @@ export function waitOverviewChartFor(view: View): Chart {
 }
 
 /** Build MetricChart points for the overview non-prompt system wait chart. */
-export function waitOverviewPoints(chart: Chart, buckets: Period[], granularity: Granularity = "week") {
+export function waitOverviewPoints(chart: Chart, buckets: Period[]) {
   return buckets.map((bucket) => {
     const values = chart.series.map((s) => bucket.values[s.key]?.value ?? null);
     const base = {
       at: (Date.parse(bucket.start) + Date.parse(bucket.observed_until ?? bucket.end)) / 2,
       tick: day(bucket.start),
-      label: bucketLabel(bucket, granularity),
+      label: bucketLabel(bucket),
       values,
     };
     if (chart.stackedArea) {
@@ -269,7 +264,7 @@ export function spreadLine(period: Period, series: Series) {
   return stats.slice(1).map(([stat, label]) => `${label} ${display(period.values[`${series.spread}_${stat}${suffix}`]?.value ?? null, series.unit)}`).join(" · ");
 }
 
-/** All four spread statistics (평균 · p50 · p75 · p99) for one period, shown in a chart's week footnote. */
+/** All four spread statistics (평균 · p50 · p75 · p99) for one period, shown in a chart's footnote. */
 export function spreadSummary(period: Period, spread: string, tool?: AgentTool, unit: Unit = "minutes") {
   const suffix = tool ? `_${tool}` : "";
   return stats.map(([stat, label]) => `${label} ${display(period.values[`${spread}_${stat}${suffix}`]?.value ?? null, unit)}`).join(" · ");
@@ -358,7 +353,7 @@ export function sample(period: Period, series: Series) {
   const scope = counts(period, series);
   if (series.unit === "tokens" || splitMetrics.has(metric)) {
     const tickets = cohort(period, series.tool);
-    // A split sum or ratio over part of the tickets is not the week's total (단계별 기록이 없는 티켓은 빠짐).
+    // A split sum or ratio over part of the tickets is not the period's total (단계별 기록이 없는 티켓은 빠짐).
     const partial = partialSplit(period, series) ? " · 부분 집계" : "";
     return `티켓 ${n}/${tickets}개${partial}${tokenScope(scope) ? ` · ${tokenScope(scope)}` : ""}`;
   }
@@ -387,68 +382,44 @@ export function tokenSplit(period: Period, tool?: AgentTool) {
 export const dateRange = (start: string, end: string) => `${start.slice(0, 10)} ~ ${end.slice(0, 10)} UTC`;
 export const isPartial = (period: Period) => period.observed_until !== null && period.observed_until < period.end;
 
-export function bucketLabel(bucket: Period, granularity: Granularity = "week"): string {
-  const base = granularity === "day" ? `${bucket.start.slice(0, 10)} UTC` : dateRange(bucket.start, bucket.end);
-  return `${base}${isPartial(bucket) ? " · 관측 중" : ""}`;
+export function bucketLabel(bucket: Period): string {
+  return `${bucket.start.slice(0, 10)} UTC${isPartial(bucket) ? " · 관측 중" : ""}`;
 }
 
-export function periodSummaryText(granularity: Granularity, range: number, period?: Period | null): string {
-  if (granularity === "day") {
-    if (period) {
-      return range === 30
-        ? `최근 30일 (일 단위) · ${dateRange(period.start, period.end)}`
-        : `최근 ${range}일 차트 · 요약 30일 · ${dateRange(period.start, period.end)}`;
-    }
-    return range === 30 ? "최근 30일 · UTC 일 단위" : `최근 ${range}일 차트 · 요약 30일 · UTC 일 단위`;
-  }
+export function periodSummaryText(range: number, period?: Period | null): string {
   if (period) {
-    return range === 12
-      ? `최근 12주 (월요일 시작) · ${dateRange(period.start, period.end)}`
-      : `최근 ${range}주 차트 · 요약 12주 · ${dateRange(period.start, period.end)}`;
+    return range === 30
+      ? `최근 30일 (일 단위) · ${dateRange(period.start, period.end)}`
+      : `최근 ${range}일 차트 · 요약 30일 · ${dateRange(period.start, period.end)}`;
   }
-  return range === 12 ? "최근 12주 · UTC 월요일 시작" : `최근 ${range}주 차트 · 요약 12주 · UTC 월요일 시작`;
+  return range === 30 ? "최근 30일 · UTC 일 단위" : `최근 ${range}일 차트 · 요약 30일 · UTC 일 단위`;
 }
 
-export const weekRanges = [4, 8, 12] as const;
-export type WeekRange = (typeof weekRanges)[number];
 export const dayRanges = [7, 14, 30] as const;
 export type DayRange = (typeof dayRanges)[number];
-export type PeriodRange = WeekRange | DayRange;
-
-export function rangesFor(granularity: Granularity): readonly number[] {
-  return granularity === "day" ? dayRanges : weekRanges;
-}
 
 /** True when a bucket has at least one recorded sample or execution (ignoring zero-sample event metrics like errors). */
 export function hasBucketData(bucket: Period): boolean {
   return bucket.execution_count > 0 || Object.values(bucket.values).some((m) => m.n > 0);
 }
-export const hasWeekData = hasBucketData;
 
 /** Pick the smallest range window that covers every bucket with data, so short histories are not pushed to the right. */
-export function defaultPeriodRange(buckets: Period[], granularity: Granularity = "week"): PeriodRange {
-  const ranges = rangesFor(granularity);
+export function defaultPeriodRange(buckets: Period[]): DayRange {
   const first = buckets.findIndex(hasBucketData);
-  if (first === -1) return ranges[0] as PeriodRange;
+  if (first === -1) return dayRanges[0];
   const span = buckets.length - first;
-  return (ranges.find((range) => span <= range) ?? ranges[ranges.length - 1]) as PeriodRange;
-}
-
-export function defaultWeekRange(weeks: Period[]): WeekRange {
-  return defaultPeriodRange(weeks, "week") as WeekRange;
+  return dayRanges.find((range) => span <= range) ?? dayRanges[dayRanges.length - 1];
 }
 
 export function sliceBuckets(buckets: Period[], range: number): Period[] {
   return buckets.slice(-range);
 }
-export const sliceWeeks = sliceBuckets;
 
 export type DeltaTone = "success" | "danger" | "draft";
 export type PeriodDelta = { text: string; tone: DeltaTone; title: string; ariaLabel: string };
-export type WeekDelta = PeriodDelta;
 
-/** Period-over-period change between the last two completed buckets (skipping an in-progress current bucket). */
-export function periodDelta(buckets: Period[], series: Series, granularity: Granularity = "week"): PeriodDelta | null {
+/** Period-over-period change between the last two completed days (skipping an in-progress current day). */
+export function periodDelta(buckets: Period[], series: Series): PeriodDelta | null {
   const completed = buckets.filter((b) => !isPartial(b) && b.observed_until !== null);
   if (completed.length < 2) return null;
   const prev = completed[completed.length - 2];
@@ -478,13 +449,7 @@ export function periodDelta(buckets: Period[], series: Series, granularity: Gran
     const improved = (series.better === "up" && direction > 0) || (series.better === "down" && direction < 0);
     tone = improved ? "success" : "danger";
   }
-  const basis = granularity === "day" ? "직전 완료 일 대비" : "직전 완료 주 대비";
-  const title = granularity === "day"
-    ? `${basis} (${day(prev.start)} → ${day(curr.start)})`
-    : `${basis} (${day(prev.start)} 주 → ${day(curr.start)} 주)`;
+  const basis = "직전 완료 일 대비";
+  const title = `${basis} (${day(prev.start)} → ${day(curr.start)})`;
   return { text, tone, title, ariaLabel: `${basis} ${text}` };
-}
-
-export function weekDelta(weeks: Period[], series: Series): WeekDelta | null {
-  return periodDelta(weeks, series, "week");
 }
