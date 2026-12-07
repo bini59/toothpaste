@@ -55,12 +55,12 @@ const GARDEN_SCOPES: { value: GardenScope; label: string }[] = [
   { value: "checks", label: "검사 이력 (checks)" },
   { value: "reverts", label: "리버트 커밋 (reverts)" },
 ];
-const gardenOf = (g: RepoGardenConf | null | undefined): RepoGardenConf => ({
+export const gardenOf = (g: Partial<RepoGardenConf> | null | undefined): RepoGardenConf => ({
   enabled: g?.enabled ?? DEFAULT_GARDEN.enabled,
   interval: g?.interval ?? DEFAULT_GARDEN.interval,
-  max_prs: g?.max_prs ?? DEFAULT_GARDEN.max_prs,
-  min_occurrences: g?.min_occurrences ?? DEFAULT_GARDEN.min_occurrences,
-  min_merged_prs: g?.min_merged_prs ?? DEFAULT_GARDEN.min_merged_prs,
+  max_prs: g && g.max_prs !== undefined ? g.max_prs : DEFAULT_GARDEN.max_prs,
+  min_occurrences: g && g.min_occurrences !== undefined ? g.min_occurrences : DEFAULT_GARDEN.min_occurrences,
+  min_merged_prs: g && g.min_merged_prs !== undefined ? g.min_merged_prs : DEFAULT_GARDEN.min_merged_prs,
   scope: Array.isArray(g?.scope) ? [...g.scope] : [...DEFAULT_GARDEN.scope],
   prose_audit: g?.prose_audit ?? DEFAULT_GARDEN.prose_audit,
 });
