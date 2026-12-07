@@ -10,6 +10,7 @@ AUTOMATIONS = (
     ("review", "ticket-pilot: PR review", "automation_review.md", 5),
     ("diff", "ticket-pilot: staging diff", "automation_diff.md", 10),
     ("cleanup", "ticket-pilot: worktree cleanup", "automation_cleanup.md", 5),
+    ("gardener", "ticket-pilot: codebase gardener", "automation_gardener.md", 60),
 )
 AI_STEP_MAX_MIN = 60
 RUN_HISTORY = 40

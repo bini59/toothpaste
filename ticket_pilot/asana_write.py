@@ -39,11 +39,11 @@ class WriteDisabled(SystemExit):
     pass
 
 
-def write_actor(*, agents_only=True) -> str:
+def write_actor(*, agents_only=True, allow_gardener=False) -> str:
     """Who writes: the agent's launch tag (TP_AGENT, e.g. tp-97, tp-97-rework, chat-<project>-<id>) or the CLI.
     Refuses where agents may not write."""
     tag = os.environ.get("TP_AGENT")
-    if tag and tag.startswith("auto-"):
+    if tag and tag.startswith("auto-") and not (allow_gardener and tag == "auto-gardener"):
         raise WriteDisabled("automation steps cannot write tickets")
     if (tag or not agents_only) and not settings().get("agent_asana_write", True):
         raise WriteDisabled("ticket writes are off (global.agent_asana_write)")
@@ -124,8 +124,8 @@ def _tag_note(name, label, created):
 
 
 def create(project: str, title: str, notes: str | None = None, assignee: str | None = None,
-           tags: list[str] | None = None, parent: str | None = None, *, log=print):
-    actor, con = write_actor(), db()
+           tags: list[str] | None = None, parent: str | None = None, *, log=print, allow_gardener=False):
+    actor, con = write_actor(allow_gardener=allow_gardener), db()
     if not title.strip():
         raise SystemExit("empty title")
     pg = _project(con, project)

@@ -427,6 +427,20 @@ export interface AgentConf {
   effort?: string | null;
   ultracode?: boolean | null;
 }
+export type GardenInterval = "daily" | "weekly" | "biweekly" | "monthly";
+export type GardenScope = "findings" | "checks" | "reverts";
+export interface GardenGlobalConf {
+  enabled: boolean;
+}
+export interface RepoGardenConf {
+  enabled: boolean;
+  interval: GardenInterval;
+  max_prs: number | string | null;
+  min_occurrences: number | string | null;
+  min_merged_prs: number | string | null;
+  scope: GardenScope[];
+  prose_audit: boolean;
+}
 export interface RepoConf {
   path: string | null;
   github: string | null;
@@ -448,6 +462,7 @@ export interface RepoConf {
   checks: CheckCmd[];
   ci: boolean;
   review: { max_rework_rounds?: number | string | null };
+  garden?: RepoGardenConf | null;
   deploy: DeployRule | null;
   links: RepoLink[];
   [k: string]: unknown;
@@ -480,6 +495,7 @@ export type GlobalConf = Record<string, unknown> & {
   release: { weekdays: number[]; at: string; window_min: number; timezone: string; staging_branch: string; main_branch: string; [k: string]: unknown };
   deploy: { deploy_timeout_min: number; [k: string]: unknown };
   update: { auto: boolean; check_min: number };
+  garden: GardenGlobalConf;
   github_issues: Record<string, string>;
   hidden_projects: Record<string, string>;
 };
@@ -628,11 +644,11 @@ export interface InboxItem {
   failed: boolean;
   at: string;
 }
-/** 수신함 alert (TP-105, notifications table): review, ms_ready, deploy, blocked, or routine */
+/** 수신함 alert (TP-105, notifications table): review, ms_ready, deploy, blocked, routine, or gardener */
 export interface InboxNotification {
   id: number;
   ts: string;
-  kind: "review" | "ms_ready" | "deploy" | "blocked" | "routine";
+  kind: "review" | "ms_ready" | "deploy" | "blocked" | "routine" | "gardener";
   ticket_gid: string | null;
   title: string;
   body: string;

@@ -1,11 +1,14 @@
 import { useMemo, useState } from "react";
 import { ArrowDown, ArrowUp, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { Badge, Button, Input, cn } from "../../ui";
-import { ConfigError, postConfig } from "../../api";
+import { ConfigError, postConfig, triggerGardenerProseAudit } from "../../api";
 import { Select } from "../../components/Select";
 import { Table } from "../../components/Table";
 import { ago, type Status } from "../../lib";
-import type { AgentModel, CheckCmd, ConfigState, DeployRule, RepoConf, RepoInfo, State, TrialRun } from "../../types";
+import type {
+  AgentModel, CheckCmd, ConfigState, DeployRule, GardenInterval, GardenScope, RepoConf, RepoGardenConf, RepoInfo,
+  State, TrialRun,
+} from "../../types";
 import { AgentFields } from "./AgentFields";
 import { AgentInstructions, type InstructionFileEditor } from "./AgentInstructions";
 import { AgentPreview } from "./AgentPreview";
@@ -25,8 +28,42 @@ const TRIAL: Record<TrialRun["status"], [string, Status]> = {
 const RESULT: Record<string, Status> = { pass: "success", flaky: "warning", fail: "danger", timeout: "danger", error: "warning" };
 
 // Project settings own the links. The server omits depends_on when the last dependency is removed.
-const toRepoDraft = ({ links: _links, depends_on, ...rest }: RepoConf) => ({ ...rest, depends_on: depends_on ?? null });
+const toRepoDraft = ({ links: _links, depends_on, garden, ...rest }: RepoConf) => ({
+  ...rest,
+  depends_on: depends_on ?? null,
+  garden: garden ?? null,
+});
 type RepoDraft = ReturnType<typeof toRepoDraft>;
+
+const DEFAULT_GARDEN: RepoGardenConf = {
+  enabled: false,
+  interval: "weekly",
+  max_prs: 1,
+  min_occurrences: 2,
+  min_merged_prs: 1,
+  scope: ["findings", "checks", "reverts"],
+  prose_audit: false,
+};
+const GARDEN_INTERVALS: { value: GardenInterval; label: string }[] = [
+  { value: "daily", label: "매일 (daily)" },
+  { value: "weekly", label: "매주 (weekly)" },
+  { value: "biweekly", label: "격주 (biweekly)" },
+  { value: "monthly", label: "매월 (monthly)" },
+];
+const GARDEN_SCOPES: { value: GardenScope; label: string }[] = [
+  { value: "findings", label: "리뷰 지적 (findings)" },
+  { value: "checks", label: "검사 이력 (checks)" },
+  { value: "reverts", label: "리버트 커밋 (reverts)" },
+];
+const gardenOf = (g: RepoGardenConf | null | undefined): RepoGardenConf => ({
+  enabled: g?.enabled ?? DEFAULT_GARDEN.enabled,
+  interval: g?.interval ?? DEFAULT_GARDEN.interval,
+  max_prs: g?.max_prs ?? DEFAULT_GARDEN.max_prs,
+  min_occurrences: g?.min_occurrences ?? DEFAULT_GARDEN.min_occurrences,
+  min_merged_prs: g?.min_merged_prs ?? DEFAULT_GARDEN.min_merged_prs,
+  scope: Array.isArray(g?.scope) ? [...g.scope] : [...DEFAULT_GARDEN.scope],
+  prose_audit: g?.prose_audit ?? DEFAULT_GARDEN.prose_audit,
+});
 
 function Basics({ d, set, info, others }: { d: RepoDraft; set: (f: (d: RepoDraft) => void) => void; info?: RepoInfo | null; others: string[] }) {
   const deps = d.depends_on ?? [];
@@ -259,6 +296,111 @@ function Review({ d, set, c, info, infoLoading }: { d: RepoDraft; set: (f: (d: R
   );
 }
 
+function Garden({ name, d, set, c, onReload }: {
+  name: string; d: RepoDraft; set: (f: (d: RepoDraft) => void) => void; c: ConfigState; onReload: () => void;
+}) {
+  const g = gardenOf(d.garden);
+  const saved = gardenOf(c.config.repo[name]?.garden);
+  const globalEnabled = !!c.config.global.garden?.enabled;
+  const dirty = !same(d.garden ?? null, c.config.repo[name]?.garden ?? null);
+  const [running, setRunning] = useState(false);
+  const [auditErr, setAuditErr] = useState("");
+  const [auditTicket, setAuditTicket] = useState<{ key: string; url: string } | null>(null);
+  const setGarden = (fn: (next: RepoGardenConf) => void) =>
+    set((x) => {
+      const next = gardenOf(x.garden);
+      fn(next);
+      x.garden = next;
+    });
+  const toggleScope = (item: GardenScope, checked: boolean) =>
+    setGarden((next) => {
+      const cur = next.scope ?? [];
+      next.scope = checked
+        ? GARDEN_SCOPES.map((s) => s.value).filter((v) => v === item || cur.includes(v))
+        : cur.filter((v) => v !== item);
+    });
+  const auditWhy = !saved.prose_audit
+    ? "수동 /no-prose 감사 허용을 켜고 저장한 뒤 실행할 수 있어요"
+    : dirty
+      ? "저장한 설정으로 실행돼요. 먼저 저장하세요"
+      : "";
+  const runProseAudit = async () => {
+    setRunning(true);
+    setAuditErr("");
+    setAuditTicket(null);
+    try {
+      const res = await triggerGardenerProseAudit(name);
+      setAuditTicket({ key: res.ticket.key, url: res.ticket.url });
+      onReload();
+    } catch (e) {
+      setAuditErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRunning(false);
+    }
+  };
+  return (
+    <Section title="정원사 (Gardener)"
+      desc={<>반복 실수를 주기적으로 분석해 구조적 강제 장치 도입 티켓을 발행해요 · <Key k="garden" /></>}>
+      {!globalEnabled && (
+        <Block>
+          <p role="status" className="rounded-lg border border-warning-200 bg-warning-50 p-3 text-xs leading-relaxed text-warning-800">
+            전역 설정(<a href="#settings/garden" className="font-semibold underline">설정 → 정원사</a>)이 꺼져 있어서 이 레포의 정원사를 켜도 자동 실행되지 않아요.
+          </p>
+        </Block>
+      )}
+      <CheckRow label="정원사 사용" desc="이 레포에서 주기적 반복 실수 분석과 티켓 발행을 허용해요"
+        checked={!!g.enabled} onChange={(v) => setGarden((next) => { next.enabled = v; })} />
+      <Row label="분석 주기" desc="마지막 정원사 실행 이후 이 기간이 지나야 다시 실행해요">
+        <Select className={selectCls} value={g.interval}
+          onChange={(e) => setGarden((next) => { next.interval = e.target.value as GardenInterval; })}>
+          {GARDEN_INTERVALS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+        </Select>
+      </Row>
+      <Row label="회당 최대 발행 티켓 수" desc="1~10 · 한 번의 정원사 실행에서 발행할 최대 티켓 수">
+        <Input className={numCls} inputMode="numeric" value={text(g.max_prs)}
+          onChange={(e) => setGarden((next) => { next.max_prs = num(e.target.value); })} />
+      </Row>
+      <Row label="최소 반복 PR 수" desc="1~20 · 서로 다른 PR에서 이 횟수 이상 반복된 실수만 티켓으로 만들어요">
+        <Input className={numCls} inputMode="numeric" value={text(g.min_occurrences)}
+          onChange={(e) => setGarden((next) => { next.min_occurrences = num(e.target.value); })} />
+      </Row>
+      <Row label="최소 머지 PR 수" desc="0~100 · 지난 실행 이후 머지된 PR이 이 수 이상이거나 새 열린 지적이 있어야 실행해요">
+        <Input className={numCls} inputMode="numeric" value={text(g.min_merged_prs)}
+          onChange={(e) => setGarden((next) => { next.min_merged_prs = num(e.target.value); })} />
+      </Row>
+      <Row group label="분석 대상" desc="하나 이상 고르세요">
+        <div className="flex flex-wrap gap-x-4 gap-y-2">
+          {GARDEN_SCOPES.map((item) => (
+            <Check key={item.value} label={item.label} checked={g.scope.includes(item.value)}
+              onChange={(checked) => toggleScope(item.value, checked)} />
+          ))}
+        </div>
+      </Row>
+      <CheckRow label="수동 /no-prose 감사 허용"
+        desc="정기 실행에는 넣지 않고, 아래 버튼이나 CLI(tp gardener prose-audit)로 수동 실행할 때만 사용해요"
+        checked={!!g.prose_audit} onChange={(v) => setGarden((next) => { next.prose_audit = v; })} />
+      <Block>
+        <div className="rounded-lg border border-border bg-grey-50 p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="secondary" disabled={!!auditWhy || running} loading={running} onClick={runProseAudit}>
+              <Play className="h-4 w-4" /> /no-prose 감사 티켓 발행
+            </Button>
+            <span className="text-xs text-text-muted">
+              {auditWhy || "AGENTS.md와 문서의 산문 규칙을 코드·체크로 승격하고 중복 문장을 정리하는 티켓을 1건 발행해요."}
+            </span>
+          </div>
+          {auditErr && <p role="alert" className="mt-2 text-xs text-danger-700">{auditErr}</p>}
+          {auditTicket && (
+            <p className="mt-2 text-xs text-success-700">
+              티켓 발행 완료: <a href={auditTicket.url} target="_blank" rel="noreferrer" className="font-semibold underline">{auditTicket.key}</a>
+            </p>
+          )}
+        </div>
+      </Block>
+    </Section>
+  );
+}
+
 function Deploy({ d, set, c, s }: { d: RepoDraft; set: (f: (d: RepoDraft) => void) => void; c: ConfigState; s: State }) {
   const r = d.deploy;
   if (!r)
@@ -363,6 +505,7 @@ export const REPO_SECTIONS: SectionDef[] = [
   ["skills", "스킬", []],
   ["checks", "검사", ["checks", "ci"]],
   ["review", "리뷰", ["review"]],
+  ["garden", "정원사", ["garden"]],
   ["deploy", "배포", ["deploy"]],
 ];
 
@@ -397,6 +540,7 @@ export function RepoSettings({ name, c, s, shown, isDefault, instructionFile, on
       {shown === "skills" && <Skills repo={name} />}
       {shown === "checks" && <Checks name={name} d={d} set={set} c={c} info={info} infoLoading={infoLoading} onReload={handleReload} />}
       {shown === "review" && <Review d={d} set={set} c={c} info={info} infoLoading={infoLoading} />}
+      {shown === "garden" && <Garden name={name} d={d} set={set} c={c} onReload={handleReload} />}
       {shown === "deploy" && <Deploy d={d} set={set} c={c} s={s} />}
       <SaveBar dirty={!same(d, orig)} onReset={reset} onSaved={handleReload}
         run={(dry) => postConfig("/api/config", { scope: `repo.${name}`, value: d, dry_run: dry })} />

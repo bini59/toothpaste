@@ -70,6 +70,7 @@ const GLOBAL_SECTIONS: SectionDef[] = [
   ["asana", "Asana", ["asana_tag", "milestone_tag", "hidden_projects"]],
   ["notion", "Notion", []],
   ["release", "배포 열차", ["release", "deploy"]],
+  ["garden", "정원사", ["garden"]],
   ["theme", "테마", ["theme"]],
   ["advanced", "고급", ["owner_name", "update"]],
 ];
@@ -167,7 +168,7 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
             {role("review", "리뷰", "AI PR 리뷰 자동화가 쓰는 에이전트예요.", <>
               {numField("수정 왕복 한도", (g) => g.review.max_rework_rounds, (g, v) => void (g.review.max_rework_rounds = v as number), <>0 = 제한 없음 · 레포별로 덮어쓸 수 있어요 · <Key k="review.max_rework_rounds" /></>)}
             </>)}
-            {role("check", "검사", "판단을 맡는 자동화(배포 diff 요약, worktree 정리 판정, 저장소 고르기)의 에이전트와 tp check 설정이에요.", <>
+            {role("check", "검사", "판단을 맡는 자동화(배포 diff 요약, worktree 정리 판정, 저장소 고르기, 정원사)의 에이전트와 tp check 설정이에요.", <>
               {numField("검사 명령 제한 시간 (분)", (g) => g.check.timeout_min, (g, v) => void (g.check.timeout_min = v as number), "검사 명령 하나가 이 시간을 넘기면 실패로 봐요")}
               {numField("동시에 검사하는 PR 수", (g) => g.check.max_parallel, (g, v) => void (g.check.max_parallel = v as number))}
             </>)}
@@ -269,6 +270,15 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
             {strField("main 브랜치", (g) => g.release.main_branch, (g, v) => void (g.release.main_branch = v))}
             {numField("배포 확인 제한 시간 (분)", (g) => g.deploy.deploy_timeout_min, (g, v) => void (g.deploy.deploy_timeout_min = v as number),
               <>열차만의 값이 아니에요. 열차와 배포 페이지에서 요청한 배포 둘 다, 머지와 프로덕션 반영을 이 시간까지 기다려요 · 5~240 · <Key k="deploy.deploy_timeout_min" /></>)}
+          </Section>
+        )}
+        {shown === "garden" && (
+          <Section title="코드베이스 정원사 (Gardener)"
+            desc={<>반복 실수를 주기적으로 분석해 구조적 강제 장치 도입 티켓을 발행해요. Mac·서버 이중 설치본에서 중복 실행되지 않도록 담당 설치본에서만 켜세요 · <Key k="garden" /></>}>
+            <CheckRow label="정원사 자동화 활성화"
+              desc="켜면 각 레포 설정(프로젝트 → 설정 → 레포별 설정 → 정원사)에서 개별적으로 켠 레포만 주기적으로 분석해요."
+              checked={!!d.garden?.enabled}
+              onChange={(v) => set((x) => { x.garden = { ...(x.garden || {}), enabled: v }; })} />
           </Section>
         )}
         {shown === "theme" && <ThemeSection value={d.theme} onPick={(v) => set((x) => void (x.theme = v))} />}

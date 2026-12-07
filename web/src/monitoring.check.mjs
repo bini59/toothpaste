@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { prerender } from "react-dom/static";
 import { createServer } from "vite";
 
-const routes = ["metrics", "dispatch", "reviews", "deploy", "cleanup", "log", "jobs", "history"];
+const routes = ["metrics", "dispatch", "reviews", "deploy", "cleanup", "gardener", "log", "jobs", "history"];
 const compactionRoutes = ["chat-compactions", "metrics/chat-compactions"];
 const hrefs = (html) => [...html.matchAll(/href="#([^"]+)"/g)].map(([, href]) => href);
 
