@@ -38,6 +38,26 @@ export const queryKeys = {
     }] as const,
   routineRunDetail: (id: number) => ["automations", "run", id] as const,
   routineBuilderMessages: (id: string) => ["automations", "builder", id] as const,
+  gardenerAll: () => ["gardener"] as const,
+  gardenerOverview: (params?: { repo?: string; status?: string; limit?: number }) =>
+    params && (params.repo || params.status || params.limit !== undefined)
+      ? (["gardener", "overview", { repo: params.repo || null, status: params.status || null, limit: params.limit ?? null }] as const)
+      : (["gardener", "overview"] as const),
+  gardenerRuns: (params?: { repo?: string; status?: string; limit?: number; offset?: number }) =>
+    ["gardener", "runs", {
+      repo: params?.repo || null,
+      status: params?.status || null,
+      limit: params?.limit ?? null,
+      offset: params?.offset ?? null,
+    }] as const,
+  gardenerRunLog: (id: number) => ["gardener", "run-log", id] as const,
+  gardenerFindings: (params?: { repo?: string; status?: string; category?: string; limit?: number }) =>
+    ["gardener", "findings", {
+      repo: params?.repo || null,
+      status: params?.status || null,
+      category: params?.category || null,
+      limit: params?.limit ?? null,
+    }] as const,
   monitoringAll: () => ["monitoring"] as const,
   monitoring: (path: string) => ["monitoring", path] as const,
   ticketHistoryAll: () => ["tickets", "history"] as const,
@@ -131,6 +151,11 @@ export function invalidateRoutineQueries(qc: QueryClient) {
   return qc.invalidateQueries({ queryKey: queryKeys.automationsAll() });
 }
 
+/** Invalidate all codebase gardener queries (overview, runs, logs, findings). */
+export function invalidateGardenerQueries(qc: QueryClient) {
+  return qc.invalidateQueries({ queryKey: queryKeys.gardenerAll() });
+}
+
 export const STREAM_TOPICS = ["state", "projects", "monitoring", "chat", "automations"] as const;
 export type StreamTopic = (typeof STREAM_TOPICS)[number];
 
@@ -142,11 +167,13 @@ export function invalidateStreamTopics(qc: QueryClient, topics: readonly string[
     if (topic === "state") {
       add(queryKeys.state());
       add(queryKeys.ticketHistoryAll());
+      add(queryKeys.gardenerOverview());
     } else if (topic === "projects") {
       add(queryKeys.projects());
       add(queryKeys.inbox());
     } else if (topic === "monitoring") {
       add(queryKeys.monitoringAll());
+      add(queryKeys.gardenerAll());
     } else if (topic === "chat") {
       add(queryKeys.inbox());
       add(queryKeys.projects());

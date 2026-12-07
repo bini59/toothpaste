@@ -15,6 +15,7 @@ export const TABS = {
   office: { label: "작업실", icon: Armchair, group: null },
   release: { label: "배포", icon: Rocket, group: null },
   automations: { label: "자동화", icon: Timer, group: null },
+  gardener: { label: ROLES.gardener.label, icon: Sprout, group: null },
   projects: { label: "프로젝트", icon: FolderGit2, group: null },
   tickets: { label: "전체 티켓", icon: ListChecks, group: null },
   monitoring: { label: MONITORING, icon: Activity, group: null },
@@ -23,7 +24,6 @@ export const TABS = {
   reviews: { label: ROLES.reviews.label, icon: GitPullRequest, group: MONITORING },
   deploy: { label: ROLES.deploy.label, icon: Package, group: MONITORING },
   cleanup: { label: ROLES.cleanup.label, icon: Brush, group: MONITORING },
-  gardener: { label: ROLES.gardener.label, icon: Sprout, group: MONITORING },
   log: { label: "전체 로그", icon: ScrollText, group: MONITORING },
   jobs: { label: "시스템 자동화", icon: Timer, group: MONITORING },
   history: { label: "설정 이력", icon: HistoryIcon, group: MONITORING },
@@ -88,6 +88,11 @@ export const routineHref = (id: string) => `#automations/${encodeURIComponent(id
 export const routineEditHref = (id: string) => `#automations/${encodeURIComponent(id)}/edit`;
 export const routineRunHref = (routineId: string, runId: number) =>
   `#automations/${encodeURIComponent(routineId)}/runs/${runId}`;
+
+export const gardenerHref = (repo?: string) => (repo ? `#gardener/${encodeURIComponent(repo)}` : "#gardener");
+export function parseGardenerSub(sub: string) {
+  return { repo: sub.trim() };
+}
 
 /** Project subroutes can select a conversation, a blocked ticket, or a repo's settings. */
 export const SECTIONS = { chat: "채팅", blocked: "막힘", board: "보드", milestones: "마일스톤", tickets: "전체 티켓", settings: "설정" } as const;

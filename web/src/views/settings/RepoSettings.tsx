@@ -6,8 +6,8 @@ import { Select } from "../../components/Select";
 import { Table } from "../../components/Table";
 import { ago, type Status } from "../../lib";
 import type {
-  AgentModel, CheckCmd, ConfigState, DeployRule, GardenInterval, GardenScope, RepoConf, RepoGardenConf, RepoInfo,
-  State, TrialRun,
+  AgentModel, CheckCmd, ConfigState, DeployRule, GardenInterval, GardenMode, GardenScope, RepoConf, RepoGardenConf,
+  RepoInfo, State, TrialRun,
 } from "../../types";
 import { AgentFields } from "./AgentFields";
 import { AgentInstructions, type InstructionFileEditor } from "./AgentInstructions";
@@ -37,6 +37,7 @@ type RepoDraft = ReturnType<typeof toRepoDraft>;
 
 const DEFAULT_GARDEN: RepoGardenConf = {
   enabled: false,
+  mode: "propose",
   interval: "weekly",
   max_prs: 1,
   min_occurrences: 2,
@@ -44,6 +45,10 @@ const DEFAULT_GARDEN: RepoGardenConf = {
   scope: ["findings", "checks", "reverts"],
   prose_audit: false,
 };
+const GARDEN_MODES: { value: GardenMode; label: string }[] = [
+  { value: "propose", label: "제안 승인 후 발행 (propose)" },
+  { value: "auto_ticket", label: "자동 티켓 발행 (auto_ticket)" },
+];
 const GARDEN_INTERVALS: { value: GardenInterval; label: string }[] = [
   { value: "daily", label: "매일 (daily)" },
   { value: "weekly", label: "매주 (weekly)" },
@@ -57,6 +62,7 @@ const GARDEN_SCOPES: { value: GardenScope; label: string }[] = [
 ];
 export const gardenOf = (g: Partial<RepoGardenConf> | null | undefined): RepoGardenConf => ({
   enabled: g?.enabled ?? DEFAULT_GARDEN.enabled,
+  mode: g?.mode ?? DEFAULT_GARDEN.mode,
   interval: g?.interval ?? DEFAULT_GARDEN.interval,
   max_prs: g && g.max_prs !== undefined ? g.max_prs : DEFAULT_GARDEN.max_prs,
   min_occurrences: g && g.min_occurrences !== undefined ? g.min_occurrences : DEFAULT_GARDEN.min_occurrences,
@@ -340,7 +346,8 @@ function Garden({ name, d, set, c, onReload }: {
   };
   return (
     <Section title="정원사 (Gardener)"
-      desc={<>반복 실수를 주기적으로 분석해 구조적 강제 장치 도입 티켓을 발행해요 · <Key k="garden" /></>}>
+      desc={<>반복 실수를 주기적으로 분석해 구조적 강제 장치 도입 제안을 등록하거나 티켓을 발행해요 · <Key k="garden" /></>}
+      aside={<a href={`#gardener/${encodeURIComponent(name)}`} className="text-xs font-semibold text-primary-700 hover:underline">정원사 화면에서 보기</a>}>
       {!globalEnabled && (
         <Block>
           <p role="status" className="rounded-lg border border-warning-200 bg-warning-50 p-3 text-xs leading-relaxed text-warning-800">
@@ -348,8 +355,14 @@ function Garden({ name, d, set, c, onReload }: {
           </p>
         </Block>
       )}
-      <CheckRow label="정원사 사용" desc="이 레포에서 주기적 반복 실수 분석과 티켓 발행을 허용해요"
+      <CheckRow label="정원사 사용" desc="이 레포에서 주기적 반복 실수 분석과 제안/티켓 발행을 허용해요"
         checked={!!g.enabled} onChange={(v) => setGarden((next) => { next.enabled = v; })} />
+      <Row label="발행 모드" desc="제안 승인 후 발행(기본)은 정원사 화면에서 사람이 승인한 뒤 티켓을 발행해요. 자동 티켓 발행은 분석 직후 바로 티켓을 발행해요.">
+        <Select className={selectCls} value={g.mode}
+          onChange={(e) => setGarden((next) => { next.mode = e.target.value as GardenMode; })}>
+          {GARDEN_MODES.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+        </Select>
+      </Row>
       <Row label="분석 주기" desc="마지막 정원사 실행 이후 이 기간이 지나야 다시 실행해요">
         <Select className={selectCls} value={g.interval}
           onChange={(e) => setGarden((next) => { next.interval = e.target.value as GardenInterval; })}>
