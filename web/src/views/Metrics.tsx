@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { getJson, postJson } from "../api";
 import { Select } from "../components/Select";
-import { Badge, Button, Card, Input, cn } from "../ui";
+import { Badge, Button, Card, Input, SegmentedControl, cn, type SegmentedOption } from "../ui";
 import { ChatCompactions } from "./ChatCompactions";
 import { CiCd } from "./metrics/CiCd";
 import { MetricChart } from "./metrics/MetricChart";
@@ -24,12 +24,43 @@ const sections = [
 ] as const;
 type Section = (typeof sections)[number]["key"];
 type Comparison = NonNullable<Report["comparison"]>;
+type MetricsDialogKind = "mark" | "method" | null;
+
+const viewOptions: readonly SegmentedOption<View>[] = views.map(({ key, label }) => ({ value: key, label }));
+const dayRangeOptions: readonly SegmentedOption<DayRange>[] = dayRanges.map((range) => ({ value: range, label: `${range}일` }));
+const scopeOptions: readonly SegmentedOption<OverviewScope>[] = [
+  { value: "ticket", label: "티켓당" },
+  { value: "run", label: "실행 1회당" },
+];
+const statOptions: readonly SegmentedOption<number>[] = stats.map(([, statLabel], i) => ({ value: i, label: statLabel }));
+const mobileCardOptions: readonly SegmentedOption<string>[] = [
+  { value: "all", label: "전체" },
+  ...overviewCards.map((card) => ({ value: card.id, label: card.shortLabel })),
+  { value: "system-wait", label: "시스템 대기" },
+];
 
 export function Metrics({ sub }: { sub: string }) {
   const section = sections.find((item) => item.key === sub)?.key ?? "overview";
+  const [reload, setReload] = useState(0);
+  const [dialog, setDialog] = useState<MetricsDialogKind>(null);
+  const showPipelineActions = section !== "chat-compactions";
+
+  useEffect(() => {
+    if (!showPipelineActions) setDialog(null);
+  }, [showPipelineActions]);
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
-      <h1 className="shrink-0 text-xl font-bold text-text-main sm:text-2xl">지표</h1>
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+        <h1 className="text-xl font-bold text-text-main sm:text-2xl">지표</h1>
+        {showPipelineActions && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button size="sm" variant="secondary" onClick={() => setDialog("method")}>계산 방법</Button>
+            <Button size="sm" variant="secondary" onClick={() => setReload((value) => value + 1)}>새로고침</Button>
+            <Button size="sm" onClick={() => setDialog("mark")}>시점 기록</Button>
+          </div>
+        )}
+      </div>
       <nav aria-label="지표 탭" className="grid shrink-0 grid-cols-5 border-b border-border sm:flex sm:gap-2">
         {sections.map(({ key, label }) => (
           <a key={key} href={key === "overview" ? "#metrics" : `#metrics/${key}`}
@@ -41,16 +72,37 @@ export function Metrics({ sub }: { sub: string }) {
         ))}
       </nav>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-y-auto">
-        {section === "chat-compactions" ? <ChatCompactions /> : <PipelineMetrics section={section} />}
+        {section === "chat-compactions" ? (
+          <ChatCompactions />
+        ) : (
+          <PipelineMetrics
+            section={section}
+            reload={reload}
+            onRefresh={() => setReload((value) => value + 1)}
+            dialog={showPipelineActions ? dialog : null}
+            onDialogChange={setDialog}
+          />
+        )}
       </div>
     </div>
   );
 }
 
-function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compactions"> }) {
+function PipelineMetrics({
+  section,
+  reload,
+  onRefresh,
+  dialog,
+  onDialogChange,
+}: {
+  section: Exclude<Section, "chat-compactions">;
+  reload: number;
+  onRefresh: () => void;
+  dialog: MetricsDialogKind;
+  onDialogChange: (next: MetricsDialogKind) => void;
+}) {
   const [report, setReport] = useState<Report | null>(null);
   const [reportError, setReportError] = useState("");
-  const [reload, setReload] = useState(0);
   const [mobileCard, setMobileCard] = useState("all");
   const [overviewScopes, setOverviewScopes] = useState<Record<string, OverviewScope>>({});
   // The statistic shown in each active-time overview chart (index into `stats`, 0 = 평균).
@@ -73,7 +125,6 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
   const [days, setDays] = useState("14");
   const [appliedDays, setAppliedDays] = useState(14);
   const [result, setResult] = useState<{ request: string; comparison?: Comparison; error?: string }>();
-  const [dialog, setDialog] = useState<"mark" | "method" | null>(null);
   const [label, setLabel] = useState("");
   const [busy, setBusy] = useState(false);
   const [markError, setMarkError] = useState("");
@@ -116,9 +167,18 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
     setView(next);
   }
 
+  useEffect(() => {
+    if (dialog === "mark") setMarkError("");
+  }, [dialog]);
+
   function refresh() {
     setReportError("");
-    setReload((value) => value + 1);
+    onRefresh();
+  }
+
+  function closeDialog() {
+    setMarkError("");
+    onDialogChange(null);
   }
 
   const chooseMarker = useCallback((id: number | null) => {
@@ -137,7 +197,7 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
       setReport((prev) => (prev ? { ...prev, markers: [marker, ...prev.markers] } : prev));
       setSelected(marker.id);
       setLabel("");
-      setDialog(null);
+      closeDialog();
       if (location.hash === from) location.hash = "#metrics/comparison";
       refresh();
     } catch (err) {
@@ -165,30 +225,14 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
 
   return (
     <>
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <div role="group" aria-label="에이전트 도구" className="flex flex-wrap gap-1">
-            {views.map(({ key, label }) => (
-              <Button key={key} size="sm" variant={view === key ? "primary" : "secondary"} aria-pressed={view === key}
-                onClick={() => changeView(key)}>{label}</Button>
-            ))}
-          </div>
-          {section !== "comparison" && (
-            <div role="group" aria-label="조회 기간" className="flex flex-wrap gap-1">
-              {dayRanges.map((range) => (
-                <Button key={range} size="sm" variant={periodRange === range ? "primary" : "secondary"} aria-pressed={periodRange === range}
-                  onClick={() => setSelectedRange(range)}>
-                  {range}일
-                </Button>
-              ))}
-            </div>
-          )}
-        </div>
-        <div className="flex flex-wrap gap-1.5">
-          <Button size="sm" variant="secondary" onClick={() => setDialog("method")}>계산 방법</Button>
-          <Button size="sm" variant="secondary" onClick={refresh}>새로고침</Button>
-          <Button size="sm" onClick={() => { setMarkError(""); setDialog("mark"); }}>시점 기록</Button>
-        </div>
+      <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2">
+        <SegmentedControl aria-label="에이전트 도구" value={view} onChange={changeView} options={viewOptions} />
+        {section !== "comparison" && (
+          <>
+            <span aria-hidden="true" className="hidden h-5 w-px shrink-0 bg-border sm:block" />
+            <SegmentedControl aria-label="조회 기간" value={periodRange} onChange={setSelectedRange} options={dayRangeOptions} />
+          </>
+        )}
       </div>
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
         <p className="text-xs font-medium text-text-muted sm:text-sm">
@@ -211,16 +255,14 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
           {(!report.initialized || report.pending > 0) && <p className="shrink-0 text-xs text-text-muted">
             {report.initialized ? `실행 중 또는 집계 대기 ${integer.format(report.pending)}개` : "첫 tick에서 이전 실행의 사용량 집계를 시작해요."}
           </p>}
-          <div role="group" aria-label="개요 핵심 지표" className="flex shrink-0 flex-wrap gap-1 md:hidden">
-            <Button size="sm" variant={mobileCard === "all" ? "primary" : "secondary"} aria-pressed={mobileCard === "all"}
-              onClick={() => setMobileCard("all")}>전체</Button>
-            {overviewCards.map((card) => (
-              <Button key={card.id} size="sm" variant={mobileCard === card.id ? "primary" : "secondary"}
-                aria-pressed={mobileCard === card.id} onClick={() => setMobileCard(card.id)}>{card.shortLabel}</Button>
-            ))}
-            <Button size="sm" variant={mobileCard === "system-wait" ? "primary" : "secondary"}
-              aria-pressed={mobileCard === "system-wait"} onClick={() => setMobileCard("system-wait")}>시스템 대기</Button>
-          </div>
+          <SegmentedControl
+            aria-label="개요 핵심 지표"
+            size="xs"
+            className="shrink-0 md:hidden"
+            value={mobileCard}
+            onChange={setMobileCard}
+            options={mobileCardOptions}
+          />
           <div className="grid min-w-0 gap-3 md:grid-cols-2">
             {overviewCards.map((card) => {
               const scope = overviewScopes[card.id] ?? "ticket";
@@ -243,12 +285,14 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
                         {singleDelta && <DeltaBadge delta={singleDelta} />}
                       </div>
                       {card.runSeries && (
-                        <div role="group" aria-label={`${card.label} 단위`} className="flex shrink-0 gap-1">
-                          <Button size="sm" variant={scope === "ticket" ? "primary" : "secondary"} aria-pressed={scope === "ticket"}
-                            onClick={() => setOverviewScopes((prev) => ({ ...prev, [card.id]: "ticket" }))}>티켓당</Button>
-                          <Button size="sm" variant={scope === "run" ? "primary" : "secondary"} aria-pressed={scope === "run"}
-                            onClick={() => setOverviewScopes((prev) => ({ ...prev, [card.id]: "run" }))}>실행 1회당</Button>
-                        </div>
+                        <SegmentedControl
+                          aria-label={`${card.label} 단위`}
+                          size="xs"
+                          className="shrink-0"
+                          value={scope}
+                          onChange={(next) => setOverviewScopes((prev) => ({ ...prev, [card.id]: next }))}
+                          options={scopeOptions}
+                        />
                       )}
                     </div>
                     <div className="mt-1 flex flex-wrap gap-x-6 gap-y-2">
@@ -334,9 +378,9 @@ function PipelineMetrics({ section }: { section: Exclude<Section, "chat-compacti
                 text={activeResult?.error ? `비교를 불러오지 못했어요. ${activeResult.error}` : "비교를 불러오는 중…"} />}
         </>
       )}
-      {dialog === "method" && <MetricsDialog title="지표 계산 방법" onClose={() => setDialog(null)}><Method /></MetricsDialog>}
+      {dialog === "method" && <MetricsDialog title="지표 계산 방법" onClose={closeDialog}><Method /></MetricsDialog>}
       {dialog === "mark" && (
-        <MetricsDialog title="시점 기록" onClose={() => setDialog(null)}>
+        <MetricsDialog title="시점 기록" onClose={closeDialog}>
           <form onSubmit={mark} className="space-y-3">
             <label className="block text-sm font-medium">
               시점 이름
@@ -374,14 +418,7 @@ function DeltaBadge({ delta }: { delta: PeriodDelta }) {
 }
 
 function StatSegment({ value, onChange, label }: { value: number; onChange: (next: number) => void; label: string }) {
-  return (
-    <div className="flex shrink-0 flex-wrap gap-1" role="group" aria-label={label}>
-      {stats.map(([key, statLabel], i) => (
-        <Button key={key} size="sm" variant={value === i ? "primary" : "secondary"} className="h-7 px-2"
-          aria-pressed={value === i} onClick={() => onChange(i)}>{statLabel}</Button>
-      ))}
-    </div>
-  );
+  return <SegmentedControl aria-label={label} size="xs" className="shrink-0" value={value} onChange={onChange} options={statOptions} />;
 }
 
 function PeriodChart({ chart, buckets, markers, headerAction, selected, onMarkerSelect, syncKey, embedded = false }: {
