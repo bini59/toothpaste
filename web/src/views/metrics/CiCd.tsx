@@ -3,7 +3,7 @@ import { Select } from "../../components/Select";
 import { Button, Card } from "../../ui";
 import { MetricChart } from "./MetricChart";
 import { MetricsStatus } from "./MetricsTable";
-import { bucketLabel, dateRange, day, display, integer, reportBuckets, type AgentTool, type CiPeriod, type CiStats, type Granularity,
+import { bucketLabel, dateRange, day, display, integer, reportBuckets, type AgentTool, type CiPeriod, type CiStats,
   type Period, type Report, type Unit, type View,
 } from "./weeklyData";
 
@@ -50,7 +50,7 @@ function statusText(ci: CiPeriod | undefined) {
   return `GitHub Actions 실행을 가져오지 못해 CI / CD 시간을 비워 뒀어요.${ci.message ? ` ${ci.message}` : ""}`;
 }
 
-export function CiCd({ report, buckets, view, granularity }: { report: Report; buckets: Period[]; view: View; granularity: Granularity }) {
+export function CiCd({ report, buckets, view }: { report: Report; buckets: Period[]; view: View }) {
   const ci = report.period.ci;
   const [chosen, setChosen] = useState("ci_per_ticket");
   const rows = useMemo<Row[]>(() => {
@@ -83,12 +83,11 @@ export function CiCd({ report, buckets, view, granularity }: { report: Report; b
   const row = rows.find((r) => r.id === chosen) ?? rows[0];
 
   if (ci?.status !== "ok") return <MetricsStatus text={statusText(ci)} />;
-  const unitWord = granularity === "day" ? "날" : "주";
   return (
     <>
       <p className="shrink-0 text-xs text-text-muted">
         GitHub Actions 실행 시간(시작 → 종료)과 대기열 시간(생성 → 시작, 첫 시도 기준)이에요. 건너뜀·취소된 실행은 빼고, 재실행과 실패는 포함해요.
-        CI는 프로덕션에 도달한 {unitWord}의 티켓별 합계, CD는 마지막 실행이 끝난 {unitWord}의 릴리스 PR별 합계예요.
+        CI는 프로덕션에 도달한 날의 티켓별 합계, CD는 마지막 실행이 끝난 날의 릴리스 PR별 합계예요.
         표는 {dateRange(report.period.start, report.period.end)} 값이에요.
         {view !== "all" && " CD와 워크플로별 시간은 도구로 나누지 않은 전체 값이에요."}
       </p>
@@ -123,7 +122,7 @@ export function CiCd({ report, buckets, view, granularity }: { report: Report; b
         {rows.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
       </Select>
       <div className="flex min-h-[260px] min-w-0 flex-1 flex-col">
-        <CiChart key={`${granularity}:${row.id}`} row={row} buckets={buckets} granularity={granularity} />
+        <CiChart key={row.id} row={row} buckets={buckets} />
       </div>
     </>
   );
@@ -133,7 +132,7 @@ function show(value: number | null, unit: CiUnit) {
   return unit === "rounds" ? display(value, "rounds") + (value === null ? "" : "회") : display(value, unit);
 }
 
-function CiChart({ row, buckets, granularity }: { row: Row; buckets: Period[]; granularity: Granularity }) {
+function CiChart({ row, buckets }: { row: Row; buckets: Period[] }) {
   const [statIndex, setStatIndex] = useState(0);
   const stat = stats[statIndex];
   const points = useMemo(() => buckets.map((bucket) => {
@@ -141,12 +140,12 @@ function CiChart({ row, buckets, granularity }: { row: Row; buckets: Period[]; g
     return {
       at: (Date.parse(bucket.start) + Date.parse(bucket.observed_until ?? bucket.end)) / 2,
       tick: day(bucket.start),
-      label: bucketLabel(bucket, granularity),
+      label: bucketLabel(bucket),
       values: [value?.[stat.key] ?? null],
       notes: [`${row.sample} ${integer.format(value?.n ?? 0)}개`],
       footnote: stats.map((s) => `${s.label} ${show(value?.[s.key] ?? null, row.unit)}`).join(" · "),
     };
-  }), [buckets, granularity, row, stat]);
+  }), [buckets, row, stat]);
   const series = useMemo(() => [{ label: stat.label, format: (v: number | null) => show(v, row.unit) }], [row, stat]);
   const headerAction = (
     <div className="flex shrink-0 flex-wrap gap-1" role="group" aria-label={`${row.label} 통계`}>
@@ -160,5 +159,5 @@ function CiChart({ row, buckets, granularity }: { row: Row; buckets: Period[]; g
   return <MetricChart title={`${row.label} · ${stat.label}`} headerAction={headerAction}
     start={Date.parse(buckets[0].start)} end={Date.parse(buckets[buckets.length - 1].end)}
     points={points} series={series} axis={(v) => display(v, row.unit, true)}
-    periodLabel={granularity === "day" ? "일별 값" : "주간 값"} />;
+    periodLabel="일별 값" />;
 }
