@@ -5,7 +5,7 @@ from functools import partial
 from typing import Callable
 from urllib.parse import urlsplit
 
-from . import agent_mcp, chat, connections, operations, routines, settings, skills, stream, tickets
+from . import agent_mcp, chat, connections, gardener, operations, routines, settings, skills, stream, tickets
 
 
 class Query(Enum):
@@ -80,6 +80,10 @@ ROUTES = {
         "/api/automation-runs": Route(operations.get_automation_runs),
         "/api/system-automations": Route(operations.get_system_automations),
         "/api/system-automations/log": Route(operations.get_system_automation_log, Query.REQUIRED),
+        "/api/gardener": Route(gardener.get_overview, Query.OPTIONAL),
+        "/api/gardener/runs": Route(gardener.get_runs, Query.OPTIONAL),
+        "/api/gardener/run-log": Route(gardener.get_run_log, Query.REQUIRED),
+        "/api/gardener/findings": Route(gardener.get_findings, Query.OPTIONAL),
         "/api/routines": Route(routines.get_routines, Query.OPTIONAL),
         "/api/routines/detail": Route(routines.get_routine_detail, Query.REQUIRED),
         "/api/routines/runs": Route(routines.get_routine_runs, Query.OPTIONAL),
@@ -150,7 +154,11 @@ ROUTES = {
         "/api/dev/stop": Route(operations.post_dev_stop),
         "/api/metrics/mark": Route(operations.post_metric_marker),
         "/api/view": Route(operations.post_view),
-        "/api/gardener/prose-audit": Route(operations.post_gardener_prose_audit),
+        "/api/gardener/run": Route(gardener.post_run),
+        "/api/gardener/proposals/approve": Route(gardener.post_proposal_approve),
+        "/api/gardener/proposals/dismiss": Route(gardener.post_proposal_dismiss),
+        "/api/gardener/findings/update": Route(gardener.post_findings_update),
+        "/api/gardener/prose-audit": Route(gardener.post_prose_audit),
         "/api/routines": Route(routines.post_create),
         "/api/routines/update": Route(routines.post_update),
         "/api/routines/toggle": Route(routines.post_toggle),

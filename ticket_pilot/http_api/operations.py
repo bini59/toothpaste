@@ -10,10 +10,8 @@ from contextlib import closing
 
 from .. import devserver as DS
 from .. import docker_update as DU
-from .. import gardener as GA
 from .. import metrics as MET
 from .. import sysjobs as SJ
-from .. import ticket_write as TW
 from .. import update as UP
 from ..core import DOCKER_OFF, ROOT, db, docker, event, meta_get, repo_rules
 
@@ -297,15 +295,5 @@ def post_view(req, body):
 
 
 def post_gardener_prose_audit(req, body):
-    repo = body.get("repo") if isinstance(body, dict) else None
-    if not isinstance(repo, str) or not repo.strip():
-        return req._send(400, {"error": "repo가 필요해요"})
-    with closing(db()) as con:
-        try:
-            result = GA.trigger_prose_audit(con, repo.strip(), actor=req.actor or "dashboard", force=bool(body.get("force")))
-        except GA.GardenerError as e:
-            return req._send(409, {"error": str(e)})
-        except TW.CreateError as e:
-            status = 502 if e.result.get("code") == "upstream_error" else 400
-            return req._send(status, {"error": e.result.get("message") or str(e), **e.result})
-    return req._send(200, result)
+    from . import gardener as gardener_api
+    return gardener_api.post_prose_audit(req, body)

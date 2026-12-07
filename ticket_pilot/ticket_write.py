@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -194,6 +195,42 @@ def _github_create(con, project, args, parent, deps, is_milestone, actor):
     return result
 
 
+def _check_gardener_auto_ticket_mode(project: dict, target_repo: str | None, title: str) -> None:
+    """Enforce per-repo `garden.mode == 'auto_ticket'` when `auto-gardener` calls `tp ticket create`."""
+    from . import gardener
+
+    repos_map = (core.project_map().get("repos") or {})
+    linked = [r.get("repo") for r in (project.get("repos") or []) if r.get("repo")]
+    resolved = target_repo
+    if not resolved:
+        low_title = (title or "").lower()
+        for name in linked:
+            if f"[{name.lower()}]" in low_title:
+                resolved = name
+                break
+    if not resolved:
+        resolved = core.default_repo(project)
+
+    if resolved:
+        mode = gardener.repo_config(repos_map.get(resolved))["mode"]
+        if mode != "auto_ticket":
+            raise CreateError(
+                "write_disabled",
+                f"레포 '{resolved}'의 정원사 모드가 '{mode}'여서 자동 티켓을 생성할 수 없어요. tp gardener propose를 사용하세요",
+            )
+    elif linked:
+        if not any(gardener.repo_config(repos_map.get(name))["mode"] == "auto_ticket" for name in linked):
+            raise CreateError(
+                "write_disabled",
+                "정원사 모드가 'auto_ticket'인 레포가 없어 자동 티켓을 생성할 수 없어요. tp gardener propose를 사용하세요",
+            )
+    else:
+        raise CreateError(
+            "write_disabled",
+            "프로젝트에 연결된 레포가 없어 자동 티켓을 생성할 수 없어요. tp gardener propose를 사용하세요",
+        )
+
+
 def create(project, args, *, is_milestone=False):
     try:
         allow_gardener = not is_milestone
@@ -213,6 +250,8 @@ def create(project, args, *, is_milestone=False):
         if target_repo is not None:
             if not target_repo.strip() or not any(r.get("repo") == target_repo for r in project.get("repos") or []):
                 raise CreateError("invalid_argument", f"프로젝트 '{project['id']}'에 연결되지 않은 레포예요: {target_repo}")
+        if not is_milestone and os.environ.get("TP_AGENT") == "auto-gardener":
+            _check_gardener_auto_ticket_mode(project, target_repo, args.title)
         source = project["source"]
         if source not in ("asana", "notion", "github"):
             raise CreateError("source_unsupported", "이 프로젝트에 티켓 출처를 설정하세요")
