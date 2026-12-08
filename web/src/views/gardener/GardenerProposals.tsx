@@ -23,7 +23,7 @@ type ProposalFilterStatus = GardenerProposalStatus | "all";
 
 type FeedbackState =
   | { kind: "approved"; proposalId: number; ticketKey: string; ticketUrl: string }
-  | { kind: "dismissed"; proposalId: number; reason: string }
+  | { kind: "dismissed"; proposalId: number; reason: string; wontfixCount: number }
   | null;
 
 const PREVIEW_CHAR_LIMIT = 360;
@@ -60,6 +60,7 @@ export function GardenerProposals({
   const [expandedMap, setExpandedMap] = useState<Record<number, boolean>>({});
   const [dismissOpenId, setDismissOpenId] = useState<number | null>(null);
   const [dismissReason, setDismissReason] = useState("");
+  const [dismissWontfix, setDismissWontfix] = useState(false);
   const [busyMap, setBusyMap] = useState<Record<number, "approve" | "dismiss">>({});
   const [cardErrors, setCardErrors] = useState<Record<number, string>>({});
   const [feedback, setFeedback] = useState<FeedbackState>(null);
@@ -139,13 +140,16 @@ export function GardenerProposals({
     setFeedback(null);
     try {
       const trimmed = dismissReason.trim();
-      await dismissGardenerProposal(proposal.id, trimmed);
+      const markFindingsWontfix = proposal.finding_ids.length > 0 && dismissWontfix;
+      const res = await dismissGardenerProposal(proposal.id, trimmed, { markFindingsWontfix });
       setDismissOpenId(null);
       setDismissReason("");
+      setDismissWontfix(false);
       setFeedback({
         kind: "dismissed",
         proposalId: proposal.id,
         reason: trimmed,
+        wontfixCount: res.wontfix_finding_ids?.length ?? 0,
       });
       await onChanged();
     } catch (e) {
@@ -216,7 +220,9 @@ export function GardenerProposals({
         <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-grey-50 px-3 py-2 text-xs text-text-main">
           <span className="flex items-center gap-1.5">
             <XCircle className="h-4 w-4 shrink-0 text-text-muted" aria-hidden />
-            제안 #{feedback.proposalId}을 기각했어요.{feedback.reason ? ` (${feedback.reason})` : ""}
+            제안 #{feedback.proposalId}을 기각했어요.
+            {feedback.reason ? ` (${feedback.reason})` : ""}
+            {feedback.wontfixCount > 0 ? ` · 연결된 리뷰 지적 ${feedback.wontfixCount}건 무시(wontfix) 처리` : ""}
           </span>
           <button type="button" onClick={() => setFeedback(null)} className="text-xs font-medium text-primary underline">
             닫기
@@ -260,6 +266,7 @@ export function GardenerProposals({
                       <Badge status={st.status}>{st.label}</Badge>
                       {p.category && <Badge status="draft">{categoryLabel}</Badge>}
                       {p.pr_count > 0 && <Badge status="info">근거 PR {p.pr_count}건</Badge>}
+                      {p.finding_ids.length > 0 && <Badge status="draft">지적 {p.finding_ids.length}건</Badge>}
                       <span className="text-text-muted" title={formatDateTime(p.created_at)}>
                         {ago(p.created_at)}
                       </span>
@@ -335,9 +342,11 @@ export function GardenerProposals({
                             if (dismissOpenId === p.id) {
                               setDismissOpenId(null);
                               setDismissReason("");
+                              setDismissWontfix(false);
                             } else {
                               setDismissOpenId(p.id);
                               setDismissReason("");
+                              setDismissWontfix(false);
                             }
                           }}
                         >
@@ -354,6 +363,17 @@ export function GardenerProposals({
                             placeholder="기각 사유 (선택)"
                             className="h-8 text-xs"
                           />
+                          {p.finding_ids.length > 0 && (
+                            <label className="flex cursor-pointer items-start gap-2 text-xs text-text-main">
+                              <input
+                                type="checkbox"
+                                checked={dismissWontfix}
+                                onChange={(e) => setDismissWontfix(e.target.checked)}
+                                className="mt-0.5 h-3.5 w-3.5 rounded border-border accent-primary"
+                              />
+                              <span>연결된 리뷰 지적 {p.finding_ids.length}건도 함께 무시(wontfix) 처리</span>
+                            </label>
+                          )}
                           <div className="flex items-center gap-2">
                             <Button
                               size="sm"
@@ -371,6 +391,7 @@ export function GardenerProposals({
                               onClick={() => {
                                 setDismissOpenId(null);
                                 setDismissReason("");
+                                setDismissWontfix(false);
                               }}
                             >
                               취소

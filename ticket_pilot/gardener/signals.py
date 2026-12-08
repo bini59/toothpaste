@@ -15,6 +15,8 @@ from .common import (
     GARDENER_TAG,
     GardenerNotFound,
     _assignee_for_project,
+    _is_pos_int,
+    _json_list,
     _project_for_repo,
     _ticket_tag_for_project,
 )
@@ -147,6 +149,34 @@ def _agents_md_info(repo_path: str | None) -> dict:
     return {"path": str(agents_file), "exists": True, "has_rule_table": has_table}
 
 
+def _recent_dismissed_proposals(con: sqlite3.Connection, repo_name: str, *, limit: int = 30) -> list[dict]:
+    rows = con.execute(
+        """SELECT id, title, category, path, symbol, pr_count, finding_ids_json,
+                  dismiss_reason, decided_at, decided_by, created_at
+           FROM gardener_proposals
+           WHERE repo = ? AND status = 'dismissed'
+           ORDER BY COALESCE(decided_at, created_at) DESC, id DESC
+           LIMIT ?""",
+        (repo_name, limit),
+    ).fetchall()
+    return [
+        {
+            "id": r["id"],
+            "title": r["title"],
+            "category": r["category"] or "",
+            "path": r["path"] or "",
+            "symbol": r["symbol"] or "",
+            "pr_count": r["pr_count"] or 0,
+            "finding_ids": [int(x) for x in _json_list(r["finding_ids_json"]) if _is_pos_int(x)],
+            "dismiss_reason": r["dismiss_reason"] or "",
+            "decided_at": r["decided_at"],
+            "decided_by": r["decided_by"],
+            "created_at": r["created_at"],
+        }
+        for r in rows
+    ]
+
+
 def queue(
     con: sqlite3.Connection | None = None,
     *,
@@ -198,6 +228,7 @@ def queue(
                 },
                 "repo_instructions": repo_entry.get("agent_instructions") or "",
                 "agents_md": _agents_md_info(repo_entry.get("path")),
+                "dismissed_proposals": _recent_dismissed_proposals(con, name),
                 "findings_groups": [],
                 "changes_reviews": [],
                 "checks_history": [],

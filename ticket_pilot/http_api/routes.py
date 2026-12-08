@@ -85,6 +85,7 @@ ROUTES = {
         "/api/gardener/runs": Route(gardener.get_runs, Query.OPTIONAL),
         "/api/gardener/run-log": Route(gardener.get_run_log, Query.REQUIRED),
         "/api/gardener/findings": Route(gardener.get_findings, Query.OPTIONAL),
+        "/api/gardener/recurrence": Route(gardener.get_recurrence, Query.OPTIONAL),
         "/api/routines": Route(routines.get_routines, Query.OPTIONAL),
         "/api/routines/detail": Route(routines.get_routine_detail, Query.REQUIRED),
         "/api/routines/runs": Route(routines.get_routine_runs, Query.OPTIONAL),

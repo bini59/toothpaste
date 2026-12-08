@@ -17,6 +17,7 @@ Work in this repo (`{{TP}}` is `bin/tp`).
    - `garden`: `{enabled, mode, interval, max_prs, min_occurrences, min_merged_prs, scope, prose_audit}`
    - `since`, `stats`: `{merged_prs_since, new_open_findings}`
    - `agents_md`: `{path, exists, has_rule_table}` (read `<path>/AGENTS.md` read-only if it exists to inspect the current rule↔enforcement table)
+   - `dismissed_proposals`: recently dismissed proposals for this repo (`id`, `title`, `category`, `path`, `symbol`, `pr_count`, `finding_ids`, `dismiss_reason`, `decided_at`, `decided_by`, `created_at`).
    - `findings_groups` (when `"findings"` in `scope`): open `review_findings` already grouped by `(category, path, symbol)` with `pr_count >= min_occurrences` (distinct PRs only; repeated findings on the same PR do not count twice). To inspect individual rows, run `{{TP}} review-findings list --repo <repo> --status open --json`.
    - `changes_reviews` (when `"findings"` in `scope`): recent AI reviews with `verdict='changes'` (`source IS NULL`).
    - `checks_history` (when `"checks"` in `scope`): `checks` pass/fail/flaky/timeout counts and durations (`zero_fail_costly_candidate: true` flags checks with 0 failures/timeouts across >= 5 runs that consume CI/local time without catching bugs — propose trimming or replacing them if warranted).
@@ -29,6 +30,7 @@ Work in this repo (`{{TP}}` is `bin/tp`).
      - For `review_findings`-backed candidates, select ONLY classes whose **distinct PR count (`pr_count`) >= `garden.min_occurrences`**.
      - You may also combine evidence from `changes_reviews`, `reverts`, and `checks_history` (including removing or optimizing `zero_fail_costly_candidate` checks that spend time without catching mistakes).
      - Check `<path>/AGENTS.md` (and `CLAUDE.md` if present) read-only so you do not propose a check that is already enforced.
+     - Inspect `dismissed_proposals` and each `dismiss_reason` before selecting candidates: do **NOT** re-propose a previously dismissed mistake class (`category`, `path`, `symbol`, or an equivalent check/rule) unless substantially new evidence or a meaningfully different approach directly addresses the recorded `dismiss_reason`.
    - Rank candidates by recurrence frequency and severity, and select at most `garden.max_prs` (default 1) candidates for this repository.
 
 3. Draft the candidate brief (written in Korean, preserving code identifiers, file paths, SHAs, and PR URLs as-is) which MUST include:
