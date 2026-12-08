@@ -4,6 +4,10 @@ import type {
   GardenInterval,
   GardenMode,
   GardenerProposalStatus,
+  GardenerRecurrenceCategory,
+  GardenerRecurrenceMetrics,
+  GardenerRecurrenceStatus,
+  GardenerRecurrenceTicket,
   GardenerRunStatus,
   GardenerRunTrigger,
   Project,
@@ -43,6 +47,14 @@ export const FINDING_STATUS_INFO: Record<ReviewFindingStatus, { label: string; s
   open: { label: "열림", status: "warning" },
   encoded: { label: "강제됨", status: "success" },
   wontfix: { label: "무시", status: "draft" },
+};
+
+export const RECURRENCE_STATUS_INFO: Record<GardenerRecurrenceStatus, { label: string; status: Status }> = {
+  observing: { label: "관찰 중", status: "info" },
+  no_recurrence: { label: "재발 없음", status: "success" },
+  improved: { label: "개선됨", status: "success" },
+  unchanged: { label: "변화 없음", status: "warning" },
+  recurred: { label: "재발 증가", status: "danger" },
 };
 
 export const FINDING_CATEGORY_LABELS: Record<string, string> = {
@@ -144,4 +156,85 @@ export function formatDateTime(iso: string | null | undefined): string {
     minute: "2-digit",
     hour12: false,
   });
+}
+
+function pctChange(before: number, after: number): number | null {
+  if (before <= 0) return null;
+  return Math.round(((after - before) / before) * 1000) / 10;
+}
+
+export function formatRecurrenceChange(pct: number | null): string {
+  if (pct === null || pct === undefined || Number.isNaN(pct)) return "-";
+  if (pct === 0) return "0%";
+  const rounded = Math.round(pct * 10) / 10;
+  return `${rounded > 0 ? "+" : ""}${rounded}%`;
+}
+
+export function formatRecurrenceRate(rate: number | null): string {
+  if (rate === null || rate === undefined || Number.isNaN(rate)) return "-";
+  return `${Math.round(rate * 100)}%`;
+}
+
+export function summarizeRecurrence(
+  tickets: GardenerRecurrenceTicket[],
+  windowDays = 30,
+): GardenerRecurrenceMetrics {
+  const catMap = new Map<string, Omit<GardenerRecurrenceCategory, "change_pct">>();
+  let beforeFindings = 0;
+  let afterFindings = 0;
+  let beforePrs = 0;
+  let afterPrs = 0;
+  let noRecurrenceCount = 0;
+  let improvedCount = 0;
+  let recurredCount = 0;
+
+  for (const t of tickets) {
+    beforeFindings += t.before_findings;
+    afterFindings += t.after_findings;
+    beforePrs += t.before_prs;
+    afterPrs += t.after_prs;
+    if (t.status === "no_recurrence") noRecurrenceCount += 1;
+    if (t.status === "no_recurrence" || t.status === "improved") improvedCount += 1;
+    if (t.after_findings > 0) recurredCount += 1;
+
+    const bucket = catMap.get(t.category) ?? {
+      category: t.category,
+      ticket_count: 0,
+      before_findings: 0,
+      after_findings: 0,
+      before_prs: 0,
+      after_prs: 0,
+    };
+    bucket.ticket_count += 1;
+    bucket.before_findings += t.before_findings;
+    bucket.after_findings += t.after_findings;
+    bucket.before_prs += t.before_prs;
+    bucket.after_prs += t.after_prs;
+    catMap.set(t.category, bucket);
+  }
+
+  const categories: GardenerRecurrenceCategory[] = Array.from(catMap.values())
+    .map((c) => ({ ...c, change_pct: pctChange(c.before_findings, c.after_findings) }))
+    .sort((a, b) =>
+      b.before_findings - a.before_findings
+      || b.after_findings - a.after_findings
+      || a.category.localeCompare(b.category),
+    );
+
+  return {
+    window_days: windowDays,
+    summary: {
+      completed_tickets: tickets.length,
+      before_findings: beforeFindings,
+      after_findings: afterFindings,
+      before_prs: beforePrs,
+      after_prs: afterPrs,
+      no_recurrence_count: noRecurrenceCount,
+      improved_count: improvedCount,
+      recurred_count: recurredCount,
+      change_pct: pctChange(beforeFindings, afterFindings),
+    },
+    categories,
+    tickets,
+  };
 }

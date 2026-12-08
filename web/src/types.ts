@@ -970,6 +970,69 @@ export interface GardenerRepoStatus {
   pending_proposals_count: number;
 }
 
+export type GardenerRecurrenceStatus =
+  | "observing"
+  | "no_recurrence"
+  | "improved"
+  | "unchanged"
+  | "recurred";
+
+export interface GardenerRecurrenceTicket {
+  proposal_id: number;
+  repo: string;
+  title: string;
+  category: string;
+  path: string;
+  symbol: string;
+  ticket_key: string | null;
+  ticket_gid: string | null;
+  ticket_url: string | null;
+  decided_at: string | null;
+  completed_at: string;
+  window_days: number;
+  observed_after_days: number;
+  before_findings: number;
+  after_findings: number;
+  before_prs: number;
+  after_prs: number;
+  before_reviewed_prs: number;
+  after_reviewed_prs: number;
+  before_rate: number | null;
+  after_rate: number | null;
+  rate_delta: number | null;
+  change_pct: number | null;
+  status: GardenerRecurrenceStatus;
+}
+
+export interface GardenerRecurrenceCategory {
+  category: string;
+  ticket_count: number;
+  before_findings: number;
+  after_findings: number;
+  before_prs: number;
+  after_prs: number;
+  change_pct: number | null;
+}
+
+export interface GardenerRecurrenceSummary {
+  completed_tickets: number;
+  before_findings: number;
+  after_findings: number;
+  before_prs: number;
+  after_prs: number;
+  no_recurrence_count: number;
+  improved_count: number;
+  recurred_count: number;
+  change_pct: number | null;
+}
+
+export interface GardenerRecurrenceMetrics {
+  window_days: number;
+  summary: GardenerRecurrenceSummary;
+  categories: GardenerRecurrenceCategory[];
+  tickets: GardenerRecurrenceTicket[];
+}
+
 export interface GardenerOverviewResponse {
   global_enabled: boolean;
   garden: GardenGlobalConf;
@@ -978,6 +1041,7 @@ export interface GardenerOverviewResponse {
   repos: GardenerRepoStatus[];
   proposals: GardenerProposal[];
   runs: GardenerRun[];
+  recurrence?: GardenerRecurrenceMetrics;
 }
 
 export interface GardenerRunsResponse {

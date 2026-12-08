@@ -32,6 +32,7 @@ from .proposals import (
     list_proposals,
 )
 from .prose_audit import trigger_prose_audit
+from .recurrence import DEFAULT_RECURRENCE_WINDOW_DAYS, recurrence_metrics
 from .runs import (
     count_runs,
     finalize_running,
@@ -46,6 +47,7 @@ from .state import eligible_repos, overview, precheck, repo_status, status
 
 __all__ = [
     "DEFAULT_LOG_TAIL_BYTES",
+    "DEFAULT_RECURRENCE_WINDOW_DAYS",
     "DEFAULT_REPO_GARDEN",
     "GARDEN_INTERVALS",
     "GARDEN_INTERVAL_DAYS",
@@ -79,6 +81,7 @@ __all__ = [
     "queue",
     "read_run_log",
     "record_run",
+    "recurrence_metrics",
     "repo_config",
     "repo_status",
     "status",

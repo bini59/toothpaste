@@ -277,10 +277,11 @@ def dismiss_proposal(
     proposal_id: int,
     *,
     reason: str = "",
+    mark_findings_wontfix: bool = False,
     actor: str = "dashboard",
     now_dt: datetime | None = None,
 ) -> dict:
-    """Dismiss a pending gardener proposal with an optional reason."""
+    """Dismiss a pending gardener proposal with an optional reason and optional wontfix finding transition."""
     if os.environ.get("TP_AGENT"):
         raise GardenerConflict("정원사 제안 기각은 에이전트나 자동화에서 실행할 수 없어요. 대시보드나 터미널에서 직접 실행하세요")
     if not _is_pos_int(proposal_id):
@@ -291,8 +292,11 @@ def dismiss_proposal(
         clean_reason = reason.strip()
     else:
         raise GardenerError("reason은 문자열이어야 해요")
+    if not isinstance(mark_findings_wontfix, bool):
+        raise GardenerError("mark_findings_wontfix는 true/false여야 해요")
 
     ts_str = _utc_now(now_dt).isoformat(timespec="seconds")
+    wontfix_finding_ids: list[int] = []
     with _proposal_lock():
         with _write(con):
             row = con.execute("SELECT * FROM gardener_proposals WHERE id=?", (proposal_id,)).fetchone()
@@ -306,10 +310,34 @@ def dismiss_proposal(
                    WHERE id=? AND status='pending'""",
                 (clean_reason, ts_str, actor, proposal_id),
             )
+            if mark_findings_wontfix:
+                linked_ids: list[int] = []
+                seen_ids: set[int] = set()
+                for raw_fid in _json_list(row["finding_ids_json"]):
+                    if _is_pos_int(raw_fid) and raw_fid not in seen_ids:
+                        seen_ids.add(raw_fid)
+                        linked_ids.append(int(raw_fid))
+                if linked_ids:
+                    ph = ",".join("?" * len(linked_ids))
+                    open_rows = con.execute(
+                        f"""SELECT id FROM review_findings
+                            WHERE id IN ({ph}) AND repo = ? AND status = 'open'
+                            ORDER BY id ASC""",
+                        (*linked_ids, row["repo"]),
+                    ).fetchall()
+                    wontfix_finding_ids = [int(r["id"]) for r in open_rows]
+                    if wontfix_finding_ids:
+                        ph2 = ",".join("?" * len(wontfix_finding_ids))
+                        con.execute(
+                            f"UPDATE review_findings SET status='wontfix' WHERE id IN ({ph2}) AND status='open'",
+                            wontfix_finding_ids,
+                        )
             suffix = f" ({clean_reason})" if clean_reason else ""
-            event(con, "gardener", f"{row['repo']}: 정원사 제안 #{proposal_id} 기각{suffix} · {actor}")
+            wontfix_note = f" · 관련 지적 {len(wontfix_finding_ids)}건 wontfix" if wontfix_finding_ids else ""
+            event(con, "gardener", f"{row['repo']}: 정원사 제안 #{proposal_id} 기각{suffix}{wontfix_note} · {actor}")
 
     return {
         "ok": True,
         "proposal": get_proposal(con, proposal_id),
+        "wontfix_finding_ids": wontfix_finding_ids,
     }

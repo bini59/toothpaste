@@ -439,11 +439,37 @@ def cmd_gardener(a):
                 t = res["ticket"]
                 print(f"#{res['proposal']['id']}: approved -> {t['key']} {t['url']}")
         elif a.op == "dismiss":
-            res = GA.dismiss_proposal(con, a.id, reason=a.reason or "", actor="cli")
+            res = GA.dismiss_proposal(
+                con,
+                a.id,
+                reason=a.reason or "",
+                mark_findings_wontfix=bool(a.wontfix),
+                actor="cli",
+            )
             if a.json:
                 print(json.dumps(res, ensure_ascii=False, indent=1))
             else:
-                print(f"#{res['proposal']['id']}: dismissed")
+                wf = res.get("wontfix_finding_ids") or []
+                wf_note = f" (wontfix findings: {','.join(str(x) for x in wf)})" if wf else ""
+                print(f"#{res['proposal']['id']}: dismissed{wf_note}")
+        elif a.op == "recurrence":
+            res = GA.recurrence_metrics(con, repo=a.repo, window_days=a.window_days)
+            if a.json:
+                print(json.dumps(res, ensure_ascii=False, indent=1))
+            else:
+                s = res["summary"]
+                chg = f"{s['change_pct']:+.1f}%" if s["change_pct"] is not None else "-"
+                print(
+                    f"completed={s['completed_tickets']} window={res['window_days']}d "
+                    f"findings={s['before_findings']}->{s['after_findings']} ({chg}) "
+                    f"no_recurrence={s['no_recurrence_count']} improved={s['improved_count']} recurred={s['recurred_count']}"
+                )
+                for t in res["tickets"]:
+                    t_chg = f"{t['change_pct']:+.1f}%" if t["change_pct"] is not None else "-"
+                    print(
+                        f"  #{t['proposal_id']} [{t['repo']}] {t['ticket_key'] or t['ticket_gid'] or '-'} "
+                        f"{t['category']}: {t['before_findings']}->{t['after_findings']} ({t['status']}, {t_chg})"
+                    )
         elif a.op == "run":
             res = GA.trigger_manual_run(con, a.repo, actor="cli", force=a.force)
             if a.json:
@@ -688,6 +714,11 @@ def main(argv=None):
     x = ga_ops.add_parser("dismiss", help="승인 대기 중인 정원사 제안 기각")
     x.add_argument("id", type=int)
     x.add_argument("--reason", default="")
+    x.add_argument("--wontfix", action="store_true", help="연결된 open review_findings도 wontfix로 함께 전환")
+    x.add_argument("--json", action="store_true")
+    x = ga_ops.add_parser("recurrence", help="완료된 정원사 티켓 기준 카테고리별 재발률 집계")
+    x.add_argument("--repo")
+    x.add_argument("--window-days", type=int, default=GA.DEFAULT_RECURRENCE_WINDOW_DAYS)
     x.add_argument("--json", action="store_true")
     x = ga_ops.add_parser("run", help="특정 레포 정원사 수동 실행")
     x.add_argument("--repo", required=True)

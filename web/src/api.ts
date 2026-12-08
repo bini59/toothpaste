@@ -1,6 +1,7 @@
 import type {
   AgentAccounts, AgentModelsState, AutomationsResponse, ConfigChange, ConfigState, DevCheck, DevConflict, DevServer,
-  GardenerFindingsResponse, GardenerOverviewResponse, GardenerProposal, GardenerProposalStatus, GardenerRun,
+  GardenerFindingsResponse, GardenerOverviewResponse, GardenerProposal, GardenerProposalStatus,
+  GardenerRecurrenceMetrics, GardenerRun,
   GardenerRunLogResponse, GardenerRunStatus, GardenerRunsResponse, HistoryRow, RepoInfo, ReviewFinding,
   ReviewFindingStatus, Routine, RoutineBuilderChat, RoutineBuilderMessagesResponse, RoutineCreatePayload,
   RoutineDetailResponse, RoutineDraft, RoutineRun, RoutineRunDetailResponse, RoutineRunStatus, RoutineRunsResponse,
@@ -228,6 +229,17 @@ export function fetchGardenerFindings(
   return getJson<GardenerFindingsResponse>(`/api/gardener/findings${qs ? `?${qs}` : ""}`, signal);
 }
 
+export function fetchGardenerRecurrence(
+  params?: { repo?: string; window_days?: number },
+  signal?: AbortSignal,
+): Promise<GardenerRecurrenceMetrics> {
+  const q = new URLSearchParams();
+  if (params?.repo) q.set("repo", params.repo);
+  if (params?.window_days !== undefined) q.set("window_days", String(params.window_days));
+  const qs = q.toString();
+  return getJson<GardenerRecurrenceMetrics>(`/api/gardener/recurrence${qs ? `?${qs}` : ""}`, signal);
+}
+
 export function triggerGardenerRun(repo: string, force = false): Promise<{ ok: true; run: GardenerRun }> {
   return postJson("/api/gardener/run", { repo, force });
 }
@@ -241,8 +253,13 @@ export function approveGardenerProposal(
 export function dismissGardenerProposal(
   id: number,
   reason?: string,
-): Promise<{ ok: true; proposal: GardenerProposal }> {
-  return postJson("/api/gardener/proposals/dismiss", { id, reason: reason ?? "" });
+  options?: { markFindingsWontfix?: boolean },
+): Promise<{ ok: true; proposal: GardenerProposal; wontfix_finding_ids: number[] }> {
+  return postJson("/api/gardener/proposals/dismiss", {
+    id,
+    reason: reason ?? "",
+    ...(options?.markFindingsWontfix ? { mark_findings_wontfix: true } : {}),
+  });
 }
 
 export function updateGardenerFindings(

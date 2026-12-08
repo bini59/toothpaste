@@ -21,6 +21,7 @@ from .common import (
     repo_config,
 )
 from .proposals import list_proposals
+from .recurrence import DEFAULT_RECURRENCE_WINDOW_DAYS, recurrence_metrics
 from .runs import finalize_running, list_runs
 
 
@@ -179,9 +180,10 @@ def overview(
     repo: str | None = None,
     proposal_status: str | None = None,
     runs_limit: int = 30,
+    window_days: int = DEFAULT_RECURRENCE_WINDOW_DAYS,
     now_dt: datetime | None = None,
 ) -> dict:
-    """Return full gardener dashboard overview: global config, per-repo status, proposals, and runs."""
+    """Return full gardener dashboard overview: global config, per-repo status, proposals, runs, and recurrence."""
     st = status(con, now_dt=now_dt)
     repos = st["repos"]
     if repo is not None:
@@ -194,6 +196,7 @@ def overview(
 
     proposals = list_proposals(con, repo=repo, status=proposal_status, limit=100)
     runs = list_runs(con, repo=repo, limit=runs_limit, finalize=False)
+    recurrence = recurrence_metrics(con, repo=repo, window_days=window_days, now_dt=now_dt)
     return {
         "global_enabled": st["global_enabled"],
         "garden": {"enabled": st["global_enabled"]},
@@ -202,4 +205,5 @@ def overview(
         "repos": repos,
         "proposals": proposals,
         "runs": runs,
+        "recurrence": recurrence,
     }
