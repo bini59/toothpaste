@@ -10,6 +10,11 @@ import { createServer } from "vite";
 const UI_FILES = [
   "src/views/Automations.tsx",
   "src/views/automations/RoutineBuilder.tsx",
+  "src/views/automations/RoutineBuilderChatPanel.tsx",
+  "src/views/automations/RoutineDraftForm.tsx",
+  "src/views/automations/RoutineScheduleSection.tsx",
+  "src/views/automations/RoutineAgentSection.tsx",
+  "src/views/automations/useRoutineBuilder.ts",
   "src/views/automations/RoutineList.tsx",
   "src/views/automations/RoutineDetail.tsx",
   "src/views/automations/RoutineForm.tsx",

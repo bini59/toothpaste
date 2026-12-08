@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import cli, core, precheck, routines, runner, tick
+from ticket_pilot import cli, core, precheck, routine_lifecycle, routine_schedule, routine_store, routines, runner, tick
 from ticket_pilot.storage import connection, migrations
 from ticket_pilot.storage.schema import SCHEMA
 
@@ -607,6 +607,42 @@ class TickAndCliIntegrationTest(RoutineTestBase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ex:
             cli.main(["routine", "show", "r_missing"])
         self.assertEqual(ex.exception.code, 1)
+
+
+class ModuleFacadeCompatibilityTest(RoutineTestBase):
+    def test_split_modules_match_routines_facade_and_respect_data_patch(self):
+        self.assertIs(routines.validate_schedule, routine_schedule.validate_schedule)
+        self.assertIs(routines.compute_next_run, routine_schedule.compute_next_run)
+        self.assertIs(routines.validate_timezone, routine_schedule.validate_timezone)
+        self.assertIs(routines.RoutineError, routine_schedule.RoutineError)
+        self.assertIs(routines.RoutineNotFound, routine_schedule.RoutineNotFound)
+        self.assertIs(routines.RoutineConflict, routine_schedule.RoutineConflict)
+
+        self.assertIs(routines.validate_agent_config, routine_store.validate_agent_config)
+        self.assertIs(routines.list_routines, routine_store.list_routines)
+        self.assertIs(routines.get_routine, routine_store.get_routine)
+        self.assertIs(routines.create_routine, routine_store.create_routine)
+        self.assertIs(routines.update_routine, routine_store.update_routine)
+        self.assertIs(routines.set_enabled, routine_store.set_enabled)
+        self.assertIs(routines.delete_routine, routine_store.delete_routine)
+        self.assertIs(routines.list_runs, routine_store.list_runs)
+        self.assertIs(routines.get_run, routine_store.get_run)
+
+        self.assertIs(routines.trigger_run, routine_lifecycle.trigger_run)
+        self.assertIs(routines.finalize_running, routine_lifecycle.finalize_running)
+        self.assertIs(routines.advance, routine_lifecycle.advance)
+        self.assertIs(routines.stop_run, routine_lifecycle.stop_run)
+        self.assertIs(routines.read_run_log, routine_lifecycle.read_run_log)
+
+        con = self.db()
+        custom_data = self.tmp / "patched-data"
+        with mock.patch.object(routines, "DATA", custom_data):
+            cwd, add_dirs, repo_name, _ = routine_lifecycle._resolve_execution_context(
+                con, {"project_id": None, "repo": None}
+            )
+        self.assertEqual(cwd, str(custom_data / "routine-work"))
+        self.assertEqual(add_dirs, [])
+        self.assertIsNone(repo_name)
 
 
 if __name__ == "__main__":
