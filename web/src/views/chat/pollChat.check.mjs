@@ -103,3 +103,44 @@ test("recovers when a request never settles", async ({ mock }) => {
 
   poll.dispose();
 });
+
+test("reschedule switches pending timer delay and triggers immediate fallback poll when requested", async ({ mock }) => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  let live = true;
+  const read = mock.fn(async () => ({ busy: true }));
+  const onValue = mock.fn();
+  const poll = pollChat(
+    read,
+    onValue,
+    assert.fail,
+    (value) => (value?.busy ? (live ? 30_000 : 2_500) : 10_000),
+  );
+
+  // Initial load while SSE is live schedules the 30s safety-net delay.
+  await poll.reload();
+  assert.equal(read.mock.callCount(), 1);
+  mock.timers.tick(2_500);
+  assert.equal(read.mock.callCount(), 1);
+
+  // When SSE disconnects, reschedule(true) polls immediately and switches subsequent timers to 2.5s.
+  live = false;
+  poll.reschedule(true);
+  await Promise.resolve();
+  assert.equal(read.mock.callCount(), 2);
+  mock.timers.tick(2_499);
+  assert.equal(read.mock.callCount(), 2);
+  mock.timers.tick(1);
+  await Promise.resolve();
+  assert.equal(read.mock.callCount(), 3);
+
+  // When SSE reconnects while idle, reschedule(false) cancels the 2.5s timer and restores 30s.
+  live = true;
+  poll.reschedule(false);
+  mock.timers.tick(2_500);
+  assert.equal(read.mock.callCount(), 3);
+  mock.timers.tick(27_500);
+  await Promise.resolve();
+  assert.equal(read.mock.callCount(), 4);
+
+  poll.dispose();
+});
