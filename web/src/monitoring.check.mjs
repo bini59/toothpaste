@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { prerender } from "react-dom/static";
 import { createServer } from "vite";
 
-const routes = ["metrics", "dispatch", "reviews", "deploy", "cleanup", "gardener", "log", "jobs", "history"];
+const routes = ["metrics", "dispatch", "reviews", "deploy", "cleanup", "log", "jobs", "history"];
 const compactionRoutes = ["chat-compactions", "metrics/chat-compactions"];
 const hrefs = (html) => [...html.matchAll(/href="#([^"]+)"/g)].map(([, href]) => href);
 
@@ -18,10 +18,10 @@ const vite = await createServer({ appType: "custom", server: { middlewareMode: t
 const clients = [];
 try {
   const {
-    parseHash, parseProjectSub, parseAutomationSub, projectHref, routineEditHref, routineHref, routineRunHref,
-    routeReplacement, PALETTE_TABS,
+    parseHash, parseProjectSub, parseAutomationSub, parseGardenerSub, projectHref, gardenerHref, routineEditHref,
+    routineHref, routineRunHref, routeReplacement, PALETTE_TABS,
   } = await vite.ssrLoadModule("/src/app/navigation.ts");
-  const { createQueryClient } = await vite.ssrLoadModule("/src/app/query.ts");
+  const { createQueryClient, queryKeys } = await vite.ssrLoadModule("/src/app/query.ts");
   const { default: App } = await vite.ssrLoadModule("/src/App.tsx");
   const withClient = (node) => {
     const client = createQueryClient();
@@ -79,6 +79,13 @@ try {
   const paletteNew = PALETTE_TABS.find(({ key }) => key === "automations/new");
   assert.equal(paletteRuns?.group, "자동화");
   assert.equal(paletteNew?.group, "자동화");
+  const paletteGardener = PALETTE_TABS.find(({ key }) => key === "gardener");
+  assert.equal(paletteGardener?.label, "정원사");
+  assert.equal(paletteGardener?.group, null);
+  assert.equal(gardenerHref(), "#gardener");
+  assert.equal(gardenerHref("toothpaste"), "#gardener/toothpaste");
+  assert.deepEqual(parseGardenerSub(parseHash("#gardener").sub), { repo: "" });
+  assert.deepEqual(parseGardenerSub(parseHash("#gardener/toothpaste").sub), { repo: "toothpaste" });
 
   const render = (hash, collapsed) => {
     location.hash = hash;
@@ -93,7 +100,7 @@ try {
     const [expanded, rail, pinned] = [...sidebar.matchAll(/<nav\b.*?<\/nav>/gs)].map(([nav]) => nav);
     for (const nav of [expanded, rail]) {
       const links = hrefs(nav);
-      assert.deepEqual(links.slice(0, 7), ["inbox", "board", "milestones", "office", "release", "automations", "projects"]);
+      assert.deepEqual(links.slice(0, 8), ["inbox", "board", "milestones", "office", "release", "automations", "gardener", "projects"]);
       assert(links.every((href) => !["monitoring", ...routes, ...compactionRoutes].includes(href)));
     }
     assert.deepEqual(hrefs(pinned), ["monitoring", "settings", "help"]);
@@ -117,6 +124,33 @@ try {
   assert.match(autoRunHtml, /<header\b[^]*?href="#automations"[^>]*>자동화<\/a>/);
   assert.match(autoRunHtml, /<header\b[^]*?href="#automations\/r_123"[^>]*>r_123<\/a>/);
   assert.match(autoRunHtml, /<header\b[^]*?>실행 #42</);
+
+  for (const route of ["gardener", "gardener/toothpaste"]) {
+    const html = render(`#${route}`, false);
+    assert.match(html, /<a\b[^>]+href="#gardener"[^>]+aria-current="page"/);
+    assert.match(html, /<header\b[^]*?>정원사</);
+  }
+  const gardenerRepoHtml = render("#gardener/toothpaste", false);
+  assert.match(gardenerRepoHtml, /<header\b[^]*?href="#gardener"[^>]*>정원사<\/a>/);
+  assert.match(gardenerRepoHtml, /<header\b[^]*?>toothpaste</);
+
+  {
+    location.hash = "#gardener";
+    localStorage.getItem = () => null;
+    const client = createQueryClient();
+    clients.push(client);
+    client.setQueryData(queryKeys.gardenerOverview(), {
+      global_enabled: true,
+      garden: { enabled: true },
+      eligible_count: 1,
+      pending_proposals_count: 2,
+      repos: [],
+      proposals: [],
+      runs: [],
+    });
+    const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(App, { me: {} })));
+    assert.match(html, /정원사 · 2/);
+  }
   for (const route of compactionRoutes) {
     location.hash = `#${route}`;
     const { prelude } = await prerender(withClient(createElement(App, { me: {} })));

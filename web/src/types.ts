@@ -429,11 +429,13 @@ export interface AgentConf {
 }
 export type GardenInterval = "daily" | "weekly" | "biweekly" | "monthly";
 export type GardenScope = "findings" | "checks" | "reverts";
+export type GardenMode = "propose" | "auto_ticket";
 export interface GardenGlobalConf {
   enabled: boolean;
 }
 export interface RepoGardenConf {
   enabled: boolean;
+  mode: GardenMode;
   interval: GardenInterval;
   max_prs: number | string | null;
   min_occurrences: number | string | null;
@@ -878,3 +880,158 @@ export interface RoutineCreatePayload {
 }
 
 export type RoutineUpdatePayload = { id: string } & Partial<Omit<RoutineCreatePayload, "run_now">>;
+
+// ---------------------------------------------------------------- 코드베이스 정원사 (/api/gardener*)
+export type GardenerRunTrigger = "schedule" | "manual";
+export type GardenerRunStatus = "running" | "proposed" | "created" | "noop" | "skipped" | "failed";
+export type GardenerProposalStatus = "pending" | "approved" | "dismissed";
+export type ReviewFindingStatus = "open" | "encoded" | "wontfix";
+export type ReviewFindingCategory =
+  | "type-safety"
+  | "dead-code"
+  | "test-missing"
+  | "boundary"
+  | "naming"
+  | "comment"
+  | "security"
+  | "other";
+
+export interface GardenerRun {
+  id: number;
+  repo: string;
+  trigger: GardenerRunTrigger;
+  status: GardenerRunStatus;
+  summary: string;
+  note: string;
+  tickets: string[];
+  proposal_ids: number[];
+  handle: string | null;
+  log_path: string | null;
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
+  duration_s: number | null;
+  created_at: string;
+}
+
+export interface GardenerProposal {
+  id: number;
+  run_id: number | null;
+  repo: string;
+  title: string;
+  body: string;
+  category: string;
+  path: string;
+  symbol: string;
+  pr_count: number;
+  finding_ids: number[];
+  evidence: Record<string, unknown> | unknown[];
+  status: GardenerProposalStatus;
+  ticket_key: string | null;
+  ticket_gid: string | null;
+  ticket_url: string | null;
+  decided_at: string | null;
+  decided_by: string | null;
+  dismiss_reason: string | null;
+  created_at: string;
+}
+
+export interface GardenerOpenTicket {
+  gid: string;
+  key: string;
+  name: string;
+  url: string | null;
+  stage: string;
+}
+
+export interface GardenerOpenPr {
+  url: string;
+  number: number;
+  title: string | null;
+  ticket_gid: string | null;
+}
+
+export interface GardenerRepoStatus {
+  repo: string;
+  eligible: boolean;
+  reasons: string[];
+  garden: RepoGardenConf;
+  last_run_at: string | null;
+  last_result: GardenerRunStatus | null;
+  last_tickets: string[];
+  last_run: GardenerRun | null;
+  running_run: GardenerRun | null;
+  merged_prs_since: number;
+  open_findings_count: number;
+  new_open_findings: number;
+  open_gardener_tickets: GardenerOpenTicket[];
+  open_gardener_prs: GardenerOpenPr[];
+  pending_proposals: GardenerProposal[];
+  pending_proposals_count: number;
+}
+
+export interface GardenerOverviewResponse {
+  global_enabled: boolean;
+  garden: GardenGlobalConf;
+  eligible_count: number;
+  pending_proposals_count: number;
+  repos: GardenerRepoStatus[];
+  proposals: GardenerProposal[];
+  runs: GardenerRun[];
+}
+
+export interface GardenerRunsResponse {
+  runs: GardenerRun[];
+  total: number;
+}
+
+export interface GardenerRunLogTail {
+  run_id: number;
+  log_path: string | null;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  stdout_truncated: boolean;
+  stderr_truncated: boolean;
+}
+
+export interface GardenerRunLogResponse {
+  run: GardenerRun;
+  log_tail: GardenerRunLogTail;
+}
+
+export interface ReviewFinding {
+  id: number;
+  review_id: number;
+  repo: string;
+  pr_url: string;
+  head_sha: string;
+  category: ReviewFindingCategory | string;
+  path: string;
+  symbol: string;
+  summary: string;
+  rule_candidate: string;
+  status: ReviewFindingStatus;
+  encoded_by: string | null;
+  created_at: string;
+}
+
+export interface ReviewFindingSummary {
+  category: string;
+  path: string;
+  symbol: string;
+  pr_urls: string[];
+  pr_count: number;
+  finding_ids: number[];
+  finding_count: number;
+  summaries: string[];
+  rule_candidates: string[];
+  first_seen: string;
+  last_seen: string;
+}
+
+export interface GardenerFindingsResponse {
+  findings: ReviewFinding[];
+  summary: ReviewFindingSummary[];
+  counts: { open: number; encoded: number; wontfix: number; total: number };
+}

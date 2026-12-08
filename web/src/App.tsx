@@ -2,14 +2,14 @@ import { forwardRef, lazy, Suspense, useCallback, useEffect, useMemo, useState }
 import { useQuery } from "@tanstack/react-query";
 import { FolderGit2, type LucideIcon, type LucideProps, LayoutGrid, RefreshCw, Search, Star } from "lucide-react";
 import { Button, Header, Sidebar, cn, type BreadcrumbItem, type SidebarEntry, type SidebarItem } from "./ui";
-import { fetchRoutines } from "./api";
+import { fetchGardenerOverview, fetchRoutines } from "./api";
 import {
   MONITORING, MONITORING_TABS, PALETTE_TABS, SECTIONS, TABS, parseAutomationSub, parseProjectSub,
   projectHref, projectOfRepo, routineHref, type Tab,
 } from "./app/navigation";
 import { queryKeys, withTimeout } from "./app/query";
 import { useAgentUsage, useDashboardProjects, useDashboardState } from "./app/useDashboardData";
-import { useDashboardStream } from "./app/stream";
+import { streamPollingInterval, useDashboardStream, useStreamConnected } from "./app/stream";
 import { useCommandPalette, useHashNavigation } from "./app/useNavigation";
 import { CommandPalette } from "./components/CommandPalette";
 import { UsageCard } from "./components/UsageCard";
@@ -17,6 +17,7 @@ import { ago, deployable, indexState, milestones } from "./lib";
 import type { DeployRequest, LanMe } from "./types";
 import { Automations } from "./views/Automations";
 import { Board } from "./views/Board";
+import { Gardener } from "./views/Gardener";
 import { Help } from "./views/Help";
 import { Inbox } from "./views/Inbox";
 import { logout } from "./views/Lan";
@@ -61,6 +62,7 @@ function Logo() {
 
 export default function App({ me }: { me: LanMe }) {
   useDashboardStream();
+  const streamConnected = useStreamConnected();
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("tp.collapsed") === "1");
   const [mobileOpen, setMobileOpen] = useState(false);
   const closeMobile = useCallback(() => setMobileOpen(false), []);
@@ -75,6 +77,11 @@ export default function App({ me }: { me: LanMe }) {
     queryKey: queryKeys.routines(),
     queryFn: ({ signal }) => withTimeout((sig) => fetchRoutines(undefined, sig), signal),
     enabled: tab === "automations" && (auto?.section === "detail" || auto?.section === "edit" || auto?.section === "run"),
+  });
+  const gardenerQuery = useQuery({
+    queryKey: queryKeys.gardenerOverview(),
+    queryFn: ({ signal }) => withTimeout((sig) => fetchGardenerOverview(undefined, sig), signal),
+    refetchInterval: streamPollingInterval(streamConnected, 30_000),
   });
   const { open: palette, setOpen: setPalette, isMac } = useCommandPalette();
   const [starred, setStarred] = useState<string[]>(() => {
@@ -108,6 +115,7 @@ export default function App({ me }: { me: LanMe }) {
   const I = useMemo(() => (s ? indexState(s) : null), [s]);
   const leaf = (k: Tab) => ({ label: TABS[k].label, icon: TABS[k].icon, href: `#${k}`, active: tab === k, onClick: closeMobile });
   const nReady = s ? deployable(s).length : 0;
+  const nGardenerPending = gardenerQuery.data?.pending_proposals_count ?? 0;
   const chatFull = !!s && tab === "projects" && (proj.section === "chat" || blockedView) && !!projects?.some((p) => p.id === proj.id);
   const stars = (projects ?? []).filter((p) => starred.includes(p.id));
   // no star yet: the 5 repos chatted in last (ISO timestamps sort as strings; never chatted in: settings order, last)
@@ -135,6 +143,7 @@ export default function App({ me }: { me: LanMe }) {
     leaf("office"),
     { ...leaf("release"), label: nReady ? `배포 · ${nReady}` : "배포" },
     leaf("automations"),
+    { ...leaf("gardener"), label: nGardenerPending ? `정원사 · ${nGardenerPending}` : "정원사" },
     { label: "프로젝트", items: projectItems },
     leaf("tickets"),
     // until the first project exists (afterwards 설정 and the ⌘K palette still open it)
@@ -149,7 +158,7 @@ export default function App({ me }: { me: LanMe }) {
     leaf("help"),
   ];
   const subLabel = tab === "milestones" && s ? (milestones(s).find((m) => m.gid === sub)?.name ?? sub) : sub;
-  const hasSub = (tab === "milestones" || tab === "jobs" || tab === "history") && !!sub;
+  const hasSub = (tab === "milestones" || tab === "jobs" || tab === "history" || tab === "gardener") && !!sub;
   const autoRoutineId = auto && (auto.section === "detail" || auto.section === "edit" || auto.section === "run") ? auto.routineId : "";
   const autoRoutineName = autoRoutineId
     ? (routinesQuery.data?.routines.find((r) => r.id === autoRoutineId)?.name ?? autoRoutineId)
@@ -245,6 +254,8 @@ export default function App({ me }: { me: LanMe }) {
             <Monitoring title={MONITORING} items={MONITORING_TABS} />
           ) : tab === "automations" ? (
             <Automations sub={sub} projects={projects} />
+          ) : tab === "gardener" ? (
+            <Gardener sub={sub} projects={projects} />
           ) : tab === "metrics" ? (
             <Suspense fallback={<p role="status" className="text-sm text-text-muted">지표를 불러오는 중…</p>}>
               <Metrics sub={sub} />
@@ -288,7 +299,7 @@ export default function App({ me }: { me: LanMe }) {
               </section>
               <Log s={s} role="reviews" syncing={syncing} />
             </>
-          ) : tab === "dispatch" || tab === "deploy" || tab === "cleanup" || tab === "gardener" ? (
+          ) : tab === "dispatch" || tab === "deploy" || tab === "cleanup" ? (
             <Log s={s} role={tab} syncing={syncing} />
           ) : (
             <Log s={s} syncing={syncing} />
