@@ -10,7 +10,16 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import checks as K, config as G, core, pipeline as P
+from ticket_pilot import (
+    checks as K,
+    config as G,
+    config_schema,
+    config_store,
+    config_trials,
+    config_validation,
+    core,
+    pipeline as P,
+)
 from ticket_pilot.storage import migrations
 
 
@@ -470,6 +479,45 @@ class ConfigTest(unittest.TestCase):
         self.assertIn("project_id", {r["name"] for r in con.execute("PRAGMA table_info(project_map)")})
         core._migrate(con)  # runs once
         self.assertEqual(con.execute("SELECT count(*) FROM config_projects").fetchone()[0], 3)
+
+    def test_split_modules_preserve_facade_api(self):
+        self.assertIs(G.ConfigError, config_schema.ConfigError)
+        self.assertIs(G._models_cache, config_schema._models_cache)
+        self.assertIs(G._models_lock, config_schema._models_lock)
+        self.assertIs(G.DEFAULT_SETTINGS, core.DEFAULT_SETTINGS)
+        self.assertIs(G.DEFAULT_MAP, core.DEFAULT_MAP)
+        self.assertIs(G.PROJECT_SOURCES, core.PROJECT_SOURCES)
+        self.assertEqual(G.UNSORTED, core.UNSORTED)
+        self.assertIs(G.MODES, config_schema.MODES)
+        self.assertIs(G.REPO_INFO, config_schema.REPO_INFO)
+        self.assertEqual(G.BACKUP_KEEP, config_schema.BACKUP_KEEP)
+
+        # Standalone module helpers behave identically to the facade.
+        self.assertEqual(config_store._read_doc('{"max_active_runs": 4}'), {"settings": {"max_active_runs": 4}})
+        self.assertEqual(config_store._read_doc('{"repos": {}, "projects": []}'),
+                         {"project_map": {"repos": {}, "projects": []}})
+        base_doc = core.effective_config(None)
+        self.assertEqual(config_validation.validate(base_doc), [])
+        changed_doc = core.effective_config({"settings": {"max_active_runs": 4}})
+        self.assertEqual(config_store.changes(base_doc, changed_doc),
+                         [{"scope": "global", "key": "max_active_runs", "old": 3, "new": 4}])
+        self.assertFalse(config_trials._alive(None))
+
+        # Facade forwards patchable hooks on ticket_pilot.config.
+        self.imported()
+        with mock.patch.object(G, "codex_models", return_value=[{"id": "gpt-test", "name": "GPT", "efforts": ["high"], "default_effort": "high"}]):
+            models = G.agent_models()
+            self.assertEqual(models["codex"][0]["id"], "gpt-test")
+            with mock.patch.object(G.shutil, "which", return_value=None):
+                state = G.agent_models_state()
+                self.assertEqual(state["agent_models"]["codex"][0]["id"], "gpt-test")
+        with mock.patch.object(G, "base_ref", return_value="origin/custom") as base_mock:
+            info = G.repo_info("shop")
+            self.assertEqual(info["base_ref"], "origin/custom")
+            base_mock.assert_called_once_with("shop")
+        api = G.api_state()
+        self.assertEqual(Path(api["backups"]["dir"]).resolve(), (self.tmp / "backups").resolve())
+        self.assertEqual(api["backups"]["count"], 1)
 
 
 if __name__ == "__main__":
