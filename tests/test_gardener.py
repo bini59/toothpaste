@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import http.client
+import importlib
 import io
 import json
 import os
@@ -891,6 +892,18 @@ class GardenerTest(unittest.TestCase):
         self.assertIsNone(unrelated["run"]["handle"])
         self.assertIsNone(unrelated["run"]["log_path"])
         self.assertEqual(unrelated["run"]["duration_s"], 0.0)
+
+    def test_package_submodules_and_public_api_compatibility(self):
+        for sub in ("common", "state", "signals", "proposals", "runs", "prose_audit"):
+            mod = importlib.import_module(f"ticket_pilot.gardener.{sub}")
+            self.assertIsNotNone(mod)
+
+        # Importing submodules must not shadow exported functions on ticket_pilot.gardener.
+        for fn_name in ("status", "queue", "precheck", "overview"):
+            self.assertTrue(callable(getattr(gardener, fn_name)), f"{fn_name} should remain callable")
+
+        for sym in gardener.__all__:
+            self.assertTrue(hasattr(gardener, sym), f"missing exported symbol: {sym}")
 
 
 if __name__ == "__main__":
