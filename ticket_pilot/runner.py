@@ -21,7 +21,7 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from subprocess import TimeoutExpired
 
@@ -335,8 +335,9 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
         a["session"] = resume or str(uuid.uuid4())
     cmd = command(a, log)
     transcript_home = os.environ.get({"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}.get(a["tool"], ""))
+    started_ts = time.time()
     meta = {"agent": a["tool"], "model": a["model"], "effort": a["effort"], "ultracode": a["ultracode"],
-            "session": a.get("session") or resume, "cmd": cmd, "cwd": cwd, "started": time.time(),
+            "session": a.get("session") or resume, "cmd": cmd, "cwd": cwd, "started": started_ts,
             "transcript_home": transcript_home}
     Path(f"{log}.json").write_text(json.dumps(meta))
     if compact:
@@ -348,11 +349,14 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     if capture_final and a["tool"] == "claude" and not compact:
         invoke = '"$@" < "$TP_PROMPT" > "$TP_FINAL_ANSWER"; code=$?; cat "$TP_FINAL_ANSWER"; echo "$code" > "$TP_EXIT"'
         final_env["TP_FINAL_ANSWER"] = f"{log}.last"
-    script = WAKE_PREAMBLE + SETUP_WRAPPER + invoke + WAKE_POST
+    gardener_preamble = 'export TP_GARDENER_HANDLE="$$ $TP_GARDENER_LOG"; ' if tag == "auto-gardener" else ""
+    script = WAKE_PREAMBLE + gardener_preamble + SETUP_WRAPPER + invoke + WAKE_POST
     # TP_AGENT marks the agent's processes for `tp asana` (asana_write.py); the PAT stays with tp (keychain).
     # gh_env: gh and https git push use tp's GitHub token (TP-112); without one they fail instead of using the owner's login
     parent_env = {k: v for k, v in os.environ.items()
                   if k not in ("ASANA_PAT", "TP_CHAT_ID", "TP_CHAT_TURN_ID", "TP_REVIEW_LOG",
+                               "TP_GARDENER_LOG", "TP_GARDENER_HANDLE", "TP_GARDENER_STARTED_AT",
+                               "TP_GARDENER_RUN_ID",
                                "TP_WAKE_TARGETS", "TP_WAKE_DB", "TP_WAKE_PYTHON", "TP_WAKE_ROOT")}
     wake_env = {}
     if wake_targets:
@@ -375,6 +379,9 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
             env["TP_DB"] = str(Path(env["TP_DB"]).resolve())
     if tag == "auto-review":
         env["TP_REVIEW_LOG"] = str(log)
+    if tag == "auto-gardener":
+        env["TP_GARDENER_LOG"] = str(log)
+        env["TP_GARDENER_STARTED_AT"] = datetime.fromtimestamp(started_ts, timezone.utc).isoformat(timespec="seconds")
     if repo_path:
         for k in ("TP_ROOT_PATH", "ORCA_ROOT_PATH"):
             env[k] = repo_path
