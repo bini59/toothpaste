@@ -26,6 +26,7 @@ from pathlib import Path
 from subprocess import TimeoutExpired
 
 from . import agents, antigravity, chat_usage, core, wake
+from .agents import stream as agent_stream
 from .asana_write import rules as asana_rules
 from .core import DATA, ROOT, feature_base, gh_env, project_map, run, settings
 
@@ -281,8 +282,12 @@ def command(a: dict, log: Path) -> list[str]:
         if a["ultracode"] and not a.get("compact"):
             # the toggle, not --effort ultracode (that would pin the effort to xhigh)
             cmd += ["--settings", json.dumps({"ultracode": True})]
+        if a.get("stream_events") and not a.get("compact"):
+            cmd += ["--output-format", "stream-json", "--verbose", "--include-partial-messages"]
         return cmd
     cmd = [*CODEX[:2], "resume", *CODEX[2:]] if a.get("resume") else list(CODEX)
+    if a.get("stream_events"):
+        cmd += ["--json"]
     if a["model"]:
         cmd += ["-m", a["model"]]
     if a["effort"]:
@@ -298,7 +303,8 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
            agent: dict | None = None, resume: str | None = None, split_stderr: bool = False,
            images: list[str] | None = None, add_dirs: list[str] | None = None, role: str = "work",
            compact: bool = False, chat_turn: tuple[str, int] | None = None, capture_final: bool = False,
-           repo: str | None = None, wake_targets: tuple[str, ...] | list[str] = ()) -> str:
+           repo: str | None = None, wake_targets: tuple[str, ...] | list[str] = (),
+           stream_events: bool = False) -> str:
     """Start the agent (agent = a repo's agent settings, see resolve()) in cwd with the prompt on stdin, detached;
     returns the handle "<pid> <log>". setup (a repo's worktree setup script) runs first in the same wrapper; its
     failure is logged, the agent still runs. resume = a session id of the same tool to continue. split_stderr
@@ -313,6 +319,7 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     a["images"] = images
     a["add_dirs"] = add_dirs
     a["compact"] = compact
+    a["stream_events"] = bool(stream_events) and not compact
     LOGS.mkdir(parents=True, exist_ok=True)
     log = LOGS / f"{re.sub(r'[^A-Za-z0-9._-]+', '-', tag)}-{datetime.now():%Y%m%d-%H%M%S-%f}.log"
     prompt_file = log.with_suffix(".prompt.md")
@@ -338,7 +345,7 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     started_ts = time.time()
     meta = {"agent": a["tool"], "model": a["model"], "effort": a["effort"], "ultracode": a["ultracode"],
             "session": a.get("session") or resume, "cmd": cmd, "cwd": cwd, "started": started_ts,
-            "transcript_home": transcript_home}
+            "transcript_home": transcript_home, "stream_events": a["stream_events"]}
     Path(f"{log}.json").write_text(json.dumps(meta))
     if compact:
         cmd = [sys.executable, chat_usage.__file__, str(log), *cmd]
@@ -356,7 +363,7 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     parent_env = {k: v for k, v in os.environ.items()
                   if k not in ("ASANA_PAT", "TP_CHAT_ID", "TP_CHAT_TURN_ID", "TP_REVIEW_LOG",
                                "TP_GARDENER_LOG", "TP_GARDENER_HANDLE", "TP_GARDENER_STARTED_AT",
-                               "TP_GARDENER_RUN_ID",
+                               "TP_GARDENER_RUN_ID", "TP_STREAM_EVENTS",
                                "TP_WAKE_TARGETS", "TP_WAKE_DB", "TP_WAKE_PYTHON", "TP_WAKE_ROOT")}
     wake_env = {}
     if wake_targets:
@@ -382,6 +389,8 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     if tag == "auto-gardener":
         env["TP_GARDENER_LOG"] = str(log)
         env["TP_GARDENER_STARTED_AT"] = datetime.fromtimestamp(started_ts, timezone.utc).isoformat(timespec="seconds")
+    if a["stream_events"]:
+        env["TP_STREAM_EVENTS"] = "1"
     if repo_path:
         for k in ("TP_ROOT_PATH", "ORCA_ROOT_PATH"):
             env[k] = repo_path
@@ -501,6 +510,8 @@ def log_session(log: Path, meta: dict) -> tuple[str | None, str | None]:
         return "agy", sid if isinstance(sid, str) and antigravity.CONVERSATION.fullmatch(sid) else None
     if not sid and log and meta.get("agent") == "codex":
         sid = codex_header_session(log)
+        if not sid and meta.get("stream_events"):
+            sid = codex_json_session(log)
     return meta.get("agent"), sid
 
 
@@ -527,6 +538,27 @@ def agent_output(text: str) -> str:
         _, found, after = text.partition(f"\n--- agent ({m.group(1)})\n")
         return after if found else text
     return text.rpartition("--- agent\n")[2]
+
+
+def codex_json_session(log: Path) -> str | None:
+    """Fallback session id from `codex exec --json` thread.started event when the stderr header is absent."""
+    try:
+        with open(log, encoding="utf-8", errors="replace") as fh:
+            for _ in range(50):
+                line = fh.readline()
+                if not line:
+                    break
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict) and ev.get("type") == "thread.started":
+                    tid = ev.get("thread_id")
+                    if isinstance(tid, str) and re.fullmatch(r"[0-9a-f-]{36}", tid, re.I):
+                        return tid
+    except OSError:
+        pass
+    return None
 
 
 def codex_header_session(log: Path) -> str | None:
@@ -642,6 +674,32 @@ def transcript_answer(metadata: str, *, end: float, log: str | Path | None = Non
     return answer.strip()
 
 
+def _read_meta(log: Path) -> dict:
+    try:
+        data = json.loads(Path(f"{log}.json").read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def open_stream(handle: str | None) -> agent_stream.TurnStreamReader | None:
+    """Create an incremental stream parser for a launched turn handle."""
+    _, log = _parts(handle)
+    if not log:
+        return None
+    meta = _read_meta(log)
+    return agent_stream.TurnStreamReader(log, meta.get("agent"))
+
+
+def stream_snapshot(handle: str | None) -> dict:
+    """Return the current streamed text, tools, and stderr log snapshot for a turn handle."""
+    reader = open_stream(handle)
+    if reader is None:
+        return {"text": "", "tools": [], "log": ""}
+    reader.poll(eof=False)
+    return reader.snapshot()
+
+
 def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = False, end: float | None = None) -> str:
     """Read the agent's final message, keeping the end where the question usually is.
 
@@ -650,14 +708,18 @@ def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = Fa
     _, log = _parts(handle)
     if not log:
         return ""
+    meta = _read_meta(log)
     final = Path(f"{log}.last")
     for f in (final,) if final_only else (final, log):
-        try:
-            text = f.read_text(errors="replace").strip()
-        except OSError:
-            continue
-        if f == log:
-            text = agent_output(text).strip()
+        if f == log and meta.get("stream_events") and meta.get("agent") in ("claude", "codex"):
+            text = agent_stream.extract_final_text(log, meta.get("agent"))
+        else:
+            try:
+                text = f.read_text(errors="replace").strip()
+            except OSError:
+                continue
+            if f == log:
+                text = agent_output(text).strip()
         if text:
             return text if len(text) <= limit else "…" + text[-limit:]
     if final_only:

@@ -191,6 +191,7 @@ class StreamHub:
         self._server = srv
         self._lock = threading.Lock()
         self._clients: set[_Client] = set()
+        self._extra_connections = 0
         self._version = 1
         self._closed = threading.Event()
         self._wake = threading.Event()
@@ -217,12 +218,12 @@ class StreamHub:
 
     def subscribe(self) -> tuple[_Client, int] | None:
         with self._lock:
-            if self._closed.is_set() or len(self._clients) >= MAX_CONNECTIONS:
+            if self._closed.is_set() or (len(self._clients) + self._extra_connections) >= MAX_CONNECTIONS:
                 return None
             need_baseline = self._baseline is None
         baseline = _capture_baseline() if need_baseline else None
         with self._lock:
-            if self._closed.is_set() or len(self._clients) >= MAX_CONNECTIONS:
+            if self._closed.is_set() or (len(self._clients) + self._extra_connections) >= MAX_CONNECTIONS:
                 return None
             if self._baseline is None:
                 self._baseline = baseline if baseline is not None else _capture_baseline()
@@ -233,6 +234,17 @@ class StreamHub:
                 self._poller = threading.Thread(target=self._poll_loop, daemon=True)
                 self._poller.start()
             return client, version
+
+    def acquire_slot(self) -> threading.Event | None:
+        with self._lock:
+            if self._closed.is_set() or (len(self._clients) + self._extra_connections) >= MAX_CONNECTIONS:
+                return None
+            self._extra_connections += 1
+            return self._closed
+
+    def release_slot(self) -> None:
+        with self._lock:
+            self._extra_connections = max(0, self._extra_connections - 1)
 
     def unsubscribe(self, client: _Client) -> None:
         client.close()
