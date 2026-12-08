@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import closing
 
+from .. import core
 from .. import gardener as GA
 from .. import review_findings as RF
 from .. import ticket_write as TW
@@ -81,8 +82,35 @@ def get_overview(req):
         status = _query_opt(q, "status")
         raw_limit = _query_opt(q, "limit")
         limit = _parse_int(raw_limit, "limit", 1, 200) if raw_limit is not None else 30
+        raw_window = _query_opt(q, "window_days")
+        window_days = (
+            _parse_int(raw_window, "window_days", 1, 365)
+            if raw_window is not None
+            else GA.DEFAULT_RECURRENCE_WINDOW_DAYS
+        )
         with closing(db()) as con:
-            return GA.overview(con, repo=repo, proposal_status=status, runs_limit=limit)
+            return GA.overview(con, repo=repo, proposal_status=status, runs_limit=limit, window_days=window_days)
+
+    return _respond(req, read)
+
+
+def get_recurrence(req):
+    def read():
+        q = req.query()
+        repo = _query_opt(q, "repo")
+        raw_window = _query_opt(q, "window_days")
+        window_days = (
+            _parse_int(raw_window, "window_days", 1, 365)
+            if raw_window is not None
+            else GA.DEFAULT_RECURRENCE_WINDOW_DAYS
+        )
+        with closing(db()) as con:
+            if repo is not None:
+                doc = core.effective_config(core.read_config(con))
+                repos_map = (doc.get("project_map") or {}).get("repos") or {}
+                if repo not in repos_map:
+                    raise GA.GardenerNotFound(f"설정에 없는 레포예요: {repo}")
+            return GA.recurrence_metrics(con, repo=repo, window_days=window_days)
 
     return _respond(req, read)
 
@@ -253,8 +281,17 @@ def post_proposal_dismiss(req, body):
         reason = data.get("reason", "")
         if reason is not None and not isinstance(reason, str):
             raise GA.GardenerError("reason은 문자열이어야 해요")
+        mark_findings_wontfix = data.get("mark_findings_wontfix", False)
+        if not isinstance(mark_findings_wontfix, bool):
+            raise GA.GardenerError("mark_findings_wontfix는 true/false여야 해요")
         with closing(db()) as con:
-            return GA.dismiss_proposal(con, proposal_id, reason=reason or "", actor=req.actor or "dashboard")
+            return GA.dismiss_proposal(
+                con,
+                proposal_id,
+                reason=reason or "",
+                mark_findings_wontfix=mark_findings_wontfix,
+                actor=req.actor or "dashboard",
+            )
 
     return _respond(req, write)
 

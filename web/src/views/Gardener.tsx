@@ -26,6 +26,7 @@ import { Badge, Button, Card, cn } from "../ui";
 import { GardenerFindings } from "./gardener/GardenerFindings";
 import { GardenerHistory } from "./gardener/GardenerHistory";
 import { GardenerProposals } from "./gardener/GardenerProposals";
+import { GardenerRecurrence } from "./gardener/GardenerRecurrence";
 import {
   GARDENER_RUN_STATUS_INFO,
   GARDEN_INTERVAL_LABELS,
@@ -457,6 +458,11 @@ export function Gardener({ sub, projects }: { sub: string; projects: Project[] |
             onRepoFilterChange={setSelectedRepo}
             onChanged={() => refreshAll(true)}
             focusProposal={focusProposal}
+          />
+
+          <GardenerRecurrence
+            recurrence={data?.recurrence}
+            repoFilter={unknownRepo ? "" : selectedRepo}
           />
 
           <GardenerHistory

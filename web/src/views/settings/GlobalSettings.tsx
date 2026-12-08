@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Download, Plus, RefreshCw, Trash2, Upload } from "lucide-react";
+import { Bell, Download, Plus, RefreshCw, Trash2, Upload } from "lucide-react";
 import { Button, Input, cn } from "../../ui";
 import { ConfigError, postConfig } from "../../api";
-import { invalidateConfigQueries } from "../../app/query";
+import { NOTIFICATION_PRIORITIES, normalizeNotificationPriority, PRIORITY_META } from "../../app/notifications";
+import { invalidateConfigQueries, queryKeys } from "../../app/query";
 import { Select } from "../../components/Select";
-import type { ConfigChange, ConfigState, GlobalConf } from "../../types";
+import type { ConfigChange, ConfigState, GlobalConf, NotificationPriority } from "../../types";
 import { applyTheme, loadThemes, type ThemeList } from "../../theme/theme";
 import { LanShare, Tunnel } from "../Lan";
 import { ModeSection } from "../Mode";
@@ -71,10 +72,66 @@ const GLOBAL_SECTIONS: SectionDef[] = [
   ["notion", "Notion", []],
   ["release", "배포 열차", ["release", "deploy"]],
   ["garden", "정원사", ["garden"]],
+  ["notifications", "알림", ["notifications"]],
   ["theme", "테마", ["theme"]],
   ["advanced", "고급", ["owner_name", "update"]],
 ];
 /** section addresses from before TP-168 (bookmarks, the guide) -> the section that holds them now */
+function NotificationSection({
+  value,
+  priorities,
+  onChange,
+}: {
+  value: unknown;
+  priorities?: NotificationPriority[];
+  onChange: (next: NotificationPriority) => void;
+}) {
+  const [perm, setPerm] = useState(() => (typeof Notification === "undefined" ? undefined : Notification.permission));
+  const pushMinPriority = normalizeNotificationPriority(value, "action");
+  const choices = priorities?.length ? priorities : NOTIFICATION_PRIORITIES;
+
+  return (
+    <Section
+      title="알림"
+      desc={<>브라우저 푸시 알림을 띄울 최소 중요도를 정해요. 수신함 목록과 배지 기준은 바뀌지 않아요 · <Key k="notifications" /></>}
+    >
+      <Row
+        label="브라우저 알림 최소 중요도"
+        desc={<>설정한 중요도 이상인 새 알림만 브라우저 알림으로 띄워요. 기본값은 <strong>조치 필요 이상</strong>이에요 · <Key k="notifications.push_min_priority" /></>}
+      >
+        <span className="block">
+          <Select
+            className={selectCls}
+            aria-label="브라우저 알림 최소 중요도"
+            value={pushMinPriority}
+            onChange={(e) => onChange(normalizeNotificationPriority(e.target.value, "action"))}
+          >
+            {choices.map((p) => (
+              <option key={p} value={p}>
+                {PRIORITY_META[p].optionLabel}
+              </option>
+            ))}
+          </Select>
+          <span className="mt-1.5 block text-xs text-text-muted">{PRIORITY_META[pushMinPriority].description}</span>
+        </span>
+      </Row>
+      <Row group label="브라우저 알림 권한" desc="브라우저에서 알림을 허용해야 데스크톱·모바일 푸시가 표시돼요">
+        {perm === "granted" ? (
+          <span className="inline-flex h-9 items-center text-sm font-medium text-success-700">허용됨</span>
+        ) : perm === "denied" ? (
+          <span className="inline-flex h-9 items-center text-sm text-text-muted">차단됨 (브라우저 사이트 설정에서 허용)</span>
+        ) : perm === "default" ? (
+          <Button size="sm" variant="secondary" onClick={() => Notification.requestPermission().then(setPerm)}>
+            <Bell className="h-4 w-4" /> 알림 켜기
+          </Button>
+        ) : (
+          <span className="inline-flex h-9 items-center text-sm text-text-muted">이 브라우저에서는 지원하지 않아요</span>
+        )}
+      </Row>
+    </Section>
+  );
+}
+
 const OLD_SECTIONS: Record<string, string> = { dispatch: "agents", review: "agents", github: "git", paths: "git", issues: "git", hidden: "asana", mode: "advanced", update: "advanced" };
 type Role = "work" | "review" | "check";
 const globalHref = (key: string) => `#settings${key ? `/${key}` : ""}`;
@@ -281,6 +338,13 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
               onChange={(v) => set((x) => { x.garden = { ...(x.garden || {}), enabled: v }; })} />
           </Section>
         )}
+        {shown === "notifications" && (
+          <NotificationSection
+            value={d.notifications?.push_min_priority}
+            priorities={c.notification_priorities}
+            onChange={(next) => set((x) => { x.notifications = { ...(x.notifications || {}), push_min_priority: next }; })}
+          />
+        )}
         {shown === "theme" && <ThemeSection value={d.theme} onPick={(v) => set((x) => void (x.theme = v))} />}
         {shown === "advanced" && (
           <div className="flex flex-col gap-4">
@@ -358,6 +422,7 @@ export function GlobalSettings({ sub, onChanged }: { sub: string; onChanged: () 
       section={sub}
       onReload={() => {
         void invalidateConfigQueries(queryClient, { projects: true, state: true, allRepos: true });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.inbox() });
         onChanged();
       }}
     />

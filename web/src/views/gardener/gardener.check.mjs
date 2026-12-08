@@ -10,6 +10,7 @@ import { createServer } from "vite";
 const UI_FILES = [
   "src/views/Gardener.tsx",
   "src/views/gardener/GardenerProposals.tsx",
+  "src/views/gardener/GardenerRecurrence.tsx",
   "src/views/gardener/GardenerHistory.tsx",
   "src/views/gardener/GardenerFindings.tsx",
 ];
@@ -38,15 +39,19 @@ test("Gardener UI adheres to design tokens, helpers preserve repo fields, and al
     const {
       buildRepoGardenPatch,
       formatDuration,
+      formatRecurrenceChange,
+      formatRecurrenceRate,
       formatTarget,
       formatTrigger,
       normalizeRepoGarden,
       prLabel,
       repoSettingsHref,
+      summarizeRecurrence,
     } = await vite.ssrLoadModule("/src/views/gardener/format.ts");
     const { createQueryClient, queryKeys } = await vite.ssrLoadModule("/src/app/query.ts");
     const { Gardener } = await vite.ssrLoadModule("/src/views/Gardener.tsx");
     const { GardenerProposals } = await vite.ssrLoadModule("/src/views/gardener/GardenerProposals.tsx");
+    const { GardenerRecurrence } = await vite.ssrLoadModule("/src/views/gardener/GardenerRecurrence.tsx");
     const { GardenerHistory } = await vite.ssrLoadModule("/src/views/gardener/GardenerHistory.tsx");
     const { GardenerFindings } = await vite.ssrLoadModule("/src/views/gardener/GardenerFindings.tsx");
 
@@ -61,6 +66,12 @@ test("Gardener UI adheres to design tokens, helpers preserve repo fields, and al
     assert.equal(formatTarget("src/app.py", ""), "src/app.py");
     assert.equal(formatTarget("", ""), "-");
     assert.equal(prLabel("https://github.com/example/toothpaste/pull/265"), "#265");
+    assert.equal(formatRecurrenceChange(null), "-");
+    assert.equal(formatRecurrenceChange(0), "0%");
+    assert.equal(formatRecurrenceChange(-66.74), "-66.7%");
+    assert.equal(formatRecurrenceChange(25), "+25%");
+    assert.equal(formatRecurrenceRate(null), "-");
+    assert.equal(formatRecurrenceRate(0.3333), "33%");
 
     const projects = [{
       id: "proj-tp",
@@ -234,6 +245,67 @@ test("Gardener UI adheres to design tokens, helpers preserve repo fields, and al
       },
     ];
 
+    const sampleRecurrenceTickets = [
+      {
+        proposal_id: 12,
+        repo: "toothpaste",
+        title: "[gardener][toothpaste] raw hex 금지 규칙 체크 추가",
+        category: "boundary",
+        path: "web/src/views/Gardener.tsx",
+        symbol: "Gardener",
+        ticket_key: "TP-270",
+        ticket_gid: "gh:example/toothpaste#270",
+        ticket_url: "https://github.com/example/toothpaste/issues/270",
+        decided_at: "2026-12-01T10:00:00Z",
+        completed_at: "2026-12-03T10:00:00Z",
+        window_days: 30,
+        observed_after_days: 4.1,
+        before_findings: 4,
+        after_findings: 1,
+        before_prs: 3,
+        after_prs: 1,
+        before_reviewed_prs: 6,
+        after_reviewed_prs: 4,
+        before_rate: 0.5,
+        after_rate: 0.25,
+        rate_delta: -0.25,
+        change_pct: -75.0,
+        status: "improved",
+      },
+      {
+        proposal_id: 14,
+        repo: "other-app",
+        title: "[gardener][other-app] unused import lint",
+        category: "dead-code",
+        path: "src/app.py",
+        symbol: "",
+        ticket_key: "OTH-14",
+        ticket_gid: "gh:example/other-app#14",
+        ticket_url: null,
+        decided_at: "2026-12-02T10:00:00Z",
+        completed_at: "2026-12-04T10:00:00Z",
+        window_days: 30,
+        observed_after_days: 3.1,
+        before_findings: 2,
+        after_findings: 0,
+        before_prs: 2,
+        after_prs: 0,
+        before_reviewed_prs: 4,
+        after_reviewed_prs: 3,
+        before_rate: 0.5,
+        after_rate: 0,
+        rate_delta: -0.5,
+        change_pct: -100.0,
+        status: "no_recurrence",
+      },
+    ];
+    const sampleRecurrence = summarizeRecurrence(sampleRecurrenceTickets, 30);
+    assert.equal(sampleRecurrence.summary.completed_tickets, 2);
+    assert.equal(sampleRecurrence.summary.before_findings, 6);
+    assert.equal(sampleRecurrence.summary.after_findings, 1);
+    assert.equal(sampleRecurrence.summary.no_recurrence_count, 1);
+    assert.equal(sampleRecurrence.summary.improved_count, 2);
+
     const sampleOverview = {
       global_enabled: false,
       garden: { enabled: false },
@@ -288,6 +360,7 @@ test("Gardener UI adheres to design tokens, helpers preserve repo fields, and al
       ],
       proposals: [sampleProposal],
       runs: sampleRuns,
+      recurrence: sampleRecurrence,
     };
 
     const renderWithClient = (node, seed) => {
@@ -382,7 +455,40 @@ test("Gardener UI adheres to design tokens, helpers preserve repo fields, and al
     assert.match(proposalsHtml, /발행됨 1/);
     assert.match(proposalsHtml, /기각됨 1/);
     assert.match(proposalsHtml, /근거 PR 3건/);
+    assert.match(proposalsHtml, /지적 3건/);
     assert.match(proposalsHtml, /경계\/검증/);
+
+    // 5b. GardenerRecurrence directly (empty, full, and repo-filtered)
+    const recurrenceEmptyHtml = renderWithClient(
+      createElement(GardenerRecurrence, {
+        recurrence: summarizeRecurrence([], 30),
+        repoFilter: "",
+      }),
+    );
+    assert.match(recurrenceEmptyHtml, /재발률 추적/);
+    assert.match(recurrenceEmptyHtml, /아직 완료된 승인 정원사 티켓이 없어/);
+
+    const recurrenceFullHtml = renderWithClient(
+      createElement(GardenerRecurrence, {
+        recurrence: sampleRecurrence,
+        repoFilter: "",
+      }),
+    );
+    assert.match(recurrenceFullHtml, /완료된 정원사 티켓/);
+    assert.match(recurrenceFullHtml, /2건/);
+    assert.match(recurrenceFullHtml, /TP-270/);
+    assert.match(recurrenceFullHtml, /OTH-14/);
+    assert.match(recurrenceFullHtml, /개선됨/);
+    assert.match(recurrenceFullHtml, /재발 없음/);
+
+    const recurrenceFilteredHtml = renderWithClient(
+      createElement(GardenerRecurrence, {
+        recurrence: sampleRecurrence,
+        repoFilter: "toothpaste",
+      }),
+    );
+    assert.match(recurrenceFilteredHtml, /TP-270/);
+    assert.doesNotMatch(recurrenceFilteredHtml, /OTH-14/);
 
     // 6. GardenerHistory directly
     const historyHtml = renderWithClient(

@@ -260,7 +260,7 @@ class GardenerHTTPTest(unittest.TestCase):
             now_dt=NOW,
         )
 
-        # Dismiss prop2
+        # Dismiss prop2 without mark_findings_wontfix
         code, dis = self.call("POST", "/api/gardener/proposals/dismiss", {
             "id": prop2["id"],
             "reason": "duplicate rule",
@@ -268,6 +268,40 @@ class GardenerHTTPTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(dis["proposal"]["status"], "dismissed")
         self.assertEqual(dis["proposal"]["dismiss_reason"], "duplicate rule")
+        self.assertEqual(dis["wontfix_finding_ids"], [])
+
+        # Dismiss another api proposal with mark_findings_wontfix
+        fid_open = self._seed_finding("api", 30, category="type-safety", status="open")
+        fid_enc = self._seed_finding("api", 31, category="type-safety", status="encoded")
+        prop_wf = gardener.create_proposal(
+            self.con,
+            "api",
+            title="[gardener][api] enforce typing with findings",
+            body="body wf",
+            category="type-safety",
+            finding_ids=[fid_open, fid_enc],
+            now_dt=NOW,
+        )
+        # Invalid non-bool mark_findings_wontfix -> 400
+        self.assertEqual(
+            self.call("POST", "/api/gardener/proposals/dismiss", {"id": prop_wf["id"], "mark_findings_wontfix": "yes"})[0],
+            400,
+        )
+        code_wf, dis_wf = self.call("POST", "/api/gardener/proposals/dismiss", {
+            "id": prop_wf["id"],
+            "reason": "wontfix rule",
+            "mark_findings_wontfix": True,
+        })
+        self.assertEqual(code_wf, 200)
+        self.assertEqual(dis_wf["wontfix_finding_ids"], [fid_open])
+        self.assertEqual(
+            self.con.execute("SELECT status FROM review_findings WHERE id=?", (fid_open,)).fetchone()["status"],
+            "wontfix",
+        )
+        self.assertEqual(
+            self.con.execute("SELECT status FROM review_findings WHERE id=?", (fid_enc,)).fetchone()["status"],
+            "encoded",
+        )
         # Second dismiss or approve after dismiss -> 409
         self.assertEqual(self.call("POST", "/api/gardener/proposals/dismiss", {"id": prop2["id"]})[0], 409)
         self.assertEqual(self.call("POST", "/api/gardener/proposals/approve", {"id": prop2["id"]})[0], 409)
@@ -341,6 +375,52 @@ class GardenerHTTPTest(unittest.TestCase):
             code, pa = self.call("POST", "/api/gardener/prose-audit", {"repo": "app"})
             self.assertEqual(code, 200)
             self.assertEqual(pa["ticket"]["key"], "APP-80")
+
+    def test_recurrence_endpoint_and_overview_payload(self):
+        done_at = NOW - timedelta(days=5)
+        self._seed_finding("app", 201, category="boundary")
+        self.con.execute(
+            "UPDATE review_findings SET created_at=? WHERE repo='app'",
+            ((done_at - timedelta(days=2)).isoformat(timespec="seconds"),),
+        )
+        prop = gardener.create_proposal(
+            self.con,
+            "app",
+            title="[gardener][app] guard boundary",
+            body="body",
+            category="boundary",
+            now_dt=done_at - timedelta(days=1),
+        )
+        with mock.patch.object(core, "gh_api", return_value={
+            "number": 91,
+            "html_url": "https://github.com/org/app/issues/91",
+            "labels": [{"name": "tp"}, {"name": "gardener"}],
+            "assignees": [],
+        }):
+            gardener.approve_proposal(self.con, prop["id"], actor="owner", now_dt=done_at - timedelta(days=1))
+        self.con.execute(
+            """INSERT INTO tickets(gid, key, name, url, completed, stage, done_at, skip)
+               VALUES('gh:org/app#91', 'APP-91', '[gardener][app] guard boundary',
+                      'https://github.com/org/app/issues/91', 1, 'done', ?, 0)""",
+            (done_at.isoformat(timespec="seconds"),),
+        )
+        self.con.commit()
+
+        code, ov = self.call("GET", "/api/gardener")
+        self.assertEqual(code, 200)
+        self.assertIn("recurrence", ov)
+        self.assertEqual(ov["recurrence"]["summary"]["completed_tickets"], 1)
+
+        code, rec = self.call("GET", "/api/gardener/recurrence?repo=app&window_days=14")
+        self.assertEqual(code, 200)
+        self.assertEqual(rec["window_days"], 14)
+        self.assertEqual(rec["summary"]["completed_tickets"], 1)
+        self.assertEqual(rec["tickets"][0]["ticket_key"], "APP-91")
+        self.assertEqual(rec["tickets"][0]["before_findings"], 1)
+        self.assertEqual(rec["tickets"][0]["after_findings"], 0)
+
+        self.assertEqual(self.call("GET", "/api/gardener/recurrence?repo=missing")[0], 404)
+        self.assertEqual(self.call("GET", "/api/gardener/recurrence?window_days=0")[0], 400)
 
 
 if __name__ == "__main__":

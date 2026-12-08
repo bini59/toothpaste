@@ -1,16 +1,16 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Bot, FileText } from "lucide-react";
+import { Bot, CheckCircle2, FileText, Loader2, RefreshCw, Wrench, XCircle } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import { md } from "../../components/markdown";
-import { ago } from "../../lib";
-import { cn } from "../../ui";
+import { ago, type Status } from "../../lib";
+import { Badge, Button, cn } from "../../ui";
 import type { Project } from "../../types";
 import { AnnotatedImageViewer } from "./AnnotatedImageViewer";
 import type { ComposerAttachResult } from "./imageAnnotation";
 import { viewerImagesFromAttachments, type ViewerImage } from "./imageViewerHelpers";
-import type { ChatAttachment, ChatMessage, ChatThread, Draft } from "./types";
+import type { ChatAttachment, ChatBusy, ChatLiveTurn, ChatMessage, ChatStreamTool, ChatThread, Draft } from "./types";
 
 /** Messages are Markdown (GFM; a single newline is a line break, as typed). Raw HTML is not rendered: react-markdown
  * shows it as text, and its default urlTransform drops javascript: links. */
@@ -98,7 +98,149 @@ function Elapsed({ since }: { since: string }) {
   return <span className="tabular-nums">{s < 60 ? `${s}초` : `${Math.floor(s / 60)}분 ${s % 60}초`} 경과</span>;
 }
 
-function Message({ message: m, log, onOpenImage }: { message: ChatMessage; log?: string; onOpenImage: OpenImage }) {
+const TOOL_META: Record<ChatStreamTool["status"], { badge: Status; label: string }> = {
+  running: { badge: "info", label: "실행 중" },
+  completed: { badge: "success", label: "완료" },
+  failed: { badge: "danger", label: "실패" },
+};
+
+function ToolStatusIcon({ status }: { status: ChatStreamTool["status"] }) {
+  if (status === "running") return <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-info-600" />;
+  if (status === "completed") return <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-success-600" />;
+  return <XCircle className="h-3.5 w-3.5 shrink-0 text-danger-600" />;
+}
+
+function StreamingMessage({
+  message: m,
+  busy,
+  liveTurn,
+  onReconnectStream,
+  onOpenImage,
+}: {
+  message: ChatMessage;
+  busy: ChatBusy | null;
+  liveTurn?: ChatLiveTurn | null;
+  onReconnectStream?: () => void;
+  onOpenImage: OpenImage;
+}) {
+  const live = liveTurn && (liveTurn.turn === null || liveTurn.turn === m.id) ? liveTurn : null;
+  const streamText = live ? live.text : (busy?.text ?? "");
+  const tools = live ? live.tools : (busy?.tools ?? []);
+  const streamLog = live ? live.log : (busy?.log ?? "");
+  const status = live?.status ?? null;
+  const connection = live?.connection ?? "idle";
+  const since = live?.since ?? busy?.since ?? m.ts;
+  const agent = live?.agent ?? m.agent;
+  const runningTool = tools.find((t) => t.status === "running");
+
+  const runningCount = tools.filter((t) => t.status === "running").length;
+  const completedCount = tools.filter((t) => t.status === "completed").length;
+  const failedCount = tools.filter((t) => t.status === "failed").length;
+
+  let statusLine: ReactNode;
+  if (status?.phase === "error") {
+    statusLine = <span className="text-danger-700">{status.detail || "응답 중 오류가 발생했어요"}</span>;
+  } else if (runningTool) {
+    statusLine = <span>도구 실행 중 ({runningTool.name})…</span>;
+  } else if (status?.phase === "thinking") {
+    statusLine = <span>{status.detail ? `생각하는 중… ${status.detail}` : "생각하는 중…"}</span>;
+  } else {
+    statusLine = <span>답을 쓰는 중…</span>;
+  }
+
+  const degraded = connection === "reconnecting" || connection === "fallback";
+
+  return (
+    <div className="max-w-[85%] rounded-lg border border-border bg-surface px-3 py-2 text-text-muted">
+      <Attachments items={m.attachments} onOpenImage={onOpenImage} />
+      <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <Bot className="h-4 w-4 shrink-0 animate-pulse text-primary" />
+        {statusLine}
+        <Elapsed since={since} />
+        <span>· 다른 화면으로 가도 계속 실행돼요</span>
+      </p>
+      {degraded && (
+        <div
+          role="status"
+          className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-warning-200 bg-warning-50 px-2.5 py-1.5 text-xs text-warning-800"
+        >
+          <span>실시간 스트림 연결이 끊겨 폴링으로 갱신하며 자동 재연결 중이에요.</span>
+          {onReconnectStream && (
+            <Button
+              size="sm"
+              variant="secondary"
+              type="button"
+              className="h-6 px-2 text-xs"
+              onClick={onReconnectStream}
+            >
+              <RefreshCw className="h-3 w-3" /> 지금 재연결
+            </Button>
+          )}
+        </div>
+      )}
+      {tools.length > 0 && (
+        <details open className="mt-2 rounded-md border border-border bg-grey-50 px-2.5 py-2">
+          <summary className="flex cursor-pointer flex-wrap items-center gap-1.5 text-xs font-medium text-text-main">
+            <Wrench className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+            <span>도구 호출 ({tools.length})</span>
+            {runningCount > 0 && <span className="text-info-700">· 실행 중 {runningCount}</span>}
+            {completedCount > 0 && <span className="text-success-700">· 완료 {completedCount}</span>}
+            {failedCount > 0 && <span className="text-danger-700">· 실패 {failedCount}</span>}
+          </summary>
+          <ul className="mt-2 max-h-44 space-y-1.5 overflow-y-auto">
+            {tools.map((tool) => {
+              const meta = TOOL_META[tool.status];
+              return (
+                <li
+                  key={tool.id}
+                  className="flex items-center gap-2 rounded border border-border bg-surface px-2 py-1 text-xs"
+                >
+                  <ToolStatusIcon status={tool.status} />
+                  <Badge status={meta.badge} className="shrink-0 px-1.5 py-0 text-[11px]">{meta.label}</Badge>
+                  <span className="shrink-0 font-mono font-medium text-text-main">{tool.name}</span>
+                  {tool.summary && (
+                    <span className="min-w-0 flex-1 truncate font-mono text-text-muted" title={tool.summary}>
+                      {tool.summary}
+                    </span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </details>
+      )}
+      {streamText && (
+        <div className="mt-2 border-t border-border pt-2 text-text-main">
+          <MessageBody text={streamText} />
+          <p className="mt-1 flex items-center gap-1.5 text-[11px] text-text-muted">
+            <span aria-hidden="true" className="inline-block h-2 w-2 animate-pulse rounded-full bg-primary-500" />
+            {agent ?? "agent"} · 실시간 응답 수신 중
+          </p>
+        </div>
+      )}
+      {streamLog && (
+        <details className="mt-2">
+          <summary className="cursor-pointer text-xs">실행 로그</summary>
+          <pre className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-grey-50 p-2 font-mono text-[11px] text-text-main">{streamLog}</pre>
+        </details>
+      )}
+    </div>
+  );
+}
+
+function Message({
+  message: m,
+  busy,
+  liveTurn,
+  onReconnectStream,
+  onOpenImage,
+}: {
+  message: ChatMessage;
+  busy: ChatBusy | null;
+  liveTurn?: ChatLiveTurn | null;
+  onReconnectStream?: () => void;
+  onOpenImage: OpenImage;
+}) {
   return m.role === "user" ? (
     <UserBubble text={m.text ?? ""} attachments={m.attachments} onOpenImage={onOpenImage} />
   ) : m.role === "compaction" ? (
@@ -108,16 +250,13 @@ function Message({ message: m, log, onOpenImage }: { message: ChatMessage; log?:
       <span aria-hidden="true" className="flex-1 border-t border-border" />
     </div>
   ) : m.text === null ? (
-    <div className="max-w-[85%] rounded-lg border border-border bg-surface px-3 py-2 text-text-muted">
-      <Attachments items={m.attachments} onOpenImage={onOpenImage} />
-      <p className="flex items-center gap-2"><Bot className="h-4 w-4 animate-pulse" /> 답을 쓰는 중… <Elapsed since={m.ts} /> · 다른 화면으로 가도 계속 실행돼요</p>
-      {log && (
-        <details className="mt-2">
-          <summary className="cursor-pointer text-xs">실행 로그</summary>
-          <pre className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-grey-50 p-2 font-mono text-[11px] text-text-main">{log}</pre>
-        </details>
-      )}
-    </div>
+    <StreamingMessage
+      message={m}
+      busy={busy}
+      liveTurn={liveTurn}
+      onReconnectStream={onReconnectStream}
+      onOpenImage={onOpenImage}
+    />
   ) : (
     <AgentBubble text={m.text} attachments={m.attachments} onOpenImage={onOpenImage} failed={m.failed}>
       <p className="mt-1 text-[11px] text-text-muted">{m.agent ?? "agent"} · {ago(m.finished_at ?? m.ts)}{m.failed && <span className="text-danger-700"> · 중단됨</span>}</p>
@@ -138,6 +277,8 @@ export function Messages({
   project,
   thread,
   sending,
+  liveTurn,
+  onReconnectStream,
   onAttachImage,
   attachDisabled = false,
   attachDisabledReason,
@@ -145,23 +286,56 @@ export function Messages({
   project: Project;
   thread: ChatThread;
   sending: Draft | null;
+  liveTurn?: ChatLiveTurn | null;
+  onReconnectStream?: () => void;
   onAttachImage?: (file: File) => ComposerAttachResult;
   attachDisabled?: boolean;
   attachDisabledReason?: string;
 }) {
+  const scroller = useRef<HTMLDivElement>(null);
   const end = useRef<HTMLDivElement>(null);
+  const pinnedToBottom = useRef(true);
   const [viewer, setViewer] = useState<{ images: ViewerImage[]; index: number } | null>(null);
+
   const count = thread.messages.length;
   const lastText = thread.messages.at(-1)?.text;
+  const liveText = liveTurn?.text ?? thread.busy?.text ?? "";
+  const liveTools = liveTurn?.tools ?? thread.busy?.tools ?? [];
+  const liveToolsSig = liveTools.map((t) => `${t.id}:${t.status}:${t.summary}`).join("|");
+  const liveStatusSig = liveTurn?.status ? `${liveTurn.status.phase}:${liveTurn.status.detail}` : "";
+  const liveLogLen = (liveTurn?.log ?? thread.busy?.log ?? "").length;
+
   useEffect(() => {
     // Keep a block body: Chromium can return a Promise from scrollIntoView (TP-71).
+    pinnedToBottom.current = true;
     end.current?.scrollIntoView({ block: "end" });
-  }, [count, lastText, sending]);
+  }, [count, sending]);
+
+  useEffect(() => {
+    if (!pinnedToBottom.current) return;
+    end.current?.scrollIntoView({ block: "end" });
+  }, [lastText, liveText, liveToolsSig, liveStatusSig, liveLogLen, liveTurn?.connection]);
+
+  const handleScroll = () => {
+    const el = scroller.current;
+    if (!el) return;
+    pinnedToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+  };
+
   const openImage: OpenImage = (images, index) => setViewer({ images, index });
   return (
-    <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3 text-sm">
+    <div ref={scroller} onScroll={handleScroll} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3 text-sm">
       {count === 0 && sending === null && <Empty project={project} />}
-      {thread.messages.map((message) => <Message key={message.id} message={message} log={thread.busy?.log} onOpenImage={openImage} />)}
+      {thread.messages.map((message) => (
+        <Message
+          key={message.id}
+          message={message}
+          busy={thread.busy}
+          liveTurn={liveTurn}
+          onReconnectStream={onReconnectStream}
+          onOpenImage={openImage}
+        />
+      ))}
       {sending !== null && !thread.busy && <PendingMessage draft={sending} />}
       <div ref={end} />
       <AnnotatedImageViewer

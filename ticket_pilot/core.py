@@ -18,7 +18,7 @@ from pathlib import Path
 from .storage import connection, migrations, settings_backup
 from .storage.connection import close_db
 from .storage.migrations import UNSORTED, norm_projects
-from .storage.records import current_actor, event, meta_get, meta_set, now, set_actor
+from .storage.records import NOTIFICATION_PRIORITIES, current_actor, event, meta_get, meta_set, now, set_actor
 from .storage.schema import SCHEMA
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -76,6 +76,8 @@ DEFAULT_SETTINGS = {
     "skills": {"bundled": ["pstack"]},
     # codebase gardener (TOOTHPASTE-258): global switch off by default so Mac/server dual installs do not duplicate runs
     "garden": {"enabled": False},
+    # 수신함 브라우저 푸시 알림 최소 중요도 (TOOTHPASTE-285): urgent | action | info (기본 action 이상)
+    "notifications": {"push_min_priority": "action"},
     # 로컬망 공유 (TP-152): enabled = launchd/install.sh binds the dashboard to 0.0.0.0; LAN users log in with GitHub
     # and must be active members of org. Only a 127.0.0.1 request changes it (server.H._config)
     "lan_share": {"enabled": False, "org": ""},  # org: asked for when sharing is turned on

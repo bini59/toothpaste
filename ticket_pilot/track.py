@@ -138,7 +138,8 @@ def track_deploys(log=print) -> int:
                 err = complete_asana(con, p["ticket_gid"], pr_url=p["url"])
                 event(con, "release", f"{p['key']}: PR #{p['number']} is live in production ({how})"
                                       + (f"; Asana 완료 처리 실패: {err}" if err else ""), p["ticket_gid"])
-                N.add(con, "deploy", f"{p['key']} 프로덕션 반영", f"PR #{p['number']} ({how})", "#release", p["ticket_gid"])
+                N.add(con, "deploy_done", f"{p['key']} 프로덕션 반영", f"PR #{p['number']} ({how})", "#release",
+                      p["ticket_gid"], priority="info")
                 log(f"track {p['key']}: PR #{p['number']} live ({how})")
             con.commit()
         except Exception as e:  # noqa: BLE001

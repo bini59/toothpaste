@@ -6,6 +6,7 @@ export function pollChat<T>(
   onError: (error: unknown) => void,
   nextDelay: (value: T | null) => number,
 ) {
+  let lastValue: T | null = null;
   let delay = nextDelay(null);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let request: AbortController | undefined;
@@ -23,6 +24,7 @@ export function pollChat<T>(
     try {
       const value = await read(current.signal);
       if (current.signal.aborted) return;
+      lastValue = value;
       delay = nextDelay(value);
       onValue(value);
     } catch (error) {
@@ -36,8 +38,21 @@ export function pollChat<T>(
     }
   }
 
+  function reschedule(immediate = false) {
+    if (disposed) return;
+    delay = nextDelay(lastValue);
+    if (immediate) {
+      void reload();
+      return;
+    }
+    if (request) return;
+    clearTimeout(timer);
+    timer = setTimeout(reload, delay);
+  }
+
   return {
     reload,
+    reschedule,
     dispose() {
       disposed = true;
       clearTimeout(timer);

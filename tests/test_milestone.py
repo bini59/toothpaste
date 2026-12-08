@@ -571,9 +571,16 @@ class MilestoneTest(unittest.TestCase):
         self.save_review(sub)
         self.save_review(ms)
         [a] = self.alerts()
-        self.assertEqual((a["kind"], a["title"], a["body"], a["pr_url"], a["ticket_key"], a["ticket_url"]),
-                         ("review", "T PR #1 AI 리뷰: 수정 요청", "요약", url, "T", "https://issue/T"))
+        self.assertEqual((a["kind"], a["priority"], a["title"], a["body"], a["pr_url"], a["ticket_key"], a["ticket_url"]),
+                         ("review_changes", "info", "T PR #1 AI 리뷰: 수정 요청", "요약", url, "T", "https://issue/T"))
         self.assertEqual(N.unread_count(), 1)
+        self.save_review(url, "approve")
+        latest = self.alerts()[0]
+        self.assertEqual((latest["kind"], latest["priority"], latest["pr_url"]), ("review_approved", "action", url))
+        self.save_review(url, "blocked")
+        blocked_review = self.alerts()[0]
+        self.assertEqual((blocked_review["kind"], blocked_review["priority"], blocked_review["pr_url"]),
+                         ("review_changes", "urgent", url))
 
     def test_review_alert_opens_board_or_milestone(self):
         self._dbs()
@@ -588,7 +595,8 @@ class MilestoneTest(unittest.TestCase):
         urls = {}
         for gid in ("T", "A", MS):
             urls[gid] = self.pr(gid, "OPEN", "staging")
-            N.add(self.con, "review", gid, "b", urls[gid], gid)  # what review_save would store (it skips milestone work)
+            kind = "review_approved" if gid == "T" else "review"  # both granular and legacy review kinds resolve href
+            N.add(self.con, kind, gid, "b", urls[gid], gid)  # what review_save would store (it skips milestone work)
         href = lambda: {a["ticket_gid"]: a["href"] for a in self.alerts()}
         self.assertEqual(href(), {"T": "#projects/pul%20sar/board", "A": "#milestones/P1", MS: "#milestones/P1"})
         self.assertEqual(self.alerts()[-1]["pr_url"], urls["T"])

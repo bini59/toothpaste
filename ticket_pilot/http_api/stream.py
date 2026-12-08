@@ -50,6 +50,7 @@ _TOPIC_QUERIES: dict[str, tuple[str, ...]] = {
         "SELECT name, updated_at FROM config_repos ORDER BY name",
         "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN read_at IS NULL THEN 1 ELSE 0 END), "
         "COALESCE(MAX(read_at), '') FROM notifications",
+        "SELECT v FROM config_global WHERE ns = 'settings' AND k = 'notifications'",
         "SELECT id, project_id, repo, title, updated_at, read_id FROM chat_conversations ORDER BY id",
         "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN text IS NULL THEN 1 ELSE 0 END), "
         "COALESCE(MAX(finished_at), '') FROM chat_messages",
@@ -72,6 +73,7 @@ _TOPIC_QUERIES: dict[str, tuple[str, ...]] = {
         "COALESCE(MAX(finished_at), '') FROM chat_messages",
         "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN read_at IS NULL THEN 1 ELSE 0 END), "
         "COALESCE(MAX(read_at), '') FROM notifications",
+        "SELECT v FROM config_global WHERE ns = 'settings' AND k = 'notifications'",
     ),
     "automations": (
         "SELECT id, name, description, enabled, schedule_kind, schedule_spec, timezone, prompt, "
@@ -191,6 +193,7 @@ class StreamHub:
         self._server = srv
         self._lock = threading.Lock()
         self._clients: set[_Client] = set()
+        self._extra_connections = 0
         self._version = 1
         self._closed = threading.Event()
         self._wake = threading.Event()
@@ -217,12 +220,12 @@ class StreamHub:
 
     def subscribe(self) -> tuple[_Client, int] | None:
         with self._lock:
-            if self._closed.is_set() or len(self._clients) >= MAX_CONNECTIONS:
+            if self._closed.is_set() or (len(self._clients) + self._extra_connections) >= MAX_CONNECTIONS:
                 return None
             need_baseline = self._baseline is None
         baseline = _capture_baseline() if need_baseline else None
         with self._lock:
-            if self._closed.is_set() or len(self._clients) >= MAX_CONNECTIONS:
+            if self._closed.is_set() or (len(self._clients) + self._extra_connections) >= MAX_CONNECTIONS:
                 return None
             if self._baseline is None:
                 self._baseline = baseline if baseline is not None else _capture_baseline()
@@ -233,6 +236,17 @@ class StreamHub:
                 self._poller = threading.Thread(target=self._poll_loop, daemon=True)
                 self._poller.start()
             return client, version
+
+    def acquire_slot(self) -> threading.Event | None:
+        with self._lock:
+            if self._closed.is_set() or (len(self._clients) + self._extra_connections) >= MAX_CONNECTIONS:
+                return None
+            self._extra_connections += 1
+            return self._closed
+
+    def release_slot(self) -> None:
+        with self._lock:
+            self._extra_connections = max(0, self._extra_connections - 1)
 
     def unsubscribe(self, client: _Client) -> None:
         client.close()

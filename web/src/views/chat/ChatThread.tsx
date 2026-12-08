@@ -23,7 +23,7 @@ function useChatNavigation() {
 }
 
 export function ChatThread({ project, id, onChanged }: { project: Project; id: string; onChanged: () => void }) {
-  const { thread, busy, compacting, loadError, error, sending, send, rename, stop, remove } = useChatThread(id, onChanged);
+  const { thread, busy, compacting, liveTurn, reconnectStream, loadError, error, sending, send, rename, stop, remove } = useChatThread(id, onChanged);
   const [editing, setEditing] = useState<string | null>(null);
   const composerRef = useRef<ComposerHandle>(null);
   const navigate = useChatNavigation();
@@ -56,6 +56,18 @@ export function ChatThread({ project, id, onChanged }: { project: Project; id: s
           <>
             <h2 className="min-w-0 flex-1 truncate text-sm font-bold text-text-main">{c.title}</h2>
             {c.tool && <Badge status="draft">{c.tool}</Badge>}
+            {busy && !compacting && liveTurn && (
+              liveTurn.connection === "live" ? (
+                <Badge status="info">
+                  <span aria-hidden="true" className="h-1.5 w-1.5 animate-pulse rounded-full bg-info-600" />
+                  실시간
+                </Badge>
+              ) : liveTurn.connection === "reconnecting" || liveTurn.connection === "fallback" ? (
+                <Badge status="warning">폴링 폴백</Badge>
+              ) : liveTurn.connection === "connecting" ? (
+                <Badge status="draft">연결 중</Badge>
+              ) : null
+            )}
             <Button size="sm" variant="secondary" aria-label="제목 바꾸기" onClick={() => setEditing(c.title)}><Pencil className="h-4 w-4" /></Button>
             {busy && !compacting && <Button size="sm" variant="secondary" onClick={stop}><Square className="h-4 w-4" /> 멈추기</Button>}
             <Button size="sm" variant="secondary" aria-label="대화 지우기" onClick={deleteConversation}><Trash2 className="h-4 w-4" /></Button>
@@ -66,6 +78,8 @@ export function ChatThread({ project, id, onChanged }: { project: Project; id: s
         project={project}
         thread={thread}
         sending={sending}
+        liveTurn={liveTurn}
+        onReconnectStream={reconnectStream}
         onAttachImage={(file) => composerRef.current?.addFiles([file]) ?? { ok: false, error: "입력창을 찾을 수 없어요" }}
         attachDisabled={composerLocked}
         attachDisabledReason={attachDisabledReason}

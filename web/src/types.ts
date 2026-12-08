@@ -498,6 +498,7 @@ export type GlobalConf = Record<string, unknown> & {
   deploy: { deploy_timeout_min: number; [k: string]: unknown };
   update: { auto: boolean; check_min: number };
   garden: GardenGlobalConf;
+  notifications?: NotificationsGlobalConf;
   github_issues: Record<string, string>;
   hidden_projects: Record<string, string>;
 };
@@ -594,6 +595,7 @@ export interface ConfigState {
   versions: string[];
   agents: string[];
   agent_efforts: Record<string, string[]>;
+  notification_priorities?: NotificationPriority[];
   check_runs: Record<string, TrialRun>;
   /** Asana projects known from the settings and synced tickets: gid -> name */
   projects: Record<string, string>;
@@ -634,6 +636,37 @@ export interface Project {
   last_at: string | null;
 }
 
+export type NotificationPriority = "urgent" | "action" | "info";
+export type NotificationKind =
+  | "blocked"
+  | "deploy_failed"
+  | "update_failed"
+  | "routine_failed"
+  | "ms_ready"
+  | "review_approved"
+  | "gardener_proposal"
+  | "deploy_done"
+  | "review_changes"
+  | "gardener_ticket"
+  | "routine_done"
+  | "update_skipped"
+  | "review"
+  | "deploy"
+  | "routine"
+  | "gardener";
+
+export interface NotificationSummary {
+  total: number;
+  urgent: number;
+  action: number;
+  info: number;
+  actionable: number;
+}
+
+export interface NotificationsGlobalConf {
+  push_min_priority: NotificationPriority;
+}
+
 /** 수신함 (/api/chat/inbox): a conversation with unread replies; preview/at/failed are of its newest reply */
 export interface InboxItem {
   id: string;
@@ -646,11 +679,12 @@ export interface InboxItem {
   failed: boolean;
   at: string;
 }
-/** 수신함 alert (TP-105, notifications table): review, ms_ready, deploy, blocked, routine, or gardener */
+/** 수신함 alert (TP-105, TOOTHPASTE-285, notifications table) */
 export interface InboxNotification {
   id: number;
   ts: string;
-  kind: "review" | "ms_ready" | "deploy" | "blocked" | "routine" | "gardener";
+  kind: NotificationKind | (string & {});
+  priority?: NotificationPriority;
   ticket_gid: string | null;
   title: string;
   body: string;
@@ -660,6 +694,13 @@ export interface InboxNotification {
   pr_url?: string;
   ticket_key: string | null;
   ticket_url: string | null;
+}
+
+export interface InboxResponse {
+  items: InboxItem[];
+  notifications: InboxNotification[];
+  notifications_summary?: NotificationSummary;
+  notifications_push_min_priority?: NotificationPriority;
 }
 
 /** 프로젝트 추가 wizard (/api/onboard/*) */
@@ -970,6 +1011,69 @@ export interface GardenerRepoStatus {
   pending_proposals_count: number;
 }
 
+export type GardenerRecurrenceStatus =
+  | "observing"
+  | "no_recurrence"
+  | "improved"
+  | "unchanged"
+  | "recurred";
+
+export interface GardenerRecurrenceTicket {
+  proposal_id: number;
+  repo: string;
+  title: string;
+  category: string;
+  path: string;
+  symbol: string;
+  ticket_key: string | null;
+  ticket_gid: string | null;
+  ticket_url: string | null;
+  decided_at: string | null;
+  completed_at: string;
+  window_days: number;
+  observed_after_days: number;
+  before_findings: number;
+  after_findings: number;
+  before_prs: number;
+  after_prs: number;
+  before_reviewed_prs: number;
+  after_reviewed_prs: number;
+  before_rate: number | null;
+  after_rate: number | null;
+  rate_delta: number | null;
+  change_pct: number | null;
+  status: GardenerRecurrenceStatus;
+}
+
+export interface GardenerRecurrenceCategory {
+  category: string;
+  ticket_count: number;
+  before_findings: number;
+  after_findings: number;
+  before_prs: number;
+  after_prs: number;
+  change_pct: number | null;
+}
+
+export interface GardenerRecurrenceSummary {
+  completed_tickets: number;
+  before_findings: number;
+  after_findings: number;
+  before_prs: number;
+  after_prs: number;
+  no_recurrence_count: number;
+  improved_count: number;
+  recurred_count: number;
+  change_pct: number | null;
+}
+
+export interface GardenerRecurrenceMetrics {
+  window_days: number;
+  summary: GardenerRecurrenceSummary;
+  categories: GardenerRecurrenceCategory[];
+  tickets: GardenerRecurrenceTicket[];
+}
+
 export interface GardenerOverviewResponse {
   global_enabled: boolean;
   garden: GardenGlobalConf;
@@ -978,6 +1082,7 @@ export interface GardenerOverviewResponse {
   repos: GardenerRepoStatus[];
   proposals: GardenerProposal[];
   runs: GardenerRun[];
+  recurrence?: GardenerRecurrenceMetrics;
 }
 
 export interface GardenerRunsResponse {
