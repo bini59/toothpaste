@@ -31,10 +31,87 @@ export interface ChatAttachment {
   image: boolean;
   url: string;
 }
+export type ChatToolStatus = "running" | "completed" | "failed";
+
+export interface ChatStreamTool {
+  id: string;
+  name: string;
+  status: ChatToolStatus;
+  summary: string;
+}
+
+export type ChatStreamPhase = "thinking" | "working" | "compacting" | "error";
+
+export interface ChatStreamStatus {
+  phase: ChatStreamPhase;
+  detail: string;
+}
+
+export type ChatStreamConnection = "idle" | "connecting" | "live" | "reconnecting" | "fallback";
+
+export interface ChatBusy {
+  since: string;
+  log: string;
+  turn?: number;
+  text?: string;
+  tools?: ChatStreamTool[];
+}
+
 export interface ChatThread {
   conversation: ChatConversation;
   messages: ChatMessage[];
-  busy: { since: string; log: string } | null;
+  busy: ChatBusy | null;
+}
+
+export interface ChatLiveTurn {
+  turn: number | null;
+  role: "assistant" | "compaction" | null;
+  agent: string | null;
+  since: string | null;
+  text: string;
+  tools: ChatStreamTool[];
+  log: string;
+  status: ChatStreamStatus | null;
+  connection: ChatStreamConnection;
+  retryCount: number;
+}
+
+export interface ChatStreamReadyEvent {
+  conversation_id: string;
+  turn: number | null;
+  role: "assistant" | "compaction" | null;
+  agent: string | null;
+  running: boolean;
+  since: string | null;
+  text: string;
+  tools: ChatStreamTool[];
+  log: string;
+}
+
+export interface ChatStreamDeltaEvent {
+  turn: number;
+  text: string;
+}
+
+export interface ChatStreamToolEvent extends ChatStreamTool {
+  turn: number;
+}
+
+export interface ChatStreamStatusEvent extends ChatStreamStatus {
+  turn: number;
+}
+
+export interface ChatStreamLogEvent {
+  turn: number;
+  text: string;
+}
+
+export interface ChatStreamDoneEvent {
+  conversation_id: string;
+  turn: number | null;
+  status: "completed" | "failed" | "stopped" | "deleted" | "idle";
+  failed: boolean;
+  message: ChatMessage | null;
 }
 
 export type Upload = { name: string; data: string };

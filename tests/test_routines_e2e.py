@@ -359,8 +359,11 @@ class RoutinesEndToEndTest(unittest.TestCase):
         self.assertFalse(run1["notify_skipped"])
 
         # 3. Verify inbox notification is created and exposed via /api/chat/inbox, then mark read.
-        notif_rows = self.con.execute("SELECT * FROM notifications WHERE kind='routine' ORDER BY id ASC").fetchall()
+        notif_rows = self.con.execute(
+            "SELECT * FROM notifications WHERE kind IN ('routine_done', 'routine_failed') ORDER BY id ASC"
+        ).fetchall()
         self.assertEqual(len(notif_rows), 1)
+        self.assertEqual((notif_rows[0]["kind"], notif_rows[0]["priority"]), ("routine_done", "info"))
         self.assertEqual(notif_rows[0]["title"], "[자동화] PR 상태 점검 완료")
         self.assertEqual(notif_rows[0]["body"], "## 일일 PR 점검 결과")
         self.assertEqual(notif_rows[0]["href"], f"#automations/{rid}/runs/{run1_id}")
@@ -369,7 +372,7 @@ class RoutinesEndToEndTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(len(inbox["notifications"]), 1)
         inbox_notif = inbox["notifications"][0]
-        self.assertEqual(inbox_notif["kind"], "routine")
+        self.assertEqual((inbox_notif["kind"], inbox_notif["priority"]), ("routine_done", "info"))
         self.assertEqual(inbox_notif["href"], f"#automations/{rid}/runs/{run1_id}")
 
         code, read_resp = self.call("POST", "/api/notifications/read", {"id": inbox_notif["id"]})
@@ -400,7 +403,10 @@ class RoutinesEndToEndTest(unittest.TestCase):
         self.assertEqual(run2["status"], "completed")
         self.assertEqual(run2["summary"], "특이사항 없음")
         self.assertTrue(run2["notify_skipped"])
-        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM notifications WHERE kind='routine'").fetchone()[0], 1)
+        self.assertEqual(
+            self.con.execute("SELECT COUNT(*) FROM notifications WHERE kind IN ('routine_done', 'routine_failed')").fetchone()[0],
+            1,
+        )
         self.assertEqual(self.call("GET", "/api/chat/inbox")[1]["notifications"], [])
 
         # 4. Verify HTTP API responses across /api/routines, /api/routines/runs, and /api/routines/run-detail.
@@ -494,6 +500,7 @@ class RoutinesEndToEndTest(unittest.TestCase):
         self.assertEqual(code, 200)
         inbox_fail = inbox_fail_resp["notifications"]
         self.assertEqual(len(inbox_fail), 1)
+        self.assertEqual((inbox_fail[0]["kind"], inbox_fail[0]["priority"]), ("routine_failed", "urgent"))
         self.assertEqual(inbox_fail[0]["title"], "[자동화 실패] 테스트 감시")
         self.assertIn("종료 코드 2", inbox_fail[0]["body"])
         self.assertEqual(inbox_fail[0]["href"], f"#automations/{rid}/runs/{run_fail_id}")

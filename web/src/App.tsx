@@ -8,6 +8,7 @@ import {
   projectHref, projectOfRepo, routineHref, type Tab,
 } from "./app/navigation";
 import { queryKeys, withTimeout } from "./app/query";
+import { summarizeInboxBadge } from "./app/notifications";
 import { useAgentUsage, useDashboardProjects, useDashboardState } from "./app/useDashboardData";
 import { streamPollingInterval, useDashboardStream, useStreamConnected } from "./app/stream";
 import { useCommandPalette, useHashNavigation } from "./app/useNavigation";
@@ -49,12 +50,13 @@ function MetricsLoadError() {
   );
 }
 
-/** A sidebar icon with a dot in its top-right corner: that project's agent is writing a reply. */
-const withDot = (Icon: LucideIcon) => forwardRef<SVGSVGElement, LucideProps>((p, ref) => (
-  <Icon ref={ref} {...p} aria-hidden><circle key="dot" cx="20" cy="4" r="4" className="fill-primary stroke-surface" strokeWidth={2} /></Icon>
+/** A sidebar icon with a dot in its top-right corner: that project's agent is writing a reply (or urgent inbox alert). */
+const withDot = (Icon: LucideIcon, dotClass = "fill-primary stroke-surface") => forwardRef<SVGSVGElement, LucideProps>((p, ref) => (
+  <Icon ref={ref} {...p} aria-hidden><circle key="dot" cx="20" cy="4" r="4" className={dotClass} strokeWidth={2} /></Icon>
 ));
 const RunningStar = withDot(Star);
 const RunningFolder = withDot(FolderGit2);
+const UrgentInbox = withDot(TABS.inbox.icon, "fill-danger-500 stroke-surface");
 
 function Logo() {
   return <img src="/icon.svg" alt="toothpaste (치약)" title="toothpaste (치약)" className="h-8 w-8 shrink-0" />;
@@ -66,7 +68,7 @@ export default function App({ me }: { me: LanMe }) {
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("tp.collapsed") === "1");
   const [mobileOpen, setMobileOpen] = useState(false);
   const closeMobile = useCallback(() => setMobileOpen(false), []);
-  const { projects, projectsError, nAlerts, loadProjects } = useDashboardProjects();
+  const { projects, projectsError, nAlerts, notificationSummary, loadProjects } = useDashboardProjects();
   const { tab, sub } = useHashNavigation(projects, closeMobile);
   const proj = parseProjectSub(sub);
   const auto = tab === "automations" ? parseAutomationSub(sub) : null;
@@ -134,10 +136,15 @@ export default function App({ me }: { me: LanMe }) {
     ...(projects ? [] : Array.from({ length: starred.length || 5 }, (_, i) => ({ label: `loading ${i}`, icon: FolderGit2, href: "", placeholder: true }))),
     { label: "전체 보기", icon: LayoutGrid, href: "#projects", active: tab === "projects" && !shortcuts.some((p) => p.id === proj.id), onClick: closeMobile },
   ];
-  const nUnread = (projects ?? []).reduce((n, p) => n + (p.unread || 0), nAlerts);
+  const inboxBadge = summarizeInboxBadge(projects, notificationSummary, nAlerts);
   const group = TABS[tab].group;
   const items: SidebarEntry[] = [
-    { ...leaf("inbox"), label: nUnread ? `수신함 · ${nUnread}` : "수신함" },
+    {
+      ...leaf("inbox"),
+      label: inboxBadge.label,
+      status: inboxBadge.status,
+      icon: inboxBadge.urgent > 0 ? UrgentInbox : TABS.inbox.icon,
+    },
     leaf("board"),
     leaf("milestones"),
     leaf("office"),

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import http.client
+import importlib
 import io
 import json
 import os
@@ -349,9 +350,9 @@ class GardenerTest(unittest.TestCase):
         )
         self.assertEqual(created["result"], "created")
         self.assertTrue(created["notified"])
-        rows = self.con.execute("SELECT kind, title, body, href FROM notifications").fetchall()
+        rows = self.con.execute("SELECT kind, priority, title, body, href FROM notifications").fetchall()
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["kind"], "gardener")
+        self.assertEqual((rows[0]["kind"], rows[0]["priority"]), ("gardener_ticket", "info"))
         self.assertIn("APP-101", rows[0]["title"])
         self.assertEqual(rows[0]["href"], "https://github.com/org/app/issues/101")
 
@@ -604,8 +605,8 @@ class GardenerTest(unittest.TestCase):
         # Proposal gets back-linked to run_id
         self.assertEqual(gardener.get_proposal(self.con, prop["id"])["run_id"], r2["run_id"])
         # Notification points to #gardener
-        notif = self.con.execute("SELECT kind, title, href FROM notifications ORDER BY id DESC LIMIT 1").fetchone()
-        self.assertEqual(notif["kind"], "gardener")
+        notif = self.con.execute("SELECT kind, priority, title, href FROM notifications ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual((notif["kind"], notif["priority"]), ("gardener_proposal", "action"))
         self.assertEqual(notif["href"], "#gardener")
         self.assertIn("승인 대기 제안 1건", notif["title"])
 
@@ -891,6 +892,345 @@ class GardenerTest(unittest.TestCase):
         self.assertIsNone(unrelated["run"]["handle"])
         self.assertIsNone(unrelated["run"]["log_path"])
         self.assertEqual(unrelated["run"]["duration_s"], 0.0)
+
+    def test_package_submodules_and_public_api_compatibility(self):
+        for sub in ("common", "state", "signals", "proposals", "recurrence", "runs", "prose_audit"):
+            mod = importlib.import_module(f"ticket_pilot.gardener.{sub}")
+            self.assertIsNotNone(mod)
+
+        # Importing submodules must not shadow exported functions on ticket_pilot.gardener.
+        for fn_name in ("status", "queue", "precheck", "overview", "recurrence_metrics"):
+            self.assertTrue(callable(getattr(gardener, fn_name)), f"{fn_name} should remain callable")
+
+        for sym in gardener.__all__:
+            self.assertTrue(hasattr(gardener, sym), f"missing exported symbol: {sym}")
+
+    def test_queue_includes_dismissed_proposals_and_prompt_guidance(self):
+        self._seed_merged_pr("app", 1)
+        p1 = gardener.create_proposal(
+            self.con,
+            "app",
+            title="[gardener][app] old dismissed",
+            body="old body",
+            category="boundary",
+            path="src/old.py",
+            symbol="fn_a",
+            pr_count=2,
+            finding_ids=[11, 12],
+            now_dt=NOW - timedelta(days=5),
+        )
+        gardener.dismiss_proposal(
+            self.con,
+            p1["id"],
+            reason="false positive",
+            actor="owner",
+            now_dt=NOW - timedelta(days=4),
+        )
+        p2 = gardener.create_proposal(
+            self.con,
+            "app",
+            title="[gardener][app] recent dismissed",
+            body="recent body",
+            category="naming",
+            path="src/new.py",
+            symbol="fn_b",
+            pr_count=3,
+            finding_ids=[13],
+            now_dt=NOW - timedelta(days=2),
+        )
+        gardener.dismiss_proposal(
+            self.con,
+            p2["id"],
+            reason="already covered by lint",
+            actor="owner",
+            now_dt=NOW - timedelta(days=1),
+        )
+        # Other repo dismissed proposals must not leak into app's queue item
+        p_api = gardener.create_proposal(
+            self.con,
+            "api",
+            title="[gardener][api] api dismissed",
+            body="api body",
+            category="security",
+            now_dt=NOW - timedelta(days=1),
+        )
+        gardener.dismiss_proposal(self.con, p_api["id"], reason="not needed", actor="owner", now_dt=NOW)
+
+        # Limit scope to ["checks"] to confirm dismissed_proposals is included regardless of scope
+        doc = core.effective_config(core.read_config(self.con))
+        doc["project_map"]["repos"]["app"]["garden"]["scope"] = ["checks"]
+        G.save(self.con, doc, actor="test")
+
+        items = gardener.queue(self.con, repo="app", include_ineligible=True, now_dt=NOW)
+        self.assertEqual(len(items), 1)
+        dismissed = items[0]["dismissed_proposals"]
+        self.assertEqual([d["id"] for d in dismissed], [p2["id"], p1["id"]])
+        self.assertEqual(dismissed[0]["dismiss_reason"], "already covered by lint")
+        self.assertEqual(dismissed[0]["category"], "naming")
+        self.assertEqual(dismissed[0]["path"], "src/new.py")
+        self.assertEqual(dismissed[0]["symbol"], "fn_b")
+        self.assertEqual(dismissed[0]["finding_ids"], [13])
+        self.assertEqual(dismissed[1]["dismiss_reason"], "false positive")
+        self.assertEqual(dismissed[1]["finding_ids"], [11, 12])
+
+        prompt = (Path(__file__).resolve().parent.parent / "prompts" / "automation_gardener.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("dismissed_proposals", prompt)
+        self.assertIn("dismiss_reason", prompt)
+
+    def _insert_finding(
+        self,
+        repo: str,
+        pr_number: int,
+        *,
+        category: str,
+        created_at: datetime,
+        status: str = "open",
+        path: str = "src/mod.py",
+        symbol: str = "fn",
+        include_pr: bool = True,
+    ) -> int:
+        pr_url = f"https://github.com/org/{repo}/pull/{pr_number}"
+        ts = created_at.isoformat(timespec="seconds")
+        if include_pr:
+            self.con.execute(
+                """INSERT OR IGNORE INTO prs(url, ticket_gid, repo, github, number, title, state, is_draft, created_at, updated_at, merged_at)
+                   VALUES(?, ?, ?, ?, ?, ?, 'MERGED', 0, ?, ?, ?)""",
+                (pr_url, f"t-{repo}-{pr_number}", repo, f"org/{repo}", pr_number, f"PR {pr_number}", ts, ts, ts),
+            )
+        cur = self.con.execute(
+            """INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, summary, body, posted, created_at, source)
+               VALUES(?, ?, ?, 'changes', 'sum', 'body', 1, ?, NULL)""",
+            (pr_url, f"t-{repo}-{pr_number}", f"sha-{repo}-{pr_number}", ts),
+        )
+        rv_id = cur.lastrowid
+        review_findings.save_findings(
+            self.con,
+            rv_id,
+            [{
+                "category": category,
+                "path": path,
+                "symbol": symbol,
+                "summary": f"{category} issue on {pr_number}",
+                "rule_candidate": "enforce rule",
+            }],
+            repo=repo,
+            pr_url=pr_url,
+            head_sha=f"sha-{repo}-{pr_number}",
+            created_at=ts,
+        )
+        fid = self.con.execute("SELECT id FROM review_findings ORDER BY id DESC LIMIT 1").fetchone()["id"]
+        if status != "open":
+            review_findings.update_findings_status(self.con, [fid], status, encoded_by="test")
+        self.con.commit()
+        return fid
+
+    def test_dismiss_proposal_optional_wontfix_and_cli(self):
+        fid_open_1 = self._insert_finding("app", 101, category="boundary", created_at=NOW - timedelta(days=3))
+        fid_open_2 = self._insert_finding("app", 102, category="boundary", created_at=NOW - timedelta(days=2))
+        fid_encoded = self._insert_finding(
+            "app", 103, category="boundary", created_at=NOW - timedelta(days=2), status="encoded"
+        )
+        fid_other_repo = self._insert_finding("api", 104, category="boundary", created_at=NOW - timedelta(days=2))
+
+        prop_keep = gardener.create_proposal(
+            self.con,
+            "app",
+            title="[gardener][app] keep findings open",
+            body="body",
+            category="boundary",
+            finding_ids=[fid_open_1],
+            now_dt=NOW,
+        )
+        res_keep = gardener.dismiss_proposal(
+            self.con, prop_keep["id"], reason="not ready", mark_findings_wontfix=False, actor="owner", now_dt=NOW
+        )
+        self.assertEqual(res_keep["wontfix_finding_ids"], [])
+        self.assertEqual(
+            self.con.execute("SELECT status FROM review_findings WHERE id=?", (fid_open_1,)).fetchone()["status"],
+            "open",
+        )
+
+        prop_wf = gardener.create_proposal(
+            self.con,
+            "app",
+            title="[gardener][app] dismiss with wontfix",
+            body="body",
+            category="boundary",
+            finding_ids=[fid_open_1, fid_open_2, fid_encoded, fid_other_repo, 99999],
+            now_dt=NOW,
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.main([
+                "gardener", "dismiss", str(prop_wf["id"]),
+                "--reason", "intentional behavior",
+                "--wontfix",
+                "--json",
+            ])
+        cli_res = json.loads(out.getvalue())
+        self.assertEqual(cli_res["proposal"]["status"], "dismissed")
+        self.assertEqual(cli_res["wontfix_finding_ids"], [fid_open_1, fid_open_2])
+        self.assertEqual(
+            self.con.execute("SELECT status FROM review_findings WHERE id=?", (fid_open_1,)).fetchone()["status"],
+            "wontfix",
+        )
+        self.assertEqual(
+            self.con.execute("SELECT status FROM review_findings WHERE id=?", (fid_open_2,)).fetchone()["status"],
+            "wontfix",
+        )
+        # Encoded and other-repo findings remain unchanged
+        self.assertEqual(
+            self.con.execute("SELECT status FROM review_findings WHERE id=?", (fid_encoded,)).fetchone()["status"],
+            "encoded",
+        )
+        self.assertEqual(
+            self.con.execute("SELECT status FROM review_findings WHERE id=?", (fid_other_repo,)).fetchone()["status"],
+            "open",
+        )
+
+    def test_recurrence_metrics_before_after_and_cli(self):
+        completed_at = NOW - timedelta(days=10)
+        # Before window (<= completed_at): 3 boundary findings (including 2 marked encoded by the fix), 1 wontfix (excluded), 1 unrelated review PR
+        f_b1 = self._insert_finding("app", 201, category="boundary", created_at=completed_at - timedelta(days=8), status="encoded")
+        f_b2 = self._insert_finding("app", 202, category="boundary", created_at=completed_at - timedelta(days=5), status="encoded")
+        self._insert_finding("app", 203, category="boundary", created_at=completed_at - timedelta(days=2), status="open")
+        self._insert_finding("app", 204, category="boundary", created_at=completed_at - timedelta(days=3), status="wontfix")
+        self._insert_finding("app", 205, category="naming", created_at=completed_at - timedelta(days=4), status="open")
+        # Out of before window (>30d before completed_at)
+        self._insert_finding("app", 200, category="boundary", created_at=completed_at - timedelta(days=40), status="open")
+
+        # After window (> completed_at): 1 boundary finding + 2 naming findings (so 1/3 boundary PRs vs 3/5 before)
+        self._insert_finding("app", 210, category="boundary", created_at=completed_at + timedelta(days=3), status="open")
+        self._insert_finding("app", 211, category="naming", created_at=completed_at + timedelta(days=4), status="open")
+        self._insert_finding("app", 212, category="naming", created_at=completed_at + timedelta(days=5), status="open")
+
+        # Approved proposal 1: boundary (category explicitly set), completed ticket with its own PR (must be excluded from counts)
+        prop1 = gardener.create_proposal(
+            self.con,
+            "app",
+            title="[gardener][app] enforce boundary check",
+            body="body",
+            category="boundary",
+            path="src/mod.py",
+            symbol="fn",
+            pr_count=2,
+            finding_ids=[f_b1, f_b2],
+            now_dt=completed_at - timedelta(days=2),
+        )
+        with mock.patch.object(core, "gh_api", return_value={
+            "number": 500,
+            "html_url": "https://github.com/org/app/issues/500",
+            "labels": [{"name": "tp"}, {"name": "gardener"}],
+            "assignees": [],
+        }):
+            gardener.approve_proposal(self.con, prop1["id"], actor="owner", now_dt=completed_at - timedelta(days=2))
+        self.con.execute(
+            """INSERT INTO tickets(gid, key, name, url, completed, stage, done_at, skip)
+               VALUES('gh:org/app#500', 'APP-500', '[gardener][app] enforce boundary check',
+                      'https://github.com/org/app/issues/500', 1, 'done', ?, 0)""",
+            (completed_at.isoformat(timespec="seconds"),),
+        )
+        self._insert_finding(
+            "app", 501, category="boundary", created_at=completed_at - timedelta(hours=2), status="open", include_pr=False
+        )
+        self.con.execute(
+            """INSERT INTO prs(url, ticket_gid, repo, github, number, title, state, is_draft, created_at, updated_at, merged_at, prod_at)
+               VALUES('https://github.com/org/app/pull/501', 'gh:org/app#500', 'app', 'org/app', 501, 'fix', 'MERGED', 0, ?, ?, ?, ?)""",
+            (
+                completed_at.isoformat(timespec="seconds"),
+                completed_at.isoformat(timespec="seconds"),
+                completed_at.isoformat(timespec="seconds"),
+                completed_at.isoformat(timespec="seconds"),
+            ),
+        )
+
+        # Approved proposal 2: category inferred from finding_ids (type-safety), completed with 0 after findings -> no_recurrence
+        f_ts = self._insert_finding("api", 301, category="type-safety", created_at=completed_at - timedelta(days=6), status="encoded")
+        prop2 = gardener.create_proposal(
+            self.con,
+            "api",
+            title="[gardener][api] enforce typing",
+            body="body",
+            category="",
+            finding_ids=[f_ts],
+            now_dt=completed_at - timedelta(days=1),
+        )
+        with mock.patch.object(core, "gh_api", return_value={
+            "number": 600,
+            "html_url": "https://github.com/org/api/issues/600",
+            "labels": [{"name": "tp"}, {"name": "gardener"}],
+            "assignees": [],
+        }):
+            gardener.approve_proposal(self.con, prop2["id"], actor="owner", now_dt=completed_at - timedelta(days=1))
+        self.con.execute(
+            """INSERT INTO tickets(gid, key, name, url, completed, stage, done_at, skip)
+               VALUES('gh:org/api#600', 'API-600', '[gardener][api] enforce typing',
+                      'https://github.com/org/api/issues/600', 1, 'done', ?, 0)""",
+            (completed_at.isoformat(timespec="seconds"),),
+        )
+
+        # Approved proposal 3: still open (must NOT be included) + skipped ticket (must NOT be included)
+        prop3 = gardener.create_proposal(
+            self.con,
+            "api",
+            title="[gardener][api] still open",
+            body="body",
+            category="security",
+            now_dt=NOW,
+        )
+        with mock.patch.object(core, "gh_api", return_value={
+            "number": 601,
+            "html_url": "https://github.com/org/api/issues/601",
+            "labels": [{"name": "tp"}, {"name": "gardener"}],
+            "assignees": [],
+        }):
+            gardener.approve_proposal(self.con, prop3["id"], actor="owner", now_dt=NOW)
+        self.con.execute(
+            """INSERT INTO tickets(gid, key, name, url, completed, stage, skip)
+               VALUES('gh:org/api#601', 'API-601', '[gardener][api] still open',
+                      'https://github.com/org/api/issues/601', 0, 'in_progress', 0)"""
+        )
+        self.con.commit()
+
+        metrics = gardener.recurrence_metrics(self.con, window_days=30, now_dt=NOW)
+        self.assertEqual(metrics["window_days"], 30)
+        self.assertEqual(metrics["summary"]["completed_tickets"], 2)
+        self.assertEqual(metrics["summary"]["before_findings"], 4)
+        self.assertEqual(metrics["summary"]["after_findings"], 1)
+        self.assertEqual(metrics["summary"]["no_recurrence_count"], 1)
+        self.assertEqual(metrics["summary"]["improved_count"], 2)
+        self.assertEqual(metrics["summary"]["recurred_count"], 1)
+        self.assertEqual(metrics["summary"]["change_pct"], -75.0)
+
+        by_pid = {t["proposal_id"]: t for t in metrics["tickets"]}
+        t1 = by_pid[prop1["id"]]
+        self.assertEqual(t1["category"], "boundary")
+        self.assertEqual(t1["before_findings"], 3)
+        self.assertEqual(t1["after_findings"], 1)
+        self.assertEqual(t1["before_prs"], 3)
+        self.assertEqual(t1["after_prs"], 1)
+        self.assertEqual(t1["before_reviewed_prs"], 5)
+        self.assertEqual(t1["after_reviewed_prs"], 3)
+        self.assertEqual(t1["before_rate"], 0.6)
+        self.assertEqual(t1["after_rate"], 0.3333)
+        self.assertEqual(t1["status"], "improved")
+        self.assertEqual(t1["change_pct"], -66.7)
+
+        t2 = by_pid[prop2["id"]]
+        self.assertEqual(t2["category"], "type-safety")
+        self.assertEqual(t2["before_findings"], 1)
+        self.assertEqual(t2["after_findings"], 0)
+        self.assertEqual(t2["status"], "no_recurrence")
+
+        # CLI `gardener recurrence --repo app --json`
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.main(["gardener", "recurrence", "--repo", "app", "--window-days", "30", "--json"])
+        cli_metrics = json.loads(out.getvalue())
+        self.assertEqual(cli_metrics["summary"]["completed_tickets"], 1)
+        self.assertEqual(cli_metrics["tickets"][0]["ticket_key"], "APP-500")
 
 
 if __name__ == "__main__":

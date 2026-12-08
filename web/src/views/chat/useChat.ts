@@ -1,11 +1,24 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useStreamTopic } from "../../app/stream";
-import { deleteConversation, getConversations, getThread, markRead, renameConversation, sendMessage, stopConversation } from "./api";
+import {
+  chatStreamUrl,
+  deleteConversation,
+  getConversations,
+  getThread,
+  markRead,
+  renameConversation,
+  sendMessage,
+  stopConversation,
+} from "./api";
+import { applyDoneToThread, createChatTurnStream, createInitialLiveTurn, type ChatTurnStream } from "./chatStream";
 import { pollChat } from "./pollChat";
-import type { ChatThread, Draft, Upload } from "./types";
+import type { ChatLiveTurn, ChatThread, Draft, Upload } from "./types";
 
-const idleDelay = () => 10_000;
-const threadDelay = (thread: ChatThread | null) => thread?.busy ? 2_500 : idleDelay();
+const IDLE_DELAY_MS = 10_000;
+const BUSY_FALLBACK_DELAY_MS = 2_500;
+const LIVE_STREAM_SAFETY_NET_MS = 30_000;
+
+const idleDelay = () => IDLE_DELAY_MS;
 
 function useChatResource<T>(read: (signal: AbortSignal) => Promise<T>, nextDelay: (value: T | null) => number = idleDelay) {
   const [value, setValue] = useState<T | null>(null);
@@ -24,8 +37,9 @@ function useChatResource<T>(read: (signal: AbortSignal) => Promise<T>, nextDelay
     };
   }, [read, nextDelay]);
   const reload = useCallback(() => poll.current?.reload(), []);
+  const reschedule = useCallback((immediate = false) => poll.current?.reschedule(immediate), []);
   useStreamTopic("chat", reload);
-  return { value, error, reload };
+  return { value, setValue, error, reload, reschedule };
 }
 
 export function useChatConversations(projectId: string) {
@@ -55,12 +69,135 @@ function useReadReceipt(id: string, thread: ChatThread | null, onChanged: () => 
 }
 
 export function useChatThread(id: string, onChanged: () => void) {
+  const sseLiveRef = useRef(false);
   const read = useCallback((signal: AbortSignal) => getThread(id, signal), [id]);
-  const { value: thread, error: loadError, reload } = useChatResource(read, threadDelay);
+  const threadDelay = useCallback(
+    (t: ChatThread | null) => (t?.busy ? (sseLiveRef.current ? LIVE_STREAM_SAFETY_NET_MS : BUSY_FALLBACK_DELAY_MS) : IDLE_DELAY_MS),
+    [],
+  );
+  const { value: thread, setValue: setThread, error: loadError, reload, reschedule } = useChatResource(read, threadDelay);
   const [error, setError] = useState("");
   const [sending, setSending] = useState<Draft | null>(null);
+  const [liveTurn, setLiveTurn] = useState<ChatLiveTurn | null>(null);
+
   const busy = !!thread?.busy;
-  const compacting = busy && thread?.messages.at(-1)?.role === "compaction";
+  const runningMsg = busy ? (thread?.messages.find((m) => m.text === null) ?? thread?.messages.at(-1) ?? null) : null;
+  const activeTurnId = busy ? (thread?.busy?.turn ?? (runningMsg?.text === null ? runningMsg.id : null)) : null;
+  const activeRole = runningMsg?.role === "assistant" || runningMsg?.role === "compaction" ? runningMsg.role : null;
+  const compacting = busy && activeRole === "compaction";
+
+  const threadRef = useRef(thread);
+  threadRef.current = thread;
+  const activeRoleRef = useRef(activeRole);
+  activeRoleRef.current = activeRole;
+
+  const streamRef = useRef<ChatTurnStream | null>(null);
+  const pendingLiveRef = useRef<ChatLiveTurn | null>(null);
+  const pendingRafRef = useRef<number | null>(null);
+
+  const cancelPendingRaf = useCallback(() => {
+    if (pendingRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(pendingRafRef.current);
+      pendingRafRef.current = null;
+    }
+    pendingLiveRef.current = null;
+  }, []);
+
+  const commitLiveTurn = useCallback((next: ChatLiveTurn, coalesce: boolean) => {
+    if (!coalesce || typeof requestAnimationFrame !== "function") {
+      cancelPendingRaf();
+      setLiveTurn(next);
+      return;
+    }
+    pendingLiveRef.current = next;
+    if (pendingRafRef.current === null) {
+      pendingRafRef.current = requestAnimationFrame(() => {
+        pendingRafRef.current = null;
+        const pending = pendingLiveRef.current;
+        pendingLiveRef.current = null;
+        if (pending) setLiveTurn(pending);
+      });
+    }
+  }, [cancelPendingRaf]);
+
+  useEffect(() => {
+    if (!busy) {
+      cancelPendingRaf();
+      streamRef.current?.close();
+      streamRef.current = null;
+      sseLiveRef.current = false;
+      setLiveTurn(null);
+      reschedule(false);
+      return;
+    }
+
+    const initial = createInitialLiveTurn(threadRef.current?.busy, activeRoleRef.current);
+    setLiveTurn(initial);
+
+    const stream = createChatTurnStream({
+      url: chatStreamUrl(id, activeTurnId),
+      initial,
+      onState: (next, { event, wasLive }) => {
+        commitLiveTurn(next, event === "delta" || event === "log");
+        sseLiveRef.current = next.connection === "live";
+        if (!wasLive && next.connection === "live") {
+          reschedule(false);
+        } else if (wasLive && next.connection !== "live") {
+          reschedule(true);
+        } else if (event === "error" && !wasLive) {
+          reschedule(false);
+        }
+      },
+      onDone: (done) => {
+        cancelPendingRaf();
+        sseLiveRef.current = false;
+        streamRef.current = null;
+        setLiveTurn(null);
+        setThread((cur) => applyDoneToThread(cur, done));
+        void reload();
+      },
+    });
+    streamRef.current = stream;
+
+    const onVisible = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        stream.reconnectNow();
+      }
+    };
+    const onOnline = () => stream.reconnectNow();
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisible);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", onOnline);
+    }
+
+    return () => {
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisible);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", onOnline);
+      }
+      cancelPendingRaf();
+      stream.close();
+      if (streamRef.current === stream) {
+        streamRef.current = null;
+      }
+      sseLiveRef.current = false;
+    };
+  }, [activeTurnId, busy, cancelPendingRaf, commitLiveTurn, id, reload, reschedule, setThread]);
+
+  useEffect(() => {
+    if (!thread?.busy) return;
+    streamRef.current?.syncBusy(thread.busy, activeRole);
+  }, [activeRole, thread?.busy]);
+
+  const reconnectStream = useCallback(() => {
+    streamRef.current?.reconnectNow();
+  }, []);
+
   const wasBusy = useRef(busy);
   useEffect(() => {
     if (wasBusy.current && !busy) onChanged();
@@ -92,7 +229,7 @@ export function useChatThread(id: string, onChanged: () => void) {
   }
 
   return {
-    thread, busy, compacting, loadError, error, sending, send,
+    thread, busy, compacting, liveTurn, reconnectStream, loadError, error, sending, send,
     rename: (title: string) => act(() => renameConversation(id, title)),
     stop: () => act(() => stopConversation(id)),
     remove: () => act(() => deleteConversation(id)),

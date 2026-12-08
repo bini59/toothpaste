@@ -198,7 +198,13 @@ def review_save(pr_url: str, sha: str, verdict: str, file: str, summary: str, po
         event(con, "manual_rework", f"{p['key']} PR #{p['number']}: 수정 요청", p["ticket_gid"])
     t = con.execute("SELECT * FROM tickets WHERE gid=?", (p["ticket_gid"],)).fetchone()
     if not (M.is_ms(t["gid"]) or M.in_milestone(t)):  # milestone work merges / waits on its own (TP-105)
-        N.add(con, "review", f"{p['key']} PR #{p['number']} AI 리뷰: {VERDICT_KO[verdict]}", summary, pr_url, t["gid"])
+        review_kind, review_priority = {
+            "approve": ("review_approved", "action"),
+            "changes": ("review_changes", "info"),
+            "blocked": ("review_changes", "urgent"),
+        }[verdict]
+        N.add(con, review_kind, f"{p['key']} PR #{p['number']} AI 리뷰: {VERDICT_KO[verdict]}",
+              summary, pr_url, t["gid"], priority=review_priority)
     restage(con)
     con.commit()
     wake_target = {"approve": "release", "changes": "dispatch", "blocked": "review"}[verdict]
