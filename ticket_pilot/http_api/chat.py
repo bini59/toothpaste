@@ -206,8 +206,40 @@ def get_compactions(req):
     return req._send(200, {"rows": CH.compaction_report(None if period == "all" else int(period))})
 
 
+def _split_query_values(values: list[str]) -> list[str]:
+    out = []
+    for raw in values:
+        for part in raw.split(","):
+            part = part.strip()
+            if part:
+                out.append(part)
+    return out
+
+
 def get_inbox(req):
-    return req._send(200, {"items": CH.inbox(), "notifications": N.unread()})
+    q = req.query()
+    raw_priorities = _split_query_values(q.get("priority") or [])
+    raw_kinds = _split_query_values(q.get("kind") or [])
+    priorities = None
+    if raw_priorities:
+        try:
+            priorities = N.check_priorities(raw_priorities)
+        except SystemExit as e:
+            return req._send(400, {"error": str(e)})
+    kinds = frozenset(raw_kinds) if raw_kinds else None
+    all_alerts = N.unread()
+    summary = N.summarize(all_alerts)
+    alerts = [
+        a for a in all_alerts
+        if (priorities is None or a["priority"] in priorities)
+        and (kinds is None or a["kind"] in kinds)
+    ]
+    return req._send(200, {
+        "items": CH.inbox(),
+        "notifications": alerts,
+        "notifications_summary": summary,
+        "notifications_push_min_priority": N.push_min_priority(),
+    })
 
 
 def get_file(req):
@@ -258,18 +290,36 @@ def post_read(req, body):
 
 
 def post_read_all(req, body):
+    if not isinstance(body, dict):
+        return req._send(400, {"error": "잘못된 요청이에요"})
     upto = body.get("notifications_upto")  # 수신함 alerts listed with them (TP-105)
+    pri = body.get("notifications_priority") if body.get("notifications_priority") is not None else body.get("priority")
     if upto is not None:
         N.check_id(upto)  # before the chat marks commit
-    CH.read_all(body.get("items"))
+    if pri is not None:
+        N.check_priorities(pri)
+    items = body.get("items")
+    if items is not None or (upto is None and pri is None):
+        CH.read_all(items)
     if upto is not None:
-        N.read_all(upto)
+        N.read_all(upto, priority=pri)
+    elif pri is not None:
+        N.read_all(priority=pri)
     return req._send(200, {"ok": True})
 
 
 def post_notifications_read(req, body):
     N.read(body.get("id"))
     return req._send(200, {"ok": True})
+
+
+def post_notifications_read_all(req, body):
+    if not isinstance(body, dict):
+        return req._send(400, {"error": "잘못된 요청이에요"})
+    upto = body.get("upto") if body.get("upto") is not None else body.get("notifications_upto")
+    pri = body.get("priority") if body.get("priority") is not None else body.get("priorities")
+    marked = N.read_all(upto, priority=pri)
+    return req._send(200, {"ok": True, "marked": marked})
 
 
 def post_delete(req, body):

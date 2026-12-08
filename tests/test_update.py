@@ -319,19 +319,19 @@ class UpdateTest(unittest.TestCase):
         with mock.patch.object(U, "meta_get", lambda con, k: meta.get(k)), \
                 mock.patch.object(U, "meta_set", lambda con, k, v: meta.__setitem__(k, v)), \
                 mock.patch.object(U, "settings", lambda: conf), \
-                mock.patch("ticket_pilot.notifications.add", lambda *a: alerts.append(a[2])):
+                mock.patch("ticket_pilot.notifications.add", lambda *a: alerts.append((a[1], a[2]))):
             self.assertIsNone(U.auto_update(None, chk, lambda: starts.append(1), root=self.co))  # off
             conf["update"]["auto"] = True
             self.assertIsNone(U.auto_update(None, {"latest": "v0.4.0"}, lambda: starts.append(1), root=self.co))  # in HEAD
             self.assertEqual(U.auto_update(None, chk, blocked, root=self.co), "blocked")
             self.assertEqual(U.auto_update(None, chk, blocked, root=self.co), "blocked")
-            self.assertEqual(alerts, ["자동 업데이트 건너뜀: v0.4.1"])  # once per tag
+            self.assertEqual(alerts, [("update_skipped", "자동 업데이트 건너뜀: v0.4.1")])  # once per tag
             self.assertEqual(U.auto_update(None, chk, lambda: starts.append(1), root=self.co), "started")
             self.assertIsNone(U.auto_update(None, chk, lambda: starts.append(1), root=self.co))  # not again (failed run)
             with mock.patch.object(U, "now", return_value="2099-01-01T00:00:00+00:00"):
                 U.auto_update(None, chk, lambda: starts.append(1), root=self.co)
                 U.auto_update(None, chk, lambda: starts.append(1), root=self.co)
-            self.assertEqual(alerts[1:], ["자동 업데이트 실패: v0.4.1"])  # once, still not retried
+            self.assertEqual(alerts[1:], [("update_failed", "자동 업데이트 실패: v0.4.1")])  # once, still not retried
         self.assertEqual(starts, [1])
 
     def test_check_now_endpoint(self):

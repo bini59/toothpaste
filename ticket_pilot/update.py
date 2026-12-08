@@ -165,14 +165,14 @@ def auto_update(con, chk: dict, start, root=ROOT) -> str | None:
     last = meta_get(con, "update_auto") or {}
     if last.get("tag") == tag and last.get("state") == "started":
         if not last.get("warned") and (datetime.fromisoformat(now()) - datetime.fromisoformat(last["at"])).total_seconds() > AUTO_STUCK_S:
-            N.add(con, "deploy", f"자동 업데이트 실패: {tag}", f"{AUTO_STUCK_S // 60}분이 지나도 반영되지 않았어요. update.log를 확인하세요", "#update")
+            N.add(con, "update_failed", f"자동 업데이트 실패: {tag}", f"{AUTO_STUCK_S // 60}분이 지나도 반영되지 않았어요. update.log를 확인하세요", "#update")
             meta_set(con, "update_auto", {**last, "warned": True})
         return None
     try:
         start()
     except SystemExit as e:
         if last.get("tag") != tag:
-            N.add(con, "deploy", f"자동 업데이트 건너뜀: {tag}", str(e), "#update")
+            N.add(con, "update_skipped", f"자동 업데이트 건너뜀: {tag}", str(e), "#update")
         meta_set(con, "update_auto", {"tag": tag, "state": "blocked", "at": now()})
         return "blocked"
     meta_set(con, "update_auto", {"tag": tag, "state": "started", "at": now()})

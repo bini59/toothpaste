@@ -1,8 +1,57 @@
-"""Shared event log and metadata operations on an open connection."""
+"""Shared event log, notification priority helpers, and metadata operations on an open connection."""
 
 import json
 import threading
 from datetime import datetime, timezone
+
+NOTIFICATION_PRIORITIES = ("urgent", "action", "info")
+NOTIFICATION_PRIORITY_SET = frozenset(NOTIFICATION_PRIORITIES)
+NOTIFICATION_PRIORITY_RANK = {"info": 0, "action": 1, "urgent": 2}
+NOTIFICATION_KIND_PRIORITY = {
+    "blocked": "urgent",
+    "deploy_failed": "urgent",
+    "update_failed": "urgent",
+    "routine_failed": "urgent",
+    "ms_ready": "action",
+    "review_approved": "action",
+    "gardener_proposal": "action",
+    "deploy_done": "info",
+    "review_changes": "info",
+    "gardener_ticket": "info",
+    "routine_done": "info",
+    "update_skipped": "info",
+}
+
+
+def infer_notification_priority(kind: str | None, title: str | None = None) -> str:
+    """Resolve priority from a granular kind or legacy (kind, title) pair."""
+    k = (kind or "").strip()
+    t = title or ""
+    tl = t.lower()
+    if k in ("review", "review_changes") and ("막힘" in t or "blocked" in tl):
+        return "urgent"
+    if k in NOTIFICATION_KIND_PRIORITY:
+        return NOTIFICATION_KIND_PRIORITY[k]
+    if k == "deploy":
+        return "urgent" if ("실패" in t or "failed" in tl or "error" in tl) else "info"
+    if k == "routine":
+        return "urgent" if ("실패" in t or "시간 초과" in t or "failed" in tl or "timeout" in tl) else "info"
+    if k == "review":
+        if "승인" in t or "approve" in tl:
+            return "action"
+        return "info"
+    if k == "gardener":
+        if "제안" in t or "승인 대기" in t or "proposal" in tl:
+            return "action"
+        return "info"
+    return "info"
+
+
+def resolve_notification_priority(kind: str | None, title: str | None = None, priority: str | None = None) -> str:
+    """Return an explicit valid priority or fall back to kind/title inference."""
+    if priority in NOTIFICATION_PRIORITY_SET:
+        return priority
+    return infer_notification_priority(kind, title)
 
 
 def now() -> str:

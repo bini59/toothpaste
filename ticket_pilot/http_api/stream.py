@@ -50,6 +50,7 @@ _TOPIC_QUERIES: dict[str, tuple[str, ...]] = {
         "SELECT name, updated_at FROM config_repos ORDER BY name",
         "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN read_at IS NULL THEN 1 ELSE 0 END), "
         "COALESCE(MAX(read_at), '') FROM notifications",
+        "SELECT v FROM config_global WHERE ns = 'settings' AND k = 'notifications'",
         "SELECT id, project_id, repo, title, updated_at, read_id FROM chat_conversations ORDER BY id",
         "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN text IS NULL THEN 1 ELSE 0 END), "
         "COALESCE(MAX(finished_at), '') FROM chat_messages",
@@ -72,6 +73,7 @@ _TOPIC_QUERIES: dict[str, tuple[str, ...]] = {
         "COALESCE(MAX(finished_at), '') FROM chat_messages",
         "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN read_at IS NULL THEN 1 ELSE 0 END), "
         "COALESCE(MAX(read_at), '') FROM notifications",
+        "SELECT v FROM config_global WHERE ns = 'settings' AND k = 'notifications'",
     ),
     "automations": (
         "SELECT id, name, description, enabled, schedule_kind, schedule_spec, timezone, prompt, "

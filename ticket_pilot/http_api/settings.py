@@ -75,7 +75,13 @@ def get_guide(req):
 
 
 def get_projects(req):
-    return req._send(200, {"projects": chat.projects(), "notifications_unread": notifications.unread_count()})
+    summary = notifications.unread_summary()
+    return req._send(200, {
+        "projects": chat.projects(),
+        "notifications_unread": summary["total"],
+        "notifications_summary": summary,
+        "notifications_push_min_priority": notifications.push_min_priority(),
+    })
 
 
 def get_github_repos(req):

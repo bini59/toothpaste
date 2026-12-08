@@ -166,10 +166,10 @@ CREATE TABLE IF NOT EXISTS metric_review_token_split (
   output_tokens INTEGER NOT NULL,
   PRIMARY KEY (log, ticket_gid)
 );
--- TP-105 수신함 alerts the owner has to look at (events is the log): kind review | ms_ready; read_at NULL = unread
+-- TP-105 수신함 alerts the owner has to look at (events is the log): priority urgent | action | info; read_at NULL = unread
 CREATE TABLE IF NOT EXISTS notifications (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts TEXT, kind TEXT, ticket_gid TEXT, title TEXT, body TEXT, href TEXT, read_at TEXT
+  ts TEXT, kind TEXT, priority TEXT, ticket_gid TEXT, title TEXT, body TEXT, href TEXT, read_at TEXT
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 -- TP-152 로컬망 공유 logins (lan.py): id_hash = sha256 of the cookie (the cookie itself is never stored), org = the

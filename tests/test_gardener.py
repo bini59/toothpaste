@@ -350,9 +350,9 @@ class GardenerTest(unittest.TestCase):
         )
         self.assertEqual(created["result"], "created")
         self.assertTrue(created["notified"])
-        rows = self.con.execute("SELECT kind, title, body, href FROM notifications").fetchall()
+        rows = self.con.execute("SELECT kind, priority, title, body, href FROM notifications").fetchall()
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["kind"], "gardener")
+        self.assertEqual((rows[0]["kind"], rows[0]["priority"]), ("gardener_ticket", "info"))
         self.assertIn("APP-101", rows[0]["title"])
         self.assertEqual(rows[0]["href"], "https://github.com/org/app/issues/101")
 
@@ -605,8 +605,8 @@ class GardenerTest(unittest.TestCase):
         # Proposal gets back-linked to run_id
         self.assertEqual(gardener.get_proposal(self.con, prop["id"])["run_id"], r2["run_id"])
         # Notification points to #gardener
-        notif = self.con.execute("SELECT kind, title, href FROM notifications ORDER BY id DESC LIMIT 1").fetchone()
-        self.assertEqual(notif["kind"], "gardener")
+        notif = self.con.execute("SELECT kind, priority, title, href FROM notifications ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual((notif["kind"], notif["priority"]), ("gardener_proposal", "action"))
         self.assertEqual(notif["href"], "#gardener")
         self.assertIn("승인 대기 제안 1건", notif["title"])
 

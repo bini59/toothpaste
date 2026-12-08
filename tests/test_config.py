@@ -85,7 +85,8 @@ def old_repo_rules(st):
 
 # settings added after the pre-TP-49 files (local runner, milestones): an imported file without them reads the code defaults
 RUNNER_KEYS = ("asana_enabled", "worktree_root", "clone_root", "branch_prefix", "agent_max_min", "milestone_tag", "agent_asana_write",
-               "owner_name", "lan_share", "theme", "agents", "agent_instructions", "update", "skills", "garden")
+               "owner_name", "lan_share", "theme", "agents", "agent_instructions", "update", "skills", "garden",
+               "notifications")
 
 
 def tp91(pm):
@@ -231,6 +232,9 @@ class ConfigTest(unittest.TestCase):
                ("global.skills", ["pstack"], "객체"), ("global.skills.bundled", "pstack", "목록"),
                ("global.skills.bundled", ["pstack", "pstack"], "두 번"),
                ("global.skills.bundled", ["unknown-pack"], "알 수 없는 번들 팩"),
+               ("global.notifications", "urgent", "객체"),
+               ("global.notifications", {"push_min_priority": "urgent", "extra": 1}, "push_min_priority만"),
+               ("global.notifications.push_min_priority", "critical", "urgent, action, info"),
                ("repo.shop.deploy.prod.release", False, "true만"),
                ("repo.shop.deploy.staging", None, None)]  # shop has no staging: removing nothing is no change
         for path, val, why in bad:
@@ -518,6 +522,13 @@ class ConfigTest(unittest.TestCase):
         api = G.api_state()
         self.assertEqual(Path(api["backups"]["dir"]).resolve(), (self.tmp / "backups").resolve())
         self.assertEqual(api["backups"]["count"], 1)
+        self.assertEqual(api["notification_priorities"], ["urgent", "action", "info"])
+
+        # global.notifications.push_min_priority defaults to "action" and accepts urgent | action | info
+        self.assertEqual(G.get("global.notifications"), {"push_min_priority": "action"})
+        for level in ("urgent", "info", "action"):
+            G.set_path("global.notifications.push_min_priority", level)
+            self.assertEqual(G.get("global.notifications.push_min_priority"), level)
 
 
 if __name__ == "__main__":

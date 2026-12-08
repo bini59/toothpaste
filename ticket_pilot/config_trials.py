@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from . import core
-from .config_schema import AGENTS, AGENT_EFFORTS, MERGES, MODES, READ_ONLY, VERSIONS, ConfigError
+from .config_schema import AGENTS, AGENT_EFFORTS, MERGES, MODES, NOTIFICATION_PRIORITIES, READ_ONLY, VERSIONS, ConfigError
 from .config_store import _db, backup_dir, current, view
 from .core import ROOT, event, now
 
@@ -150,6 +150,7 @@ def _api_state(con, *, backup_dir_fn=None) -> dict:
     bdir = (backup_dir if backup_dir_fn is None else backup_dir_fn)()
     return {"config": v, "read_only": list(READ_ONLY), "modes": list(MODES),
             "merges": list(MERGES), "versions": list(VERSIONS), "agents": list(AGENTS),
+            "notification_priorities": list(NOTIFICATION_PRIORITIES),
             "agent_efforts": {k: list(v) for k, v in AGENT_EFFORTS.items()},
             "check_runs": check_runs(con), "projects": known,
             "imported_at": core.meta_get(con, "config_imported"),

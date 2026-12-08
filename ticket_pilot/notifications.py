@@ -1,10 +1,19 @@
-"""수신함 alerts (TP-105): pipeline things the owner has to look at, next to the unread chat replies (chat.inbox).
-  review    tp review save of an ordinary ticket (milestone subtasks and milestone PRs left out)
-  ms_ready  every subtask of a milestone is in: the owner has to press 마일스톤 작업 완료 (milestone.notify_ready)
-  deploy    a release row finished done/failed (release._finish: train + 배포 page), or a PR merged elsewhere is live (track)
-  blocked   an agent stopped with BLOCKED (ws-set, rework cap, exit without ready): the owner has to answer (TP-138)
-  routine   a user-defined automation (routine) run finished (completed/failed/timeout) according to notify_mode
-  gardener  codebase gardener created one or more structural-enforcement tickets (no-op runs send no alert)"""
+"""수신함 alerts (TP-105, TOOTHPASTE-285): pipeline things the owner has to look at, next to unread chat replies.
+  urgent:
+    blocked          an agent stopped with BLOCKED (ws-set, rework cap, exit without ready): owner must answer
+    deploy_failed    a release row finished failed
+    update_failed    auto update did not complete within AUTO_STUCK_S
+    routine_failed   a routine run finished failed/timeout
+  action:
+    ms_ready         every subtask of a milestone is in: owner presses 마일스톤 작업 완료
+    review_approved  tp review save approved an ordinary ticket PR
+    gardener_proposal codebase gardener registered approval-pending proposals
+  info:
+    deploy_done      a release row finished done, or a PR merged elsewhere is live (track)
+    review_changes   tp review save requested changes (or blocked) on an ordinary ticket PR
+    gardener_ticket  codebase gardener created structural-enforcement tickets
+    routine_done     a routine run finished completed according to notify_mode
+    update_skipped   auto update skipped because the checkout could not update"""
 from __future__ import annotations
 
 import json
@@ -12,13 +21,44 @@ from urllib.parse import quote
 
 from . import chat as CH
 from . import milestone as M
-from .core import db, event, now
-from .storage.records import preserve_pending_reply
+from .core import db, event, now, settings
+from .storage.records import (
+    NOTIFICATION_KIND_PRIORITY,
+    NOTIFICATION_PRIORITIES,
+    NOTIFICATION_PRIORITY_RANK,
+    NOTIFICATION_PRIORITY_SET,
+    infer_notification_priority,
+    preserve_pending_reply,
+    resolve_notification_priority,
+)
+
+PRIORITIES = NOTIFICATION_PRIORITIES
+PRIORITY_SET = NOTIFICATION_PRIORITY_SET
+PRIORITY_RANK = NOTIFICATION_PRIORITY_RANK
+KIND_PRIORITY = NOTIFICATION_KIND_PRIORITY
+REVIEW_KINDS = frozenset({"review", "review_approved", "review_changes"})
+infer_priority = infer_notification_priority
+resolve_priority = resolve_notification_priority
 
 
-def add(con, kind: str, title: str, body: str, href: str, ticket_gid: str | None = None, *, ts=None) -> int:
-    return con.execute("INSERT INTO notifications(ts,kind,ticket_gid,title,body,href) VALUES(?,?,?,?,?,?)",
-                       (ts or now(), kind, ticket_gid, title, body, href)).lastrowid
+def add(
+    con,
+    kind: str,
+    title: str,
+    body: str,
+    href: str,
+    ticket_gid: str | None = None,
+    *,
+    ts=None,
+    priority: str | None = None,
+) -> int:
+    if priority is not None and priority not in PRIORITY_SET:
+        raise ValueError(f"invalid notification priority: {priority!r}")
+    resolved = resolve_priority(kind, title, priority)
+    return con.execute(
+        "INSERT INTO notifications(ts,kind,priority,ticket_gid,title,body,href) VALUES(?,?,?,?,?,?,?)",
+        (ts or now(), kind, resolved, ticket_gid, title, body, href),
+    ).lastrowid
 
 
 def gardener(
@@ -36,11 +76,11 @@ def gardener(
     if keys:
         shown = ", ".join(keys[:3]) + (f" 외 {len(keys) - 3}건" if len(keys) > 3 else "")
         title = f"[정원사] {repo}: 티켓 {len(keys)}건 발행 ({shown})"
-        return add(con, "gardener", title, (note or "").strip(), href or "#gardener", ts=ts)
+        return add(con, "gardener_ticket", title, (note or "").strip(), href or "#gardener", ts=ts, priority="info")
     pids = [int(pid) for pid in (proposal_ids or []) if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0]
     if pids:
         title = f"[정원사] {repo}: 승인 대기 제안 {len(pids)}건 등록"
-        return add(con, "gardener", title, (note or "").strip(), href or "#gardener", ts=ts)
+        return add(con, "gardener_proposal", title, (note or "").strip(), href or "#gardener", ts=ts, priority="action")
     return None
 
 
@@ -59,10 +99,11 @@ def deploy(con, rel, status: str, reason: str | None) -> None:
     where = "프리뷰" if rel["mode"] == "preview" else "프로덕션"
     if status == "done":
         keys = [p.get("key") for p in json.loads(rel["prs_json"] or "[]") if p.get("key")]
-        what = ", ".join(keys[:5]) + (f" 외 {len(keys) - 5}개" if len(keys) > 5 else "") if keys else "티켓 없음"
-        add(con, "deploy", f"{rel['repo']} {where} 배포 완료: {what}", reason or "", "#release")
+        what = ", ".join(keys[:5]) + (f" 외 {len(keys) - 5}개" if len(keys) - 5 > 0 else "") if keys else "티켓 없음"
+        add(con, "deploy_done", f"{rel['repo']} {where} 배포 완료: {what}", reason or "", "#release", priority="info")
     else:
-        add(con, "deploy", f"{rel['repo']} {where} 배포 실패: {(reason or '')[:80]}", reason or "", "#release")
+        add(con, "deploy_failed", f"{rel['repo']} {where} 배포 실패: {(reason or '')[:80]}", reason or "", "#release",
+            priority="urgent")
 
 
 def routine_href(routine_id: str, run_id: int | None) -> str:
@@ -118,13 +159,16 @@ def routine(con, routine, run, *, has_no_alert: bool | None = None, ts=None) -> 
     name = (r.get("name") or r.get("id") or "").strip()
     if status == "completed":
         title = f"[자동화] {name} 완료"
+        kind, priority = "routine_done", "info"
     elif status == "timeout":
         title = f"[자동화 시간 초과] {name}"
+        kind, priority = "routine_failed", "urgent"
     else:
         title = f"[자동화 실패] {name}"
+        kind, priority = "routine_failed", "urgent"
     body = _routine_body(u)
     href = routine_href(r["id"], run_id)
-    return add(con, "routine", title, body, href, ts=ts)
+    return add(con, kind, title, body, href, ts=ts, priority=priority)
 
 
 def blocked_text(comment: str) -> str:
@@ -150,7 +194,7 @@ def blocked(con, ticket_gid: str, question: str, repo: str | None, *, ts=None, h
         href = review_href(con, t, repo, CH._layout()) or "#board"
     except Exception:  # noqa: BLE001  (a bad project setting must not keep the BLOCKED status from being saved)
         href = "#board"
-    ident = add(con, "blocked", f"{t['key']} 답변 필요: {head}", q, href, ticket_gid, ts=ts)
+    ident = add(con, "blocked", f"{t['key']} 답변 필요: {head}", q, href, ticket_gid, ts=ts, priority="urgent")
     if history_id:
         con.execute("UPDATE notifications SET history_id=? WHERE id=?", (history_id, ident))
     return ident
@@ -186,6 +230,44 @@ def read_blocked(con, ticket_gid: str) -> None:
                 (now(), ticket_gid))
 
 
+def push_min_priority() -> str:
+    val = (settings().get("notifications") or {}).get("push_min_priority")
+    return val if val in PRIORITY_SET else "action"
+
+
+def meets_priority(priority: str, min_priority: str | None = None) -> bool:
+    target = min_priority if min_priority in PRIORITY_SET else push_min_priority()
+    return PRIORITY_RANK.get(priority, 0) >= PRIORITY_RANK[target]
+
+
+def summarize(rows) -> dict[str, int]:
+    counts = {"total": 0, "urgent": 0, "action": 0, "info": 0, "actionable": 0}
+    for row in rows:
+        p = resolve_priority(row["kind"], row["title"], row["priority"] if "priority" in row.keys() else None)
+        counts["total"] += 1
+        counts[p] += 1
+    counts["actionable"] = counts["urgent"] + counts["action"]
+    return counts
+
+
+def unread_summary(con=None) -> dict[str, int]:
+    c = con or db()
+    rows = c.execute("SELECT kind, title, priority FROM notifications WHERE read_at IS NULL").fetchall()
+    return summarize(rows)
+
+
+def check_priorities(value) -> frozenset[str]:
+    if isinstance(value, str):
+        items = [value]
+    elif isinstance(value, (list, tuple)) and value and all(isinstance(v, str) for v in value):
+        items = list(value)
+    else:
+        raise SystemExit("잘못된 알림 중요도예요")
+    if any(v not in PRIORITY_SET for v in items):
+        raise SystemExit("잘못된 알림 중요도예요")
+    return frozenset(items)
+
+
 def unread_count() -> int:
     return db().execute("SELECT COUNT(*) FROM notifications WHERE read_at IS NULL").fetchone()[0]
 
@@ -217,14 +299,16 @@ def unread() -> list[dict]:
     con = db()
     out, layout = [], None
     for r in con.execute(
-            """SELECT n.id, n.ts, n.kind, n.ticket_gid, n.title, n.body, n.href, t.key AS ticket_key, t.url AS ticket_url
+            """SELECT n.id, n.ts, n.kind, n.priority, n.ticket_gid, n.title, n.body, n.href,
+                      t.key AS ticket_key, t.url AS ticket_url
                FROM notifications n LEFT JOIN tickets t ON t.gid=n.ticket_gid WHERE n.read_at IS NULL ORDER BY n.id DESC"""):
         a = dict(r)
-        if a["kind"] in ("review", "blocked"):
+        a["priority"] = resolve_priority(a["kind"], a["title"], a.get("priority"))
+        if a["kind"] in REVIEW_KINDS or a["kind"] == "blocked":
             t = con.execute("SELECT * FROM tickets WHERE gid=?", (a["ticket_gid"],)).fetchone()
             if t:
                 layout = CH._layout() if layout is None else layout
-            if a["kind"] == "review":
+            if a["kind"] in REVIEW_KINDS:
                 a["pr_url"] = a["href"]
                 if t:
                     pr = con.execute("SELECT repo FROM prs WHERE url=?", (a["href"],)).fetchone()
@@ -249,8 +333,37 @@ def read(ident) -> None:
     con.commit()
 
 
-def read_all(upto) -> None:
-    """수신함 모두 읽음: only the alerts it listed (ids up to the newest shown), not one that came in after."""
+def read_all(upto=None, *, priority: str | list[str] | tuple[str, ...] | None = None) -> int:
+    """수신함 모두 읽음: marks unread alerts (optionally up to `upto` and/or matching `priority`) as read."""
+    max_id = check_id(upto) if upto is not None else None
+    target = check_priorities(priority) if priority is not None else None
     con = db()
-    con.execute("UPDATE notifications SET read_at=? WHERE id<=? AND read_at IS NULL", (now(), check_id(upto)))
+    ts = now()
+    if target is None:
+        if max_id is not None:
+            cur = con.execute("UPDATE notifications SET read_at=? WHERE id<=? AND read_at IS NULL", (ts, max_id))
+        else:
+            cur = con.execute("UPDATE notifications SET read_at=? WHERE read_at IS NULL", (ts,))
+        con.commit()
+        return cur.rowcount
+
+    sql = "SELECT id, kind, title, priority FROM notifications WHERE read_at IS NULL"
+    params: tuple = ()
+    if max_id is not None:
+        sql += " AND id<=?"
+        params = (max_id,)
+    rows = con.execute(sql, params).fetchall()
+    ids = [r["id"] for r in rows if resolve_priority(r["kind"], r["title"], r["priority"]) in target]
+    if not ids:
+        return 0
+    marked = 0
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        marks = ",".join("?" for _ in chunk)
+        cur = con.execute(
+            f"UPDATE notifications SET read_at=? WHERE read_at IS NULL AND id IN ({marks})",
+            (ts, *chunk),
+        )
+        marked += cur.rowcount
     con.commit()
+    return marked

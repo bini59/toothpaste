@@ -477,7 +477,7 @@ def notify_ready(con) -> int:
         elif p["waiting"] and pg not in notified and ready(con, pg):
             N.add(con, "ms_ready", f"{p['name'] or pg}: 마일스톤 작업 완료 처리 필요",
                   f"하위작업 {len(subtasks(con, pg))}개가 모두 끝났어요. 마일스톤 페이지에서 마일스톤 작업 완료를 눌러 주세요.",
-                  N.milestone_href(pg), p["gid"])
+                  N.milestone_href(pg), p["gid"], priority="action")
             notified.add(pg)
             n += 1
     meta_set(con, "ms_notified", sorted(notified))
