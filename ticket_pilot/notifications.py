@@ -21,14 +21,27 @@ def add(con, kind: str, title: str, body: str, href: str, ticket_gid: str | None
                        (ts or now(), kind, ticket_gid, title, body, href)).lastrowid
 
 
-def gardener(con, repo: str, tickets: list[str], note: str = "", *, href: str = "#gardener", ts=None) -> int | None:
-    """Create an inbox notification only when gardener created at least one ticket (no-op sends nothing)."""
+def gardener(
+    con,
+    repo: str,
+    tickets: list[str] | None = None,
+    note: str = "",
+    *,
+    proposal_ids: list[int] | None = None,
+    href: str = "#gardener",
+    ts=None,
+) -> int | None:
+    """Create an inbox notification when gardener created tickets or registered proposals (no-op sends nothing)."""
     keys = [t.strip() for t in (tickets or []) if isinstance(t, str) and t.strip()]
-    if not keys:
-        return None
-    shown = ", ".join(keys[:3]) + (f" 외 {len(keys) - 3}건" if len(keys) > 3 else "")
-    title = f"[정원사] {repo}: 티켓 {len(keys)}건 발행 ({shown})"
-    return add(con, "gardener", title, (note or "").strip(), href or "#gardener", ts=ts)
+    if keys:
+        shown = ", ".join(keys[:3]) + (f" 외 {len(keys) - 3}건" if len(keys) > 3 else "")
+        title = f"[정원사] {repo}: 티켓 {len(keys)}건 발행 ({shown})"
+        return add(con, "gardener", title, (note or "").strip(), href or "#gardener", ts=ts)
+    pids = [int(pid) for pid in (proposal_ids or []) if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0]
+    if pids:
+        title = f"[정원사] {repo}: 승인 대기 제안 {len(pids)}건 등록"
+        return add(con, "gardener", title, (note or "").strip(), href or "#gardener", ts=ts)
+    return None
 
 
 def milestone_href(parent_gid: str) -> str:

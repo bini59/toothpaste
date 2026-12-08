@@ -58,7 +58,13 @@ _TOPIC_QUERIES: dict[str, tuple[str, ...]] = {
         "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM events WHERE kind != 'view'",
         "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(created_at), ''), COALESCE(MAX(rework_at), ''), "
         "SUM(CASE WHEN posted != 0 THEN 1 ELSE 0 END) FROM reviews",
-        "SELECT k, v FROM meta WHERE k IN ('automations', 'automation_runs') ORDER BY k",
+        "SELECT k, v FROM meta WHERE k IN ('automations', 'automation_runs', 'gardener_runs') ORDER BY k",
+        "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), "
+        "COALESCE(MAX(finished_at), '') FROM gardener_runs",
+        "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), "
+        "COALESCE(MAX(decided_at), '') FROM gardener_proposals",
+        "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), "
+        "SUM(CASE WHEN status = 'encoded' THEN 1 ELSE 0 END) FROM review_findings",
     ),
     "chat": (
         "SELECT id, project_id, repo, title, updated_at, read_id FROM chat_conversations ORDER BY id",

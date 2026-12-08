@@ -10,6 +10,7 @@ test("query key factory and invalidation helpers keep caches consistent", async 
       invalidateAgentQueries,
       invalidateConfigQueries,
       invalidateDashboardQueries,
+      invalidateGardenerQueries,
       invalidateNotificationQueries,
       invalidateRoutineQueries,
       invalidateStreamTopics,
@@ -31,6 +32,10 @@ test("query key factory and invalidation helpers keep caches consistent", async 
       qc.setQueryData(queryKeys.routineDetail("r_1"), { routine: { id: "r_1" }, runs: [] });
       qc.setQueryData(queryKeys.routineRuns({ routine_id: "r_1", status: "running" }), { runs: [], total: 0 });
       qc.setQueryData(queryKeys.routineRunDetail(42), { run: { id: 42 }, routine: { id: "r_1" }, log_tail: {} });
+      qc.setQueryData(queryKeys.gardenerOverview(), { global_enabled: true, repos: [], proposals: [], runs: [] });
+      qc.setQueryData(queryKeys.gardenerRuns({ repo: "demo", limit: 50, offset: 0 }), { runs: [], total: 0 });
+      qc.setQueryData(queryKeys.gardenerRunLog(1), { run: { id: 1 }, log_tail: {} });
+      qc.setQueryData(queryKeys.gardenerFindings({ repo: "demo", status: "open" }), { findings: [], summary: [], counts: {} });
       qc.setQueryData(queryKeys.config(), { config: {} });
       qc.setQueryData(queryKeys.configHistory(), { rows: [] });
       qc.setQueryData(queryKeys.configHistory(["project:demo", "project:123"], 500), { rows: [] });
@@ -98,6 +103,8 @@ test("query key factory and invalidation helpers keep caches consistent", async 
     await invalidateStreamTopics(qc5, ["state"]);
     assert.equal(isInvalid(qc5, queryKeys.state()), true);
     assert.equal(isInvalid(qc5, queryKeys.ticketHistory("demo", "t1")), true);
+    assert.equal(isInvalid(qc5, queryKeys.gardenerOverview()), true);
+    assert.equal(isInvalid(qc5, queryKeys.gardenerRuns({ repo: "demo", limit: 50, offset: 0 })), false);
     assert.equal(isInvalid(qc5, queryKeys.projects()), false);
     assert.equal(isInvalid(qc5, queryKeys.monitoring("/api/events")), false);
 
@@ -105,6 +112,10 @@ test("query key factory and invalidation helpers keep caches consistent", async 
     await invalidateStreamTopics(qc5, ["monitoring", "chat"]);
     assert.equal(isInvalid(qc5, queryKeys.monitoring("/api/events")), true);
     assert.equal(isInvalid(qc5, queryKeys.monitoring("/api/reviews")), true);
+    assert.equal(isInvalid(qc5, queryKeys.gardenerOverview()), true);
+    assert.equal(isInvalid(qc5, queryKeys.gardenerRuns({ repo: "demo", limit: 50, offset: 0 })), true);
+    assert.equal(isInvalid(qc5, queryKeys.gardenerRunLog(1)), true);
+    assert.equal(isInvalid(qc5, queryKeys.gardenerFindings({ repo: "demo", status: "open" })), true);
     assert.equal(isInvalid(qc5, queryKeys.inbox()), true);
     assert.equal(isInvalid(qc5, queryKeys.projects()), true);
     assert.equal(isInvalid(qc5, queryKeys.state()), false);
@@ -127,6 +138,14 @@ test("query key factory and invalidation helpers keep caches consistent", async 
     assert.equal(isInvalid(qc5, queryKeys.routineDetail("r_1")), true);
     assert.equal(isInvalid(qc5, queryKeys.routineRuns({ routine_id: "r_1", status: "running" })), true);
     assert.equal(isInvalid(qc5, queryKeys.routineRunDetail(42)), true);
+    assert.equal(isInvalid(qc5, queryKeys.state()), false);
+
+    seedAll(qc5);
+    await invalidateGardenerQueries(qc5);
+    assert.equal(isInvalid(qc5, queryKeys.gardenerOverview()), true);
+    assert.equal(isInvalid(qc5, queryKeys.gardenerRuns({ repo: "demo", limit: 50, offset: 0 })), true);
+    assert.equal(isInvalid(qc5, queryKeys.gardenerRunLog(1)), true);
+    assert.equal(isInvalid(qc5, queryKeys.gardenerFindings({ repo: "demo", status: "open" })), true);
     assert.equal(isInvalid(qc5, queryKeys.state()), false);
 
     // 6. SSE stream controller switches polling to safety-net when open and backs off on error.

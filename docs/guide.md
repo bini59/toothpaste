@@ -81,6 +81,7 @@ Docker로 바꾼 동안에는 호스트 설치용 `tp update`, `tp setup`, `tp m
 - **작업실**: 파이프라인을 공장처럼 그린 화면. 지금 누가 무엇을 하는지.
 - **배포**: 티켓별, 레포별 배포 버튼, 진행 중인 배포, 배포 열차, staging에 있고 프로덕션에 없는 것, 이력.
 - **자동화**: **내 자동화** 목록에서 사용자 정의 자동화(루틴)의 요약·활성 토글·수동 실행·상세 편집·삭제를 관리해요. **새 자동화 만들기**(`#automations/new`)와 루틴 상세의 **AI와 수정하기**(`#automations/<id>/edit`)에서는 AI와 대화하며 스케줄·프로젝트/레포·알림 정책·프롬프트를 설계·수정하고 오른쪽 초안 패널에서 한글 주기 미리보기와 함께 미세 조정해 **자동화 저장** / **수정 반영** 또는 **저장 후 바로 실행**을 할 수 있으며, **직접 입력**으로 전환해 대화 없이 바로 작성할 수도 있어요. **실행 모니터링**에서 전체 실행 이력과 에이전트 출력·원본 로그·실행 중지를 확인하며, **시스템 자동화**에서 launchd/cron/Codex 앱 자동화를 조회해요.
+- **정원사**: 사이드바 **정원사**(`#gardener`, 레포별 필터 `#gardener/<레포>`)에서 전역 `global.garden.enabled` 스위치, 레포별 ON/OFF·발행 모드(`제안 승인 후 발행` / `자동 티켓 발행`), **지금 분석 실행**, **/no-prose 감사**를 제어하고 승인 대기 제안(`정원사 · N`)의 **[티켓 발행]** / **[기각]**, 레포별 실행 기록·실행 로그, **리뷰 지적 현황**(`open` / `encoded` / `wontfix` 필터 및 상태 전환)을 한곳에서 관리해요.
 - **프로젝트**: 레포별 채팅, 티켓별 막힘 채팅, 보드, 마일스톤, 전체 티켓, 설정.
   - **설정**을 열면 프로젝트의 **일반**, **레포**, **티켓 출처**, **이력**을 메뉴에서 고를 수 있어요. 넓은 화면에서는 메뉴와 선택한 섹션이 함께 보이고, 좁은 화면에서는 상세 상단의 **← 설정 목록**으로 메뉴에 돌아와요. 프로젝트를 지우려면 메뉴 맨 아래 **위험 → 프로젝트 삭제**에서 확인하세요.
   - **레포**에서 **등록된 레포 추가**로 고른 레포를 프로젝트에 연결하고 저장하세요. 처음 등록하는 레포는 **GitHub에서 새 레포 등록**을 눌러 연결합니다.
@@ -95,7 +96,7 @@ Docker로 바꾼 동안에는 호스트 설치용 `tp update`, `tp setup`, `tp m
     **대화가 압축됐어요** 구분선이 생기고, 다음 메시지는 요약을 담은 새 세션에서 시작해요.
     이전 메시지는 화면에서 계속 볼 수 있어요.
 - **전체 티켓**: 모든 티켓 목록. 프로젝트와 레포 연결은 프로젝트 → 설정에서 보고 고쳐요.
-- **모니터링**: 사이드바에서 **모니터링**을 열면 **지표**, **배차 담당**, **리뷰어**, **배포 담당**, **청소부**, **정원사**, **전체 로그**, **시스템 자동화**, **설정 이력**으로 이동할 수 있어요.
+- **모니터링**: 사이드바에서 **모니터링**을 열면 **지표**, **배차 담당**, **리뷰어**, **배포 담당**, **청소부**, **전체 로그**, **시스템 자동화**, **설정 이력**으로 이동할 수 있어요.
   상세 화면 상단의 **모니터링**을 누르면 목록으로 돌아가요. 검색(`⌘K` / `Ctrl+K`)과 저장해 둔 주소로도 각 화면을 바로 열 수 있어요.
   **설정 이력**에서 누가 언제 어떤 설정을 바꿨는지 보고 범위·사람·기간으로 걸러요.
   **지표**에서 핵심 수치, 일별 추이, 시점 전후 비교, GitHub Actions CI / CD 시간, Claude 채팅 압축 집계와 기록을 확인해요.
@@ -503,21 +504,29 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
 - 생성된 알림은 사이드바 **수신함**(`/api/chat/inbox`)에 표시되고 실시간 SSE(`automations`·`projects`·`chat` 토픽)로 자동 갱신돼요. 브라우저 알림을 허용해 두면 새 실행 알림이 바로 뜨며, 수신함 항목이나 브라우저 알림을 누르면 읽음 처리되고 해당 실행 상세(`#automations/<id>/runs/<run_id>`)로 이동해요.
 
 ## gardener · 코드베이스 정원사
-반복 실수를 주기적으로 분석해 구조적 강제 장치 도입 티켓을 발행하는 내장 자동화.
+반복 실수를 주기적으로 분석해 구조적 강제 장치 도입 제안을 등록하거나 티켓을 발행하는 내장 자동화.
 
-- **역할과 경계**: 정원사(`gardener`, 60분마다 precheck)는 **읽기·분석 + `tp ticket create` + `tp gardener record` 전용**이에요. 대상 레포 코드를 직접 수정하거나, PR을 직접 열거나, 머지·배포·워크트리 삭제를 하지 않아요. 발행된 티켓은 일반 파이프라인(`dispatch → worktree → tp check → AI 리뷰 → 승인 → cleanup`)을 그대로 탑니다.
-- **전역·레포 2중 opt-in**:
-  - 전역 스위치: **설정 → 정원사**(`global.garden.enabled`, 기본 `false`). Mac·서버 이중 설치본에서 중복 실행을 막기 위해 담당 설치본에서만 켜세요.
-  - 레포별 설정: **프로젝트 → 설정 → 레포별 설정 → 정원사**(`repo.<이름>.garden`, 기본 `enabled: false`, `interval: "weekly"`, `max_prs: 1`, `min_occurrences: 2`, `min_merged_prs: 1`, `scope: ["findings", "checks", "reverts"]`, `prose_audit: false`).
+- **역할과 경계**: 정원사(`gardener`, 60분마다 precheck)는 **읽기·분석 전용**이에요. 대상 레포 코드를 직접 수정하거나, PR을 직접 열거나, 머지·배포·워크트리 삭제를 하지 않아요.
+  - 기본 모드(`mode: "propose"`): `tp gardener propose`로 `gardener_proposals`에 **승인 대기 제안**을 등록하고 수신함 알림(`#gardener`)을 보냅니다. 사람이 **정원사** 화면이나 `tp gardener approve <id>`로 승인할 때만 `ticket_write`로 티켓이 발행되며, 기각(`dismiss`) 시 사유와 함께 닫힙니다. (`propose` 모드에서는 `auto-gardener`의 `tp ticket create` 직접 호출이 차단됩니다.)
+  - 자동 발행 모드(`mode: "auto_ticket"`): `tp ticket create`로 즉시 티켓을 발행해 일반 파이프라인(`dispatch → worktree → tp check → AI 리뷰 → 승인 → cleanup`)으로 넘깁니다.
+- **전역·레포 2중 opt-in 및 전용 화면**:
+  - 전역 스위치: **정원사**(`#gardener`) 상단 바 또는 **설정 → 정원사**(`global.garden.enabled`, 기본 `false`). Mac·서버 이중 설치본에서 중복 실행을 막기 위해 담당 설치본에서만 켜세요.
+  - 레포별 설정: **정원사** 화면의 레포 제어 카드 또는 **프로젝트 → 설정 → 레포별 설정 → 정원사**(`repo.<이름>.garden`, 기본 `enabled: false`, `mode: "propose"`, `interval: "weekly"`, `max_prs: 1`, `min_occurrences: 2`, `min_merged_prs: 1`, `scope: ["findings", "checks", "reverts"]`, `prose_audit: false`). 두 화면 모두 `mode`(`propose` / `auto_ticket`)를 동일하게 동기화해요.
+- **전용 대시보드(`#gardener`, `#gardener/<레포>`)**:
+  - 승인 대기 제안이 있으면 사이드바에 `정원사 · N`으로 표시되고, 수신함 `#gardener` 알림을 누르면 바로 이동해요.
+  - **승인 대기 제안**: 유형·대상 경로/심볼·근거 PR 수·마크다운 본문을 확인하고 **[티켓 발행]**(승인 후 생성된 티켓 링크 표시) 또는 사유와 함께 **[기각]**할 수 있어요.
+  - **레포별 실행 기록**: 실행 시각, 트리거(정기/수동), 결과 배지(`실행 중` / `제안 생성` / `티켓 발행` / `반복 실수 없음` / `건너뜀` / `실패`), 요약·메모, 연결된 티켓·제안 링크, 실행 로그(`stdout`/`stderr`)를 조회해요.
+  - **리뷰 지적 현황 탭**: `review_findings`를 레포·유형·상태(`open` / `encoded` / `wontfix`)별로 필터링하고 **무시 (wontfix)** 또는 **다시 open**으로 상태를 전환해요.
 - **Precheck 조건**(`tp precheck-gardener`): 아래 4가지를 모두 만족하는 레포가 1개 이상일 때만 AI 분석을 실행해요.
   1. `global.garden.enabled`와 `repo.<이름>.garden.enabled`가 모두 `true`
-  2. 마지막 실행(`gardener_runs.<레포>.last_run_at`) 이후 `interval`(`daily` 1일 / `weekly` 7일 / `biweekly` 14일 / `monthly` 30일) 경과
+  2. 마지막 완료 실행(`gardener_runs` / `meta.gardener_runs.<레포>.last_run_at`) 이후 `interval`(`daily` 1일 / `weekly` 7일 / `biweekly` 14일 / `monthly` 30일) 경과
   3. 지난 실행 이후 머지된 PR 수 ≥ `min_merged_prs`이거나 새 `open` 상태 `review_findings` 존재
-  4. 해당 레포에 현재 열린 정원사 티켓(`[gardener]` 또는 `gardener` 태그)과 열린 정원사 PR이 없음
-- **분석과 티켓 발행**: `open` 상태 `review_findings`, `verdict='changes'` 리뷰, `checks` 실패/소요시간 이력(실수 차단 없이 시간만 쓰는 체크 제거 제안 포함), 리버트 커밋, `AGENTS.md` 규칙↔강제 장치 표를 함께 보고 `(category, path, symbol)` 기준으로 **서로 다른 PR 수 ≥ `min_occurrences`** 인 반복 실수만 선별해요. 티켓 본문에는 `/correct` 5단계 지침(가장 높은 강제 단계 선택, 과거 실수 커밋/diff 실패 증명 로그 첨부, `repos.<이름>.checks` 등록 제안, `AGENTS.md` 표 갱신·중복 문장 제거·예외 표기, `review_findings`를 `encoded`로 갱신)이 포함돼요.
-- **무알림 no-op**: 발행할 티켓이 없으면 `tp gardener record --repo <레포> --note "..."`만 기록하고 수신함 알림을 보내지 않아요.
+  4. 해당 레포에 현재 열린 정원사 티켓(`[gardener]` 또는 `gardener` 태그), 열린 정원사 PR, 승인 대기(`pending`) 정원사 제안, 실행 중(`running`) 정원사 작업이 모두 없음
+- **실행 이력 누적 및 수동 실행**: 매 실행 결과는 `gardener_runs` 테이블에 레포별로 누적 저장되며, 특정 레포에 대해 즉시 분석을 수동 실행(`POST /api/gardener/run` 또는 `tp gardener run --repo <레포>`)할 수 있어요.
+- **분석과 제안·티켓 내용**: `open` 상태 `review_findings`, `verdict='changes'` 리뷰, `checks` 실패/소요시간 이력(실수 차단 없이 시간만 쓰는 체크 제거 제안 포함), 리버트 커밋, `AGENTS.md` 규칙↔강제 장치 표를 함께 보고 `(category, path, symbol)` 기준으로 **서로 다른 PR 수 ≥ `min_occurrences`** 인 반복 실수만 선별해요. 제안/티켓 본문에는 `/correct` 5단계 지침(가장 높은 강제 단계 선택, 과거 실수 커밋/diff 실패 증명 로그 첨부, `repos.<이름>.checks` 등록 제안, `AGENTS.md` 표 갱신·중복 문장 제거·예외 표기, `review_findings`를 `encoded`로 갱신)이 포함돼요.
+- **무알림 no-op**: 발행할 제안이나 티켓이 없으면 `tp gardener record --repo <레포> --note "..."`만 기록하고 수신함 알림을 보내지 않아요.
 - **수동 `/no-prose` 감사**: `prose_audit`는 기본 `false`이며 정기 자동화에서는 실행하지 않아요. 레포 설정에서 **수동 `/no-prose` 감사 허용**을 켜고 저장한 뒤 대시보드의 **/no-prose 감사 티켓 발행** 버튼 또는 `bin/tp gardener prose-audit --repo <레포>`(강제 실행 `--force`)로 별도 티켓을 1건 발행해요.
-- **CLI**: `bin/tp gardener status [--json]`, `bin/tp gardener queue [--repo R] [--all] [--json]`, `bin/tp gardener record --repo R [--ticket KEY ...] [--url URL] [--note "..."]`, `bin/tp gardener prose-audit --repo R [--force]`, `bin/tp precheck-gardener`.
+- **CLI**: `bin/tp gardener status [--json]`, `bin/tp gardener queue [--repo R] [--all] [--json]`, `bin/tp gardener propose --repo R --title "..." --body "..." [--json]`, `bin/tp gardener proposals [--repo R] [--status pending|approved|dismissed|all] [--json]`, `bin/tp gardener runs [--repo R] [--json]`, `bin/tp gardener approve <id>`, `bin/tp gardener dismiss <id> [--reason "..."]`, `bin/tp gardener run --repo R [--force]`, `bin/tp gardener record --repo R [--ticket KEY ...] [--proposal-id ID ...] [--status ...] [--url URL] [--note "..."]`, `bin/tp gardener prose-audit --repo R [--force]`, `bin/tp precheck-gardener`.
 
 ## agent · 에이전트 규칙
 에이전트(티켓, 채팅)가 해도 되는 것과 안 되는 것.

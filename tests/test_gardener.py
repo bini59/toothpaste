@@ -6,10 +6,12 @@ import http.client
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -28,7 +30,7 @@ from ticket_pilot import (
     tick,
     wake,
 )
-from ticket_pilot.storage import connection
+from ticket_pilot.storage import connection, migrations
 
 NOW = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
 
@@ -166,6 +168,7 @@ class GardenerTest(unittest.TestCase):
 
     def test_defaults_and_config_storage_and_validation(self):
         self.assertEqual(core.DEFAULT_SETTINGS["garden"], {"enabled": False})
+        self.assertEqual(gardener.DEFAULT_REPO_GARDEN["mode"], "propose")
         self.assertIn(("gardener", "ticket-pilot: codebase gardener", "automation_gardener.md", 60), automation.AUTOMATIONS)
         self.assertEqual(runner.AUTOMATION_ROLES["gardener"], "check")
         self.assertIn("gardener", wake.AUTOMATION_TARGETS)
@@ -183,11 +186,20 @@ class GardenerTest(unittest.TestCase):
             bad_doc = {**self.doc, "settings": {**self.doc["settings"], "garden": bad_global}}
             self.assertTrue(any("global.garden" in e for e in G.validate(bad_doc)), bad_global)
 
+        # Valid mode overrides
+        for valid_mode in ("propose", "auto_ticket"):
+            ok_doc = core.effective_config(self.doc)
+            ok_doc["project_map"]["repos"]["app"]["garden"]["mode"] = valid_mode
+            self.assertEqual(G.validate(ok_doc), [])
+
         # Per-repo garden validation
         bad_gardens = [
             "invalid",
             {"unknown": 1},
             {"enabled": "yes"},
+            {"mode": "manual"},
+            {"mode": 123},
+            {"mode": None},
             {"interval": "hourly"},
             {"max_prs": 0},
             {"max_prs": None},
@@ -350,6 +362,16 @@ class GardenerTest(unittest.TestCase):
 
             gh_api.side_effect = fake_gh
             with mock.patch.dict(os.environ, {"TP_AGENT": "auto-gardener"}):
+                # Default mode='propose' blocks direct ticket creation by auto-gardener
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ex:
+                    cli.main(["ticket", "create", "--project", "proj-app", "--title", "[gardener][app] add check", "--tag", "gardener", "--body", "brief"])
+                self.assertEqual(ex.exception.code, 4)
+                self.assertEqual(json.loads(err.getvalue())["code"], "write_disabled")
+                gh_api.assert_not_called()
+
+                # Switching repo to mode='auto_ticket' allows auto-gardener ticket creation
+                G.set_path("repo.app.garden.mode", "auto_ticket", actor="test")
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     cli.main(["ticket", "create", "--project", "proj-app", "--title", "[gardener][app] add check", "--tag", "gardener", "--body", "brief"])
@@ -465,8 +487,11 @@ class GardenerTest(unittest.TestCase):
         prompt = (core.ROOT / "prompts" / "automation_gardener.md").read_text(encoding="utf-8")
         for needle in (
             "{{TP}} gardener queue --json",
+            "{{TP}} gardener propose",
             "{{TP}} ticket create",
             "{{TP}} gardener record",
+            "propose",
+            "auto_ticket",
             "/correct",
             "repos.<repo>.checks",
             "AGENTS.md",
@@ -475,6 +500,256 @@ class GardenerTest(unittest.TestCase):
             "min_occurrences",
         ):
             self.assertIn(needle, prompt)
+
+    def test_schema_migration_idempotent(self):
+        with closing(sqlite3.connect(self.db_path)) as legacy:
+            legacy.row_factory = sqlite3.Row
+            legacy.execute("DROP TABLE gardener_proposals")
+            legacy.execute("DROP TABLE gardener_runs")
+            legacy.commit()
+            pre = {r[0] for r in legacy.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'index')")}
+            self.assertNotIn("gardener_runs", pre)
+            self.assertNotIn("gardener_proposals", pre)
+
+            migrations.migrate_schema(legacy, lambda _c: None)
+            migrations.migrate_schema(legacy, lambda _c: None)
+            post = {r[0] for r in legacy.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'index')")}
+            self.assertTrue({
+                "gardener_runs",
+                "gardener_runs_repo",
+                "gardener_runs_status",
+                "gardener_proposals",
+                "gardener_proposals_repo_status",
+                "gardener_proposals_status_id",
+            } <= post)
+            run_cols = {r[1] for r in legacy.execute("PRAGMA table_info(gardener_runs)")}
+            self.assertEqual(run_cols, {
+                "id", "repo", "trigger", "status", "summary", "note", "tickets_json", "proposal_ids_json",
+                "handle", "log_path", "error", "started_at", "finished_at", "duration_s", "created_at",
+            })
+            prop_cols = {r[1] for r in legacy.execute("PRAGMA table_info(gardener_proposals)")}
+            self.assertEqual(prop_cols, {
+                "id", "run_id", "repo", "title", "body", "category", "path", "symbol", "pr_count",
+                "finding_ids_json", "evidence_json", "status", "ticket_key", "ticket_gid", "ticket_url",
+                "decided_at", "decided_by", "dismiss_reason", "created_at",
+            })
+
+    def test_pending_proposal_blocks_precheck_and_duplicates(self):
+        self._seed_merged_pr("app", 1)
+        self.assertEqual(gardener.precheck(self.con, now_dt=NOW), 1)
+
+        prop = gardener.create_proposal(
+            self.con,
+            "app",
+            title="[gardener][app] enforce token expiry helper",
+            body="## 근거\n반복 실수",
+            category="boundary",
+            path="src/auth.py",
+            symbol="verify_token",
+            pr_count=2,
+            finding_ids=[1, 2],
+            evidence={"pr_urls": ["https://github.com/org/app/pull/1"]},
+            now_dt=NOW,
+        )
+        self.assertEqual(prop["status"], "pending")
+        self.assertEqual(prop["finding_ids"], [1, 2])
+        self.assertEqual(prop["evidence"], {"pr_urls": ["https://github.com/org/app/pull/1"]})
+
+        # Pending proposal blocks precheck and duplicate proposals
+        self.assertEqual(gardener.precheck(self.con, now_dt=NOW), 0)
+        st = gardener.status(self.con, now_dt=NOW)
+        self.assertEqual(st["pending_proposals_count"], 1)
+        self.assertTrue(any("pending gardener proposals" in r for r in st["repos"][0]["reasons"]))
+        with self.assertRaises(gardener.GardenerConflict):
+            gardener.create_proposal(
+                self.con,
+                "app",
+                title="[gardener][app] duplicate",
+                body="dup",
+                now_dt=NOW,
+            )
+
+        # Dismissing restores eligibility
+        dismissed = gardener.dismiss_proposal(self.con, prop["id"], reason="not needed", actor="owner", now_dt=NOW)
+        self.assertEqual(dismissed["proposal"]["status"], "dismissed")
+        self.assertEqual(dismissed["proposal"]["dismiss_reason"], "not needed")
+        self.assertEqual(gardener.precheck(self.con, now_dt=NOW), 1)
+
+    def test_runs_accumulation_and_propose_notifications(self):
+        r1 = gardener.record_run(self.con, "app", tickets=[], note="first noop", now_dt=NOW - timedelta(days=14))
+        self.assertEqual(r1["status"], "noop")
+        self.assertFalse(r1["notified"])
+
+        prop = gardener.create_proposal(
+            self.con,
+            "app",
+            title="[gardener][app] lint guard",
+            body="body",
+            now_dt=NOW,
+        )
+        r2 = gardener.record_run(
+            self.con,
+            "app",
+            proposal_ids=[prop["id"]],
+            status="proposed",
+            note="제안 1건 등록",
+            now_dt=NOW,
+        )
+        self.assertEqual(r2["status"], "proposed")
+        self.assertEqual(r2["proposal_ids"], [prop["id"]])
+        self.assertTrue(r2["notified"])
+
+        # Proposal gets back-linked to run_id
+        self.assertEqual(gardener.get_proposal(self.con, prop["id"])["run_id"], r2["run_id"])
+        # Notification points to #gardener
+        notif = self.con.execute("SELECT kind, title, href FROM notifications ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(notif["kind"], "gardener")
+        self.assertEqual(notif["href"], "#gardener")
+        self.assertIn("승인 대기 제안 1건", notif["title"])
+
+        # Runs accumulate newest-first in gardener_runs and preserve meta.gardener_runs
+        runs = gardener.list_runs(self.con, repo="app")
+        self.assertEqual([r["id"] for r in runs], [r2["run_id"], r1["run_id"]])
+        meta = core.meta_get(self.con, gardener.GARDENER_META_KEY)
+        self.assertEqual(meta["app"]["last_result"], "proposed")
+        self.assertEqual(meta["app"]["last_run_id"], r2["run_id"])
+
+    def test_manual_run_lifecycle_and_finalize(self):
+        log1 = self.tmp / "g1.log"
+        log1.write_text("stdout line\n", encoding="utf-8")
+        log2 = self.tmp / "g2.log"
+        Path(f"{log2}.err").write_text("boom on stderr\n", encoding="utf-8")
+
+        with mock.patch.object(runner, "launch", return_value="101 " + str(log1)) as launch_mock, \
+                mock.patch.object(runner, "log_path", side_effect=lambda h: Path(h.split(" ", 1)[1])), \
+                mock.patch.object(runner, "agent_state", return_value=(True, None)), \
+                mock.patch.object(runner, "window", return_value=(NOW.timestamp(), NOW.timestamp() + 4.5)):
+            started = gardener.trigger_manual_run(self.con, "app", actor="tester", now_dt=NOW)
+            run_id = started["run"]["id"]
+            self.assertEqual(started["run"]["status"], "running")
+            self.assertEqual(started["run"]["trigger"], "manual")
+            launch_mock.assert_called_once()
+            self.assertIn(f"--run-id {run_id}", launch_mock.call_args.args[1])
+
+            # Concurrent manual run blocked
+            with self.assertRaises(gardener.GardenerConflict):
+                gardener.trigger_manual_run(self.con, "app", actor="tester", now_dt=NOW)
+
+            # Agent registers proposal linked to run_id and finishes cleanly -> finalize marks proposed
+            prop = gardener.create_proposal(
+                self.con,
+                "app",
+                title="[gardener][app] manual proposal",
+                body="detail",
+                run_id=run_id,
+                now_dt=NOW + timedelta(seconds=2),
+            )
+
+        with mock.patch.object(runner, "agent_state", return_value=(False, 0)), \
+                mock.patch.object(runner, "window", return_value=(NOW.timestamp(), NOW.timestamp() + 5.0)):
+            done = gardener.finalize_running(self.con, now_dt=NOW + timedelta(seconds=5))
+            self.assertEqual(len(done), 1)
+            self.assertEqual(done[0]["status"], "proposed")
+            self.assertEqual(done[0]["proposal_ids"], [prop["id"]])
+            self.assertEqual(done[0]["duration_s"], 5.0)
+            self.assertEqual(self.con.execute("SELECT COUNT(*) FROM notifications").fetchone()[0], 1)
+
+        # Failed exit code marks run failed with stderr tail
+        with mock.patch.object(runner, "launch", return_value="102 " + str(log2)), \
+                mock.patch.object(runner, "log_path", side_effect=lambda h: Path(h.split(" ", 1)[1])), \
+                mock.patch.object(runner, "agent_state", return_value=(False, 2)), \
+                mock.patch.object(runner, "window", return_value=(NOW.timestamp(), NOW.timestamp() + 1.0)):
+            started2 = gardener.trigger_manual_run(self.con, "app", actor="tester", force=True, now_dt=NOW)
+            done2 = gardener.finalize_running(self.con, repo="app", now_dt=NOW + timedelta(seconds=1))
+            self.assertEqual(done2[0]["id"], started2["run"]["id"])
+            self.assertEqual(done2[0]["status"], "failed")
+            self.assertIn("boom on stderr", done2[0]["error"])
+
+        # Timeout stops agent and marks failed
+        with mock.patch.object(runner, "launch", return_value="103 " + str(log2)), \
+                mock.patch.object(runner, "log_path", side_effect=lambda h: Path(h.split(" ", 1)[1])), \
+                mock.patch.object(runner, "agent_state", return_value=(True, None)), \
+                mock.patch.object(runner, "stop") as stop_mock, \
+                mock.patch.object(runner, "window", return_value=(NOW.timestamp(), None)):
+            started3 = gardener.trigger_manual_run(self.con, "app", actor="tester", force=True, now_dt=NOW)
+            done3 = gardener.finalize_running(
+                self.con, repo="app", now_dt=NOW + timedelta(minutes=gardener.MANUAL_RUN_TIMEOUT_MIN + 1)
+            )
+            stop_mock.assert_called_once_with("103 " + str(log2))
+            self.assertEqual(done3[0]["id"], started3["run"]["id"])
+            self.assertEqual(done3[0]["status"], "failed")
+
+    def test_cli_propose_proposals_runs_and_record(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.main([
+                "gardener", "propose",
+                "--repo", "app",
+                "--title", "[gardener][app] cli proposal",
+                "--body", "cli body",
+                "--category", "boundary",
+                "--path", "./src/auth.py:12",
+                "--symbol", "check",
+                "--pr-count", "3",
+                "--finding-id", "1",
+                "--finding-id", "2",
+                "--evidence-json", '{"pr": 1}',
+                "--json",
+            ])
+        prop = json.loads(out.getvalue())
+        self.assertEqual(prop["repo"], "app")
+        self.assertEqual(prop["path"], "src/auth.py")
+        self.assertEqual(prop["pr_count"], 3)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.main([
+                "gardener", "record",
+                "--repo", "app",
+                "--status", "proposed",
+                "--proposal-id", str(prop["id"]),
+                "--note", "cli recorded",
+                "--json",
+            ])
+        rec = json.loads(out.getvalue())
+        self.assertEqual(rec["status"], "proposed")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.main(["gardener", "proposals", "--repo", "app", "--status", "pending", "--json"])
+        props = json.loads(out.getvalue())
+        self.assertEqual(len(props), 1)
+        self.assertEqual(props[0]["id"], prop["id"])
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.main(["gardener", "runs", "--repo", "app", "--json"])
+        runs = json.loads(out.getvalue())
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["status"], "proposed")
+        self.assertEqual(runs[0]["proposal_ids"], [prop["id"]])
+
+        # Passing an already-finished run_id to create_proposal fails with GardenerConflict
+        with self.assertRaises(gardener.GardenerConflict):
+            gardener.create_proposal(
+                self.con,
+                "app",
+                title="[gardener][app] late proposal",
+                body="late",
+                run_id=runs[0]["id"],
+            )
+
+        # Missing --body-file exits cleanly with code 1
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ex:
+            cli.main([
+                "gardener", "propose",
+                "--repo", "app",
+                "--title", "[gardener][app] missing file",
+                "--body-file", str(self.tmp / "nonexistent.md"),
+            ])
+        self.assertEqual(ex.exception.code, 1)
+        self.assertIn("본문 파일", err.getvalue())
 
 
 if __name__ == "__main__":
