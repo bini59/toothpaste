@@ -12,8 +12,14 @@ export function getThread(id: string, signal: AbortSignal) {
   return getJson<ChatThread>(`/api/chat/messages?id=${encodeURIComponent(id)}`, signal);
 }
 
+export function chatStreamUrl(id: string, turn?: number | null): string {
+  const base = `/api/chat/stream?id=${encodeURIComponent(id)}`;
+  return typeof turn === "number" && Number.isInteger(turn) && turn > 0 ? `${base}&turn=${turn}` : base;
+}
+
 export const markRead = (id: string, upto: number) => postJson("/api/chat/read", { id, upto });
-export const sendMessage = (id: string, text: string, files: Upload[]) => postJson("/api/chat/send", { id, text, files });
+export const sendMessage = (id: string, text: string, files: Upload[]) =>
+  postJson<{ ok: boolean; turn?: number }>("/api/chat/send", { id, text, files });
 export const renameConversation = (id: string, title: string) => postJson("/api/chat/rename", { id, title });
 export const stopConversation = (id: string) => postJson("/api/chat/stop", { id });
 export const deleteConversation = (id: string) => postJson("/api/chat/delete", { id });
