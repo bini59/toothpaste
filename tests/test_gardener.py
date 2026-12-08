@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -18,6 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 from ticket_pilot import (
+    accounts,
     automation,
     cli,
     config as G,
@@ -750,6 +752,145 @@ class GardenerTest(unittest.TestCase):
             ])
         self.assertEqual(ex.exception.code, 1)
         self.assertIn("본문 파일", err.getvalue())
+
+    def test_scheduled_launch_injects_and_isolates_gardener_env(self):
+        logs_dir = self.tmp / "agents"
+        procs: list[subprocess.Popen] = []
+        real_popen = subprocess.Popen
+
+        def capture_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            procs.append(proc)
+            return proc
+
+        env_cmd = [
+            "sh",
+            "-c",
+            'printf "HANDLE=%s\\nLOG=%s\\nSTARTED=%s\\nRUN_ID=%s\\n" '
+            '"$TP_GARDENER_HANDLE" "$TP_GARDENER_LOG" "$TP_GARDENER_STARTED_AT" "$TP_GARDENER_RUN_ID"',
+        ]
+        with mock.patch.object(runner, "LOGS", logs_dir), \
+                mock.patch.object(runner, "settings", return_value={"agent": "claude", "owner_name": "Tester"}), \
+                mock.patch.object(runner, "asana_rules", return_value=""), \
+                mock.patch.object(runner, "gh_env", side_effect=lambda env, **_: env), \
+                mock.patch.object(accounts, "agent_env", return_value={}), \
+                mock.patch.object(runner, "command", return_value=env_cmd), \
+                mock.patch.object(runner.subprocess, "Popen", side_effect=capture_popen):
+            handle = runner.launch(str(self.tmp), "gardener prompt", "auto-gardener", role="check")
+            procs[-1].wait(timeout=10)
+
+            log_file = runner.log_path(handle)
+            self.assertIsNotNone(log_file)
+            lines = dict(
+                line.split("=", 1)
+                for line in log_file.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertEqual(lines["HANDLE"], handle)
+            self.assertEqual(lines["LOG"], str(log_file))
+            self.assertTrue(lines["STARTED"])
+            meta = json.loads(Path(f"{log_file}.json").read_text(encoding="utf-8"))
+            expected_iso = datetime.fromtimestamp(meta["started"], timezone.utc).isoformat(timespec="seconds")
+            self.assertEqual(lines["STARTED"], expected_iso)
+
+            # Non-gardener launches must strip any inherited TP_GARDENER_* variables
+            with mock.patch.dict(os.environ, {
+                "TP_GARDENER_LOG": "/stale/log",
+                "TP_GARDENER_HANDLE": "999 /stale/log",
+                "TP_GARDENER_STARTED_AT": "2026-01-01T00:00:00+00:00",
+                "TP_GARDENER_RUN_ID": "88",
+            }):
+                other_handle = runner.launch(str(self.tmp), "review prompt", "auto-review", role="review")
+                procs[-1].wait(timeout=10)
+            other_lines = dict(
+                line.split("=", 1)
+                for line in runner.log_path(other_handle).read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertEqual(other_lines["HANDLE"], "")
+            self.assertEqual(other_lines["LOG"], "")
+            self.assertEqual(other_lines["STARTED"], "")
+            self.assertEqual(other_lines["RUN_ID"], "")
+
+    def test_scheduled_record_run_connects_env_log_duration_and_run_log_api(self):
+        log_file = self.tmp / "auto-gardener-1.log"
+        log_file.write_text("scheduled stdout\n", encoding="utf-8")
+        Path(f"{log_file}.err").write_text("scheduled stderr\n", encoding="utf-8")
+        started_at = NOW - timedelta(seconds=42)
+        expected_handle = f"4321 {log_file}"
+
+        with mock.patch.dict(os.environ, {
+            "TP_AGENT": "auto-gardener",
+            "TP_GARDENER_HANDLE": expected_handle,
+            "TP_GARDENER_LOG": str(log_file),
+            "TP_GARDENER_STARTED_AT": started_at.isoformat(timespec="seconds"),
+        }):
+            rec = gardener.record_run(self.con, "app", tickets=[], note="scheduled ok", now_dt=NOW)
+
+        run_row = rec["run"]
+        self.assertEqual(run_row["trigger"], "schedule")
+        self.assertEqual(run_row["handle"], expected_handle)
+        self.assertEqual(run_row["log_path"], str(log_file))
+        self.assertEqual(run_row["started_at"], started_at.isoformat(timespec="seconds"))
+        self.assertEqual(run_row["finished_at"], NOW.isoformat(timespec="seconds"))
+        self.assertEqual(run_row["duration_s"], 42.0)
+
+        with mock.patch.object(core, "DB_PATH", self.db_path), \
+                mock.patch.object(connection, "_main_connections", {}):
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), S.H)
+            threading.Thread(target=srv.serve_forever, args=(0.005,), daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            with closing(http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)) as conn:
+                conn.request("GET", f"/api/gardener/run-log?id={rec['run_id']}")
+                resp = conn.getresponse()
+                payload = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(payload["log_tail"]["log_path"], str(log_file))
+                self.assertEqual(payload["log_tail"]["stdout"], "scheduled stdout\n")
+                self.assertEqual(payload["log_tail"]["stderr"], "scheduled stderr\n")
+
+        # Fallback: metadata JSON started timestamp when TP_GARDENER_STARTED_AT is omitted
+        log_meta_only = self.tmp / "auto-gardener-2.log"
+        log_meta_only.write_text("meta log\n", encoding="utf-8")
+        Path(f"{log_meta_only}.json").write_text(
+            json.dumps({"started": (NOW - timedelta(seconds=15)).timestamp()}),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {
+            "TP_AGENT": "auto-gardener",
+            "TP_GARDENER_HANDLE": f"5678 {log_meta_only}",
+            "TP_GARDENER_LOG": "",
+            "TP_GARDENER_STARTED_AT": "",
+        }):
+            rec_meta = gardener.record_run(self.con, "app", tickets=[], note="meta fallback", now_dt=NOW)
+        self.assertEqual(rec_meta["run"]["log_path"], str(log_meta_only))
+        self.assertEqual(rec_meta["run"]["duration_s"], 15.0)
+
+        # Manual CLI call without TP_GARDENER_* keeps fallback (None, None, 0.0)
+        with mock.patch.dict(os.environ, {
+            "TP_AGENT": "",
+            "TP_GARDENER_HANDLE": "",
+            "TP_GARDENER_LOG": "",
+            "TP_GARDENER_STARTED_AT": "",
+        }):
+            manual_cli = gardener.record_run(self.con, "app", tickets=[], note="manual cli", now_dt=NOW)
+        self.assertIsNone(manual_cli["run"]["handle"])
+        self.assertIsNone(manual_cli["run"]["log_path"])
+        self.assertEqual(manual_cli["run"]["started_at"], NOW.isoformat(timespec="seconds"))
+        self.assertEqual(manual_cli["run"]["duration_s"], 0.0)
+
+        # Unrelated TP_AGENT ignores TP_GARDENER_* env vars
+        with mock.patch.dict(os.environ, {
+            "TP_AGENT": "auto-review",
+            "TP_GARDENER_HANDLE": expected_handle,
+            "TP_GARDENER_LOG": str(log_file),
+            "TP_GARDENER_STARTED_AT": started_at.isoformat(timespec="seconds"),
+        }):
+            unrelated = gardener.record_run(self.con, "app", tickets=[], note="wrong agent", now_dt=NOW)
+        self.assertIsNone(unrelated["run"]["handle"])
+        self.assertIsNone(unrelated["run"]["log_path"])
+        self.assertEqual(unrelated["run"]["duration_s"], 0.0)
 
 
 if __name__ == "__main__":

@@ -165,6 +165,34 @@ class ReviewFindingsParsingTest(unittest.TestCase):
         }])
         self.assertEqual(len(warnings), 2)
 
+    def test_has_findings_section_items_distinguishes_empty_and_real_findings(self):
+        empty_cases = [
+            "## What it does\nAdds a helper.\n\n## Verdict\napprove",
+            "## Findings\n없음\n\n## Verdict\napprove",
+            "## Findings\n없습니다.\n",
+            "## Findings\n- 없음.\n",
+            "## Findings\n**지적 사항 없음**\n",
+            "## Findings\n새로운 지적 사항이 없습니다.\n",
+            "## Findings\nNone\n",
+            "## Findings\nNo new findings in this PR.\n",
+            "## Findings\n- `old.py:12` (pre-existing): legacy bug\n",
+            "## Findings\n### Pre-existing\n- `old.py:12`: legacy bug\n",
+            "## What it does\n```markdown\n## Findings\n- fake bullet inside code fence\n```\n",
+        ]
+        for md in empty_cases:
+            with self.subTest(md=md):
+                self.assertFalse(RF.has_findings_section_items(md))
+
+        non_empty_cases = [
+            "## Findings\n- `ticket_pilot/review.py:10` (high): Missing validation\n",
+            "## Findings\n1. `ticket_pilot/gardener.py:50` (medium): Wrong fallback\n",
+            "## Findings\nNone of the handlers check auth.\n",
+            "### Findings\n#### High\n- `a.py:1`: null deref\n",
+        ]
+        for md in non_empty_cases:
+            with self.subTest(md=md):
+                self.assertTrue(RF.has_findings_section_items(md))
+
 
 class ReviewSaveAndDedupTest(unittest.TestCase):
     def setUp(self):
@@ -174,6 +202,7 @@ class ReviewSaveAndDedupTest(unittest.TestCase):
         core._migrate(self.con)
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.patches = [
+            mock.patch.dict(os.environ, {"TP_AGENT": ""}),
             mock.patch.object(review, "db", return_value=self.con),
             mock.patch.object(P, "db", return_value=self.con),
             mock.patch.object(review.N, "add"),
@@ -186,7 +215,7 @@ class ReviewSaveAndDedupTest(unittest.TestCase):
     def tearDown(self):
         self.con.close()
 
-    def _run_save(self, pr_url, sha, verdict, md_text, *, post=False, findings_file=None):
+    def _run_save(self, pr_url, sha, verdict, md_text, *, post=False, findings_file=None, manual=False):
         md_path = self.tmp / f"review-{sha[:7]}.md"
         md_path.write_text(md_text, encoding="utf-8")
         posted_texts: list[str] = []
@@ -205,7 +234,8 @@ class ReviewSaveAndDedupTest(unittest.TestCase):
         with mock.patch.object(review, "run", side_effect=fake_run), \
                 contextlib.redirect_stdout(out_buf), \
                 contextlib.redirect_stderr(err_buf):
-            P.review_save(pr_url, sha, verdict, str(md_path), "summary", post=post, findings_file=findings_file)
+            P.review_save(pr_url, sha, verdict, str(md_path), "summary", post=post,
+                          findings_file=findings_file, manual=manual)
         return json.loads(out_buf.getvalue()), err_buf.getvalue(), posted_texts
 
     def test_post_strips_findings_block_and_saves_structured_rows(self):
@@ -385,6 +415,75 @@ class ReviewSaveAndDedupTest(unittest.TestCase):
 
         with self.assertRaises(RF.FindingError):
             RF.update_findings_status(self.con, [ids[0]], "bogus")
+
+    def test_auto_review_requires_findings_block_or_file_and_allows_empty_array(self):
+        pr_url = "https://github.com/example/app/pull/30"
+        _seed_pr(self.con, gid="T-30", key="APP-30", repo="app", pr_url=pr_url, number=30, head_sha=SHA_1)
+
+        with mock.patch.dict(os.environ, {"TP_AGENT": "auto-review"}):
+            with self.assertRaises(SystemExit) as ex:
+                self._run_save(pr_url, SHA_1, "approve", "## Findings\n없음\n", post=True)
+            self.assertIn("```findings", str(ex.exception))
+            self.assertIn("tp review-save", str(ex.exception))
+            self.assertEqual(self.con.execute("SELECT count(*) FROM reviews").fetchone()[0], 0)
+            self.assertEqual(self.con.execute("SELECT count(*) FROM review_findings").fetchone()[0], 0)
+
+            res, err, posted = self._run_save(
+                pr_url, SHA_1, "approve", "## Findings\n없음\n\n```findings\n[]\n```\n", post=True
+            )
+            self.assertEqual(err, "")
+            self.assertTrue(res["saved"])
+            self.assertEqual(res["findings_saved"], 0)
+            self.assertNotIn("findings_warning", res)
+            self.assertNotIn("```findings", posted[0])
+
+            fpath = self.tmp / "auto-findings.json"
+            fpath.write_text("[]", encoding="utf-8")
+            res2, err2, _ = self._run_save(
+                pr_url, SHA_2, "approve", "## Findings\n없음\n", post=False, findings_file=str(fpath)
+            )
+            self.assertEqual(err2, "")
+            self.assertTrue(res2["saved"])
+
+    def test_non_auto_review_blocks_only_unstructured_findings_items_and_allows_manual_or_legacy(self):
+        pr_url = "https://github.com/example/app/pull/31"
+        _seed_pr(self.con, gid="T-31", key="APP-31", repo="app", pr_url=pr_url, number=31, head_sha=SHA_1)
+
+        # manual=False with real bullets under ## Findings and no ```findings block is blocked
+        with self.assertRaises(SystemExit) as ex:
+            self._run_save(
+                pr_url,
+                SHA_1,
+                "changes",
+                "## Findings\n- `ticket_pilot/a.py:1` (high): Missing check\n",
+                post=True,
+                manual=False,
+            )
+        self.assertIn("```findings", str(ex.exception))
+        self.assertEqual(self.con.execute("SELECT count(*) FROM reviews").fetchone()[0], 0)
+
+        # manual=False legacy plain review / empty Findings passes
+        r_plain, _, _ = self._run_save(pr_url, SHA_1, "approve", "looks good", post=False, manual=False)
+        self.assertTrue(r_plain["saved"])
+        r_empty, _, _ = self._run_save(pr_url, SHA_2, "approve", "## Findings\n없음\n", post=False, manual=False)
+        self.assertTrue(r_empty["saved"])
+
+        # manual=True without ```findings block passes even when ## Findings has items
+        r_manual, _, _ = self._run_save(
+            pr_url,
+            SHA_3,
+            "changes",
+            "## Findings\n- `ticket_pilot/a.py:1` (high): Manual note\n",
+            post=False,
+            manual=True,
+        )
+        self.assertTrue(r_manual["saved"])
+
+    def test_review_prompt_requires_findings_block_and_empty_array(self):
+        prompt = (ROOT / "prompts" / "automation_review.md").read_text(encoding="utf-8")
+        self.assertIn("REQUIRED", prompt)
+        self.assertIn("```findings\n      []\n", prompt)
+        self.assertIn("will fail and refuse to post", prompt)
 
 
 class ReviewFindingsCliTest(unittest.TestCase):

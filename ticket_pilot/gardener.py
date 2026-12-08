@@ -5,6 +5,7 @@ import argparse
 import copy
 import fcntl
 import json
+import math
 import os
 import re
 import sqlite3
@@ -801,6 +802,54 @@ def _update_runs_meta(
     meta_set(con, GARDENER_META_KEY, runs_meta)
 
 
+def _scheduled_run_env(now_utc: datetime) -> tuple[str | None, str | None, str, float]:
+    """Read scheduled auto-gardener metadata from env vars, falling back cleanly for manual CLI calls."""
+    fallback_ts = now_utc.isoformat(timespec="seconds")
+    tp_agent = (os.environ.get("TP_AGENT") or "").strip()
+    if tp_agent and tp_agent != "auto-gardener":
+        return None, None, fallback_ts, 0.0
+
+    raw_handle = (os.environ.get("TP_GARDENER_HANDLE") or "").strip() or None
+    raw_log = (os.environ.get("TP_GARDENER_LOG") or "").strip() or None
+    if not raw_log and raw_handle:
+        lp = runner.log_path(raw_handle)
+        if lp:
+            raw_log = str(lp)
+
+    raw_started = (os.environ.get("TP_GARDENER_STARTED_AT") or "").strip()
+    started_dt = _parse_ts(raw_started)
+    if started_dt is None and raw_started:
+        try:
+            val = float(raw_started)
+            if math.isfinite(val):
+                started_dt = datetime.fromtimestamp(val, timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            started_dt = None
+
+    if started_dt is None and raw_handle:
+        ts_val = runner.started_at(raw_handle)
+        if isinstance(ts_val, (int, float)) and math.isfinite(ts_val):
+            try:
+                started_dt = datetime.fromtimestamp(ts_val, timezone.utc)
+            except (ValueError, OverflowError, OSError):
+                started_dt = None
+
+    if started_dt is None and raw_log:
+        try:
+            meta = json.loads(Path(f"{raw_log}.json").read_text(encoding="utf-8"))
+            ts_val = meta.get("started") if isinstance(meta, dict) else None
+            if isinstance(ts_val, (int, float)) and math.isfinite(ts_val):
+                started_dt = datetime.fromtimestamp(ts_val, timezone.utc)
+        except (OSError, ValueError, TypeError, OverflowError):
+            started_dt = None
+
+    if started_dt is None:
+        return raw_handle, raw_log, fallback_ts, 0.0
+
+    duration_s = round(max(0.0, (now_utc - started_dt).total_seconds()), 3)
+    return raw_handle, raw_log, started_dt.isoformat(timespec="seconds"), duration_s
+
+
 def record_run(
     con: sqlite3.Connection,
     repo: str,
@@ -931,6 +980,7 @@ def record_run(
             )
             recorded_run_id = run_id
         else:
+            env_handle, env_log_path, started_at_str, duration_s = _scheduled_run_env(now_utc)
             cur = con.execute(
                 """INSERT INTO gardener_runs(
                        repo, trigger, status, summary, note, tickets_json, proposal_ids_json,
@@ -944,12 +994,12 @@ def record_run(
                     clean_note,
                     tickets_json,
                     pids_json,
-                    None,
-                    None,
+                    env_handle,
+                    env_log_path,
                     clean_error,
+                    started_at_str,
                     ts_str,
-                    ts_str,
-                    0.0,
+                    duration_s,
                     ts_str,
                 ),
             )
