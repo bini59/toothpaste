@@ -20,6 +20,7 @@ import mimetypes
 import os
 import re
 import shutil
+import threading
 import uuid
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
@@ -29,6 +30,8 @@ from urllib.parse import quote
 from . import notion_tickets
 from . import runner as R
 from .core import DATA, ROOT, UNSORTED, db, now, project_map, settings
+
+_CORE_DB = db
 
 MAX_TEXT = 32000
 REPLY_LIMIT = 200_000
@@ -374,12 +377,22 @@ def stop(ident: str) -> None:
     _conv(con, ident)
     for r in con.execute("SELECT id, handle FROM chat_messages WHERE conversation_id=? AND role='assistant' AND text IS NULL",
                          (ident,)).fetchall():
+        if log := R.log_path(r["handle"]):
+            try:
+                Path(f"{log}.stopped").write_text("1", encoding="utf-8")
+            except OSError:
+                pass
         R.stop(r["handle"])
         _, end = R.window(r["handle"])
         usage = R.turn_usage(r["handle"], end)
         con.execute(f"UPDATE chat_messages SET text=?, failed=1, finished_at=?, {_USAGE_UPDATE} WHERE id=? AND text IS NULL",
                     (R.last_message(r["handle"], REPLY_LIMIT) or "(중단했어요)", now(), *usage, r["id"]))
     con.commit()
+
+
+def was_stopped(handle: str | None) -> bool:
+    log = R.log_path(handle)
+    return bool(log and Path(f"{log}.stopped").exists())
 
 
 def prompt(p: dict, text: str) -> str:
@@ -458,7 +471,7 @@ def send(ident: str, text: str, files: list | None = None) -> int:
     try:
         handle = R.launch(p["path"], msg if resume else prompt(p, msg), f"chat-{p['id']}-{ident}", agent=agent,
                           resume=resume, split_stderr=True, images=images, add_dirs=dirs, chat_turn=(ident, turn),
-                          repo=p["repo"])
+                          repo=p["repo"], stream_events=True)
     except Exception as e:  # noqa: BLE001
         con.execute("UPDATE chat_messages SET text=?, failed=1, finished_at=? WHERE id=?",
                     (f"(에이전트를 시작하지 못했어요: {e})", now(), turn))
@@ -489,10 +502,13 @@ def _finalize(con, row) -> None:
         files = con.execute("SELECT attachments FROM chat_messages WHERE id=?", (row["id"],)).fetchone()
         failed = not (files and json.loads(files["attachments"] or "[]"))
     if not reply and failed:
-        reply = f"(답을 받지 못했어요: exit {code})"
-        err = _tail(row["handle"], 1500).strip()
-        if err:
-            reply += f"\n\n```\n{err}\n```"
+        if was_stopped(row["handle"]):
+            reply = "(중단했어요)"
+        else:
+            reply = f"(답을 받지 못했어요: exit {code})"
+            err = _tail(row["handle"], 1500).strip()
+            if err:
+                reply += f"\n\n```\n{err}\n```"
     _, end = R.window(row["handle"])
     finished_at = _finished_at(end)
     usage = R.turn_usage(row["handle"], end)
@@ -661,25 +677,115 @@ def _tail(handle: str, n: int = 4000) -> str:
         return ""
 
 
+def _close_if_worker(con) -> None:
+    if db is _CORE_DB and threading.current_thread() is not threading.main_thread():
+        con.close()
+
+
+def _serialize_message(ident: str, row: dict) -> dict:
+    m = dict(row)
+    if m["role"] == "compaction" and m["text"] is not None:
+        m["text"] = "대화가 압축됐어요"
+    handle = m.pop("handle", None)
+    m["agent"] = R.settings_of(handle).get("agent") if m["role"] == "assistant" else None
+    m["failed"] = bool(m["failed"])
+    m["attachments"] = [{"name": a["name"], "size": a["size"], "type": a["type"], "image": a["type"] in IMAGES,
+                         "url": f"/api/chat/file?id={ident}&name={quote(a['file'])}"}
+                        for a in json.loads(m["attachments"] or "[]")]
+    return m
+
+
+def turn_progress(handle: str | None) -> dict:
+    return R.stream_snapshot(handle)
+
+
+def turn_state(ident: str, turn_id: int | None = None, *, finalize: bool = True) -> dict:
+    """Inspect a conversation's running or specified turn for SSE streaming."""
+    con = db()
+    try:
+        _conv(con, ident)
+        if finalize:
+            _finalize_ids(con, [ident])
+        cols = "id, role, text, ts, handle, failed, finished_at, attachments"
+        if turn_id is not None:
+            row = con.execute(
+                f"SELECT {cols} FROM chat_messages WHERE conversation_id=? AND id=? AND role IN ('assistant', 'compaction')",
+                (ident, turn_id),
+            ).fetchone()
+            if not row:
+                raise SystemExit("없는 메시지예요")
+        else:
+            row = con.execute(
+                f"SELECT {cols} FROM chat_messages WHERE conversation_id=? "
+                "AND role IN ('assistant', 'compaction') AND text IS NULL ORDER BY id DESC LIMIT 1",
+                (ident,),
+            ).fetchone()
+            if row is None:
+                row = con.execute(
+                    f"SELECT {cols} FROM chat_messages WHERE conversation_id=? "
+                    "AND role IN ('assistant', 'compaction') ORDER BY id DESC LIMIT 1",
+                    (ident,),
+                ).fetchone()
+        if row is None:
+            return {
+                "conversation_id": ident, "turn": None, "role": None, "handle": None, "agent": None,
+                "since": None, "running": False, "status": "idle", "failed": False, "message": None,
+            }
+        r = dict(row)
+        handle = r["handle"]
+        running = r["text"] is None
+        failed = bool(r["failed"])
+        agent = R.settings_of(handle).get("agent") if r["role"] == "assistant" and handle else None
+        if running:
+            status = "running"
+            message = None
+        else:
+            if turn_id is None:
+                status = "idle"
+            elif was_stopped(handle):
+                status = "stopped"
+            elif failed:
+                status = "failed"
+            else:
+                status = "completed"
+            message = None if (r["role"] == "compaction" and failed) else _serialize_message(ident, r)
+        return {
+            "conversation_id": ident,
+            "turn": r["id"],
+            "role": r["role"],
+            "handle": handle,
+            "agent": agent,
+            "since": r["ts"],
+            "running": running,
+            "status": status,
+            "failed": failed,
+            "message": message,
+        }
+    finally:
+        _close_if_worker(con)
+
+
 def messages(ident: str) -> dict:
     con = db()
     _conv(con, ident)
     _finalize_ids(con, [ident])
     c = _conv(con, ident)
-    rows = [dict(r) for r in con.execute(
+    rows = []
+    busy = None
+    for raw in con.execute(
         "SELECT id, role, text, ts, handle, failed, finished_at, attachments FROM chat_messages "
         "WHERE conversation_id=? AND (role!='compaction' OR failed=0) ORDER BY id",
-        (ident,))]
-    busy = None
-    for m in rows:
+        (ident,),
+    ):
+        r = dict(raw)
+        handle = r["handle"]
+        m = _serialize_message(ident, r)
         if m["text"] is None:
-            busy = {"since": m["ts"], "log": _tail(m["handle"]) if m["role"] == "assistant" and m["handle"] else ""}
-        elif m["role"] == "compaction":
-            m["text"] = "대화가 압축됐어요"
-        handle = m.pop("handle")
-        m["agent"] = R.settings_of(handle).get("agent") if m["role"] == "assistant" else None
-        m["failed"] = bool(m["failed"])
-        m["attachments"] = [{"name": a["name"], "size": a["size"], "type": a["type"], "image": a["type"] in IMAGES,
-                             "url": f"/api/chat/file?id={ident}&name={quote(a['file'])}"}
-                            for a in json.loads(m["attachments"] or "[]")]
+            progress = (
+                turn_progress(handle)
+                if m["role"] == "assistant" and handle
+                else {"text": "", "tools": [], "log": ""}
+            )
+            busy = {"since": m["ts"], "turn": m["id"], **progress}
+        rows.append(m)
     return {"conversation": c, "messages": rows, "busy": busy}

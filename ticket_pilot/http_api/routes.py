@@ -62,6 +62,7 @@ ROUTES = {
         "/api/onboard/clone": Route(settings.get_clone, Query.OPTIONAL),
         "/api/chat/conversations": Route(chat.get_conversations, Query.REQUIRED),
         "/api/chat/messages": Route(chat.get_messages, Query.REQUIRED),
+        "/api/chat/stream": Route(chat.get_stream, Query.REQUIRED),
         "/api/chat/file": Route(chat.get_file, Query.REQUIRED),
         "/api/chat/inbox": Route(chat.get_inbox),
         "/api/chat/compactions": Route(chat.get_compactions, Query.OPTIONAL),

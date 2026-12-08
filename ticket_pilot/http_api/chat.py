@@ -1,10 +1,18 @@
-"""Project chat, attachments and inbox HTTP handlers."""
+"""Project chat, attachments, SSE streaming and inbox HTTP handlers."""
+import json
 import mimetypes
+import time
 from urllib.parse import quote
 
 from .. import chat as CH
+from .. import lan as L
 from .. import notifications as N
+from .. import runner as R
 from ..core import db, event
+from . import stream
+
+STREAM_POLL_INTERVAL = 0.08
+STREAM_DB_INTERVAL = 0.4
 
 
 def get_conversations(req):
@@ -19,6 +27,176 @@ def get_messages(req):
         return req._send(200, CH.messages((req.query().get("id") or [""])[0]))
     except SystemExit as e:
         return req._send(404, {"error": str(e)})
+
+
+def get_stream(req):
+    q = req.query()
+    ident = (q.get("id") or [""])[0]
+    turn_raw = (q.get("turn") or [""])[0]
+    turn_id = None
+    if turn_raw != "":
+        if not turn_raw.isascii() or not turn_raw.isdigit() or int(turn_raw) <= 0:
+            return req._send(400, {"error": "잘못된 메시지 id예요"})
+        turn_id = int(turn_raw)
+    try:
+        state = CH.turn_state(ident, turn_id)
+    except SystemExit as e:
+        return req._send(404, {"error": str(e)})
+
+    hub = stream.hub_for(req.server)
+    close_event = hub.acquire_slot()
+    if close_event is None:
+        if hub.closed:
+            return req._send(503, {"error": "서버가 종료 중이에요"})
+        return req._send(
+            503,
+            {"error": "실시간 연결 한도에 도달했어요. 잠시 뒤 다시 시도하세요"},
+            headers=[("Retry-After", "5")],
+        )
+
+    req.close_connection = True
+    try:
+        req.connection.settimeout(stream.WRITE_TIMEOUT)
+    except OSError:
+        pass
+
+    seq = 0
+
+    def emit(event_name: str, payload: dict, *, prefix: str = "") -> None:
+        nonlocal seq
+        seq += 1
+        frame = f"{prefix}id: {seq}\nevent: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
+        stream._write_frame(req, frame)
+
+    try:
+        req.send_response(200)
+        req.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        req.send_header("Cache-Control", "no-cache")
+        req.send_header("Connection", "close")
+        req.send_header("X-Accel-Buffering", "no")
+        req.end_headers()
+
+        reader = (
+            R.open_stream(state["handle"])
+            if (state["running"] and state["handle"] and state["role"] == "assistant")
+            else None
+        )
+        if reader is not None:
+            reader.poll(eof=False)
+        snap = reader.snapshot() if reader is not None else {"text": "", "tools": [], "log": ""}
+
+        emit(
+            "ready",
+            {
+                "conversation_id": ident,
+                "turn": state["turn"],
+                "role": state["role"],
+                "agent": state["agent"],
+                "running": state["running"],
+                "since": state["since"],
+                **snap,
+            },
+            prefix=f"retry: {stream.RETRY_MS}\n",
+        )
+
+        if not state["running"]:
+            emit(
+                "done",
+                {
+                    "conversation_id": ident,
+                    "turn": state["turn"],
+                    "status": state["status"],
+                    "failed": state["failed"],
+                    "message": state["message"],
+                },
+            )
+            return
+
+        active_turn = state["turn"]
+        handle = state["handle"]
+        role = state["role"]
+        if role == "compaction":
+            emit("status", {"turn": active_turn, "phase": "compacting", "detail": ""})
+
+        last_activity = time.monotonic()
+        last_auth_check = last_activity
+        last_db_check = last_activity
+
+        while not close_event.is_set() and not hub._server_is_stopping():
+            if reader is not None:
+                for ev in reader.poll(eof=False):
+                    ev_type = ev["type"]
+                    payload = {k: v for k, v in ev.items() if k != "type"}
+                    payload["turn"] = active_turn
+                    emit(ev_type, payload)
+                    last_activity = time.monotonic()
+
+            now = time.monotonic()
+            if not req.local and now - last_auth_check >= stream.HEARTBEAT_INTERVAL:
+                if L.session_login(req._cookie(), L.org()) is None:
+                    break
+                last_auth_check = now
+
+            if handle is None or not R.running(handle) or now - last_db_check >= STREAM_DB_INTERVAL:
+                last_db_check = now
+                try:
+                    state = CH.turn_state(ident, active_turn)
+                except SystemExit:
+                    emit(
+                        "done",
+                        {
+                            "conversation_id": ident,
+                            "turn": active_turn,
+                            "status": "deleted",
+                            "failed": False,
+                            "message": None,
+                        },
+                    )
+                    break
+                if state["handle"] and not handle:
+                    handle = state["handle"]
+                if role == "assistant" and reader is None and handle:
+                    reader = R.open_stream(handle)
+                    if reader is not None:
+                        for ev in reader.poll(eof=False):
+                            ev_type = ev["type"]
+                            payload = {k: v for k, v in ev.items() if k != "type"}
+                            payload["turn"] = active_turn
+                            emit(ev_type, payload)
+                            last_activity = time.monotonic()
+                if not state["running"]:
+                    if reader is not None:
+                        for ev in reader.poll(eof=True):
+                            ev_type = ev["type"]
+                            payload = {k: v for k, v in ev.items() if k != "type"}
+                            payload["turn"] = active_turn
+                            emit(ev_type, payload)
+                    stream.notify(req.server)
+                    emit(
+                        "done",
+                        {
+                            "conversation_id": ident,
+                            "turn": active_turn,
+                            "status": state["status"],
+                            "failed": state["failed"],
+                            "message": state["message"],
+                        },
+                    )
+                    break
+
+            if stream._peer_closed(req.connection):
+                break
+
+            now = time.monotonic()
+            if now - last_activity >= stream.HEARTBEAT_INTERVAL:
+                stream._write_frame(req, b": keep-alive\n\n")
+                last_activity = now
+
+            close_event.wait(timeout=STREAM_POLL_INTERVAL)
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError, ValueError):
+        pass
+    finally:
+        hub.release_slot()
 
 
 def get_compactions(req):

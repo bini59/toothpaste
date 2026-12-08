@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
@@ -215,14 +216,17 @@ def _conversation_id(event: dict) -> str | None:
     return None
 
 
-def run_turn(log: str, cmd: list[str], *, saved_key: str | None = None) -> int:
+def run_turn(log: str, cmd: list[str], *, saved_key: str | None = None, stream_events: bool = False) -> int:
     """Adapt one stdin prompt to agy's streaming protocol and publish its final response and conversation ID."""
     request = {"event": "user", "message": {"content": sys.stdin.read()}}
     env = None
     if saved_key:
         cmd = [cmd[0], *SETTINGS, *cmd[1:]]
         env = {**os.environ, "GEMINI_API_KEY": saved_key}
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", env=env) as proc:
+    with ExitStack() as stack:
+        proc = stack.enter_context(subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                    text=True, encoding="utf-8", env=env))
+        stream_out = stack.enter_context(open(f"{log}.stream.jsonl", "a", encoding="utf-8")) if stream_events else None
         try:
             proc.stdin.write(json.dumps(request) + "\n")
             proc.stdin.flush()
@@ -242,6 +246,9 @@ def run_turn(log: str, cmd: list[str], *, saved_key: str | None = None) -> int:
                 continue
             if not isinstance(event, dict):
                 continue
+            if stream_out is not None:
+                stream_out.write(line if line.endswith("\n") else line + "\n")
+                stream_out.flush()
             if saved_sid is None and (sid := _conversation_id(event)):
                 Path(f"{log}.conversation").write_text(sid)
                 saved_sid = sid
@@ -268,4 +275,5 @@ if __name__ == "__main__":
     from ticket_pilot.core import secret_get
 
     os.environ["PATH"] = agent_path
-    sys.exit(run_turn(sys.argv[1], sys.argv[2:], saved_key=secret_get(SERVICE, API_KEY)))
+    sys.exit(run_turn(sys.argv[1], sys.argv[2:], saved_key=secret_get(SERVICE, API_KEY),
+                      stream_events=os.environ.get("TP_STREAM_EVENTS") == "1"))
