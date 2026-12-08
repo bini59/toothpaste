@@ -18,6 +18,7 @@ UNSORTED = core.UNSORTED
 MODES = ("staging", "direct", "promote", "all")
 MERGES = ("merge", "squash")
 VERSIONS = ("npm-patch",)
+NOTIFICATION_PRIORITIES = core.NOTIFICATION_PRIORITIES
 AGENTS = ("codex", "claude", "agy")
 # reasoning effort per agent CLI: claude --effort accepts these; codex models list theirs in `codex debug models`
 # (this is the union; a catalog model only takes its own levels, see agent_models)

@@ -6,7 +6,7 @@ import json
 import re
 from contextlib import contextmanager
 
-from .records import event, meta_get, meta_set, now
+from .records import event, infer_notification_priority, meta_get, meta_set, now
 from .schema import GARDENER_TABLES, PROJECT_TABLES, REVIEW_FINDINGS_TABLES, ROUTINE_TABLES
 
 
@@ -46,7 +46,7 @@ def norm_projects(projects: list) -> list:
 
 
 _COLUMNS = {
-    "notifications": {"history_id": "TEXT"},
+    "notifications": {"history_id": "TEXT", "priority": "TEXT"},
     "notion_status_queue": {"next_attempt_at": "REAL NOT NULL DEFAULT 0"},
     # source: NULL = AI review, 'check' = tp check failure sent back to the agent through the same rework flow
     "reviews": {"rework_at": "TEXT", "source": "TEXT", "manual": "INTEGER", "agent_log": "TEXT"},
@@ -227,6 +227,13 @@ def _backfill(con, added):
         con.execute("""UPDATE tickets SET done_at=COALESCE(
                          (SELECT MAX(COALESCE(prod_at, merged_at)) FROM prs WHERE ticket_gid=tickets.gid),
                          asana_modified_at, ?) WHERE stage IN ('done','closed')""", (now(),))
+    if ("notifications", "priority") in added:
+        rows = con.execute("SELECT id, kind, title FROM notifications WHERE priority IS NULL").fetchall()
+        if rows:
+            con.executemany(
+                "UPDATE notifications SET priority=? WHERE id=?",
+                [(infer_notification_priority(r["kind"], r["title"]), r["id"]) for r in rows],
+            )
 
 
 # TP-121 moved the two defaults above under ~/tp-work. An install from before that keeps these (pin_legacy_roots).

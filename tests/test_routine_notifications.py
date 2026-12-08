@@ -47,7 +47,9 @@ class RoutineNotificationTest(unittest.TestCase):
         return dict(routine), dict(run)
 
     def _alerts(self):
-        return self.con.execute("SELECT * FROM notifications WHERE kind='routine' ORDER BY id ASC").fetchall()
+        return self.con.execute(
+            "SELECT * FROM notifications WHERE kind IN ('routine_done', 'routine_failed') ORDER BY id ASC"
+        ).fetchall()
 
     def test_notify_mode_policies_and_titles(self):
         # always: completed (even with [NO_ALERT]), failed, timeout notify; stopped is skipped
@@ -88,10 +90,10 @@ class RoutineNotificationTest(unittest.TestCase):
         self.assertIsNone(N.routine(self.con, r_always, run_running))
 
         alerts = self._alerts()
-        self.assertEqual([a["title"] for a in alerts], [
-            "[자동화] 아침 점검 완료",
-            "[자동화 실패] 아침 점검",
-            "[자동화 시간 초과] 아침 점검",
+        self.assertEqual([(a["kind"], a["priority"], a["title"]) for a in alerts], [
+            ("routine_done", "info", "[자동화] 아침 점검 완료"),
+            ("routine_failed", "urgent", "[자동화 실패] 아침 점검"),
+            ("routine_failed", "urgent", "[자동화 시간 초과] 아침 점검"),
         ])
         self.assertEqual(alerts[0]["href"], f"#automations/r_always/runs/{run_ok['id']}")
         self.assertEqual(alerts[0]["body"], "변경 없음")
@@ -176,7 +178,8 @@ class RoutineNotificationTest(unittest.TestCase):
             self.assertEqual(items[0], {
                 "id": nid,
                 "ts": "2026-10-21T09:05:00+00:00",
-                "kind": "routine",
+                "kind": "routine_done",
+                "priority": "info",
                 "ticket_gid": None,
                 "title": "[자동화] 특수문자 루틴 완료",
                 "body": "요약입니다",
@@ -241,10 +244,10 @@ class RoutineNotificationTest(unittest.TestCase):
 
         alerts = self._alerts()
         self.assertEqual(
-            [(a["title"], a["href"]) for a in alerts],
+            [(a["kind"], a["priority"], a["title"], a["href"]) for a in alerts],
             [
-                ("[자동화] 항상 알림 완료", f"#automations/{r_always['id']}/runs/{run_a['id']}"),
-                ("[자동화 실패] 오류 알림", f"#automations/{r_err['id']}/runs/{run_c['id']}"),
+                ("routine_done", "info", "[자동화] 항상 알림 완료", f"#automations/{r_always['id']}/runs/{run_a['id']}"),
+                ("routine_failed", "urgent", "[자동화 실패] 오류 알림", f"#automations/{r_err['id']}/runs/{run_c['id']}"),
             ],
         )
         self.assertTrue(routines.get_run(self.con, run_b["id"])["notify_skipped"])
@@ -275,6 +278,7 @@ class RoutineNotificationTest(unittest.TestCase):
 
         alerts = self._alerts()
         self.assertEqual(len(alerts), 1)
+        self.assertEqual((alerts[0]["kind"], alerts[0]["priority"]), ("routine_failed", "urgent"))
         self.assertEqual(alerts[0]["title"], "[자동화 실패] 시작 실패 루틴")
         self.assertEqual(alerts[0]["body"], "cli missing\ndetail line")
         never_run = routines.list_runs(self.con, r_never["id"])[0]

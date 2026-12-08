@@ -1592,12 +1592,16 @@ class DashboardHTTPTest(unittest.TestCase):
         code, proj_data, _ = self.call("GET", "/api/projects")
         self.assertEqual(code, 200)
         self.assertEqual(proj_data["notifications_unread"], 1)
+        self.assertEqual(proj_data["notifications_summary"], {"total": 1, "urgent": 0, "action": 0, "info": 1, "actionable": 0})
+        self.assertEqual(proj_data["notifications_push_min_priority"], "action")
 
         code, inbox_data, _ = self.call("GET", "/api/chat/inbox")
         self.assertEqual(code, 200)
+        self.assertEqual(inbox_data["notifications_summary"], {"total": 1, "urgent": 0, "action": 0, "info": 1, "actionable": 0})
+        self.assertEqual(inbox_data["notifications_push_min_priority"], "action")
         [alert] = inbox_data["notifications"]
         self.assertEqual(alert["id"], alert_id)
-        self.assertEqual(alert["kind"], "routine")
+        self.assertEqual((alert["kind"], alert["priority"]), ("routine_done", "info"))
         self.assertEqual(alert["title"], "[자동화] SSE 루틴 완료")
         self.assertEqual(alert["body"], "이상 없음")
         self.assertEqual(alert["href"], f"#automations/r_sse/runs/{run_id}")
@@ -1689,3 +1693,84 @@ class DashboardHTTPTest(unittest.TestCase):
         fps_empty = stream._fingerprints(ro_empty)
         self.assertEqual(set(fps_empty), set(stream.TOPICS))
         self.assertFalse(ro_empty.in_transaction)
+
+    def test_notifications_priority_summary_filtering_and_selective_read_all(self):
+        # Create one chat reply and notifications across all three priorities (plus a legacy NULL-priority row).
+        with self.con:
+            self.con.execute("INSERT INTO chat_conversations(id, project_id, repo, title, updated_at, read_id) "
+                             "VALUES ('c_note', 'demo', 'dashboard', 'Chat', '2026-10-21T09:00:00Z', 0)")
+            msg_id = self.con.execute(
+                "INSERT INTO chat_messages(conversation_id, role, text, ts, finished_at) "
+                "VALUES ('c_note', 'assistant', 'reply', '2026-10-21T09:01:00Z', '2026-10-21T09:01:00Z')"
+            ).lastrowid
+            n_urg = notifications.add(self.con, "deploy_failed", "배포 실패", "boom", "#release")
+            n_act = notifications.add(self.con, "gardener_proposal", "제안 1건", "detail", "#gardener")
+            n_inf = notifications.add(self.con, "deploy_done", "배포 완료", "ok", "#release")
+            n_leg = self.con.execute(
+                "INSERT INTO notifications(ts, kind, priority, title, body, href) "
+                "VALUES ('2026-10-21T09:02:00Z', 'review', NULL, 'DEMO-1 PR #1 AI 리뷰: 승인', 'ok', '#board')"
+            ).lastrowid
+
+        expected_summary = {"total": 4, "urgent": 1, "action": 2, "info": 1, "actionable": 3}
+        code, proj, _ = self.call("GET", "/api/projects")
+        self.assertEqual(code, 200)
+        self.assertEqual(proj["notifications_unread"], 4)
+        self.assertEqual(proj["notifications_summary"], expected_summary)
+        self.assertEqual(proj["notifications_push_min_priority"], "action")
+
+        code, inbox, _ = self.call("GET", "/api/chat/inbox")
+        self.assertEqual(code, 200)
+        self.assertEqual(inbox["notifications_summary"], expected_summary)
+        self.assertEqual({n["id"]: n["priority"] for n in inbox["notifications"]},
+                         {n_urg: "urgent", n_act: "action", n_inf: "info", n_leg: "action"})
+
+        # Filtering by priority/kind returns matching rows while keeping full unread summary.
+        code, urg_only, _ = self.call("GET", "/api/chat/inbox?priority=urgent")
+        self.assertEqual(code, 200)
+        self.assertEqual([n["id"] for n in urg_only["notifications"]], [n_urg])
+        self.assertEqual(urg_only["notifications_summary"], expected_summary)
+        code, multi, _ = self.call("GET", "/api/chat/inbox?priority=action,info&kind=gardener_proposal")
+        self.assertEqual(code, 200)
+        self.assertEqual([n["id"] for n in multi["notifications"]], [n_act])
+        self.assertEqual(self.call("GET", "/api/chat/inbox?priority=bogus")[0], 400)
+
+        # Updating push_min_priority via /api/config reflects on both /api/projects and /api/chat/inbox.
+        self.assertEqual(
+            self.call("POST", "/api/config", {"scope": "global", "value": {"notifications": {"push_min_priority": "urgent"}}})[0],
+            200,
+        )
+        self.assertEqual(self.call("GET", "/api/projects")[1]["notifications_push_min_priority"], "urgent")
+        self.assertEqual(self.call("GET", "/api/chat/inbox")[1]["notifications_push_min_priority"], "urgent")
+
+        # Invalid notification priority in /api/chat/read-all must fail 400 before marking chat items read.
+        self.assertEqual(
+            self.call("POST", "/api/chat/read-all", {"items": [{"id": "c_note", "upto": msg_id}], "notifications_priority": "bad"})[0],
+            400,
+        )
+        self.assertEqual(len(self.call("GET", "/api/chat/inbox")[1]["items"]), 1)
+
+        # /api/notifications/read-all with priority=info clears only info, leaving urgent and action intact.
+        code, res, _ = self.call("POST", "/api/notifications/read-all", {"priority": "info", "upto": n_leg})
+        self.assertEqual((code, res), (200, {"ok": True, "marked": 1}))
+        self.assertEqual(self.call("GET", "/api/projects")[1]["notifications_summary"],
+                         {"total": 3, "urgent": 1, "action": 2, "info": 0, "actionable": 3})
+
+        # Add a fresh info notification, then use /api/chat/read-all with notifications_priority=info.
+        with self.con:
+            n_inf2 = notifications.add(self.con, "routine_done", "[자동화] 완료", "ok", "#automations/r1")
+        code, res, _ = self.call("POST", "/api/chat/read-all", {
+            "items": [{"id": "c_note", "upto": msg_id}],
+            "notifications_upto": n_inf2,
+            "notifications_priority": "info",
+        })
+        self.assertEqual((code, res), (200, {"ok": True}))
+        inbox_after = self.call("GET", "/api/chat/inbox")[1]
+        self.assertEqual(inbox_after["items"], [])
+        self.assertEqual({n["id"] for n in inbox_after["notifications"]}, {n_urg, n_act, n_leg})
+
+        # Marking all remaining alerts read via /api/notifications/read-all with no priority clears the rest.
+        code, res, _ = self.call("POST", "/api/notifications/read-all", {})
+        self.assertEqual((code, res), (200, {"ok": True, "marked": 3}))
+        self.assertEqual(self.call("GET", "/api/projects")[1]["notifications_summary"],
+                         {"total": 0, "urgent": 0, "action": 0, "info": 0, "actionable": 0})
+        self.assertEqual(self.call("POST", "/api/notifications/read-all", {"priority": "bad"})[0], 400)

@@ -17,6 +17,7 @@ from .config_schema import (
     DEPLOY_KEYS,
     MERGES,
     MODES,
+    NOTIFICATION_PRIORITIES,
     PROJECT_ID,
     VERSIONS,
     ConfigError,
@@ -167,6 +168,13 @@ def _validate_global(st: dict, pm: dict, err: list[str], *, models_loader=None) 
         need(isinstance(gd.get("enabled"), bool), "global.garden.enabled", "true 또는 false여야 해요")
     else:
         err.append("global.garden: 객체여야 해요")
+    nt = st.get("notifications")
+    if isinstance(nt, dict):
+        need(not set(nt) - {"push_min_priority"}, "global.notifications", "push_min_priority만 쓸 수 있어요")
+        need(nt.get("push_min_priority") in NOTIFICATION_PRIORITIES, "global.notifications.push_min_priority",
+             f"{', '.join(NOTIFICATION_PRIORITIES)} 중 하나여야 해요")
+    else:
+        err.append("global.notifications: 객체여야 해요")
     need(_int((st.get("deploy") or {}).get("deploy_timeout_min"), 5, 240), "global.deploy.deploy_timeout_min",
          "5~240분 사이 정수여야 해요")
     gi = st.get("github_issues")

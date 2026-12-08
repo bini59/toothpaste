@@ -31,6 +31,7 @@ from .config_schema import (
     MERGES,
     MODELS_TTL_S,
     MODES,
+    NOTIFICATION_PRIORITIES,
     PROJECT_ID,
     PROJECT_SOURCES,
     READ_ONLY,
