@@ -498,6 +498,7 @@ export type GlobalConf = Record<string, unknown> & {
   deploy: { deploy_timeout_min: number; [k: string]: unknown };
   update: { auto: boolean; check_min: number };
   garden: GardenGlobalConf;
+  notifications?: NotificationsGlobalConf;
   github_issues: Record<string, string>;
   hidden_projects: Record<string, string>;
 };
@@ -594,6 +595,7 @@ export interface ConfigState {
   versions: string[];
   agents: string[];
   agent_efforts: Record<string, string[]>;
+  notification_priorities?: NotificationPriority[];
   check_runs: Record<string, TrialRun>;
   /** Asana projects known from the settings and synced tickets: gid -> name */
   projects: Record<string, string>;
@@ -634,6 +636,37 @@ export interface Project {
   last_at: string | null;
 }
 
+export type NotificationPriority = "urgent" | "action" | "info";
+export type NotificationKind =
+  | "blocked"
+  | "deploy_failed"
+  | "update_failed"
+  | "routine_failed"
+  | "ms_ready"
+  | "review_approved"
+  | "gardener_proposal"
+  | "deploy_done"
+  | "review_changes"
+  | "gardener_ticket"
+  | "routine_done"
+  | "update_skipped"
+  | "review"
+  | "deploy"
+  | "routine"
+  | "gardener";
+
+export interface NotificationSummary {
+  total: number;
+  urgent: number;
+  action: number;
+  info: number;
+  actionable: number;
+}
+
+export interface NotificationsGlobalConf {
+  push_min_priority: NotificationPriority;
+}
+
 /** 수신함 (/api/chat/inbox): a conversation with unread replies; preview/at/failed are of its newest reply */
 export interface InboxItem {
   id: string;
@@ -646,11 +679,12 @@ export interface InboxItem {
   failed: boolean;
   at: string;
 }
-/** 수신함 alert (TP-105, notifications table): review, ms_ready, deploy, blocked, routine, or gardener */
+/** 수신함 alert (TP-105, TOOTHPASTE-285, notifications table) */
 export interface InboxNotification {
   id: number;
   ts: string;
-  kind: "review" | "ms_ready" | "deploy" | "blocked" | "routine" | "gardener";
+  kind: NotificationKind | (string & {});
+  priority?: NotificationPriority;
   ticket_gid: string | null;
   title: string;
   body: string;
@@ -660,6 +694,13 @@ export interface InboxNotification {
   pr_url?: string;
   ticket_key: string | null;
   ticket_url: string | null;
+}
+
+export interface InboxResponse {
+  items: InboxItem[];
+  notifications: InboxNotification[];
+  notifications_summary?: NotificationSummary;
+  notifications_push_min_priority?: NotificationPriority;
 }
 
 /** 프로젝트 추가 wizard (/api/onboard/*) */

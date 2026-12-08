@@ -1,8 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { fetchState, getJson, post, postJson } from "../api";
-import type { AgentUsage, InboxNotification, Project, State } from "../types";
+import type {
+  AgentUsage,
+  InboxNotification,
+  InboxResponse,
+  NotificationPriority,
+  NotificationSummary,
+  Project,
+  State,
+} from "../types";
 import type { Tab } from "./navigation";
+import { normalizeNotificationPriority, selectBrowserPushAlerts } from "./notifications";
 import {
   invalidateDashboardQueries,
   invalidateNotificationQueries,
@@ -78,7 +87,12 @@ export function useAgentUsage() {
   return { usage: query.data ?? EMPTY_USAGE, loadUsage };
 }
 
-type ProjectSummary = { projects: Project[]; notifications_unread: number };
+type ProjectSummary = {
+  projects: Project[];
+  notifications_unread: number;
+  notifications_summary?: NotificationSummary;
+  notifications_push_min_priority?: NotificationPriority;
+};
 
 export function useDashboardProjects() {
   const queryClient = useQueryClient();
@@ -98,7 +112,9 @@ export function useDashboardProjects() {
   useInboxNotifications(query.data ?? null, onNotificationRead);
   return {
     projects: query.data?.projects ?? null,
-    nAlerts: query.data?.notifications_unread || 0,
+    nAlerts: query.data?.notifications_summary?.actionable ?? query.data?.notifications_unread ?? 0,
+    notificationSummary: query.data?.notifications_summary ?? null,
+    pushMinPriority: normalizeNotificationPriority(query.data?.notifications_push_min_priority, "action"),
     projectsError: query.error ? queryErrorMessage(query.error) : "",
     loadProjects,
   };
@@ -123,10 +139,14 @@ function useInboxNotifications(summary: ProjectSummary | null, onRead: () => voi
     const baseline = !baselined.current;
     const ctrl = new AbortController();
     pending.current = ctrl;
-    void withTimeout((s) => getJson<{ notifications: InboxNotification[] }>("/api/chat/inbox", s), ctrl.signal)
-      .then(({ notifications }) => {
+    void withTimeout((s) => getJson<InboxResponse>("/api/chat/inbox", s), ctrl.signal)
+      .then((res) => {
         if (ctrl.signal.aborted) return;
-        notifyNew(notifications, baseline, onRead);
+        const minPriority = normalizeNotificationPriority(
+          res.notifications_push_min_priority ?? summary.notifications_push_min_priority,
+          "action",
+        );
+        notifyNew(res.notifications, baseline, minPriority, onRead);
         baselined.current = true;
       })
       .catch(() => {
@@ -139,13 +159,19 @@ function useInboxNotifications(summary: ProjectSummary | null, onRead: () => voi
 }
 
 /** An initial load advances the shared watermark without showing the existing alerts (TP-134). */
-function notifyNew(notifications: InboxNotification[], baseline: boolean, onRead: () => void) {
+function notifyNew(
+  notifications: InboxNotification[],
+  baseline: boolean,
+  minPriority: NotificationPriority,
+  onRead: () => void,
+) {
   const seen = Number(localStorage.getItem("tp.notified") || 0);
-  const fresh = notifications.filter((a) => a.id > seen).sort((a, b) => a.id - b.id);
-  if (!fresh.length) return;
-  localStorage.setItem("tp.notified", String(fresh[fresh.length - 1].id));
-  if (baseline || typeof Notification === "undefined" || Notification.permission !== "granted") return;
-  for (const a of fresh) {
+  const { nextSeenId, toPush } = selectBrowserPushAlerts(notifications, seen, minPriority);
+  if (nextSeenId !== null) {
+    localStorage.setItem("tp.notified", String(nextSeenId));
+  }
+  if (baseline || typeof Notification === "undefined" || Notification.permission !== "granted" || !toPush.length) return;
+  for (const a of toPush) {
     let note: Notification;
     try {
       note = new Notification(a.title, { body: a.body, icon: "/icon.svg", tag: `tp-${a.id}` });
