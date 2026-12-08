@@ -24,6 +24,43 @@ _FENCE_CLOSE_RE = re.compile(r"^[ \t]{0,3}(`+|~+)[ \t]*$")
 _FINDINGS_INFO_RE = re.compile(r"^(?:findings(?:\s+json)?|json\s+findings)$", re.IGNORECASE)
 _LEADING_DOT_SLASH_RE = re.compile(r"^(?:\./)+")
 _TRAILING_LINE_RE = re.compile(r":\d+(?:-\d+)?$")
+_HEADING_RE = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+_FINDINGS_HEADING_RE = re.compile(r"^findings\b", re.IGNORECASE)
+_HR_RE = re.compile(r"^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_TABLE_SEP_RE = re.compile(r"^\|?[\s:-]+\|[\s|:-]*$")
+_LIST_PREFIX_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
+_PRE_EXISTING_RE = re.compile(r"\bpre-existing\b", re.IGNORECASE)
+_NO_FINDINGS_EXACT = frozenset({
+    "없음",
+    "없습니다",
+    "특이사항 없음",
+    "특이사항 없습니다",
+    "지적 사항 없음",
+    "지적 사항 없습니다",
+    "지적사항 없음",
+    "지적사항 없습니다",
+    "새로운 지적 없음",
+    "신규 지적 없음",
+    "발견된 문제 없음",
+    "발견된 지적 없음",
+    "이슈 없음",
+    "문제 없음",
+    "해당 없음",
+    "none",
+    "n/a",
+    "no findings",
+    "no new findings",
+    "no issues",
+    "no issues found",
+    "nothing",
+})
+_NO_FINDINGS_KO_RE = re.compile(
+    r"^(?:새로운|신규|추가|발견된)?\s*(?:지적\s*사항|지적|이슈|문제)(?:이|가|은|는)?\s*없(?:음|습니다)\.?$"
+)
+_NO_FINDINGS_EN_RE = re.compile(
+    r"^no\s+(?:new\s+)?(?:findings|issues)(?:\s+(?:found|in\s+(?:this\s+)?(?:pr|diff|round(?:\s+\d+)?)|for\s+this\s+pr))?\.?$",
+    re.IGNORECASE,
+)
 
 
 class FindingError(ValueError):
@@ -165,6 +202,62 @@ def parse_findings_blocks(blocks: list[str]) -> tuple[list[dict[str, str]], list
         all_findings.extend(items)
         all_warnings.extend(warnings)
     return all_findings, all_warnings
+
+
+def has_findings_section_items(markdown: str) -> bool:
+    """Return True if markdown has substantive non-pre-existing items under a Findings heading."""
+    fence: tuple[str, int] | None = None
+    section_level: int | None = None
+    in_pre_existing_sub = False
+
+    for line in (markdown or "").splitlines():
+        if fence is not None:
+            if _is_closing_fence(line, fence[0], fence[1]):
+                fence = None
+            continue
+
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match:
+            marker, raw_info = fence_match.group(1), fence_match.group(2).strip()
+            if not (marker[0] == "`" and "`" in raw_info):
+                fence = (marker[0], len(marker))
+                continue
+
+        heading_match = _HEADING_RE.match(line)
+        if heading_match:
+            level = len(heading_match.group(1))
+            title = heading_match.group(2).strip()
+            if section_level is None:
+                if _FINDINGS_HEADING_RE.match(title):
+                    section_level = level
+                    in_pre_existing_sub = False
+            elif level <= section_level:
+                section_level = level if _FINDINGS_HEADING_RE.match(title) else None
+                in_pre_existing_sub = False
+            else:
+                in_pre_existing_sub = bool(_PRE_EXISTING_RE.search(title))
+            continue
+
+        if section_level is None or in_pre_existing_sub:
+            continue
+
+        stripped = line.strip()
+        if not stripped or _HR_RE.match(stripped) or _TABLE_SEP_RE.match(stripped):
+            continue
+
+        text = _LIST_PREFIX_RE.sub("", stripped).strip()
+        if not text or _PRE_EXISTING_RE.search(text):
+            continue
+
+        norm = text.strip("*_() \t").rstrip(".!").strip("*_() \t")
+        low = " ".join(norm.lower().split())
+        if not low:
+            continue
+        if low in _NO_FINDINGS_EXACT or _NO_FINDINGS_KO_RE.match(low) or _NO_FINDINGS_EN_RE.match(low):
+            continue
+        return True
+
+    return False
 
 
 def save_findings(

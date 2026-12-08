@@ -146,6 +146,22 @@ def review_save(pr_url: str, sha: str, verdict: str, file: str, summary: str, po
             raise SystemExit(f"screenshot not found: {f}")
     if findings_file is not None and not Path(findings_file).is_file():
         raise SystemExit(f"findings file not found: {findings_file}")
+    is_auto_review = os.environ.get("TP_AGENT") == "auto-review"
+    has_findings_input = (findings_file is not None) or bool(raw_blocks)
+    if not manual and not has_findings_input:
+        if is_auto_review:
+            raise SystemExit(
+                "missing ```findings block (or --findings file) in auto-review output: "
+                "append a ```findings fenced JSON array at the end of the review markdown "
+                "(use ```findings\n[]\n``` when there are no new findings, excluding pre-existing) "
+                "and re-run `tp review-save`"
+            )
+        if RF.has_findings_section_items(body):
+            raise SystemExit(
+                "review markdown lists items under `## Findings` without a ```findings block (or --findings file): "
+                "append a ```findings fenced JSON array at the end of the review markdown "
+                "(or pass --findings <json>; use [] if only pre-existing) and re-run `tp review-save`"
+            )
     if findings_file is not None:
         try:
             findings_text = Path(findings_file).read_text(encoding="utf-8")

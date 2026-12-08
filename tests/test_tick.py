@@ -6,6 +6,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -14,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import automation, cli, core, precheck, tick, wake
+from ticket_pilot import accounts, automation, cli, config as G, core, gardener, precheck, runner, tick, wake
 from ticket_pilot.storage import connection
 
 
@@ -472,3 +473,58 @@ class CliTest(unittest.TestCase):
                 "scope": {"ticket_keys": ["APP-1"]},
             })
         chk_tick.assert_called_once_with(force_ci=True, ticket_keys=["APP-1"])
+
+    def test_tick_gardener_launch_connects_schedule_log_and_duration(self):
+        con = self.db()
+        repo_dir = self.data / "app"
+        repo_dir.mkdir()
+        doc = core.effective_config({
+            "settings": {"garden": {"enabled": True}},
+            "project_map": {
+                "repos": {"app": {"path": str(repo_dir), "github": "org/app", "garden": {"enabled": True}}},
+            },
+        })
+        G.save(con, doc, actor="test")
+
+        db_path = self.data / "tp.db"
+        procs: list[subprocess.Popen] = []
+        real_popen = subprocess.Popen
+
+        def capture_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            procs.append(proc)
+            return proc
+
+        cmd = [
+            sys.executable,
+            "-c",
+            (
+                "import subprocess, sys, time; "
+                "time.sleep(0.05); "
+                "sys.exit(subprocess.run([sys.executable, '-m', 'ticket_pilot.cli', "
+                "'gardener', 'record', '--repo', 'app', '--note', 'tick-sched', '--json']).returncode)"
+            ),
+        ]
+        with mock.patch.object(runner, "LOGS", self.data / "agents"), \
+                mock.patch.object(runner, "settings", return_value={"agent": "claude", "owner_name": "Tester"}), \
+                mock.patch.object(runner, "asana_rules", return_value=""), \
+                mock.patch.object(runner, "gh_env", side_effect=lambda env, **_: env), \
+                mock.patch.object(accounts, "agent_env", return_value={}), \
+                mock.patch.object(runner, "command", return_value=cmd), \
+                mock.patch.object(runner.subprocess, "Popen", side_effect=capture_popen), \
+                mock.patch.dict(os.environ, {"TP_DB": str(db_path), "PYTHONPATH": str(core.ROOT)}):
+            handle = tick._launch(con, "gardener", "automation_gardener.md")
+        self.assertEqual(len(procs), 1)
+        self.assertEqual(procs[0].wait(timeout=10), 0)
+        self.assertEqual(runner.agent_state(handle), (False, 0))
+
+        runs = gardener.list_runs(con, repo="app")
+        self.assertEqual(len(runs), 1)
+        run = runs[0]
+        self.assertEqual(run["trigger"], "schedule")
+        self.assertEqual(run["handle"], handle)
+        self.assertEqual(run["log_path"], str(runner.log_path(handle)))
+        self.assertGreater(run["duration_s"], 0.0)
+        log_tail = gardener.read_run_log(con, run["id"])
+        self.assertEqual(log_tail["log_path"], str(runner.log_path(handle)))
+        self.assertIn("tick-sched", log_tail["stdout"])
