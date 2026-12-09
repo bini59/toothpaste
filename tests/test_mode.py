@@ -360,7 +360,7 @@ class ModeTest(unittest.TestCase):
         self.docker.calls = []
         self.run_agents(apply=True)
         y = M.OVERRIDE.read_text()
-        self.assertIn('TP_HOME: "%s"' % self.home, y)
+        self.assertIn(f'TP_HOME: "{self.home}"', y)
         self.assertIn(f'source: "{self.t / "repoA"}"', y)
         self.assertIn("tp-host-home", y)
         self.assert_settings_only(y, self.home)

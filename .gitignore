@@ -5,6 +5,7 @@ config/project_map.json
 __pycache__/
 *.pyc
 .DS_Store
+.ruff_cache/
 
 # web (React/Vite)
 web/node_modules/

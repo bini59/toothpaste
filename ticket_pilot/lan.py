@@ -75,7 +75,7 @@ def public_url() -> str | None:
         return None
     try:
         p = urlsplit(raw)
-        p.port  # raises on a bad port
+        _ = p.port  # raises on a bad port
     except ValueError:
         return None
     if p.scheme != "https" or not p.hostname or "@" in p.netloc or p.path or p.query or p.fragment:
@@ -283,7 +283,7 @@ def login_start(ip: str, seen: str | None = None) -> dict:
 
 def _member_login(tok: str, org: str) -> str:
     login = _api("/user", tok).get("login")
-    if is_admin(login):
+    if login and is_admin(login):
         return login
     if not org:  # Docker mode without TP_ORG
         raise LoginError(f"{login or '이 계정'}은(는) 이 대시보드에 로그인할 수 없어요 (TP_ADMINS에 없어요)")

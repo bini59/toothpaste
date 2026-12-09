@@ -21,7 +21,7 @@ from .common import (
     GardenerConflict,
     GardenerError,
     GardenerNotFound,
-    _assignee_for_project,
+    _assignee_for_project,  # noqa: F401
     repo_config,
 )
 from .proposals import (

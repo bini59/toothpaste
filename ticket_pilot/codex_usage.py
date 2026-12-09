@@ -170,7 +170,7 @@ def fetch() -> dict:
         buckets, _account = collect()
     except UsageError as e:
         return {"error": e.code}
-    except Exception:  # a background daemon thread must not die on an unexpected CLI/runtime failure
+    except Exception:  # noqa: BLE001  a background daemon thread must not die on an unexpected CLI/runtime failure
         return {"error": "unavailable"}
     # no readable window (renamed fields, a plan without limits): an error, so merge() keeps the last good buckets
     return {"buckets": buckets} if buckets else {"error": "invalid_response"}

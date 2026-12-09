@@ -168,7 +168,7 @@ def _query(client, cfg):
         else:
             continue
         filters.append({"property": col["name"], col["type"]: condition})
-    body = {"result_type": "page"}
+    body: dict[str, object] = {"result_type": "page"}
     if filters:
         body["filter"] = filters[0] if len(filters) == 1 else {"and": filters}
     return client.items(f"/data_sources/{cfg['data_source_id']}/query", body), schema

@@ -10,6 +10,8 @@ ticket-pilot (`bin/tp`, `web/`): ticket -> worktree + headless agent -> PR -> AI
   `TP_DB=/tmp/x.db bin/tp config set global.asana_workspace_gid '"1"'`
   `TP_DB=/tmp/x.db TP_ASANA_FIXTURE=<json> bin/tp sync`
 - **Checks**:
+  `ruff check .`
+  `pyright`
   `python3 scripts/run_unit_tests.py`
   `cd web && npm ci && npm run build && npm run check`
   `scripts/oss-check.sh`

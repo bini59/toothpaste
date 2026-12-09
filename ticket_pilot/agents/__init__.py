@@ -6,9 +6,10 @@ keep their no-transcript behavior. Add a tool by writing a module with a Session
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Protocol
 
 # (input, cache_read, cache_creation, output, context of the last call); all None when no call was counted
 Usage = tuple
@@ -24,7 +25,7 @@ def timestamp(value) -> float | None:
 
 
 class SessionReader(Protocol):
-    def locate(self, meta: dict, session: str, *, subagents: bool = False) -> Path | None:
+    def locate(self, meta: dict, session: str | None, *, subagents: bool = False) -> Path | None:
         """The session file of an execution, from its runner metadata (<log>.json) and session id."""
 
     def read(self, path: Path, start: float, end: float | None, *,
