@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -12,10 +11,10 @@ from . import milestone as M
 from . import notifications as N
 from . import runner as R
 from . import wake
-from .core import db, event, feature_base, gh_json, meta_set, now, orca_json, repo_rules, run, settings
+from .core import db, event, feature_base, gh_json, meta_set, now, repo_rules, run, settings
 
 
-# ws_comment prefix of a run that broke a brief rule (audit_pushes / merged during the agent); shows as 막힘
+# ws_comment prefix of a run that broke a brief rule (_audit_repo_pushes / merged during the agent); shows as 막힘
 VIOLATION = "BLOCKED: 규칙 위반"
 SCAN_MAX_WORKERS = 6
 
@@ -30,23 +29,6 @@ def run_pr(con, run_id):
 
 def repo_paths(con) -> list[tuple[str, str]]:
     return [(r["name"], r["path"]) for r in con.execute("SELECT name, path FROM repos")]
-
-
-def legacy(r) -> bool:
-    """A run whose agent Orca launched before the local runner (runs.terminal is an Orca terminal handle).
-    Its status still comes from Orca's workspace status until tp relaunches it (rework, conflict, unblock)."""
-    return bool(r["terminal"]) and not R.is_handle(r["terminal"]) and shutil.which("orca") is not None
-
-
-def mirror_orca(r, status: str, comment: str, unread: bool = False) -> None:
-    """Keep a legacy run's Orca workspace status in step with the DB, so scan() does not copy an old value back."""
-    if not legacy(r) or not r["worktree_path"]:
-        return
-    try:
-        orca_json(["worktree", "set", "--worktree", f"path:{r['worktree_path']}", "--workspace-status", status,
-                   *(["--unread"] if unread else []), "--comment", comment[:240]], timeout=60)
-    except Exception:  # noqa: BLE001  (Orca gone or the worktree unknown to it: the DB still has the status)
-        pass
 
 
 def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None) -> dict:
@@ -86,13 +68,6 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
     active_repos = {r["repo"] for r in runs if r["repo"]}
     wt_repos = [(name, path) for name, path in repo_paths(con) if name in active_repos]
     by_path = {w["path"]: w for w in R.worktrees(wt_repos)} if wt_repos else {}
-    orca_wts = None
-    if any(legacy(r) and (os.path.realpath(r["worktree_path"]) if r["worktree_path"] else None) in by_path for r in runs):
-        try:
-            lst = orca_json(["worktree", "list"])
-            orca_wts = {os.path.realpath(x.get("path") or ""): x for x in (lst.get("worktrees", lst) if isinstance(lst, dict) else lst)}
-        except Exception:  # noqa: BLE001
-            orca_wts = {}
     live_runs = []
     for r in runs:
         path = os.path.realpath(r["worktree_path"]) if r["worktree_path"] else None
@@ -103,20 +78,6 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
             continue
         branch = w["branch"] or r["branch"]
         con.execute("UPDATE runs SET branch=?, updated_at=? WHERE id=?", (branch, now(), r["id"]))
-        if legacy(r):
-            ow = (orca_wts or {}).get(path)
-            if ow:
-                status, comment = ow.get("workspaceStatus"), ow.get("comment")
-                if (status, comment) != (r["ws_status"], r["ws_comment"]):
-                    N.preserve_block(con, r)
-                    if status == "todo" and (comment or "").upper().startswith("BLOCKED"):
-                        if not N.matches_block(N.latest_block(con, r["ticket_gid"]), comment):
-                            block_id = N.blocked(con, r["ticket_gid"], comment, r["repo"])
-                            event(con, "ws_set_blocked", "Orca workspace status: BLOCKED", r["ticket_gid"], block_id=block_id)
-                    else:
-                        N.read_blocked(con, r["ticket_gid"])
-                con.execute("UPDATE runs SET ws_status=?, ws_comment=? WHERE id=?",
-                            (status, comment, r["id"]))
         live_runs.append((r, branch))
     con.commit()
 
@@ -300,7 +261,7 @@ def agent_exits(con, *, run_ids=None) -> None:
     for r in con.execute("SELECT * FROM runs WHERE state='active' AND (ws_status='in-progress' OR ws_status IS NULL) "
                          f"AND terminal IS NOT NULL{where_ids}", params).fetchall():
         if not R.is_handle(r["terminal"]):
-            continue  # legacy Orca run: Orca's workspace status (scan) decides
+            continue  # ignore non-runner terminal handles
         alive, code = R.agent_state(r["terminal"])
         stopped_at = None
         if alive:
@@ -403,24 +364,8 @@ def _audit_repo_pushes(repo_path: str, base_branches: set[str],
     return hits
 
 
-def audit_pushes(con, r, branch: str | None) -> None:
-    """A commit of this ticket ("[KEY] ..." subject, the brief's commit format) on a base branch while its PR is not
-    merged = the agent pushed there directly. Checked on every scan of an active run."""
-    pr = run_pr(con, r["id"])
-    if pr and pr["state"] == "MERGED":
-        return
-    t = con.execute("SELECT key FROM tickets WHERE gid=?", (r["ticket_gid"],)).fetchone()
-    rp = con.execute("SELECT path FROM repos WHERE name=?", (r["repo"],)).fetchone()
-    if not (t and t["key"] and rp and rp["path"] and os.path.isdir(rp["path"])):
-        return
-    hits = _audit_repo_pushes(rp["path"], _base_branches(r["repo"]), [(r["id"], branch, t["key"], r["created_at"])])
-    if hit := hits.get(r["id"]):
-        b, sha7 = hit
-        flag_violation(con, r, f"[{t['key']}] 커밋 {sha7}이 PR 없이 {b} 브랜치에 바로 올라갔어요", sha7)
-
-
 def ws_set(status: str, comment: str, path: str = ".", *, restage) -> None:
-    """Completion signal from the agent inside its worktree (replaces Orca's workspace status):
+    """Completion signal from the agent inside its worktree:
     in-review = PR ready for the AI review, todo + "BLOCKED: ..." = needs the owner."""
     top = os.path.realpath(run(["git", "-C", path, "rev-parse", "--show-toplevel"]).stdout.strip())
     con = db()

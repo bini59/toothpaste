@@ -39,6 +39,31 @@ WORKTREE_REMOVE_ALLOWLIST = {
     "ticket_pilot/cleanup.py",
 }
 
+LEGACY_ORCA_ALLOWLIST = frozenset({
+    "ticket_pilot/storage/schema.py",
+    "ticket_pilot/storage/migrations.py",
+})
+
+_LEGACY_ORCA_RE = re.compile(
+    r"\b(?:orca_json|mirror_orca|ORCA_ROOT_PATH|ORCA_WORKTREE_PATH|orca_repo_id|orca)\b|~/orca/workspaces",
+    re.IGNORECASE,
+)
+
+DEAD_SYMBOL_ALLOWLIST = frozenset({
+    ("ticket_pilot/pipeline.py", "STAGE_ORDER"),
+})
+
+FRAMEWORK_METHOD_NAMES = frozenset({
+    "do_GET",
+    "do_POST",
+    "do_PUT",
+    "do_DELETE",
+    "do_HEAD",
+    "do_OPTIONS",
+    "do_PATCH",
+    "log_message",
+})
+
 # Existing non-strict files under ticket_pilot/ and scripts/ (TOOTHPASTE-294).
 # Any brand-new Python file in those directories must be added to [tool.pyright].strict instead.
 PYRIGHT_LEGACY_NON_STRICT = frozenset({
@@ -1235,6 +1260,287 @@ def check_pyright_config(
     return errors
 
 
+def _rel_to_mod(rel: str) -> str:
+    parts = rel[:-3].split("/")
+    if parts[-1] == "__init__":
+        parts.pop()
+    return ".".join(parts)
+
+
+def _resolve_relative_mod(cur_mod: str, is_pkg: bool, level: int, module: str | None) -> str:
+    parts = cur_mod.split(".")
+    if not is_pkg:
+        parts = parts[:-1]
+    if level > 1:
+        parts = parts[: -(level - 1)]
+    if module:
+        parts.extend(module.split("."))
+    return ".".join(parts)
+
+
+def _is_loaded_outside(tree: ast.AST, exclude: ast.AST, name: str) -> bool:
+    def walk(node: ast.AST) -> bool:
+        if node is exclude:
+            return False
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id == name:
+            return True
+        return any(walk(ch) for ch in ast.iter_child_nodes(node))
+
+    return walk(tree)
+
+
+def _dotted_parts(node: ast.AST) -> list[str] | None:
+    parts: list[str] = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return parts
+    return None
+
+
+def check_dead_python_symbols(
+    target_sources: dict[str, str],
+    reference_sources: dict[str, str],
+    *,
+    extra_text: str = "",
+    allowlist: frozenset[tuple[str, str]] = DEAD_SYMBOL_ALLOWLIST,
+) -> list[str]:
+    """Detect unused top-level functions/classes, module variables, and class methods across the repo."""
+    target_trees = {rel: ast.parse(src, rel) for rel, src in target_sources.items()}
+    ref_trees = {
+        rel: (target_trees[rel] if rel in target_trees else ast.parse(src, rel))
+        for rel, src in reference_sources.items()
+    }
+    mod_to_rel = {_rel_to_mod(rel): rel for rel in target_sources}
+
+    reexport_mods: dict[tuple[str, str], str] = {}
+    reexport_syms: dict[tuple[str, str], tuple[str, str]] = {}
+    for rel, tree in target_trees.items():
+        cur_mod = _rel_to_mod(rel)
+        is_pkg = rel.endswith("/__init__.py")
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    local = a.asname or a.name.split(".")[0]
+                    mod = a.name if a.asname else a.name.split(".")[0]
+                    if mod in mod_to_rel:
+                        reexport_mods[(rel, local)] = mod
+            elif isinstance(node, ast.ImportFrom):
+                base = (
+                    _resolve_relative_mod(cur_mod, is_pkg, node.level, node.module)
+                    if node.level > 0
+                    else (node.module or "")
+                )
+                for a in node.names:
+                    if a.name == "*":
+                        continue
+                    local = a.asname or a.name
+                    submod = f"{base}.{a.name}" if base else a.name
+                    if submod in mod_to_rel:
+                        reexport_mods[(rel, local)] = submod
+                    elif base in mod_to_rel:
+                        reexport_syms[(rel, local)] = (mod_to_rel[base], a.name)
+
+    referenced: set[tuple[str, str]] = set()
+    dynamic_attrs: set[str] = set()
+
+    for rel, tree in ref_trees.items():
+        cur_mod = _rel_to_mod(rel)
+        is_pkg = rel.endswith("/__init__.py")
+        mod_aliases: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    local = a.asname or a.name.split(".")[0]
+                    mod = a.name if a.asname else a.name.split(".")[0]
+                    mod_aliases[local] = mod
+                    if a.asname is None and "." in a.name:
+                        mod_aliases[a.name] = a.name
+            elif isinstance(node, ast.ImportFrom):
+                base = (
+                    _resolve_relative_mod(cur_mod, is_pkg, node.level, node.module)
+                    if node.level > 0
+                    else (node.module or "")
+                )
+                for a in node.names:
+                    if a.name == "*":
+                        if base in mod_to_rel:
+                            t_rel = mod_to_rel[base]
+                            for n in target_trees[t_rel].body:
+                                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                                    referenced.add((t_rel, n.name))
+                                elif isinstance(n, ast.Assign):
+                                    for t in n.targets:
+                                        if isinstance(t, ast.Name):
+                                            referenced.add((t_rel, t.id))
+                                elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+                                    referenced.add((t_rel, n.target.id))
+                        continue
+                    submod = f"{base}.{a.name}" if base else a.name
+                    local = a.asname or a.name
+                    if submod in mod_to_rel:
+                        mod_aliases[local] = submod
+                    elif base in mod_to_rel:
+                        t_rel = mod_to_rel[base]
+                        referenced.add((t_rel, a.name))
+                        if (t_rel, a.name) in reexport_mods:
+                            mod_aliases[local] = reexport_mods[(t_rel, a.name)]
+                        elif (t_rel, a.name) in reexport_syms:
+                            referenced.add(reexport_syms[(t_rel, a.name)])
+
+        def resolve_mod_target(expr: ast.AST, aliases: dict[str, str] = mod_aliases) -> str | None:
+            parts = _dotted_parts(expr)
+            if not parts or parts[0] not in aliases:
+                return None
+            head_mod = aliases[parts[0]]
+            if len(parts) == 1:
+                return mod_to_rel.get(head_mod)
+            full_mod = f"{head_mod}.{'.'.join(parts[1:])}"
+            if full_mod in mod_to_rel:
+                return mod_to_rel[full_mod]
+            if len(parts) == 2 and head_mod in mod_to_rel:
+                re_mod = reexport_mods.get((mod_to_rel[head_mod], parts[1]))
+                if re_mod:
+                    return mod_to_rel.get(re_mod)
+            return None
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                t_rel = resolve_mod_target(node.value)
+                if t_rel is not None:
+                    referenced.add((t_rel, node.attr))
+                    if (t_rel, node.attr) in reexport_syms:
+                        referenced.add(reexport_syms[(t_rel, node.attr)])
+                else:
+                    dynamic_attrs.add(node.attr)
+            elif isinstance(node, ast.Call):
+                fn_parts = _dotted_parts(node.func)
+                fn_name = fn_parts[-1] if fn_parts else ""
+                if fn_name in ("getattr", "hasattr", "setattr") and len(node.args) >= 2:
+                    attr_name = _const_str(node.args[1])
+                    if attr_name is not None:
+                        t_rel = resolve_mod_target(node.args[0])
+                        if t_rel is not None:
+                            referenced.add((t_rel, attr_name))
+                        else:
+                            dynamic_attrs.add(attr_name)
+                elif fn_parts and fn_parts[-2:] == ["patch", "object"]:
+                    target_expr = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "target"), None)
+                    attr_expr = node.args[1] if len(node.args) >= 2 else next((kw.value for kw in node.keywords if kw.arg == "attribute"), None)
+                    attr_name = _const_str(attr_expr) if attr_expr is not None else None
+                    if target_expr is not None and attr_name is not None:
+                        t_rel = resolve_mod_target(target_expr)
+                        if t_rel is not None:
+                            referenced.add((t_rel, attr_name))
+                        else:
+                            dynamic_attrs.add(attr_name)
+                elif fn_name == "patch":
+                    target_expr = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "target"), None)
+                    target_str = _const_str(target_expr) if target_expr is not None else None
+                    if target_str and "." in target_str:
+                        mod_p, sym_p = target_str.rsplit(".", 1)
+                        if mod_p in mod_to_rel:
+                            referenced.add((mod_to_rel[mod_p], sym_p))
+                        elif "." in mod_p:
+                            parent_mod, cls_name = mod_p.rsplit(".", 1)
+                            if parent_mod in mod_to_rel:
+                                referenced.add((mod_to_rel[parent_mod], cls_name))
+                                dynamic_attrs.add(sym_p)
+
+    errors: list[str] = []
+    used_allowlist: set[tuple[str, str]] = set()
+    for rel, tree in sorted(target_trees.items()):
+        exported_all: set[str] = set()
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets):
+                if isinstance(node.value, (ast.List, ast.Tuple)):
+                    for elt in node.value.elts:
+                        if (s := _const_str(elt)) is not None:
+                            exported_all.add(s)
+
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                name = node.name
+                if name.startswith("__") and name.endswith("__"):
+                    continue
+                is_ref = (
+                    (rel, name) in referenced
+                    or name in exported_all
+                    or _is_loaded_outside(tree, node, name)
+                    or (extra_text and re.search(rf"\b{re.escape(name)}\b", extra_text) is not None)
+                )
+                if (rel, name) in allowlist:
+                    if is_ref:
+                        errors.append(f"stale DEAD_SYMBOL_ALLOWLIST entry: {(rel, name)}")
+                    used_allowlist.add((rel, name))
+                elif not is_ref:
+                    errors.append(f"{rel}:{node.lineno}: unused top-level symbol '{name}'")
+                if isinstance(node, ast.ClassDef):
+                    is_http_handler = any(
+                        (_dotted_parts(b) or [""])[-1].endswith("HTTPRequestHandler")
+                        for b in node.bases
+                    )
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            mname = item.name
+                            if mname.startswith("__") and mname.endswith("__"):
+                                continue
+                            if is_http_handler and mname in FRAMEWORK_METHOD_NAMES:
+                                continue
+                            m_ref = (
+                                mname in dynamic_attrs
+                                or (rel, mname) in referenced
+                            )
+                            key = (rel, f"{name}.{mname}")
+                            if key in allowlist:
+                                if m_ref:
+                                    errors.append(f"stale DEAD_SYMBOL_ALLOWLIST entry: {key}")
+                                used_allowlist.add(key)
+                            elif not m_ref:
+                                errors.append(f"{rel}:{item.lineno}: unused method '{name}.{mname}'")
+            else:
+                targets: list[str] = []
+                if isinstance(node, ast.Assign):
+                    for t in node.targets:
+                        if isinstance(t, ast.Name):
+                            targets.append(t.id)
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    targets.append(node.target.id)
+                for name in targets:
+                    if name == "_" or (name.startswith("__") and name.endswith("__")):
+                        continue
+                    is_ref = (
+                        (rel, name) in referenced
+                        or name in exported_all
+                        or _is_loaded_outside(tree, node, name)
+                        or (extra_text and re.search(rf"\b{re.escape(name)}\b", extra_text) is not None)
+                    )
+                    if (rel, name) in allowlist:
+                        if is_ref:
+                            errors.append(f"stale DEAD_SYMBOL_ALLOWLIST entry: {(rel, name)}")
+                        used_allowlist.add((rel, name))
+                    elif not is_ref:
+                        errors.append(f"{rel}:{node.lineno}: unused module variable '{name}'")
+
+    for entry in sorted(allowlist - used_allowlist):
+        errors.append(f"stale DEAD_SYMBOL_ALLOWLIST entry (not found): {entry}")
+    return errors
+
+
+def check_no_legacy_orca(rel_path: str, source: str) -> list[str]:
+    if rel_path in LEGACY_ORCA_ALLOWLIST:
+        return []
+    errors: list[str] = []
+    for idx, line in enumerate(source.splitlines(), 1):
+        if m := _LEGACY_ORCA_RE.search(line):
+            errors.append(f"{rel_path}:{idx}: legacy Orca reference '{m.group(0)}' outside allowlist")
+    return errors
+
+
 class RepoInvariantsTest(unittest.TestCase):
     def test_python_stdlib_only(self):
         script_locals = {"ticket_pilot"} | {p.stem for p in SCRIPTS_DIR.glob("*.py")}
@@ -1515,6 +1821,93 @@ class RepoInvariantsTest(unittest.TestCase):
             },
         }
         self.assertTrue(check_pyright_config(overlap, py_files, PYRIGHT_LEGACY_NON_STRICT))
+
+    def test_no_dead_python_symbols(self):
+        targets = {_rel(p): p.read_text(encoding="utf-8") for p in _iter_py_files(TICKET_PILOT_DIR, SCRIPTS_DIR)}
+        refs = {**targets, **{_rel(p): p.read_text(encoding="utf-8") for p in _iter_py_files(TESTS_DIR)}}
+        extra = (ROOT / "bin" / "tp").read_text(encoding="utf-8")
+        self.assertEqual(check_dead_python_symbols(targets, refs, extra_text=extra), [])
+
+    def test_dead_python_symbols_negative_self_tests(self):
+        bad_targets = {
+            "pkg/a.py": (
+                "from http.server import BaseHTTPRequestHandler\n"
+                "DEAD_CONST = 1\n"
+                "USED_CONST = 2\n"
+                "ALL_EXPORTED = 3\n"
+                "__all__ = ['ALL_EXPORTED']\n"
+                "def dead_fn():\n"
+                "    return 1\n"
+                "def dead_recursive(n):\n"
+                "    return dead_recursive(n - 1) if n > 0 else 0\n"
+                "class DeadClass:\n"
+                "    pass\n"
+                "class LiveClass:\n"
+                "    def live_method(self):\n"
+                "        return USED_CONST\n"
+                "    def dead_method(self):\n"
+                "        return 0\n"
+                "class Handler(BaseHTTPRequestHandler):\n"
+                "    def do_GET(self):\n"
+                "        return LiveClass().live_method()\n"
+                "def exported_fn():\n"
+                "    return 42\n"
+                "def patched_fn():\n"
+                "    return 99\n"
+            ),
+            "pkg/b.py": (
+                "from . import a\n"
+                "from .a import exported_fn\n"
+                "def run():\n"
+                "    return (a.Handler, exported_fn())\n"
+            ),
+        }
+        refs = {
+            **bad_targets,
+            "tests/test_pkg.py": (
+                "from unittest import mock\n"
+                "from pkg import a, b\n"
+                "def test_it():\n"
+                "    with mock.patch.object(a, 'patched_fn'):\n"
+                "        return b.run()\n"
+            ),
+        }
+        errs = check_dead_python_symbols(bad_targets, refs, allowlist=frozenset())
+        joined = "\n".join(errs)
+        self.assertEqual(len(errs), 5, joined)
+        self.assertIn("DEAD_CONST", joined)
+        self.assertIn("dead_fn", joined)
+        self.assertIn("dead_recursive", joined)
+        self.assertIn("DeadClass", joined)
+        self.assertIn("LiveClass.dead_method", joined)
+
+        stale_errs = check_dead_python_symbols(
+            bad_targets,
+            refs,
+            allowlist=frozenset({("pkg/a.py", "exported_fn"), ("pkg/missing.py", "ghost")}),
+        )
+        self.assertTrue(any("stale DEAD_SYMBOL_ALLOWLIST" in e and "exported_fn" in e for e in stale_errs))
+        self.assertTrue(any("stale DEAD_SYMBOL_ALLOWLIST" in e and "ghost" in e for e in stale_errs))
+
+    def test_no_legacy_orca_in_runtime(self):
+        errors: list[str] = []
+        for p in _iter_py_files(TICKET_PILOT_DIR):
+            errors.extend(check_no_legacy_orca(_rel(p), p.read_text(encoding="utf-8")))
+        self.assertEqual(errors, [])
+
+    def test_no_legacy_orca_negative_self_tests(self):
+        bad = "\n".join([
+            "from .core import orca_json",
+            "mirror_orca(r, 'todo', 'x')",
+            "env['ORCA_ROOT_PATH'] = p",
+            "env['ORCA_WORKTREE_PATH'] = w",
+            "id = r['orca_repo_id']",
+            "ws = '~/orca/workspaces'",
+            "run(['orca', 'worktree', 'list'])",
+        ])
+        self.assertEqual(len(check_no_legacy_orca("ticket_pilot/other.py", bad)), 7)
+        self.assertEqual(check_no_legacy_orca("ticket_pilot/storage/schema.py", bad), [])
+        self.assertEqual(check_no_legacy_orca("ticket_pilot/storage/migrations.py", bad), [])
 
 
 if __name__ == "__main__":

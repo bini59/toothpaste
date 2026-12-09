@@ -50,12 +50,12 @@ CREATE TABLE IF NOT EXISTS tickets (
   skip INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS repos (
-  name TEXT PRIMARY KEY, orca_repo_id TEXT, path TEXT, github TEXT, description TEXT
+  name TEXT PRIMARY KEY, orca_repo_id TEXT, path TEXT, github TEXT, description TEXT  -- orca_repo_id kept for DB compatibility
 );
 -- settings (TP-49): the source of truth for what config/settings.json + config/project_map.json used to hold.
 -- config_global: top-level keys; ns 'settings' (deploy without its repos) or 'project_map' (comments). v = JSON
 CREATE TABLE IF NOT EXISTS config_global (ns TEXT, k TEXT, v TEXT, pos INTEGER, PRIMARY KEY (ns, k));
--- one row per repo: map entry (info = orca_repo_id/path/github/description JSON; NULL = deploy rule only), checks
+-- one row per repo: map entry (info = path/github/description JSON; NULL = deploy rule only), checks
 -- ([{name, cmd, dir?, off?, reason?}]; off = kept with a reason but not run), ci, review overrides, deploy rule JSON.
 -- map_pos / deploy_pos keep the JSON order (deploy order = release train order)
 CREATE TABLE IF NOT EXISTS config_repos (
@@ -194,7 +194,7 @@ CREATE TABLE IF NOT EXISTS staging_diffs (
   checked_at TEXT,
   note_md TEXT, note_level TEXT, note_head TEXT, note_at TEXT
 );
--- ^ diffs.py: production vs staging per repo (Orca automation "ticket-pilot: staging diff")
+-- ^ diffs.py: production vs staging per repo (automation "ticket-pilot: staging diff")
 CREATE TABLE IF NOT EXISTS cleanups (
   path TEXT PRIMARY KEY,     -- ticket worktree path (runs.worktree_path)
   ticket_gid TEXT, key TEXT, repo TEXT, branch TEXT,
@@ -206,7 +206,7 @@ CREATE TABLE IF NOT EXISTS cleanups (
   agent_verdict TEXT, agent_note TEXT, agent_sha TEXT,
   checked_at TEXT, removed_at TEXT
 );
--- ^ cleanup.py: remove ticket worktrees once production has their change (Orca automation "ticket-pilot: worktree cleanup")
+-- ^ cleanup.py: remove ticket worktrees once production has their change (automation "ticket-pilot: worktree cleanup")
 CREATE TABLE IF NOT EXISTS checks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   pr_url TEXT, ticket_gid TEXT, head_sha TEXT,

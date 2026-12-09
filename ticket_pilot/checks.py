@@ -46,7 +46,6 @@ INSTALL = {"pnpm": "pnpm install --frozen-lockfile", "yarn": "yarn install --fro
 TAIL_LINES = 80
 CI_MISSING_MIN = 30  # a CI repo whose PR still reports no checks this long after its last update is an error
 CI_REREAD_BACKOFF_MIN = (1.0, 2.0, 5.0)  # adaptive backoff (minutes) for re-reading failed/cancelled CI heads
-CI_REREAD_MIN = CI_REREAD_BACKOFF_MIN[0]
 CI_MAX_WORKERS = 6
 ERROR_RETRIES = 1    # a head whose checks tp could not run (error) is run again this many times
 
@@ -206,8 +205,6 @@ def _escalate_unchanged(con, p, log=print) -> bool:
         return False
     q = (f"BLOCKED: tp 검사가 계속 실패해요 (PR #{p['number']}, 새 커밋 없음). "
          f"에이전트 설명을 PR에서 확인하고 답장해 주세요. {rv['summary'] or ''}")[:240]
-    from .pr_tracking import mirror_orca
-    mirror_orca(con.execute("SELECT * FROM runs WHERE id=?", (p["run_id"],)).fetchone(), "todo", q, unread=True)
     con.execute("UPDATE runs SET ws_status='todo', ws_comment=?, updated_at=? WHERE id=?", (q, now(), p["run_id"]))
     from . import notifications as N
     block_id = N.blocked(con, p["ticket_gid"], q, p["repo"])

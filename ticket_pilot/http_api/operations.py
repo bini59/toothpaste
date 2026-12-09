@@ -292,8 +292,3 @@ def post_view(req, body):
     event(con, "view", tab)
     con.commit()
     return req._send(200, {"ok": True})
-
-
-def post_gardener_prose_audit(req, body):
-    from . import gardener as gardener_api
-    return gardener_api.post_prose_audit(req, body)

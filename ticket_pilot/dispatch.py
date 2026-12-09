@@ -26,7 +26,7 @@ def chosen_repo(con, t, repos=None):
         r = con.execute("SELECT * FROM repos WHERE name=?", (t["repo_override"],)).fetchone()
         if r:
             base = next((x for x in repos if x["repo"] == r["name"]), {})
-            return {"repo": r["name"], "role": base.get("role"), "orca_repo_id": r["orca_repo_id"], "path": r["path"],
+            return {"repo": r["name"], "role": base.get("role"), "path": r["path"],
                     "github": r["github"], "description": r["description"]}
         # Older Notion rows can still name a deleted repo until their next sync.
         if not t["gid"].startswith("notion:"):

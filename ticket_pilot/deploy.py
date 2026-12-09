@@ -15,7 +15,7 @@ away (no weekday window), step by step and resumable:
 When the ticket's commits cannot be merged as-is (PR base is not the target branch, or the PR is already in staging),
 a `release/<key>-<stamp>` branch is cut from the target, the PR's own non-merge commits are cherry-picked (-x) onto it,
 (+ package.json patch bump for `version: npm-patch`) and that branch is merged instead. Nothing is rolled back.
-Git work happens in a throwaway `git clone --shared` of the local checkout (never in the checkout or an Orca worktree).
+Git work happens in a throwaway `git clone --shared` of the local checkout (never in the checkout or a worktree).
 """
 from __future__ import annotations
 

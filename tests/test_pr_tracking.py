@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from ticket_pilot import core, pipeline, pr_tracking
+from ticket_pilot import cli, core, pipeline, pr_tracking, review
 
 
 class PullRequestTrackingTest(unittest.TestCase):
@@ -193,3 +193,20 @@ class PullRequestTrackingTest(unittest.TestCase):
         wts.assert_not_called()
         gh.assert_not_called()
         git.assert_not_called()
+
+    def test_screenshot_requires_repo_playwright_without_orca_fallback(self):
+        tmp_repo = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        out = tmp_repo / "shot.png"
+        with self.assertRaises(SystemExit) as ctx:
+            review.screenshot("http://127.0.0.1:1", str(out), repo=str(tmp_repo))
+        self.assertIn("no Playwright in", str(ctx.exception))
+        self.assertNotIn("orca", str(ctx.exception).lower())
+
+    def test_cmd_attach_rejects_non_runner_handle_without_orca_message(self):
+        self.con.execute("UPDATE runs SET terminal='legacy-term' WHERE id=?", (self.rid,))
+        self.con.commit()
+        with mock.patch.object(cli, "db", return_value=self.con):
+            with self.assertRaises(SystemExit) as ctx:
+                cli.cmd_attach(SimpleNamespace(ticket="APP-1"))
+        self.assertIn("no local runner handle", str(ctx.exception))
+        self.assertNotIn("orca", str(ctx.exception).lower())

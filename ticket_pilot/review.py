@@ -5,7 +5,6 @@ import base64
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,8 +21,8 @@ from . import runner as R
 from . import wake
 from .briefs import find_brief, render_agent_brief, slug, write_brief
 from .storage.records import preserve_pending_reply
-from .core import ROOT, db, event, gh_api, now, orca_json, project_map, run, settings
-from .pr_tracking import latest_run, mirror_orca, run_pr
+from .core import ROOT, db, event, gh_api, now, project_map, run, settings
+from .pr_tracking import latest_run, run_pr
 
 
 def review_overridden(t, pr) -> bool:
@@ -103,29 +102,13 @@ def screenshot(url: str, out: str, wait_ms: int = 3000, device: str | None = Non
                repo: str = "."):
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     mods = Path(repo).resolve() / "node_modules"
-    if (mods / "playwright").is_dir():
-        p = subprocess.run(["node", str(Path(__file__).with_name("shot.cjs")), url, out, device or "Desktop Chrome HiDPI",
-                            str(wait_ms), js or ""],
-                           env={**os.environ, "NODE_PATH": str(mods)}, capture_output=True, text=True, timeout=180)
-        if p.returncode:
-            raise SystemExit(f"screenshot failed: {p.stderr.strip()[-800:]}")
-        print(json.dumps({"saved": out}))
-        return
-    if device:
-        raise SystemExit(f"--device needs Playwright installed in {mods} (pass --repo <worktree>)")
-    if not shutil.which("orca"):
+    if not (mods / "playwright").is_dir():
         raise SystemExit(f"no Playwright in {mods} (pass --repo <worktree with Playwright installed>)")
-    # shortcut: Orca fallback is desktop-only and subject to CORS; install Playwright in the repo for more
-    page = orca_json(["tab", "create", "--url", url])["browserPageId"]
-    try:
-        orca_json(["wait", "--page", page, "--timeout", str(wait_ms)])
-        if js:  # e.g. scroll to the area under review
-            orca_json(["eval", "--expression", js, "--page", page])
-            orca_json(["wait", "--page", page, "--timeout", "1000"])
-        data = orca_json(["screenshot", "--format", "png", "--page", page])["data"]
-        Path(out).write_bytes(base64.b64decode(data))
-    finally:
-        orca_json(["tab", "close", "--page", page])
+    p = subprocess.run(["node", str(Path(__file__).with_name("shot.cjs")), url, out, device or "Desktop Chrome HiDPI",
+                        str(wait_ms), js or ""],
+                       env={**os.environ, "NODE_PATH": str(mods)}, capture_output=True, text=True, timeout=180)
+    if p.returncode:
+        raise SystemExit(f"screenshot failed: {p.stderr.strip()[-800:]}")
     print(json.dumps({"saved": out}))
 
 
@@ -256,7 +239,6 @@ def escalate_rework(con, t, cap, dry_run=False, log=print) -> bool:
     if dry_run:
         log(f"--- would ask the owner instead of rework round {cap + 1}: {q}")
         return False
-    mirror_orca(r, "todo", q, unread=True)
     ts = now()
     # rework_at marks this review handled, so the reply relaunches only one agent (unblock), not a rework too
     con.execute("UPDATE reviews SET rework_at=? WHERE id=?", (ts, rv["id"]))
@@ -319,7 +301,6 @@ def rework(con, t, dry_run=False, log=print) -> bool:
     event(con, "rework", f"{t['key']}: PR #{pr['number']} {rv['summary'] if rv['source'] == 'check' else 'changes requested'}"
                          f" -> agent relaunched in {r['worktree_name']}", t["gid"])
     con.commit()
-    mirror_orca(r, "in-progress", comment)
     log(f"rework {t['key']} -> {r['repo']}/{r['worktree_name']} terminal={handle}")
     return True
 
@@ -366,7 +347,6 @@ def resolve_conflict(con, t, dry_run=False, log=print) -> bool:
     event(con, "conflict_rework", f"{t['key']}: PR #{pr['number']} ({(pr['head_sha'] or '')[:7]}) conflicts with "
                                   f"{pr['base']} -> agent relaunched in {r['worktree_name']}", t["gid"])
     con.commit()
-    mirror_orca(r, "in-progress", comment)
     log(f"conflict {t['key']} -> {r['repo']}/{r['worktree_name']} terminal={handle}")
     return True
 
@@ -425,7 +405,6 @@ def unblock(con, t, dry_run=False, log=print) -> bool:
     event(con, "unblock", f"{t['key']}: the owner answered -> agent relaunched in {r['worktree_name']}", t["gid"], block_id=block_id)
     restage(con, ticket_gid=t["gid"])
     con.commit()
-    mirror_orca(r, "in-progress", comment)
     log(f"unblock {t['key']} -> {r['repo']}/{r['worktree_name']} terminal={handle}")
     return True
 
