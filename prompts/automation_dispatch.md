@@ -7,4 +7,4 @@ Work in this repo (329_ticket_pilot). Use `bin/tp`.
    - If you are confident: `bin/tp assign <ticket> <repo>`.
    - If it clearly spans repos or you cannot tell: leave it for {{OWNER}} to choose on the dashboard.
 3. Run `bin/tp dispatch` to launch the newly assigned tickets.
-4. Finish with a short report: ticket -> repo (with a one-line reason), tickets left for {{OWNER}}, and the dispatch output. Do not edit any code, Asana, or GitHub.
+4. Finish with a short report: ticket -> repo (with a one-line reason), tickets left for {{OWNER}}, and the dispatch output. Do not edit any code or GitHub.

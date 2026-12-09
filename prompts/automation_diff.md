@@ -23,5 +23,5 @@ Work in this repo (329_ticket_pilot). Use `bin/tp`.
      train repos also ship automatically on weekdays at 10:00).
 4. Save it: `bin/tp diff-note --repo <repo> --head <staging_head> --level <ok|check|hold> --file <that file>`
    (ok = 배포 추천, check = 확인 필요, hold = 보류).
-5. Never merge, push, deploy, comment on GitHub, or touch Asana. Do not edit any repo.
+5. Never merge, push, deploy, or comment on GitHub. Do not edit any repo.
 6. Finish with a short list: repo -> level -> one line.
