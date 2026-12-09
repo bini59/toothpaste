@@ -25,10 +25,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from subprocess import TimeoutExpired
 
-from . import agents, antigravity, chat_usage, core, wake
+from . import accounts, agents, antigravity, chat_usage, wake
+from . import runtime
+from .agent_env import AUTOMATION_ROLES, agent_path, node_bin, resolve_with_sources  # noqa: F401
 from .agents import stream as agent_stream
 from .asana_write import rules as asana_rules
-from .core import DATA, ROOT, feature_base, gh_env, project_map, run, settings
+from .config_runtime import feature_base, project_map, settings
+from .integrations.github import gh_env
+from .proc import run
+from .runtime import DATA, ROOT
 
 LOGS = DATA / "agents"
 # Full access like the owner's interactive sessions: agents push branches, open PRs and call bin/tp (writes data/tp.db).
@@ -54,28 +59,7 @@ def worktree_base(repo: str) -> str | None:
     return feature_base(repo) or (repo_extra(repo).get("worktree_base") or "").removeprefix("origin/") or None
 
 
-def node_bin() -> str | None:
-    """bin dir of nvm's default node. nvm loads only in interactive zsh (~/.zshrc), so launchd processes and the
-    agents' `zsh -lc` commands would not find node, pnpm or yarn from it."""
-    nvm = Path(os.environ.get("NVM_DIR") or Path.home() / ".nvm")
-    try:
-        want = (nvm / "alias" / "default").read_text().strip().lstrip("v")
-    except OSError:
-        return None
-    vers = sorted((p for p in (nvm / "versions" / "node").glob("v*") if p.name[1:].startswith(want)),
-                  key=lambda p: [int(x) if x.isdigit() else 0 for x in p.name[1:].split(".")])
-    return str(vers[-1] / "bin") if vers else None
-
-
-def agent_path() -> str:
-    nb = node_bin()
-    paths = os.environ.get("PATH", "").split(os.pathsep)
-    local = str(Path.home() / ".local" / "bin")  # the Antigravity installer uses this on host and Docker
-    if local not in paths:
-        paths.append(local)
-    if nb and nb not in paths:
-        paths.insert(0, nb)
-    return os.pathsep.join(paths)
+# role of each automation's AI step (automation.AUTOMATIONS ids) for the agents.<role> setting (TP-168)
 
 
 def install_cmd(path: str) -> str | None:
@@ -205,34 +189,9 @@ def checkout(repo: str, repo_path: str, name: str, branch: str) -> dict:
     return {"id": str(path), "path": str(path), "repo": repo, "displayName": name, "branch": branch}
 
 
-# role of each automation's AI step (automation.AUTOMATIONS ids) for the agents.<role> setting (TP-168)
-AUTOMATION_ROLES = {"dispatch": "check", "review": "review", "diff": "check", "cleanup": "check", "gardener": "check"}
-
-
 def resolve(conf: dict | None, role: str = "work") -> dict:
-    """Agent settings {tool, model, effort, ultracode}: repo settings (repo.<name>.agent, ticket work and project chat)
-    > the role card (global agents.<role>: work | review | check) > the global agent tool. The first non-empty one
-    gives model/effort/ultracode as a whole; an empty tool there falls back to the role card's tool, then the global
-    agent (the 설정 page offers the models of that tool). Empty model/effort = the CLI's own config."""
+    """Resolve agent settings for a repo/role using runner.settings so test patches on runner.settings apply."""
     return resolve_with_sources(conf, role, settings())[0]
-
-
-def resolve_with_sources(conf: dict | None, role: str, st: dict) -> tuple[dict, dict]:
-    """Resolve an explicit settings snapshot and identify the origin of each launch setting."""
-    card = (st.get("agents") or {}).get(role) or {}
-    source = "repo" if conf and any(conf.values()) else "role"
-    if source == "role":
-        conf = card
-    if tool := conf.get("tool"):
-        tool_source = source
-    elif tool := card.get("tool"):
-        tool_source = "role"
-    else:
-        tool, tool_source = st["agent"], "global"
-    values = {"tool": tool, "model": conf.get("model") or None, "effort": conf.get("effort") or None,
-              "ultracode": bool(conf.get("ultracode")) and tool == "claude"}
-    sources = {key: source if values[key] else "cli" for key in ("model", "effort", "ultracode")}
-    return values, {"tool": tool_source, **sources}
 
 
 def describe(conf: dict | None, role: str = "work") -> str:
@@ -368,7 +327,7 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     if wake_targets:
         wake_env = {
             "TP_WAKE_TARGETS": " ".join(wake.normalize_targets(wake_targets)),
-            "TP_WAKE_DB": str(Path(parent_env.get("TP_DB") or core.DB_PATH).resolve()),
+            "TP_WAKE_DB": str(Path(parent_env.get("TP_DB") or runtime.DB_PATH).resolve()),
             "TP_WAKE_PYTHON": sys.executable,
             "TP_WAKE_ROOT": str(ROOT),
         }
@@ -376,8 +335,7 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
                   "TP_EXIT": f"{log}.exit", "TP_SETUP": setup or "", "TP_MARK": uuid.uuid4().hex,
                   "TP_BIN": str(ROOT / "bin" / "tp"),
                   "PATH": agent_path(), "TP_AGENT": tag}, required=False)
-    from .accounts import agent_env  # accounts imports this module
-    env.update(agent_env(a["tool"]))  # tp's Claude token / API key, only without the CLI's own login (TP-179)
+    env.update(accounts.agent_env(a["tool"]))  # tp's Claude token / API key, only without the CLI's own login (TP-179)
     if chat_turn:
         ident, turn = chat_turn
         env.update(TP_CHAT_ID=ident, TP_CHAT_TURN_ID=str(turn))

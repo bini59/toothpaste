@@ -8,11 +8,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import accounts, automation, config as G, core, runner
+from ticket_pilot import accounts, automation, config as G, runner
+from ticket_pilot.storage import config_io
 
 
 def st(**kw):
-    return {**core.DEFAULT_SETTINGS, **kw}
+    return {**config_io.DEFAULT_SETTINGS, **kw}
 
 
 class ResolveTest(unittest.TestCase):
@@ -57,7 +58,7 @@ class ResolveTest(unittest.TestCase):
 
 class ValidateTest(unittest.TestCase):
     def errors(self, agents, repo_agent=None):
-        doc = core.effective_config({"settings": {"agents": agents},
+        doc = config_io.effective_config({"settings": {"agents": agents},
                                      "project_map": {"repos": {"r": {"path": "/tmp", "agent": repo_agent}} if repo_agent else {}}})
         with mock.patch.object(G, "agent_models", lambda: {"codex": [], "claude": []}):
             return [e for e in G.validate(doc) if "agent" in e]

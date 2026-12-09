@@ -32,11 +32,12 @@ def set_latest(manager, container, version):
     # A tick or detached maintenance worker may still be fetching release tags after the dashboard is ready.
     updater._run(manager.docker, "exec", container, "python3", "-c", """
 import sys
-from ticket_pilot import core, migrate, tick
+from ticket_pilot import migrate, tick
+from ticket_pilot.storage import db as storage_db, records
 with migrate.tick_lock():
     tick.wait_maintenance(timeout=30)
-    with core.db() as con:
-        core.meta_set(con, 'update_check', {'latest': sys.argv[1], 'at': core.now()})
+    with storage_db.db() as con:
+        records.meta_set(con, 'update_check', {'latest': sys.argv[1], 'at': records.now()})
 """, version)
 
 
@@ -103,9 +104,10 @@ def main():
                 assert manager.container() == original
             admin, visitor = manager.exec(original, "python3", "-c", """
 from pathlib import Path
-from ticket_pilot import core, lan
-con = core.db()
-core.meta_set(con, 'update_test_marker', 'preserved')
+from ticket_pilot import lan
+from ticket_pilot.storage import db as storage_db, records
+con = storage_db.db()
+records.meta_set(con, 'update_test_marker', 'preserved')
 con.commit()
 for login in ('ci-admin', 'ci-member'):
     print(lan.new_session(login, 'ci-org', '127.0.0.1'))
@@ -173,7 +175,7 @@ for login in ('ci-admin', 'ci-member'):
             assert api("GET", admin)[1]["current"] == "v0.0.2"
             assert manager.exec(updated, "cat", "/home/node/tp-work/update-test-marker") == "preserved"
             assert manager.exec(updated, "python3", "-c",
-                                "from ticket_pilot import core; print(core.meta_get(core.db(), 'update_test_marker'))") == "preserved"
+                                "from ticket_pilot.storage import db as storage_db, records; print(records.meta_get(storage_db.db(), 'update_test_marker'))") == "preserved"
             set_latest(manager, updated, "v0.0.3")
             real_wait = manager.wait
 

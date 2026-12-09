@@ -21,7 +21,12 @@ from pathlib import Path
 
 import os
 
-from .core import db, event, gh_json, meta_set, now, project_map, repo_rules, run
+from .config_runtime import project_map, repo_rules
+from .integrations.github import gh_json
+from .proc import run
+from .release_ops import _execution_for
+from .storage.db import db
+from .storage.records import event, meta_set, now
 
 _PR_MERGE = re.compile(r"^Merge pull request #(\d+) from (\S+)")
 _SQUASH = re.compile(r"\(#(\d+)\)\s*$")
@@ -99,8 +104,6 @@ def _mark_live(repo_path: str | None, prod_sha: str, stg_sha: str, items: list[d
 
 
 def scan_repo(con, name: str, rr: dict, github: str) -> dict:
-    from .release import _execution_for
-
     prod, stg = rr["prod"]["branch"], rr["staging"]["branch"]
     ahead, commits = _commits(github, prod, stg)
     row = {"repo": name, "github": github, "prod_branch": prod, "staging_branch": stg, "ahead": ahead,

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import re
 
-from .core import ROOT
+from .runtime import ROOT
 
 GUIDE = ROOT / "docs" / "guide.md"
 

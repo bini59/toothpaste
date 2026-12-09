@@ -7,8 +7,10 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import core, notifications, runner
-from .core import event
+from . import notifications, runner
+from . import config_runtime
+from . import runtime
+from .storage.records import event
 from .routine_schedule import (
     RoutineConflict,
     RoutineError,
@@ -37,12 +39,12 @@ NO_ALERT_MARKER = "[NO_ALERT]"
 def _data_dir() -> Path:
     # Look up DATA dynamically on ticket_pilot.routines so tests patching routines.DATA take effect.
     mod = sys.modules.get("ticket_pilot.routines")
-    return getattr(mod, "DATA", core.DATA) if mod is not None else core.DATA
+    return getattr(mod, "DATA", runtime.DATA) if mod is not None else runtime.DATA
 
 
 def _root_dir() -> Path:
     mod = sys.modules.get("ticket_pilot.routines")
-    return getattr(mod, "ROOT", core.ROOT) if mod is not None else core.ROOT
+    return getattr(mod, "ROOT", runtime.ROOT) if mod is not None else runtime.ROOT
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
@@ -63,7 +65,7 @@ def _repo_path(con, pm: dict, repo_name: str) -> str | None:
 
 def _resolve_execution_context(con, routine: dict) -> tuple[str, list[str], str | None, str]:
     """Resolve (cwd, add_dirs, repo_name, context_markdown) for a routine run."""
-    pm = core.project_map()
+    pm = config_runtime.project_map()
     project_id = routine.get("project_id")
     repo_name = routine.get("repo")
     proj = next((p for p in pm.get("projects") or [] if p.get("id") == project_id), None) if project_id else None
@@ -90,7 +92,7 @@ def _resolve_execution_context(con, routine: dict) -> tuple[str, list[str], str 
 
     if project_id:
         if proj and proj.get("repos"):
-            default_repo = core.default_repo(proj)
+            default_repo = config_runtime.default_repo(proj)
             path = _repo_path(con, pm, default_repo) if default_repo else None
             if not path or not os.path.isdir(path):
                 raise RoutineError(

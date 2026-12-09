@@ -15,8 +15,12 @@ from types import SimpleNamespace
 from unittest import mock
 
 import _fast_db
-from ticket_pilot import config as G
-from ticket_pilot import core, deploy, diffs, lan as L, milestone as M, pipeline, pr_tracking, release, server, track, usage
+from ticket_pilot import asana_write, config as G
+from ticket_pilot import deploy, diffs, lan as L, milestone as M, milestone_state, pipeline, pr_tracking, release, server, track, usage
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
 from ticket_pilot.http_api import stream, tickets as http_tickets
 from ticket_pilot.storage import connection
 
@@ -33,19 +37,19 @@ class SqliteExternalIoLockTest(unittest.TestCase):
         self.tmp = Path(tmp.name).resolve()
         self.db_path = _fast_db.seed_empty_db(self.tmp / "tp.db")
         mock.patch.dict(os.environ, {"TP_MODE": "host", "TP_ORG": "", "TP_ADMINS": "", "TP_PUBLIC_URL": ""}).start()
-        mock.patch.object(core, "DB_PATH", self.db_path).start()
+        mock.patch.object(runtime, "DB_PATH", self.db_path).start()
         mock.patch.object(connection, "_main_connections", {}).start()
         mock.patch.object(G, "backup_dir", lambda: self.tmp / "backups").start()
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
-        self.con = core.db()
-        self.addCleanup(core.close_db, self.con)
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
+        self.con = storage_db.db()
+        self.addCleanup(connection.close_db, self.con)
 
     def assert_db_writable_from_other_connection(self, marker: str):
         self.assertFalse(self.con.in_transaction, f"connection still has uncommitted transaction during {marker}")
         with closing(sqlite3.connect(self.db_path, timeout=0.2)) as other:
             other.execute("BEGIN IMMEDIATE")
-            other.execute("INSERT INTO events(ts, kind, message) VALUES (?, 'lock_probe', ?)", (core.now(), marker))
+            other.execute("INSERT INTO events(ts, kind, message) VALUES (?, 'lock_probe', ?)", (records.now(), marker))
             other.commit()
 
     def test_deploy_merge_commits_before_verify_deploy(self):
@@ -102,8 +106,8 @@ class SqliteExternalIoLockTest(unittest.TestCase):
             seen.append(("asana", method, path))
             return {}
 
-        with mock.patch.object(release, "_gh", side_effect=fake_gh), \
-                mock.patch.object(release, "asana", side_effect=fake_asana), \
+        with mock.patch.object(asana_write, "_gh", side_effect=fake_gh), \
+                mock.patch.object(asana_write, "asana", side_effect=fake_asana), \
                 mock.patch.object(release.N, "deploy"):
             release.finalize(self.con, rel)
         self.assertEqual(seen, [("gh", ("issue", "close", "1")), ("asana", "PUT", "/tasks/12345")])
@@ -130,7 +134,7 @@ class SqliteExternalIoLockTest(unittest.TestCase):
             ms_calls.append(path)
             return {}
 
-        with mock.patch.object(release, "asana", side_effect=fake_ms_asana):
+        with mock.patch.object(asana_write, "asana", side_effect=fake_ms_asana):
             self.assertIsNone(M.complete(self.con, "ms:P1:app"))
         self.assertEqual(ms_calls, ["/tasks/S1", "/tasks/S2", "/tasks/P1"])
 
@@ -155,7 +159,7 @@ class SqliteExternalIoLockTest(unittest.TestCase):
             (str(wt2),),
         )
         self.con.commit()
-        core.write_config(self.con, {
+        config_io.write_config(self.con, {
             "settings": {"deploy": {"repos": {"app": {"modes": ["staging"], "staging": {"branch": "staging"}, "prod": {"branch": "main"}}}},
                          "release": {"retarget_since": "2026-01-01"},
                          "agent_max_min": 1},
@@ -201,8 +205,8 @@ class SqliteExternalIoLockTest(unittest.TestCase):
                     {"path": str(wt), "branch": "tp/app-1"},
                     {"path": str(wt2), "branch": "tp/app-2"},
                 ]), \
-                mock.patch.object(pr_tracking.M, "base_for", return_value="milestone/P1"), \
-                mock.patch.object(pr_tracking.M, "ensure", return_value="milestone/P1"), \
+                mock.patch.object(milestone_state, "base_for", return_value="milestone/P1"), \
+                mock.patch.object(milestone_state, "ensure", return_value="milestone/P1"), \
                 mock.patch.object(pr_tracking, "gh_json", side_effect=fake_gh_json), \
                 mock.patch.object(pr_tracking, "run", side_effect=fake_run), \
                 mock.patch.object(pr_tracking.R, "agent_state", return_value=(True, None)), \
@@ -245,7 +249,7 @@ class SqliteExternalIoLockTest(unittest.TestCase):
                 mock.patch.object(track, "deployed_sha", side_effect=lambda *_: (
                     self.assert_db_writable_from_other_connection("track:deployed_sha") or ("m1", "release v1")
                 )), \
-                mock.patch.object(release, "asana", side_effect=fake_asana):
+                mock.patch.object(asana_write, "asana", side_effect=fake_asana):
             shipped = track.track_deploys(log=lambda *_: None)
         self.assertEqual(shipped, 1)
         self.assertIn("pr", stages_checked)
@@ -254,7 +258,7 @@ class SqliteExternalIoLockTest(unittest.TestCase):
     def test_diff_scan_commits_delete_and_each_repo_before_next_scan(self):
         self.con.execute("INSERT INTO repos(name, github) VALUES ('app1', 'o/app1'), ('app2', 'o/app2')")
         self.con.execute("INSERT INTO staging_diffs(repo, github, verdict) VALUES ('dropped', 'o/drop', 'none')")
-        core.write_config(self.con, {
+        config_io.write_config(self.con, {
             "settings": {"deploy": {"repos": {
                 "app1": {"modes": ["staging"], "staging": {"branch": "staging"}, "prod": {"branch": "main"}},
                 "app2": {"modes": ["staging"], "staging": {"branch": "staging"}, "prod": {"branch": "main"}},
@@ -279,7 +283,7 @@ class SqliteExternalIoLockTest(unittest.TestCase):
 
     def test_request_approval_commits_or_stays_unstarted_before_comment_io(self):
         self.con.execute("INSERT INTO repos(name, github) VALUES ('app', 'o/app')")
-        core.write_config(self.con, {
+        config_io.write_config(self.con, {
             "settings": {"deploy": {"repos": {"app": {"modes": ["staging"], "staging": {"branch": "staging"}, "prod": {"branch": "main"}}}}},
             "project_map": {},
         })
@@ -336,12 +340,12 @@ class SqliteAuthAndServer503Test(unittest.TestCase):
         self.tmp = Path(tmp.name).resolve()
         self.db_path = _fast_db.seed_lan_db(self.tmp / "tp.db")
         mock.patch.dict(os.environ, {"TP_MODE": "host", "TP_ORG": "", "TP_ADMINS": "", "TP_PUBLIC_URL": ""}).start()
-        mock.patch.object(core, "DB_PATH", self.db_path).start()
+        mock.patch.object(runtime, "DB_PATH", self.db_path).start()
         mock.patch.object(connection, "_main_connections", {}).start()
-        mock.patch.object(usage, "cached", lambda con, key="claude_usage", fn=None: core.meta_get(con, key)).start()
+        mock.patch.object(usage, "cached", lambda con, key="claude_usage", fn=None: records.meta_get(con, key)).start()
         mock.patch.object(G, "backup_dir", lambda: self.tmp / "backups").start()
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
         L._pending.clear()
         L._hits.clear()
 
@@ -369,15 +373,15 @@ class SqliteAuthAndServer503Test(unittest.TestCase):
     def test_session_login_passes_and_expires_fast_while_write_locked(self):
         sid = L.new_session("alice", "example-org", "192.168.0.23")
         expired_sid = L.new_session("bob", "example-org", "192.168.0.23")
-        with closing(core.db()) as con:
+        with closing(storage_db.db()) as con:
             con.execute("UPDATE sessions SET last_seen=? WHERE id_hash=?", (_ago(minutes=5), L._hash(sid)))
             con.execute("UPDATE sessions SET last_seen=? WHERE id_hash=?", (_ago(days=10), L._hash(expired_sid)))
             con.commit()
-            core.close_db(con)
+            connection.close_db(con)
 
         with closing(sqlite3.connect(self.db_path, timeout=30)) as locker:
             locker.execute("BEGIN IMMEDIATE")
-            locker.execute("INSERT INTO events(ts, kind, message) VALUES (?, 'hold', 'lock')", (core.now(),))
+            locker.execute("INSERT INTO events(ts, kind, message) VALUES (?, 'hold', 'lock')", (records.now(),))
 
             # Run in worker thread like HTTP handler threads so session_login opens its own connection.
             results = {}

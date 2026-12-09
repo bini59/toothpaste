@@ -6,7 +6,10 @@ import sys
 from contextlib import contextmanager
 from time import time
 
-from . import core, notion, notion_tickets, notion_write
+from . import milestone_state as milestone, notion, notion_tickets, notion_write
+from . import runtime
+from .storage import db as storage_db
+from .storage import records
 
 BATCH_SIZE = 8
 RETRY_SECONDS = 300
@@ -63,7 +66,7 @@ def enqueue(con, ticket, stage):
 
 @contextmanager
 def _worker_lock(mode):
-    with core.DB_PATH.with_suffix(".notion-status.lock").open(mode) as lock:
+    with runtime.DB_PATH.with_suffix(".notion-status.lock").open(mode) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -89,15 +92,14 @@ def start_worker(con):
             return
         # The child inherits the held lock until exit, including if the tick exits first.
         # Give it its own output so a caller capturing the tick's pipes can return immediately.
-        with core.DB_PATH.with_suffix(".notion-status.log").open("a") as log:
-            return subprocess.Popen([sys.executable, "-m", "ticket_pilot.notion_stages"], cwd=core.ROOT,
-                                    env={**os.environ, "TP_DB": str(core.DB_PATH.resolve())}, pass_fds=(lock.fileno(),),
+        with runtime.DB_PATH.with_suffix(".notion-status.log").open("a") as log:
+            return subprocess.Popen([sys.executable, "-m", "ticket_pilot.notion_stages"], cwd=runtime.ROOT,
+                                    env={**os.environ, "TP_DB": str(runtime.DB_PATH.resolve())}, pass_fds=(lock.fileno(),),
                                     start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
 
 
 def flush(con):
     """Process a batch of due pages, oldest due first. Keep network I/O outside SQLite transactions."""
-    from . import milestone
     pending = con.execute("""SELECT id, ticket_gid FROM notion_status_queue WHERE next_attempt_at<=?
                              ORDER BY next_attempt_at, id LIMIT ?""", (time(), BATCH_SIZE)).fetchall()
     for job in pending:
@@ -131,15 +133,15 @@ def flush(con):
                         continue
                     if same_role and (not parent or milestone.all_repos_live(con, gid)):
                         pages.apply_properties(page, props)
-                        core.event(con, "notion_write", f"Notion 상태 반영 · {row['stage']} · {notion_tickets.ticket_key(page_id)}", gid)
+                        records.event(con, "notion_write", f"Notion 상태 반영 · {row['stage']} · {notion_tickets.ticket_key(page_id)}", gid)
                 con.execute("DELETE FROM notion_status_queue WHERE id=?", (row["id"],))
             except (notion.NotionError, KeyError, TypeError, ValueError) as e:
                 updated = con.execute("UPDATE notion_status_queue SET last_error=?, next_attempt_at=? WHERE id=?",
                                       (str(e), time() + RETRY_SECONDS, row["id"]))
                 if updated.rowcount and str(e) != row["last_error"]:
-                    core.event(con, "error", f"Notion 상태 반영 대기 · {row['stage']} · {e}", gid)
+                    records.event(con, "error", f"Notion 상태 반영 대기 · {row['stage']} · {e}", gid)
             con.commit()
 
 
 if __name__ == "__main__":
-    flush(core.db())
+    flush(storage_db.db())

@@ -34,9 +34,15 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import notifications as N
 from . import wake
-from .core import DATA, ROOT, db, event, now, project_map, run, settings
+from .config_runtime import project_map, settings
 from .domain import BlockReason, CheckStatus, WorkspaceStatus, run_block_reason
+from .proc import run
+from .runtime import DATA, ROOT
+from .staging import restage
+from .storage.db import db
+from .storage.records import event, now
 
 OK = (CheckStatus.PASS, CheckStatus.FLAKY)
 FAILED = (CheckStatus.FAIL, CheckStatus.TIMEOUT)      # the change broke it: back to the agent
@@ -169,7 +175,6 @@ def settle(con, pr, log=print) -> str:
     over = st["state"] not in ("none", "pass") and overridden(con, pr)
     if (over or st["state"] in ("none", "pass", "error")) and withdraw(con, pr):
         # The owner overrode the head, or a rerun no longer fails, before the failure reached the agent
-        from .pipeline import restage
         restage(con)
         con.commit()
     if over:
@@ -189,7 +194,6 @@ def settle(con, pr, log=print) -> str:
     key = t["key"] if t else "?"
     event(con, "check_fail", f"{key}: PR #{pr['number']} ({(pr['head_sha'] or '')[:7]}) {summary} -> back to the agent",
           pr["ticket_gid"])
-    from .pipeline import restage
     restage(con)
     con.commit()
     log(f"check fail {key} PR #{pr['number']}: {summary}")
@@ -210,11 +214,9 @@ def _escalate_unchanged(con, p, log=print) -> bool:
         "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=?, updated_at=? WHERE id=?",
         (WorkspaceStatus.TODO, q, BlockReason.CHECK_FAIL, now(), p["run_id"]),
     )
-    from . import notifications as N
     block_id = N.blocked(con, p["ticket_gid"], q, p["repo"])
     event(con, "check_fail", f"{p['key']}: PR #{p['number']} still fails tp checks without a new commit -> asked the owner",
           p["ticket_gid"], block_id=block_id)
-    from .pipeline import restage
     restage(con)
     con.commit()
     log(f"check escalate {p['key']}: asked the owner")

@@ -10,7 +10,9 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs
 
-from ticket_pilot import core
+from ticket_pilot.integrations import github, github_oauth
+from ticket_pilot import proc
+from ticket_pilot import secrets
 from ticket_pilot import server as S
 from ticket_pilot.http_api import connections
 
@@ -20,39 +22,39 @@ TOK = "gho_abc123"
 class GhEnvTest(unittest.TestCase):
     def setUp(self):
         self.addCleanup(mock.patch.stopall)
-        mock.patch.object(core, "GH_CONFIG_DIR", Path(tempfile.mkdtemp()) / "gh").start()
+        mock.patch.object(github, "GH_CONFIG_DIR", Path(tempfile.mkdtemp()) / "gh").start()
 
     def test_token_and_own_config_dir(self):
-        with mock.patch.object(core, "github_token", return_value=TOK):
-            env = core.gh_env({"PATH": "/bin", "GITHUB_TOKEN": "ci", "GH_TOKEN": "personal"})
+        with mock.patch.object(github, "github_token", return_value=TOK):
+            env = github.gh_env({"PATH": "/bin", "GITHUB_TOKEN": "ci", "GH_TOKEN": "personal"})
         self.assertEqual(env["GH_TOKEN"], TOK)
         self.assertNotIn("GITHUB_TOKEN", env)
-        self.assertEqual(env["GH_CONFIG_DIR"], str(core.GH_CONFIG_DIR))
-        self.assertTrue(core.GH_CONFIG_DIR.is_dir())
+        self.assertEqual(env["GH_CONFIG_DIR"], str(github.GH_CONFIG_DIR))
+        self.assertTrue(github.GH_CONFIG_DIR.is_dir())
         self.assertEqual(env["PATH"], "/bin")
         # The owner's credential helpers are reset, then gh's (which reads GH_TOKEN) is the only one
         self.assertEqual([env["GIT_CONFIG_VALUE_0"], env["GIT_CONFIG_VALUE_1"]], ["", "!gh auth git-credential"])
 
     def test_not_connected(self):
-        with mock.patch.object(core, "github_token", return_value=None):
-            with self.assertRaisesRegex(core.GitHubNotConnected, "대시보드"):
-                core.gh_env()
-            env = core.gh_env({"GH_TOKEN": "personal"}, required=False)
+        with mock.patch.object(github, "github_token", return_value=None):
+            with self.assertRaisesRegex(github.GitHubNotConnected, "대시보드"):
+                github.gh_env()
+            env = github.gh_env({"GH_TOKEN": "personal"}, required=False)
         self.assertNotIn("GH_TOKEN", env)  # never falls back to another token
         # gh's credential helper would read the owner's keychain entry without GH_TOKEN: only the reset is set
         self.assertEqual((env["GIT_CONFIG_COUNT"], env["GIT_CONFIG_VALUE_0"]), ("1", ""))
         self.assertNotIn("GIT_CONFIG_VALUE_1", env)
-        self.assertEqual(env["GH_CONFIG_DIR"], str(core.GH_CONFIG_DIR))
+        self.assertEqual(env["GH_CONFIG_DIR"], str(github.GH_CONFIG_DIR))
 
     def test_run_gh_requires_token_git_does_not(self):
-        with mock.patch.object(core, "github_token", return_value=None), \
-             mock.patch.object(core.subprocess, "run", return_value=mock.Mock(returncode=0)) as sp:
-            with self.assertRaises(core.GitHubNotConnected):
-                core.run(["gh", "pr", "list"])
+        with mock.patch.object(github, "github_token", return_value=None), \
+             mock.patch.object(proc.subprocess, "run", return_value=mock.Mock(returncode=0)) as sp:
+            with self.assertRaises(github.GitHubNotConnected):
+                proc.run(["gh", "pr", "list"])
             sp.assert_not_called()
-            core.run(["git", "status"])
-            self.assertEqual(sp.call_args.kwargs["env"]["GH_CONFIG_DIR"], str(core.GH_CONFIG_DIR))
-            core.run(["ls"])
+            proc.run(["git", "status"])
+            self.assertEqual(sp.call_args.kwargs["env"]["GH_CONFIG_DIR"], str(github.GH_CONFIG_DIR))
+            proc.run(["ls"])
             self.assertIsNone(sp.call_args.kwargs["env"])
 
 
@@ -61,8 +63,8 @@ class ClientIdTest(unittest.TestCase):
     def setUp(self):
         self.addCleanup(mock.patch.stopall)
         self.f = Path(tempfile.mkdtemp()) / "github-oauth.json"
-        mock.patch.object(connections, "GITHUB_OAUTH_FILE", self.f).start()
-        self.kc = mock.patch.object(connections, "secret_get", return_value=None).start()
+        mock.patch.object(github_oauth, "GITHUB_OAUTH_FILE", self.f).start()
+        self.kc = mock.patch.object(github_oauth, "secret_get", return_value=None).start()
 
     def test_order(self):
         self.assertEqual(S._client_id(), S.GITHUB_CLIENT_ID)
@@ -90,11 +92,11 @@ class DeviceFlowTest(unittest.TestCase):
     def setUp(self):
         self.addCleanup(mock.patch.stopall)
         connections._device.clear()
-        mock.patch.object(connections, "_client_id", return_value="cid").start()
+        mock.patch.object(github_oauth, "_client_id", return_value="cid").start()
         self.kc = {}
-        mock.patch.object(connections, "github_token", side_effect=lambda: self.kc.get("tok")).start()
-        mock.patch.object(core, "KEYCHAIN", True).start()  # the macOS path on every OS; `security` is faked below
-        mock.patch.object(core, "secret_get", side_effect=lambda s, a=None: self.kc.get("tok")).start()
+        mock.patch.object(github_oauth, "github_token", side_effect=lambda: self.kc.get("tok")).start()
+        mock.patch.object(secrets, "KEYCHAIN", True).start()  # the macOS path on every OS; `security` is faked below
+        mock.patch.object(secrets, "secret_get", side_effect=lambda s, a=None: self.kc.get("tok")).start()
         self.sp = mock.patch.object(connections.subprocess, "run", side_effect=self._security).start()
         self.answers = []
         self.op = mock.patch.object(connections.urllib.request, "urlopen",
@@ -225,12 +227,12 @@ class StatusTest(unittest.TestCase):
         resp = mock.MagicMock()
         resp.__enter__.return_value.read.return_value = b'{"login": "alice"}'
         resp.__enter__.return_value.headers = {"X-OAuth-Scopes": "repo, workflow"}
-        with mock.patch.object(connections, "github_token", return_value=TOK), \
+        with mock.patch.object(github_oauth, "github_token", return_value=TOK), \
              mock.patch.object(connections.urllib.request, "urlopen", return_value=resp):
             st = S.github_status()
         self.assertEqual(st, {"connected": True, "login": "alice", "scopes": ["repo", "workflow"]})
         self.assertNotIn(TOK, str(st))
-        with mock.patch.object(connections, "github_token", return_value=None):
+        with mock.patch.object(github_oauth, "github_token", return_value=None):
             self.assertEqual(S.github_status(), {"connected": False})
 
 

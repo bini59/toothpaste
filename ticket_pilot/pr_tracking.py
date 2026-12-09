@@ -7,11 +7,16 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from . import metrics_usage as MU
-from . import milestone as M
+from . import milestone_state as M
 from . import notifications as N
 from . import runner as R
 from . import wake
-from .core import db, event, feature_base, gh_json, meta_set, now, repo_rules, run, settings
+from .config_runtime import feature_base, repo_rules, settings
+from .integrations.github import gh_json
+from .proc import run
+from .storage.db import db
+from .storage.queries import latest_run, repo_paths, run_pr  # noqa: F401
+from .storage.records import event, meta_set, now
 from .domain import (
     VIOLATION_PREFIX,
     BlockReason,
@@ -25,18 +30,6 @@ from .domain import (
 # ws_comment prefix of a run that broke a brief rule (_audit_repo_pushes / merged during the agent); shows as 막힘
 VIOLATION = VIOLATION_PREFIX
 SCAN_MAX_WORKERS = 6
-
-
-def latest_run(con, gid):
-    return con.execute("SELECT * FROM runs WHERE ticket_gid=? ORDER BY id DESC LIMIT 1", (gid,)).fetchone()
-
-
-def run_pr(con, run_id):
-    return con.execute("SELECT * FROM prs WHERE run_id=? ORDER BY number DESC LIMIT 1", (run_id,)).fetchone()
-
-
-def repo_paths(con) -> list[tuple[str, str]]:
-    return [(r["name"], r["path"]) for r in con.execute("SELECT name, path FROM repos")]
 
 
 def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None) -> dict:

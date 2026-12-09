@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from ..chat_usage import _json, _object, _total
-from . import SHELL_TOOLS, timestamp
+from .base import SHELL_TOOLS, timestamp
 
 TOOL_ITEMS = {"function_call", "custom_tool_call", "local_shell_call", "web_search_call",
               "image_generation_call", "mcp_tool_call"}

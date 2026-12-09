@@ -15,17 +15,10 @@ from pathlib import Path
 from unittest import mock
 
 import _fast_db
-from ticket_pilot import (
-    chat,
-    config,
-    core,
-    deploy,
-    domain,
-    milestone,
-    pipeline,
-    review_findings,
-    server,
-)
+from ticket_pilot import chat, config, deploy, domain, milestone, pipeline, review_findings, server
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
 from ticket_pilot.gardener import common as gardener_common
 from ticket_pilot.http_api import operations
 from ticket_pilot.storage import connection
@@ -177,8 +170,29 @@ class TSRegistry:
     @classmethod
     def from_files(cls, *paths: Path) -> TSRegistry:
         reg = cls()
+        seen: set[Path] = set()
+        reexport_re = re.compile(r'^\s*export\s+(?:type\s+)?(?:\*|\{[^}]*\})\s+from\s+[\'"](\.[^\'"]+)[\'"]', re.MULTILINE)
+
+        def load(path: Path) -> None:
+            resolved = path.resolve()
+            if resolved in seen:
+                return
+            seen.add(resolved)
+            text = path.read_text(encoding="utf-8")
+            reg.parse(text)
+            for rel in reexport_re.findall(text):
+                target = path.parent / rel
+                if not target.is_file():
+                    for ext in (".ts", ".tsx"):
+                        cand = path.parent / f"{rel}{ext}"
+                        if cand.is_file():
+                            target = cand
+                            break
+                if target.is_file():
+                    load(target)
+
         for path in paths:
-            reg.parse(path.read_text(encoding="utf-8"))
+            load(path)
         return reg
 
     def parse(self, source: str) -> None:
@@ -614,14 +628,14 @@ class HttpApiContractTest(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         _fast_db.seed_empty_db(self.root / "tp.db")
         self.enterContext(mock.patch.dict(os.environ, TP_MODE="host"))
-        self.enterContext(mock.patch.object(core, "DB_PATH", self.root / "tp.db"))
+        self.enterContext(mock.patch.object(runtime, "DB_PATH", self.root / "tp.db"))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
         self.enterContext(mock.patch.object(server, "ROOT", self.root))
         self.enterContext(mock.patch.object(operations, "ROOT", self.root))
         self.enterContext(mock.patch.object(chat, "DATA", self.root))
         self.enterContext(mock.patch.object(config, "backup_dir", return_value=self.root / "backups"))
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
 
         config.update_many(
             [
@@ -653,8 +667,8 @@ class HttpApiContractTest(unittest.TestCase):
             ],
             actor="cli",
         )
-        self.con = core.db()
-        self.addCleanup(core.close_db, self.con)
+        self.con = storage_db.db()
+        self.addCleanup(connection.close_db, self.con)
         self._seed_entities()
 
         self.srv = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), server.H))
@@ -663,7 +677,7 @@ class HttpApiContractTest(unittest.TestCase):
 
     def _seed_entities(self):
         c = self.con
-        core.load_map(c)
+        storage_db.load_map(c)
         head_a = "a" * 40
         head_b = "b" * 40
         head_c = "c" * 40

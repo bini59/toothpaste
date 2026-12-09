@@ -19,10 +19,11 @@ from __future__ import annotations
 import json
 from urllib.parse import quote
 
-from . import chat as CH
-from . import milestone as M
-from .core import db, event, now, settings
-from .domain import run_block_reason
+from .config_runtime import settings
+from .domain import in_milestone, is_milestone_gid, parse_milestone_gid, run_block_reason
+from .project_layout import project_for_ticket, project_layout
+from .storage.db import db
+from .storage.records import event, now
 from .storage.records import (
     NOTIFICATION_PRIORITY_RANK,
     NOTIFICATION_PRIORITY_SET,
@@ -188,7 +189,7 @@ def blocked(con, ticket_gid: str, question: str, repo: str | None, *, ts=None, h
     q = blocked_text(question)
     head = q.splitlines()[0][:80] if q else ""
     try:
-        href = review_href(con, t, repo, CH._layout()) or "#board"
+        href = review_href(con, t, repo, project_layout()) or "#board"
     except Exception:  # noqa: BLE001  (a bad project setting must not keep the BLOCKED status from being saved)
         href = "#board"
     ident = add(con, "blocked", f"{t['key']} 답변 필요: {head}", q, href, ticket_gid, ts=ts, priority="urgent")
@@ -270,9 +271,9 @@ def unread_count() -> int:
 
 
 def ticket_milestone_href(t) -> str | None:
-    if M.is_ms(t["gid"]):
-        return milestone_href(M.parse(t["gid"])[0])
-    if M.in_milestone(t):
+    if is_milestone_gid(t["gid"]):
+        return milestone_href(parse_milestone_gid(t["gid"])[0])
+    if in_milestone(t):
         return milestone_href(t["parent_gid"])
     return None
 
@@ -291,8 +292,6 @@ def review_href(con, t, repo: str | None, layout: list[dict]) -> str | None:
 
 def unread() -> list[dict]:
     """Resolve review and blocked destinations at read time, including for alerts saved before those routes existed."""
-    from . import ticket_history
-
     con = db()
     out, layout = [], None
     for r in con.execute(
@@ -304,13 +303,13 @@ def unread() -> list[dict]:
         if a["kind"] in REVIEW_KINDS or a["kind"] == "blocked":
             t = con.execute("SELECT * FROM tickets WHERE gid=?", (a["ticket_gid"],)).fetchone()
             if t:
-                layout = CH._layout() if layout is None else layout
+                layout = project_layout() if layout is None else layout
             if a["kind"] in REVIEW_KINDS:
                 a["pr_url"] = a["href"]
                 if t and layout is not None:
                     pr = con.execute("SELECT repo FROM prs WHERE url=?", (a["href"],)).fetchone()
                     a["href"] = review_href(con, t, pr and pr["repo"], layout) or a["href"]
-            elif t and layout is not None and (project := ticket_history.project_for_ticket(con, t, layout)):
+            elif t and layout is not None and (project := project_for_ticket(con, t, layout)):
                 a["href"] = f"#projects/{quote(project, safe='')}/blocked/{quote(t['gid'], safe='')}"
             else:
                 a["href"] = (t and ticket_milestone_href(t)) or a["ticket_url"] or "#board"

@@ -14,7 +14,10 @@ from .. import runner
 from .. import ticket_history
 from .. import update as UP
 from .. import wake
-from ..core import ROOT, db, meta_get, meta_set, project_map, repo_rules, settings
+from ..config_runtime import project_map, repo_rules, settings
+from ..runtime import ROOT
+from ..storage.db import db
+from ..storage.records import meta_get, meta_set
 
 _sync_lock = threading.Lock()
 
@@ -197,8 +200,6 @@ def post_reply(req, body):
         return req._send(400, {"error": "project and record_id are required"})
 
     # The project detail and its record IDs come from the ticket history API.
-    from .. import ticket_history
-
     with closing(db()) as con, con:
         con.execute("BEGIN IMMEDIATE")
         history = ticket_history.detail(con, project, ticket)

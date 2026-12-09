@@ -62,10 +62,10 @@ class PreflightTest(unittest.TestCase):
     def _run_preflight(self, data: Path, wait_s: float, poll_s: float) -> subprocess.CompletedProcess[str]:
         wrapper = (
             "import pathlib, sys\n"
-            "from ticket_pilot import core, tick\n"
+            "from ticket_pilot import runtime, tick\n"
             "data = pathlib.Path(sys.argv[1])\n"
-            "core.DATA = data\n"
-            "core.DB_PATH = data / 'tp.db'\n"
+            "runtime.DATA = data\n"
+            "runtime.DB_PATH = data / 'tp.db'\n"
             "tick.DATA = data\n"
             "sys.argv = ['preflight', *sys.argv[2:]]\n"
             + updater.PREFLIGHT

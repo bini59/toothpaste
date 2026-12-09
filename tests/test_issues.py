@@ -6,7 +6,11 @@ import unittest
 from unittest import mock
 
 from ticket_pilot import ticket_sync as S
-from ticket_pilot import core, milestone, notion_tickets
+from ticket_pilot import milestone, notion_tickets, staging
+from ticket_pilot import config_runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
 
 
 def issue(n, *labels):
@@ -18,8 +22,8 @@ class SyncIssuesTest(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.con.execute("INSERT INTO repos(name,github) VALUES ('tp','o/tp'), ('old','o/old')")
         self.open = {"o/tp": [], "o/old": []}
         self.st = {"github_issues": {"tp": "TP", "old": "OLD"}}
@@ -108,9 +112,9 @@ class SyncIssuesTest(unittest.TestCase):
 
         rules = {"tp": {"modes": ["staging"], "staging": {"branch": "staging"}, "pr_into_staging": True,
                         "prod": {"branch": "main"}}}
-        core.write_config(self.con, {"settings": {"deploy": {"repos": rules}}, "project_map": {}})
-        with mock.patch.object(core, "_config_con", lambda: self.con):
-            self.addCleanup(core.config_cache_clear)
+        config_io.write_config(self.con, {"settings": {"deploy": {"repos": rules}}, "project_map": {}})
+        with mock.patch.object(config_runtime, "_config_con", lambda: self.con):
+            self.addCleanup(config_io.config_cache_clear)
             parent = {**issue(10, "tp-milestone"), "repository": {"nameWithOwner": "O/tp"}}
             dep = {**issue(1, "tp"), "parent": parent}
             blocked = {**issue(2, "tp"), "parent": parent,
@@ -169,8 +173,6 @@ class SyncIssuesTest(unittest.TestCase):
         self.assertEqual(self.row("gh:o/old#1"), ("OLD-1", 0, 1))
 
     def test_sync_fetches_asana_github_and_notion_concurrently_and_skips_when_idle(self):
-        from ticket_pilot import pipeline
-
         pm = {
             "repos": {"tp": {"github": "o/tp", "path": "/tmp"}},
             "projects": [
@@ -203,8 +205,8 @@ class SyncIssuesTest(unittest.TestCase):
                 mock.patch.object(notion_tickets, "prepare_fetch", return_value=({}, {})), \
                 mock.patch.object(notion_tickets, "fetch_project", side_effect=fake_notion_fetch_project), \
                 mock.patch.object(notion_tickets, "sync", return_value={}), \
-                mock.patch.object(pipeline, "record_configuration_errors"), \
-                mock.patch.object(pipeline, "restage"):
+                mock.patch.object(staging, "record_configuration_errors"), \
+                mock.patch.object(S, "restage"):
             res = S.sync(log=lambda *_: None)
         self.assertEqual(res["new_tagged"], ["TP-42"])
         self.assertEqual(self.row("gh:o/tp#42"), ("TP-42", 0, 1))
@@ -218,8 +220,8 @@ class SyncIssuesTest(unittest.TestCase):
                 mock.patch.object(S, "_fetch_asana") as fa, \
                 mock.patch.object(S, "_open_issues") as fo, \
                 mock.patch.object(notion_tickets, "fetch_project") as fn, \
-                mock.patch.object(pipeline, "record_configuration_errors"), \
-                mock.patch.object(pipeline, "restage"):
+                mock.patch.object(staging, "record_configuration_errors"), \
+                mock.patch.object(S, "restage"):
             S.sync(log=lambda *_: None)
         fa.assert_not_called()
         fo.assert_not_called()

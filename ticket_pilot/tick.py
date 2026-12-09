@@ -12,22 +12,29 @@ import sys
 import threading
 import time
 import traceback
-from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from . import automation, chat, core, gardener, metrics_ci, metrics_usage, notion_stages, precheck, routine_builder, routines, runner, skills, update, wake
-from .core import DATA, ROOT, db, docker, event, meta_get, meta_set
+from . import automation, chat, gardener, metrics_ci, metrics_usage, notion_stages, precheck, routine_builder, routines, runner, server, skills, update, wake
+from . import runtime
+from .docker_update import maintenance as docker_maintenance
+from .maintenance import (  # noqa: F401
+    MAINTENANCE_POLL_S,
+    MAINTENANCE_WAIT_S,
+    _maintenance_lock,
+    maintenance_running,
+    wait_maintenance,
+)
+from .runtime import DATA, ROOT, docker
+from .storage.db import db
+from .storage.records import event, meta_get, meta_set
 
 MAX_DRAIN_PASSES = 3
-MAINTENANCE_WAIT_S = 15.0
-MAINTENANCE_POLL_S = 0.2
 
 
 def _docker_switching() -> bool:
     if not docker():
         return False
-    from .docker_update import maintenance
-    return maintenance()
+    return docker_maintenance()
 
 
 def _cli_command(*args):
@@ -258,41 +265,6 @@ def run_tick(*, only=(), force=False, wake_targets=(), wake_only=False, wake_con
             print(f"maintenance start failed: {e}", file=sys.stderr, flush=True)
 
 
-@contextmanager
-def _maintenance_lock(mode: str = "a"):
-    DATA.mkdir(parents=True, exist_ok=True)
-    with (DATA / "maintenance.lock").open(mode) as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield None
-        else:
-            yield lock
-
-
-def maintenance_running() -> bool:
-    try:
-        with _maintenance_lock("r") as lock:
-            return lock is None
-    except FileNotFoundError:
-        return False
-
-
-def wait_maintenance(timeout: float = MAINTENANCE_WAIT_S, poll: float = MAINTENANCE_POLL_S) -> bool:
-    """Wait up to `timeout` seconds for detached background maintenance (`DATA/maintenance.lock`) to finish.
-    Returns True when maintenance is not running, False if it is still running after `timeout`."""
-    if not maintenance_running():
-        return True
-    deadline = time.monotonic() + max(0.0, timeout)
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return not maintenance_running()
-        time.sleep(min(poll, remaining))
-        if not maintenance_running():
-            return True
-
-
 def _execute_maintenance() -> None:
     if _docker_switching():
         return
@@ -338,7 +310,7 @@ def start_maintenance():
     with _maintenance_lock("a") as lock:
         if lock is None or _docker_switching():
             return None
-        env = {**_cli_env(), "TP_DB": str(core.DB_PATH.resolve()), "TP_MAINT_LOCK_FD": str(lock.fileno())}
+        env = {**_cli_env(), "TP_DB": str(runtime.DB_PATH.resolve()), "TP_MAINT_LOCK_FD": str(lock.fileno())}
         with (DATA / "maintenance.log").open("a") as log:
             return subprocess.Popen(
                 _cli_command("tick", "--maintenance"),
@@ -356,8 +328,7 @@ def _after_automations(con):
         chk = update.check_latest(con)
         con.commit()
         if not docker():
-            from .server import start_update
-            update.auto_update(con, chk, start_update)
+            update.auto_update(con, chk, update.start_update)
         con.commit()
     except Exception as e:  # noqa: BLE001
         con.rollback()
@@ -440,7 +411,6 @@ def _sync_bundled_skills_on_startup() -> None:
 
 def run():
     """Docker starts the dashboard and periodic ticks together."""
-    from . import server
     srv = server.serve(block=False, watch_wake=False)  # refuses to start in Docker mode when nobody could log in
     _sync_bundled_skills_on_startup()
     stop = threading.Event()

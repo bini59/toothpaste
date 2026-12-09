@@ -14,7 +14,10 @@ from pathlib import Path
 from unittest import mock
 
 import _fast_db
-from ticket_pilot import config, core, routine_builder, routines, runner, server
+from ticket_pilot import config, routine_builder, routines, runner, server
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import connection
 
 
@@ -23,15 +26,15 @@ class RoutinesHTTPAPITest(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _fast_db.seed_empty_db(self.root / "tp.db")
         self.enterContext(mock.patch.dict(os.environ, TP_MODE="host"))
-        self.enterContext(mock.patch.object(core, "DB_PATH", self.root / "tp.db"))
-        self.enterContext(mock.patch.object(core, "DATA", self.root / "data"))
+        self.enterContext(mock.patch.object(runtime, "DB_PATH", self.root / "tp.db"))
+        self.enterContext(mock.patch.object(runtime, "DATA", self.root / "data"))
         self.enterContext(mock.patch.object(routines, "DATA", self.root / "data"))
         self.enterContext(mock.patch.object(routine_builder, "DATA", self.root / "data"))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
         self.enterContext(mock.patch.object(server, "ROOT", self.root))
         self.enterContext(mock.patch.object(config, "backup_dir", return_value=self.root / "backups"))
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
 
         repo_path = self.root / "repo-demo"
         repo_path.mkdir()
@@ -45,8 +48,8 @@ class RoutinesHTTPAPITest(unittest.TestCase):
             }},
         ], actor="cli")
 
-        self.con = core.db()
-        self.addCleanup(core.close_db, self.con)
+        self.con = storage_db.db()
+        self.addCleanup(connection.close_db, self.con)
 
         self.srv = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), server.H))
         threading.Thread(target=self.srv.serve_forever, args=(0.005,), daemon=True).start()

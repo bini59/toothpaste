@@ -9,8 +9,10 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime
 
-from .. import core, review_findings, ticket_write
-from ..core import event
+from .. import review_findings, ticket_write
+from .. import runtime
+from ..storage import config_io
+from ..storage.records import event
 from .common import (
     GARDENER_TITLE_PREFIX,
     PROPOSAL_STATUSES,
@@ -36,8 +38,8 @@ _PROPOSAL_LOCK = threading.Lock()
 def _proposal_lock():
     """Serialize proposal approval/dismissal across threads and separate CLI/HTTP processes."""
     with _PROPOSAL_LOCK:
-        core.DATA.mkdir(parents=True, exist_ok=True)
-        with (core.DATA / "gardener-proposal.lock").open("w") as lock_fh:
+        runtime.DATA.mkdir(parents=True, exist_ok=True)
+        with (runtime.DATA / "gardener-proposal.lock").open("w") as lock_fh:
             fcntl.flock(lock_fh, fcntl.LOCK_EX)
             try:
                 yield
@@ -61,7 +63,7 @@ def create_proposal(
     now_dt: datetime | None = None,
 ) -> dict:
     """Register a pending gardener proposal (`mode: propose`) for owner approval."""
-    doc = core.effective_config(core.read_config(con))
+    doc = config_io.effective_config(config_io.read_config(con))
     repos_map = (doc.get("project_map") or {}).get("repos") or {}
     if repo not in repos_map:
         raise GardenerNotFound(f"설정에 없는 레포예요: {repo}")
@@ -246,7 +248,7 @@ def approve_proposal(
             raise GardenerConflict(f"이미 처리된 제안이에요 (#{proposal_id}, 상태: {row['status']})")
 
         repo = row["repo"]
-        doc = core.effective_config(core.read_config(con))
+        doc = config_io.effective_config(config_io.read_config(con))
         title = row["title"]
         if GARDENER_TITLE_PREFIX.lower() not in title.lower():
             title = f"{GARDENER_TITLE_PREFIX}[{repo}] {title}"

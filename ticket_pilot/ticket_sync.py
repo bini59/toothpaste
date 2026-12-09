@@ -6,11 +6,15 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 
-from . import milestone as M
+from . import milestone_state as M
 from . import notion_tickets
-from .core import (
-    AsanaError, TASK_FIELDS, asana, asana_all, asana_workspace, db, event, load_map, meta_set, now, project_map, run, settings,
-)
+from .config_runtime import project_map, settings
+from .domain import issue_ref  # noqa: F401
+from .integrations.asana import AsanaError, TASK_FIELDS, asana, asana_all, asana_workspace
+from .proc import run
+from .staging import record_configuration_errors, restage
+from .storage.db import db, load_map
+from .storage.records import event, meta_set, now
 
 SYNC_MAX_WORKERS = 6
 
@@ -20,14 +24,6 @@ def field(task: dict, name: str):
         if c.get("name") == name and c.get("display_value"):
             return c["display_value"]
     return None
-
-
-def issue_ref(gid: str) -> tuple[str, str] | None:
-    """GitHub issue tickets have gid 'gh:<owner/repo>#<number>'."""
-    if not gid.startswith("gh:"):
-        return None
-    gh, num = gid[3:].rsplit("#", 1)
-    return gh, num
 
 
 ISSUE_LABEL = "tp"
@@ -291,8 +287,6 @@ _DEFAULT_NOTION_FETCH = notion_tickets.fetch
 
 
 def sync(log=print) -> dict:
-    from .pipeline import record_configuration_errors, restage
-
     st = settings()
     con = db()
     mapping = project_map()

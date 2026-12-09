@@ -10,7 +10,9 @@ from pathlib import Path
 from unittest import mock
 
 import _fast_db
-from ticket_pilot import config, core
+from ticket_pilot import config
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
 from ticket_pilot.storage import connection
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -24,17 +26,17 @@ class InstallScript(unittest.TestCase):
         db = _fast_db.seed_empty_db(tmp / "tp.db")
         updates = [{"scope": "global", "value": {"lan_share": {"enabled": lan, "org": "example-org"},
                                                  **({"dashboard_port": port} if port is not None else {})}}]
-        with mock.patch.object(core, "DB_PATH", db), \
+        with mock.patch.object(runtime, "DB_PATH", db), \
                 mock.patch.object(connection, "_main_connections", {}), \
                 mock.patch.object(config, "backup_dir", lambda: tmp / "backups"):
-            core.config_cache_clear()
+            config_io.config_cache_clear()
             try:
                 config.update_many(updates, actor="cli")
                 con = connection._main_connections.get(os.getpid())
                 if con is not None:
-                    core.close_db(con)
+                    connection.close_db(con)
             finally:
-                core.config_cache_clear()
+                config_io.config_cache_clear()
         fake = tmp / "bin"
         fake.mkdir()
         commands = {

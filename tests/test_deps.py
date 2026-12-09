@@ -6,7 +6,10 @@ import unittest
 
 from unittest import mock
 
-from ticket_pilot import core
+from ticket_pilot import config_runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
 from ticket_pilot.pipeline import compute_stage
 
 # deploy rules these cases depend on (TP-49: settings come from the DB, not config/settings.json)
@@ -21,16 +24,16 @@ class DepsTest(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.con.execute("INSERT INTO repos(name) VALUES ('20_Docs'), ('32_Ticket_pilot')")
-        core.write_config(self.con, {"settings": {"deploy": {"repos": RULES}}, "project_map": {}})
-        self.p = mock.patch.object(core, "_config_con", lambda: self.con)
+        config_io.write_config(self.con, {"settings": {"deploy": {"repos": RULES}}, "project_map": {}})
+        self.p = mock.patch.object(config_runtime, "_config_con", lambda: self.con)
         self.p.start()
 
     def tearDown(self):
         self.p.stop()
-        core.config_cache_clear()
+        config_io.config_cache_clear()
         self.con.close()
 
     def ticket(self, gid, deps=(), repo="20_Docs", project=None):

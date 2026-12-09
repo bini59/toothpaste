@@ -1,5 +1,5 @@
 {
-  "_comment": "Format example only. ticket-pilot keeps its settings in data/tp.db (TP-49): edit them on the dashboard 설정 page or with `tp config`. A DB without settings imports config/settings.json + config/project_map.json once, if they exist. Values missing here use the defaults in ticket_pilot/core.py (DEFAULT_SETTINGS).",
+  "_comment": "Format example only. ticket-pilot keeps its settings in data/tp.db (TP-49): edit them on the dashboard 설정 page or with `tp config`. A DB without settings imports config/settings.json + config/project_map.json once, if they exist. Values missing here use the defaults in ticket_pilot/storage/config_io.py (DEFAULT_SETTINGS).",
   "asana_workspace_gid": "1234567890",
   "asana_tag": "tp",
   "asana_keychain_service": "ticket-pilot-asana",

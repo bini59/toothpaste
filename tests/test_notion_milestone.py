@@ -8,7 +8,24 @@ from urllib.request import urlopen
 
 from test_notion import DOCS_DB, HOME_DB, MEMBER, OWNER, TEAM_DB, NotionDashboard, uid
 from test_ticket_write import command
-from ticket_pilot import cli, core, dispatch, deploy, milestone, notion, notion_stages, notion_tickets, pipeline, pr_tracking, release, review, server
+from ticket_pilot import (
+    cli,
+    dispatch,
+    deploy,
+    milestone,
+    milestone_state,
+    notion,
+    notion_stages,
+    notion_tickets,
+    pipeline,
+    pr_tracking,
+    release,
+    review,
+    server,
+)
+from ticket_pilot import config_runtime
+from ticket_pilot import runtime
+from ticket_pilot.storage import records
 
 
 def relation(*ids):
@@ -303,7 +320,7 @@ class NotionMilestones(NotionDashboard):
                 self.con.execute("UPDATE config_projects SET extra=? WHERE id='peer'", (json.dumps({"notion": peer}),))
             return page
 
-        with mock.patch.object(milestone, "all_repos_live", return_value=True):
+        with mock.patch.object(milestone_state, "all_repos_live", return_value=True):
             with mock.patch.object(notion.Client, "page", restore_legacy_peer):
                 notion_stages.flush(self.con)
             self.assertEqual(self.fixture.writes, [])
@@ -320,7 +337,7 @@ class NotionMilestones(NotionDashboard):
         props["유형"] = props.pop("상태")
         props["상태"] = {"type": "status", "status": None}
         with mock.patch.object(notion_stages, "time", return_value=retry["next_attempt_at"]), \
-                mock.patch.object(milestone, "all_repos_live", return_value=True):
+                mock.patch.object(milestone_state, "all_repos_live", return_value=True):
             notion_stages.flush(self.con)
         self.assertEqual(props["상태"]["status"], done)
         self.assertEqual(props["유형"]["select"], marker)
@@ -430,7 +447,7 @@ class NotionMilestones(NotionDashboard):
 
         self.parent["properties"]["개발 담당"]["people"] = []  # the relation target can be outside the query
         cli.main(["sync"])
-        with mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
+        with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
             base = milestone.ensure(self.con, self.ticket(self.gid), "app")
         self.merged_pr(self.gid, "app", base)
         gid = milestone.ms_gid(self.parent_gid, "app")
@@ -561,7 +578,7 @@ class NotionMilestones(NotionDashboard):
                 pipeline.sync()
             self.assertNotIn("add", args)
             return mock.Mock(returncode=0, stdout="")
-        (self.root / "prompts").symlink_to(core.ROOT / "prompts", target_is_directory=True)
+        (self.root / "prompts").symlink_to(runtime.ROOT / "prompts", target_is_directory=True)
         with mock.patch.object(dispatch, "ROOT", self.root), mock.patch.object(dispatch, "github_token", return_value="fixture"), \
                 mock.patch.object(pipeline.R, "worktrees", return_value=[]), \
                 mock.patch.object(pipeline.R, "root", return_value=self.root), \
@@ -597,7 +614,7 @@ class NotionMilestones(NotionDashboard):
         self.con.commit()
         prop["select"] = marker
         cli.main(["sync"])
-        with mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
+        with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
             branch = milestone.ensure(self.con, self.ticket(self.gid), "app")
         self.merged_pr(self.gid, "app", branch)
         gid = milestone.ms_gid(self.parent_gid, "app")
@@ -635,7 +652,7 @@ class NotionMilestones(NotionDashboard):
         self.assertEqual(projection(), (self.parent_gid, "가이드 초안", self.parent["url"], 1))
         self.assertIsNone(self.ticket(self.parent_gid))
         self.assertIn(f"--base milestone/{self.parent['id']}", "\n".join(self.dispatch_log()))
-        with mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
+        with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
             milestone.ensure(self.con, self.ticket(self.gid), "app")
         self.con.commit()
         self.parent["properties"]["제목"]["title"] = [{"plain_text": "가이드 최종본"}]
@@ -663,7 +680,7 @@ class NotionMilestones(NotionDashboard):
                 "source": "notion", "name": "second", "notion": self.cfg}})
         self.assertEqual(status, 400)
         self.assertIn("다시 저장", result["error"])
-        self.assertEqual(core.settings()["max_active_runs"], 1)
+        self.assertEqual(config_runtime.settings()["max_active_runs"], 1)
         self.assertIsNone(notion_tickets.project_config(self.con, "second"))
 
     def test_multiple_links_hold_only_that_ticket_and_recover(self):
@@ -819,7 +836,7 @@ class NotionMilestones(NotionDashboard):
     def test_unlinked_open_pr_retargets_only_when_its_old_base_is_contained(self):
         cli.main(["sync"])
         gid = milestone.ms_gid(self.parent_gid, "app")
-        with mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
+        with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
             milestone.ensure(self.con, self.ticket(self.gid), "app")
         rid = self.con.execute("INSERT INTO runs(ticket_gid,repo,state) VALUES (?,'app','active')", (self.gid,)).lastrowid
         self.con.commit()
@@ -832,8 +849,8 @@ class NotionMilestones(NotionDashboard):
               "mergeCommit": None, "mergeable": "MERGEABLE"}
         for ahead, target in ((1, old), (0, "staging")):
             with mock.patch.object(pr_tracking, "gh_json", return_value=[pr.copy()]), mock.patch.object(pr_tracking, "run") as patch, \
-                    mock.patch.object(milestone, "_gh", return_value=mock.Mock(stdout="a" * 40)), \
-                    mock.patch.object(milestone, "_ahead", return_value=ahead):
+                    mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(stdout="a" * 40)), \
+                    mock.patch.object(milestone_state, "_ahead", return_value=ahead):
                 pr_tracking.refresh_prs(self.con, r, "tp/example")
             if ahead:
                 patch.assert_not_called()
@@ -880,7 +897,7 @@ class NotionMilestones(NotionDashboard):
         cli.main(["sync"])
         run = dict(pipeline.latest_run(self.con, self.gid), github="example/app")
         pr = {"number": 1, "url": url, "state": "OPEN", "isDraft": True, "headRefOid": "head", "title": "task",
-              "createdAt": core.now(), "updatedAt": core.now(), "baseRefName": old, "mergeable": "CONFLICTING"}
+              "createdAt": records.now(), "updatedAt": records.now(), "baseRefName": old, "mergeable": "CONFLICTING"}
         fork = "a" * 40
         for ahead in (1, 0):
             reads = [[pr.copy()]]
@@ -889,7 +906,7 @@ class NotionMilestones(NotionDashboard):
             with (
                 mock.patch.object(pr_tracking, "gh_json", side_effect=reads),
                 mock.patch.object(pr_tracking, "run") as retarget,
-                mock.patch.object(milestone, "_gh", side_effect=[mock.Mock(stdout=fork), mock.Mock(stdout=str(ahead))]) as compare,
+                mock.patch.object(milestone_state, "_gh", side_effect=[mock.Mock(stdout=fork), mock.Mock(stdout=str(ahead))]) as compare,
             ):
                 pr_tracking.refresh_prs(self.con, run, "tp/example")
             self.assertEqual(compare.call_args_list, [
@@ -938,9 +955,9 @@ class NotionMilestones(NotionDashboard):
         self.add_repo("app")
         run = pipeline.latest_run(self.con, self.gid)
         pr = {"number": 1, "url": url, "state": "OPEN", "isDraft": True, "headRefOid": "head", "title": "task",
-              "createdAt": core.now(), "updatedAt": core.now(), "baseRefName": "main", "mergeable": "MERGEABLE"}
+              "createdAt": records.now(), "updatedAt": records.now(), "baseRefName": "main", "mergeable": "MERGEABLE"}
         with mock.patch.object(pr_tracking, "gh_json", return_value=[pr]), mock.patch.object(pr_tracking, "run") as retarget, \
-                mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
+                mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
             pr_tracking.refresh_prs(self.con, {**dict(run), "github": "example/app"}, "tp/example")
         base = milestone.branch(self.parent_gid)
         self.assertIn(f"base={base}", retarget.call_args.args[0])
@@ -1048,7 +1065,7 @@ class NotionMilestones(NotionDashboard):
     def test_milestone_pr_goes_through_staging_before_promotion(self):
         cli.main(["sync"])
         gid = milestone.ms_gid(self.parent_gid, "app")
-        with mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
+        with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
             base = milestone.ensure(self.con, self.ticket(self.gid), "app")
         self.merged_pr(self.gid, "app", base)
         pipeline.restage(self.con)
@@ -1057,14 +1074,14 @@ class NotionMilestones(NotionDashboard):
         url = self.reviewed_pr(gid, "staging")
         self.assert_direct_blocked(gid, url, "staging")
         self.assertIsNone(release.approval_target(self.con, self.ticket(gid))[1])
-        self.con.execute("UPDATE prs SET state='MERGED',merged_at=? WHERE url=?", (core.now(), url))
+        self.con.execute("UPDATE prs SET state='MERGED',merged_at=? WHERE url=?", (records.now(), url))
         self.con.commit()
         self.post("/api/deploy", {"mode": "promote", "ticket": gid, "pr_url": url})
 
     def test_merged_child_ships_with_its_branch_after_relation_is_cleared(self):
         cli.main(["sync"])
         gid = milestone.ms_gid(self.parent_gid, "app")
-        with mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
+        with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
             branch = milestone.ensure(self.con, self.ticket(self.gid), "app")
         self.merged_pr(self.gid, "app", branch)
         self.con.commit()
@@ -1085,7 +1102,7 @@ class NotionMilestones(NotionDashboard):
         names = []
         for repo in ("shop-api", "shop-accounts", "30_Api", "31_Api"):
             self.add_repo(repo)
-            with mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
+            with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
                 milestone.ensure(self.con, self.ticket(self.gid), repo)
             key = self.ticket(milestone.ms_gid(self.parent_gid, repo))["key"]
             names.append(pipeline.slug(key))
@@ -1110,7 +1127,7 @@ class NotionMilestones(NotionDashboard):
         for page, repo in ((self.child, "app"), (self.other, "web")):
             child = self.ticket("notion:" + page["id"])
             gid = milestone.ms_gid(self.parent_gid, repo)
-            with mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
+            with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
                 branch = milestone.ensure(self.con, child, repo)
             self.assertEqual(milestone.parse(gid), (self.parent_gid, repo))
             self.assertEqual(branch, "milestone/" + self.parent["id"])
@@ -1267,7 +1284,7 @@ class NotionMilestones(NotionDashboard):
         }
         self.save_project()
         cli.main(["sync"])
-        with mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
+        with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
             branch = milestone.ensure(self.con, self.ticket(self.gid), "app")
         self.con.execute("INSERT INTO runs(ticket_gid,repo,state,ws_status) VALUES (?,'app','active','in-progress')", (self.gid,))
         pipeline.restage(self.con)
@@ -1323,7 +1340,7 @@ class NotionMilestones(NotionDashboard):
         self.cfg["stage_statuses"] = {"in_progress": "doing-id", "staged": "staged-id", "done": "done-id"}
         self.save_project()
         cli.main(["sync"])
-        with mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
+        with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
             branch = milestone.ensure(self.con, self.ticket(self.gid), "app")
         self.con.execute("INSERT INTO runs(ticket_gid,repo,state,ws_status) VALUES (?,'app','active','in-progress')", (self.gid,))
         self.fixture.deny_writes.add(("PATCH", "/pages/" + self.child["id"]))
@@ -1359,7 +1376,7 @@ class NotionMilestones(NotionDashboard):
         self.other["properties"]["출시"] = relation(self.parent["id"])
         other_gid = "notion:" + self.other["id"]
         cli.main(["sync"])
-        with mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
+        with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
             branch = milestone.ensure(self.con, self.ticket(self.gid), "app")
 
         u1 = self.merged_pr(self.gid, "app", branch)
@@ -1400,7 +1417,7 @@ class NotionMilestones(NotionDashboard):
         self.other["properties"]["출시"] = relation(self.parent["id"])
         other_gid = "notion:" + self.other["id"]
         cli.main(["sync"])
-        with mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
+        with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
             branch = milestone.ensure(self.con, self.ticket(self.gid), "app")
 
         for gid, page_obj in ((self.gid, self.child), (other_gid, self.other)):
@@ -1475,7 +1492,7 @@ class NotionMilestones(NotionDashboard):
             self.assertNotIn("milestone", shown)
 
         # After milestone.ensure() creates ms:notion:<uuid>:app and runs/PRs/reviews exist:
-        with mock.patch.object(milestone, "_gh"):
+        with mock.patch.object(milestone_state, "_gh"):
             base = milestone.ensure(self.con, sub_a, "app")
         ms_ticket_gid = milestone.ms_gid(ms_gid, "app")
         ms_ticket_key = f"{result['key']}-app"

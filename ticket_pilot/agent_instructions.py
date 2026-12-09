@@ -9,7 +9,7 @@ import uuid
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from .core import project_map
+from .config_runtime import project_map
 
 REPO_FILES = ("AGENTS.md", "AGENTS.override.md", "CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md",
               ".claude/AGENTS.md", "GEMINI.md", ".agents/AGENTS.md", ".agents/GEMINI.md")

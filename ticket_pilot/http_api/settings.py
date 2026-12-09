@@ -2,8 +2,9 @@
 import json
 from contextlib import closing
 
-from .. import agent_instructions, chat, config, guide, lan, notion, notion_tickets, notifications, onboard, release, themes
-from ..core import db, project_map, settings
+from .. import agent_instructions, chat, config, guide, lan, notion, notion_tickets, notifications, onboard, release, staging, themes
+from ..config_runtime import project_map, settings
+from ..storage.db import db
 from . import Forbidden
 
 
@@ -181,7 +182,13 @@ def post_notion_preview(req, body):
         if not isinstance(repos, list) or not all(isinstance(r, str) for r in repos):
             raise notion.NotionError("프로젝트 레포 목록을 확인하세요")
         draft = {"id": body.get("project_id"), "name": "", "notion": body.get("notion"), "repos": repos}
-        result = notion_tickets.preview(con, project_map()["projects"], draft, settings()["asana_tag"])
+        result = notion_tickets.preview(
+            con,
+            project_map()["projects"],
+            draft,
+            settings()["asana_tag"],
+            compute_stage_fn=staging.compute_stage,
+        )
     return req._send(200, result)
 
 

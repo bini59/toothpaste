@@ -5,15 +5,17 @@ import sqlite3
 import unittest
 from unittest import mock
 
-from ticket_pilot import asana_write as AW, cli, core
+from ticket_pilot import asana_write as AW, cli
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
 
 
 class AsanaWriteTest(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.con.execute("INSERT INTO tickets(gid,key) VALUES ('111','PROJ-1'), ('gh:o/r#5','R-5')")
         self.con.execute("INSERT INTO config_projects(id,pos,name,source,asana_gid,extra) VALUES ('web',0,'Web','asana','999','{}')")
         self.st = {"asana_tag": "orca", "agent_asana_write": True, "asana_workspace_gid": "WS"}

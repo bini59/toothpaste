@@ -7,24 +7,29 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import core
+from . import checks as K
+from . import config_runtime
+from .integrations import github
+from .storage import db as storage_db
+from .storage import records
 from .config_schema import AGENTS, AGENT_EFFORTS, MERGES, MODES, NOTIFICATION_PRIORITIES, READ_ONLY, VERSIONS, ConfigError
 from .config_store import _db, backup_dir, current, view
-from .core import ROOT, event, now
+from .runtime import ROOT
+from .storage.records import event, now
 
 
 def base_ref(repo: str) -> str:
     """The branch ticket PRs of this repo target: its feature base, else the GitHub default branch."""
-    fb = core.feature_base(repo)
+    fb = config_runtime.feature_base(repo)
     if fb:
         return f"origin/{fb}"
-    path = (core.project_map()["repos"].get(repo) or {}).get("path")
+    path = (config_runtime.project_map()["repos"].get(repo) or {}).get("path")
     if path:
         p = subprocess.run(["git", "-C", os.path.expanduser(path), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
                            capture_output=True, text=True)
         if p.returncode == 0 and p.stdout.strip():
             return p.stdout.strip()
-    rr = core.repo_rules(repo)
+    rr = config_runtime.repo_rules(repo)
     return f"origin/{rr['target']}" if rr else "origin/main"
 
 
@@ -53,7 +58,6 @@ def check_runs(con) -> dict:
 
 def start_check_run(repo: str, *, db_fn=None, base_ref_fn=None) -> int:
     """Run the saved checks of repo on its base branch in the background (tp check --repo --ref --record)."""
-    from . import checks as K
     cfg = K.repo_checks(repo)
     if not cfg or cfg["ci"]:
         raise ConfigError([f"{repo}: 로컬 검사 명령이 없어요 (CI를 쓰는 레포는 GitHub 검사를 읽어요)"])
@@ -84,13 +88,12 @@ def _start_check_run(con, repo, K, *, base_ref_fn=None) -> int:
 
 def record_check_run(rid: int, repo: str, ref: str, *, db_fn=None):
     """Body of the detached trial: fetch the base branch, run the checks (checks.baseline), store the result."""
-    from . import checks as K
-    con = (core.db if db_fn is None else db_fn)()
+    con = (storage_db.db if db_fn is None else db_fn)()
     try:
-        path = os.path.expanduser(core.project_map()["repos"][repo]["path"])
+        path = os.path.expanduser(config_runtime.project_map()["repos"][repo]["path"])
         if ref.startswith("origin/"):
             subprocess.run(["git", "-C", path, "fetch", "origin", ref.removeprefix("origin/")], timeout=300,
-                           capture_output=True, env=core.gh_env(required=False))
+                           capture_output=True, env=github.gh_env(required=False))
         res = K.baseline(repo, ref)
         ok = all(r["status"] in K.OK for r in res)
         con.execute("UPDATE config_check_runs SET status=?, sha=?, results=?, finished_at=? WHERE id=?",
@@ -104,7 +107,6 @@ def record_check_run(rid: int, repo: str, ref: str, *, db_fn=None):
 
 def trial_log(rid: int, name: str | None = None, *, db_fn=None) -> str | None:
     """Log of a trial run (one check's log, or the run's own output); only files under data/checks are served."""
-    from . import checks as K
     with _db(db_fn=db_fn) as con:
         r = con.execute("SELECT * FROM config_check_runs WHERE id=?", (rid,)).fetchone()
     if not r:
@@ -153,5 +155,5 @@ def _api_state(con, *, backup_dir_fn=None) -> dict:
             "notification_priorities": list(NOTIFICATION_PRIORITIES),
             "agent_efforts": {k: list(v) for k, v in AGENT_EFFORTS.items()},
             "check_runs": check_runs(con), "projects": known,
-            "imported_at": core.meta_get(con, "config_imported"),
+            "imported_at": records.meta_get(con, "config_imported"),
             "backups": {"dir": str(bdir), "count": len(list(bdir.glob("config-*.json"))) if bdir.is_dir() else 0}}

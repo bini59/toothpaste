@@ -4,8 +4,9 @@ import sqlite3
 import unittest
 from unittest import mock
 
-from ticket_pilot import core
-from ticket_pilot import pipeline as P
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
+from ticket_pilot import pipeline as P, staging
 from ticket_pilot.storage import migrations
 
 
@@ -13,8 +14,8 @@ class DoneAtTest(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
 
     def tearDown(self):
         self.con.close()
@@ -29,22 +30,22 @@ class DoneAtTest(unittest.TestCase):
 
     def test_set_on_done_kept_then_cleared_on_reopen(self):
         self.add("t1", "in_progress", completed=1)
-        with mock.patch.object(P, "now", lambda: "2026-11-01T00:00:00+00:00"):
+        with mock.patch.object(staging, "now", lambda: "2026-11-01T00:00:00+00:00"):
             P.restage(self.con)
         self.assertEqual(self.done_at("t1"), "2026-11-01T00:00:00+00:00")
-        with mock.patch.object(P, "now", lambda: "2026-11-05T00:00:00+00:00"):
+        with mock.patch.object(staging, "now", lambda: "2026-11-05T00:00:00+00:00"):
             P.restage(self.con)  # still done: keeps the first time
         self.assertEqual(self.done_at("t1"), "2026-11-01T00:00:00+00:00")
         self.con.execute("UPDATE tickets SET completed=0 WHERE gid='t1'")
-        with mock.patch.object(P, "compute_stage", lambda con, t: "in_progress"):
+        with mock.patch.object(staging, "compute_stage", lambda con, t: "in_progress"):
             P.restage(self.con)
         self.assertIsNone(self.done_at("t1"))
 
     def test_backfill(self):
         con = sqlite3.connect(":memory:")
         con.row_factory = sqlite3.Row
-        con.executescript(core.SCHEMA)
-        core._migrate(con)
+        con.executescript(schema.SCHEMA)
+        storage_db._migrate(con)
         con.execute("ALTER TABLE tickets DROP COLUMN done_at")  # a DB from before TP-81
         rows = [("prod", "done", "2026-10-01T00:00:00Z"), ("merged", "done", "2026-10-02T00:00:00Z"),
                 ("asana", "done", "2026-10-03T00:00:00Z"), ("bare", "closed", None), ("open", "pr_open", None)]
@@ -53,7 +54,7 @@ class DoneAtTest(unittest.TestCase):
         con.execute("INSERT INTO prs(url,ticket_gid,number,merged_at,prod_at) VALUES ('a','prod',1,'2026-09-01','2026-09-02')")
         con.execute("INSERT INTO prs(url,ticket_gid,number,merged_at) VALUES ('b','merged',2,'2026-09-05')")
         with mock.patch.object(migrations, "now", lambda: "2026-11-06T00:00:00+00:00"):
-            core._migrate(con)
+            storage_db._migrate(con)
         got = {r["gid"]: r["done_at"] for r in con.execute("SELECT gid, done_at FROM tickets")}
         self.assertEqual(got, {"prod": "2026-09-02", "merged": "2026-09-05", "asana": "2026-10-03T00:00:00Z",
                                "bare": "2026-11-06T00:00:00+00:00", "open": None})

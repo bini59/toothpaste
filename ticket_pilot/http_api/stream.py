@@ -11,7 +11,8 @@ import threading
 import time
 from pathlib import Path
 
-from .. import core
+from .. import runtime
+from ..storage import config_io
 from .. import lan as L
 
 TOPICS = ("state", "projects", "monitoring", "chat", "automations")
@@ -173,7 +174,7 @@ def _fingerprints(con: sqlite3.Connection | None) -> dict[str, bytes]:
 
 def _capture_baseline() -> dict[str, bytes]:
     try:
-        con = _open_ro(Path(core.DB_PATH))
+        con = _open_ro(Path(runtime.DB_PATH))
     except sqlite3.Error:
         return {topic: b"" for topic in TOPICS}
     if con is None:
@@ -289,7 +290,7 @@ class StreamHub:
             version = self._version
             clients = list(self._clients)
         if "state" in changed or "projects" in changed:
-            core.config_cache_clear()
+            config_io.config_cache_clear()
         for client in clients:
             client.push(changed, version)
 
@@ -318,7 +319,7 @@ class StreamHub:
                             self._poller = None
                         break
                 try:
-                    db_path = Path(core.DB_PATH)
+                    db_path = Path(runtime.DB_PATH)
                     try:
                         ino = os.stat(db_path).st_ino
                     except OSError:

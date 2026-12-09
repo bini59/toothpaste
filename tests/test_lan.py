@@ -20,7 +20,13 @@ from pathlib import Path
 from unittest import mock
 
 import _fast_db
-from ticket_pilot import config as G, core, lan as L, release as R
+from ticket_pilot import config as G, lan as L, release as R
+from ticket_pilot.integrations import github_oauth
+from ticket_pilot import config_runtime
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
 from ticket_pilot import server as S, setup as SU, usage
 from ticket_pilot.http_api import connections, stream
 from ticket_pilot.storage import connection
@@ -40,14 +46,14 @@ class LanTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         _fast_db.seed_lan_db(self.tmp / "tp.db")
-        mock.patch.object(core, "DB_PATH", self.tmp / "tp.db").start()
+        mock.patch.object(runtime, "DB_PATH", self.tmp / "tp.db").start()
         mock.patch.object(connection, "_main_connections", {}).start()
         # /api/state would start a real claude/codex usage fetch in a thread that outlives the test and writes to
         # whatever DB a later test has patched in (it recreated test_migrate's moved data/tp.db)
-        mock.patch.object(usage, "cached", lambda con, key="claude_usage", fn=None: core.meta_get(con, key)).start()
+        mock.patch.object(usage, "cached", lambda con, key="claude_usage", fn=None: records.meta_get(con, key)).start()
         mock.patch.object(G, "backup_dir", lambda: self.tmp / "backups").start()
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
         L._pending.clear()
         L._hits.clear()
         self.ip = ["127.0.0.1"]
@@ -119,7 +125,7 @@ class LanTest(unittest.TestCase):
 
     def test_monitoring_endpoints_keep_review_bodies_and_the_recent_non_view_events(self):
         sid = self.session()
-        with sqlite3.connect(core.DB_PATH) as con:
+        with sqlite3.connect(runtime.DB_PATH) as con:
             con.executemany("INSERT INTO reviews(summary,body) VALUES (?,?)", [("First", "Body A"), ("Second", "Body B")])
             con.executemany("INSERT INTO events(kind,message) VALUES ('review',?)", [(str(i),) for i in range(510)])
             con.execute("INSERT INTO events(kind,message) VALUES ('view','latest tab visit')")
@@ -164,11 +170,11 @@ class LanTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/config/import", {"doc": doc}, cookie=sid)[0], 403)
         self.assertEqual(self.call("POST", "/api/lan/share", {"enabled": False, "org": "x"}, cookie=sid)[0], 403)
         self.assertEqual(self.call("POST", "/api/lan/sessions/delete", {"id": 1}, cookie=sid)[0], 403)
-        self.assertTrue(core.settings()["lan_share"]["enabled"])
+        self.assertTrue(config_runtime.settings()["lan_share"]["enabled"])
         # other settings are fine, recorded with the GitHub login
         code, out, _ = self.call("POST", "/api/config", {"scope": "global", "value": {"max_active_runs": 5}}, cookie=sid)
         self.assertEqual(code, 200, out)
-        con = core.db()
+        con = storage_db.db()
         self.assertEqual(tuple(con.execute("SELECT actor, key FROM settings_history ORDER BY id DESC").fetchone()),
                          ("alice", "max_active_runs"))
         self.assertEqual(con.execute("SELECT actor FROM events WHERE kind='config' ORDER BY id DESC").fetchone()[0], "alice")
@@ -177,17 +183,17 @@ class LanTest(unittest.TestCase):
         sid = self.session("cli")  # a GitHub login can be any name
         code, out, _ = self.call("POST", "/api/config", {"scope": "global", "value": {"dashboard_port": 4000}}, cookie=sid)
         self.assertEqual(code, 400, out)
-        self.assertEqual(core.settings()["dashboard_port"], 3032)
+        self.assertEqual(config_runtime.settings()["dashboard_port"], 3032)
 
     def test_localhost_turns_sharing_off_and_actor_is_owner(self):
         code, out, _ = self.call("POST", "/api/lan/share", {"enabled": True, "org": "other-org"}, ip="127.0.0.1")
         self.assertEqual((code, out), (200, {"ok": True, "restart": False}))  # org only: no restart
-        self.assertEqual(core.settings()["lan_share"], {"enabled": True, "org": "other-org"})
+        self.assertEqual(config_runtime.settings()["lan_share"], {"enabled": True, "org": "other-org"})
         self.assertEqual(self.call("POST", "/api/lan/share", {"enabled": True, "org": "bad org!"}, ip="127.0.0.1")[0], 400)
         # no default org (open-source default): off may keep it empty, turning sharing on needs one
         self.assertEqual(self.call("POST", "/api/lan/share", {"enabled": False, "org": ""}, ip="127.0.0.1")[0], 200)
         self.assertEqual(self.call("POST", "/api/lan/share", {"enabled": True, "org": " "}, ip="127.0.0.1")[0], 400)
-        con = core.db()
+        con = storage_db.db()
         self.assertEqual(con.execute("SELECT actor FROM settings_history ORDER BY id DESC").fetchone()[0], "Owner")
 
     def test_sharing_toggle_reruns_install_only_for_this_checkouts_launchd(self):
@@ -221,7 +227,7 @@ class LanTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/state", cookie=sid)[0], 401)
 
     def test_expired_sessions_are_refused(self):
-        con = core.db()
+        con = storage_db.db()
         for col, ago in (("created_at", {"days": 15}), ("last_seen", {"days": 8})):
             sid = self.session()
             con.execute(f"UPDATE sessions SET {col}=? WHERE id_hash=?", (_ago(**ago), L._hash(sid)))
@@ -233,7 +239,7 @@ class LanTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/state", cookie=sid)[0], 401)
 
     def test_daily_membership_recheck(self):
-        con = core.db()
+        con = storage_db.db()
         sid, gone = self.session(), self.session("bob")
         con.execute("UPDATE sessions SET checked_at=?", (_ago(days=2),))
         con.commit()
@@ -270,7 +276,7 @@ class LanTest(unittest.TestCase):
             if isinstance(membership, Exception):
                 raise membership
             return membership
-        mock.patch.object(S, "_github_form", side_effect=form).start()
+        mock.patch.object(github_oauth, "_github_form", side_effect=form).start()
         mock.patch.object(L, "_api", side_effect=api).start()
         code, start, _ = self.call("POST", "/api/lan/login", {})
         self.assertEqual(code, 200, start)
@@ -287,7 +293,7 @@ class LanTest(unittest.TestCase):
         sid = ck.split(";")[0].split("=", 1)[1]
         self.assertFalse([c for c in sec.call_args_list if "add-generic-password" in str(c)])
         self.assertEqual(self.call("GET", "/api/lan/me", cookie=sid)[1]["login"], "alice")
-        con = core.db()
+        con = storage_db.db()
         row = con.execute("SELECT * FROM sessions").fetchone()
         self.assertEqual((row["login"], row["ip"], row["id_hash"]), ("alice", LAN_IP, L._hash(sid)))
         dump = "\n".join(str(tuple(r)) for t in ("sessions", "events", "meta") for r in con.execute(f"SELECT * FROM {t}"))
@@ -302,16 +308,16 @@ class LanTest(unittest.TestCase):
             self.assertEqual(code, 400, m)
             self.assertIn("멤버가 아니에요", out["error"])
             self.assertIsNone(ck)
-        self.assertEqual(core.db().execute("SELECT count(*) FROM sessions").fetchone()[0], 0)
+        self.assertEqual(storage_db.db().execute("SELECT count(*) FROM sessions").fetchone()[0], 0)
 
     def test_pending_login_is_per_browser_and_rate_limited(self):
-        mock.patch.object(S, "_github_form", return_value={"device_code": "d", "user_code": "U", "interval": 5}).start()
+        mock.patch.object(github_oauth, "_github_form", return_value={"device_code": "d", "user_code": "U", "interval": 5}).start()
         a = self.call("POST", "/api/lan/login", {})[1]
         b = self.call("POST", "/api/lan/login", {})[1]
         self.assertNotEqual(a["id"], b["id"])
         self.assertEqual(len(L._pending), 2)  # the first is not replaced
         self.call("POST", "/api/lan/login", {}, ip="10.0.0.9")  # another IP has its own limit
-        with mock.patch.object(S, "_github_form", return_value={"error": "authorization_pending"}):
+        with mock.patch.object(github_oauth, "_github_form", return_value={"error": "authorization_pending"}):
             self.assertEqual(self.call("POST", "/api/lan/login/poll", {"id": a["id"]}, ip="10.0.0.9")[0], 400)  # not its login
             self.assertEqual(self.call("POST", "/api/lan/login/poll", {"id": a["id"]})[1], {"pending": True, "interval": 5})
         for _ in range(3):
@@ -326,18 +332,18 @@ class LanTest(unittest.TestCase):
         sid = self.session()
         self.call("POST", "/api/view", {"tab": "lan"}, cookie=sid)
         self.call("POST", "/api/view", {"tab": "local"}, ip="127.0.0.1")
-        con = core.db()
+        con = storage_db.db()
         self.assertEqual({r["message"]: r["actor"] for r in con.execute("SELECT * FROM events WHERE kind='view'")},
                          {"lan": "alice", "local": "Owner"})
-        core.set_actor(None)
-        core.event(con, "tick", "no request")  # tp itself
+        records.set_actor(None)
+        records.event(con, "tick", "no request")  # tp itself
         self.assertIsNone(con.execute("SELECT actor FROM events WHERE kind='tick'").fetchone()[0])
 
     def test_review_override_comment_names_the_actor(self):
         gh = mock.patch.object(R, "_gh").start()
-        core.set_actor("alice")
-        self.addCleanup(core.set_actor, None)
-        R._comment_review_override(core.db(), {"url": "u", "head_sha": "abcdef1234"}, "changes", "ok")
+        records.set_actor("alice")
+        self.addCleanup(records.set_actor, None)
+        R._comment_review_override(storage_db.db(), {"url": "u", "head_sha": "abcdef1234"}, "changes", "ok")
         self.assertIn("**ticket-pilot:** alice approved `abcdef1`", gh.call_args.args[0][4])
 
     def _open_stream(self, ip=LAN_IP, cookie=None):
@@ -405,12 +411,12 @@ class LanTest(unittest.TestCase):
             self.assertEqual(r_ok.status, 200)
             while r_ok.fp.readline().strip():
                 pass
-            con = core.db()
+            con = storage_db.db()
             con.execute("DELETE FROM sessions WHERE id_hash=?", (L._hash(sid),))
             con.commit()
             # Emit updates faster than HEARTBEAT_INTERVAL to verify active streams still re-check auth.
             for i in range(4):
-                core.event(con, "tick", f"ping-{i}")
+                records.event(con, "tick", f"ping-{i}")
                 con.commit()
                 time.sleep(0.05)
             saw_eof = False

@@ -3,11 +3,12 @@ from __future__ import annotations
 
 from contextlib import closing
 
-from .. import core
+from ..storage import config_io
 from .. import gardener as GA
 from .. import review_findings as RF
 from .. import ticket_write as TW
-from ..core import db, event
+from ..storage.db import db
+from ..storage.records import event
 
 
 def _respond(req, operation):
@@ -106,7 +107,7 @@ def get_recurrence(req):
         )
         with closing(db()) as con:
             if repo is not None:
-                doc = core.effective_config(core.read_config(con))
+                doc = config_io.effective_config(config_io.read_config(con))
                 repos_map = (doc.get("project_map") or {}).get("repos") or {}
                 if repo not in repos_map:
                     raise GA.GardenerNotFound(f"설정에 없는 레포예요: {repo}")

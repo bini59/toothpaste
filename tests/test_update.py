@@ -14,7 +14,11 @@ from pathlib import Path
 from unittest import mock
 
 import _fast_db
-from ticket_pilot import core, server as S, update as U
+from ticket_pilot import server as S, update as U
+from ticket_pilot.integrations import github
+from ticket_pilot import runtime
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
 from ticket_pilot.storage import connection
 
 
@@ -87,7 +91,7 @@ class AuthEnvTest(unittest.TestCase):
     """TP-182: git/gh run with tp's GitHub token, not the owner's login (Docker mode has none)"""
     def git_env(self, tok, extra=None):
         seen = []
-        with mock.patch.object(core, "github_token", return_value=tok), \
+        with mock.patch.object(github, "github_token", return_value=tok), \
                 mock.patch.dict(os.environ, {"GH_TOKEN": "owner", **(extra or {})}), \
                 mock.patch.object(U.subprocess, "run", side_effect=lambda cmd, **k: seen.append(k["env"])
                                   or subprocess.CompletedProcess(cmd, 0, "", "")):
@@ -99,12 +103,12 @@ class AuthEnvTest(unittest.TestCase):
     def test_token(self):
         env = self.git_env("tp-tok")
         self.assertEqual(env["GH_TOKEN"], "tp-tok")
-        self.assertLessEqual(core.GIT_CREDENTIAL_ENV.items(), env.items())
+        self.assertLessEqual(github.GIT_CREDENTIAL_ENV.items(), env.items())
 
     def test_no_token_no_owner_login(self):
         env = self.git_env(None)
         self.assertNotIn("GH_TOKEN", env)
-        self.assertLessEqual(core.GIT_NO_CREDENTIAL_ENV.items(), env.items())
+        self.assertLessEqual(github.GIT_NO_CREDENTIAL_ENV.items(), env.items())
 
     def test_deploy_job_auth_kept(self):
         self.assertIsNone(self.git_env("tp-tok", {"GITHUB_ACTIONS": "true"}))  # inherits deploy.yml's extraHeader
@@ -337,7 +341,7 @@ class UpdateTest(unittest.TestCase):
     def test_check_now_endpoint(self):
         """POST /api/update/check (TP-153): fetches within the 6 hours, stamps the check, reports a failed fetch"""
         db_path = _fast_db.seed_empty_db(self.tmp / "tp.db")
-        mock.patch.object(core, "DB_PATH", db_path).start()
+        mock.patch.object(runtime, "DB_PATH", db_path).start()
         mock.patch.object(connection, "_main_connections", {}).start()
         mock.patch.object(U, "check_latest", functools.partial(U.check_latest, root=self.co)).start()
         self.addCleanup(mock.patch.stopall)
@@ -354,10 +358,10 @@ class UpdateTest(unittest.TestCase):
             return r.status, json.loads(r.read())
 
         self.tag("v0.4.0")
-        con = core.db()
+        con = storage_db.db()
         U.check_latest(con, root=self.co)  # the tick's check: v0.4.0
         con.commit()
-        first = core.meta_get(con, "update_check")["at"]
+        first = records.meta_get(con, "update_check")["at"]
         self.tag("v0.4.1")
         with mock.patch.object(U, "now", return_value="2099-01-01T00:00:00+00:00"):
             code, got = post("http://127.0.0.1:3032")
@@ -375,7 +379,7 @@ class UpdateTest(unittest.TestCase):
         with mock.patch.object(U, "github_token", return_value=None), mock.patch.dict(os.environ):
             os.environ.pop("GITHUB_ACTIONS", None)
             self.assertIn("GitHub가 연결되지 않았어요", post()[1]["error"])  # the update screen shows why
-        self.assertEqual(core.meta_get(con, "update_check")["at"], "2099-01-01T00:00:00+00:00")  # kept
+        self.assertEqual(records.meta_get(con, "update_check")["at"], "2099-01-01T00:00:00+00:00")  # kept
 
 
 if __name__ == "__main__":

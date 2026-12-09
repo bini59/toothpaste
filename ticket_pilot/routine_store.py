@@ -5,8 +5,9 @@ import json
 import uuid
 from contextlib import contextmanager
 
-from . import config, core, runner
-from .core import event
+from . import config, runner
+from . import config_runtime
+from .storage.records import event
 from .routine_schedule import (
     DEFAULT_TIMEZONE,
     RoutineError,
@@ -54,7 +55,7 @@ def validate_agent_config(agent: dict | str | None) -> dict | None:
     cleaned = {k: v for k, v in normalized.items() if v is not None}
     if not cleaned:
         return None
-    st = core.settings()
+    st = config_runtime.settings()
     inherit = ((st.get("agents") or {}).get("check") or {}).get("tool") or st.get("agent")
     # Pass models={} so validation never invokes `codex debug models` subprocesses.
     errs = config._agent_conf_errors("agent", normalized, inherit, models={})

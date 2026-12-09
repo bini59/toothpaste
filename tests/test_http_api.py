@@ -23,7 +23,24 @@ from unittest import mock
 from urllib.parse import urlencode
 
 import _fast_db
-from ticket_pilot import chat, config, core, dispatch, mcp_config, notifications, pipeline, pr_tracking, review, runner, server, ticket_history
+from ticket_pilot import (
+    chat,
+    config,
+    dispatch,
+    mcp_config,
+    notifications,
+    pipeline,
+    pr_tracking,
+    review,
+    runner,
+    server,
+    ticket_history,
+)
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import migrations
+from ticket_pilot.storage import records as storage_records
 from ticket_pilot.briefs import write_brief
 from ticket_pilot.http_api import operations, stream
 from ticket_pilot.storage import connection
@@ -34,29 +51,29 @@ class DashboardHTTPTest(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _fast_db.seed_empty_db(self.root / "tp.db")
         self.enterContext(mock.patch.dict(os.environ, TP_MODE="host"))
-        self.enterContext(mock.patch.object(core, "DB_PATH", self.root / "tp.db"))
+        self.enterContext(mock.patch.object(runtime, "DB_PATH", self.root / "tp.db"))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
         self.enterContext(mock.patch.object(server, "ROOT", self.root))
         self.enterContext(mock.patch.object(operations, "ROOT", self.root))
         self.enterContext(mock.patch.object(chat, "DATA", self.root))
         self.enterContext(mock.patch.object(config, "backup_dir", return_value=self.root / "backups"))
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
         config.update_many([
             {"scope": "global", "value": {"owner_name": "Owner", "asana_enabled": False}},
             {"scope": "repo.dashboard", "value": {"path": str(self.root), "github": "example/dashboard"}},
             {"scope": "project.demo", "value": {"name": "Demo", "source": "github",
                                                "repos": [{"repo": "dashboard", "role": "app"}]}},
         ], actor="cli")
-        self.con = core.db()
-        self.addCleanup(core.close_db, self.con)
+        self.con = storage_db.db()
+        self.addCleanup(connection.close_db, self.con)
 
         self.actors = queue.Queue()
         actors = self.actors
 
         class Handler(server.H):
             def finish(self):
-                actors.put(core.current_actor())
+                actors.put(storage_records.current_actor())
                 super().finish()
 
         self.srv = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Handler))
@@ -681,7 +698,7 @@ class DashboardHTTPTest(unittest.TestCase):
                             VALUES ('removed','T-6','123',0,'hidden source notes')""")
         self.con.commit()
         for gid, project, code in (("linked", "linked", 200), ("linked", "demo", 404),
-                                   ("unsorted", core.UNSORTED, 200), ("unsorted", "demo", 404),
+                                   ("unsorted", migrations.UNSORTED, 200), ("unsorted", "demo", 404),
                                    ("via-run", "shared", 200), ("ms:another:dashboard", "demo", 200),
                                    ("missing", "demo", 404), ("linked", "missing", 404), ("removed", "linked", 404)):
             with self.subTest(gid=gid, project=project):
@@ -809,7 +826,7 @@ class DashboardHTTPTest(unittest.TestCase):
         self.con.execute("""INSERT INTO runs(ticket_gid,repo,worktree_path,branch,terminal,state,ws_status,ws_comment)
                             VALUES (?,'dashboard',?,'milestone/parent',?,'active','todo','BLOCKED: A or B?')""",
                          (gid, str(worktree), old))
-        core.meta_set(self.con, "github_missing_logged", True)
+        storage_records.meta_set(self.con, "github_missing_logged", True)
         self.con.commit()
 
         def reply(ticket, text):
@@ -873,7 +890,7 @@ class DashboardHTTPTest(unittest.TestCase):
                             VALUES ('gh:example/dashboard#4','T-4','dashboard','needs_staging','gh:example/dashboard#3',1)""")
         self.con.execute("INSERT INTO runs(ticket_gid,repo,worktree_path,state,ws_comment,updated_at) "
                          "VALUES ('legacy','dashboard',?,'active','BLOCKED: 예전 메모','2026-11-28T10:00:00+00:00')", (str(self.root),))
-        core.event(self.con, "reply", "T-1: BLOCKED answered", "legacy")
+        storage_records.event(self.con, "reply", "T-1: BLOCKED answered", "legacy")
         self.con.commit()
         _, data = self.history("legacy")
         anchor = data["current_block"]["record_id"]
@@ -914,7 +931,7 @@ class DashboardHTTPTest(unittest.TestCase):
             # Older notifications have no linked event to give them an insertion order.
             self.con.execute("""INSERT INTO notifications(ts,kind,ticket_gid,body)
                                 VALUES (?,'blocked',?,'질문')""", (stamp, gid))
-            core.event(self.con, "stage", "T-1: in_progress -> blocked", gid)
+            storage_records.event(self.con, "stage", "T-1: in_progress -> blocked", gid)
         code, data = self.history(gid)
         self.assertEqual(code, 200)
         self.assertEqual([r["at"] for r in data["timeline"]], [stamp] * 4)
@@ -976,8 +993,8 @@ class DashboardHTTPTest(unittest.TestCase):
             (pr, gid, "Checks failed", "private-check-tail", "check"), (pr, gid, "Review passed", "review details", None),
         ])
         self.con.execute("INSERT INTO metric_agent_runs(log,kind,ticket_gid,started_at,finished_at) VALUES (?,'work',?,1,2)", (str(log), gid))
-        core.event(self.con, "error", "private-exception", gid)
-        core.event(self.con, "stage", "out-of-scope-ticket", "other")
+        storage_records.event(self.con, "error", "private-exception", gid)
+        storage_records.event(self.con, "stage", "out-of-scope-ticket", "other")
         for cause, msg, q in (
             ("agent_timeout", "job: BLOCKED: mixed-legacy-output",
              f"BLOCKED: mixed-legacy-output\n(agent stopped after 1 min (agent_max_min) without marking the PR ready; log {log})"),
@@ -985,11 +1002,11 @@ class DashboardHTTPTest(unittest.TestCase):
             ("rework_cap", "PR #8 still needs changes -> asked the owner", "BLOCKED: 계속 / 방향 변경 / 그만두기?"),
         ):
             if cause == "agent_timeout":  # older rows have no explicit event-to-question link
-                core.event(self.con, cause, msg, gid)
+                storage_records.event(self.con, cause, msg, gid)
                 notifications.blocked(self.con, gid, q, "dashboard")
             else:
                 block_id = notifications.blocked(self.con, gid, q, "dashboard")
-                core.event(self.con, cause, msg, gid, block_id=block_id)
+                storage_records.event(self.con, cause, msg, gid, block_id=block_id)
         self.con.commit()
         write_brief(self.root, gid, "# DEMO-1: Sample\n\n## Ticket\nTask and saved source comments\n"
                                     "## Where you are\nprivate-agent-prompt\n")
@@ -1101,7 +1118,7 @@ class DashboardHTTPTest(unittest.TestCase):
         linked_transcript = saved_run(linked_log, "private-linked-transcript")
         linked_transcript.rename(self.root / linked_transcript.name)
         linked_transcript.symlink_to(self.root / linked_transcript.name)
-        core.event(self.con, "agent_exit", "old-job: BLOCKED: private-mixed-log", "legacy")
+        storage_records.event(self.con, "agent_exit", "old-job: BLOCKED: private-mixed-log", "legacy")
         exit_event = self.con.execute("SELECT last_insert_rowid()").fetchone()[0]
         notifications.blocked(self.con, "legacy", f"BLOCKED: private-mixed-log\n({reason}; log {blocked_log})", "dashboard")
         self.con.executemany("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,exit_event,started_at,finished_at)
@@ -1177,7 +1194,7 @@ class DashboardHTTPTest(unittest.TestCase):
                 *({"type": "response_item", "timestamp": f"2026-11-01T00:00:0{i + 1}Z", "payload": {
                     "type": "message", "role": "assistant", "phase": phase,
                     "content": [{"type": "output_text", "text": text}]}} for i, (phase, text) in enumerate(records))]))
-            core.event(self.con, "agent_exit", "job: BLOCKED: mixed log", gid)
+            storage_records.event(self.con, "agent_exit", "job: BLOCKED: mixed log", gid)
             exit_event = self.con.execute("SELECT last_insert_rowid()").fetchone()[0]
             notifications.blocked(self.con, gid, f"BLOCKED: mixed log\n({reason}; log {log})", "dashboard")
             self.con.execute("""INSERT INTO metric_agent_runs(log,kind,ticket_gid,exit_event,started_at,finished_at)
@@ -1343,7 +1360,7 @@ class DashboardHTTPTest(unittest.TestCase):
                     self.con.execute("""INSERT INTO runs(ticket_gid,repo,worktree_path,state,ws_comment)
                                         VALUES (?,'dashboard',?,'active','BLOCKED: Which table?')""", (gid, str(self.root)))
                     if has_event:
-                        core.event(self.con, "reply", f"{gid}: BLOCKED answered", gid)
+                        storage_records.event(self.con, "reply", f"{gid}: BLOCKED answered", gid)
 
                 query = urlencode({"project": "demo", "ticket": gid})
                 status, data, _ = self.call("GET", f"/api/tickets/history?{query}")
@@ -1485,7 +1502,7 @@ class DashboardHTTPTest(unittest.TestCase):
         # a subsequent non-view event arrives as the next update without view noise.
         self.assertEqual(self.call("POST", "/api/view", {"tab": "board"})[:2], (200, {"ok": True}))
         time.sleep(0.25)
-        core.event(self.con, "tick", "background tick completed")
+        storage_records.event(self.con, "tick", "background tick completed")
         self.con.commit()
         ev, data, _ = self._read_sse_frame(resp)
         self.assertEqual(ev, "update")

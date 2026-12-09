@@ -36,7 +36,7 @@ class MainProtectionTest(unittest.TestCase):
                            dict(rule, requiresStatusChecks=False), dict(rule, requiresStrictStatusChecks=False),
                            dict(rule, requiredStatusChecks=[]), dict(rule, bypassPullRequestAllowances={"totalCount": 1}),
                            dict(rule, requiredStatusChecks=[{"context": "deployment-tests-passed", "app": None}])):
-            with self.subTest(rule=configured), patch("ticket_pilot.core.run", return_value=protection_result(configured)) as run:
+            with self.subTest(rule=configured), patch("ticket_pilot.proc.run", return_value=protection_result(configured)) as run:
                 if configured is rule:
                     require_main_protection()
                 else:
@@ -79,10 +79,10 @@ class ReleaseFixture(unittest.TestCase):
         api.start()
         self.addCleanup(api.stop)
         self.host_env = {"GH_TOKEN": "test-fixture"}
-        auth = patch("ticket_pilot.core.gh_env", return_value=self.host_env)
+        auth = patch("ticket_pilot.integrations.github.gh_env", return_value=self.host_env)
         auth.start()
         self.addCleanup(auth.stop)
-        run = patch("ticket_pilot.core.run", side_effect=AssertionError("Unexpected GitHub mutation"))
+        run = patch("ticket_pilot.proc.run", side_effect=AssertionError("Unexpected GitHub mutation"))
         run.start()
         self.addCleanup(run.stop)
 
@@ -187,7 +187,7 @@ class HostMergeTest(ReleaseFixture):
         return CompletedProcess(command, 0, json.dumps({"merged": True, "sha": MERGED}), "")
 
     def test_host_merges_the_tested_head_and_returns_the_actual_merge_sha(self):
-        with patch("ticket_pilot.core.run", side_effect=self.github_merge) as mutation:
+        with patch("ticket_pilot.proc.run", side_effect=self.github_merge) as mutation:
             self.assertEqual(merge_deployment_pr(REPO, 54, base="main", method="merge"), MERGED)
         self.require_protection.assert_called_once()
         mutation.assert_called_once()
@@ -195,13 +195,13 @@ class HostMergeTest(ReleaseFixture):
 
     def test_host_waits_for_protection_before_attempting_merge(self):
         self.require_protection.side_effect = AwaitingTests("Waiting for main branch protection")
-        with patch("ticket_pilot.core.run") as mutation, self.assertRaisesRegex(AwaitingTests, "main branch protection"):
+        with patch("ticket_pilot.proc.run") as mutation, self.assertRaisesRegex(AwaitingTests, "main branch protection"):
             merge_deployment_pr(REPO, 54, base="main", method="merge")
         mutation.assert_not_called()
 
     def test_host_fails_closed_if_github_refuses_the_merge_with_both_tips_current(self):
         result = CompletedProcess([], 1, "", "gh: update rejected by repository rules")
-        with patch("ticket_pilot.core.run", return_value=result) as mutation:
+        with patch("ticket_pilot.proc.run", return_value=result) as mutation:
             with self.assertRaisesRegex(RuntimeError, "update rejected by repository rules"):
                 merge_deployment_pr(REPO, 54, base="main", method="merge")
         mutation.assert_called_once()
@@ -209,7 +209,7 @@ class HostMergeTest(ReleaseFixture):
 
     def test_host_refuses_fork_release_pr_and_leaves_other_repositories_to_the_caller(self):
         self.responses["pulls/54"]["head"] = {"ref": "staging", "repo": {"full_name": "fork/toothpaste"}}
-        with patch("ticket_pilot.core.run") as mutation:
+        with patch("ticket_pilot.proc.run") as mutation:
             with self.assertRaisesRegex(ValueError, "same-repository"):
                 merge_deployment_pr(REPO, 54, base="main", method="merge")
             self.assertIsNone(merge_deployment_pr("other/repo", 54, base="main", method="merge"))
@@ -295,7 +295,7 @@ class HostMergeTest(ReleaseFixture):
 
     def test_train_waits_if_checked_head_advanced_past_approved_head(self):
         self.responses["pulls/54"]["head"] = dict(self.pr["head"], sha=ADVANCED)
-        with patch("ticket_pilot.core.run") as mutation:
+        with patch("ticket_pilot.proc.run") as mutation:
             self.assertEqual(self.train_merge()[0], "waiting for staging recheck")
         mutation.assert_not_called()
 
@@ -336,7 +336,7 @@ class HostMergeTest(ReleaseFixture):
                                                else dict(self.open_pr, state="closed"))
                 raise TimeoutExpired(command, kwargs["timeout"])
 
-            with self.subTest(confirmed=confirmed), patch("ticket_pilot.core.run", side_effect=lose_response):
+            with self.subTest(confirmed=confirmed), patch("ticket_pilot.proc.run", side_effect=lose_response):
                 self.responses["pulls/54"] = self.open_pr
                 if confirmed:
                     self.assertEqual(merge_deployment_pr(REPO, 54, base="main", method="merge"), MERGED)
@@ -350,7 +350,7 @@ class HostMergeTest(ReleaseFixture):
             self.responses["pulls/54"]["base"] = dict(self.pr["base"], ref="other")
             return result
 
-        with patch("ticket_pilot.core.run", side_effect=retarget):
+        with patch("ticket_pilot.proc.run", side_effect=retarget):
             with self.assertRaisesRegex(ValueError, "no longer the same-repository"):
                 merge_deployment_pr(REPO, 54, base="main", method="merge")
 
@@ -361,7 +361,7 @@ class HostMergeTest(ReleaseFixture):
             return result
 
         self.merged["tree"]["sha"] = ADVANCED
-        with patch("ticket_pilot.core.run", side_effect=merge_after_main_advances):
+        with patch("ticket_pilot.proc.run", side_effect=merge_after_main_advances):
             with self.assertRaisesRegex(ValueError, "did not test the merged contents"):
                 self.dashboard_merge()
             self.responses["pulls/54"] = self.open_pr
@@ -388,7 +388,7 @@ class HostMergeTest(ReleaseFixture):
 
                 with self.subTest(merge=merge.__name__, strict=strict):
                     self.responses["pulls/54"] = self.open_pr
-                    with patch("ticket_pilot.core.run", side_effect=github) as api:
+                    with patch("ticket_pilot.proc.run", side_effect=github) as api:
                         self.assertEqual(merge()[0], expected)
                     self.assertEqual(api.call_count, 2 if strict else 1)
                     self.assertEqual(self.responses["pulls/54"]["state"], "open")
@@ -400,12 +400,12 @@ class HostMergeTest(ReleaseFixture):
             self.responses["pulls/54"] = dict(self.open_pr, head=dict(self.pr["head"], sha=ADVANCED))
             return CompletedProcess(command, 1, "", "gh: Head branch was modified (HTTP 409)")
 
-        with patch("ticket_pilot.core.run", side_effect=advance_staging) as mutation:
+        with patch("ticket_pilot.proc.run", side_effect=advance_staging) as mutation:
             self.assertEqual(self.train_merge()[0], "waiting for staging recheck")
         mutation.assert_called_once()
 
     def test_host_paths_record_the_exact_landed_commit(self):
-        with patch("ticket_pilot.core.run", side_effect=self.github_merge):
+        with patch("ticket_pilot.proc.run", side_effect=self.github_merge):
             result, save = self.dashboard_merge()
             self.assertEqual(result, "deploying")
             self.assertEqual(save.call_args.kwargs["merge_sha"], MERGED)

@@ -10,7 +10,10 @@ from pathlib import Path
 from unittest import mock
 
 from ticket_pilot import dispatch as D
-from ticket_pilot import checks as K, core, pipeline as P, release as R, review, wake
+from ticket_pilot import checks as K, pipeline as P, release as R, release_ops, review, wake
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
+from ticket_pilot.storage import schema
 
 CFG = {"r": {"ci": False, "checks": [{"name": "lint", "cmd": "run lint"}, {"name": "test", "cmd": "run test"}]},
        "m": {"ci": True, "checks": []}}
@@ -20,8 +23,8 @@ class CheckGateTest(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.tmp = Path(tempfile.mkdtemp())
         (self.tmp / "logs").mkdir()
         for gid, repo in (("A", "r"), ("B", "n")):  # r has checks, n has none
@@ -36,7 +39,7 @@ class CheckGateTest(unittest.TestCase):
                   mock.patch.object(D, "db", lambda: self.con),
                   mock.patch.object(D, "github_token", return_value="tok"),
                   mock.patch.object(R, "db", lambda: self.con),
-                  mock.patch.object(R, "staging_branch", return_value="staging"),
+                  mock.patch.object(release_ops, "staging_branch", return_value="staging"),
                   mock.patch.object(K, "LOG_DIR", self.tmp / "logs"),
                   mock.patch.object(K, "conf", return_value={"timeout_min": 0.05, "max_parallel": 2}),
                   mock.patch.object(P.R, "launch", return_value="1 /tmp/tp-test-agent.log"),
@@ -56,7 +59,7 @@ class CheckGateTest(unittest.TestCase):
             log = self.tmp / "logs" / f"{name}.log"
             log.write_text("\n".join(f"line {i}" for i in range(200)) + f"\n{name} broke here\n")
             self.con.execute("""INSERT INTO checks(pr_url,ticket_gid,head_sha,name,cmd,status,exit_code,log_path,created_at)
-                                VALUES (?,?,?,?,?,?,1,?,?)""", (f"u{gid}", gid, sha, name, f"run {name}", st, str(log), core.now()))
+                                VALUES (?,?,?,?,?,?,1,?,?)""", (f"u{gid}", gid, sha, name, f"run {name}", st, str(log), records.now()))
 
     def approve(self, gid="A", sha="s0"):
         self.con.execute("INSERT INTO reviews(pr_url,ticket_gid,head_sha,verdict) VALUES (?,?,?,'approve')", (f"u{gid}", gid, sha))
@@ -343,8 +346,8 @@ class CheckGateTest(unittest.TestCase):
         db_path = self.tmp / "tp.db"
         fcon = sqlite3.connect(db_path)
         fcon.row_factory = sqlite3.Row
-        fcon.executescript(core.SCHEMA)
-        core._migrate(fcon)
+        fcon.executescript(schema.SCHEMA)
+        storage_db._migrate(fcon)
         self.addCleanup(fcon.close)
         for gid, num in (("A", 1), ("B", 2)):
             fcon.execute("INSERT INTO tickets(gid,key,name,has_tag,assigned,repo_override) VALUES (?,?,'t',1,1,'m')",
@@ -370,7 +373,7 @@ class CheckGateTest(unittest.TestCase):
                 mock.patch.object(K, "run", side_effect=fake_gh), \
                 mock.patch.object(wake, "notify", wraps=wake.notify) as notify:
             K.tick(log=lambda *_: None, spawn=mock.Mock())
-            self.assertEqual(core.meta_get(fcon, wake.ADAPTIVE_POLL_META_KEY)["ci_pending"]["step"], 0)
+            self.assertEqual(records.meta_get(fcon, wake.ADAPTIVE_POLL_META_KEY)["ci_pending"]["step"], 0)
             sig = wake.peek(base=db_path)
             self.assertEqual(sig["targets"], ["review"])
             self.assertEqual(sig["reasons"], ["poll:ci-pending"])
@@ -378,14 +381,14 @@ class CheckGateTest(unittest.TestCase):
 
             # Same pending fingerprint steps backoff forward (3s -> 5s -> 10s).
             K.tick(log=lambda *_: None, spawn=mock.Mock())
-            self.assertEqual(core.meta_get(fcon, wake.ADAPTIVE_POLL_META_KEY)["ci_pending"]["step"], 1)
+            self.assertEqual(records.meta_get(fcon, wake.ADAPTIVE_POLL_META_KEY)["ci_pending"]["step"], 1)
             self.assertAlmostEqual(notify.call_args.kwargs["delay_s"], 5.0)
             wake.consume(base=db_path, include_delayed=True)
 
             # Once all CI passes, ci_pending adaptive polling clears.
             mode["status"] = "pass"
             K.tick(log=lambda *_: None, spawn=mock.Mock())
-            self.assertNotIn("ci_pending", core.meta_get(fcon, wake.ADAPTIVE_POLL_META_KEY))
+            self.assertNotIn("ci_pending", records.meta_get(fcon, wake.ADAPTIVE_POLL_META_KEY))
             self.assertIsNone(wake.peek(base=db_path))
 
     def test_ci_repo_subtask_into_milestone_is_not_gated(self):

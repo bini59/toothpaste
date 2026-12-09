@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from statistics import mean, median
 
 from . import metrics_ci
-from .core import meta_get
+from .storage.records import meta_get
 from .metrics_usage import TOKEN_RETRY, _review_windows, review_saves, timestamp
 
 UTC = timezone.utc
