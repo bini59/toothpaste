@@ -51,6 +51,41 @@ _LEGACY_ORCA_RE = re.compile(
 
 DEAD_SYMBOL_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 
+# `ticket_pilot.domain` holds zero-dependency enums, record types, and `sql_check_in`
+# helpers shared by `storage/schema.py` and `storage/migrations.py`, so it lives in
+# foundation while business/workflow modules belong to the `domain` layer.
+ARCH_FOUNDATION_MODULES = frozenset({
+    "ticket_pilot",
+    "ticket_pilot.domain",
+    "ticket_pilot.runtime",
+    "ticket_pilot.secrets",
+})
+ARCH_CONFIG_RUNTIME_MODULES = frozenset({
+    "ticket_pilot.config_runtime",
+})
+ARCH_INTEGRATION_EXTRA_MODULES = frozenset({
+    "ticket_pilot.notion",
+})
+ARCH_AGENT_SUPPORT_MODULES = frozenset({
+    "ticket_pilot.antigravity",
+    "ticket_pilot.chat_usage",
+})
+
+ARCH_LAYER_ALLOWED_DEPS: dict[str, frozenset[str]] = {
+    "foundation": frozenset({"foundation"}),
+    "storage": frozenset({"foundation", "storage"}),
+    "config_runtime": frozenset({"foundation", "storage", "config_runtime"}),
+    "integrations": frozenset({"foundation", "config_runtime", "integrations"}),
+    "agents": frozenset({"foundation", "agents"}),
+    "domain": frozenset({"foundation", "storage", "config_runtime", "integrations", "agents", "domain"}),
+    "http_api": frozenset({"foundation", "storage", "config_runtime", "integrations", "agents", "domain", "http_api"}),
+    "server": frozenset({"foundation", "storage", "config_runtime", "integrations", "agents", "domain", "http_api", "server"}),
+    "tick": frozenset({"foundation", "storage", "config_runtime", "integrations", "agents", "domain", "server", "tick"}),
+    "cli": frozenset({"foundation", "storage", "config_runtime", "integrations", "agents", "domain", "server", "tick", "cli"}),
+}
+
+LAZY_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
+
 FRAMEWORK_METHOD_NAMES = frozenset({
     "do_GET",
     "do_POST",
@@ -430,8 +465,9 @@ def _assign_target_names(target: ast.AST) -> list[str]:
 def _walk_exprs_only(node: ast.AST):
     """Yield AST nodes within expressions without descending into child statement blocks."""
     yield node
+    skip_blocks = isinstance(node, (ast.stmt, ast.excepthandler, ast.match_case))
     for field, value in ast.iter_fields(node):
-        if field in ("body", "orelse", "finalbody", "handlers"):
+        if skip_blocks and field in ("body", "orelse", "finalbody", "handlers"):
             continue
         if isinstance(value, ast.AST):
             yield from _walk_exprs_only(value)
@@ -1553,16 +1589,65 @@ def check_dead_python_symbols(
     return errors
 
 
+def _classify_architecture_layer(mod: str) -> str:
+    if mod in ARCH_FOUNDATION_MODULES:
+        return "foundation"
+    if mod == "ticket_pilot.storage" or mod.startswith("ticket_pilot.storage."):
+        return "storage"
+    if mod in ARCH_CONFIG_RUNTIME_MODULES:
+        return "config_runtime"
+    if mod == "ticket_pilot.integrations" or mod.startswith("ticket_pilot.integrations.") or mod in ARCH_INTEGRATION_EXTRA_MODULES:
+        return "integrations"
+    if mod == "ticket_pilot.agents" or mod.startswith("ticket_pilot.agents.") or mod in ARCH_AGENT_SUPPORT_MODULES:
+        return "agents"
+    if mod == "ticket_pilot.http_api" or mod.startswith("ticket_pilot.http_api."):
+        return "http_api"
+    if mod == "ticket_pilot.server":
+        return "server"
+    if mod == "ticket_pilot.tick":
+        return "tick"
+    if mod == "ticket_pilot.cli" or mod.startswith(("ticket_pilot.cli_", "ticket_pilot.cli.")):
+        return "cli"
+    return "domain"
+
+
 def _scan_module_import_edges(
     rel: str,
     src: str,
     mod_to_rel: dict[str, str],
-) -> tuple[str, set[str], list[str]]:
+) -> tuple[str, set[str], list[tuple[int, str]], list[tuple[int, str, str]]]:
     cur_mod = _rel_to_mod(rel)
     is_pkg = rel.endswith("/__init__.py")
     tree = ast.parse(src, rel)
-    deps: set[str] = set()
-    lazy_imports: list[str] = []
+    runtime_deps: set[str] = set()
+    all_edges: list[tuple[int, str]] = []
+    seen_edges: set[tuple[int, str]] = set()
+    lazy_imports: list[tuple[int, str, str]] = []
+
+    importlib_aliases: set[str] = set()
+    import_module_aliases: set[str] = set()
+    builtins_aliases: set[str] = set()
+    dunder_import_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "importlib":
+                    importlib_aliases.add(alias.asname or "importlib")
+                elif alias.asname is None and alias.name.startswith("importlib."):
+                    importlib_aliases.add("importlib")
+                elif alias.name == "builtins":
+                    builtins_aliases.add(alias.asname or "builtins")
+                elif alias.asname is None and alias.name.startswith("builtins."):
+                    builtins_aliases.add("builtins")
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            if node.module == "importlib":
+                for alias in node.names:
+                    if alias.name == "import_module":
+                        import_module_aliases.add(alias.asname or "import_module")
+            elif node.module == "builtins":
+                for alias in node.names:
+                    if alias.name == "__import__":
+                        dunder_import_aliases.add(alias.asname or "__import__")
 
     def is_type_checking_if(node: ast.If) -> bool:
         t = node.test
@@ -1570,56 +1655,153 @@ def _scan_module_import_edges(
             isinstance(t, ast.Attribute) and t.attr == "TYPE_CHECKING"
         )
 
-    def record(tgt: str, lineno: int, in_fn: bool) -> None:
+    def add_edge(tgt: str, lineno: int, *, in_tc: bool) -> None:
         if tgt in mod_to_rel and tgt != cur_mod:
-            deps.add(tgt)
-            if in_fn:
-                lazy_imports.append(f"{rel}:{lineno}: lazy internal import '{tgt}'")
+            edge = (lineno, tgt)
+            if edge not in seen_edges:
+                seen_edges.add(edge)
+                all_edges.append(edge)
+            if not in_tc:
+                runtime_deps.add(tgt)
 
-    def walk(stmts: list[ast.stmt], *, in_fn: bool = False) -> None:
+    def record_import(tgt: str, lineno: int, *, in_fn: bool, in_tc: bool) -> None:
+        if tgt in mod_to_rel and tgt != cur_mod:
+            add_edge(tgt, lineno, in_tc=in_tc)
+            if in_fn and not in_tc:
+                lazy_imports.append((lineno, tgt, f"{rel}:{lineno}: lazy internal import '{tgt}'"))
+
+    def scan_dynamic_imports(stmt: ast.stmt, *, in_tc: bool) -> None:
+        for sub in _walk_exprs_only(stmt):
+            if not isinstance(sub, ast.Call):
+                continue
+            fn_name = _dotted_name(sub.func)
+            is_import_module = fn_name in import_module_aliases or any(
+                fn_name == f"{il}.import_module" for il in importlib_aliases
+            )
+            is_dunder_import = (
+                fn_name == "__import__"
+                or fn_name in dunder_import_aliases
+                or any(fn_name == f"{b}.__import__" for b in builtins_aliases)
+            )
+            if not (is_import_module or is_dunder_import):
+                continue
+
+            name_node = sub.args[0] if sub.args else next((kw.value for kw in sub.keywords if kw.arg == "name"), None)
+            raw_mod = _const_str(name_node) if name_node is not None else None
+            resolved: str | None = None
+            if raw_mod is not None:
+                if is_import_module and raw_mod.startswith("."):
+                    level = len(raw_mod) - len(raw_mod.lstrip("."))
+                    remainder = raw_mod[level:] or None
+                    pkg_node = sub.args[1] if len(sub.args) >= 2 else next(
+                        (kw.value for kw in sub.keywords if kw.arg == "package"),
+                        None,
+                    )
+                    if pkg_node is not None:
+                        pkg_str = _const_str(pkg_node)
+                        if pkg_str is not None:
+                            resolved = _resolve_relative_mod(pkg_str, True, level, remainder)
+                        elif isinstance(pkg_node, ast.Name) and pkg_node.id == "__package__":
+                            resolved = _resolve_relative_mod(cur_mod, is_pkg, level, remainder)
+                else:
+                    resolved = raw_mod
+
+            matched_targets: list[str] = []
+            if resolved is not None and resolved in mod_to_rel:
+                matched_targets.append(resolved)
+                if is_dunder_import:
+                    fromlist_node = sub.args[3] if len(sub.args) >= 4 else next(
+                        (kw.value for kw in sub.keywords if kw.arg == "fromlist"),
+                        None,
+                    )
+                    if isinstance(fromlist_node, (ast.Tuple, ast.List)):
+                        for elt in fromlist_node.elts:
+                            if (item := _const_str(elt)) is not None:
+                                sub_tgt = f"{resolved}.{item}"
+                                if sub_tgt in mod_to_rel and sub_tgt not in matched_targets:
+                                    matched_targets.append(sub_tgt)
+
+            if matched_targets:
+                for tgt in matched_targets:
+                    add_edge(tgt, sub.lineno, in_tc=in_tc)
+                    if not in_tc:
+                        lazy_imports.append((
+                            sub.lineno,
+                            tgt,
+                            f"{rel}:{sub.lineno}: dynamic internal import '{tgt}' via {fn_name}()",
+                        ))
+            elif not in_tc and not (resolved is not None and resolved.split(".")[0] in STDLIB_NAMES):
+                lazy_imports.append((
+                    sub.lineno,
+                    "<dynamic>",
+                    f"{rel}:{sub.lineno}: disallowed dynamic import via {fn_name}()",
+                ))
+
+    def walk(stmts: list[ast.stmt], *, in_fn: bool = False, in_tc: bool = False) -> None:
         for stmt in stmts:
             if isinstance(stmt, ast.If) and is_type_checking_if(stmt):
-                walk(stmt.orelse, in_fn=in_fn)
+                walk(stmt.body, in_fn=in_fn, in_tc=True)
+                walk(stmt.orelse, in_fn=in_fn, in_tc=in_tc)
                 continue
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                walk(stmt.body, in_fn=True)
+                scan_dynamic_imports(stmt, in_tc=in_tc)
+                walk(stmt.body, in_fn=True, in_tc=in_tc)
                 continue
+
+            scan_dynamic_imports(stmt, in_tc=in_tc)
             if isinstance(stmt, ast.Import):
                 for alias in stmt.names:
-                    record(alias.name, stmt.lineno, in_fn)
+                    record_import(alias.name, stmt.lineno, in_fn=in_fn, in_tc=in_tc)
             elif isinstance(stmt, ast.ImportFrom):
                 base = (
                     _resolve_relative_mod(cur_mod, is_pkg, stmt.level, stmt.module)
                     if stmt.level > 0
                     else (stmt.module or "")
                 )
-                if base in mod_to_rel:
-                    record(base, stmt.lineno, in_fn)
-                for alias in stmt.names:
-                    sub = f"{base}.{alias.name}" if base else alias.name
+                sub_targets = [f"{base}.{alias.name}" if base else alias.name for alias in stmt.names]
+                only_submodules = bool(stmt.names) and all(
+                    alias.name != "*" and sub in mod_to_rel for alias, sub in zip(stmt.names, sub_targets)
+                )
+                is_ancestor_pkg = bool(base) and (cur_mod == base or cur_mod.startswith(f"{base}."))
+                if base in mod_to_rel and not (is_ancestor_pkg and only_submodules):
+                    record_import(base, stmt.lineno, in_fn=in_fn, in_tc=in_tc)
+                for sub in sub_targets:
                     if sub in mod_to_rel:
-                        record(sub, stmt.lineno, in_fn)
+                        record_import(sub, stmt.lineno, in_fn=in_fn, in_tc=in_tc)
+
             for attr in ("body", "orelse", "finalbody"):
                 sub = getattr(stmt, attr, None)
                 if isinstance(sub, list):
-                    walk(sub, in_fn=in_fn)
+                    walk(sub, in_fn=in_fn, in_tc=in_tc)
             for handler in getattr(stmt, "handlers", ()) or ():
-                walk(handler.body, in_fn=in_fn)
+                walk(handler.body, in_fn=in_fn, in_tc=in_tc)
+            for case in getattr(stmt, "cases", ()) or ():
+                walk(case.body, in_fn=in_fn, in_tc=in_tc)
 
     walk(tree.body)
-    return cur_mod, deps, lazy_imports
+    return cur_mod, runtime_deps, all_edges, lazy_imports
 
 
-def check_import_graph_acyclic_and_no_lazy_imports(sources: dict[str, str]) -> list[str]:
-    """Check that internal imports form a DAG (0 SCCs of size > 1) with no function-body lazy imports."""
+def check_import_graph_acyclic_and_no_lazy_imports(
+    sources: dict[str, str],
+    *,
+    lazy_allowlist: frozenset[tuple[str, str]] = LAZY_IMPORT_ALLOWLIST,
+) -> list[str]:
+    """Check that internal imports form a DAG (0 SCCs of size > 1) with no function-body or dynamic imports."""
     mod_to_rel = {_rel_to_mod(rel): rel for rel in sources}
     edges: dict[str, set[str]] = {mod: set() for mod in mod_to_rel}
-    lazy_imports: list[str] = []
+    lazy_errors: list[str] = []
+    used_allowlist: set[tuple[str, str]] = set()
 
     for rel, src in sorted(sources.items()):
-        cur_mod, deps, lazy = _scan_module_import_edges(rel, src, mod_to_rel)
+        cur_mod, deps, _, lazy = _scan_module_import_edges(rel, src, mod_to_rel)
         edges[cur_mod] = deps
-        lazy_imports.extend(lazy)
+        for _, tgt, msg in lazy:
+            key = (rel, tgt)
+            if key in lazy_allowlist:
+                used_allowlist.add(key)
+            else:
+                lazy_errors.append(msg)
 
     idx_counter = [0]
     stack: list[str] = []
@@ -1655,7 +1837,79 @@ def check_import_graph_acyclic_and_no_lazy_imports(sources: dict[str, str]) -> l
             strongconnect(mod)
 
     errors = [f"import cycle SCC ({len(comp)} modules): {comp}" for comp in sccs]
-    errors.extend(sorted(lazy_imports))
+    errors.extend(sorted(lazy_errors))
+    for entry in sorted(lazy_allowlist - used_allowlist):
+        errors.append(f"stale LAZY_IMPORT_ALLOWLIST entry: {entry}")
+    return errors
+
+
+def check_architecture_layer_boundaries(
+    sources: dict[str, str],
+    *,
+    allowed_deps: dict[str, frozenset[str]] = ARCH_LAYER_ALLOWED_DEPS,
+    verify_configured_modules: bool = False,
+) -> list[str]:
+    """Enforce unidirectional architecture layer boundaries across internal imports."""
+    errors: list[str] = []
+
+    # Verify the layer policy graph itself is acyclic (excluding self-edges).
+    policy_idx = [0]
+    policy_stack: list[str] = []
+    policy_on_stack: set[str] = set()
+    policy_indices: dict[str, int] = {}
+    policy_low: dict[str, int] = {}
+
+    def policy_scc(layer: str) -> None:
+        policy_indices[layer] = policy_low[layer] = policy_idx[0]
+        policy_idx[0] += 1
+        policy_stack.append(layer)
+        policy_on_stack.add(layer)
+        for nxt in sorted(allowed_deps.get(layer, frozenset()) - {layer}):
+            if nxt not in allowed_deps:
+                errors.append(f"architecture layer policy references unknown layer '{nxt}' from '{layer}'")
+                continue
+            if nxt not in policy_indices:
+                policy_scc(nxt)
+                policy_low[layer] = min(policy_low[layer], policy_low[nxt])
+            elif nxt in policy_on_stack:
+                policy_low[layer] = min(policy_low[layer], policy_indices[nxt])
+        if policy_low[layer] == policy_indices[layer]:
+            comp: list[str] = []
+            while True:
+                w = policy_stack.pop()
+                policy_on_stack.remove(w)
+                comp.append(w)
+                if w == layer:
+                    break
+            if len(comp) > 1:
+                errors.append(f"architecture layer policy cycle: {sorted(comp)}")
+
+    for layer in sorted(allowed_deps):
+        if layer not in policy_indices:
+            policy_scc(layer)
+
+    mod_to_rel = {_rel_to_mod(rel): rel for rel in sources}
+    if verify_configured_modules:
+        configured = (
+            ARCH_FOUNDATION_MODULES
+            | ARCH_CONFIG_RUNTIME_MODULES
+            | ARCH_INTEGRATION_EXTRA_MODULES
+            | ARCH_AGENT_SUPPORT_MODULES
+        )
+        for mod in sorted(configured):
+            if mod not in mod_to_rel:
+                errors.append(f"stale architecture layer module entry: '{mod}'")
+
+    for rel, src in sorted(sources.items()):
+        cur_mod, _, all_edges, _ = _scan_module_import_edges(rel, src, mod_to_rel)
+        src_layer = _classify_architecture_layer(cur_mod)
+        allowed_targets = allowed_deps.get(src_layer, frozenset())
+        for lineno, tgt_mod in all_edges:
+            tgt_layer = _classify_architecture_layer(tgt_mod)
+            if tgt_layer not in allowed_targets:
+                errors.append(
+                    f"{rel}:{lineno}: forbidden layer import {src_layer} -> {tgt_layer} ('{cur_mod}' -> '{tgt_mod}')"
+                )
     return errors
 
 
@@ -2059,12 +2313,165 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertTrue(any("import cycle SCC (2 modules): ['pkg.a', 'pkg.b']" in e for e in errs), errs)
         self.assertTrue(any("pkg/b.py:2: lazy internal import 'pkg.a'" in e for e in errs), errs)
 
+        three_cycle = {
+            "pkg/__init__.py": "",
+            "pkg/a.py": "from . import b\n",
+            "pkg/b.py": "from . import c\n",
+            "pkg/c.py": "from . import a\n",
+        }
+        three_errs = check_import_graph_acyclic_and_no_lazy_imports(three_cycle)
+        self.assertEqual(
+            three_errs,
+            ["import cycle SCC (3 modules): ['pkg.a', 'pkg.b', 'pkg.c']"],
+        )
+
+        lazy_variants = {
+            "pkg/__init__.py": "",
+            "pkg/leaf.py": "VALUE = 1\n",
+            "pkg/a.py": (
+                "async def af():\n"
+                "    from .leaf import VALUE\n"
+                "    return VALUE\n"
+            ),
+            "pkg/b.py": (
+                "class C:\n"
+                "    def m(self, x):\n"
+                "        match x:\n"
+                "            case 1:\n"
+                "                import pkg.leaf\n"
+                "                return pkg.leaf.VALUE\n"
+            ),
+        }
+        lazy_errs = check_import_graph_acyclic_and_no_lazy_imports(lazy_variants)
+        self.assertEqual(len(lazy_errs), 2, lazy_errs)
+        self.assertTrue(any("pkg/a.py:2: lazy internal import 'pkg.leaf'" in e for e in lazy_errs), lazy_errs)
+        self.assertTrue(any("pkg/b.py:5: lazy internal import 'pkg.leaf'" in e for e in lazy_errs), lazy_errs)
+
+        dynamic_variants = {
+            "pkg/__init__.py": "",
+            "pkg/leaf.py": "VALUE = 1\n",
+            "pkg/a.py": (
+                "import importlib.util\n"
+                "from importlib import import_module as im\n"
+                "import json\n"
+                "m1 = importlib.import_module('pkg.leaf')\n"
+                "m2 = im('.leaf', 'pkg')\n"
+                "m3 = __import__('pkg.leaf')\n"
+                "m4 = (lambda: importlib.import_module('pkg.leaf'))()\n"
+                "m5 = importlib.import_module('pkg.leaf') if True else None\n"
+                "def dyn(name):\n"
+                "    return importlib.import_module(name)\n"
+                "ok_std = importlib.import_module('json')\n"
+            ),
+        }
+        dyn_errs = check_import_graph_acyclic_and_no_lazy_imports(dynamic_variants)
+        self.assertEqual(len(dyn_errs), 6, dyn_errs)
+        self.assertTrue(any("pkg/a.py:4: dynamic internal import 'pkg.leaf' via importlib.import_module()" in e for e in dyn_errs), dyn_errs)
+        self.assertTrue(any("pkg/a.py:5: dynamic internal import 'pkg.leaf' via im()" in e for e in dyn_errs), dyn_errs)
+        self.assertTrue(any("pkg/a.py:6: dynamic internal import 'pkg.leaf' via __import__()" in e for e in dyn_errs), dyn_errs)
+        self.assertTrue(any("pkg/a.py:7: dynamic internal import 'pkg.leaf' via importlib.import_module()" in e for e in dyn_errs), dyn_errs)
+        self.assertTrue(any("pkg/a.py:8: dynamic internal import 'pkg.leaf' via importlib.import_module()" in e for e in dyn_errs), dyn_errs)
+        self.assertTrue(any("pkg/a.py:10: disallowed dynamic import via importlib.import_module()" in e for e in dyn_errs), dyn_errs)
+
+        # Allowlist permits an explicit lazy/dynamic edge and rejects stale entries.
+        allowlisted = check_import_graph_acyclic_and_no_lazy_imports(
+            {
+                "pkg/__init__.py": "from . import a\n",
+                "pkg/leaf.py": "VALUE = 1\n",
+                "pkg/a.py": "def fn():\n    from . import leaf\n    return leaf.VALUE\n",
+            },
+            lazy_allowlist=frozenset({("pkg/a.py", "pkg.leaf")}),
+        )
+        self.assertEqual(allowlisted, [])
+
+        stale_allow = check_import_graph_acyclic_and_no_lazy_imports(
+            {"pkg/__init__.py": "", "pkg/leaf.py": "VALUE = 1\n"},
+            lazy_allowlist=frozenset({("pkg/missing.py", "pkg.leaf")}),
+        )
+        self.assertTrue(any("stale LAZY_IMPORT_ALLOWLIST entry" in e for e in stale_allow), stale_allow)
+
         ok_type_checking = {
             "pkg/__init__.py": "",
             "pkg/a.py": "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from . import b\n",
             "pkg/b.py": "from . import a\n",
         }
         self.assertEqual(check_import_graph_acyclic_and_no_lazy_imports(ok_type_checking), [])
+
+    def test_architecture_layer_boundaries(self):
+        sources = {_rel(p): p.read_text(encoding="utf-8") for p in _iter_py_files(TICKET_PILOT_DIR)}
+        self.assertEqual(check_architecture_layer_boundaries(sources, verify_configured_modules=True), [])
+
+    def test_architecture_layer_boundaries_negative_self_tests(self):
+        base_sources = {
+            "ticket_pilot/__init__.py": "",
+            "ticket_pilot/domain.py": "",
+            "ticket_pilot/runtime.py": "",
+            "ticket_pilot/secrets.py": "",
+            "ticket_pilot/storage/__init__.py": "",
+            "ticket_pilot/storage/db.py": "from .. import domain, runtime\n",
+            "ticket_pilot/config_runtime.py": "from . import runtime\nfrom .storage import db\n",
+            "ticket_pilot/integrations/__init__.py": "",
+            "ticket_pilot/integrations/github.py": "from .. import runtime, secrets\n",
+            "ticket_pilot/notion.py": "from . import runtime, secrets\n",
+            "ticket_pilot/agents/__init__.py": "",
+            "ticket_pilot/agents/base.py": "from .. import domain\n",
+            "ticket_pilot/antigravity.py": "from . import secrets\n",
+            "ticket_pilot/chat_usage.py": "",
+            "ticket_pilot/pipeline.py": "from . import domain\nfrom .storage import db\nfrom .integrations import github\nfrom .agents import base\n",
+            "ticket_pilot/http_api/__init__.py": "",
+            "ticket_pilot/http_api/tickets.py": "from .. import pipeline\nfrom ..storage import db\n",
+            "ticket_pilot/server.py": "from .http_api import tickets\nfrom . import pipeline\n",
+            "ticket_pilot/tick.py": "from . import pipeline, server\n",
+            "ticket_pilot/cli.py": "from . import pipeline, server, tick\n",
+        }
+        self.assertEqual(check_architecture_layer_boundaries(base_sources, verify_configured_modules=True), [])
+
+        forbidden_cases = [
+            ("ticket_pilot/domain.py", "from .storage import db\n", "foundation -> storage"),
+            ("ticket_pilot/storage/db.py", "from .. import pipeline\n", "storage -> domain"),
+            ("ticket_pilot/storage/db.py", "from ..integrations import github\n", "storage -> integrations"),
+            ("ticket_pilot/storage/db.py", "from ..http_api import tickets\n", "storage -> http_api"),
+            (
+                "ticket_pilot/storage/db.py",
+                "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from .. import cli\n",
+                "storage -> cli",
+            ),
+            ("ticket_pilot/storage/db.py", "import importlib\nm = importlib.import_module('ticket_pilot.pipeline')\n", "storage -> domain"),
+            ("ticket_pilot/storage/db.py", "m = __import__('ticket_pilot', fromlist=['cli'])\n", "storage -> cli"),
+            ("ticket_pilot/storage/db.py", "f = lambda: __import__('ticket_pilot.pipeline')\n", "storage -> domain"),
+            ("ticket_pilot/integrations/github.py", "from .. import pipeline\n", "integrations -> domain"),
+            ("ticket_pilot/integrations/github.py", "from ..http_api import tickets\n", "integrations -> http_api"),
+            ("ticket_pilot/integrations/github.py", "from .. import cli\n", "integrations -> cli"),
+            ("ticket_pilot/notion.py", "from . import cli\n", "integrations -> cli"),
+            ("ticket_pilot/agents/base.py", "from ..storage import db\n", "agents -> storage"),
+            ("ticket_pilot/pipeline.py", "from .http_api import tickets\n", "domain -> http_api"),
+            ("ticket_pilot/pipeline.py", "from . import server\n", "domain -> server"),
+            ("ticket_pilot/pipeline.py", "from . import cli\n", "domain -> cli"),
+            ("ticket_pilot/http_api/tickets.py", "from .. import server\n", "http_api -> server"),
+            ("ticket_pilot/http_api/tickets.py", "from .. import cli\n", "http_api -> cli"),
+            ("ticket_pilot/server.py", "from . import cli\n", "server -> cli"),
+            ("ticket_pilot/tick.py", "from .http_api import tickets\n", "tick -> http_api"),
+            ("ticket_pilot/tick.py", "from . import cli\n", "tick -> cli"),
+            ("ticket_pilot/cli.py", "from .http_api import tickets\n", "cli -> http_api"),
+        ]
+        for rel, bad_src, expected in forbidden_cases:
+            mutated = {**base_sources, rel: bad_src}
+            errs = check_architecture_layer_boundaries(mutated)
+            self.assertTrue(
+                any(expected in e for e in errs),
+                f"expected {expected!r} violation for {rel}, got {errs}",
+            )
+
+        cyclic_policy = {
+            **ARCH_LAYER_ALLOWED_DEPS,
+            "storage": frozenset({"foundation", "storage", "domain"}),
+        }
+        policy_errs = check_architecture_layer_boundaries(base_sources, allowed_deps=cyclic_policy)
+        self.assertTrue(any("architecture layer policy cycle" in e for e in policy_errs), policy_errs)
+
+        missing_configured = {k: v for k, v in base_sources.items() if k != "ticket_pilot/chat_usage.py"}
+        stale_errs = check_architecture_layer_boundaries(missing_configured, verify_configured_modules=True)
+        self.assertTrue(any("stale architecture layer module entry: 'ticket_pilot.chat_usage'" in e for e in stale_errs), stale_errs)
 
 
 if __name__ == "__main__":
