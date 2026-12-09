@@ -31,6 +31,12 @@ runs:
       with:
         path: web/node_modules
         key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/package-lock.json') }}
+    - name: Cache Playwright browsers
+      if: runner.os == 'Linux'
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/ms-playwright
+        key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/package-lock.json') }}
     - name: Skip reverse DNS in Python
       # http.server calls getfqdn on every bind, which is slow on macos-latest.
       # sitecustomize reaches servers started by test subprocesses too.
@@ -43,6 +49,7 @@ runs:
       shell: bash
       env:
         WEB_CACHE_HIT: ${{ steps.web-node-modules.outputs.cache-hit }}
+        RUNNER_OS: ${{ runner.os }}
       run: |
         (
           set -e
@@ -55,6 +62,10 @@ runs:
           fi
           npm run build
           npm run check
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            npx playwright install --with-deps chromium
+            npm run e2e
+          fi
           echo "web: $(($(date +%s)-t0))s"
         ) >"$RUNNER_TEMP/web.log" 2>&1 &
         web_pid=$!
