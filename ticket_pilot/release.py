@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import os
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 from . import checks as K  # noqa: F401
 from . import contracts
@@ -38,6 +38,7 @@ from .domain import (
     run_block_reason,
     ticket_source,  # noqa: F401
 )
+from .effects import Effects, active_clock, use_effects
 from .integrations.asana import asana  # noqa: F401
 from .integrations.github import gh_json
 from .milestone import complete_asana
@@ -236,7 +237,12 @@ def _mark_conflict(con, pr):
     con.execute("UPDATE prs SET mergeable='CONFLICTING' WHERE url=?", (pr["url"],))
 
 
-def process_approvals(log=print) -> int:
+def process_approvals(log=print, *, effects: Effects | None = None) -> int:
+    with use_effects(effects):
+        return _process_approvals_impl(log=log)
+
+
+def _process_approvals_impl(log=print) -> int:
     con = db()
     rows = con.execute("SELECT * FROM tickets WHERE approve_requested_at IS NOT NULL").fetchall()
     merged = 0
@@ -258,7 +264,7 @@ def process_approvals(log=print) -> int:
                 if live["mergeable"] != "MERGEABLE":
                     # UNKNOWN: GitHub is still computing (e.g. staging just moved). The query starts the
                     # computation, so the next 5-minute tick normally gets a real answer.
-                    age = datetime.now(timezone.utc) - datetime.fromisoformat(t["approve_requested_at"].replace("Z", "+00:00"))
+                    age = active_clock().now_utc() - datetime.fromisoformat(t["approve_requested_at"].replace("Z", "+00:00"))
                     if age.total_seconds() < UNKNOWN_GIVE_UP_MIN * 60:
                         raise _Retry(f"mergeable={live['mergeable']}")
                     raise RuntimeError(f"{UNKNOWN_GIVE_UP_MIN}분 동안 GitHub가 충돌 여부를 계산하지 못했어요. 다시 승인해 주세요")
@@ -319,7 +325,7 @@ def process_approvals(log=print) -> int:
 
 
 def _today() -> str:
-    return datetime.now(_tz()).strftime("%Y-%m-%d")
+    return active_clock().now(_tz()).strftime("%Y-%m-%d")
 
 
 today = _today
@@ -373,7 +379,7 @@ def _release_tick_body(con, day: str, log, force: bool) -> str:
         return verify_deploy(con, active, log)
     pending = next((r for r in rels if r["status"] == "pending"), None)
     if not rels:
-        t = datetime.now(_tz())
+        t = active_clock().now(_tz())
         hh, mm = map(int, c["at"].split(":"))
         start = t.replace(hour=hh, minute=mm, second=0, microsecond=0)
         # only start inside the window (default 10:00-12:00); a missed window waits for the next weekday,
@@ -406,14 +412,15 @@ def _release_tick_body(con, day: str, log, force: bool) -> str:
     return "done for today"
 
 
-def release_tick(log=print, force: bool = False) -> str:
+def release_tick(log=print, force: bool = False, *, effects: Effects | None = None) -> str:
     """Advance today's release train by one step. Safe to call every few minutes."""
-    con = db()
-    expire_stale_train(con)
-    day = _today()
-    out = _release_tick_body(con, day, log, force)
-    _schedule_train_poll(con, day)
-    return out
+    with use_effects(effects):
+        con = db()
+        expire_stale_train(con)
+        day = _today()
+        out = _release_tick_body(con, day, log, force)
+        _schedule_train_poll(con, day)
+        return out
 
 
 def _open_pr(gh, base, head, title, body) -> str:
@@ -523,14 +530,19 @@ def _live(rel, rc) -> bool:
     return bool(sha) and _ancestor(rel["github"], rel["merge_sha"], sha)
 
 
-def verify_deploy(con, rel, log=print) -> str:
+def verify_deploy(con, rel, log=print, *, effects: Effects | None = None) -> str:
     """Wait for production to run `rel.merge_sha` (prod pipeline/workflow, ECS rollout, smoke URLs), then finalize.
     Shared by the weekday train and dashboard deploys."""
+    with use_effects(effects):
+        return _verify_deploy_impl(con, rel, log)
+
+
+def _verify_deploy_impl(con, rel, log=print) -> str:
     rc = repo_rules(rel["repo"]) or {}
     prod = rc.get("prod", {})
     merged = datetime.fromisoformat(rel["merged_at"].replace("Z", "+00:00"))
     tmo = deploy_timeout_min()
-    late = datetime.now(merged.tzinfo) - merged > timedelta(minutes=tmo)
+    late = active_clock().now(merged.tzinfo) - merged > timedelta(minutes=tmo)
     try:
         if prod.get("pipeline"):
             ex = _execution_for(prod["pipeline"], rel["merge_sha"])

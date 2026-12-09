@@ -12,7 +12,18 @@ from pathlib import Path
 from . import chat_usage, runner
 from .agents import SHELL_TOOLS, codex, reader, timestamp  # noqa: F401 (timestamp is imported from here)
 from .domain import slug
+from .effects import active_effects
 from .storage.records import meta_get, meta_set
+
+
+def _now_time() -> float:
+    eff = active_effects()
+    return eff.clock.time() if eff is not None else time.time()
+
+
+def _now_monotonic() -> float:
+    eff = active_effects()
+    return eff.clock.monotonic() if eff is not None else time.monotonic()
 
 LOG_NAME = re.compile(r"(.+)-\d{8}-\d{6}-\d{6}\.log\.json$")
 HELP = re.compile(r"\btp\s+(?:guide\b|screenshot\s+(?:[^\n;&|]*?\s+)?--help\b)")
@@ -36,7 +47,7 @@ def _meta(log: Path) -> dict:
 
 def _start(meta):
     start = meta.get("started")
-    return start if type(start) in (float, int) and 0 < start <= time.time() else None
+    return start if type(start) in (float, int) and 0 < start <= _now_time() else None
 
 
 def register(con, handle, kind, ticket_gid=None, *, track_ws_set=False):
@@ -60,7 +71,7 @@ def start_review(con, pr_url: str):
     row = con.execute("SELECT ticket_gid FROM prs WHERE url=?", (pr_url,)).fetchone()
     if row and row["ticket_gid"]:
         con.execute("INSERT INTO metric_review_starts(log,at,ticket_gid) VALUES(?,?,?)",
-                    (log, time.time(), row["ticket_gid"]))
+                    (log, _now_time(), row["ticket_gid"]))
         con.commit()
 
 
@@ -321,7 +332,7 @@ def collect(con, batch=40, budget=8):
     _backfill_codex(con)
     _backfill_agy(con)
     _backfill_subagents(con)
-    deadline = time.monotonic() + budget
+    deadline = _now_monotonic() + budget
     # Runs whose zstd decoder failed (unmeasured runs and split backfills alike) go last, the one tried longest ago
     # first. A decoder that keeps failing on one rollout, or a slow one that uses up the budget, must not keep readable
     # runs, or the other waiting runs, from their turn (TOOTHPASTE-117).
@@ -398,9 +409,9 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
                 tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = measure(
                     log, meta, start, end, boundaries, owners, not decoder_down)
             except codex.DecoderUnavailable as e:
-                waits[row["log"]] = time.time()
+                waits[row["log"]] = _now_time()
                 decoder_down = decoder_down or not isinstance(e, codex.DecoderKilled)
-                if time.monotonic() >= deadline:
+                if _now_monotonic() >= deadline:
                     break
                 continue
             except (OSError, ValueError, TypeError, OverflowError):
@@ -434,9 +445,9 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
                 # still fill); a decoder killed on this rollout leaves the others their try. A skipped one goes to the
                 # back too: locating its rollout took time, and the plain ones behind it must get their turn on a
                 # later tick even when that search uses up the budget.
-                waits[row["log"]] = time.time()
+                waits[row["log"]] = _now_time()
                 decoder_down = decoder_down or not isinstance(e, codex.DecoderKilled)
-                if time.monotonic() >= deadline:
+                if _now_monotonic() >= deadline:
                     break
                 continue
             except (OSError, ValueError, TypeError, OverflowError):
@@ -468,7 +479,7 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
                 # zstd is missing, cannot run or was killed: record the run's times now (active time needs no
                 # session) and read its tokens on a later tick, after the others. It does not count toward the
                 # batch (TOOTHPASTE-117).
-                waits[row["log"]] = time.time()
+                waits[row["log"]] = _now_time()
                 retry.add(row["log"])
                 tool = runner.log_session(log, meta)[0]
                 with con:
@@ -478,7 +489,7 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
                 # Without a decoder the split backfill skips compressed rollouts this tick; a kill on this rollout does
                 # not stop the others.
                 decoder_down = decoder_down or not isinstance(e, codex.DecoderKilled)
-                if time.monotonic() >= deadline:
+                if _now_monotonic() >= deadline:
                     break
                 continue
             except (OSError, ValueError, TypeError, OverflowError):
@@ -495,7 +506,7 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
         else:
             continue
         done += 1
-        if done >= batch or time.monotonic() >= deadline:
+        if done >= batch or _now_monotonic() >= deadline:
             break
     return done
 
@@ -514,7 +525,7 @@ def _backfill_codex(con):
     logs = {row["log"] for row in rows.fetchall() if _start(_meta(Path(row["log"]))) is not None}
     with con:
         _set_retry(con, logs | set(meta_get(con, TOKEN_RETRY) or []))
-        meta_set(con, BACKFILL, time.time())
+        meta_set(con, BACKFILL, _now_time())
 
 
 AGY_BACKFILL = "agy_transcript_backfill"
@@ -530,7 +541,7 @@ def _backfill_agy(con):
     logs = {row["log"] for row in rows.fetchall() if _start(_meta(Path(row["log"]))) is not None}
     with con:
         _set_retry(con, logs | set(meta_get(con, TOKEN_RETRY) or []))
-        meta_set(con, AGY_BACKFILL, time.time())
+        meta_set(con, AGY_BACKFILL, _now_time())
 
 
 SUBAGENT_BACKFILL = "subagent_metrics_backfill"
@@ -548,4 +559,4 @@ def _backfill_subagents(con):
             if row["log"] not in token_retry and _start(_meta(Path(row["log"]))) is not None}
     with con:
         _set_subagent_retry(con, logs | set(meta_get(con, SUBAGENT_RETRY) or []))
-        meta_set(con, SUBAGENT_BACKFILL, time.time())
+        meta_set(con, SUBAGENT_BACKFILL, _now_time())

@@ -21,6 +21,7 @@ Flow (host review precheck, before the review queue):
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import shutil
@@ -29,15 +30,15 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 from . import notifications as N
 from . import wake
 from .config_runtime import project_map, settings
 from .domain import BlockReason, CheckStatus, WorkspaceStatus, run_block_reason
+from .effects import active_clock, active_effects
 from .proc import run
 from .runtime import DATA, ROOT
 from .staging import restage
@@ -147,7 +148,7 @@ def tail(path: str | None, n: int = TAIL_LINES) -> str:
 
 def _age_min(ts: str | None) -> float:
     try:
-        return (datetime.now(timezone.utc) - datetime.fromisoformat((ts or "").replace("Z", "+00:00"))).total_seconds() / 60
+        return (active_clock().now_utc() - datetime.fromisoformat((ts or "").replace("Z", "+00:00"))).total_seconds() / 60
     except ValueError:
         return 1e9
 
@@ -350,11 +351,20 @@ def tick(log=print, spawn=None, *, force_ci: bool = False, ticket_gids=None, run
     ci_due = [(p["url"], p["head_sha"], p["github"], p["number"])
               for p, cfg in targets if cfg["ci"] and _should_sync_ci(head_rows(con, p["url"], p["head_sha"]), force=force_ci)]
     prefetched_ci: dict[tuple[str, str], object] = {}
-    if len(ci_due) > 1:
+    eff = active_effects()
+    if len(ci_due) > 1 and eff is not None and eff.deterministic:
+        for url, sha, github, number in ci_due:
+            try:
+                prefetched_ci[(url, sha)] = _fetch_ci_checks(github, number)
+            except Exception as exc:  # noqa: BLE001
+                prefetched_ci[(url, sha)] = exc
+    elif len(ci_due) > 1:
+        parent_ctx = contextvars.copy_context()
+
         def fetch_one(spec):
             url, sha, github, number = spec
             try:
-                return (url, sha), _fetch_ci_checks(github, number)
+                return (url, sha), parent_ctx.copy().run(_fetch_ci_checks, github, number)
             except Exception as exc:  # noqa: BLE001
                 return (url, sha), exc
 
@@ -468,7 +478,8 @@ def _tool_env() -> dict:
 
 def _exec(cmd: str, cwd: Path, log_path: Path, timeout_s: float, env: dict) -> tuple[str, int | None, float]:
     """Run one shell command, appending to its log. Returns (pass|fail|timeout, exit code, seconds)."""
-    t0 = time.time()
+    clk = active_clock()
+    t0 = clk.time()
     with open(log_path, "a") as f:
         f.write(f"$ {cmd}\n")
         f.flush()
@@ -480,9 +491,9 @@ def _exec(cmd: str, cwd: Path, log_path: Path, timeout_s: float, env: dict) -> t
             os.killpg(p.pid, signal.SIGKILL)
             p.wait()
             f.write(f"\n[tp check] timed out after {timeout_s / 60:.0f} min\n")
-            return "timeout", None, time.time() - t0
-        f.write(f"\n[tp check] exit {rc} in {time.time() - t0:.1f}s\n")
-    return ("pass" if rc == 0 else "fail"), rc, time.time() - t0
+            return "timeout", None, clk.time() - t0
+        f.write(f"\n[tp check] exit {rc} in {clk.time() - t0:.1f}s\n")
+    return ("pass" if rc == 0 else "fail"), rc, clk.time() - t0
 
 
 def _manager(d: Path) -> tuple[str | None, str | None]:

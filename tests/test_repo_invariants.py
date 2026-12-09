@@ -57,6 +57,7 @@ DEAD_SYMBOL_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 ARCH_FOUNDATION_MODULES = frozenset({
     "ticket_pilot",
     "ticket_pilot.domain",
+    "ticket_pilot.effects",
     "ticket_pilot.runtime",
     "ticket_pilot.secrets",
 })
@@ -2405,6 +2406,7 @@ class RepoInvariantsTest(unittest.TestCase):
         base_sources = {
             "ticket_pilot/__init__.py": "",
             "ticket_pilot/domain.py": "",
+            "ticket_pilot/effects.py": "",
             "ticket_pilot/runtime.py": "",
             "ticket_pilot/secrets.py": "",
             "ticket_pilot/storage/__init__.py": "",

@@ -7,7 +7,6 @@ import http.client
 import json
 import secrets
 import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,6 +15,7 @@ from contextlib import contextmanager
 
 from . import runtime
 from . import secrets as tp_secrets
+from .effects import active_clock, active_effects
 
 API = "https://api.notion.com/v1"
 SERVICE = "ticket-pilot-notion"
@@ -49,7 +49,7 @@ class APIError(NotionError):
         self.status = status
 
 
-def _request(path, authorization, body=None, method=None, capability="콘텐츠 읽기"):
+def _raw_request(path, authorization, body=None, method=None, capability="콘텐츠 읽기"):
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(API + path, data=data, method=method, headers={
         "Authorization": authorization, "Notion-Version": "2026-03-11", "Content-Type": "application/json",
@@ -68,7 +68,7 @@ def _request(path, authorization, body=None, method=None, capability="콘텐츠 
             e.close()
             delay = e.headers.get("Retry-After", "1")
             if e.code == 429 and attempt < 2 and delay.isdecimal() and int(delay) <= 10:
-                time.sleep(int(delay))
+                active_clock().sleep(int(delay))
                 continue
             if method and e.code >= 500:
                 raise UncertainWrite(f"Notion HTTP {e.code} · {uncertain}") from None
@@ -77,6 +77,27 @@ def _request(path, authorization, body=None, method=None, capability="콘텐츠 
             if method:
                 raise UncertainWrite(uncertain) from e
             raise NotionError("Notion 응답을 읽을 수 없어요. 잠시 뒤 다시 시도하세요") from e
+
+
+class DefaultNotionClient:
+    """Default NotionClient backed by urllib."""
+
+    def request(
+        self,
+        path: str,
+        authorization: str,
+        body: dict[str, object] | None = None,
+        method: str | None = None,
+        capability: str = "콘텐츠 읽기",
+    ) -> dict[str, object]:
+        result: dict[str, object] = _raw_request(path, authorization, body=body, method=method, capability=capability)
+        return result
+
+
+def _request(path, authorization, body=None, method=None, capability="콘텐츠 읽기"):
+    if (eff := active_effects()) is not None:
+        return eff.notion.request(path, authorization, body=body, method=method, capability=capability)
+    return _raw_request(path, authorization, body=body, method=method, capability=capability)
 
 
 # Store each rotating token pair as one keychain item (keychain values use a restricted alphabet).
@@ -127,7 +148,7 @@ def _app():
 def start(actor, redirect):
     client_id, _ = _app()
     state, proof = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-    now = time.monotonic()
+    now = active_clock().monotonic()
     with _state_lock:
         for key in [k for k, entry in _pending.items() if entry[0] <= now]:
             del _pending[key]
@@ -155,7 +176,7 @@ def finish(con, actor, state, cookie, code):
         raise NotionError("연결을 시작한 브라우저에서 다시 시도하세요")
     with _state_lock:
         pending = _pending.get(state)
-        if (not pending or pending[0] <= time.monotonic() or pending[1] != actor
+        if (not pending or pending[0] <= active_clock().monotonic() or pending[1] != actor
                 or not secrets.compare_digest(pending[3].encode(), cookie.encode())):
             raise NotionError("연결을 시작한 브라우저에서 다시 시도하세요")
         del _pending[state]

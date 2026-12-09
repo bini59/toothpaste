@@ -8,6 +8,8 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
+from ..effects import active_clock
+
 GARDEN_INTERVALS = ("daily", "weekly", "biweekly", "monthly")
 GARDEN_INTERVAL_DAYS = {
     "daily": 1,
@@ -103,7 +105,7 @@ def _parse_ts(ts: str | None) -> datetime | None:
 
 def _utc_now(now_dt: datetime | None = None) -> datetime:
     if now_dt is None:
-        return datetime.now(timezone.utc)
+        return active_clock().now_utc()
     if now_dt.tzinfo is None:
         return now_dt.replace(tzinfo=timezone.utc)
     return now_dt.astimezone(timezone.utc)

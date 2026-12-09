@@ -6,13 +6,13 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 import os
 import sqlite3
-import time
 from typing import Any, Literal, cast
 
 from . import milestone_state as M
 from . import notifications as N
 from . import runner as R
 from .domain import DONE_STAGES, PRState, RunState, Stage, is_milestone_gid
+from .effects import active_clock
 from .integrations.github import gh_json
 from .staging import compute_stage
 from .storage.queries import latest_run, repo_paths, run_pr
@@ -492,7 +492,7 @@ def periodic_check(
     worktree_lister: WorktreeLister | None = None,
 ) -> DoctorReport | None:
     """Run invariant checks at most once every `interval_min` minutes during regular ticks."""
-    cur_ts = time.time() if now_ts is None else float(now_ts)
+    cur_ts = active_clock().time() if now_ts is None else float(now_ts)
     last_raw = meta_get(con, "doctor_last_check")  # pyright: ignore[reportUnknownMemberType]
     last_map = cast(Mapping[str, Any], last_raw) if isinstance(last_raw, Mapping) else None
     ts_val = last_map.get("ts_epoch") if last_map is not None else None

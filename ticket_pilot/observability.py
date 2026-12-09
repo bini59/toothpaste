@@ -9,9 +9,9 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import time
 from typing import Any, TextIO, cast
 
+from .effects import active_clock
 from .storage import records
 
 MAX_TICK_LATENCY_HISTORY = 100
@@ -103,11 +103,11 @@ def log_structured(
 @contextmanager
 def measure_step(step: str, timings: dict[str, float]) -> Generator[None, None, None]:
     """Measure wall-clock milliseconds for a named tick or pipeline step."""
-    t0 = time.monotonic()
+    t0 = active_clock().monotonic()
     try:
         yield
     finally:
-        timings[step] = round((time.monotonic() - t0) * 1000.0, 2)
+        timings[step] = round((active_clock().monotonic() - t0) * 1000.0, 2)
 
 
 def record_tick_latency(

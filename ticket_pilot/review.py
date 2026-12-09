@@ -8,7 +8,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 import uuid
 from pathlib import Path
 
@@ -24,6 +23,7 @@ from . import wake
 from .briefs import find_brief, render_agent_brief, slug, write_brief
 from .config_runtime import project_map, settings
 from .domain import BlockReason, ReviewVerdict, WorkspaceStatus, review_overridden  # noqa: F401
+from .effects import active_clock, active_effects
 from .integrations.github import gh_api
 from .proc import run
 from .pr_tracking import latest_run, run_pr
@@ -171,7 +171,7 @@ def review_save(pr_url: str, sha: str, verdict: str, file: str, summary: str, po
     comment_url = None
     if post:
         if shots:  # upload before posting so a failure leaves the PR unreviewed and the next run retries
-            links = upload_shots(p["github"], f"pr-{p['number']}/{sha[:7]}-{int(time.time())}", list(shots))
+            links = upload_shots(p["github"], f"pr-{p['number']}/{sha[:7]}-{int(active_clock().time())}", list(shots))
             body += "\n\n## 스크린샷\n\n" + "\n\n".join(f"**{n}**\n\n![{n}]({u})" for n, u in links)
         text = (f"## AI review (ticket-pilot): {VERDICT_LABEL[verdict]}\n\n**Summary:** {summary}\n\n{body}\n\n---\n"
                 f"<sub>Automated review for {p['key']} at `{sha[:7]}`. Not a merge approval; a human decides.</sub>\n")
@@ -441,7 +441,9 @@ def _fetch_milestone_head(r) -> str | None:
         return None
     git = ["git", "-C", r["worktree_path"]]
     # Other Git commands in the same checkout can overwrite FETCH_HEAD.
-    ref = f"refs/ticket-pilot/relaunch/{uuid.uuid4().hex}"
+    eff = active_effects()
+    suffix = str(r["id"]) if eff is not None and eff.deterministic else uuid.uuid4().hex
+    ref = f"refs/ticket-pilot/relaunch/{suffix}"
     try:
         fetched = run([*git, "fetch", "-q", "--no-recurse-submodules", "--no-tags", "--no-prune",
                        "--no-write-fetch-head", "--refmap=", "origin", f"refs/heads/{r['branch']}:{ref}"],

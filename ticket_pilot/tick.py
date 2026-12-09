@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from . import automation, chat, doctor, gardener, metrics_ci, metrics_usage, notion_stages, observability, precheck, routine_builder, routines, runner, server, skills, update, wake
 from . import runtime
 from .docker_update import maintenance as docker_maintenance
+from .effects import Effects, active_clock, active_effects, use_effects
 from .maintenance import (  # noqa: F401
     MAINTENANCE_POLL_S,
     MAINTENANCE_WAIT_S,
@@ -147,7 +148,8 @@ def _run_automations(con, *, only, force, wake_targets=(), wake_only=False, wake
     snapshot, history = automation.advance(
         meta_get(con, "automations") or {}, meta_get(con, "automation_runs") or [],
         only=wake_aids if wake_only else only, force=force, wake=wake_aids,
-        clock=lambda: datetime.now(timezone.utc), runner=runner,
+        clock=lambda: eff.clock.now_utc() if (eff := active_effects()) is not None else datetime.now(timezone.utc),
+        runner=runner,
         precheck=lambda aid: _precheck(con, aid, release_state=release_state, wake_context=step_ctx),
         launch=lambda aid, prompt: _launch(con, aid, prompt),
         on_timeout=lambda aid: event(con, "error", f"automation {aid}: AI step ran over {automation.AI_STEP_MAX_MIN} min, stopped"),
@@ -178,6 +180,13 @@ def _merge_targets(*groups) -> tuple[str, ...]:
 
 
 def _start_notion_worker(con) -> None:
+    if (eff := active_effects()) is not None and eff.deterministic:
+        try:
+            notion_stages.flush(con)
+        except Exception as e:  # noqa: BLE001
+            con.rollback()
+            print(f"Notion 상태 반영 작업 실패: {e}", file=sys.stderr, flush=True)
+        return
     try:
         notion_stages.start_worker(con)
     except OSError as e:
@@ -225,8 +234,17 @@ def _run_doctor(con) -> None:
             pass
 
 
-def run_tick(*, only=(), force=False, wake_targets=(), wake_only=False, wake_context=None):
+def run_tick(*, only=(), force=False, wake_targets=(), wake_only=False, wake_context=None,
+             effects: Effects | None = None):
     """Run one tick with the shared host and Docker maintenance lock held."""
+    with use_effects(effects):
+        _run_tick_impl(
+            only=only, force=force, wake_targets=wake_targets,
+            wake_only=wake_only, wake_context=wake_context,
+        )
+
+
+def _run_tick_impl(*, only=(), force=False, wake_targets=(), wake_only=False, wake_context=None):
     requested = tuple(wake.normalize_targets(wake_targets)) if wake_targets else ()
     raw_env_ctx = os.environ.pop("TP_WAKE_CONTEXT", None)
     if wake_context is None and raw_env_ctx:
@@ -257,7 +275,7 @@ def run_tick(*, only=(), force=False, wake_targets=(), wake_only=False, wake_con
         con = db()
         tick_id = new_tick_id()
         timings: dict[str, float] = {}
-        t0 = time.monotonic()
+        t0 = active_clock().monotonic()
         with correlation_context(tick_id=tick_id):
             pending = wake.consume(con=con) if not only else None
             merged = _merge_targets(requested, pending["targets"] if pending else ())
@@ -283,7 +301,7 @@ def run_tick(*, only=(), force=False, wake_targets=(), wake_only=False, wake_con
                     _run_automations(con, only=(), force=False, wake_targets=tuple(more["targets"]),
                                      wake_only=True, wake_context=more)
                     _start_notion_worker(con)
-            total_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            total_ms = round((active_clock().monotonic() - t0) * 1000.0, 2)
             try:
                 observability.record_tick_latency(con, tick_id, timings, total_ms=total_ms, wake_only=effective_wake_only)
                 con.commit()
@@ -299,7 +317,8 @@ def run_tick(*, only=(), force=False, wake_targets=(), wake_only=False, wake_con
                 con.rollback()
                 print(f"tick metrics: {e}", file=sys.stderr, flush=True)
 
-    if not wake_only:
+    eff = active_effects()
+    if not wake_only and not (eff is not None and eff.deterministic):
         try:
             start_maintenance()
         except OSError as e:
@@ -405,16 +424,19 @@ def run_loop(stop: threading.Event, spawn, every: float = 60.0, *, wake_enabled:
 
     wake_spawner = spawn_wake or (lambda _targets: spawn())
     accepts_context = getattr(wake_spawner, "_accepts_context", False)
+    def _monotonic() -> float:
+        return eff.clock.monotonic() if (eff := active_effects()) is not None else time.monotonic()
+
     with wake.hold_watcher_lock():
         proc = None
-        next_periodic = time.monotonic()
+        next_periodic = _monotonic()
         while not stop.is_set():
             wake._LOCAL_EVENT.clear()
             if stop.is_set():
                 break
             if proc is not None and proc.poll() is not None:
                 proc = None
-            now_m = time.monotonic()
+            now_m = _monotonic()
             if now_m >= next_periodic:
                 next_periodic = now_m + every
                 if proc is None:
@@ -433,7 +455,7 @@ def run_loop(stop: threading.Event, spawn, every: float = 60.0, *, wake_enabled:
                     rem = wake.wait_remaining(payload, debounce_s=debounce_s, max_wait_s=max_wait_s) if payload else None
             if stop.is_set():
                 break
-            wait_s = max(0.0, min(poll_s, next_periodic - time.monotonic()))
+            wait_s = max(0.0, min(poll_s, next_periodic - _monotonic()))
             if rem is not None:
                 wait_s = min(wait_s, max(0.02, rem))
             wake._LOCAL_EVENT.wait(wait_s)

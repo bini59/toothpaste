@@ -4,7 +4,8 @@ from contextlib import contextmanager
 import json
 import threading
 import uuid
-from datetime import datetime, timezone
+
+from ..effects import active_clock, active_effects
 
 NOTIFICATION_PRIORITIES = ("urgent", "action", "info")
 NOTIFICATION_PRIORITY_SET = frozenset(NOTIFICATION_PRIORITIES)
@@ -58,7 +59,7 @@ def resolve_notification_priority(kind: str | None, title: str | None = None, pr
 
 
 def now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return active_clock().now_iso()
 
 
 _ACTOR = threading.local()
@@ -77,8 +78,14 @@ def current_actor() -> str | None:
 
 def new_tick_id() -> str:
     """Generate a unique correlation ID for a tick invocation."""
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    return f"tick-{stamp}-{uuid.uuid4().hex[:8]}"
+    eff = active_effects()
+    clk = eff.clock if eff is not None else active_clock()
+    stamp = clk.now_utc().strftime("%Y%m%dT%H%M%SZ")
+    if eff is not None and eff.deterministic:
+        suffix = f"{int(clk.monotonic() * 1000) & 0xFFFFFFFF:08x}"
+    else:
+        suffix = uuid.uuid4().hex[:8]
+    return f"tick-{stamp}-{suffix}"
 
 
 def current_correlation() -> dict[str, str | int | None]:

@@ -1,6 +1,7 @@
 """Track ticket PRs and run status from worktrees, agents and GitHub."""
 from __future__ import annotations
 
+import contextvars
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +14,7 @@ from . import notifications as N
 from . import runner as R
 from . import wake
 from .config_runtime import feature_base, repo_rules, settings
+from .effects import active_effects
 from .integrations.github import gh_json
 from .proc import run
 from .storage.db import db
@@ -27,6 +29,11 @@ from .domain import (
     WorkspaceStatus,
     infer_block_reason,
 )
+
+
+def _now_time() -> float:
+    eff = active_effects()
+    return eff.clock.time() if eff is not None else time.time()
 
 # ws_comment prefix of a run that broke a brief rule (_audit_repo_pushes / merged during the agent); shows as 막힘
 VIOLATION = VIOLATION_PREFIX
@@ -87,11 +94,20 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
     # Phase 1: parallel GitHub PR queries (no SQLite access in worker threads)
     pr_tasks = [(r["id"], r["github"], branch) for r, branch in live_runs if r["github"] and branch]
     fetched_prs: dict[int, object] = {}
-    if len(pr_tasks) > 1:
+    eff = active_effects()
+    if len(pr_tasks) == 1 or (len(pr_tasks) > 1 and eff is not None and eff.deterministic):
+        for rid, gh, br in pr_tasks:
+            try:
+                fetched_prs[rid] = _fetch_prs(gh, br)
+            except Exception as exc:  # noqa: BLE001
+                fetched_prs[rid] = exc
+    elif len(pr_tasks) > 1:
+        parent_ctx = contextvars.copy_context()
+
         def fetch_one_pr(spec):
             rid, gh, br = spec
             try:
-                return rid, _fetch_prs(gh, br)
+                return rid, parent_ctx.copy().run(_fetch_prs, gh, br)
             except Exception as exc:  # noqa: BLE001
                 return rid, exc
 
@@ -122,23 +138,25 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
         grp["specs"].append((r["id"], branch, r["ticket_key"], r["created_at"]))
 
     audit_results: dict[str, tuple[dict | None, Exception | None]] = {}
-    if len(audit_groups) > 1:
+    if len(audit_groups) == 1 or (len(audit_groups) > 1 and eff is not None and eff.deterministic):
+        for key, grp in audit_groups.items():
+            try:
+                audit_results[key] = (_audit_repo_pushes(grp["path"], grp["bases"], grp["specs"]), None)
+            except Exception as exc:  # noqa: BLE001
+                audit_results[key] = (None, exc)
+    elif len(audit_groups) > 1:
+        parent_ctx = contextvars.copy_context()
+
         def audit_one_repo(item):
             key, grp = item
             try:
-                return key, (_audit_repo_pushes(grp["path"], grp["bases"], grp["specs"]), None)
+                return key, (parent_ctx.copy().run(_audit_repo_pushes, grp["path"], grp["bases"], grp["specs"]), None)
             except Exception as exc:  # noqa: BLE001
                 return key, (None, exc)
 
         with ThreadPoolExecutor(max_workers=min(SCAN_MAX_WORKERS, len(audit_groups))) as pool:
             for key, res_pair in pool.map(audit_one_repo, audit_groups.items()):
                 audit_results[key] = res_pair
-    elif len(audit_groups) == 1:
-        key, grp = next(iter(audit_groups.items()))
-        try:
-            audit_results[key] = (_audit_repo_pushes(grp["path"], grp["bases"], grp["specs"]), None)
-        except Exception as exc:  # noqa: BLE001
-            audit_results[key] = (None, exc)
 
     for key, grp in audit_groups.items():
         hits, err = audit_results.get(key, ({}, None))
@@ -271,10 +289,11 @@ def agent_exits(con, *, run_ids=None) -> None:
         stopped_at = None
         if alive:
             started = R.started_at(r["terminal"])
-            if not (limit and started and time.time() - started > limit * 60):
+            now_ts = _now_time()
+            if not (limit and started and now_ts - started > limit * 60):
                 continue
             R.stop(r["terminal"])
-            stopped_at, code = time.time(), None
+            stopped_at, code = _now_time(), None
         timed_out = stopped_at is not None
         pr = run_pr(con, r["id"])
         log_path = r["terminal"].split(" ", 1)[-1]
@@ -330,7 +349,7 @@ def _during_agent(handle: str | None, merged_at: str) -> bool:
         ts = datetime.fromisoformat(merged_at.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return False
-    return start <= ts <= (end or time.time()) + 60
+    return start <= ts <= (end or _now_time()) + 60
 
 
 BASE_NAMES = {"main", "master", "staging", "dev", "develop", "production"}
