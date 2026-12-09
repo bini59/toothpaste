@@ -3,14 +3,14 @@ import { postJson } from "../api";
 import { Select } from "../components/Select";
 import { Table } from "../components/Table";
 import { STAGES } from "../lib";
-import type { NotionFilters } from "../types";
+import type { NotionFilters, Stage } from "../types";
 import { Badge, Button, Input } from "../ui";
 
 type Choice = { id: string; name: string };
 type Property = Choice & { type: string; options: Choice[]; data_source_id?: string };
 type Connection = { id: string; workspace_name: string; user_name: string };
 type Accounts = { configured: boolean; admin: boolean; connections: Connection[] };
-type Preview = { count: number; tickets: { gid: string; title: string; auto_start: boolean; stage: string }[] };
+type Preview = { count: number; tickets: { gid: string; title: string; auto_start: boolean; stage: Stage | "other_project" }[] };
 export const emptyNotion: NotionFilters = { connection_id: "", data_source_id: "", assignee: "me" };
 const callback = "/notion/callback";
 const connectionsChannel = "tp-notion-connections";
@@ -201,7 +201,7 @@ export function NotionPreview({ projectId, value, repos }: { projectId: string; 
       <ul className="max-h-72 divide-y divide-border overflow-y-auto">
         {preview.tickets.map((t) => <li key={t.gid} className="flex items-center justify-between gap-3 py-2 text-sm">
           <span className="min-w-0 break-words">{t.title}</span>
-          {repos && <Badge status={t.auto_start ? "success" : "draft"}>{t.auto_start ? "자동 시작" : t.stage === "other_project" ? "다른 프로젝트" : STAGES[t.stage]?.[0] ?? t.stage}</Badge>}
+          {repos && <Badge status={t.auto_start ? "success" : "draft"}>{t.auto_start ? "자동 시작" : t.stage === "other_project" ? "다른 프로젝트" : STAGES[t.stage][0]}</Badge>}
         </li>)}
       </ul>
     </div>}
@@ -236,7 +236,7 @@ export function NotionSource({ projectId, value, repos, workTag, onChange }: {
   };
   const members = [{ id: "me", name: "연결한 나" }, { id: "all", name: "전체" }, ...(users?.data ?? [])];
   const statusOptions = props.find((p) => p.id === value.status_property)?.options ?? [];
-  const stagePicker = (stage: string, label = STAGES[stage]?.[0] ?? stage) => (
+  const stagePicker = (stage: Stage, label = STAGES[stage][0]) => (
     <Picker key={stage} label={label} choices={statusOptions} value={value.stage_statuses?.[stage] || ""}
       placeholder="반영 안 함" disabled={!schema?.data} onChange={(id) => {
         const stages = { ...value.stage_statuses };
@@ -384,7 +384,7 @@ export function NotionSource({ projectId, value, repos, workTag, onChange }: {
             <details>
               <summary className="cursor-pointer text-sm text-primary">다른 작업 단계</summary>
               <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                {["dispatched", "blocked", "agent_done", "pr_open", "rework", "conflict", "reviewed", "approving", "milestone"].map((s) => stagePicker(s))}
+                {(["dispatched", "blocked", "agent_done", "pr_open", "rework", "conflict", "reviewed", "approving", "milestone"] as const).map((s) => stagePicker(s))}
                 {stagePicker("staged", "스테이징 반영")}
                 {stagePicker("merged", "머지 후 배포 대기")}
                 {stagePicker("deploying")}

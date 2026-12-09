@@ -1,11 +1,11 @@
 // State (/api/state) + the tick snapshot (/api/automations) -> the factory Scene (TP-127). Settings are only read.
 import { LIVE_RELEASE, PENDING, indexState, latestPr, ticketRepos } from "../../lib";
-import type { AutomationsResponse, CheckRow, State } from "../../types";
+import type { AutomationsResponse, CheckRow, Stage, State } from "../../types";
 import type { Bench, BenchStage, Crate, Crew, CrewKey, Item, Light, Reason, Repo, Scene, Spot } from "./layout";
 
-const BENCH: string[] = ["dispatched", "in_progress", "blocked"] satisfies BenchStage[];
-const SPOTS: string[] = ["agent_done", "pr_open", "reviewed", "approving", "rework", "conflict", "milestone", "ms_hold",
-  "collecting", "staged", "merged", "deploying"] satisfies Spot[];
+const BENCH: readonly Stage[] = ["dispatched", "in_progress", "blocked"] satisfies readonly BenchStage[];
+const SPOTS: readonly Stage[] = ["agent_done", "pr_open", "reviewed", "approving", "rework", "conflict", "milestone", "ms_hold",
+  "collecting", "staged", "merged", "deploying"] satisfies readonly Spot[];
 const DAY = ["월", "화", "수", "목", "금", "토", "일"]; // release.weekdays: Python weekday(), 0 = Monday
 
 const days = (w: number[]) => (w.join() === "0,1,2,3,4" ? "평일" : w.length === 7 ? "매일" : w.map((d) => DAY[d]).join("·"));
@@ -79,7 +79,7 @@ export function buildScene(s: State, snap: AutomationsResponse | null): Scene {
     items.push(it);
   }
 
-  const crates: Crate[] = (PENDING as Reason[])
+  const crates: Crate[] = (PENDING as readonly Reason[])
     .map((reason) => {
       const gids = s.tickets.filter((t) => t.stage === reason).map((t) => t.gid);
       return { reason, n: gids.length, gids };

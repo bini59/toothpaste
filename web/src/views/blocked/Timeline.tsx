@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { VERDICT } from "../../lib";
-import type { Ticket } from "../../types";
+import type { ReviewVerdict, Ticket } from "../../types";
 import { Badge, cn } from "../../ui";
 import { AgentBubble, MessageBody, UserBubble } from "../chat/Messages";
 
@@ -19,7 +19,7 @@ type Entry = {
     body?: string | null;
     number?: number | null;
     status?: string | null;
-    verdict?: string | null;
+    verdict?: ReviewVerdict | null;
     repo?: string | null;
     worktree?: string | null;
     tool?: string | null;

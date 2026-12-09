@@ -1,8 +1,8 @@
-import type { Project, State, Ticket } from "./types";
+import type { Project, ReleaseStatus, ReviewVerdict, Stage, State, Ticket } from "./types";
 
 export type Status = "draft" | "warning" | "danger" | "success" | "info";
 
-export const STAGES: Record<string, [string, Status]> = {
+export const STAGES: Record<Stage, [string, Status]> = {
   conflict: ["충돌 대기", "danger"],
   rework: ["수정 대기", "warning"],
   queued: ["투입 대기", "info"],
@@ -29,12 +29,12 @@ export const STAGES: Record<string, [string, Status]> = {
   skipped: ["건너뜀", "draft"],
   open: ["미투입", "draft"],
 };
-export const PENDING = ["queued", "needs_repo", "unmapped", "waiting_dep"];
+export const PENDING: readonly Stage[] = ["queued", "needs_repo", "unmapped", "waiting_dep"];
 /** stages with a live, unmerged run; mirrors pipeline.DROPPABLE */
-export const DROPPABLE = ["conflict", "rework", "dispatched", "in_progress", "blocked", "agent_done", "pr_open", "reviewed", "approving"];
-export const BLOCKED_COLUMN = { title: "막힘", color: "bg-danger-500", stages: ["blocked", "milestone_error", "needs_staging"] };
+export const DROPPABLE: readonly Stage[] = ["conflict", "rework", "dispatched", "in_progress", "blocked", "agent_done", "pr_open", "reviewed", "approving"];
+export const BLOCKED_COLUMN: { title: string; color: string; stages: readonly Stage[] } = { title: "막힘", color: "bg-danger-500", stages: ["blocked", "milestone_error", "needs_staging"] };
 /** color: the column's segment in the board summary bar (TP-106) */
-export const BOARD: { title: string; color: string; stages: string[] }[] = [
+export const BOARD: { title: string; color: string; stages: readonly Stage[] }[] = [
   { title: "대기", color: "bg-grey-300", stages: ["conflict", "rework", ...PENDING, "ms_hold"] },
   { title: "작업 중", color: "bg-primary-500", stages: ["collecting", "dispatched", "in_progress"] },
   BLOCKED_COLUMN,
@@ -49,7 +49,7 @@ export const staleDone = (t: Ticket) =>
   ["done", "closed"].includes(t.stage) && !!t.done_at && Date.now() - new Date(t.done_at).getTime() > DONE_KEEP_DAYS * 864e5;
 // Surface setup and shared-DB role errors even when the run still tracks its previous milestone.
 export const onBoard = (t: Ticket) => t.stage === "needs_staging" || !!t.milestone_kind_blocked || !(t.in_milestone && t.parent_gid);
-export const VERDICT: Record<string, [string, Status]> = {
+export const VERDICT: Record<ReviewVerdict, [string, Status]> = {
   approve: ["괜찮음", "success"],
   changes: ["수정 필요", "warning"],
   blocked: ["막힘", "danger"],
@@ -60,7 +60,7 @@ export const pendingItems = (d: { items_json: string | null }) =>
   (JSON.parse(d.items_json || "[]") as { kind: string; live?: boolean }[]).filter((i) => !i.live && i.kind !== "merge");
 export const deployable = (s: State) => (s.staging_diffs ?? []).filter((d) => d.verdict === "ready" && pendingItems(d).length > 0);
 
-export const LIVE_RELEASE = ["requested", "running", "pending", "deploying"];
+export const LIVE_RELEASE: readonly ReleaseStatus[] = ["requested", "running", "pending", "deploying"];
 export const latestPr = (s: State, gid: string) => s.prs.filter((p) => p.ticket_gid === gid).sort((a, b) => b.number - a.number)[0];
 /** the dashboard deploy / train run that currently includes this ticket */
 export const liveReleaseOf = (s: State, gid: string) =>
@@ -146,7 +146,7 @@ export const blockedTickets = (s: State, I: Index, project: Project) =>
   s.tickets.filter((t) => BLOCKED_COLUMN.stages.includes(t.stage) && onBoard(t) && inProject(s, I, t, project));
 
 /** milestone detail columns (2026-10-30) */
-export const MILESTONE_COLS: { title: string; stages: string[] }[] = [
+export const MILESTONE_COLS: { title: string; stages: readonly Stage[] }[] = [
   { title: "대기", stages: ["conflict", "rework", ...PENDING, "collecting", "open"] },
   { title: "작업 중", stages: ["dispatched", "in_progress"] },
   BLOCKED_COLUMN,
@@ -157,7 +157,7 @@ export const MILESTONE_COLS: { title: string; stages: string[] }[] = [
 export const isMs = (gid: string) => gid.startsWith("ms:");
 export const milestoneRepo = (gid: string) => gid.slice(gid.lastIndexOf(":") + 1);
 /** subtask stages that no longer hold a milestone back (milestone.FINISHED) */
-const MS_FINISHED = ["milestone", "done", "closed", "skipped", "staged", "merged", "deploying"];
+const MS_FINISHED: readonly Stage[] = ["milestone", "done", "closed", "skipped", "staged", "merged", "deploying"];
 /** tagged subtasks still in progress (milestone.unfinished): 마일스톤 작업 완료 waits for them */
 export const busySubtasks = (m: Milestone, I: Index) =>
   m.subtasks.filter((t) => {

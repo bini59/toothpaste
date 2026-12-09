@@ -348,6 +348,6 @@ def detail(con, project, gid):
     if t["stage"] in pipeline.BLOCKED_STAGES:
         current_block = {"record_id": current_id, "reply_pending": bool(t["reply"]), "configuration_error": bool(error),
                          "can_reply": bool(t["stage"] == "blocked" and not error and last_run and last_run["worktree_path"])}
-    return {"project": project, "ticket": {k: visible_text(t[k]) if k in ("url", "name") else t[k]
+    return {"project": project, "ticket": {k: (t[k] or "open") if k == "stage" else visible_text(t[k]) if k in ("url", "name") else t[k]
                                           for k in ("gid", "key", "name", "url", "stage")},
             "current_block": current_block, "timeline": [record for _, record in sorted(entries, key=lambda item: item[0])]}
