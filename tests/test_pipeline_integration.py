@@ -30,6 +30,7 @@ from ticket_pilot import (
     runtime,
     secrets,
     staging,
+    wake,
 )
 from ticket_pilot.integrations import github
 from ticket_pilot.storage import config_io, connection, db as storage_db
@@ -641,6 +642,8 @@ class PipelineIntegrationTest(unittest.TestCase):
 
         self._init_git_repos()
         _fast_db.seed_empty_db(db_path)
+        watcher_lock = self.enterContext(wake.hold_watcher_lock(base=db_path))
+        self.assertIsNotNone(watcher_lock)
 
         self.enterContext(mock.patch.object(runtime, "DB_PATH", db_path))
         self.enterContext(mock.patch.object(runtime, "DATA", self.root / "data"))
@@ -659,6 +662,7 @@ class PipelineIntegrationTest(unittest.TestCase):
         self._seed_config()
         self.con = storage_db.db()
         self.addCleanup(connection.close_db, self.con)
+        self.addCleanup(self._cleanup_agents)
 
     def _write_executable(self, path: Path, content: str) -> None:
         path.write_text(content, encoding="utf-8")
@@ -771,6 +775,19 @@ class PipelineIntegrationTest(unittest.TestCase):
         staging.restage(self.con)
         self.con.commit()
 
+    def _cleanup_agents(self) -> None:
+        rows = self.con.execute("SELECT terminal FROM runs WHERE terminal IS NOT NULL").fetchall()
+        for row in rows:
+            handle = row["terminal"]
+            if not runner.is_handle(handle):
+                continue
+            runner.stop(handle, wait_s=2)
+            pid, _ = runner._parts(handle)
+            if pid:
+                deadline = time.monotonic() + 2.0
+                while runner._alive(pid) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+
     def _wait_for_agent(self, gid: str) -> None:
         row = self.con.execute(
             "SELECT terminal FROM runs WHERE ticket_gid=? AND state='active' ORDER BY id DESC LIMIT 1",
@@ -778,10 +795,11 @@ class PipelineIntegrationTest(unittest.TestCase):
         ).fetchone()
         self.assertIsNotNone(row)
         handle = row["terminal"]
+        pid, _ = runner._parts(handle)
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             alive, code = runner.agent_state(handle)
-            if not alive:
+            if not alive and (not pid or not runner._alive(pid)):
                 self.assertEqual(code, 0, f"agent exited with {code}: {runner.log_path(handle)}")
                 return
             time.sleep(0.05)
@@ -868,7 +886,8 @@ class PipelineIntegrationTest(unittest.TestCase):
         # 4. Milestone auto-merges subtask PR into milestone branch, then opens milestone PR -> staging.
         ms_tick1 = milestone.tick(log=lambda *_: None)
         self.assertEqual(ms_tick1["auto_merge"], 1)
-        self.assertEqual(release.process_approvals(log=lambda *_: None), 1)
+        approval_logs: list[str] = []
+        self.assertEqual(release.process_approvals(log=approval_logs.append), 1, approval_logs)
         self.assertEqual(self.con.execute("SELECT stage FROM tickets WHERE gid=?", (child_gid,)).fetchone()["stage"], "milestone")
 
         ms_tick2 = milestone.tick(log=lambda *_: None)
@@ -891,7 +910,8 @@ class PipelineIntegrationTest(unittest.TestCase):
         pipeline.review_save(pr2["url"], q_ms[0]["head_sha"], "approve", str(rev_ms), "Milestone approved")
 
         release.request_approval(ms_gid)
-        self.assertEqual(release.process_approvals(log=lambda *_: None), 1)
+        ms_approval_logs: list[str] = []
+        self.assertEqual(release.process_approvals(log=ms_approval_logs.append), 1, ms_approval_logs)
         self.assertEqual(self.con.execute("SELECT stage FROM tickets WHERE gid=?", (ms_gid,)).fetchone()["stage"], "staged")
         staging_work_txt = self._git(self.bare_repo, "show", "staging:work.txt")
         self.assertIn("DEMO-101 round 2", staging_work_txt)
@@ -925,6 +945,8 @@ class PipelineIntegrationTest(unittest.TestCase):
         self.assertEqual([r["status"] for r in removed_rows], ["removed", "removed"])
         active_left = self.con.execute("SELECT count(*) FROM runs WHERE removed_at IS NULL").fetchone()[0]
         self.assertEqual(active_left, 0)
+        self.assertFalse((self.root / "tp.wake-trigger.lock").exists())
+        self.assertFalse((self.root / "tp.wake.log").exists())
 
     def test_direct_ticket_release_safety_keep_and_dropped_ticket_cleanup(self) -> None:
         gid_a = "gh:example/demo#201"
@@ -944,7 +966,8 @@ class PipelineIntegrationTest(unittest.TestCase):
         pipeline.review_save(q[0]["pr_url"], q[0]["head_sha"], "approve", str(rev_file), "LGTM")
 
         release.request_approval(gid_a)
-        self.assertEqual(release.process_approvals(log=lambda *_: None), 1)
+        direct_approval_logs: list[str] = []
+        self.assertEqual(release.process_approvals(log=direct_approval_logs.append), 1, direct_approval_logs)
         self.assertEqual(release.release_tick(log=lambda *_: None, force=True), "deploying")
         main_sha = self._git(self.bare_repo, "rev-parse", "main")
         self._record_deploy_workflow("main", main_sha)
@@ -980,6 +1003,8 @@ class PipelineIntegrationTest(unittest.TestCase):
         self.assertEqual(drop_stats["removed"], 1)
         self.assertFalse(wt_b.exists())
         self.assertNotIn("tp/demo-202", runner.local_branches(str(self.local_repo)))
+        self.assertFalse((self.root / "tp.wake-trigger.lock").exists())
+        self.assertFalse((self.root / "tp.wake.log").exists())
 
 
 if __name__ == "__main__":
