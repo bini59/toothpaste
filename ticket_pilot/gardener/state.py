@@ -114,7 +114,7 @@ def repo_status(
         "garden": cfg,
         "last_run_at": last_run_at,
         "last_result": (last_run["status"] if last_run else None) or (run_info.get("last_result") if isinstance(run_info, dict) else None),
-        "last_tickets": run_info.get("last_tickets") if isinstance(run_info, dict) else [],
+        "last_tickets": list(run_info.get("last_tickets") or []) if isinstance(run_info, dict) else [],
         "last_run": last_run,
         "running_run": running_run,
         "merged_prs_since": merged_prs_since,

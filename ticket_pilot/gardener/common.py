@@ -269,7 +269,7 @@ def _open_gardener_work(
                 "key": row["key"],
                 "name": row["name"],
                 "url": row["url"],
-                "stage": row["stage"],
+                "stage": row["stage"] or "open",
             })
     return open_tickets, open_prs
 

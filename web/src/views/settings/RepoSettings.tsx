@@ -6,7 +6,7 @@ import { Select } from "../../components/Select";
 import { Table } from "../../components/Table";
 import { ago, type Status } from "../../lib";
 import type {
-  AgentModel, CheckCmd, ConfigState, DeployRule, GardenInterval, GardenMode, GardenScope, RepoConf, RepoGardenConf,
+  AgentModel, CheckCmd, CheckStatus, ConfigState, DeployRule, GardenInterval, GardenMode, GardenScope, RepoConf, RepoGardenConf,
   RepoInfo, State, TrialRun,
 } from "../../types";
 import { AgentFields } from "./AgentFields";
@@ -25,7 +25,15 @@ const TRIAL: Record<TrialRun["status"], [string, Status]> = {
   fail: ["실패", "danger"],
   error: ["실행 못 함", "warning"],
 };
-const RESULT: Record<string, Status> = { pass: "success", flaky: "warning", fail: "danger", timeout: "danger", error: "warning" };
+const RESULT: Record<CheckStatus, Status> = {
+  running: "info",
+  ci_pending: "info",
+  pass: "success",
+  flaky: "warning",
+  fail: "danger",
+  timeout: "danger",
+  error: "warning",
+};
 
 // Project settings own the links. The server omits depends_on when the last dependency is removed.
 const toRepoDraft = ({ links: _links, depends_on, garden, ...rest }: RepoConf) => ({
@@ -206,7 +214,7 @@ function TrialPanel({ name, c, info, infoLoading, dirty, onReload }: { name: str
                   <td className="font-semibold">{r.name}</td>
                   <td className="font-mono text-xs">{r.cmd}</td>
                   <td>
-                    <Badge status={RESULT[r.status] ?? "draft"}>{r.status}</Badge>
+                    <Badge status={RESULT[r.status]}>{r.status}</Badge>
                   </td>
                   <td className="whitespace-nowrap text-text-muted">{Math.round(r.duration_s)}초</td>
                   <td className="text-right">

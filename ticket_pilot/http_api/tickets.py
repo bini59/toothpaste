@@ -61,6 +61,7 @@ def _state(con) -> dict:
                       OR gid IN ({','.join('?' for _ in staged_gids)})""", *staged_gids)
     landed = MS.landed_parents(con)
     for t in tickets:
+        t["stage"] = t["stage"] or "open"
         if t["stage"] == "needs_staging" and (repo := P.chosen_repo(con, t)):
             t["staging_config_error"] = MS.staging_config_error(t, repo["repo"])
         elif t["stage"] == "blocked":
