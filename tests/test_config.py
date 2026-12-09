@@ -17,24 +17,27 @@ from ticket_pilot import (
     config_store,
     config_trials,
     config_validation,
-    core,
     pipeline as P,
 )
+from ticket_pilot import config_runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
 from ticket_pilot.storage import migrations
 
 
 def mem_db():
     con = sqlite3.connect(":memory:")
     con.row_factory = sqlite3.Row
-    con.executescript(core.SCHEMA)
-    core._migrate(con)
+    con.executescript(schema.SCHEMA)
+    storage_db._migrate(con)
     return con
 
 
 def use_db(con):
     """Point every settings read/write at con; returns the started patches."""
-    core.config_cache_clear()
-    ps = [mock.patch.object(core, "_config_con", lambda: con), mock.patch.object(G, "db", lambda: con)]
+    config_io.config_cache_clear()
+    ps = [mock.patch.object(config_runtime, "_config_con", lambda: con), mock.patch.object(G, "db", lambda: con)]
     for p in ps:
         p.start()
     return ps
@@ -95,7 +98,7 @@ def tp91(pm):
 
 
 def with_runner_defaults(st):
-    return {**{k: core.DEFAULT_SETTINGS[k] for k in RUNNER_KEYS}, **st}
+    return {**{k: config_io.DEFAULT_SETTINGS[k] for k in RUNNER_KEYS}, **st}
 
 
 class ConfigTest(unittest.TestCase):
@@ -109,12 +112,12 @@ class ConfigTest(unittest.TestCase):
     def tearDown(self):
         for p in self.p:
             p.stop()
-        core.config_cache_clear()
+        config_io.config_cache_clear()
         self.con.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def import_json(self):
-        return migrations.import_legacy_json(self.con, self.tmp, core.write_config, G.backup)
+        return migrations.import_legacy_json(self.con, self.tmp, config_io.write_config, G.backup)
 
     def imported(self):
         st, pm = legacy(self.tmp)
@@ -123,39 +126,39 @@ class ConfigTest(unittest.TestCase):
 
     # TP-121: the default worktree / clone roots moved under ~/tp-work; an install from before keeps what it used
     def test_new_db_uses_tp_work_roots(self):
-        self.assertFalse(migrations.pin_legacy_roots(self.con, core.config_cache_clear))
+        self.assertFalse(migrations.pin_legacy_roots(self.con, config_io.config_cache_clear))
         self.assertEqual(G.get("global.worktree_root"), "~/tp-work/worktrees")
         self.assertEqual(G.get("global.clone_root"), "~/tp-work/repos")
         # still a new install after its first settings are saved: the mark stops a later pin
         self.con.execute("INSERT INTO config_global(ns,k,v,pos) VALUES('settings','agent','\"claude\"',0)")
-        self.assertFalse(migrations.pin_legacy_roots(self.con, core.config_cache_clear))
-        core.config_cache_clear()
+        self.assertFalse(migrations.pin_legacy_roots(self.con, config_io.config_cache_clear))
+        config_io.config_cache_clear()
         self.assertEqual(G.get("global.worktree_root"), "~/tp-work/worktrees")
 
     # TP-184: new installs use the tp / tp-milestone tags; an install from before keeps orca / orca-milestone
     def test_default_tags(self):
-        self.assertFalse(migrations.pin_legacy_tags(self.con, core.config_cache_clear))  # new DB
+        self.assertFalse(migrations.pin_legacy_tags(self.con, config_io.config_cache_clear))  # new DB
         self.assertEqual((G.get("global.asana_tag"), G.get("global.milestone_tag")), ("tp", "tp-milestone"))
 
     def test_existing_db_keeps_its_tags(self):
         self.con.execute("INSERT INTO config_global(ns,k,v,pos) VALUES('settings','asana_tag','\"mine\"',0)")
-        self.assertTrue(migrations.pin_legacy_tags(self.con, core.config_cache_clear))  # stored tag stays; the unstored milestone tag keeps the old default
+        self.assertTrue(migrations.pin_legacy_tags(self.con, config_io.config_cache_clear))  # stored tag stays; the unstored milestone tag keeps the old default
         self.assertEqual((G.get("global.asana_tag"), G.get("global.milestone_tag")), ("mine", "orca-milestone"))
-        self.assertFalse(migrations.pin_legacy_tags(self.con, core.config_cache_clear))
+        self.assertFalse(migrations.pin_legacy_tags(self.con, config_io.config_cache_clear))
 
     def test_existing_db_keeps_stored_roots(self):
         for i, (k, v) in enumerate({"worktree_root": "~/ticket-pilot/worktrees", "clone_root": "~/somewhere"}.items()):
             self.con.execute("INSERT INTO config_global(ns,k,v,pos) VALUES('settings',?,?,?)", (k, json.dumps(v), i))
-        self.assertFalse(migrations.pin_legacy_roots(self.con, core.config_cache_clear))
+        self.assertFalse(migrations.pin_legacy_roots(self.con, config_io.config_cache_clear))
         self.assertEqual(G.get("global.worktree_root"), "~/ticket-pilot/worktrees")
         self.assertEqual(G.get("global.clone_root"), "~/somewhere")
 
     def test_existing_db_without_stored_roots_keeps_old_defaults(self):
         self.imported()  # the legacy files have neither key: this install has been using the old code defaults
-        self.assertTrue(migrations.pin_legacy_roots(self.con, core.config_cache_clear))
+        self.assertTrue(migrations.pin_legacy_roots(self.con, config_io.config_cache_clear))
         self.assertEqual(G.get("global.worktree_root"), "~/ticket-pilot/worktrees")
         self.assertEqual(G.get("global.clone_root"), "~/Desktop/07_Project")
-        self.assertFalse(migrations.pin_legacy_roots(self.con, core.config_cache_clear))
+        self.assertFalse(migrations.pin_legacy_roots(self.con, config_io.config_cache_clear))
 
     def history(self):
         return [dict(r) for r in self.con.execute("SELECT scope,key,old,new,actor FROM settings_history ORDER BY id")]
@@ -163,13 +166,13 @@ class ConfigTest(unittest.TestCase):
     # ------------------------------------------------------------ defaults and import
     def test_defaults_without_db_values_or_files(self):
         self.assertFalse(self.import_json())
-        st = core.settings()
+        st = config_runtime.settings()
         self.assertEqual(st["max_active_runs"], 3)
         self.assertEqual(st["review"]["max_rework_rounds"], 3)
         self.assertEqual((st["check"]["timeout_min"], st["check"]["max_parallel"]), (10, 2))
         self.assertEqual(st["dashboard_port"], 3032)
-        self.assertEqual(core.repo_rules(), {})
-        self.assertEqual(core.project_map(), {"repos": {}, "projects": [], "hidden_projects": {}})
+        self.assertEqual(config_runtime.repo_rules(), {})
+        self.assertEqual(config_runtime.project_map(), {"repos": {}, "projects": [], "hidden_projects": {}})
         self.assertIsNone(K.repo_checks("shop"))
         self.assertEqual(K.conf(), {"timeout_min": 10.0, "max_parallel": 2})
         self.assertEqual(P.max_rework_rounds(), 3)
@@ -181,33 +184,33 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(len(list((self.tmp / "backups").glob("config-*.json"))), 1)
         (self.tmp / "settings.json").write_text(json.dumps({**st, "max_active_runs": 9}))
         self.assertFalse(self.import_json())
-        core.config_cache_clear()
-        self.assertEqual(core.settings()["max_active_runs"], 2)
+        config_io.config_cache_clear()
+        self.assertEqual(config_runtime.settings()["max_active_runs"], 2)
 
     def test_missing_files_are_imported_once_they_appear(self):
         self.assertFalse(self.import_json())  # e.g. the deploy restored them a moment later
         self.imported()
-        self.assertEqual(core.settings()["max_active_runs"], 2)
+        self.assertEqual(config_runtime.settings()["max_active_runs"], 2)
 
     def test_same_shapes_as_the_json_files(self):
         st, pm = self.imported()
-        self.assertEqual(core.settings(), with_runner_defaults(st))
-        self.assertEqual(core.repo_rules(), old_repo_rules(st))
-        self.assertEqual(list(core.repo_rules()), ["site", "shop"])  # deploy order = train order
-        self.assertEqual(core.repo_rules("shop")["target"], "main")
-        self.assertEqual(core.train_repos(), ["site"])
-        self.assertEqual(core.feature_base("site"), "staging")
-        self.assertEqual(core.project_map(), tp91(pm))
+        self.assertEqual(config_runtime.settings(), with_runner_defaults(st))
+        self.assertEqual(config_runtime.repo_rules(), old_repo_rules(st))
+        self.assertEqual(list(config_runtime.repo_rules()), ["site", "shop"])  # deploy order = train order
+        self.assertEqual(config_runtime.repo_rules("shop")["target"], "main")
+        self.assertEqual(config_runtime.train_repos(), ["site"])
+        self.assertEqual(config_runtime.feature_base("site"), "staging")
+        self.assertEqual(config_runtime.project_map(), tp91(pm))
         self.assertEqual(K.repo_checks("shop"), {"ci": False, "checks": pm["repos"]["shop"]["checks"]})
         self.assertEqual(K.repo_checks("site"), {"ci": True, "checks": []})
         self.assertIsNone(K.repo_checks("other"))
         self.assertEqual(K.conf(), {"timeout_min": 7.0, "max_parallel": 1})
-        core.load_map(self.con)
+        storage_db.load_map(self.con)
         self.assertEqual({r["name"] for r in self.con.execute("SELECT name FROM repos")}, {"shop", "site"})
 
     def test_partial_settings_fill_in_code_defaults(self):
-        core.write_config(self.con, {"settings": {"max_active_runs": 5, "check": {"timeout_min": 3}}, "project_map": {}})
-        st = core.settings()
+        config_io.write_config(self.con, {"settings": {"max_active_runs": 5, "check": {"timeout_min": 3}}, "project_map": {}})
+        st = config_runtime.settings()
         self.assertEqual((st["max_active_runs"], st["check"]["timeout_min"], st["check"]["max_parallel"]), (5, 3, 2))
         self.assertEqual(st["review"]["max_rework_rounds"], 3)
 
@@ -252,11 +255,11 @@ class ConfigTest(unittest.TestCase):
         G.set_path("repo.shop.ci", True)
         self.assertEqual(K.repo_checks("shop"), {"ci": True, "checks": []})
         G.set_path("global.update.check_min", 10)  # TP-186: the shortest interval
-        self.assertEqual(core.settings()["update"], {"auto": False, "check_min": 10})
+        self.assertEqual(config_runtime.settings()["update"], {"auto": False, "check_min": 10})
         G.set_path("global.skills.bundled", [])
-        self.assertEqual(core.settings()["skills"], {"bundled": []})
+        self.assertEqual(config_runtime.settings()["skills"], {"bundled": []})
         G.set_path("global.skills.bundled", ["pstack"])
-        self.assertEqual(core.settings()["skills"], {"bundled": ["pstack"]})
+        self.assertEqual(config_runtime.settings()["skills"], {"bundled": ["pstack"]})
 
     def test_depends_on_reaches_diff_queue(self):
         from ticket_pilot import diffs as F
@@ -264,7 +267,7 @@ class ConfigTest(unittest.TestCase):
         G.set_path("repo.site.depends_on", ["shop"])
         G.set_path("repo.site.agent_instructions", "site 검사 지침")
         self.assertEqual(G.get("repo.site")["depends_on"], ["shop"])
-        con = core._config_con()
+        con = config_runtime._config_con()
         con.execute("""INSERT INTO staging_diffs(repo, github, prod_branch, staging_branch, staging_head, ahead, verdict)
                        VALUES ('site','o/site','main','staging','abc',2,'ready'), ('shop','o/shop','production','main','d',1,'ready')""")
         queue = {d["repo"]: d for d in F.diff_queue(con)}
@@ -301,12 +304,12 @@ class ConfigTest(unittest.TestCase):
     # ------------------------------------------------------------ history, backups, next read
     def test_change_is_recorded_backed_up_and_read_next(self):
         self.imported()
-        self.assertEqual(core.settings()["max_active_runs"], 2)
+        self.assertEqual(config_runtime.settings()["max_active_runs"], 2)
         ch = G.set_path("repo.shop.deploy.prod.branch", "release", actor="cli")
         self.assertEqual(ch, [{"scope": "shop", "key": "deploy.prod.branch", "old": "production", "new": "release"}])
-        self.assertEqual(core.repo_rules("shop")["prod"]["branch"], "release")
+        self.assertEqual(config_runtime.repo_rules("shop")["prod"]["branch"], "release")
         G.update("global", {"max_active_runs": 6}, actor="dashboard")
-        self.assertEqual(core.settings()["max_active_runs"], 6)
+        self.assertEqual(config_runtime.settings()["max_active_runs"], 6)
         h = self.history()
         self.assertEqual([(x["actor"], x["scope"], x["key"], json.loads(x["old"]), json.loads(x["new"])) for x in h],
                          [("cli", "shop", "deploy.prod.branch", "production", "release"),
@@ -338,7 +341,7 @@ class ConfigTest(unittest.TestCase):
         self.imported()
         ch = G.set_path("global.check.max_parallel", 3, dry_run=True)
         self.assertEqual(ch, [{"scope": "global", "key": "check.max_parallel", "old": 1, "new": 3}])
-        self.assertEqual(core.settings()["check"]["max_parallel"], 1)
+        self.assertEqual(config_runtime.settings()["check"]["max_parallel"], 1)
         self.assertEqual(self.history(), [])
 
     # ------------------------------------------------------------ export / import
@@ -352,7 +355,7 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaises(G.ConfigError):
             G.set_path("repo.shop", None)  # still listed in github_issues
         G.set_path("repo.site", None)
-        self.assertNotIn("site", core.repo_rules())
+        self.assertNotIn("site", config_runtime.repo_rules())
         ch = G.import_file(str(f))
         self.assertTrue(any(c["key"] == "max_active_runs" and c["new"] == 2 for c in ch))
         self.assertEqual(G.export(), saved)
@@ -371,7 +374,7 @@ class ConfigTest(unittest.TestCase):
         v = G.get("repo.shop")
         v["links"] = [{"asana_gid": "11", "role": "be", "default": True}, {"asana_gid": "12", "project": "New", "role": "app"}]
         G.update("repo.shop", v, actor="dashboard")
-        ps = {p["asana_gid"]: p for p in core.project_map()["projects"]}
+        ps = {p["asana_gid"]: p for p in config_runtime.project_map()["projects"]}
         self.assertEqual(ps["11"]["repos"], [{"repo": "site", "role": "fe"}, {"repo": "shop", "role": "be", "default": True}])
         self.assertEqual(ps["12"], {"id": "new", "source": "asana", "asana_gid": "12", "name": "New",
                                     "repos": [{"repo": "shop", "role": "app"}]})
@@ -380,11 +383,11 @@ class ConfigTest(unittest.TestCase):
                          {("web", "11", "site", 0), ("web", "11", "shop", 1), ("new", "12", "shop", 0)})  # derived table
         v["links"] = [{"project_id": "web", "role": "be"}]  # by tp project id; dropping "new" unlinks shop there
         G.update("repo.shop", v, actor="dashboard")
-        ps = {p["id"]: p for p in core.project_map()["projects"]}
+        ps = {p["id"]: p for p in config_runtime.project_map()["projects"]}
         site = G.get("repo.site")  # a new link does not take the default from a project that has one (the wizard)
         site["links"] = [{"project_id": "new", "role": "fe", "default": True}]
         G.update("repo.site", site, actor="dashboard")
-        self.assertEqual(next(p for p in core.project_map()["projects"] if p["id"] == "new")["repos"],
+        self.assertEqual(next(p for p in config_runtime.project_map()["projects"] if p["id"] == "new")["repos"],
                          [{"repo": "site", "role": "fe", "default": True}])  # "new" had no default: it applies
         self.assertEqual((ps["web"]["repos"][1], ps["new"]["repos"]), ({"repo": "shop", "role": "be"}, []))
         self.assertEqual(P.max_rework_rounds("shop"), 4)
@@ -400,7 +403,7 @@ class ConfigTest(unittest.TestCase):
         G.update("project.tools", {"name": "Tools", "source": "none",
                                    "repos": [{"repo": "shop", "role": "be", "default": True}, {"repo": "site", "role": "fe"}]},
                  actor="dashboard", create=True)
-        p = next(p for p in core.project_map()["projects"] if p["id"] == "tools")
+        p = next(p for p in config_runtime.project_map()["projects"] if p["id"] == "tools")
         self.assertEqual((p["source"], p.get("asana_gid"), [r["repo"] for r in p["repos"]]), ("none", None, ["shop", "site"]))
         self.assertEqual({(r["project_gid"], r["repo"]) for r in self.con.execute("SELECT * FROM project_map WHERE project_id='tools'")},
                          {(None, "shop"), (None, "site")})
@@ -412,7 +415,7 @@ class ConfigTest(unittest.TestCase):
             with self.assertRaises(G.ConfigError) as e:
                 G.update("project.other", value, actor="dashboard")
             self.assertIn(msg, str(e.exception))
-        for bad in ("Bad_ID", core.UNSORTED):
+        for bad in ("Bad_ID", migrations.UNSORTED):
             with self.assertRaises(G.ConfigError):
                 G.update(f"project.{bad}", {"name": "A", "source": "none"}, actor="dashboard")
 
@@ -432,9 +435,9 @@ class ConfigTest(unittest.TestCase):
             G.update_many(items[:1] + items[2:], actor="dashboard")
         self.assertEqual(G.export(), before)
         G.update_many(items, actor="dashboard")
-        p = next(p for p in core.project_map()["projects"] if p["id"] == "duo")
+        p = next(p for p in config_runtime.project_map()["projects"] if p["id"] == "duo")
         self.assertEqual((p["source"], p["repos"]), ("none", [{"repo": "a1", "role": "fe"}, {"repo": "b1", "role": "be", "default": True}]))
-        self.assertEqual({"a1", "b1"} <= set(core.project_map()["repos"]), True)
+        self.assertEqual({"a1", "b1"} <= set(config_runtime.project_map()["repos"]), True)
         with self.assertRaises(G.ConfigError):  # create still refuses an existing repo
             G.update_many(items[:1], actor="dashboard")
 
@@ -468,30 +471,30 @@ class ConfigTest(unittest.TestCase):
           INSERT INTO config_project_repos VALUES ('11','site',0,'fe',1), ('11','shop',1,'be',0), ('12','shop',0,'be',1);
           INSERT INTO chat_conversations(id,repo) VALUES ('c1','shop'), ('c2','site'), ('c3','tp');
         """)
-        con.executescript(core.SCHEMA)
-        with mock.patch.object(core, "read_config", side_effect=RuntimeError("boom")), self.assertRaises(RuntimeError):
-            core._migrate(con)  # a failure halfway keeps the old tables, the next start migrates again
+        con.executescript(schema.SCHEMA)
+        with mock.patch.object(config_io, "read_config", side_effect=RuntimeError("boom")), self.assertRaises(RuntimeError):
+            storage_db._migrate(con)  # a failure halfway keeps the old tables, the next start migrates again
         self.assertEqual(con.execute("SELECT count(*) FROM config_project_repos WHERE asana_gid IS NOT NULL").fetchone()[0], 3)
-        core._migrate(con)
+        storage_db._migrate(con)
         self.assertEqual([tuple(r) for r in con.execute("SELECT id,name,source,asana_gid,extra FROM config_projects ORDER BY pos")],
                          [("main-site", "Main Site", "asana", "11", '{"confidence": "high"}'),
                           ("asana-12", "글로벌 웹", "asana", "12", "{}"), ("main-site-2", "Main Site", "asana", "13", "{}")])
         self.assertEqual({tuple(r) for r in con.execute("SELECT project_id,repo,role,is_default FROM config_project_repos")},
                          {("main-site", "site", "fe", 1), ("main-site", "shop", "be", 0), ("asana-12", "shop", "be", 1)})
         self.assertEqual(dict(con.execute("SELECT id, project_id FROM chat_conversations").fetchall()),
-                         {"c1": "main-site", "c2": "main-site", "c3": core.UNSORTED})
+                         {"c1": "main-site", "c2": "main-site", "c3": migrations.UNSORTED})
         self.assertIn("project_id", {r["name"] for r in con.execute("PRAGMA table_info(project_map)")})
-        core._migrate(con)  # runs once
+        storage_db._migrate(con)  # runs once
         self.assertEqual(con.execute("SELECT count(*) FROM config_projects").fetchone()[0], 3)
 
     def test_split_modules_preserve_facade_api(self):
         self.assertIs(G.ConfigError, config_schema.ConfigError)
         self.assertIs(G._models_cache, config_schema._models_cache)
         self.assertIs(G._models_lock, config_schema._models_lock)
-        self.assertIs(G.DEFAULT_SETTINGS, core.DEFAULT_SETTINGS)
-        self.assertIs(G.DEFAULT_MAP, core.DEFAULT_MAP)
-        self.assertIs(G.PROJECT_SOURCES, core.PROJECT_SOURCES)
-        self.assertEqual(G.UNSORTED, core.UNSORTED)
+        self.assertIs(G.DEFAULT_SETTINGS, config_io.DEFAULT_SETTINGS)
+        self.assertIs(G.DEFAULT_MAP, config_io.DEFAULT_MAP)
+        self.assertIs(G.PROJECT_SOURCES, config_io.PROJECT_SOURCES)
+        self.assertEqual(G.UNSORTED, migrations.UNSORTED)
         self.assertIs(G.MODES, config_schema.MODES)
         self.assertIs(G.REPO_INFO, config_schema.REPO_INFO)
         self.assertEqual(G.BACKUP_KEEP, config_schema.BACKUP_KEEP)
@@ -500,9 +503,9 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config_store._read_doc('{"max_active_runs": 4}'), {"settings": {"max_active_runs": 4}})
         self.assertEqual(config_store._read_doc('{"repos": {}, "projects": []}'),
                          {"project_map": {"repos": {}, "projects": []}})
-        base_doc = core.effective_config(None)
+        base_doc = config_io.effective_config(None)
         self.assertEqual(config_validation.validate(base_doc), [])
-        changed_doc = core.effective_config({"settings": {"max_active_runs": 4}})
+        changed_doc = config_io.effective_config({"settings": {"max_active_runs": 4}})
         self.assertEqual(config_store.changes(base_doc, changed_doc),
                          [{"scope": "global", "key": "max_active_runs", "old": 3, "new": 4}])
         self.assertFalse(config_trials._alive(None))

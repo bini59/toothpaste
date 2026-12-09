@@ -11,7 +11,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import codex_usage, core
+from ticket_pilot import codex_usage
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
+from ticket_pilot.storage import schema
 from ticket_pilot import usage as U
 from ticket_pilot.codex_usage import UsageError, collect, normalize
 
@@ -129,15 +132,15 @@ class CacheTest(unittest.TestCase):
         """A fresh connection to the same file: reopening is what a dashboard restart does."""
         con = sqlite3.connect(self.tmp / "tp.db")
         con.row_factory = sqlite3.Row
-        con.executescript(core.SCHEMA)
-        core._migrate(con)
+        con.executescript(schema.SCHEMA)
+        storage_db._migrate(con)
         return con
 
     def test_last_value_survives_failure_and_restart(self):
         ok = {"buckets": [{"id": "codex", "name": "codex", "windows": [{"window": "primary", "remainingPercent": 40,
                                                                         "windowDurationMins": 300, "resetAt": 1}]}]}
-        core.meta_set(self.con, "codex_usage", U.merge(None, ok))
-        stored = core.meta_get(self.con, "codex_usage")
+        records.meta_set(self.con, "codex_usage", U.merge(None, ok))
+        stored = records.meta_get(self.con, "codex_usage")
         self.assertEqual(stored["buckets"], ok["buckets"])
         self.assertIsNone(stored["error"])
 
@@ -148,7 +151,7 @@ class CacheTest(unittest.TestCase):
         self.assertGreaterEqual(after["checked_at"], stored["checked_at"])
 
         # a restart only has the DB: cached() returns the stored value without waiting for a collection
-        core.meta_set(self.con, "codex_usage", after)
+        records.meta_set(self.con, "codex_usage", after)
         self.con.commit()
         self.con.close()
         with mock.patch.object(codex_usage, "collect", side_effect=AssertionError("must not block the request")):
@@ -159,7 +162,7 @@ class CacheTest(unittest.TestCase):
              mock.patch.object(codex_usage, "collect", return_value=([{"id": "codex", "windows": []}], "private")):
             U._locks.setdefault("codex_usage", threading.Lock()).acquire()
             U._refresh("codex_usage", codex_usage.fetch)
-        v = core.meta_get(self.open(), "codex_usage")
+        v = records.meta_get(self.open(), "codex_usage")
         self.assertEqual(v["buckets"], [{"id": "codex", "windows": []}])
         self.assertIsNone(v["error"])
         self.assertNotIn("private", json.dumps(v))

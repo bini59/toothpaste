@@ -15,7 +15,13 @@ from urllib.parse import parse_qs, urlsplit
 
 import _fast_db
 from ticket_pilot import dispatch, ticket_sync
-from ticket_pilot import cli, core, mode, notion, pipeline, release, server
+from ticket_pilot import cli, mode, notion, pipeline, release, server
+from ticket_pilot import config_runtime
+from ticket_pilot.integrations import asana
+from ticket_pilot import runtime
+from ticket_pilot import secrets
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import connection
 
 
@@ -256,13 +262,13 @@ class NotionDashboard(unittest.TestCase):
         self.root = Path(tmp.name)
         _fast_db.seed_empty_db(self.root / "tp.db")
         self.addCleanup(mock.patch.stopall)
-        for patch in (mock.patch.object(core, "DB_PATH", self.root / "tp.db"), mock.patch.object(connection, "_main_connections", {}),
-                      mock.patch.object(core, "KEYCHAIN", False), mock.patch.object(core, "SECRETS_FILE", self.root / "keys" / "secrets.json"),
+        for patch in (mock.patch.object(runtime, "DB_PATH", self.root / "tp.db"), mock.patch.object(connection, "_main_connections", {}),
+                      mock.patch.object(secrets, "KEYCHAIN", False), mock.patch.object(secrets, "SECRETS_FILE", self.root / "keys" / "secrets.json"),
                       mock.patch.dict(os.environ, TP_MODE="", TP_PUBLIC_URL="")):
             patch.start()
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
-        self.con = core.db()
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
+        self.con = storage_db.db()
         self.addCleanup(self.con.close)
         self.fixture = NotionFixture()
         self._upstream.fixture = self.fixture
@@ -275,15 +281,15 @@ class NotionDashboard(unittest.TestCase):
         key = f"{wid}:{owner}"
         def encode(value):
             return base64.b64encode(json.dumps(value).encode()).decode()
-        core.SECRETS_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        core.SECRETS_FILE.parent.chmod(0o700)
-        data = json.loads(core.SECRETS_FILE.read_text()) if core.SECRETS_FILE.exists() else {}
+        secrets.SECRETS_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        secrets.SECRETS_FILE.parent.chmod(0o700)
+        data = json.loads(secrets.SECRETS_FILE.read_text()) if secrets.SECRETS_FILE.exists() else {}
         data.setdefault(notion.SERVICE, {}).update({
             "oauth-app": encode(["app-id", "app-secret"]),
             key: encode([f"access-{name}", f"refresh-{name}"]),
         })
-        core.SECRETS_FILE.write_text(json.dumps(data))
-        core.SECRETS_FILE.chmod(0o600)
+        secrets.SECRETS_FILE.write_text(json.dumps(data))
+        secrets.SECRETS_FILE.chmod(0o600)
         self.con.execute(
             "INSERT INTO notion_connections(id,workspace_id,workspace_name,user_id,user_name) VALUES(?,?,?,?,?)",
             (key, wid, workspace, owner, "민지" if name == "team" else "하늘"),
@@ -369,7 +375,7 @@ class NotionAppTest(NotionDashboard):
         # Records as written by the former dashboard app form and OAuth callback.
         connection = f"{uid(10)}:{OWNER}"
         for key, pair in (("oauth-app", ["app-id", "app-secret"]), (connection, ["access-team", "refresh-team"])):
-            core.secret_set("ticket-pilot-notion", key, base64.b64encode(json.dumps(pair).encode()).decode())
+            secrets.secret_set("ticket-pilot-notion", key, base64.b64encode(json.dumps(pair).encode()).decode())
         self.con.execute("INSERT INTO notion_connections(id, workspace_id, workspace_name, user_id, user_name) VALUES(?,?,?,?,?)",
                          (connection, uid(10), "회사", OWNER, "민지"))
         self.con.commit()
@@ -384,12 +390,12 @@ class NotionAppTest(NotionDashboard):
         self.assertNotIn("notion_errors", pipeline.sync(log=lambda *_: None))
         self.assertEqual(self.fixture.refreshes, 1)
         self.assertEqual(self.stages(), {"사용 설명": "open"})
-        self.assertEqual(core.project_map()["projects"][0]["notion"], cfg)
+        self.assertEqual(config_runtime.project_map()["projects"][0]["notion"], cfg)
         self.assertEqual([t["title"] for t in self.preview(cfg)], ["사용 설명"])
 
         edited = {**cfg, "status_option": "", "stage_statuses": {**cfg["stage_statuses"], "dispatched": "doing-id"}}
         self.save(edited)
-        self.assertEqual(core.project_map()["projects"][0]["notion"], edited)
+        self.assertEqual(config_runtime.project_map()["projects"][0]["notion"], edited)
         self.assertEqual([t["title"] for t in self.preview(edited)], ["사용 설명"])
 
 
@@ -631,7 +637,7 @@ class NotionTest(NotionDashboard):
 
         for error_source in (None, "Asana", "GitHub", "Notion"):
             with self.subTest(source=error_source):
-                read_tasks.side_effect = core.AsanaError("offline") if error_source == "Asana" else None
+                read_tasks.side_effect = asana.AsanaError("offline") if error_source == "Asana" else None
                 read_issues.side_effect = RuntimeError("offline") if error_source == "GitHub" else None
                 self.fixture.truncate_path = f"/data_sources/{TEAM_DB}/query" if error_source == "Notion" else None
                 titles = [f"{name} after {error_source}" for name in names]

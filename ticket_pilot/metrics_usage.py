@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import chat_usage, runner
 from .agents import SHELL_TOOLS, codex, reader, timestamp  # noqa: F401 (timestamp is imported from here)
-from .core import meta_get, meta_set
+from .storage.records import meta_get, meta_set
 
 LOG_NAME = re.compile(r"(.+)-\d{8}-\d{6}-\d{6}\.log\.json$")
 HELP = re.compile(r"\btp\s+(?:guide\b|screenshot\s+(?:[^\n;&|]*?\s+)?--help\b)")

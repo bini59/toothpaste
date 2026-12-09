@@ -8,8 +8,10 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .. import core, notifications, runner
-from ..core import event, meta_get, meta_set
+from .. import notifications, runner
+from .. import runtime
+from ..storage import config_io
+from ..storage.records import event, meta_get, meta_set
 from .common import (
     DEFAULT_LOG_TAIL_BYTES,
     GARDENER_META_KEY,
@@ -156,7 +158,7 @@ def record_run(
     now_dt: datetime | None = None,
 ) -> dict:
     """Record a gardener run for `repo` in `gardener_runs` (and `meta.gardener_runs` for compatibility)."""
-    doc = core.effective_config(core.read_config(con))
+    doc = config_io.effective_config(config_io.read_config(con))
     repos_map = (doc.get("project_map") or {}).get("repos") or {}
     if repo not in repos_map:
         raise GardenerNotFound(f"설정에 없는 레포예요: {repo}")
@@ -438,7 +440,7 @@ def read_run_log(con: sqlite3.Connection, run_id: int, *, tail_bytes: int = DEFA
 
 
 def _manual_run_prompt(repo: str, run_id: int) -> str:
-    base = (core.ROOT / "prompts" / "automation_gardener.md").read_text(encoding="utf-8")
+    base = (runtime.ROOT / "prompts" / "automation_gardener.md").read_text(encoding="utf-8")
     header = (
         "## Manual Single-Repo Run Context\n"
         f"- Target repository ONLY: `{repo}` (do not analyze or record other repositories in this run).\n"
@@ -463,7 +465,7 @@ def trigger_manual_run(
     current_dt = _utc_now(now_dt)
     finalize_running(con, repo=repo, now_dt=current_dt)
 
-    doc = core.effective_config(core.read_config(con))
+    doc = config_io.effective_config(config_io.read_config(con))
     repos_map = (doc.get("project_map") or {}).get("repos") or {}
     if repo not in repos_map:
         raise GardenerNotFound(f"설정에 없는 레포예요: {repo}")
@@ -508,7 +510,7 @@ def trigger_manual_run(
     prompt_text = _manual_run_prompt(repo, run_id)
     try:
         handle = runner.launch(
-            str(core.ROOT),
+            str(runtime.ROOT),
             prompt_text,
             "auto-gardener",
             role=runner.AUTOMATION_ROLES["gardener"],

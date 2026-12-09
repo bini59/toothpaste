@@ -7,17 +7,21 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import core
+from . import config_runtime
+from . import runtime
+from .storage import config_io
+from .storage import db as storage_db
+from .storage import migrations
 from .config_schema import BACKUP_KEEP, READ_ONLY, REPO_INFO, REPO_KEYS, ConfigError
 from .config_validation import validate
-from .core import event, now
+from .storage.records import event, now
 from .storage import settings_backup
 
 
 @contextmanager
 def _db(*, db_fn=None):
     """One connection per operation; closed outside the main thread (db() opens a new one per call there)."""
-    con = (core.db if db_fn is None else db_fn)()
+    con = (storage_db.db if db_fn is None else db_fn)()
     try:
         yield con
     finally:
@@ -27,12 +31,12 @@ def _db(*, db_fn=None):
 
 def backup_dir() -> Path:
     """Return the settings backup directory next to the active SQLite database."""
-    return settings_backup.backup_dir(core.DB_PATH)
+    return settings_backup.backup_dir(runtime.DB_PATH)
 
 
 def current(con) -> dict:
     """Effective settings {"settings", "project_map"} (stored values over code defaults)."""
-    return core.effective_config(core.read_config(con))
+    return config_io.effective_config(config_io.read_config(con))
 
 
 # ---------------------------------------------------------------- views (what the CLI paths and the dashboard edit)
@@ -159,7 +163,7 @@ def _set_links(pm, repo, links):
             raise ConfigError([f"repo.{repo}.links: 항목마다 project_id나 asana_gid가 필요해요"])
         pid = ln.get("project_id") or by_gid.get(str(ln["asana_gid"]))
         if not pid:  # a new Asana project: norm_projects gives it an id
-            pm["projects"] = core.norm_projects(pm["projects"] + [{"asana_gid": str(ln["asana_gid"]),
+            pm["projects"] = migrations.norm_projects(pm["projects"] + [{"asana_gid": str(ln["asana_gid"]),
                                                                      "name": ln.get("project") or str(ln["asana_gid"])}])
             pid = pm["projects"][-1]["id"]
             by_gid[str(ln["asana_gid"])] = pid
@@ -227,7 +231,7 @@ def save(con, new: dict, actor: str, note: str | None = None, *, old=None,
     from .pipeline import record_configuration_errors
 
     old = old if old is not None else current(con)
-    new = core.effective_config(new)
+    new = config_io.effective_config(new)
     errs = (validate if validate_fn is None else validate_fn)(new, old, con=con)
     if errs:
         raise ConfigError(errs)
@@ -240,8 +244,8 @@ def save(con, new: dict, actor: str, note: str | None = None, *, old=None,
         if current(con) != old:
             con.rollback()
             raise ConfigError(["확인하는 동안 설정이 바뀌었어요. 새로 고친 뒤 다시 저장하세요"])
-    record_configuration_errors(con, rules=core.repo_rules(config=old))
-    core.write_config(con, new)
+    record_configuration_errors(con, rules=config_runtime.repo_rules(config=old))
+    config_io.write_config(con, new)
     ts = now()
     for c in ch:
         con.execute("INSERT INTO settings_history(ts,actor,scope,key,old,new) VALUES(?,?,?,?,?,?)",
@@ -249,13 +253,13 @@ def save(con, new: dict, actor: str, note: str | None = None, *, old=None,
                      json.dumps(c["new"], ensure_ascii=False)))
     meta = sorted({c["scope"] for c in ch})
     event(con, "config", f"설정 변경 ({actor}): {', '.join(meta)} · {len(ch)}개 항목" + (f" · {note}" if note else ""))
-    core.load_map(con, new["project_map"])
+    storage_db.load_map(con, new["project_map"])
     removed_repos = old["project_map"]["repos"].keys() - new["project_map"]["repos"].keys()
     con.executemany("UPDATE tickets SET repo_override=NULL WHERE gid LIKE 'notion:%' AND repo_override=?",
                     [(repo,) for repo in removed_repos])
-    record_configuration_errors(con, rules=core.repo_rules(config=new))
+    record_configuration_errors(con, rules=config_runtime.repo_rules(config=new))
     con.commit()
-    core.config_cache_clear()
+    config_io.config_cache_clear()
     (backup if backup_fn is None else backup_fn)(con)
     return ch
 
@@ -364,7 +368,7 @@ def update_many(items: list, actor: str, dry_run: bool = False, dashboard: bool 
                         raise ConfigError([f"global.{k}: 재시작이 필요한 값이라 여기서는 바꿀 수 없어요 (tp config set)"])
             new = apply(new, scope, value)
         if dry_run:
-            new = core.effective_config(new)
+            new = config_io.effective_config(new)
             errs = (validate if validate_fn is None else validate_fn)(new, cur, con=con)
             if errs:
                 raise ConfigError(errs)
@@ -390,7 +394,7 @@ def import_doc(doc: dict, actor: str = "import", dry_run: bool = False, *,
     project_map.json replaces only its half."""
     with _db(db_fn=db_fn) as con:
         cur = current(con)
-        new = core.effective_config({"settings": doc["settings"] if "settings" in doc else cur["settings"],
+        new = config_io.effective_config({"settings": doc["settings"] if "settings" in doc else cur["settings"],
                                      "project_map": doc["project_map"] if "project_map" in doc else cur["project_map"]})
         if dry_run:
             errs = (validate if validate_fn is None else validate_fn)(new, cur, con=con)

@@ -14,7 +14,8 @@ import urllib.request
 import uuid
 from contextlib import contextmanager
 
-from . import core
+from . import runtime
+from . import secrets as tp_secrets
 
 API = "https://api.notion.com/v1"
 SERVICE = "ticket-pilot-notion"
@@ -81,25 +82,25 @@ def _request(path, authorization, body=None, method=None, capability="콘텐츠 
 # Store each rotating token pair as one keychain item (keychain values use a restricted alphabet).
 def _store(key, value):
     try:
-        core.secret_set(SERVICE, key, base64.b64encode(json.dumps(value).encode()).decode())
+        tp_secrets.secret_set(SERVICE, key, base64.b64encode(json.dumps(value).encode()).decode())
     except (OSError, RuntimeError) as e:
-        raise NotionError(f"Notion 자격 증명을 저장할 수 없어요. {core.secret_store()}을 확인하세요") from e
+        raise NotionError(f"Notion 자격 증명을 저장할 수 없어요. {tp_secrets.secret_store()}을 확인하세요") from e
 
 
 def _stored(key):
     try:
-        raw = core.secret_get(SERVICE, key)
+        raw = tp_secrets.secret_get(SERVICE, key)
         return json.loads(base64.b64decode(raw)) if raw else None
     except (OSError, RuntimeError, ValueError) as e:
-        raise NotionError(f"Notion 자격 증명을 읽을 수 없어요. {core.secret_store()}을 확인하세요") from e
+        raise NotionError(f"Notion 자격 증명을 읽을 수 없어요. {tp_secrets.secret_store()}을 확인하세요") from e
 
 
 @contextmanager
 def _credential_lock():
     # The dashboard and tick are separate processes; serialize both threads and processes on token refresh.
-    core.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    runtime.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with _cred_thread_lock:
-        with (core.DB_PATH.parent / "notion-oauth.lock").open("a") as lock:
+        with (runtime.DB_PATH.parent / "notion-oauth.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 

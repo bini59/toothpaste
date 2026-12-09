@@ -18,7 +18,10 @@ from pathlib import Path
 from unittest import mock
 
 import _fast_db
-from ticket_pilot import config, core, precheck, routine_builder, routines, runner, server, tick
+from ticket_pilot import config, precheck, routine_builder, routines, runner, server, tick
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import connection
 
 
@@ -179,16 +182,16 @@ class RoutinesEndToEndTest(unittest.TestCase):
         _fast_db.seed_empty_db(self.db_path)
 
         self.enterContext(mock.patch.dict(os.environ, TP_MODE="host"))
-        self.enterContext(mock.patch.object(core, "DB_PATH", self.db_path))
-        self.enterContext(mock.patch.object(core, "DATA", self.data_dir))
+        self.enterContext(mock.patch.object(runtime, "DB_PATH", self.db_path))
+        self.enterContext(mock.patch.object(runtime, "DATA", self.data_dir))
         self.enterContext(mock.patch.object(routines, "DATA", self.data_dir))
         self.enterContext(mock.patch.object(routine_builder, "DATA", self.data_dir))
         self.enterContext(mock.patch.object(tick, "DATA", self.data_dir))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
         self.enterContext(mock.patch.object(server, "ROOT", self.root))
         self.enterContext(mock.patch.object(config, "backup_dir", return_value=self.root / "backups"))
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
 
         self.repo_dir = self.root / "repos" / "demo"
         self.repo_dir.mkdir(parents=True)
@@ -206,8 +209,8 @@ class RoutinesEndToEndTest(unittest.TestCase):
             }},
         ], actor="cli")
 
-        self.con = core.db()
-        self.addCleanup(core.close_db, self.con)
+        self.con = storage_db.db()
+        self.addCleanup(connection.close_db, self.con)
 
         self.fake_runner = FakeRunner(self.data_dir / "logs")
         for attr in (

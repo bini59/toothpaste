@@ -6,7 +6,11 @@ import unittest
 from unittest import mock
 
 from ticket_pilot import ticket_sync as S
-from ticket_pilot import core, milestone, notion_tickets
+from ticket_pilot import milestone, notion_tickets
+from ticket_pilot import config_runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
 
 
 def issue(n, *labels):
@@ -18,8 +22,8 @@ class SyncIssuesTest(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.con.execute("INSERT INTO repos(name,github) VALUES ('tp','o/tp'), ('old','o/old')")
         self.open = {"o/tp": [], "o/old": []}
         self.st = {"github_issues": {"tp": "TP", "old": "OLD"}}
@@ -108,9 +112,9 @@ class SyncIssuesTest(unittest.TestCase):
 
         rules = {"tp": {"modes": ["staging"], "staging": {"branch": "staging"}, "pr_into_staging": True,
                         "prod": {"branch": "main"}}}
-        core.write_config(self.con, {"settings": {"deploy": {"repos": rules}}, "project_map": {}})
-        with mock.patch.object(core, "_config_con", lambda: self.con):
-            self.addCleanup(core.config_cache_clear)
+        config_io.write_config(self.con, {"settings": {"deploy": {"repos": rules}}, "project_map": {}})
+        with mock.patch.object(config_runtime, "_config_con", lambda: self.con):
+            self.addCleanup(config_io.config_cache_clear)
             parent = {**issue(10, "tp-milestone"), "repository": {"nameWithOwner": "O/tp"}}
             dep = {**issue(1, "tp"), "parent": parent}
             blocked = {**issue(2, "tp"), "parent": parent,

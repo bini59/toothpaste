@@ -12,7 +12,10 @@ from unittest import mock
 
 import test_lan  # module import: its LanTest must not be collected twice
 
-from ticket_pilot import cli, core, lan as L, server as S, sysjobs as SJ, tick, update
+from ticket_pilot import cli, lan as L, server as S, sysjobs as SJ, tick, update
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -46,7 +49,7 @@ class DockerAuthTest(unittest.TestCase):
         self.assertNotIn(self.call("GET", "/", ip=LOCAL)[0], (401, 403))  # the login screen's bundle
 
     def test_admin_session_passes_without_org_and_lan_share(self):
-        core.config_cache_clear()
+        config_io.config_cache_clear()
         from ticket_pilot import config as G
         G.update("global", {"lan_share": {"enabled": False, "org": "example-org"}}, actor="cli")
         sid = self.session("admin1")
@@ -58,7 +61,7 @@ class DockerAuthTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/view", {"tab": "x"}, ip=LOCAL, cookie=sid,
                                    origin="http://localhost:1")[0], 403)
         self.assertEqual(self.call("POST", "/api/view", {"tab": "x"}, ip=LOCAL, cookie=sid)[0], 200)
-        row = core.db().execute("SELECT actor FROM events WHERE kind='view' ORDER BY id DESC").fetchone()
+        row = storage_db.db().execute("SELECT actor FROM events WHERE kind='view' ORDER BY id DESC").fetchone()
         self.assertEqual(row[0], "admin1")
 
     def test_session_ends_when_dropped_from_admins(self):
@@ -84,7 +87,7 @@ class DockerAuthTest(unittest.TestCase):
     def test_unmanaged_install_points_to_updater_setup(self):
         sid = self.session("admin1")
         code, out, _ = self.call("POST", "/api/lan/share", {"enabled": True, "org": "x"}, ip=LOCAL, cookie=sid)
-        self.assertEqual((code, out["error"]), (400, core.DOCKER_OFF))
+        self.assertEqual((code, out["error"]), (400, runtime.DOCKER_OFF))
         with mock.patch.object(subprocess, "Popen") as popen:
             code, out, _ = self.call("POST", "/api/update", {}, ip=LOCAL, cookie=sid)
         popen.assert_not_called()
@@ -161,7 +164,7 @@ class DockerPublicTest(unittest.TestCase):
                                  headers=cf)
         self.assertEqual(code, 200, out)
         self.assertEqual(L.sessions()[0]["ip"], "203.0.113.7")
-        ev = core.db().execute("SELECT message FROM events WHERE kind='login'").fetchone()[0]
+        ev = storage_db.db().execute("SELECT message FROM events WHERE kind='login'").fetchone()[0]
         self.assertIn("203.0.113.7", ev)
         # the header lets nobody in, from the tunnel or 127.0.0.1, whatever it says
         for ip in (self.BRIDGE, LOCAL):
@@ -247,7 +250,7 @@ class DockerStartTest(unittest.TestCase):
                     mock.patch.object(cli.M, "migrate") as mg, mock.patch.object(cli.U, "main") as up, \
                     self.assertRaises(SystemExit) as e:
                 cli.main(argv)
-            self.assertIn(core.DOCKER_OFF, str(e.exception.code), argv)
+            self.assertIn(runtime.DOCKER_OFF, str(e.exception.code), argv)
             for m in (su, mg, up):
                 m.assert_not_called()
 

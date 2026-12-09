@@ -9,11 +9,13 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import core, routines, runner
+from . import routines, runner
+from . import config_runtime
+from . import runtime
 from .routines import RoutineConflict, RoutineError, RoutineNotFound
 
-DATA = core.DATA
-ROOT = core.ROOT
+DATA = runtime.DATA
+ROOT = runtime.ROOT
 
 MAX_TEXT = 32000
 REPLY_LIMIT = 200_000
@@ -178,7 +180,7 @@ def extract_draft(text: str | None) -> dict | None:
 
 
 def _projects_context() -> str:
-    pm = core.project_map()
+    pm = config_runtime.project_map()
     repos = pm.get("repos") or {}
     projects = pm.get("projects") or []
     lines: list[str] = []
@@ -275,7 +277,7 @@ def _render_prompt(con, chat_row: dict, text: str) -> str:
     template = (ROOT / "prompts" / "routine_builder.md").read_text(encoding="utf-8")
     history_note = _prior_history_note(con, chat_row["id"], text)
     replacements = {
-        "OWNER": core.settings().get("owner_name", "the user"),
+        "OWNER": config_runtime.settings().get("owner_name", "the user"),
         "MODE_SECTION": _mode_section(con, chat_row),
         "PROJECTS_CONTEXT": _projects_context(),
         "MESSAGE": history_note + text,

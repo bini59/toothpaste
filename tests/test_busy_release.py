@@ -6,15 +6,18 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import core, deploy as D, release as R, wake
+from ticket_pilot import deploy as D, release as R, wake
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
+from ticket_pilot.storage import schema
 
 
 class BusyReleaseTest(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.p = [mock.patch.object(D, "db", lambda: self.con), mock.patch.object(D, "_today", lambda: "2026-10-23"),
                   mock.patch.object(R, "_today", lambda: "2026-10-23"), mock.patch.object(D, "restage")]
         for x in self.p:
@@ -91,8 +94,8 @@ class BusyReleaseTest(unittest.TestCase):
         db_path = tmp / "tp.db"
         fcon = sqlite3.connect(db_path)
         fcon.row_factory = sqlite3.Row
-        fcon.executescript(core.SCHEMA)
-        core._migrate(fcon)
+        fcon.executescript(schema.SCHEMA)
+        storage_db._migrate(fcon)
         self.addCleanup(fcon.close)
 
         rid = fcon.execute("INSERT INTO releases(day,repo,status,mode,step) VALUES ('2026-10-23','Site','deploying','direct','확인 중')").lastrowid
@@ -123,7 +126,7 @@ class BusyReleaseTest(unittest.TestCase):
             fcon.commit()
             D.deploy_tick(log=lambda *_: None)
             notify.assert_not_called()
-            self.assertNotIn("deploy", core.meta_get(fcon, wake.ADAPTIVE_POLL_META_KEY))
+            self.assertNotIn("deploy", records.meta_get(fcon, wake.ADAPTIVE_POLL_META_KEY))
 
 
 if __name__ == "__main__":

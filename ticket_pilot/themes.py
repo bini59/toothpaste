@@ -13,7 +13,8 @@ import json
 import re
 from pathlib import Path
 
-from .core import ROOT, settings
+from .config_runtime import settings
+from .runtime import ROOT
 
 BUILTIN_DIR = ROOT / "web" / "themes"
 USER_DIR = ROOT.parent / "themes"

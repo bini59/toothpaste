@@ -9,7 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import asana_write, briefs, chat, core, review
+from ticket_pilot import asana_write, briefs, chat, review
+from ticket_pilot.storage import config_io
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -24,7 +25,7 @@ class OwnerNameTest(unittest.TestCase):
         return brief, msg
 
     def test_default_is_the_user(self):
-        brief, msg = self.prompts(core.DEFAULT_SETTINGS)
+        brief, msg = self.prompts(config_io.DEFAULT_SETTINGS)
         self.assertIn("question for the user>", brief)
         self.assertIn("the user's first message", msg)
         for s in (brief, msg.replace("hi {{OWNER}}", "")):
@@ -32,7 +33,7 @@ class OwnerNameTest(unittest.TestCase):
         self.assertTrue(msg.endswith("hi {{OWNER}}\n"))  # the user's own text is not a template
 
     def test_setting(self):
-        brief, msg = self.prompts({**core.DEFAULT_SETTINGS, "owner_name": "Alex"})
+        brief, msg = self.prompts({**config_io.DEFAULT_SETTINGS, "owner_name": "Alex"})
         self.assertIn("question for Alex>", brief)
         self.assertIn("Alex's first message", msg)
         self.assertIn("only when Alex or the ticket asks", brief)  # {{ASANA}} rules too

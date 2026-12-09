@@ -7,15 +7,17 @@ from pathlib import Path
 from unittest import mock
 
 from ticket_pilot import dispatch as D
-from ticket_pilot import core, pipeline as P, review
+from ticket_pilot import pipeline as P, review
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
 
 
 class ReworkCapTest(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.con.execute("INSERT INTO tickets(gid,key,name,has_tag,assigned,repo_override) VALUES ('A','A','t',1,1,'r')")
         rid = self.con.execute("""INSERT INTO runs(ticket_gid,repo,worktree_path,ws_status,state)
                                   VALUES ('A','r','/wt','in-review','active')""").lastrowid

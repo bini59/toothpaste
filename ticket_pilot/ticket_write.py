@@ -12,7 +12,12 @@ import sys
 import threading
 import urllib.parse
 
-from . import asana_write, core, milestone, notion, notion_tickets, notion_write, pipeline, wake
+from . import asana_write, milestone, notion, notion_tickets, notion_write, pipeline, wake
+from . import config_runtime
+from .integrations import asana
+from .integrations import github
+from .storage import db as storage_db
+from .storage import records
 
 
 class CreateError(Exception):
@@ -52,7 +57,7 @@ def _asana_result(task, project_gid):
 
 
 def _asana_create(con, project, args, parent, deps, is_milestone, *, allow_gardener=False):
-    st = core.settings()
+    st = config_runtime.settings()
     pg = project.get("asana_gid")
     if not pg or not st.get("asana_enabled", True):
         raise CreateError("source_unsupported", "프로젝트의 Asana 연결을 확인하세요")
@@ -62,8 +67,8 @@ def _asana_create(con, project, args, parent, deps, is_milestone, *, allow_garde
         if not parent.isdigit():
             raise CreateError("parent_not_found", f"Asana 부모 티켓을 찾을 수 없어요: {parent}")
         try:
-            task = core.asana("GET", f"/tasks/{parent}", {"opt_fields": "tags.name"})["data"]
-        except core.AsanaError as e:
+            task = asana.asana("GET", f"/tasks/{parent}", {"opt_fields": "tags.name"})["data"]
+        except asana.AsanaError as e:
             if e.status == 404:
                 raise CreateError("parent_not_found", str(e)) from e
             raise
@@ -75,8 +80,8 @@ def _asana_create(con, project, args, parent, deps, is_milestone, *, allow_garde
         if not dep.isdigit():
             raise CreateError("dep_not_found", f"Asana 선행 티켓을 찾을 수 없어요: {dep}")
         try:
-            core.asana("GET", f"/tasks/{dep}", {"opt_fields": "gid"})
-        except core.AsanaError as e:
+            asana.asana("GET", f"/tasks/{dep}", {"opt_fields": "gid"})
+        except asana.AsanaError as e:
             if e.status == 404:
                 raise CreateError("dep_not_found", str(e)) from e
             raise
@@ -88,7 +93,7 @@ def _asana_create(con, project, args, parent, deps, is_milestone, *, allow_garde
         tags.append(st["asana_tag"])
         assignee = assignee or "me"
     if tags and not st.get("asana_workspace_gid"):
-        raise CreateError("invalid_argument", core.NO_WORKSPACE)
+        raise CreateError("invalid_argument", asana.NO_WORKSPACE)
     try:
         task = asana_write.create(pg, args.title, args.body, assignee, tags, parent, log=None, allow_gardener=allow_gardener)
     except asana_write.CreateRecordError as e:
@@ -97,7 +102,7 @@ def _asana_create(con, project, args, parent, deps, is_milestone, *, allow_garde
     key, gid, url = result["key"], result["gid"], result["url"]
     # A custom Asana key cannot be decoded. Keep it resolvable for a second create before sync.
     if key != f"AS-{gid}":
-        ts = core.now()
+        ts = records.now()
         try:
             with con:
                 con.execute("""INSERT INTO tickets(gid,key,name,url,project_gid,assigned,first_seen,last_seen)
@@ -107,8 +112,8 @@ def _asana_create(con, project, args, parent, deps, is_milestone, *, allow_garde
                               created=result) from e
     if dep_gids:
         try:
-            core.asana("POST", f"/tasks/{gid}/addDependencies", body={"dependencies": dep_gids})
-        except (core.AsanaError, OSError, http.client.HTTPException, ValueError) as e:
+            asana.asana("POST", f"/tasks/{gid}/addDependencies", body={"dependencies": dep_gids})
+        except (asana.AsanaError, OSError, http.client.HTTPException, ValueError) as e:
             raise CreateError("upstream_error", f"Asana 태스크는 생성됐어요. 선행 작업을 연결할 수 없어요: {e}",
                               created=result) from e
     return result
@@ -137,7 +142,7 @@ def _github_issue_ref(ref, *, error_code, label):
     if match := re.fullmatch(r"gh:([\w.-]+/[\w.-]+)#([1-9]\d*)", ref):
         return match.groups()
     prefix, _, number = ref.upper().rpartition("-")
-    repos = core.project_map()["repos"]
+    repos = config_runtime.project_map()["repos"]
     targets = {repos[r]["github"] for r, (p, _) in pipeline.issue_repos().items()
                if p.upper() == prefix and repos.get(r, {}).get("github")}
     if len(targets) != 1 or not re.fullmatch(r"[1-9]\d*", number):
@@ -151,7 +156,7 @@ def _github_issue(ref, *, error_code, label, check_owner=None, for_milestone=Fal
     if check_owner and issue_repo.split("/")[0].lower() != check_owner.split("/")[0].lower():
         raise CreateError("invalid_argument", "GitHub 하위 이슈는 부모와 같은 소유자의 레포에 만들어야 해요")
     try:
-        issue = core.gh_api("GET", f"repos/{issue_repo}/issues/{number}")
+        issue = github.gh_api("GET", f"repos/{issue_repo}/issues/{number}")
     except RuntimeError as e:
         if "(HTTP 404)" in str(e):
             raise CreateError(error_code, f"GitHub {label} 이슈를 찾을 수 없어요: {ref}") from e
@@ -162,30 +167,30 @@ def _github_issue(ref, *, error_code, label, check_owner=None, for_milestone=Fal
 
 
 def _github_create(con, project, args, parent, deps, is_milestone, actor):
-    repo = getattr(args, "repo", None) or core.default_repo(project)
-    gh = core.project_map()["repos"].get(repo, {}).get("github")
+    repo = getattr(args, "repo", None) or config_runtime.default_repo(project)
+    gh = config_runtime.project_map()["repos"].get(repo, {}).get("github")
     if not gh:
         raise CreateError("source_unsupported", "프로젝트의 대상 레포에 GitHub 저장소를 설정하세요")
     prefix = pipeline.issue_repos()[repo][0]
-    tags = [core.settings()["milestone_tag"]] if is_milestone else [pipeline.ISSUE_LABEL, *(args.tag or [])]
+    tags = [config_runtime.settings()["milestone_tag"]] if is_milestone else [pipeline.ISSUE_LABEL, *(args.tag or [])]
     body = {"title": args.title, "body": args.body or "", "labels": list(dict.fromkeys(tags))}
     if parent:
         body["parent_issue_id"] = _github_issue(parent, error_code="parent_not_found", label="부모",
                                                 check_owner=gh, for_milestone=args.milestone)
     dep_ids = list(dict.fromkeys(_github_issue(dep, error_code="dep_not_found", label="선행") for dep in deps))
     if args.assignee:
-        body["assignees"] = [core.gh_api("GET", "user")["login"]]
-    issue = core.gh_api("POST", f"repos/{gh}/issues", body)
+        body["assignees"] = [github.gh_api("GET", "user")["login"]]
+    issue = github.gh_api("POST", f"repos/{gh}/issues", body)
     number = issue["number"]
     result = {"key": f"{prefix}-{number}", "gid": f"gh:{gh}#{number}", "url": issue["html_url"]}
     try:
         with con:
-            core.event(con, "ticket_write", f"{actor} · {project['id']} · {result['key']} · create", result["gid"])
+            records.event(con, "ticket_write", f"{actor} · {project['id']} · {result['key']} · create", result["gid"])
     except sqlite3.Error as e:
         raise CreateError("upstream_error", "이슈는 생성됐어요. 로컬 DB에 이벤트를 기록할 수 없어요", created=result) from e
     for dep_id in dep_ids:
         try:
-            core.gh_api("POST", f"repos/{gh}/issues/{number}/dependencies/blocked_by", {"issue_id": dep_id})
+            github.gh_api("POST", f"repos/{gh}/issues/{number}/dependencies/blocked_by", {"issue_id": dep_id})
         except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as e:
             raise CreateError("upstream_error", f"이슈는 생성됐어요. 선행 작업을 연결할 수 없어요: {e}", created=result) from e
     # GitHub can silently drop labels or assignees when the caller has insufficient repository permissions.
@@ -199,7 +204,7 @@ def _check_gardener_auto_ticket_mode(project: dict, target_repo: str | None, tit
     """Enforce per-repo `garden.mode == 'auto_ticket'` when `auto-gardener` calls `tp ticket create`."""
     from . import gardener
 
-    repos_map = (core.project_map().get("repos") or {})
+    repos_map = (config_runtime.project_map().get("repos") or {})
     linked = [r.get("repo") for r in (project.get("repos") or []) if r.get("repo")]
     resolved = target_repo
     if not resolved:
@@ -209,7 +214,7 @@ def _check_gardener_auto_ticket_mode(project: dict, target_repo: str | None, tit
                 resolved = name
                 break
     if not resolved:
-        resolved = core.default_repo(project)
+        resolved = config_runtime.default_repo(project)
 
     if resolved:
         mode = gardener.repo_config(repos_map.get(resolved))["mode"]
@@ -255,7 +260,7 @@ def create(project, args, *, is_milestone=False):
         source = project["source"]
         if source not in ("asana", "notion", "github"):
             raise CreateError("source_unsupported", "이 프로젝트에 티켓 출처를 설정하세요")
-        con = core.db()
+        con = storage_db.db()
         try:
             parent = _resolve_gid(con, ref, source, for_milestone=bool(args.milestone)) if ref else None
             deps = list(dict.fromkeys(_resolve_gid(con, d.strip(), source, error_code="dep_not_found", label="선행 작업")
@@ -288,7 +293,7 @@ def create(project, args, *, is_milestone=False):
 
 
 def run(args):
-    project = next((p for p in core.project_map()["projects"] if p["id"] == args.project), None)
+    project = next((p for p in config_runtime.project_map()["projects"] if p["id"] == args.project), None)
     if not project:
         raise CreateError("project_not_found", f"프로젝트를 찾을 수 없어요: {args.project}")
     is_milestone = args.cmd == "milestone"
@@ -321,11 +326,11 @@ def run(args):
 
 
 def _asana_list_milestones(project, query):
-    st = core.settings()
+    st = config_runtime.settings()
     pg = project.get("asana_gid")
     if not pg or not st.get("asana_enabled", True):
         raise CreateError("source_unsupported", "프로젝트의 Asana 연결을 확인하세요")
-    tasks = core.asana_all(f"/projects/{pg}/tasks", {
+    tasks = asana.asana_all(f"/projects/{pg}/tasks", {
         "completed_since": "now",
         "opt_fields": "name,completed,permalink_url,tags.name,custom_fields.name,custom_fields.display_value",
     })
@@ -352,7 +357,7 @@ def _notion_list_milestones(con, project, query):
 
 
 def _github_list_milestones(project, query):
-    mapped = core.project_map()["repos"]
+    mapped = config_runtime.project_map()["repos"]
     issue_repos = pipeline.issue_repos()
     targets = []
     seen_gh = set()
@@ -365,13 +370,13 @@ def _github_list_milestones(project, query):
             targets.append((prefix, gh))
     if not targets:
         raise CreateError("source_unsupported", "프로젝트의 기본 레포에 GitHub 저장소를 설정하세요")
-    label = urllib.parse.quote(core.settings().get("milestone_tag") or "tp-milestone", safe="")
+    label = urllib.parse.quote(config_runtime.settings().get("milestone_tag") or "tp-milestone", safe="")
     needle = (query or "").casefold()
     items = []
     for prefix, gh in targets:
         page = 1
         while True:
-            batch = core.gh_api("GET", f"repos/{gh}/issues?state=open&labels={label}&per_page=100&page={page}")
+            batch = github.gh_api("GET", f"repos/{gh}/issues?state=open&labels={label}&per_page=100&page={page}")
             if not isinstance(batch, list):
                 break
             for issue in batch:
@@ -397,7 +402,7 @@ def list_milestones(project, query=None):
         if source == "asana":
             return _asana_list_milestones(project, query)
         if source == "notion":
-            return _notion_list_milestones(core.db(), project, query)
+            return _notion_list_milestones(storage_db.db(), project, query)
         return _github_list_milestones(project, query)
     except CreateError:
         raise
@@ -406,7 +411,7 @@ def list_milestones(project, query=None):
 
 
 def run_list(args):
-    project = next((p for p in core.project_map()["projects"] if p["id"] == args.project), None)
+    project = next((p for p in config_runtime.project_map()["projects"] if p["id"] == args.project), None)
     if not project:
         raise CreateError("project_not_found", f"프로젝트를 찾을 수 없어요: {args.project}")
     if args.query is not None and args.query_opt is not None:

@@ -21,7 +21,11 @@ from pathlib import Path
 
 import os
 
-from .core import db, event, gh_json, meta_set, now, project_map, repo_rules, run
+from .config_runtime import project_map, repo_rules
+from .integrations.github import gh_json
+from .proc import run
+from .storage.db import db
+from .storage.records import event, meta_set, now
 
 _PR_MERGE = re.compile(r"^Merge pull request #(\d+) from (\S+)")
 _SQUASH = re.compile(r"\(#(\d+)\)\s*$")

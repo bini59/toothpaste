@@ -11,7 +11,10 @@ from __future__ import annotations
 import os
 import sqlite3
 
-from .core import NO_WORKSPACE, asana, db, event, settings
+from .config_runtime import settings
+from .integrations.asana import NO_WORKSPACE, asana
+from .storage.db import db
+from .storage.records import event
 
 
 class CreateRecordError(RuntimeError):

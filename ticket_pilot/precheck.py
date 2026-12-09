@@ -5,7 +5,8 @@ import traceback
 
 from . import checks, cleanup, deploy, diffs, gardener as gardener_mod, milestone, pipeline, release, ticket_sync, track
 from .dispatch import dispatch as dispatch_tickets
-from .core import db, event
+from .storage.db import db
+from .storage.records import event
 
 
 _POLL_RELEASE_REASONS = frozenset({"poll:deploy", "poll:approving", "poll:release"})

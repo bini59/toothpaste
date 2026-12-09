@@ -7,18 +7,21 @@ import shutil
 import subprocess
 import threading
 
-from . import antigravity, core
+from . import antigravity
+from .storage import config_io
+from .storage import migrations
+from .storage import records
 from .storage.settings_backup import BACKUP_KEEP  # noqa: F401
 
-DEFAULT_SETTINGS = core.DEFAULT_SETTINGS
-DEFAULT_MAP = core.DEFAULT_MAP
-PROJECT_SOURCES = core.PROJECT_SOURCES
-UNSORTED = core.UNSORTED
+DEFAULT_SETTINGS = config_io.DEFAULT_SETTINGS
+DEFAULT_MAP = config_io.DEFAULT_MAP
+PROJECT_SOURCES = config_io.PROJECT_SOURCES
+UNSORTED = migrations.UNSORTED
 
 MODES = ("staging", "direct", "promote", "all")
 MERGES = ("merge", "squash")
 VERSIONS = ("npm-patch",)
-NOTIFICATION_PRIORITIES = core.NOTIFICATION_PRIORITIES
+NOTIFICATION_PRIORITIES = records.NOTIFICATION_PRIORITIES
 AGENTS = ("codex", "claude", "agy")
 # reasoning effort per agent CLI: claude --effort accepts these; codex models list theirs in `codex debug models`
 # (this is the union; a catalog model only takes its own levels, see agent_models)

@@ -21,7 +21,9 @@ from urllib.parse import quote
 
 from . import chat as CH
 from . import milestone as M
-from .core import db, event, now, settings
+from .config_runtime import settings
+from .storage.db import db
+from .storage.records import event, now
 from .domain import run_block_reason
 from .storage.records import (
     NOTIFICATION_PRIORITY_RANK,

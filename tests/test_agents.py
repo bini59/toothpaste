@@ -13,7 +13,10 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import agents, chat, chat_usage, core, metrics_usage, runner
+from ticket_pilot import agents, chat, chat_usage, metrics_usage, runner
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
+from ticket_pilot.storage import schema
 from ticket_pilot.agents import codex
 
 SID = "01a2261a-cd0a-7090-a464-6ac7d72333aa"
@@ -243,9 +246,9 @@ class AgentReaderTest(unittest.TestCase):
         con = sqlite3.connect(":memory:")
         self.addCleanup(con.close)
         con.row_factory = sqlite3.Row
-        con.executescript(core.SCHEMA)
-        core._migrate(con)
-        core.meta_set(con, "metrics_history_discovered", True)
+        con.executescript(schema.SCHEMA)
+        storage_db._migrate(con)
+        records.meta_set(con, "metrics_history_discovered", True)
         logs = [self._codex_log(name, split_stderr=False) for name in ("first", "second")]
         split = metrics_usage.measure(logs[0], metrics_usage._meta(logs[0]), self.start, self.end)[1]
         self.assertEqual(sum(split), 1350)
@@ -267,11 +270,11 @@ class AgentReaderTest(unittest.TestCase):
                     self.assertEqual(metrics_usage.collect(con, batch=1), 0)
                 # the finish time is recorded (active time needs no session); the tokens are left for a later tick
                 self.assertEqual(rows(), [(self.end, none), (self.end, none)])
-                self.assertEqual(set(core.meta_get(con, metrics_usage.TOKEN_RETRY)), {str(log) for log in logs})
+                self.assertEqual(set(records.meta_get(con, metrics_usage.TOKEN_RETRY)), {str(log) for log in logs})
             with mock.patch.dict(os.environ, {"PATH": self._fake_zstd()}):
                 self.assertEqual(metrics_usage.collect(con), 2)
             self.assertEqual(rows(), [(self.end, expected), (self.end, expected)])
-            self.assertEqual(core.meta_get(con, metrics_usage.TOKEN_RETRY), [])
+            self.assertEqual(records.meta_get(con, metrics_usage.TOKEN_RETRY), [])
             # TOOTHPASTE-123 backfill of a run measured before the split: a broken decoder leaves it for a later tick
             # (not marked unreadable), and a working one fills the split
             con.execute(f"UPDATE metric_agent_runs SET ({metrics_usage.SPLIT})=(NULL,NULL,NULL,NULL)")
@@ -291,9 +294,9 @@ class AgentReaderTest(unittest.TestCase):
         con = sqlite3.connect(":memory:")
         self.addCleanup(con.close)
         con.row_factory = sqlite3.Row
-        con.executescript(core.SCHEMA)
-        core._migrate(con)
-        core.meta_set(con, "metrics_history_discovered", True)
+        con.executescript(schema.SCHEMA)
+        storage_db._migrate(con)
+        records.meta_set(con, "metrics_history_discovered", True)
         plain_home = self.root / "plain-codex"
         shutil.copytree(self.codex_home, plain_home)
         self._zst()
@@ -323,11 +326,11 @@ class AgentReaderTest(unittest.TestCase):
                 metrics_usage.collect(con, budget=0)
         self.assertEqual(tried, ["newest", "newer", "plain", "newest", "newer"])
         self.assertEqual(tokens(), {"plain": 1350, "newer": None, "newest": None})  # finished, tokens waiting
-        self.assertEqual(set(core.meta_get(con, metrics_usage.DECODER_WAITS)), {str(logs["newest"]), str(logs["newer"])})
+        self.assertEqual(set(records.meta_get(con, metrics_usage.DECODER_WAITS)), {str(logs["newest"]), str(logs["newer"])})
         with mock.patch.object(codex, "_zstd", None), mock.patch.dict(os.environ, {"PATH": self._fake_zstd()}):
             self.assertEqual(metrics_usage.collect(con), 2)
         self.assertEqual(tokens(), {"plain": 1350, "newest": 1350, "newer": 1350})
-        self.assertEqual(core.meta_get(con, metrics_usage.DECODER_WAITS), {})
+        self.assertEqual(records.meta_get(con, metrics_usage.DECODER_WAITS), {})
 
     def test_decoder_killed_on_one_rollout_does_not_hold_up_other_compressed_runs(self):
         """zstd killed by a signal on one rollout only (an unmeasured run and a split backfill): the other compressed
@@ -337,10 +340,10 @@ class AgentReaderTest(unittest.TestCase):
         con = sqlite3.connect(":memory:")
         self.addCleanup(con.close)
         con.row_factory = sqlite3.Row
-        con.executescript(core.SCHEMA)
-        core._migrate(con)
-        core.meta_set(con, "metrics_history_discovered", True)
-        core.meta_set(con, metrics_usage.BACKFILL, 1)
+        con.executescript(schema.SCHEMA)
+        storage_db._migrate(con)
+        records.meta_set(con, "metrics_history_discovered", True)
+        records.meta_set(con, metrics_usage.BACKFILL, 1)
         poison_home = self.root / "poison-codex"
         shutil.copytree(self.codex_home, poison_home)
         self._zst()
@@ -371,7 +374,7 @@ class AgentReaderTest(unittest.TestCase):
                 self.assertEqual(rows(), {"pending": (self.end, None, None, None, None),
                                           "old": (self.end, None, None, None, None),
                                           "good": (self.end, *split)})
-            waits = core.meta_get(con, metrics_usage.DECODER_WAITS)
+            waits = records.meta_get(con, metrics_usage.DECODER_WAITS)
             self.assertEqual(set(waits), {str(logs["pending"]), str(logs["old"])})
             # the failing runs go last now, the one tried longest ago first
             tried = []
@@ -384,7 +387,7 @@ class AgentReaderTest(unittest.TestCase):
         with mock.patch.object(codex, "_zstd", None), mock.patch.dict(os.environ, {"PATH": self._fake_zstd()}):
             metrics_usage.collect(con)
         self.assertEqual(rows(), {name: (self.end, *split) for name in logs})
-        self.assertEqual(core.meta_get(con, metrics_usage.DECODER_WAITS), {})
+        self.assertEqual(records.meta_get(con, metrics_usage.DECODER_WAITS), {})
 
     @unittest.skipUnless(codex._zstd or shutil.which("zstd"), "needs Python 3.14+ or the zstd CLI")
     def test_codex_compressed_rollout_with_the_real_decoder(self):
@@ -398,10 +401,10 @@ class AgentReaderTest(unittest.TestCase):
         con = sqlite3.connect(":memory:")
         self.addCleanup(con.close)
         con.row_factory = sqlite3.Row
-        con.executescript(core.SCHEMA)
+        con.executescript(schema.SCHEMA)
         con.execute("INSERT INTO chat_conversations(id) VALUES('c')")
         con.execute("INSERT INTO chat_messages(conversation_id,role,handle) VALUES('c','assistant',?)", (f"1 {log}",))
-        core._migrate(con)
+        storage_db._migrate(con)
         chat._finalize(con, con.execute("SELECT * FROM chat_messages").fetchone())
         usage = con.execute(f"SELECT {', '.join(chat_usage.FIELDS)}, context_tokens, claude_session_id "
                             "FROM chat_messages").fetchone()

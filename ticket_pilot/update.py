@@ -17,7 +17,11 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from .core import ROOT, GitHubNotConnected, db, gh_env, github_token, meta_get, meta_set, now, settings
+from .config_runtime import settings
+from .integrations.github import GitHubNotConnected, gh_env, github_token
+from .runtime import ROOT
+from .storage.db import db
+from .storage.records import meta_get, meta_set, now
 from .runner import agent_path
 
 TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")

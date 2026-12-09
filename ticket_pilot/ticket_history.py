@@ -9,7 +9,8 @@ from pathlib import Path
 
 from . import milestone, notifications, pipeline, release, runner
 from .briefs import find_brief
-from .core import ROOT, UNSORTED
+from .runtime import ROOT
+from .storage.migrations import UNSORTED
 from .domain import run_block_reason
 from .metrics_usage import timestamp
 

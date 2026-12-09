@@ -9,7 +9,8 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import config as G, core, themes as TH
+from ticket_pilot import config as G, themes as TH
+from ticket_pilot.storage import config_io
 from ticket_pilot import server as S
 
 
@@ -73,7 +74,7 @@ class ThemesTest(unittest.TestCase):
             self.assertEqual(TH.api()["selected"], got)
 
     def test_setting_validation(self):
-        doc = core.effective_config({})
+        doc = config_io.effective_config({})
         self.assertEqual(doc["settings"]["theme"], "light")
         self.assertEqual(G.validate(doc), [])
         for bad in ("../x", ".", "a b"):

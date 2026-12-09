@@ -8,9 +8,11 @@ from http.client import HTTPException
 
 from . import milestone as M
 from . import notion_tickets
-from .core import (
-    AsanaError, TASK_FIELDS, asana, asana_all, asana_workspace, db, event, load_map, meta_set, now, project_map, run, settings,
-)
+from .config_runtime import project_map, settings
+from .integrations.asana import AsanaError, TASK_FIELDS, asana, asana_all, asana_workspace
+from .proc import run
+from .storage.db import db, load_map
+from .storage.records import event, meta_set, now
 
 SYNC_MAX_WORKERS = 6
 

@@ -17,7 +17,9 @@ from unittest import mock
 
 import test_lan  # module import: its LanTest must not be collected twice
 
-from ticket_pilot import accounts as A, core, devserver, lan as L, runner
+from ticket_pilot import accounts as A, devserver, lan as L, runner
+from ticket_pilot import secrets
+from ticket_pilot.storage import db as storage_db
 
 TOKEN = "sk-ant-oat01-" + "T" * 80
 KEY = "sk-ant-api03-" + "K" * 80
@@ -68,8 +70,8 @@ class Base(unittest.TestCase):
                                                           .replace('"TOKEN"', repr(TOKEN)))):
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
-        mock.patch.object(core, "KEYCHAIN", False).start()
-        mock.patch.object(core, "SECRETS_FILE", self.tmp / "secrets" / "secrets.json").start()
+        mock.patch.object(secrets, "KEYCHAIN", False).start()
+        mock.patch.object(secrets, "SECRETS_FILE", self.tmp / "secrets" / "secrets.json").start()
         mock.patch.object(A, "agent_path", lambda: f"{self.bin}:/usr/bin:/bin").start()
         mock.patch.object(A.U, "_creds", lambda: []).start()
         mock.patch.object(A.Path, "home", lambda: self.tmp / "home").start()
@@ -156,7 +158,7 @@ class ClaudeLoginTest(Base):
         r = A.claude_start()
         self.assertEqual(r, {"state": "pending", "url": "https://claude.example.test/oauth/authorize?code=true&state=s"})
         self.assertEqual(A.claude_code("good#state"), A.OAUTH)
-        self.assertEqual(core.secret_get(A.CLAUDE_SVC, A.OAUTH), TOKEN)
+        self.assertEqual(secrets.secret_get(A.CLAUDE_SVC, A.OAUTH), TOKEN)
         self.assertNotIn("claude", A._logins)
         t = A.detect()["tools"]["claude"]
         self.assertEqual((t["logged_in"], t["method"], t["saved"]), (True, A.OAUTH, A.OAUTH))
@@ -185,12 +187,12 @@ class ClaudeLoginTest(Base):
         self.assertEqual(A.claude_saved(), A.OAUTH)  # a refused key changes nothing
         with mock.patch.object(A.urllib.request, "urlopen", side_effect=OSError("down")):
             self.assertRaises(RuntimeError, A.claude_api_key, KEY)
-        self.assertIsNone(core.secret_get(A.CLAUDE_SVC, A.API_KEY))
+        self.assertIsNone(secrets.secret_get(A.CLAUDE_SVC, A.API_KEY))
         ok = mock.MagicMock()
         with mock.patch.object(A.urllib.request, "urlopen", return_value=ok) as u:
             A.claude_api_key(KEY)
         self.assertEqual(u.call_args[0][0].get_header("X-api-key"), KEY)
-        self.assertEqual((A.claude_saved(), core.secret_get(A.CLAUDE_SVC, A.OAUTH)), (A.API_KEY, None))  # one at a time
+        self.assertEqual((A.claude_saved(), secrets.secret_get(A.CLAUDE_SVC, A.OAUTH)), (A.API_KEY, None))  # one at a time
         A.logout("claude")
         self.assertIsNone(A.claude_saved())
 
@@ -210,7 +212,7 @@ class AgentEnvTest(Base):
         self.assertEqual(A.agent_env("claude"), {"ANTHROPIC_API_KEY": KEY})
 
     def test_failed_status_probe_preserves_local_login_but_logout_uses_saved_key(self):
-        core.secret_set(A.CLAUDE_SVC, A.API_KEY, KEY)
+        secrets.secret_set(A.CLAUDE_SVC, A.API_KEY, KEY)
         cfg = A.Path.home() / ".claude"
         cfg.mkdir(parents=True)
         (cfg / ".credentials.json").write_text('{"claudeAiOauth":{"accessToken":"local-token"}}')
@@ -244,7 +246,7 @@ class AgentLoginApiTest(Base):
         test_lan.LanTest.setUp(self)
 
     def events(self):
-        con = core.db()
+        con = storage_db.db()
         try:
             return [dict(r) for r in con.execute("SELECT kind,message,actor FROM events WHERE kind='agent_login'")]
         finally:
@@ -255,7 +257,7 @@ class AgentLoginApiTest(Base):
         self.assertEqual((code, r["state"]), (200, "pending"))
         code, r, _ = self.call("POST", "/api/agents/claude/login/code", {"code": "good#state"}, ip="127.0.0.1")
         self.assertEqual((code, r), (200, {"ok": True}))
-        self.assertEqual(core.secret_get(A.CLAUDE_SVC, A.OAUTH), TOKEN)
+        self.assertEqual(secrets.secret_get(A.CLAUDE_SVC, A.OAUTH), TOKEN)
         code, acc, _ = self.call("GET", "/api/agents/accounts", ip="127.0.0.1")
         self.assertEqual((acc["admin"], acc["tools"]["claude"]["method"]), (True, A.OAUTH))
         self.assertNotIn(TOKEN, json.dumps(acc))

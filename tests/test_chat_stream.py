@@ -16,7 +16,10 @@ from unittest import mock
 
 import _fast_db
 from ticket_pilot import antigravity as AGY
-from ticket_pilot import chat, config, core, lan as L, runner, server
+from ticket_pilot import chat, config, lan as L, runner, server
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
 from ticket_pilot.agents import stream as agent_stream
 from ticket_pilot.http_api import chat as chat_api, stream as sse_stream
 from ticket_pilot.storage import connection
@@ -353,7 +356,7 @@ class ChatStreamHTTPTest(unittest.TestCase):
         }
         for p in (
             mock.patch.dict(os.environ, env_patch),
-            mock.patch.object(core, "DB_PATH", self.root / "tp.db"),
+            mock.patch.object(runtime, "DB_PATH", self.root / "tp.db"),
             mock.patch.object(connection, "_main_connections", {}),
             mock.patch.object(server, "ROOT", self.root),
             mock.patch.object(chat, "DATA", self.root),
@@ -369,8 +372,8 @@ class ChatStreamHTTPTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
         config.update_many([
             {"scope": "global", "value": {"owner_name": "Owner", "asana_enabled": False,
                                          "lan_share": {"enabled": True, "org": "example-org"}}},
@@ -378,8 +381,8 @@ class ChatStreamHTTPTest(unittest.TestCase):
             {"scope": "project.demo", "value": {"name": "Demo", "source": "github",
                                                 "repos": [{"repo": "dashboard", "role": "app", "default": True}]}},
         ], actor="cli")
-        self.con = core.db()
-        self.addCleanup(core.close_db, self.con)
+        self.con = storage_db.db()
+        self.addCleanup(connection.close_db, self.con)
 
         ip = self.ip
 

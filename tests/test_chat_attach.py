@@ -8,7 +8,10 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-from ticket_pilot import chat as CH, core, runner
+from ticket_pilot import chat as CH, runner
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import migrations
+from ticket_pilot.storage import schema
 
 
 def b64(data: bytes) -> str:
@@ -21,8 +24,8 @@ class AttachTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         other = Path(self.tmp.name) / "r2"
         other.mkdir()
         self.pm = {"repos": {"r": {"github": "o/r", "path": self.tmp.name, "agent": {"tool": "claude"}},
@@ -48,10 +51,10 @@ class AttachTest(unittest.TestCase):
 
     def test_projects_are_projects_with_repos(self):
         ps = {p["id"]: p for p in CH.projects()}
-        self.assertEqual(list(ps), ["p", "q", core.UNSORTED])
+        self.assertEqual(list(ps), ["p", "q", migrations.UNSORTED])
         self.assertEqual(([r["name"] for r in ps["p"]["repos"]], ps["p"]["repo"]), (["r", "r2"], "r"))  # default first
         self.assertEqual([r["name"] for r in ps["q"]["repos"]], ["r2"])  # r2 is in p and q
-        self.assertEqual(([r["name"] for r in ps[core.UNSORTED]["repos"]], ps[core.UNSORTED]["name"]), (["solo", "solo2"], "미분류"))
+        self.assertEqual(([r["name"] for r in ps[migrations.UNSORTED]["repos"]], ps[migrations.UNSORTED]["name"]), (["solo", "solo2"], "미분류"))
         # the pre-TP-91 conversation (project_id NULL) shows under the first project with its repo
         self.assertEqual((ps["p"]["conversations"], ps["q"]["conversations"]), (1, 0))
         self.assertEqual([c["id"] for c in CH.conversations("p")], [self.id])
@@ -71,7 +74,7 @@ class AttachTest(unittest.TestCase):
         self.assertIn(f"r2 (be, GitHub o/r2): {Path(self.tmp.name) / 'r2'}", prompt)
 
     def test_unsorted_chat_runs_in_its_own_repo_only(self):
-        cid = CH.create(core.UNSORTED, "solo2")
+        cid = CH.create(migrations.UNSORTED, "solo2")
         CH.send(cid, "hi")
         self.assertEqual((self.launch.call_args.args[0], self.launch.call_args.kwargs["add_dirs"]), (self.tmp.name, []))
         self.assertEqual(self.con.execute("SELECT repo FROM chat_conversations WHERE id=?", (cid,)).fetchone()[0], "solo2")

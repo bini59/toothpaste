@@ -15,8 +15,25 @@ import traceback
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from . import automation, chat, core, gardener, metrics_ci, metrics_usage, notion_stages, precheck, routine_builder, routines, runner, skills, update, wake
-from .core import DATA, ROOT, db, docker, event, meta_get, meta_set
+from . import (
+    automation,
+    chat,
+    gardener,
+    metrics_ci,
+    metrics_usage,
+    notion_stages,
+    precheck,
+    routine_builder,
+    routines,
+    runner,
+    skills,
+    update,
+    wake,
+)
+from . import runtime
+from .runtime import DATA, ROOT, docker
+from .storage.db import db
+from .storage.records import event, meta_get, meta_set
 
 MAX_DRAIN_PASSES = 3
 MAINTENANCE_WAIT_S = 15.0
@@ -338,7 +355,7 @@ def start_maintenance():
     with _maintenance_lock("a") as lock:
         if lock is None or _docker_switching():
             return None
-        env = {**_cli_env(), "TP_DB": str(core.DB_PATH.resolve()), "TP_MAINT_LOCK_FD": str(lock.fileno())}
+        env = {**_cli_env(), "TP_DB": str(runtime.DB_PATH.resolve()), "TP_MAINT_LOCK_FD": str(lock.fileno())}
         with (DATA / "maintenance.log").open("a") as log:
             return subprocess.Popen(
                 _cli_command("tick", "--maintenance"),

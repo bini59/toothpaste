@@ -5,8 +5,9 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta
 
-from .. import core
-from ..core import db, meta_get
+from ..storage import config_io
+from ..storage.db import db
+from ..storage.records import meta_get
 from .common import (
     GARDEN_INTERVAL_DAYS,
     GARDENER_META_KEY,
@@ -135,7 +136,7 @@ def status(con: sqlite3.Connection | None = None, *, now_dt: datetime | None = N
     try:
         current_dt = _utc_now(now_dt)
         finalize_running(con, now_dt=current_dt)
-        doc = core.effective_config(core.read_config(con))
+        doc = config_io.effective_config(config_io.read_config(con))
         st = doc["settings"]
         global_enabled = bool((st.get("garden") or {}).get("enabled", False))
         runs_meta = meta_get(con, GARDENER_META_KEY)

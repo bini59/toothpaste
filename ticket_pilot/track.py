@@ -22,7 +22,11 @@ from datetime import datetime
 
 from . import milestone as M
 from . import notifications as N
-from .core import db, event, gh_json, now, repo_rules, run
+from .config_runtime import repo_rules
+from .integrations.github import gh_json
+from .proc import run
+from .storage.db import db
+from .storage.records import event, now
 
 
 def track_rc(rr: dict) -> dict:

@@ -15,7 +15,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import accounts, automation, cli, config as G, core, gardener, precheck, runner, tick, wake
+from ticket_pilot import accounts, automation, cli, config as G, gardener, precheck, runner, tick, wake
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
 from ticket_pilot.storage import connection
 
 
@@ -104,14 +108,14 @@ class ScheduleTest(unittest.TestCase):
 class CliTest(unittest.TestCase):
     def setUp(self):
         self.data = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(mock.patch.object(core, "DB_PATH", self.data / "tp.db"))
+        self.enterContext(mock.patch.object(runtime, "DB_PATH", self.data / "tp.db"))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
         self.enterContext(mock.patch.object(tick, "DATA", self.data))
         self.enterContext(mock.patch.dict(os.environ, {"TP_MODE": ""}))
 
     def db(self):
-        con = core.db()
-        self.addCleanup(core.close_db, con)
+        con = storage_db.db()
+        self.addCleanup(connection.close_db, con)
         return con
 
     def precheck_exit(self, aid):
@@ -216,7 +220,7 @@ class CliTest(unittest.TestCase):
             "gardener: precheck exit 1 gardener queue: 0",
         ])
         self.assertIn("RuntimeError: diff crashed", err.getvalue())
-        launch.assert_called_once_with(str(core.ROOT), (core.ROOT / "prompts/automation_review.md").read_text(),
+        launch.assert_called_once_with(str(runtime.ROOT), (runtime.ROOT / "prompts/automation_review.md").read_text(),
                                        "auto-review", role="review", wake_targets=("review",))
         handle = launch.return_value
         notion_worker.assert_called_once_with(con)
@@ -225,7 +229,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(con.execute("SELECT handle, kind FROM metric_agent_runs").fetchone()[:], (handle, "review"))
         self.assertEqual([tuple(r) for r in con.execute("SELECT kind, message FROM events")],
                          [("error", "precheck-diff: diff crashed")])
-        snapshot = core.meta_get(con, "automations")
+        snapshot = records.meta_get(con, "automations")
         self.assertEqual(snapshot, {
             "automations": [{"id": aid, "name": name, "rrule": f"{every}분마다", "enabled": True,
                              "lastRunAt": AT.isoformat(), "nextRunAt": (AT + timedelta(minutes=every)).isoformat()}
@@ -239,7 +243,7 @@ class CliTest(unittest.TestCase):
             ])],
             "captured_at": AT.isoformat(),
         })
-        self.assertEqual(core.meta_get(con, "automation_runs"), [
+        self.assertEqual(records.meta_get(con, "automation_runs"), [
             {"automationId": "review", "name": "ticket-pilot: PR review", "startedAt": AT.isoformat(),
              "status": "running", "handle": handle},
         ])
@@ -402,16 +406,16 @@ class CliTest(unittest.TestCase):
         con = self.db()
         snapshot = {"captured_at": AT.isoformat(), "automations": [], "items": []}
         history = [{"status": "completed"}]
-        core.meta_set(con, "automations", snapshot)
-        core.meta_set(con, "automation_runs", history)
+        records.meta_set(con, "automations", snapshot)
+        records.meta_set(con, "automation_runs", history)
         con.commit()
         with mock.patch.object(tick.automation, "advance", side_effect=RuntimeError("boom")), \
                 mock.patch.object(tick, "start_maintenance") as maint:
             with self.assertRaises(RuntimeError):
                 cli.main(["tick", "--only", "diff"])
             maint.assert_not_called()
-        self.assertEqual(core.meta_get(con, "automations"), snapshot)
-        self.assertEqual(core.meta_get(con, "automation_runs"), history)
+        self.assertEqual(records.meta_get(con, "automations"), snapshot)
+        self.assertEqual(records.meta_get(con, "automation_runs"), history)
         with (self.data / "tick.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
@@ -478,7 +482,7 @@ class CliTest(unittest.TestCase):
         con = self.db()
         repo_dir = self.data / "app"
         repo_dir.mkdir()
-        doc = core.effective_config({
+        doc = config_io.effective_config({
             "settings": {"garden": {"enabled": True}},
             "project_map": {
                 "repos": {"app": {"path": str(repo_dir), "github": "org/app", "garden": {"enabled": True}}},
@@ -512,7 +516,7 @@ class CliTest(unittest.TestCase):
                 mock.patch.object(accounts, "agent_env", return_value={}), \
                 mock.patch.object(runner, "command", return_value=cmd), \
                 mock.patch.object(runner.subprocess, "Popen", side_effect=capture_popen), \
-                mock.patch.dict(os.environ, {"TP_DB": str(db_path), "PYTHONPATH": str(core.ROOT)}):
+                mock.patch.dict(os.environ, {"TP_DB": str(db_path), "PYTHONPATH": str(runtime.ROOT)}):
             handle = tick._launch(con, "gardener", "automation_gardener.md")
         self.assertEqual(len(procs), 1)
         self.assertEqual(procs[0].wait(timeout=10), 0)

@@ -29,7 +29,11 @@ from urllib.parse import quote
 
 from . import notion_tickets
 from . import runner as R
-from .core import DATA, ROOT, UNSORTED, db, now, project_map, settings
+from .config_runtime import project_map, settings
+from .runtime import DATA, ROOT
+from .storage.db import db
+from .storage.migrations import UNSORTED
+from .storage.records import now
 
 _CORE_DB = db
 

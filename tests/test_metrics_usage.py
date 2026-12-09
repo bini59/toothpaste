@@ -6,7 +6,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from ticket_pilot import core, metrics, metrics_usage
+from ticket_pilot import metrics, metrics_usage
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
+from ticket_pilot.storage import schema
 
 START = metrics_usage.timestamp("2026-11-16T09:00:00Z")
 
@@ -167,15 +170,15 @@ class MetricsUsageSubagentTests(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.addCleanup(self.con.close)
 
     def test_migration_adds_subagent_columns_with_rollback_compatibility(self):
         for column in ("subagent_calls", "subagent_tokens"):
             self.con.execute(f"ALTER TABLE metric_agent_runs DROP COLUMN {column}")
         self.con.execute("INSERT INTO metric_agent_runs(log,kind,started_at,finished_at,tokens) VALUES('a','work',4,5,100)")
-        core._migrate(self.con)
+        storage_db._migrate(self.con)
         row = self.con.execute("SELECT * FROM metric_agent_runs WHERE log='a'").fetchone()
         self.assertEqual((row["tokens"], row["subagent_calls"], row["subagent_tokens"]), (100, None, None))
         # Rollback: older code writing without subagent columns still works.
@@ -213,7 +216,7 @@ class MetricsUsageSubagentTests(unittest.TestCase):
             for log in (claude_log, claude_zero, codex_log, agy_log, missing_log):
                 self.con.execute("INSERT INTO metric_agent_runs(log,kind,started_at) VALUES(?,'work',?)",
                                  (str(log), START))
-            core.meta_set(self.con, "metrics_history_discovered", True)
+            records.meta_set(self.con, "metrics_history_discovered", True)
             self.assertEqual(metrics_usage.collect(self.con), 5)
 
             rows = {
@@ -273,13 +276,13 @@ class MetricsUsageSubagentTests(unittest.TestCase):
             self.con.execute("INSERT INTO metric_review_starts VALUES(?,?,?)", (str(codex_review), START + 1, "t4"))
             self.con.execute("INSERT INTO metric_review_tokens VALUES(?,?,?,450)", (str(codex_review), "t4", START))
             self.con.execute("INSERT INTO metric_review_token_split VALUES(?,?,300,100,0,50)", (str(codex_review), "t4"))
-            core.meta_set(self.con, "metrics_history_discovered", True)
-            core.meta_set(self.con, metrics_usage.BACKFILL, 1)
-            core.meta_set(self.con, metrics_usage.AGY_BACKFILL, 1)
+            records.meta_set(self.con, "metrics_history_discovered", True)
+            records.meta_set(self.con, metrics_usage.BACKFILL, 1)
+            records.meta_set(self.con, metrics_usage.AGY_BACKFILL, 1)
 
             self.assertEqual(metrics_usage.collect(self.con), 6)
-            self.assertTrue(core.meta_get(self.con, metrics_usage.SUBAGENT_BACKFILL))
-            self.assertEqual(core.meta_get(self.con, metrics_usage.SUBAGENT_RETRY), [])
+            self.assertTrue(records.meta_get(self.con, metrics_usage.SUBAGENT_BACKFILL))
+            self.assertEqual(records.meta_get(self.con, metrics_usage.SUBAGENT_RETRY), [])
 
             rows = {
                 Path(r["log"]).stem: (
@@ -338,9 +341,9 @@ class MetricsUsageSubagentTests(unittest.TestCase):
                 (str(zst_log), START + 100, START + 160),
                 (str(plain_log), START, START + 60),
             ])
-            core.meta_set(self.con, "metrics_history_discovered", True)
-            core.meta_set(self.con, metrics_usage.BACKFILL, 1)
-            core.meta_set(self.con, metrics_usage.AGY_BACKFILL, 1)
+            records.meta_set(self.con, "metrics_history_discovered", True)
+            records.meta_set(self.con, metrics_usage.BACKFILL, 1)
+            records.meta_set(self.con, metrics_usage.AGY_BACKFILL, 1)
 
             with patch.object(metrics_usage.codex, "_zstd", None), patch.dict(os.environ, {"PATH": str(root)}):
                 self.assertEqual(metrics_usage.collect(self.con), 1)
@@ -350,8 +353,8 @@ class MetricsUsageSubagentTests(unittest.TestCase):
                 for r in self.con.execute("SELECT log,subagent_calls,subagent_tokens FROM metric_agent_runs")
             }
             self.assertEqual(rows, {"zst": (None, None), "plain": (0, 0)})
-            self.assertEqual(core.meta_get(self.con, metrics_usage.SUBAGENT_RETRY), [str(zst_log)])
-            self.assertIn(str(zst_log), core.meta_get(self.con, metrics_usage.DECODER_WAITS) or {})
+            self.assertEqual(records.meta_get(self.con, metrics_usage.SUBAGENT_RETRY), [str(zst_log)])
+            self.assertIn(str(zst_log), records.meta_get(self.con, metrics_usage.DECODER_WAITS) or {})
 
 
 if __name__ == "__main__":

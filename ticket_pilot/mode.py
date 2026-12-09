@@ -34,9 +34,16 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import core, migrate
+from . import migrate
+from . import config_runtime
+from .integrations import github
+from . import runtime
+from . import secrets as tp_secrets
+from .storage import connection
+from .storage import db as storage_db
+from .storage import records
 
-DOCKER_DIR = core.ROOT / "docker"
+DOCKER_DIR = runtime.ROOT / "docker"
 OVERRIDE = DOCKER_DIR / "compose.override.yaml"
 ENV_FILE = DOCKER_DIR / ".env"
 DATA_IN = "/opt/tp/data"  # the tp-data volume in the container (Dockerfile)
@@ -90,7 +97,7 @@ def _state() -> dict:
 def current() -> str:
     """'docker', 'macos' or 'linux'. On the host checkout: docker after a finished `tp mode docker`, and while a
     switch back to the host has not finished."""
-    if core.docker():
+    if runtime.docker():
         return "docker"
     j = _state()
     if (j.get("to") == "docker" and j.get("finished")) or (j.get("to") == "host" and not j.get("finished")):
@@ -164,7 +171,7 @@ def check(paths=()) -> list[dict]:
          "Docker Desktop에 들어 있어요" if MAC else "compose 플러그인 설치: https://docs.docker.com/compose/install/linux/")
     free = shutil.disk_usage(Path.home()).free
     try:
-        need = DISK_NEED + 2 * os.path.getsize(core.DB_PATH)  # the backup and the volume's copy
+        need = DISK_NEED + 2 * os.path.getsize(runtime.DB_PATH)  # the backup and the volume's copy
     except OSError:
         need = DISK_NEED
     item("disk", "디스크 여유 공간", free >= need, f"{free / 2**30:.1f}GB 남음, 필요 {need / 2**30:.1f}GB",
@@ -187,8 +194,8 @@ def mounts() -> list[str]:
     """The folders the container sees at the same absolute paths: every repos.path, worktree_root, clone_root.
     Children of another entry are left out (the parent's mount covers them). The agents' folders are not here
     (agent_mounts(): their settings only)."""
-    s = core.settings()
-    ps = [r.get("path") for r in (core.project_map().get("repos") or {}).values()]
+    s = config_runtime.settings()
+    ps = [r.get("path") for r in (config_runtime.project_map().get("repos") or {}).values()]
     ps += [s.get("worktree_root"), s.get("clone_root")]
     out: list[str] = []
     for p in sorted({os.path.abspath(os.path.expanduser(p)) for p in ps if p}):
@@ -362,8 +369,8 @@ def _secret_names() -> list[tuple[str, str]]:
     """Named credentials to carry alongside the DB when moving to Docker."""
     from . import notion
     from .server import GITHUB_OAUTH_KEYCHAIN
-    connections = core.db().execute("SELECT id FROM notion_connections").fetchall()
-    return [(core.GITHUB_KEYCHAIN, "github"), (core.settings()["asana_keychain_service"], "asana"),
+    connections = storage_db.db().execute("SELECT id FROM notion_connections").fetchall()
+    return [(github.GITHUB_KEYCHAIN, "github"), (config_runtime.settings()["asana_keychain_service"], "asana"),
             (GITHUB_OAUTH_KEYCHAIN, "client_id"), (notion.SERVICE, "oauth-app"),
             *((notion.SERVICE, r["id"]) for r in connections)]
 
@@ -374,30 +381,31 @@ def host_secrets() -> dict:
     from . import notion
     for svc, acct in _secret_names():
         # Legacy single-account services may use an older account name. Notion tokens belong to a specific user.
-        v = core.secret_get(svc, acct) if svc == notion.SERVICE else core.secret_get(svc)
+        v = tp_secrets.secret_get(svc, acct) if svc == notion.SERVICE else tp_secrets.secret_get(svc)
         if v:
             out.setdefault(svc, {})[acct] = v
     return out
 
 
 # reads {service: {account: value}} from stdin and stores each in the container's secrets file
-SECRETS_IN = ("import json, sys\nfrom ticket_pilot import core\n"
-              "for s, a in json.load(sys.stdin).items():\n    for k, v in a.items():\n        core.secret_set(s, k, v)\n"
+SECRETS_IN = ("import json, sys\nfrom ticket_pilot import secrets\n"
+              "for s, a in json.load(sys.stdin).items():\n    for k, v in a.items():\n        secrets.secret_set(s, k, v)\n"
               "print('ok')")
-SECRETS_OUT = "import json\nfrom ticket_pilot import core\nprint(json.dumps(core._secrets_read()))"
+SECRETS_OUT = "import json\nfrom ticket_pilot import secrets\nprint(json.dumps(secrets._secrets_read()))"
 BUSY_PY = """
 import sys, time
-from ticket_pilot import core, migrate
+from ticket_pilot import migrate
+from ticket_pilot.storage import connection, db as storage_db
 
 wait_s = float(sys.argv[1]) if len(sys.argv) > 1 else 15.0
 poll_s = float(sys.argv[2]) if len(sys.argv) > 2 else 0.2
 
 def _check_busy():
-    con = core.db()
+    con = storage_db.db()
     try:
         return migrate.busy(con)
     finally:
-        core.close_db(con)
+        connection.close_db(con)
 
 busy = _check_busy()
 if busy == ['백그라운드 유지보수'] and wait_s > 0:
@@ -510,7 +518,7 @@ def _stop_services():
 
 
 def _install():
-    _sh([str(core.ROOT / "launchd" / "install.sh")], quiet=False, cwd=core.ROOT)
+    _sh([str(runtime.ROOT / "launchd" / "install.sh")], quiet=False, cwd=runtime.ROOT)
 
 
 def _services_installed() -> bool:
@@ -519,9 +527,9 @@ def _services_installed() -> bool:
 
 
 def _backup_db() -> str:
-    dst = core.DB_PATH.parent / "backups" / f"tp-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.db"
+    dst = runtime.DB_PATH.parent / "backups" / f"tp-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.db"
     dst.parent.mkdir(parents=True, exist_ok=True)
-    src = sqlite3.connect(f"file:{core.DB_PATH}?mode=ro", uri=True)
+    src = sqlite3.connect(f"file:{runtime.DB_PATH}?mode=ro", uri=True)
     out = sqlite3.connect(dst)
     try:
         src.backup(out)
@@ -602,7 +610,7 @@ def _agent_lines(agent) -> list[str]:
 
 def _plan_docker(j: dict, admins: str | None) -> tuple[list[str], list[str], list[str]]:
     """(lines, problems, warnings) for host -> Docker; fills j with what the steps need."""
-    s = core.settings()
+    s = config_runtime.settings()
     if not j.get("done"):
         j["mounts"] = mounts()
         j["port"] = int(s["dashboard_port"])
@@ -631,14 +639,14 @@ def _plan_docker(j: dict, admins: str | None) -> tuple[list[str], list[str], lis
               + (f" ({HOME_VOLUME} volume)" if j["home_volume"] else ""),
               f"관리자 (TP_ADMINS): {j['admins'] or '(없음)'}",
               f"주소: http://127.0.0.1:{j['port']} (모든 접속에 GitHub 로그인)",
-              f"DB: {core.DB_PATH} → 백업 → tp-data volume, 이후 호스트 DB는 읽기 전용",
+              f"DB: {runtime.DB_PATH} → 백업 → tp-data volume, 이후 호스트 DB는 읽기 전용",
               "토큰: " + (", ".join(sorted(host_secrets())) or "(없음)") + " → volume의 비밀값 파일",
               "서비스: " + ("launchd" if MAC else "systemd") + (" 멈춤" if j["services"] else " (설치돼 있지 않아요)")]
     problems = []
     if not ADMINS_RE.fullmatch(j["admins"]):
         problems.append("관리자 GitHub 아이디가 없어요: --admins <아이디,아이디> (GitHub 연결이 있으면 그 계정이 기본값)")
     if "up" not in j.get("done", []):  # once the DB is in the volume, the host one is not the live one anymore
-        problems += [f"실행 중: {b}" for b in migrate.wait_busy(core.db(), timeout=MAINTENANCE_WAIT_S, poll=MAINTENANCE_POLL_S)]
+        problems += [f"실행 중: {b}" for b in migrate.wait_busy(storage_db.db(), timeout=MAINTENANCE_WAIT_S, poll=MAINTENANCE_POLL_S)]
     if not j.get("legacy") and "files" not in j.get("done", []):
         problems += _overlap_problems(j["mounts"])
     problems += [f"Docker 환경: {c['title']}: {c['detail']} → {c['fix']}"
@@ -651,7 +659,7 @@ def _steps_docker(j: dict) -> list:
     uid, gid = os.getuid(), os.getgid()
 
     def files():
-        s = core.settings()
+        s = config_runtime.settings()
         for k in ("worktree_root", "clone_root"):  # mounted, so they must exist (docker would make them root's)
             os.makedirs(os.path.expanduser(s[k]), exist_ok=True)
         paths = [p for p in j["mounts"] if os.path.exists(p)]
@@ -685,7 +693,7 @@ def _steps_docker(j: dict) -> list:
         _wait(j["port"], 401)
 
     def readonly():
-        os.chmod(core.DB_PATH, 0o444)  # TP-8: from now on only the container writes a tp.db
+        os.chmod(runtime.DB_PATH, 0o444)  # TP-8: from now on only the container writes a tp.db
 
     def own():
         if j["home_volume"]:  # otherwise (legacy) the home is the host's old whole folders: nothing to chown
@@ -694,9 +702,9 @@ def _steps_docker(j: dict) -> list:
     def stop():
         if j["services"]:
             _stop_services()
-        con = core.db()
+        con = storage_db.db()
         again = migrate.wait_busy(con, timeout=MAINTENANCE_WAIT_S, poll=MAINTENANCE_POLL_S)  # the last tick may have started one
-        core.close_db(con)  # nothing below writes the host DB
+        connection.close_db(con)  # nothing below writes the host DB
         if again:
             raise RuntimeError("그 사이에 시작된 작업이 있어요: " + ", ".join(again))
 
@@ -716,11 +724,11 @@ def _undo_docker(j: dict) -> list[str]:
     if any(k in j["done"] for k in ("build", "db", "secrets", "up")):
         steps.append(f"cd {DOCKER_DIR} && docker compose down   # volume은 남아요")
     if "readonly" in j["done"]:
-        steps.append(f"chmod 644 {core.DB_PATH}")
+        steps.append(f"chmod 644 {runtime.DB_PATH}")
     if "files" in j["done"]:
         steps.append(f"rm {OVERRIDE}   # docker compose가 자동으로 읽어요")
     if "stop" in j["done"] and j.get("services"):
-        steps.append(f"{core.ROOT}/launchd/install.sh   # 서비스 다시 켜기")
+        steps.append(f"{runtime.ROOT}/launchd/install.sh   # 서비스 다시 켜기")
     return steps
 
 
@@ -728,10 +736,10 @@ def _plan_host(j: dict) -> tuple[list[str], list[str], list[str]]:
     if not j.get("done"):
         j["port"] = int(_env_get("TP_PORT") or 3032)
         j["services"] = j.get("services", True)
-    lines = [f"DB: tp-data volume → {core.DB_PATH} (지금 호스트 DB는 백업)",
-             "토큰: volume의 비밀값 파일 → " + core.secret_store(),
+    lines = [f"DB: tp-data volume → {runtime.DB_PATH} (지금 호스트 DB는 백업)",
+             "토큰: volume의 비밀값 파일 → " + tp_secrets.secret_store(),
              "compose: docker compose stop, down (volume은 남아요)",
-             "서비스: " + (f"{core.ROOT}/launchd/install.sh ({'launchd' if MAC else 'systemd'})" if j["services"]
+             "서비스: " + (f"{runtime.ROOT}/launchd/install.sh ({'launchd' if MAC else 'systemd'})" if j["services"]
                          else "설치하지 않아요 (Docker로 옮기기 전에도 없었어요)"),
              "주소: http://127.0.0.1:<dashboard_port> (127.0.0.1은 로그인 없이)"]
     problems = [f"Docker 환경: {c['title']}: {c['detail']} → {c['fix']}" for c in check()
@@ -748,10 +756,10 @@ def _steps_host(j: dict) -> list:
     uid, gid = os.getuid(), os.getgid()
 
     def backup():
-        if core.DB_PATH.exists():
-            dst = core.DB_PATH.parent / "backups" / f"tp-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-host.db"
+        if runtime.DB_PATH.exists():
+            dst = runtime.DB_PATH.parent / "backups" / f"tp-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-host.db"
             dst.parent.mkdir(parents=True, exist_ok=True)
-            src = sqlite3.connect(f"file:{core.DB_PATH}?mode=ro", uri=True)
+            src = sqlite3.connect(f"file:{runtime.DB_PATH}?mode=ro", uri=True)
             out = sqlite3.connect(dst)
             try:
                 src.backup(out)
@@ -762,18 +770,18 @@ def _steps_host(j: dict) -> list:
             print(f"  {dst}")
 
     def db_out():
-        out = core.DB_PATH.parent / "backups" / f"docker-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+        out = runtime.DB_PATH.parent / "backups" / f"docker-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
         out.mkdir(parents=True, exist_ok=True)
         _dc("run", "--rm", "--no-deps", "-T", "--user", "0", "-v", _vol(out, "/export"), "tp", "sh", "-c",
             f'set -e; python3 -c "import sqlite3; d = sqlite3.connect(\'/export/tp.db\'); '
             f'sqlite3.connect(\'{DATA_IN}/tp.db\').backup(d); d.close()"; chown {uid}:{gid} /export/tp.db')
-        tmp = core.DB_PATH.with_name("tp.db.from-docker")
+        tmp = runtime.DB_PATH.with_name("tp.db.from-docker")
         shutil.copyfile(out / "tp.db", tmp)
         os.chmod(tmp, 0o644)
         for x in ("-journal", "-wal", "-shm"):
-            Path(f"{core.DB_PATH}{x}").unlink(missing_ok=True)
-        os.replace(tmp, core.DB_PATH)
-        print(f"  {core.DB_PATH} (volume의 사본: {out}/tp.db)")
+            Path(f"{runtime.DB_PATH}{x}").unlink(missing_ok=True)
+        os.replace(tmp, runtime.DB_PATH)
+        print(f"  {runtime.DB_PATH} (volume의 사본: {out}/tp.db)")
 
     def secrets():
         p = _dc("run", "--rm", "--no-deps", "-T", "--user", "0", "tp", "python3", "-P", "-c", SECRETS_OUT)
@@ -781,14 +789,14 @@ def _steps_host(j: dict) -> list:
         n = 0
         for svc, accts in d.items():
             for acct, v in accts.items():
-                core.secret_set(svc, acct, v)
+                tp_secrets.secret_set(svc, acct, v)
                 n += 1
         print(f"  {n}개")
 
     return [("stop", "docker compose stop (돌던 tick이 끝나기를 기다림)", lambda: _dc("stop", quiet=False)),
             ("backup", "호스트 DB 백업", backup),
             ("db", "volume의 DB를 호스트로", db_out),
-            ("secrets", "volume의 토큰을 " + core.secret_store() + "로", secrets),
+            ("secrets", "volume의 토큰을 " + tp_secrets.secret_store() + "로", secrets),
             ("down", "docker compose down (volume은 남아요)", lambda: _dc("down", quiet=False)),
             ("install", "서비스 다시 설치 (launchd/install.sh)",
              lambda: _install() if j["services"] else print("  건너뜀 (설치돼 있지 않았어요)"))]
@@ -797,7 +805,7 @@ def _steps_host(j: dict) -> list:
 def _undo_host(j: dict) -> list[str]:
     steps = []
     if "db" in j["done"] and j.get("backup"):
-        steps.append(f"cp {j['backup']} {core.DB_PATH} && rm -f {core.DB_PATH}-wal {core.DB_PATH}-shm && chmod 444 {core.DB_PATH}   # 호스트 DB를 전과 같이")
+        steps.append(f"cp {j['backup']} {runtime.DB_PATH} && rm -f {runtime.DB_PATH}-wal {runtime.DB_PATH}-shm && chmod 444 {runtime.DB_PATH}   # 호스트 DB를 전과 같이")
     if "install" in j["done"] and j.get("services"):
         steps.append("서비스 멈추기: " + ("launchctl bootout gui/$(id -u)/com.ticket-pilot.tick (dashboard도)" if MAC
                                      else "systemctl --user disable --now ticket-pilot-tick.timer ticket-pilot-dashboard.service"))
@@ -973,7 +981,7 @@ def _switch(to: str, apply: bool, admins: str | None):
     if not resumed and (current() == "docker") == (to == "docker"):
         print(f"이미 {'Docker' if to == 'docker' else '호스트'}에서 돌고 있어요. 바꿀 것이 없어요.")
         return
-    j = prev if resumed else {"to": to, "done": [], "started": core.now(),
+    j = prev if resumed else {"to": to, "done": [], "started": records.now(),
                               # going back: install the services only when they were there before Docker
                               **({"services": prev.get("services", True)} if to == "host" else {})}
     lines, problems, warns = _plan_docker(j, admins) if to == "docker" else _plan_host(j)
@@ -1012,26 +1020,26 @@ def _switch(to: str, apply: bool, admins: str | None):
             _dc("stop", check=False)  # a container that came up would write the volume's copy while the host one is live
         undo = (_undo_docker if to == "docker" else _undo_host)(j) + [f"rm {sp}   # 안 지우면 다음 실행이 끝난 단계를 건너뛰어요"]
         raise SystemExit(f"\n실패: {e}\n끝난 단계: {', '.join(j['done']) or '(없음)'}\n\n"
-                         f"고친 뒤 이어서 하려면 (끝난 단계는 건너뛰어요):\n  {core.ROOT}/bin/tp mode {to} --apply\n\n"
+                         f"고친 뒤 이어서 하려면 (끝난 단계는 건너뛰어요):\n  {runtime.ROOT}/bin/tp mode {to} --apply\n\n"
                          "되돌리려면 (순서대로):\n" + "\n".join(f"  {i}. {s}" for i, s in enumerate(undo, 1))) from None
     finally:
         if lock:
             lock.close()
-    j["finished"] = core.now()
+    j["finished"] = records.now()
     save()
     if to == "docker":
         print(f"\n끝났어요 (Docker). http://127.0.0.1:{j['port']} 에서 GitHub로 로그인하세요 (관리자: {j['admins']}).\n"
               f"  에이전트 로그인: 대시보드 설정 → 에이전트 → 활성 계정   업데이트: git pull && "
               f"(cd docker && docker compose up -d --build)\n"
-              f"  호스트 DB {core.DB_PATH}는 이제 읽기 전용 백업이에요. 돌아가려면: bin/tp mode host --apply")
+              f"  호스트 DB {runtime.DB_PATH}는 이제 읽기 전용 백업이에요. 돌아가려면: bin/tp mode host --apply")
     else:
         print(f"\n끝났어요 (호스트). 대시보드: http://127.0.0.1:{j['port']} (로그인 없이). "
               "Docker volume(tp-data)은 남아 있어요: 필요 없으면 cd docker && docker compose down -v")
 
 
 def main(what: str, apply: bool = False, admins: str | None = None):
-    if core.docker():
-        raise SystemExit(f"{core.DOCKER_OFF}: 호스트의 checkout에서 실행하세요 (bin/tp mode {what})")
+    if runtime.docker():
+        raise SystemExit(f"{runtime.DOCKER_OFF}: 호스트의 checkout에서 실행하세요 (bin/tp mode {what})")
     if what == "agents":
         return agents(apply)
     if what == "check":

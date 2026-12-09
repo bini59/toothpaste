@@ -14,7 +14,7 @@ from datetime import date, time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .core import project_map
+from .config_runtime import project_map
 
 WORKSPACE_FILES = {
     "codex": ".codex/config.toml",

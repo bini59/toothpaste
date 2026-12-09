@@ -7,7 +7,9 @@ import re
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import antigravity, core, gardener, notion, notion_stages, notion_tickets, skills
+from . import antigravity, gardener, notion, notion_stages, notion_tickets, skills
+from .storage import config_io
+from .storage import migrations
 from .config_schema import (
     AGENTS,
     AGENT_EFFORTS,
@@ -369,11 +371,11 @@ def _validate_projects(pm: dict, old: dict | None, con, err: list[str]) -> None:
             continue
         pid, gid = str(pj.get("id") or ""), pj.get("asana_gid")
         p = f"project.{pid or i}"
-        need(re.fullmatch(PROJECT_ID, pid) is not None and pid != core.UNSORTED, p,
-             f"id는 영문 소문자, 숫자, - 로 40자 이내예요 ('{core.UNSORTED}'는 미분류용이라 못 써요)")
+        need(re.fullmatch(PROJECT_ID, pid) is not None and pid != migrations.UNSORTED, p,
+             f"id는 영문 소문자, 숫자, - 로 40자 이내예요 ('{migrations.UNSORTED}'는 미분류용이라 못 써요)")
         need(pid not in seen, p, "같은 id의 프로젝트가 두 번 있어요")
         seen.add(pid)
-        need(pj.get("source") in core.PROJECT_SOURCES, f"{p}.source", f"{', '.join(core.PROJECT_SOURCES)} 중 하나여야 해요")
+        need(pj.get("source") in config_io.PROJECT_SOURCES, f"{p}.source", f"{', '.join(config_io.PROJECT_SOURCES)} 중 하나여야 해요")
         if pj.get("source") == "asana":
             need(re.fullmatch(r"\d+", str(gid or "")) is not None, f"{p}.asana_gid", "Asana 연결 프로젝트는 Asana 프로젝트 gid(숫자)가 필요해요")
             need(str(gid) not in gids, f"{p}.asana_gid", "같은 Asana 프로젝트가 두 프로젝트에 연결돼 있어요")

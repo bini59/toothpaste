@@ -7,7 +7,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from ticket_pilot import cli, core, pipeline, pr_tracking, review
+from ticket_pilot import cli, pipeline, pr_tracking, review
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
 
 
 class PullRequestTrackingTest(unittest.TestCase):
@@ -17,8 +19,8 @@ class PullRequestTrackingTest(unittest.TestCase):
         self.con = sqlite3.connect(":memory:")
         self.addCleanup(self.con.close)
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.con.execute("INSERT INTO repos(name,path,github) VALUES ('app',?,'example/app')", (self.path,))
         self.con.execute("INSERT INTO tickets(gid,key,name,has_tag,assigned) VALUES ('A','APP-1','task',1,1)")
         self.handle = f"999999 {self.path}/agent.log"

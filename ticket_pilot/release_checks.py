@@ -83,7 +83,7 @@ def successful_test(pr, repository, api_get, *, merged_at=None):
 
 
 def require_main_protection():
-    from .core import run
+    from .proc import run
 
     query = """query($owner: String!, $name: String!) {
       repository(owner: $owner, name: $name) {
@@ -127,7 +127,8 @@ def merge_deployment_pr(repository, number, *, base, method, approved_head=None)
     if repository != PUBLIC_REPOSITORY or base != "main":
         return None
     # The host uses toothpaste's GitHub connection. Actions uses its job token directly.
-    from .core import gh_env, run
+    from .integrations.github import gh_env
+    from .proc import run
 
     api_get = partial(gh_api, env=gh_env())
     api = f"repos/{repository}"

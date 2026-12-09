@@ -14,7 +14,10 @@ from .. import runner
 from .. import ticket_history
 from .. import update as UP
 from .. import wake
-from ..core import ROOT, db, meta_get, meta_set, project_map, repo_rules, settings
+from ..config_runtime import project_map, repo_rules, settings
+from ..runtime import ROOT
+from ..storage.db import db
+from ..storage.records import meta_get, meta_set
 
 _sync_lock = threading.Lock()
 

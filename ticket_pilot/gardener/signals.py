@@ -9,8 +9,9 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-from .. import core, review_findings
-from ..core import db
+from .. import review_findings
+from ..storage import config_io
+from ..storage.db import db
 from .common import (
     GARDENER_TAG,
     GardenerNotFound,
@@ -189,7 +190,7 @@ def queue(
     if con is None:
         con = db()
     try:
-        doc = core.effective_config(core.read_config(con))
+        doc = config_io.effective_config(config_io.read_config(con))
         repos_map = (doc.get("project_map") or {}).get("repos") or {}
         if repo is not None and repo not in repos_map:
             raise GardenerNotFound(f"설정에 없는 레포예요: {repo}")

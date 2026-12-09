@@ -8,7 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from . import notion, notion_membership
-from .core import ROOT, effective_config, event, meta_get, meta_set, read_config
+from .runtime import ROOT
+from .storage.config_io import effective_config, read_config
+from .storage.records import event, meta_get, meta_set
 from .notion_membership import MILESTONE_KIND_FIELDS
 
 FETCH_MAX_WORKERS = 4
