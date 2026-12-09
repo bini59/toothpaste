@@ -48,6 +48,7 @@ function TicketReply({ project, gid, recordId, pending, onError, onChanged }: {
   );
 }
 
+/** @testonly */
 export function TicketDetail({ history, settingsHref, onChanged }: {
   history: TicketHistory; settingsHref: string; onChanged: () => Promise<void>;
 }) {

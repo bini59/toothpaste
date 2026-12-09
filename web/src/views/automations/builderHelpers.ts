@@ -103,6 +103,7 @@ const DRAFT_FENCE_RE = /^[ \t]*(`{3,}|~{3,})[ \t]*routine-draft[ \t]*\r?\n([\s\S
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
 
+/** @testonly */
 export function defaultScheduleForm(): ScheduleFormState {
   return {
     kind: "daily",
@@ -115,6 +116,7 @@ export function defaultScheduleForm(): ScheduleFormState {
   };
 }
 
+/** @testonly */
 export function scheduleFromSpec(
   kind: RoutineScheduleKind,
   spec: RoutineScheduleSpec | Record<string, unknown> | null | undefined,
@@ -165,10 +167,11 @@ function parseTimeValue(value: string): { hour: number; minute: number } | null 
   return { hour, minute };
 }
 
-export type SerializeScheduleResult =
+type SerializeScheduleResult =
   | { ok: true; schedule_kind: RoutineScheduleKind; schedule_spec: RoutineScheduleSpec; timezone: string }
   | { ok: false; error: string };
 
+/** @testonly */
 export function serializeSchedule(state: ScheduleFormState): SerializeScheduleResult {
   const tz = state.timezone.trim();
   if (!tz) {
@@ -242,10 +245,11 @@ function parseCronDowField(token: string): number[] | null {
   return days.size ? [...days].sort((a, b) => a - b) : null;
 }
 
+/** @testonly */
 export function describeCronKorean(expr: string): string | null {
   const fields = expr.trim().replace(/\s+/g, " ").split(" ");
   if (fields.length !== 5) return null;
-  const [minF, hourF, domF, monF, dowF] = fields;
+  const [minF = "", hourF = "", domF = "", monF = "", dowF = ""] = fields;
 
   if (domF === "*" && monF === "*" && dowF === "*") {
     const minStep = /^\*\/(\d+)$/.exec(minF);
@@ -387,6 +391,7 @@ export function draftToFormState(
   };
 }
 
+/** @testonly */
 export function serializeAgentOverride(
   state: Pick<RoutineDraftFormState, "agentTool" | "agentModel" | "agentEffort" | "agentUltracode">,
 ): { ok: true; agent: AgentConf | null } | { ok: false; error: string } {
@@ -651,8 +656,9 @@ export function parseBuilderMessageText(text: string): {
   });
 
   for (let i = draftBlocks.length - 1; i >= 0; i -= 1) {
-    if (draftBlocks[i].valid) {
-      draftBlocks[i].applied = true;
+    const block = draftBlocks[i];
+    if (block?.valid) {
+      block.applied = true;
       break;
     }
   }

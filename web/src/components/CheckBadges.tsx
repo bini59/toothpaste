@@ -39,7 +39,7 @@ export function CheckBadges({ checks }: { checks: PrChecks | undefined }) {
       {checks.rows.map((c) => {
         const [label, status] = LOOK[c.status] ?? [c.status, "draft"];
         const badge = (
-          <Badge status={status}>
+          <Badge key={c.id} status={status}>
             검사 {c.name} {label}
           </Badge>
         );

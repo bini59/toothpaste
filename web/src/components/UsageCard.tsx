@@ -133,7 +133,7 @@ export function UsageCard({ usage: { claude, codex, agy }, collapsed }: { usage:
     [`${label} ${ms.map((m) => `${m.label} ${at(m.resetAt) ?? "?"} 리셋`).join(" · ")}`,
      u?.fetched_at ? `마지막 확인 ${hhmm(u.checked_at)}` : "아직 확인 전",
      why(u)].filter(Boolean).join(" · ");
-  const agyError = agy?.error ? REASON[agy.error] ?? REASON.unavailable : "";
+  const agyError = agy?.error ? (REASON[agy.error] ?? REASON.unavailable ?? "") : "";
   const agyTip = agyEntries.length
     ? [
         `Antigravity ${agyEntries.map((e) => [

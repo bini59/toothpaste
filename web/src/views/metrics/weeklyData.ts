@@ -2,7 +2,7 @@ import { stackedShares, stackedTotal } from "./chartHelpers.ts";
 
 type Metric = { value: number | null; n: number };
 export type CiStats = { mean: number | null; p50: number | null; p75: number | null; p99: number | null; n: number };
-export type CiWorkflow = CiStats & { repo: string; workflow: string; kinds: ("ci" | "cd")[]; queue?: CiStats };
+type CiWorkflow = CiStats & { repo: string; workflow: string; kinds: ("ci" | "cd")[]; queue?: CiStats };
 // GitHub Actions times in minutes. status is "ok", or why the values are empty
 // ("pending" before the first collection, "not_connected" without GitHub, "no_repos" without a repo with a GitHub
 // slug, "api" when every repo failed); failed = repos whose last GitHub call failed while others worked.
@@ -39,7 +39,7 @@ export type Series = {
 // spread: active-time chart whose 4 series correspond to `stats` (평균, p50, p75, p99) so the UI can switch between them.
 // scoped: multi-series chart whose series labels are scopes (실행당/티켓당 등) that belong under the chart title in tables.
 export type Chart = { title: string; series: Series[]; stacked?: boolean; stackedArea?: boolean; spread?: string; scoped?: boolean };
-export const production: Series[] = [
+export const production: [Series, Series, Series, Series, Series, Series] = [
   { key: "intervention_free", label: "무개입 프로덕션 도달률", unit: "percent", sample: "티켓", better: "up" },
   { key: "tokens_per_ticket", label: "프로덕션 티켓당 토큰 (캐시 제외)", short: "티켓당 토큰 (캐시 제외)", unit: "tokens", sample: "티켓", better: "down" },
   { key: "work_minutes_ticket_mean", label: "티켓당 실질 작업 시간", unit: "minutes", sample: "티켓", spread: "work_minutes_ticket", better: "down" },
@@ -190,7 +190,7 @@ export function chartsFor(view: View): Chart[] {
   return charts.flatMap((chart) => chart.series.map((s) => {
     const series = seriesFor(s, view);
     // A total-only metric shows one line, whose legend name the chart hides, so its title carries the scope.
-    const name = s.totalOnly ? series[0].label : s.label;
+    const name = s.totalOnly ? (series[0]?.label ?? s.label) : s.label;
     return { title: chart.series.length > 1 ? `${chart.title} · ${name}` : s.totalOnly ? `${chart.title} (전체만)` : chart.title, series };
   }));
 }
@@ -201,8 +201,9 @@ export function overviewChartsFor(view: View): Chart[][] {
   const all = chartsFor(view);
   return production.map((base) => {
     const matched = all.filter((chart) => chart.title === base.label || chart.title.startsWith(`${base.label} · `));
-    if (view !== "compare" && base.spread && matched.length === 1) {
-      return matched[0].series.map((s) => ({ title: `${base.label} · ${s.label}`, series: [s], spread: base.spread }));
+    const firstChart = matched[0];
+    if (view !== "compare" && base.spread && matched.length === 1 && firstChart) {
+      return firstChart.series.map((s) => ({ title: `${base.label} · ${s.label}`, series: [s], spread: base.spread }));
     }
     return matched;
   });
@@ -235,11 +236,12 @@ export function waitOverviewPoints(chart: Chart, buckets: Period[]) {
     };
     if (chart.stackedArea) {
       const totalVal = stackedTotal(values);
+      const firstSeries = chart.series[0];
       return {
         ...base,
         total: { label: "합계", value: display(totalVal, "seconds") },
         notes: stackedShares(values).map((share) => (share === null ? "" : display(share, "percent"))),
-        footnote: sample(bucket, chart.series[0]),
+        footnote: firstSeries ? sample(bucket, firstSeries) : undefined,
       };
     }
     return {
@@ -254,6 +256,7 @@ export function selectSpreadStat(chart: Chart, statIndex: number): Chart {
   if (!chart.spread || chart.series.length <= 1) return chart;
   const index = Math.max(0, Math.min(statIndex, chart.series.length - 1));
   const chosen = chart.series[index];
+  if (!chosen) return chart;
   return { title: `${chart.title} · ${chosen.label}`, series: [chosen], spread: chart.spread };
 }
 
@@ -372,15 +375,18 @@ export function sample(period: Period, series: Series) {
 export function tokenSplit(period: Period, tool?: AgentTool) {
   const suffix = tool ? `_${tool}` : "";
   const work = period.values[`work_tokens${suffix}`], review = period.values[`review_tokens${suffix}`];
-  const total = (work?.value ?? 0) + (review?.value ?? 0);
+  const workVal = work?.value ?? 0;
+  const reviewVal = review?.value ?? 0;
+  const total = workVal + reviewVal;
   if (!total) return "";
   const tickets = cohort(period, tool);
-  const partial = work.n < tickets ? ` · 티켓 ${work.n}/${tickets}개 기준` : "";
-  return `실행 ${display(work.value! / total, "percent")} · 검증 ${display(review.value! / total, "percent")}${partial}`;
+  const workN = work?.n ?? 0;
+  const partial = workN < tickets ? ` · 티켓 ${workN}/${tickets}개 기준` : "";
+  return `실행 ${display(workVal / total, "percent")} · 검증 ${display(reviewVal / total, "percent")}${partial}`;
 }
 
 export const dateRange = (start: string, end: string) => `${start.slice(0, 10)} ~ ${end.slice(0, 10)} UTC`;
-export const isPartial = (period: Period) => period.observed_until !== null && period.observed_until < period.end;
+const isPartial = (period: Period) => period.observed_until !== null && period.observed_until < period.end;
 
 export function bucketLabel(bucket: Period): string {
   return `${bucket.start.slice(0, 10)} UTC${isPartial(bucket) ? " · 관측 중" : ""}`;
@@ -399,7 +405,7 @@ export const dayRanges = [7, 14, 30] as const;
 export type DayRange = (typeof dayRanges)[number];
 
 /** True when a bucket has at least one recorded sample or execution (ignoring zero-sample event metrics like errors). */
-export function hasBucketData(bucket: Period): boolean {
+function hasBucketData(bucket: Period): boolean {
   return bucket.execution_count > 0 || Object.values(bucket.values).some((m) => m.n > 0);
 }
 
@@ -408,14 +414,14 @@ export function defaultPeriodRange(buckets: Period[]): DayRange {
   const first = buckets.findIndex(hasBucketData);
   if (first === -1) return dayRanges[0];
   const span = buckets.length - first;
-  return dayRanges.find((range) => span <= range) ?? dayRanges[dayRanges.length - 1];
+  return dayRanges.find((range) => span <= range) ?? 30;
 }
 
 export function sliceBuckets(buckets: Period[], range: number): Period[] {
   return buckets.slice(-range);
 }
 
-export type DeltaTone = "success" | "danger" | "draft";
+type DeltaTone = "success" | "danger" | "draft";
 export type PeriodDelta = { text: string; tone: DeltaTone; title: string; ariaLabel: string };
 
 /** Period-over-period change between the last two completed days (skipping an in-progress current day). */
@@ -424,6 +430,7 @@ export function periodDelta(buckets: Period[], series: Series): PeriodDelta | nu
   if (completed.length < 2) return null;
   const prev = completed[completed.length - 2];
   const curr = completed[completed.length - 1];
+  if (!prev || !curr) return null;
   const prevVal = prev.values[series.key]?.value ?? null;
   const currVal = curr.values[series.key]?.value ?? null;
   if (prevVal === null || currVal === null) return null;

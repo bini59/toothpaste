@@ -68,7 +68,7 @@ export const liveReleaseOf = (s: State, gid: string) =>
     (r) => LIVE_RELEASE.includes(r.status) && (r.ticket_gid === gid || (r.prs_json || "").includes(`"ticket_gid": "${gid}"`)),
   );
 
-export const today = () => new Date().toISOString().slice(0, 10);
+const today = () => new Date().toISOString().slice(0, 10);
 
 /** monitoring roles: one Orca automation each (matched by name); events by meaning, not by which automation emitted them.
  * `stage` events are noisy and belong to nobody, so they only show in the full log. */
@@ -157,7 +157,7 @@ export const MILESTONE_COLS: { title: string; stages: string[] }[] = [
 export const isMs = (gid: string) => gid.startsWith("ms:");
 export const milestoneRepo = (gid: string) => gid.slice(gid.lastIndexOf(":") + 1);
 /** subtask stages that no longer hold a milestone back (milestone.FINISHED) */
-export const MS_FINISHED = ["milestone", "done", "closed", "skipped", "staged", "merged", "deploying"];
+const MS_FINISHED = ["milestone", "done", "closed", "skipped", "staged", "merged", "deploying"];
 /** tagged subtasks still in progress (milestone.unfinished): 마일스톤 작업 완료 waits for them */
 export const busySubtasks = (m: Milestone, I: Index) =>
   m.subtasks.filter((t) => {

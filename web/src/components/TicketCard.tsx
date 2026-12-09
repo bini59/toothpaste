@@ -72,6 +72,7 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
   // the AI review of the current head, same as the host check (release.approval_target); tp check failures
   // (source 'check') show as the check badges
   const verdict = pr?.head_ai_verdict;
+  const verdictInfo = verdict ? VERDICT[verdict] : undefined;
   const rule = pr ? s.meta.rules?.[pr.repo] : undefined;
   // a milestone subtask merges into its milestone branch (automatically once the AI approves; milestone.py)
   const msBase = pr?.base?.startsWith("milestone/") ? pr.base : null;
@@ -167,16 +168,16 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
           </a>
           <Badge status={pr.state === "MERGED" ? "success" : pr.state === "OPEN" ? "info" : "draft"}>{pr.state.toLowerCase()}</Badge>
           {!!pr.is_draft && <Badge>draft</Badge>}
-          {verdict && <Badge status={VERDICT[verdict][1]}>{VERDICT[verdict][0]}</Badge>}
+          {verdictInfo && <Badge status={verdictInfo[1]}>{verdictInfo[0]}</Badge>}
           {conflict && <Badge status="danger">{pr.base ?? "base"} 충돌</Badge>}
           <CheckBadges checks={pr.checks} />
         </div>
       )}
       {overridden && <p className="mt-1.5 text-xs font-medium text-warning-700">검사 무시: {t.check_override}</p>}
       {reviewOverridden && <p className="mt-1.5 text-xs font-medium text-warning-700">AI 판정 무시: {t.review_override}</p>}
-      {canOverrideReview && (
+      {canOverrideReview && verdictInfo && (
         <OverrideForm
-          gate={`AI 판정: ${VERDICT[verdict][0]}`}
+          gate={`AI 판정: ${verdictInfo[0]}`}
           label="사유 적고 승인…"
           confirmLabel="예외 승인"
           placeholder="AI 판정과 달리 승인하는 사유…"

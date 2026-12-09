@@ -118,7 +118,7 @@ export function TicketTimeline({ history, settingsHref }: { history: TicketHisto
   const target = current ?? history.timeline.findLast((entry) => entry.kind === "block" || entry.kind === "configuration")?.id;
   const anchor = useRef<HTMLLIElement>(null);
   useEffect(() => {
-    anchor.current?.scrollIntoView({ block: "center" });
+    if (target) anchor.current?.scrollIntoView({ block: "center" });
   }, [target]);
 
   return (

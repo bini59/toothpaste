@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button, Card } from "../ui";
 import { getJson, postJson } from "../api";
@@ -33,9 +33,9 @@ export function Update({ onDone }: { onDone: () => void }) {
   const dockerUpdate = info?.docker_update;
   const dockerRunning = !!job || ["queued", "pulling", "switching"].includes(dockerUpdate?.state ?? "");
 
-  const setInfo = (next: UpdateInfo | ((prev: UpdateInfo | undefined) => UpdateInfo | undefined)) => {
+  const setInfo = useCallback((next: UpdateInfo | ((prev: UpdateInfo | undefined) => UpdateInfo | undefined)) => {
     queryClient.setQueryData<UpdateInfo>(queryKeys.update(), next);
-  };
+  }, [queryClient]);
 
   useEffect(() => {
     if (since == null || result) return;
@@ -55,7 +55,7 @@ export function Update({ onDone }: { onDone: () => void }) {
       if (Date.now() - t0 > GIVE_UP_MS) setResult("fail");
     }, POLL_MS);
     return () => clearInterval(id);
-  }, [since, result, onDone, queryClient]);
+  }, [since, result, onDone, queryClient, setInfo]);
 
   useEffect(() => {
     if (!dockerRunning) return;
@@ -77,7 +77,7 @@ export function Update({ onDone }: { onDone: () => void }) {
       setActionErr("Docker 업데이트 상태를 확인하지 못했어요. 잠시 뒤 페이지를 새로고침해 주세요.");
     }, 45 * 60 * 1000);
     return () => { clearInterval(id); clearTimeout(timeout); };
-  }, [dockerRunning, job, onDone, queryClient]);
+  }, [dockerRunning, job, onDone, queryClient, setInfo]);
 
   const start = () => {
     setActionErr(""); setLines([]); setResult(""); setStarting(true);

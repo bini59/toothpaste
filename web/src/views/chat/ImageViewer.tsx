@@ -118,6 +118,8 @@ export function ImageViewer({
 
   // Reset per-image view state on open or image switch, and handle cached images synchronously.
   useLayoutEffect(() => {
+    void open;
+    void activeKey;
     setMode("fit");
     setScale(1);
     setOffset({ x: 0, y: 0 });

@@ -97,7 +97,7 @@ export function nextEnabledIndex<T extends string | number>(
   const start = currentIndex >= 0 && currentIndex < len ? currentIndex : delta > 0 ? -1 : 0;
   for (let step = 1; step <= len; step++) {
     const idx = ((start + delta * step) % len + len) % len;
-    if (!options[idx].disabled) return idx;
+    if (!options[idx]?.disabled) return idx;
   }
   return -1;
 }
@@ -169,7 +169,7 @@ export function CommandSelect<T extends string | number>(props: CommandSelectPro
 
   const resolvedActiveIndex = useMemo(() => {
     if (!filtered.length) return -1;
-    if (activeIndex >= 0 && activeIndex < filtered.length && !filtered[activeIndex].disabled) {
+    if (activeIndex >= 0 && activeIndex < filtered.length && !filtered[activeIndex]?.disabled) {
       return activeIndex;
     }
     return initialActiveIndex(filtered, value);

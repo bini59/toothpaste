@@ -24,6 +24,7 @@ FORBIDDEN_TRACKED_FILES = {
     "config/project_map.json",
     "docker/.env",
     "docker/compose.override.yaml",
+    "web/tsconfig.tsbuildinfo",
 }
 
 ASANA_WRITE_ALLOWLIST = {
@@ -1040,6 +1041,7 @@ class RepoInvariantsTest(unittest.TestCase):
             "config/project_map.json",
             "docker/.env",
             "docker/compose.override.yaml",
+            "web/tsconfig.tsbuildinfo",
         ]
         self.assertEqual(len(check_forbidden_tracked_paths(bad)), len(bad))
         good = [

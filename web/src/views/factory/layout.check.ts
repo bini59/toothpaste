@@ -3,7 +3,7 @@ import { IDLE_NAME, OPEN_NAME, canvas, feet, layout, type Item, type Repo, type 
 
 const ok = (c: unknown, m: string) => { if (!c) throw new Error("factory layout check failed: " + m); };
 const E = 1e-6;
-const overlap = (a: number[], b: number[]) => a[0] < b[2] - E && b[0] < a[2] - E && a[1] < b[3] - E && b[1] < a[3] - E;
+const overlap = (a: [number, number, number, number], b: [number, number, number, number]) => a[0] < b[2] - E && b[0] < a[2] - E && a[1] < b[3] - E && b[1] < a[3] - E;
 
 const repo = (i: number): Repo => ({ name: "r" + i, tool: i % 2 ? "codex" : "claude", agent: "claude·opus", gates: ["lint", "test"],
   train: i % 3 === 0, modes: ["direct"], merge: "merge", maxRework: 3 });
@@ -27,10 +27,14 @@ for (let nb = 1; nb <= 8; nb++)
       const f = feet(L);
       for (const [n, r] of f) ok(r[0] >= 0 && r[1] >= 0 && r[2] <= L.W && r[3] <= L.H && r[0] < r[2] && r[1] < r[3], `${tag}: ${n} on the floor`);
       for (let i = 0; i < f.length; i++)
-        for (let j = i + 1; j < f.length; j++) ok(!overlap(f[i][1], f[j][1]), `${tag}: ${f[i][0]} overlaps ${f[j][0]}`);
+        for (let j = i + 1; j < f.length; j++) {
+          const fi = f[i];
+          const fj = f[j];
+          if (fi && fj) ok(!overlap(fi[1], fj[1]), `${tag}: ${fi[0]} overlaps ${fj[0]}`);
+        }
       // the whole room (floor corners up to the wall top) lands inside the canvas
       const C = canvas(L);
-      for (const [gx, gy] of [[0, 0], [L.W, 0], [0, L.H], [L.W, L.H]])
+      for (const [gx, gy] of [[0, 0], [L.W, 0], [0, L.H], [L.W, L.H]] as const)
         for (const z of [-8, 0, 58]) {
           const [x, y] = C.at(gx, gy, z);
           ok(x >= 0 && y >= 0 && x <= C.w && y <= C.h, `${tag}: corner ${gx},${gy},${z} inside the canvas`);

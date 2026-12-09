@@ -21,11 +21,14 @@ export function SystemWaitSummary({
   onMarkerSelect: (id: number) => void; view: View; onOpenWeekly: (chartTitle: string) => void; className?: string;
 }) {
   const list = useMemo(() => seriesFor(waitTotalSeries, view), [view]);
-  const singleDelta = list.length === 1 ? periodDelta(buckets, list[0]) : null;
+  const firstListSeries = list[0];
+  const singleDelta = list.length === 1 && firstListSeries ? periodDelta(buckets, firstListSeries) : null;
   const chart = useMemo(() => waitOverviewChartFor(view), [view]);
   const points = useMemo(() => waitOverviewPoints(chart, visibleBuckets), [chart, visibleBuckets]);
-  const start = visibleBuckets.length ? Date.parse(visibleBuckets[0].start) : 0;
-  const end = visibleBuckets.length ? Date.parse(visibleBuckets[visibleBuckets.length - 1].end) : 0;
+  const firstVisible = visibleBuckets[0];
+  const lastVisible = visibleBuckets[visibleBuckets.length - 1];
+  const start = firstVisible ? Date.parse(firstVisible.start) : 0;
+  const end = lastVisible ? Date.parse(lastVisible.end) : 0;
   const markerLines = useMemo(() => markers.map((m) => ({
     id: m.id, at: Date.parse(m.at), label: m.label, date: day(m.at), details: markerLabel(m),
   })).filter((m) => m.at >= start && m.at < end), [markers, start, end]);
@@ -33,6 +36,7 @@ export function SystemWaitSummary({
     label: s.label, format: (value: number | null) => display(value, s.unit),
   })), [chart]);
   const axis = useMemo(() => (value: number) => display(value, "seconds", true), []);
+  const firstWaitMetric = waitMetrics[0];
 
   return (
     <Card className={cn("min-w-0 shrink-0 flex-col gap-3 p-3 sm:p-4", className)}>
@@ -44,9 +48,11 @@ export function SystemWaitSummary({
             </h2>
             {singleDelta && <WaitDeltaBadge delta={singleDelta} />}
           </div>
-          <Button size="sm" variant="secondary" className="shrink-0" onClick={() => onOpenWeekly(waitMetrics[0].label)}>
-            추이
-          </Button>
+          {firstWaitMetric && (
+            <Button size="sm" variant="secondary" className="shrink-0" onClick={() => onOpenWeekly(firstWaitMetric.label)}>
+              추이
+            </Button>
+          )}
         </div>
         <div className="mt-1 flex flex-wrap gap-x-6 gap-y-2">
           {list.map((s) => {
