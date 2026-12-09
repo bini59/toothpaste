@@ -36,6 +36,7 @@ export function RoutineAgentSection({
   const { models: agentModels, loading: modelsLoading, error: modelsError } = useAgentModels(open);
 
   useEffect(() => {
+    void agentTool;
     setCustomModelTyping(false);
   }, [agentTool]);
 
@@ -44,7 +45,7 @@ export function RoutineAgentSection({
   const selectedModelMeta = listedModels.find((m) => m.id === agentModel);
   const effortOptions = selectedModelMeta?.efforts?.length
     ? selectedModelMeta.efforts
-    : (AGENT_EFFORTS_BY_TOOL[toolKey] ?? AGENT_EFFORTS_BY_TOOL.codex);
+    : (AGENT_EFFORTS_BY_TOOL[toolKey] ?? AGENT_EFFORTS_BY_TOOL.codex ?? []);
   const showCustomModelInput = Boolean(
     agentTool !== "agy" && (customModelTyping || (!modelsLoading && Boolean(agentModel) && !selectedModelMeta)),
   );

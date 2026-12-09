@@ -68,7 +68,7 @@ export const FINDING_CATEGORY_LABELS: Record<string, string> = {
   other: "기타",
 };
 
-export const DEFAULT_REPO_GARDEN_CONF: RepoGardenConf = {
+const DEFAULT_REPO_GARDEN_CONF: RepoGardenConf = {
   enabled: false,
   mode: "propose",
   interval: "weekly",
@@ -79,6 +79,7 @@ export const DEFAULT_REPO_GARDEN_CONF: RepoGardenConf = {
   prose_audit: false,
 };
 
+/** @testonly */
 export function normalizeRepoGarden(g: Partial<RepoGardenConf> | null | undefined): RepoGardenConf {
   return {
     enabled: g?.enabled ?? DEFAULT_REPO_GARDEN_CONF.enabled,

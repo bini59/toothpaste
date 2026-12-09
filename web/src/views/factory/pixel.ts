@@ -63,8 +63,11 @@ export class Layer {
         let pos = false;
         let neg = false;
         for (let i = 0; i < p.length; i++) {
-          const [ax, ay] = p[i];
-          const [bx, by] = p[(i + 1) % p.length];
+          const a = p[i];
+          const b = p[(i + 1) % p.length];
+          if (!a || !b) continue;
+          const [ax, ay] = a;
+          const [bx, by] = b;
           const c = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
           if (c > 1e-9) pos = true;
           if (c < -1e-9) neg = true;
@@ -75,10 +78,15 @@ export class Layer {
   }
   /** pixel-art sprite: rows of palette chars, '.' is clear; bottom-center lands on (ax, ay) */
   sprite(rows: string[], pal: Record<string, string>, ax: number, ay: number, flip = false) {
-    const w = rows[0].length;
+    const w = rows[0]?.length ?? 0;
+    if (!w) return;
     const x0 = Math.round(ax - w / 2);
     const y0 = Math.round(ay - rows.length);
-    rows.forEach((r, y) => [...r].forEach((ch, x) => ch !== "." && pal[ch] && this.set(x0 + (flip ? w - 1 - x : x), y0 + y, pal[ch])));
+    rows.forEach((r, y) => {
+      [...r].forEach((ch, x) => {
+        if (ch !== "." && pal[ch]) this.set(x0 + (flip ? w - 1 - x : x), y0 + y, pal[ch]);
+      });
+    });
   }
   /** 1 px outer outline, then copy into the frame */
   commit(outline: string | null = "grey-900") {

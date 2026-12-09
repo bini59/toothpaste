@@ -1,7 +1,6 @@
 import type {
   AgentAccounts, AgentModelsState, AutomationsResponse, ConfigChange, ConfigState, DevCheck, DevConflict, DevServer,
-  GardenerFindingsResponse, GardenerOverviewResponse, GardenerProposal, GardenerProposalStatus,
-  GardenerRecurrenceMetrics, GardenerRun,
+  GardenerFindingsResponse, GardenerOverviewResponse, GardenerProposal, GardenerProposalStatus, GardenerRun,
   GardenerRunLogResponse, GardenerRunStatus, GardenerRunsResponse, HistoryRow, RepoInfo, ReviewFinding,
   ReviewFindingStatus, Routine, RoutineBuilderChat, RoutineBuilderMessagesResponse, RoutineCreatePayload,
   RoutineDetailResponse, RoutineDraft, RoutineRun, RoutineRunDetailResponse, RoutineRunStatus, RoutineRunsResponse,
@@ -227,17 +226,6 @@ export function fetchGardenerFindings(
   if (params?.limit !== undefined) q.set("limit", String(params.limit));
   const qs = q.toString();
   return getJson<GardenerFindingsResponse>(`/api/gardener/findings${qs ? `?${qs}` : ""}`, signal);
-}
-
-export function fetchGardenerRecurrence(
-  params?: { repo?: string; window_days?: number },
-  signal?: AbortSignal,
-): Promise<GardenerRecurrenceMetrics> {
-  const q = new URLSearchParams();
-  if (params?.repo) q.set("repo", params.repo);
-  if (params?.window_days !== undefined) q.set("window_days", String(params.window_days));
-  const qs = q.toString();
-  return getJson<GardenerRecurrenceMetrics>(`/api/gardener/recurrence${qs ? `?${qs}` : ""}`, signal);
 }
 
 export function triggerGardenerRun(repo: string, force = false): Promise<{ ok: true; run: GardenerRun }> {

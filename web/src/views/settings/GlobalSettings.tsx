@@ -33,8 +33,11 @@ const DAYS = ["월", "화", "수", "목", "금", "토", "일"];
 function ThemeSection({ value, onPick }: { value: string; onPick: (id: string) => void }) {
   const [l, setL] = useState<ThemeList | null>(null);
   const [error, setError] = useState("");
+  const initialTheme = useRef(value);
   const reload = () => loadThemes().then((x) => { setL(x); setError(""); applyTheme(value); }, (e) => setError(String(e)));
-  useEffect(() => void reload(), []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    void loadThemes().then((x) => { setL(x); setError(""); applyTheme(initialTheme.current); }, (e) => setError(String(e)));
+  }, []);
   const broken = l?.themes.filter((t) => t.warnings.length) ?? [];
   return (
     <Section title="테마" desc={<>대시보드의 색과 글꼴이에요. 고르면 바로 미리 보이고, 저장해야 유지돼요 · <Key k="theme" /></>}>
@@ -178,7 +181,7 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
       setImp({ ...imp!, changes: undefined, errors: e instanceof ConfigError ? e.errors : [String(e)] });
     }
   };
-  const cur = sectionOf(GLOBAL_SECTIONS, OLD_SECTIONS[section] ?? section), shown = cur || GLOBAL_SECTIONS[0][0];
+  const cur = sectionOf(GLOBAL_SECTIONS, OLD_SECTIONS[section] ?? section), shown = cur || (GLOBAL_SECTIONS[0]?.[0] ?? "agents");
   const { accounts, error: accErr, reload: loadAccounts } = useAgentAccounts(shown === "agents");
   const { models: agentModels, neonReason: agyNeonReason, loading: modelsLoading, error: modelsErr } = useAgentModels(shown === "agents");
   const role = (r: Role, title: string, desc: React.ReactNode, children: React.ReactNode) => (
@@ -232,7 +235,7 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
           </div>
         )}
         {shown === "skills" && <Skills />}
-        {shown === "mcp" && <AgentMcp repos={repos.filter((r) => !!c.config.repo[r].path).sort()} />}
+        {shown === "mcp" && <AgentMcp repos={repos.filter((r) => !!c.config.repo[r]?.path).sort()} />}
         {shown === "git" && (
           <div className="flex flex-col gap-4">
             <GitHubConnect />

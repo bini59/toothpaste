@@ -90,7 +90,8 @@ export function Composer({ ref, disabled, busy, onSend, placeholder }: ComposerP
       file,
       url: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
     };
-    revokePreview(current[index]);
+    const prev = current[index];
+    if (prev) revokePreview(prev);
     const next = current.map((item, i) => (i === index ? replacement : item));
     setError("");
     updateFiles(next);

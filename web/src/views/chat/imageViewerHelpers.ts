@@ -16,9 +16,9 @@ export interface ViewerPoint {
 
 export type ViewerZoomMode = "fit" | "manual";
 
-export const VIEWER_MIN_SCALE = 0.1;
+const VIEWER_MIN_SCALE = 0.1;
 export const VIEWER_MAX_SCALE = 8;
-export const VIEWER_ZOOM_STEP = 1.25;
+const VIEWER_ZOOM_STEP = 1.25;
 
 /** Compute initial fit scale inside the stage without upscaling small images past 1:1. */
 export function computeFitScale(stage: ViewerSize, natural: ViewerSize, padding = 24): number {
@@ -100,7 +100,7 @@ export function viewerImagesFromAttachments(
   const indexByAttachment = new Map<number, number>();
   for (let i = 0; i < attachments.length; i++) {
     const item = attachments[i];
-    if (!item.image) continue;
+    if (!item?.image) continue;
     indexByAttachment.set(i, images.length);
     images.push({ url: item.url, name: item.name, size: item.size });
   }
@@ -115,7 +115,7 @@ export function viewerImagesFromDrafts(
   const draftIndices: number[] = [];
   for (let i = 0; i < drafts.length; i++) {
     const draft = drafts[i];
-    if (!draft.url) continue;
+    if (!draft?.url) continue;
     indexByDraft.set(i, images.length);
     draftIndices.push(i);
     images.push({ url: draft.url, name: draft.file.name, size: draft.file.size });

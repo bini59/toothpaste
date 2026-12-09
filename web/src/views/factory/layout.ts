@@ -25,7 +25,7 @@ export interface Item { gid: string; key: string; repo: string; at: Spot; lights
 export type Reason = "queued" | "waiting_dep" | "needs_repo" | "unmapped";
 export interface Crate { reason: Reason; n: number; gids: string[] }
 export type CrewKey = "dispatch" | "review" | "diff" | "release" | "cleanup";
-export type CrewStatus = "run" | "skip" | "fail" | "off";
+type CrewStatus = "run" | "skip" | "fail" | "off";
 export interface Crew { key: CrewKey; name: string; status: CrewStatus; note: string; last?: string | number }
 /** what a click on the scene opens (TP-128): tickets (a worker, cartons, a crate pile, a shelf), a gate, a robot, a truck */
 export type Target =
@@ -49,7 +49,7 @@ export interface Scene {
 /** floor footprint [x0, y0, x1, y1] in grid units */
 export type Rect = [number, number, number, number];
 
-export const W = 12.8;
+const W = 12.8;
 const TOP = 0.8; // first row starts this far from the back wall
 const CRATE_STEP = 1.5;
 const BENCH_STEP = 1.4;
@@ -60,7 +60,7 @@ const BELT_X = 5.1; // where the repo lines leave the collector belt
 export const OPEN_NAME = [0.4, 0.65] as const;
 export const IDLE_NAME = [0.3, 0.1] as const;
 
-export interface Lane {
+interface Lane {
   repo: Repo;
   c: number;
   open: boolean;
@@ -89,7 +89,8 @@ export function layout(s: Scene) {
   const lanes: Lane[] = repos.map((repo, i) => {
     const open = busy(repo);
     // the first idle belt's name climbs up-left toward the open line's name: room for it (checked in layout.check.ts)
-    if (!open && i > 0 && busy(repos[i - 1])) y += 0.8;
+    const prev = repos[i - 1];
+    if (!open && prev && busy(prev)) y += 0.8;
     const c = y + (open ? 1.3 : SHUT / 2);
     y += open ? OPEN : SHUT;
     if (!open) return { repo, c, open, belt: [BELT_X, c - 0.12, 10.2, c + 0.12] };
@@ -118,18 +119,18 @@ export type Layout = ReturnType<typeof layout>;
 /** every floor footprint, for the overlap check (things on a belt or shelf ride on it and are not listed) */
 export function feet(L: Layout): [string, Rect][] {
   const out: [string, Rect][] = [["collector", L.collector]];
-  L.crates.forEach((c, i) => out.push(["crates" + i, c.r]));
-  L.benches.forEach((b, i) => out.push(["bench" + i, b.r], ["worker" + i, b.worker]));
+  L.crates.forEach((c, i) => { out.push(["crates" + i, c.r]); });
+  L.benches.forEach((b, i) => { out.push(["bench" + i, b.r], ["worker" + i, b.worker]); });
   for (const l of L.lanes)
     for (const k of ["belt", "rework", "pallet", "shelf", "dock"] as const) if (l[k]) out.push([l.repo.name + "." + k, l[k]!]);
-  for (const l of L.lanes) l.posts?.forEach((p, i) => out.push([l.repo.name + ".post" + i, p]));
-  L.crew.forEach((c) => out.push(["crew." + c.crew.key, c.r]));
+  for (const l of L.lanes) l.posts?.forEach((p, i) => { out.push([l.repo.name + ".post" + i, p]); });
+  L.crew.forEach((c) => { out.push(["crew." + c.crew.key, c.r]); });
   return out;
 }
 
 // ---- iso projection at native scale: a tile is 32 x 16 art px
-export const TW = 32;
-export const TH = 16;
+const TW = 32;
+const TH = 16;
 export const WALL = 58; // wall height, art px
 const PAD = 12;
 export type Pt = [number, number];

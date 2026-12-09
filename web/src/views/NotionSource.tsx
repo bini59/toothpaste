@@ -55,6 +55,7 @@ function useNotionList<T,>(path: string, args: object | null, refresh: number) {
   const body = JSON.stringify(args);
   const [result, setResult] = useState<{ body: string; data?: T; error?: string }>();
   useEffect(() => {
+    void refresh;
     if (body === "null") return;
     let current = true;
     request<T>(path, JSON.parse(body)).then((data) => {
@@ -235,7 +236,7 @@ export function NotionSource({ projectId, value, repos, workTag, onChange }: {
   };
   const members = [{ id: "me", name: "연결한 나" }, { id: "all", name: "전체" }, ...(users?.data ?? [])];
   const statusOptions = props.find((p) => p.id === value.status_property)?.options ?? [];
-  const stagePicker = (stage: string, label = STAGES[stage][0]) => (
+  const stagePicker = (stage: string, label = STAGES[stage]?.[0] ?? stage) => (
     <Picker key={stage} label={label} choices={statusOptions} value={value.stage_statuses?.[stage] || ""}
       placeholder="반영 안 함" disabled={!schema?.data} onChange={(id) => {
         const stages = { ...value.stage_statuses };
@@ -329,11 +330,11 @@ export function NotionSource({ projectId, value, repos, workTag, onChange }: {
                 const parentColumns = columns.filter((p) => p.id !== value.project_property);
                 const inheritedMilestone = parentColumns.some((p) => p.id === value.milestone_property) ? value.milestone_property : undefined;
                 const parentProperty = same
-                  ? (value.parent_property || inheritedMilestone || (parentColumns.length === 1 ? parentColumns[0].id : undefined))
+                  ? (value.parent_property || inheritedMilestone || (parentColumns.length === 1 ? parentColumns[0]?.id : undefined))
                   : value.parent_property;
                 onChange({ ...value, milestone_data_source_id: id || undefined,
                   parent_property: parentProperty,
-                  milestone_property: !same && columns.length === 1 ? columns[0].id : undefined,
+                  milestone_property: !same && columns.length === 1 ? columns[0]?.id : undefined,
                   milestone_kind_property: undefined, milestone_kind_option: undefined });
               }} />
             {value.milestone_data_source_id && (value.milestone_data_source_id === value.data_source_id ? (

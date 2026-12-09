@@ -152,6 +152,9 @@ export function RoutineBuilderChatPanel({
   const lastMessageText = messages.at(-1)?.text ?? null;
 
   useEffect(() => {
+    void messages.length;
+    void lastMessageText;
+    void sendingText;
     messagesEndRef.current?.scrollIntoView({ block: "end" });
   }, [messages.length, lastMessageText, sendingText]);
 

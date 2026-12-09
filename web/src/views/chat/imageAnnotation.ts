@@ -21,7 +21,7 @@ export interface ArrowAnnotation {
   to: ViewerPoint;
 }
 
-export interface TextAnnotation {
+interface TextAnnotation {
   kind: "text";
   colorId: AnnotationColorId;
   size: AnnotationSize;
@@ -124,7 +124,7 @@ export interface ArrowGeometry {
   rightWing: ViewerPoint;
 }
 
-export function isDarkColorScheme(root?: HTMLElement | null): boolean {
+function isDarkColorScheme(root?: HTMLElement | null): boolean {
   return root?.style.colorScheme === "dark";
 }
 
@@ -242,7 +242,8 @@ export function annotatedFileName(originalName: string): string {
 
 function drawPen(ctx: CanvasRenderingContext2D, item: PenAnnotation, metrics: AnnotationMetrics, color: string) {
   const pts = item.points;
-  if (!pts.length) return;
+  const first = pts[0];
+  if (!first) return;
   ctx.fillStyle = color;
   ctx.strokeStyle = color;
   ctx.lineWidth = metrics.strokeWidth;
@@ -250,24 +251,28 @@ function drawPen(ctx: CanvasRenderingContext2D, item: PenAnnotation, metrics: An
   ctx.lineJoin = "round";
   if (pts.length === 1) {
     ctx.beginPath();
-    ctx.arc(pts[0].x, pts[0].y, metrics.strokeWidth / 2, 0, Math.PI * 2);
+    ctx.arc(first.x, first.y, metrics.strokeWidth / 2, 0, Math.PI * 2);
     ctx.fill();
     return;
   }
   ctx.beginPath();
-  ctx.moveTo(pts[0].x, pts[0].y);
+  ctx.moveTo(first.x, first.y);
   if (pts.length === 2) {
-    ctx.lineTo(pts[1].x, pts[1].y);
+    const second = pts[1];
+    if (second) ctx.lineTo(second.x, second.y);
     ctx.stroke();
     return;
   }
   for (let i = 1; i < pts.length - 1; i++) {
-    const midX = (pts[i].x + pts[i + 1].x) / 2;
-    const midY = (pts[i].y + pts[i + 1].y) / 2;
-    ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
+    const curr = pts[i];
+    const next = pts[i + 1];
+    if (!curr || !next) continue;
+    const midX = (curr.x + next.x) / 2;
+    const midY = (curr.y + next.y) / 2;
+    ctx.quadraticCurveTo(curr.x, curr.y, midX, midY);
   }
   const last = pts[pts.length - 1];
-  ctx.lineTo(last.x, last.y);
+  if (last) ctx.lineTo(last.x, last.y);
   ctx.stroke();
 }
 

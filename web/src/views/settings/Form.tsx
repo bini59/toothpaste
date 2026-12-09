@@ -24,7 +24,7 @@ export function Block({ children }: { children: React.ReactNode }) {
 export function Key({ k }: { k: string }) {
   return <code className="font-mono">{k}</code>;
 }
-export const boxCls = "h-4 w-4 accent-primary";
+const boxCls = "h-4 w-4 accent-primary";
 export function Check({ label, checked, onChange, disabled }: { label: React.ReactNode; checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
   return (
     <label className={cn("inline-flex items-center gap-2 text-sm text-text-main", disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer")}>

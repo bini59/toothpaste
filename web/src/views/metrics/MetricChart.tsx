@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FocusEvent, type KeyboardEvent, type ReactNode } from "react";
-import type uPlot from "uplot";
+import type uPlot from "../../../vendor/uplot/uPlot.esm.js";
 import { useThemeVersion } from "../../theme/theme";
 import { Card, cn } from "../../ui";
 import {
@@ -19,7 +19,7 @@ type MarkerPin = { marker: MarkerLine; x: number; top: number; bottom: number };
 type HoverState = { idx: number; anchorX: number; containerWidth: number; pinned?: boolean };
 
 const colors = ["primary", "secondary", "success-700", "warning-700", "info-600"];
-const paletteColor = (i: number) => colors[i % colors.length];
+const paletteColor = (i: number) => colors[i % colors.length] ?? "primary";
 const integerIncrements = Array.from({ length: 12 }, (_, power) => [1, 2, 5].map((n) => n * 10 ** power)).flat();
 const tooltipMaxWidth = 224;
 const markerTooltipMaxWidth = 240;
@@ -27,7 +27,7 @@ let chartAssets: Promise<typeof uPlot> | undefined;
 
 function loadPlot() {
   // All cards wait for the same stylesheet load, including cards opened after a failed request.
-  chartAssets ??= Promise.all([import("uplot"), import("uplot/dist/uPlot.min.css")])
+  chartAssets ??= Promise.all([import("../../../vendor/uplot/uPlot.esm.js"), import("../../../vendor/uplot/uPlot.min.css")])
     .then(([{ default: Plot }]) => Plot);
   return chartAssets;
 }
@@ -58,6 +58,7 @@ export function MetricChart({
   const latestPoint = points.at(-1);
 
   useEffect(() => {
+    void theme;
     setHoverState(null);
     setHoveredMarker(null);
     const el = container.current;
@@ -77,20 +78,22 @@ export function MetricChart({
     const isStacked = !!(stacked || stackedArea);
     const data: uPlot.AlignedData = [
       points.map((p) => p.at),
-      ...order.map((i) => points.map((p) => isStacked ? stackedValues(p.values, i) : p.values[i])),
+      ...order.map((i) => points.map((p) => (isStacked ? stackedValues(p.values, i) : (p.values[i] ?? null)))),
     ];
-    const plainLineSegments = isPlainLine ? order.map((_, idx) => lineSegments(data[idx + 1])) : [];
+    const plainLineSegments = isPlainLine ? order.map((_, idx) => lineSegments(data[idx + 1] ?? [])) : [];
     const solidLinePaths: uPlot.Series.PathBuilder = (u, seriesIdx, idx0, idx1) => {
       const yData = u.data[seriesIdx];
+      if (!yData) return null;
       const { solidRuns } = lineSegments(yData, idx0, idx1);
       if (!solidRuns.length) return null;
       const xData = u.data[0];
       const stroke = new Path2D();
       for (const [runStart, runEnd] of solidRuns) {
         for (let i = runStart; i <= runEnd; i++) {
+          const xVal = xData[i];
           const yVal = yData[i];
-          if (yVal === null || yVal === undefined) continue;
-          const x = Math.round(u.valToPos(xData[i], "x", true));
+          if (xVal === undefined || yVal === null || yVal === undefined) continue;
+          const x = Math.round(u.valToPos(xVal, "x", true));
           const y = Math.round(u.valToPos(yVal, "y", true));
           if (i === runStart) stroke.moveTo(x, y);
           else stroke.lineTo(x, y);
@@ -154,7 +157,7 @@ export function MetricChart({
           points: {
             show: isLine,
             size: 7,
-            fill: (_u, seriesIdx) => color(paletteColor(order[seriesIdx - 1])),
+            fill: (_u, seriesIdx) => color(paletteColor(order[seriesIdx - 1] ?? 0)),
             stroke: () => color("surface"),
             width: 2,
           },
@@ -195,7 +198,7 @@ export function MetricChart({
           })),
         } : {}),
         series: [{}, ...order.map((i): uPlot.Series => ({
-          label: series[i].label,
+          label: series[i]?.label ?? "",
           stroke: color(paletteColor(i)),
           width: isSingleLine ? 2.25 : stackedArea ? 1.5 : 2,
           spanGaps: false,
@@ -221,18 +224,21 @@ export function MetricChart({
               // Draw continuous single-line area fill and dashed gap spans before series paths/points.
               if (isSingleLine && u.series[1]?.show) {
                 const validIdxs = plainLineSegments[0]?.points ?? [];
-                if (validIdxs.length >= 2) {
-                  const firstIdx = validIdxs[0];
-                  const lastIdx = validIdxs[validIdxs.length - 1];
-                  const firstX = Math.round(u.valToPos(points[firstIdx].at, "x", true));
-                  const lastX = Math.round(u.valToPos(points[lastIdx].at, "x", true));
+                const firstIdx = validIdxs[0];
+                const lastIdx = validIdxs[validIdxs.length - 1];
+                const firstPt = firstIdx !== undefined ? points[firstIdx] : undefined;
+                const lastPt = lastIdx !== undefined ? points[lastIdx] : undefined;
+                if (validIdxs.length >= 2 && firstPt && lastPt) {
+                  const firstX = Math.round(u.valToPos(firstPt.at, "x", true));
+                  const lastX = Math.round(u.valToPos(lastPt.at, "x", true));
                   const baseY = Math.max(bbox.top, Math.min(bbox.top + bbox.height, Math.round(u.valToPos(0, "y", true))));
                   const fillPath = new Path2D();
                   let started = false;
                   for (const idx of validIdxs) {
-                    const yVal = data[1][idx];
-                    if (typeof yVal !== "number") continue;
-                    const x = Math.round(u.valToPos(points[idx].at, "x", true));
+                    const yVal = data[1]?.[idx];
+                    const pt = points[idx];
+                    if (typeof yVal !== "number" || !pt) continue;
+                    const x = Math.round(u.valToPos(pt.at, "x", true));
                     const y = Math.round(u.valToPos(yVal, "y", true));
                     if (!started) {
                       fillPath.moveTo(x, y);
@@ -246,7 +252,7 @@ export function MetricChart({
                     fillPath.lineTo(firstX, baseY);
                     fillPath.closePath();
 
-                    const baseColor = color(paletteColor(order[0]));
+                    const baseColor = color(paletteColor(order[0] ?? 0));
                     const grad = ctx.createLinearGradient(0, bbox.top, 0, bbox.top + bbox.height);
                     grad.addColorStop(0, withAlpha(baseColor, 0.16));
                     grad.addColorStop(1, withAlpha(baseColor, 0));
@@ -282,21 +288,23 @@ export function MetricChart({
                 ctx.clip();
                 if (offset > 0) ctx.translate(offset, offset);
 
-                ctx.strokeStyle = withAlpha(color(paletteColor(order[sIdx])), 0.7);
+                ctx.strokeStyle = withAlpha(color(paletteColor(order[sIdx] ?? 0)), 0.7);
                 ctx.lineWidth = dashWidth;
                 ctx.lineCap = "butt";
                 ctx.setLineDash([4 * dpr, 4 * dpr]);
                 ctx.beginPath();
                 for (const [from, to] of spans) {
-                  const yFrom = ySeries[from];
-                  const yTo = ySeries[to];
-                  if (typeof yFrom !== "number" || typeof yTo !== "number") continue;
+                  const yFrom = ySeries?.[from];
+                  const yTo = ySeries?.[to];
+                  const fromPt = points[from];
+                  const toPt = points[to];
+                  if (typeof yFrom !== "number" || typeof yTo !== "number" || !fromPt || !toPt) continue;
                   ctx.moveTo(
-                    Math.round(u.valToPos(points[from].at, "x", true)),
+                    Math.round(u.valToPos(fromPt.at, "x", true)),
                     Math.round(u.valToPos(yFrom, "y", true)),
                   );
                   ctx.lineTo(
-                    Math.round(u.valToPos(points[to].at, "x", true)),
+                    Math.round(u.valToPos(toPt.at, "x", true)),
                     Math.round(u.valToPos(yTo, "y", true)),
                   );
                 }
@@ -313,11 +321,12 @@ export function MetricChart({
           setCursor: [(u) => {
             if (!pointerInside.current) return;
             const idx = u.cursor.idx;
-            if (idx == null || idx < 0 || idx >= points.length) {
+            const pt = idx != null && idx >= 0 ? points[idx] : undefined;
+            if (idx == null || !pt) {
               setHoverState((prev) => (prev?.pinned ? prev : null));
               return;
             }
-            const anchorX = u.over.offsetLeft + u.valToPos(points[idx].at, "x");
+            const anchorX = u.over.offsetLeft + u.valToPos(pt.at, "x");
             const containerWidth = el.clientWidth || u.width;
             setHoverState({ idx, anchorX, containerWidth });
           }],
@@ -373,8 +382,9 @@ export function MetricChart({
                 return;
               }
               const idx = u.cursor.idx;
-              if (idx != null && idx >= 0 && idx < points.length) {
-                const anchorX = u.over.offsetLeft + u.valToPos(points[idx].at, "x");
+              const pt = idx != null && idx >= 0 ? points[idx] : undefined;
+              if (idx != null && pt) {
+                const anchorX = u.over.offsetLeft + u.valToPos(pt.at, "x");
                 const containerWidth = el.clientWidth || u.width;
                 setHoverState((prev) => (
                   prev?.pinned && prev.idx === idx ? null : { idx, anchorX, containerWidth, pinned: true }
@@ -395,6 +405,7 @@ export function MetricChart({
     void loadPlot().then((Plot) => {
       if (disposed) return;
       resize = new ResizeObserver(([entry]) => {
+        if (!entry) return;
         try {
           resizePlot(Plot, entry);
         } catch {
@@ -416,8 +427,9 @@ export function MetricChart({
   function selectIndexByKeyboard(idx: number) {
     const plot = plotRef.current;
     const el = container.current;
-    if (!plot || !el || idx < 0 || idx >= points.length) return;
-    const posX = plot.valToPos(points[idx].at, "x");
+    const pt = idx >= 0 ? points[idx] : undefined;
+    if (!plot || !el || !pt) return;
+    const posX = plot.valToPos(pt.at, "x");
     plot.setCursor({ left: posX, top: 0 });
     setHoverState({
       idx,
@@ -593,7 +605,7 @@ export function MetricChart({
                       {series.length > 1 && <span className="truncate">{s.label}</span>}
                     </span>
                     <span className="flex shrink-0 items-baseline gap-1.5 tabular-nums">
-                      <strong className="text-text-main">{s.format(activePoint.values[i])}</strong>
+                      <strong className="text-text-main">{s.format(activePoint.values[i] ?? null)}</strong>
                       {stackedArea && activePoint.notes?.[i] && (
                         <span className="text-text-muted">{activePoint.notes[i]}</span>
                       )}
@@ -622,7 +634,7 @@ export function MetricChart({
         <p aria-live="polite" className="sr-only">
           {activePoint.label}: {activePoint.total ? `${activePoint.total.label} ${activePoint.total.value} · ` : ""}
           {series.map((s, i) => (
-            `${s.label} ${s.format(activePoint.values[i])}${activePoint.notes?.[i] ? ` (${activePoint.notes[i]})` : ""}`
+            `${s.label} ${s.format(activePoint.values[i] ?? null)}${activePoint.notes?.[i] ? ` (${activePoint.notes[i]})` : ""}`
           )).join(", ")}
           {activePoint.footnote ? ` · ${activePoint.footnote}` : ""}
         </p>
@@ -639,7 +651,7 @@ export function MetricChart({
                 <span aria-hidden="true" className="inline-block size-2 shrink-0 rounded-full"
                   style={{ backgroundColor: `var(--color-${paletteColor(i)})` }} />
                 {series.length > 1 && <span>{s.label}</span>}
-                <strong className="tabular-nums text-text-main">{s.format(latestPoint.values[i])}</strong>
+                <strong className="tabular-nums text-text-main">{s.format(latestPoint.values[i] ?? null)}</strong>
                 {latestPoint.notes?.[i] && <span>· {latestPoint.notes[i]}</span>}
               </li>
             ))}

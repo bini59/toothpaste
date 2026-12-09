@@ -117,13 +117,15 @@ export function CiCd({ report, buckets, view }: { report: Report; buckets: Perio
           </tbody>
         </table>
       </Card>
-      <Select aria-label="CI / CD 추이" size="sm" className="w-full shrink-0 sm:max-w-80" value={row.id}
+      <Select aria-label="CI / CD 추이" size="sm" className="w-full shrink-0 sm:max-w-80" value={row?.id ?? ""}
         onChange={(e) => setChosen(e.target.value)}>
         {rows.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
       </Select>
-      <div className="flex min-h-[260px] min-w-0 flex-1 flex-col">
-        <CiChart key={row.id} row={row} buckets={buckets} />
-      </div>
+      {row && (
+        <div className="flex min-h-[260px] min-w-0 flex-1 flex-col">
+          <CiChart key={row.id} row={row} buckets={buckets} />
+        </div>
+      )}
     </>
   );
 }
@@ -134,19 +136,19 @@ function show(value: number | null, unit: CiUnit) {
 
 function CiChart({ row, buckets }: { row: Row; buckets: Period[] }) {
   const [statIndex, setStatIndex] = useState(0);
-  const stat = stats[statIndex];
+  const stat = stats[statIndex] ?? stats[0];
   const points = useMemo(() => buckets.map((bucket) => {
     const value = row.pick(bucket.ci);
     return {
       at: (Date.parse(bucket.start) + Date.parse(bucket.observed_until ?? bucket.end)) / 2,
       tick: day(bucket.start),
       label: bucketLabel(bucket),
-      values: [value?.[stat.key] ?? null],
+      values: [stat ? (value?.[stat.key] ?? null) : null],
       notes: [`${row.sample} ${integer.format(value?.n ?? 0)}개`],
       footnote: stats.map((s) => `${s.label} ${show(value?.[s.key] ?? null, row.unit)}`).join(" · "),
     };
   }), [buckets, row, stat]);
-  const series = useMemo(() => [{ label: stat.label, format: (v: number | null) => show(v, row.unit) }], [row, stat]);
+  const series = useMemo(() => (stat ? [{ label: stat.label, format: (v: number | null) => show(v, row.unit) }] : []), [row, stat]);
   const headerAction = (
     <div className="flex shrink-0 flex-wrap gap-1" role="group" aria-label={`${row.label} 통계`}>
       {stats.map((s, i) => (
@@ -155,9 +157,11 @@ function CiChart({ row, buckets }: { row: Row; buckets: Period[] }) {
       ))}
     </div>
   );
-  if (!buckets.length) return null;
+  const firstBucket = buckets[0];
+  const lastBucket = buckets[buckets.length - 1];
+  if (!firstBucket || !lastBucket || !stat) return null;
   return <MetricChart title={`${row.label} · ${stat.label}`} headerAction={headerAction}
-    start={Date.parse(buckets[0].start)} end={Date.parse(buckets[buckets.length - 1].end)}
+    start={Date.parse(firstBucket.start)} end={Date.parse(lastBucket.end)}
     points={points} series={series} axis={(v) => display(v, row.unit, true)}
     periodLabel="일별 값" />;
 }

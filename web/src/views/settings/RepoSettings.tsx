@@ -60,6 +60,7 @@ const GARDEN_SCOPES: { value: GardenScope; label: string }[] = [
   { value: "checks", label: "검사 이력 (checks)" },
   { value: "reverts", label: "리버트 커밋 (reverts)" },
 ];
+/** @testonly */
 export const gardenOf = (g: Partial<RepoGardenConf> | null | undefined): RepoGardenConf => ({
   enabled: g?.enabled ?? DEFAULT_GARDEN.enabled,
   mode: g?.mode ?? DEFAULT_GARDEN.mode,
@@ -155,7 +156,7 @@ function TrialPanel({ name, c, info, infoLoading, dirty, onReload }: { name: str
   const [err, setErr] = useState("");
   const [log, setLog] = useState<{ title: string; body: string } | null>(null);
   const saved = c.config.repo[name];
-  const enabled = (saved.checks || []).filter((x) => !x.off).length;
+  const enabled = (saved?.checks || []).filter((x) => !x.off).length;
   const ref = infoLoading && !info ? "확인하는 중…" : info?.base_ref || "origin/<base>";
   const start = async () => {
     setErr("");
@@ -171,7 +172,7 @@ function TrialPanel({ name, c, info, infoLoading, dirty, onReload }: { name: str
     const j = await r.json().catch(() => ({}));
     setLog({ title, body: j.log || "(로그 없음)" });
   };
-  const why = saved.ci ? "CI를 쓰는 레포는 GitHub 검사를 읽어요" : !enabled ? "켜진 검사 명령이 없어요" : dirty ? "저장한 명령으로 돌아요. 먼저 저장하세요" : "";
+  const why = saved?.ci ? "CI를 쓰는 레포는 GitHub 검사를 읽어요" : !enabled ? "켜진 검사 명령이 없어요" : dirty ? "저장한 명령으로 돌아요. 먼저 저장하세요" : "";
   return (
     <div className="rounded-lg border border-border bg-grey-50 p-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -241,8 +242,11 @@ function Checks({ name, d, set, c, info, infoLoading, onReload }: { name: string
       if (v === "" || v === false) delete ck[k];
       else ck[k] = v;
     });
-  const move = (i: number, by: number) => set((x) => void x.checks.splice(i + by, 0, x.checks.splice(i, 1)[0]));
-  const dirty = !same(d.checks, c.config.repo[name].checks) || d.ci !== c.config.repo[name].ci;
+  const move = (i: number, by: number) => set((x) => {
+    const [item] = x.checks.splice(i, 1);
+    if (item) x.checks.splice(i + by, 0, item);
+  });
+  const dirty = !same(d.checks, c.config.repo[name]?.checks) || d.ci !== c.config.repo[name]?.ci;
   return (
     <Section title="검사" desc="PR head마다 tp check가 돌리는 명령이에요. 실패하면 에이전트에게 돌아가요.">
       <CheckRow label="GitHub 검사 결과 읽기" desc={<>로컬 명령 대신 gh pr checks 결과를 읽어요 · <Key k="ci" /></>} checked={d.ci} onChange={(v) => set((x) => void (x.ci = v))} />
@@ -522,13 +526,17 @@ export const REPO_SECTIONS: SectionDef[] = [
   ["deploy", "배포", ["deploy"]],
 ];
 
+const EMPTY_REPO: RepoConf = {
+  path: null, github: null, orca_repo_id: null, description: null, checks: [], ci: false, review: {}, deploy: null, links: [],
+};
+
 /** Provides the selected repo's draft and one section to the project settings layout. */
 export function RepoSettings({ name, c, s, shown, isDefault, instructionFile, onReload, children }: {
   name: string; c: ConfigState; s: State; shown: string; isDefault: boolean; onReload: () => void;
   instructionFile: InstructionFileEditor;
   children: (values: Pick<SectionGroup, "draft" | "original">, content: React.ReactNode) => React.ReactNode;
 }) {
-  const saved = c.config.repo[name];
+  const saved = c.config.repo[name] ?? EMPTY_REPO;
   const orig = useMemo(() => toRepoDraft(saved), [saved]);
   const { draft: d, edit: set, reset } = useConfigDraft(orig);
   const { info, loading: infoLoading, reload: reloadRepoInfo } = useRepoInfo(name, shown === "basics" || shown === "checks" || shown === "review");

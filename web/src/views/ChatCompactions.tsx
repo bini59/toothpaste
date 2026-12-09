@@ -27,6 +27,7 @@ export function ChatCompactions() {
   const [result, setResult] = useState<{ rows: Compaction[]; at: number } | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
+    void reload;
     let active = true;
     const at = Date.now();
     getJson<{ rows: Compaction[] }>(`/api/chat/compactions?days=${days}`).then(

@@ -9,6 +9,7 @@ __pycache__/
 # web (React/Vite)
 web/node_modules/
 web/dist/
+web/tsconfig.tsbuildinfo
 
 # Docker mode settings (docker/.env.example is the template)
 docker/.env
