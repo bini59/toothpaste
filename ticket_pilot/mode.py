@@ -797,7 +797,7 @@ def _steps_host(j: dict) -> list:
 def _undo_host(j: dict) -> list[str]:
     steps = []
     if "db" in j["done"] and j.get("backup"):
-        steps.append(f"cp {j['backup']} {core.DB_PATH} && chmod 444 {core.DB_PATH}   # 호스트 DB를 전과 같이")
+        steps.append(f"cp {j['backup']} {core.DB_PATH} && rm -f {core.DB_PATH}-wal {core.DB_PATH}-shm && chmod 444 {core.DB_PATH}   # 호스트 DB를 전과 같이")
     if "install" in j["done"] and j.get("services"):
         steps.append("서비스 멈추기: " + ("launchctl bootout gui/$(id -u)/com.ticket-pilot.tick (dashboard도)" if MAC
                                      else "systemctl --user disable --now ticket-pilot-tick.timer ticket-pilot-dashboard.service"))
