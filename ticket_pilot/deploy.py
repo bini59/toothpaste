@@ -486,6 +486,8 @@ def _merge(con, rel, rr, st, log) -> str:
         _save(con, rel["id"], status="deploying", step="프로덕션 배포 확인 중", merge_sha=sha, merged_at=now(), reason=reason,
               state_json={**st, "phase": "deploying"})
         restage(con)
+        if con is not None:
+            con.commit()
         return verify_deploy(con, _row(con, rel["id"]), log)
     rel = _save(con, rel["id"], step=f"{into} → {rr['prod']['branch']} 준비", reason=reason,
                 state_json={**st, "phase": "promote", "via_sha": sha, "via_pr": url, "backsync": None})

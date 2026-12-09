@@ -1,6 +1,7 @@
 """Project chat, attachments, SSE streaming and inbox HTTP handlers."""
 import json
 import mimetypes
+import sqlite3
 import time
 from urllib.parse import quote
 
@@ -133,8 +134,11 @@ def get_stream(req):
 
             now = time.monotonic()
             if not req.local and now - last_auth_check >= stream.HEARTBEAT_INTERVAL:
-                if L.session_login(req._cookie(), L.org()) is None:
-                    break
+                try:
+                    if L.session_login(req._cookie(), L.org()) is None:
+                        break
+                except sqlite3.Error:
+                    pass
                 last_auth_check = now
 
             if handle is None or not R.running(handle) or now - last_db_check >= STREAM_DB_INTERVAL:

@@ -35,7 +35,7 @@ class StorageTest(unittest.TestCase):
     def test_new_db_and_connection_ownership(self):
         main = self.open_db()
         self.assertIs(core.db(), main)
-        self.assertEqual(main.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+        self.assertEqual(main.execute("PRAGMA journal_mode").fetchone()[0], "wal")
         self.assertEqual(main.execute("PRAGMA busy_timeout").fetchone()[0], 30000)
         self.assertIsInstance(main.execute("SELECT 1").fetchone(), sqlite3.Row)
         self.assertFalse(main.in_transaction)
@@ -148,3 +148,35 @@ class StorageTest(unittest.TestCase):
         con = self.open_db()
         self.assertEqual(con.execute("SELECT done_at FROM tickets WHERE gid='old'").fetchone()[0], "2026-10-01")
         self.assertTrue(core.meta_get(con, "config_imported"))
+
+    def test_wal_allows_concurrent_reads_and_single_file_backups(self):
+        main = self.open_db()
+        core.meta_set(main, "before", {"ok": True})
+        main.commit()
+
+        # Simulate a large uncommitted write transaction spilling past cache_size: readers still proceed in WAL.
+        main.execute("PRAGMA cache_size=10")
+        main.execute("BEGIN IMMEDIATE")
+        main.executemany(
+            "INSERT INTO events(ts,kind,message) VALUES (?,?,?)",
+            [(core.now(), "test", "x" * 2000) for _ in range(200)],
+        )
+        with closing(sqlite3.connect(self.path, timeout=0.2)) as reader:
+            reader.execute("PRAGMA query_only=ON")
+            self.assertEqual(json.loads(reader.execute("SELECT v FROM meta WHERE k='before'").fetchone()[0]), {"ok": True})
+            self.assertEqual(reader.execute("SELECT count(*) FROM events WHERE kind='test'").fetchone()[0], 0)
+        main.commit()
+
+        # Live WAL (main connection still open with uncheckpointed -wal): VACUUM INTO and backup() produce single-file copies.
+        vac_path = self.path.parent / "vacuum-backup.db"
+        main.execute("VACUUM INTO ?", (str(vac_path),))
+        with closing(sqlite3.connect(vac_path)) as vac:
+            self.assertEqual(vac.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+            self.assertEqual(vac.execute("SELECT count(*) FROM events WHERE kind='test'").fetchone()[0], 200)
+
+        bak_path = self.path.parent / "online-backup.db"
+        with closing(sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)) as src, \
+                closing(sqlite3.connect(bak_path)) as dst:
+            src.backup(dst)
+        with closing(sqlite3.connect(bak_path)) as bak:
+            self.assertEqual(bak.execute("SELECT count(*) FROM events WHERE kind='test'").fetchone()[0], 200)

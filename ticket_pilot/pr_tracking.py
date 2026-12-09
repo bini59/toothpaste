@@ -87,6 +87,12 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
     wt_repos = [(name, path) for name, path in repo_paths(con) if name in active_repos]
     by_path = {w["path"]: w for w in R.worktrees(wt_repos)} if wt_repos else {}
     orca_wts = None
+    if any(legacy(r) and (os.path.realpath(r["worktree_path"]) if r["worktree_path"] else None) in by_path for r in runs):
+        try:
+            lst = orca_json(["worktree", "list"])
+            orca_wts = {os.path.realpath(x.get("path") or ""): x for x in (lst.get("worktrees", lst) if isinstance(lst, dict) else lst)}
+        except Exception:  # noqa: BLE001
+            orca_wts = {}
     live_runs = []
     for r in runs:
         path = os.path.realpath(r["worktree_path"]) if r["worktree_path"] else None
@@ -98,13 +104,7 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
         branch = w["branch"] or r["branch"]
         con.execute("UPDATE runs SET branch=?, updated_at=? WHERE id=?", (branch, now(), r["id"]))
         if legacy(r):
-            if orca_wts is None:
-                try:
-                    lst = orca_json(["worktree", "list"])
-                    orca_wts = {os.path.realpath(x.get("path") or ""): x for x in (lst.get("worktrees", lst) if isinstance(lst, dict) else lst)}
-                except Exception:  # noqa: BLE001
-                    orca_wts = {}
-            ow = orca_wts.get(path)
+            ow = (orca_wts or {}).get(path)
             if ow:
                 status, comment = ow.get("workspaceStatus"), ow.get("comment")
                 if (status, comment) != (r["ws_status"], r["ws_comment"]):
@@ -118,6 +118,7 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
                 con.execute("UPDATE runs SET ws_status=?, ws_comment=? WHERE id=?",
                             (status, comment, r["id"]))
         live_runs.append((r, branch))
+    con.commit()
 
     # Phase 1: parallel GitHub PR queries (no SQLite access in worker threads)
     pr_tasks = [(r["id"], r["github"], branch) for r, branch in live_runs if r["github"] and branch]
@@ -139,6 +140,7 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
     for r, branch in live_runs:
         if r["github"] and branch:
             found_prs += refresh_prs(con, r, branch, prefetched=fetched_prs.get(r["id"]))
+    con.commit()
 
     # Phase 3: deduplicate git ls-remote/fetch per repo checkout and run across repos in parallel
     audit_groups: dict[str, dict] = {}
@@ -184,6 +186,7 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
             if hit := (hits or {}).get(r["id"]):
                 b, sha7 = hit
                 flag_violation(con, r, f"[{r['ticket_key']}] 커밋 {sha7}이 PR 없이 {b} 브랜치에 바로 올라갔어요", sha7)
+    con.commit()
 
     # Phase 4: single-thread agent exits, restage, and commit
     agent_exits(con, run_ids=[r["id"] for r in runs] if scoped else None)
@@ -219,6 +222,7 @@ def _retarget_pr(con, r, t, pr) -> None:
             return
     if into_milestone:
         M.ensure(con, t, repo)
+        con.commit()
     if from_milestone:
         M.check_retarget(r["github"], old_base, target, pr["headRefOid"])
     # Use REST because gh pr edit can fail on the Projects (classic) GraphQL deprecation.
@@ -255,6 +259,8 @@ def refresh_prs(con, r, branch, *, prefetched=None) -> int:
                 flag_violation(con, r, f"PR #{p['number']}이 에이전트 실행 중에 머지됐어요 (tp 승인 머지가 아님)",
                                f"PR #{p['number']} merged")
         try:
+            if con.in_transaction:
+                con.commit()
             _retarget_pr(con, r, t, p)
         except Exception as e:  # noqa: BLE001
             event(con, "error", f"retarget PR #{p['number']}: {e}", r["ticket_gid"])
@@ -280,6 +286,7 @@ def refresh_prs(con, r, branch, *, prefetched=None) -> int:
                                        f"{p.get('baseRefName')}; resolve it, re-review, then approve again", r["ticket_gid"])
         if p["state"] in ("MERGED", "CLOSED"):
             con.execute("UPDATE runs SET state='finished', updated_at=? WHERE id=?", (now(), r["id"]))
+        con.commit()
     return found_prs
 
 
