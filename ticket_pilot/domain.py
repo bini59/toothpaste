@@ -4,6 +4,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+import hashlib
+import re
+import sqlite3
 from typing import Any, Literal, NotRequired, TypedDict, TypeVar
 
 __all__ = [
@@ -53,9 +56,15 @@ __all__ = [
     "TriggerSource",
     "VIOLATION_PREFIX",
     "WorkspaceStatus",
+    "in_milestone",
     "infer_block_reason",
     "is_milestone_gid",
+    "issue_ref",
+    "notion_ticket_key",
+    "parse_milestone_gid",
+    "review_overridden",
     "run_block_reason",
+    "slug",
     "sql_check_in",
     "ticket_source",
 ]
@@ -344,7 +353,7 @@ DROPPABLE_STAGES: tuple[Stage, ...] = (
 )
 
 
-def _row_get(row: Mapping[str, Any], key: str, default: Any = None) -> Any:
+def _row_get(row: Mapping[str, Any] | sqlite3.Row, key: str, default: Any = None) -> Any:
     try:
         return row[key]
     except (KeyError, IndexError):
@@ -763,6 +772,43 @@ class ReleaseDict(TypedDict):
 
 def is_milestone_gid(gid: str | None) -> bool:
     return bool(gid) and gid.startswith("ms:")
+
+
+def parse_milestone_gid(gid: str) -> tuple[str, str]:
+    parent, repo = gid.removeprefix("ms:").rsplit(":", 1)
+    return parent, repo
+
+
+def in_milestone(t: Mapping[str, Any] | sqlite3.Row) -> bool:
+    return bool(_row_get(t, "parent_gid")) and bool(_row_get(t, "in_milestone"))
+
+
+def issue_ref(gid: str) -> tuple[str, str] | None:
+    """GitHub issue tickets have gid 'gh:<owner/repo>#<number>'."""
+    if not gid.startswith("gh:"):
+        return None
+    gh, num = gid[3:].rsplit("#", 1)
+    return gh, num
+
+
+def notion_ticket_key(page_id: str) -> str:
+    return "NT-" + page_id.replace("-", "")
+
+
+def slug(s: str) -> str:
+    if s.startswith("ms:gh:"):
+        _, repo = parse_milestone_gid(s)
+        return f"ms-{slug(repo)[:14]}-{hashlib.sha256(s.encode()).hexdigest()[:16]}"
+    if match := re.fullmatch(r"NT-[0-9a-f]{32}-([a-zA-Z0-9_.-]+)", s):
+        # Notion milestone keys share a 35-character parent prefix. Keep worktree names distinct at the 40-char limit.
+        return f"ms-{match[1][:14].lower()}-{hashlib.sha256(s.encode()).hexdigest()[:16]}"
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:40]
+
+
+def review_overridden(t: Mapping[str, Any] | sqlite3.Row, pr: Mapping[str, Any] | sqlite3.Row) -> bool:
+    """The owner approved this head despite an AI 'blocked'/'changes' verdict, with a reason (TP-99; that commit only)."""
+    override = _row_get(t, "review_override")
+    return bool(override and _row_get(t, "review_override_sha") == _row_get(pr, "head_sha"))
 
 
 def ticket_source(gid: str | None, *, unwrap_milestone: bool = False) -> TicketSource:

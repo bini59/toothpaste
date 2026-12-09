@@ -11,12 +11,14 @@ from contextlib import closing
 from .. import devserver as DS
 from .. import docker_update as DU
 from .. import metrics as MET
+from .. import mode as MO
 from .. import sysjobs as SJ
 from .. import update as UP
 from ..config_runtime import repo_rules
 from ..runtime import DOCKER_OFF, ROOT, docker
 from ..storage.db import db
 from ..storage.records import event, meta_get
+from ..update import DOCKER_UPDATE, start_update
 
 _check_lock = threading.Lock()
 
@@ -68,29 +70,9 @@ def check_update(admin: bool = True) -> dict:
     return update_info(None, admin=admin)
 
 
-DOCKER_UPDATE = "git pull --ff-only && python3 -m ticket_pilot.docker_update_manager install"
-
-
-def start_update() -> int:
-    """POST /api/update: `tp update` in its own session (install.sh restarts this dashboard mid-way). Returns the
-    update.log size before it starts, for update_info(since). Docker mode: the host rebuilds the image instead."""
-    why = f"{DOCKER_OFF}. 호스트에서 실행하세요: {DOCKER_UPDATE}" if docker() else UP.blocked()
-    if why:
-        raise SystemExit(why)
-    f = UP.log_path()
-    f.parent.mkdir(parents=True, exist_ok=True)
-    size = f.stat().st_size if f.exists() else 0
-    with open(f, "a") as err:  # stdout repeats what update.log gets; stderr (a crash) goes there too
-        subprocess.Popen([sys.executable, "-m", "ticket_pilot.cli", "update"], cwd=ROOT, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=err, start_new_session=True,
-                         env={**os.environ, "PYTHONPATH": str(ROOT)})
-    return size
-
-
 def mode_info(since: int | None) -> dict:
     """설정 → 실행 방식 (TP-165): the current way, the Docker environment check (host only: the container has no
     docker), the last switch; with since (mode.log size when the run started) the log lines after it."""
-    from .. import mode as MO
     cur = MO.current()
     out = {"current": cur, "state": MO._state() or None,
            "command": f"bin/tp mode host --apply   (호스트의 {ROOT.name} checkout에서)" if docker() else None,
@@ -112,7 +94,6 @@ def _mode_argv(to, admins) -> list[str]:
         raise SystemExit("to는 docker 또는 host여야 해요")
     argv = [sys.executable, "-m", "ticket_pilot.cli", "mode", to]
     if admins:
-        from .. import mode as MO
         if not isinstance(admins, str) or not MO.ADMINS_RE.fullmatch(admins):
             raise SystemExit("관리자는 GitHub 아이디를 쉼표로 이어 쓰세요")
         argv += ["--admins", admins]
@@ -132,7 +113,6 @@ def mode_preview(to, admins=None) -> dict:
 def start_mode(to, admins=None) -> int:
     """POST /api/mode: `tp mode <to> --apply` in its own session, like start_update (it stops this dashboard).
     Returns the mode.log size before it starts, for mode_info(since)."""
-    from .. import mode as MO
     argv = _mode_argv(to, admins) + ["--apply"]
     f = MO.log_path()
     f.parent.mkdir(parents=True, exist_ok=True)

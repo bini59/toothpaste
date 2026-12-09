@@ -6,7 +6,7 @@ import sys
 from contextlib import contextmanager
 from time import time
 
-from . import notion, notion_tickets, notion_write
+from . import milestone_state as milestone, notion, notion_tickets, notion_write
 from . import runtime
 from .storage import db as storage_db
 from .storage import records
@@ -100,7 +100,6 @@ def start_worker(con):
 
 def flush(con):
     """Process a batch of due pages, oldest due first. Keep network I/O outside SQLite transactions."""
-    from . import milestone
     pending = con.execute("""SELECT id, ticket_gid FROM notion_status_queue WHERE next_attempt_at<=?
                              ORDER BY next_attempt_at, id LIMIT ?""", (time(), BATCH_SIZE)).fetchall()
     for job in pending:

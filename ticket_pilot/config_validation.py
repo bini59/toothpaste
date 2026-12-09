@@ -7,7 +7,9 @@ import re
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import antigravity, gardener, notion, notion_stages, notion_tickets, skills
+from . import antigravity, notion, notion_stages, notion_tickets, skills
+from .agent_env import resolve_with_sources
+from .gardener import common as gardener
 from .storage import config_io
 from .storage import migrations
 from .config_schema import (
@@ -417,8 +419,6 @@ def validate(doc: dict, old: dict | None = None, *, con=None, models_loader=None
 
 def preview_agents(body) -> dict:
     """Resolve just the agent settings in a dashboard draft, without saving it or invoking a CLI."""
-    from .runner import resolve_with_sources
-
     if not isinstance(body, dict) or body.get("agent") not in AGENTS:
         raise ConfigError(["기본 도구를 확인하세요"])
     cards, repo = body.get("agents"), body.get("repo_agent")

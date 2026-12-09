@@ -21,6 +21,7 @@ from unittest import mock
 
 import _fast_db
 from ticket_pilot import config as G, lan as L, release as R
+from ticket_pilot.integrations import github_oauth
 from ticket_pilot import config_runtime
 from ticket_pilot import runtime
 from ticket_pilot.storage import config_io
@@ -275,7 +276,7 @@ class LanTest(unittest.TestCase):
             if isinstance(membership, Exception):
                 raise membership
             return membership
-        mock.patch.object(S, "_github_form", side_effect=form).start()
+        mock.patch.object(github_oauth, "_github_form", side_effect=form).start()
         mock.patch.object(L, "_api", side_effect=api).start()
         code, start, _ = self.call("POST", "/api/lan/login", {})
         self.assertEqual(code, 200, start)
@@ -310,13 +311,13 @@ class LanTest(unittest.TestCase):
         self.assertEqual(storage_db.db().execute("SELECT count(*) FROM sessions").fetchone()[0], 0)
 
     def test_pending_login_is_per_browser_and_rate_limited(self):
-        mock.patch.object(S, "_github_form", return_value={"device_code": "d", "user_code": "U", "interval": 5}).start()
+        mock.patch.object(github_oauth, "_github_form", return_value={"device_code": "d", "user_code": "U", "interval": 5}).start()
         a = self.call("POST", "/api/lan/login", {})[1]
         b = self.call("POST", "/api/lan/login", {})[1]
         self.assertNotEqual(a["id"], b["id"])
         self.assertEqual(len(L._pending), 2)  # the first is not replaced
         self.call("POST", "/api/lan/login", {}, ip="10.0.0.9")  # another IP has its own limit
-        with mock.patch.object(S, "_github_form", return_value={"error": "authorization_pending"}):
+        with mock.patch.object(github_oauth, "_github_form", return_value={"error": "authorization_pending"}):
             self.assertEqual(self.call("POST", "/api/lan/login/poll", {"id": a["id"]}, ip="10.0.0.9")[0], 400)  # not its login
             self.assertEqual(self.call("POST", "/api/lan/login/poll", {"id": a["id"]})[1], {"pending": True, "interval": 5})
         for _ in range(3):

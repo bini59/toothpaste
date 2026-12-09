@@ -170,8 +170,29 @@ class TSRegistry:
     @classmethod
     def from_files(cls, *paths: Path) -> TSRegistry:
         reg = cls()
+        seen: set[Path] = set()
+        reexport_re = re.compile(r'^\s*export\s+(?:type\s+)?(?:\*|\{[^}]*\})\s+from\s+[\'"](\.[^\'"]+)[\'"]', re.MULTILINE)
+
+        def load(path: Path) -> None:
+            resolved = path.resolve()
+            if resolved in seen:
+                return
+            seen.add(resolved)
+            text = path.read_text(encoding="utf-8")
+            reg.parse(text)
+            for rel in reexport_re.findall(text):
+                target = path.parent / rel
+                if not target.is_file():
+                    for ext in (".ts", ".tsx"):
+                        cand = path.parent / f"{rel}{ext}"
+                        if cand.is_file():
+                            target = cand
+                            break
+                if target.is_file():
+                    load(target)
+
         for path in paths:
-            reg.parse(path.read_text(encoding="utf-8"))
+            load(path)
         return reg
 
     def parse(self, source: str) -> None:

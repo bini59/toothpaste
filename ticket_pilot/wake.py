@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import inspect
 import json
 import os
 import subprocess
@@ -527,8 +528,9 @@ def _drain_ready(p: Path, *, debounce_s: float, max_wait_s: float, poll_s: float
                 return ran
             targets = list(consumed["targets"])
             if run_tick is None:
-                from . import tick
-                tick.run_tick(wake_targets=tuple(targets), wake_only=True, wake_context=consumed)
+                raise ValueError("run_tick callback is required for wake.drain")
+            if "wake_context" in inspect.signature(run_tick).parameters:
+                run_tick(wake_targets=tuple(targets), wake_only=True, wake_context=consumed)
             else:
                 run_tick(wake_targets=tuple(targets), wake_only=True)
             for t in targets:

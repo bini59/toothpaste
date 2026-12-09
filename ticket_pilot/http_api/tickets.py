@@ -200,8 +200,6 @@ def post_reply(req, body):
         return req._send(400, {"error": "project and record_id are required"})
 
     # The project detail and its record IDs come from the ticket history API.
-    from .. import ticket_history
-
     with closing(db()) as con, con:
         con.execute("BEGIN IMMEDIATE")
         history = ticket_history.detail(con, project, ticket)

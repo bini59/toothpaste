@@ -1553,6 +1553,112 @@ def check_dead_python_symbols(
     return errors
 
 
+def _scan_module_import_edges(
+    rel: str,
+    src: str,
+    mod_to_rel: dict[str, str],
+) -> tuple[str, set[str], list[str]]:
+    cur_mod = _rel_to_mod(rel)
+    is_pkg = rel.endswith("/__init__.py")
+    tree = ast.parse(src, rel)
+    deps: set[str] = set()
+    lazy_imports: list[str] = []
+
+    def is_type_checking_if(node: ast.If) -> bool:
+        t = node.test
+        return (isinstance(t, ast.Name) and t.id == "TYPE_CHECKING") or (
+            isinstance(t, ast.Attribute) and t.attr == "TYPE_CHECKING"
+        )
+
+    def record(tgt: str, lineno: int, in_fn: bool) -> None:
+        if tgt in mod_to_rel and tgt != cur_mod:
+            deps.add(tgt)
+            if in_fn:
+                lazy_imports.append(f"{rel}:{lineno}: lazy internal import '{tgt}'")
+
+    def walk(stmts: list[ast.stmt], *, in_fn: bool = False) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.If) and is_type_checking_if(stmt):
+                walk(stmt.orelse, in_fn=in_fn)
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                walk(stmt.body, in_fn=True)
+                continue
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    record(alias.name, stmt.lineno, in_fn)
+            elif isinstance(stmt, ast.ImportFrom):
+                base = (
+                    _resolve_relative_mod(cur_mod, is_pkg, stmt.level, stmt.module)
+                    if stmt.level > 0
+                    else (stmt.module or "")
+                )
+                if base in mod_to_rel:
+                    record(base, stmt.lineno, in_fn)
+                for alias in stmt.names:
+                    sub = f"{base}.{alias.name}" if base else alias.name
+                    if sub in mod_to_rel:
+                        record(sub, stmt.lineno, in_fn)
+            for attr in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, attr, None)
+                if isinstance(sub, list):
+                    walk(sub, in_fn=in_fn)
+            for handler in getattr(stmt, "handlers", ()) or ():
+                walk(handler.body, in_fn=in_fn)
+
+    walk(tree.body)
+    return cur_mod, deps, lazy_imports
+
+
+def check_import_graph_acyclic_and_no_lazy_imports(sources: dict[str, str]) -> list[str]:
+    """Check that internal imports form a DAG (0 SCCs of size > 1) with no function-body lazy imports."""
+    mod_to_rel = {_rel_to_mod(rel): rel for rel in sources}
+    edges: dict[str, set[str]] = {mod: set() for mod in mod_to_rel}
+    lazy_imports: list[str] = []
+
+    for rel, src in sorted(sources.items()):
+        cur_mod, deps, lazy = _scan_module_import_edges(rel, src, mod_to_rel)
+        edges[cur_mod] = deps
+        lazy_imports.extend(lazy)
+
+    idx_counter = [0]
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    indices: dict[str, int] = {}
+    low: dict[str, int] = {}
+    sccs: list[list[str]] = []
+
+    def strongconnect(v: str) -> None:
+        indices[v] = low[v] = idx_counter[0]
+        idx_counter[0] += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in sorted(edges[v]):
+            if w not in indices:
+                strongconnect(w)
+                low[v] = min(low[v], low[w])
+            elif w in on_stack:
+                low[v] = min(low[v], indices[w])
+        if low[v] == indices[v]:
+            comp: list[str] = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            if len(comp) > 1:
+                sccs.append(sorted(comp))
+
+    for mod in sorted(mod_to_rel):
+        if mod not in indices:
+            strongconnect(mod)
+
+    errors = [f"import cycle SCC ({len(comp)} modules): {comp}" for comp in sccs]
+    errors.extend(sorted(lazy_imports))
+    return errors
+
+
 def check_no_legacy_orca(rel_path: str, source: str) -> list[str]:
     if rel_path in LEGACY_ORCA_ALLOWLIST:
         return []
@@ -1763,6 +1869,10 @@ class RepoInvariantsTest(unittest.TestCase):
         cli_src = (TICKET_PILOT_DIR / "cli.py").read_text(encoding="utf-8")
         nav_ts = (ROOT / "web" / "src" / "app" / "navigation.ts").read_text(encoding="utf-8")
         extra_cli = {
+            "cli_config": (TICKET_PILOT_DIR / "cli_config.py").read_text(encoding="utf-8"),
+            "cli_gardener": (TICKET_PILOT_DIR / "cli_gardener.py").read_text(encoding="utf-8"),
+            "cli_ops": (TICKET_PILOT_DIR / "cli_ops.py").read_text(encoding="utf-8"),
+            "cli_pipeline": (TICKET_PILOT_DIR / "cli_pipeline.py").read_text(encoding="utf-8"),
             "notion_write": (TICKET_PILOT_DIR / "notion_write.py").read_text(encoding="utf-8"),
             "ticket_write": (TICKET_PILOT_DIR / "ticket_write.py").read_text(encoding="utf-8"),
         }
@@ -1784,6 +1894,10 @@ class RepoInvariantsTest(unittest.TestCase):
         cli_src = (TICKET_PILOT_DIR / "cli.py").read_text(encoding="utf-8")
         nav_ts = (ROOT / "web" / "src" / "app" / "navigation.ts").read_text(encoding="utf-8")
         extra_cli = {
+            "cli_config": (TICKET_PILOT_DIR / "cli_config.py").read_text(encoding="utf-8"),
+            "cli_gardener": (TICKET_PILOT_DIR / "cli_gardener.py").read_text(encoding="utf-8"),
+            "cli_ops": (TICKET_PILOT_DIR / "cli_ops.py").read_text(encoding="utf-8"),
+            "cli_pipeline": (TICKET_PILOT_DIR / "cli_pipeline.py").read_text(encoding="utf-8"),
             "notion_write": (TICKET_PILOT_DIR / "notion_write.py").read_text(encoding="utf-8"),
             "ticket_write": (TICKET_PILOT_DIR / "ticket_write.py").read_text(encoding="utf-8"),
         }
@@ -1930,6 +2044,27 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertEqual(len(check_no_legacy_orca("ticket_pilot/other.py", bad)), 7)
         self.assertEqual(check_no_legacy_orca("ticket_pilot/storage/schema.py", bad), [])
         self.assertEqual(check_no_legacy_orca("ticket_pilot/storage/migrations.py", bad), [])
+
+    def test_import_graph_is_dag_and_no_lazy_imports(self):
+        sources = {_rel(p): p.read_text(encoding="utf-8") for p in _iter_py_files(TICKET_PILOT_DIR)}
+        self.assertEqual(check_import_graph_acyclic_and_no_lazy_imports(sources), [])
+
+    def test_import_graph_negative_self_tests(self):
+        cyclic = {
+            "pkg/__init__.py": "",
+            "pkg/a.py": "from . import b\n",
+            "pkg/b.py": "def fn():\n    from . import a\n    return a\n",
+        }
+        errs = check_import_graph_acyclic_and_no_lazy_imports(cyclic)
+        self.assertTrue(any("import cycle SCC (2 modules): ['pkg.a', 'pkg.b']" in e for e in errs), errs)
+        self.assertTrue(any("pkg/b.py:2: lazy internal import 'pkg.a'" in e for e in errs), errs)
+
+        ok_type_checking = {
+            "pkg/__init__.py": "",
+            "pkg/a.py": "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from . import b\n",
+            "pkg/b.py": "from . import a\n",
+        }
+        self.assertEqual(check_import_graph_acyclic_and_no_lazy_imports(ok_type_checking), [])
 
 
 if __name__ == "__main__":

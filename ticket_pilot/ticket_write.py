@@ -12,12 +12,14 @@ import sys
 import threading
 import urllib.parse
 
-from . import asana_write, milestone, notion, notion_tickets, notion_write, pipeline, wake
+from . import asana_write, milestone_state as milestone, notion, notion_tickets, notion_write, wake
 from . import config_runtime
+from .gardener.common import repo_config
 from .integrations import asana
 from .integrations import github
 from .storage import db as storage_db
 from .storage import records
+from .ticket_sync import ISSUE_LABEL, field, issue_repos
 
 
 class CreateError(Exception):
@@ -52,7 +54,7 @@ def _resolve_gid(con, ref, source, *, for_milestone=False, error_code="parent_no
 
 def _asana_result(task, project_gid):
     gid = task["gid"]
-    return {"key": pipeline.field(task, "ID") or f"AS-{gid}", "gid": gid,
+    return {"key": field(task, "ID") or f"AS-{gid}", "gid": gid,
             "url": task.get("permalink_url") or f"https://app.asana.com/0/{project_gid}/{gid}"}
 
 
@@ -143,7 +145,7 @@ def _github_issue_ref(ref, *, error_code, label):
         return match.groups()
     prefix, _, number = ref.upper().rpartition("-")
     repos = config_runtime.project_map()["repos"]
-    targets = {repos[r]["github"] for r, (p, _) in pipeline.issue_repos().items()
+    targets = {repos[r]["github"] for r, (p, _) in issue_repos().items()
                if p.upper() == prefix and repos.get(r, {}).get("github")}
     if len(targets) != 1 or not re.fullmatch(r"[1-9]\d*", number):
         raise CreateError(error_code, f"GitHub {label} 이슈를 특정할 수 없어요. 이슈 gid를 지정하세요: {ref}")
@@ -171,8 +173,8 @@ def _github_create(con, project, args, parent, deps, is_milestone, actor):
     gh = config_runtime.project_map()["repos"].get(repo, {}).get("github")
     if not gh:
         raise CreateError("source_unsupported", "프로젝트의 대상 레포에 GitHub 저장소를 설정하세요")
-    prefix = pipeline.issue_repos()[repo][0]
-    tags = [config_runtime.settings()["milestone_tag"]] if is_milestone else [pipeline.ISSUE_LABEL, *(args.tag or [])]
+    prefix = issue_repos()[repo][0]
+    tags = [config_runtime.settings()["milestone_tag"]] if is_milestone else [ISSUE_LABEL, *(args.tag or [])]
     body = {"title": args.title, "body": args.body or "", "labels": list(dict.fromkeys(tags))}
     if parent:
         body["parent_issue_id"] = _github_issue(parent, error_code="parent_not_found", label="부모",
@@ -202,8 +204,6 @@ def _github_create(con, project, args, parent, deps, is_milestone, actor):
 
 def _check_gardener_auto_ticket_mode(project: dict, target_repo: str | None, title: str) -> None:
     """Enforce per-repo `garden.mode == 'auto_ticket'` when `auto-gardener` calls `tp ticket create`."""
-    from . import gardener
-
     repos_map = (config_runtime.project_map().get("repos") or {})
     linked = [r.get("repo") for r in (project.get("repos") or []) if r.get("repo")]
     resolved = target_repo
@@ -217,14 +217,14 @@ def _check_gardener_auto_ticket_mode(project: dict, target_repo: str | None, tit
         resolved = config_runtime.default_repo(project)
 
     if resolved:
-        mode = gardener.repo_config(repos_map.get(resolved))["mode"]
+        mode = repo_config(repos_map.get(resolved))["mode"]
         if mode != "auto_ticket":
             raise CreateError(
                 "write_disabled",
                 f"레포 '{resolved}'의 정원사 모드가 '{mode}'여서 자동 티켓을 생성할 수 없어요. tp gardener propose를 사용하세요",
             )
     elif linked:
-        if not any(gardener.repo_config(repos_map.get(name))["mode"] == "auto_ticket" for name in linked):
+        if not any(repo_config(repos_map.get(name))["mode"] == "auto_ticket" for name in linked):
             raise CreateError(
                 "write_disabled",
                 "정원사 모드가 'auto_ticket'인 레포가 없어 자동 티켓을 생성할 수 없어요. tp gardener propose를 사용하세요",
@@ -358,7 +358,7 @@ def _notion_list_milestones(con, project, query):
 
 def _github_list_milestones(project, query):
     mapped = config_runtime.project_map()["repos"]
-    issue_repos = pipeline.issue_repos()
+    repos_by_prefix = issue_repos()
     targets = []
     seen_gh = set()
     for entry in project.get("repos") or []:
@@ -366,7 +366,7 @@ def _github_list_milestones(project, query):
         gh = mapped.get(repo, {}).get("github")
         if gh and gh not in seen_gh:
             seen_gh.add(gh)
-            prefix = issue_repos[repo][0] if repo in issue_repos else repo.upper()
+            prefix = repos_by_prefix[repo][0] if repo in repos_by_prefix else repo.upper()
             targets.append((prefix, gh))
     if not targets:
         raise CreateError("source_unsupported", "프로젝트의 기본 레포에 GitHub 저장소를 설정하세요")

@@ -4,7 +4,6 @@ import os
 import re
 import shutil
 import subprocess
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,12 +15,27 @@ from .. import codex_usage as CU
 from .. import config as G
 from .. import lan as L
 from .. import runner
+from .. import setup as SU
 from .. import usage as U
 from ..config_runtime import settings
 from ..integrations.asana import AsanaError, asana_token
-from ..integrations.github import GITHUB_KEYCHAIN, github_token
-from ..runtime import DATA, DOCKER_OFF, ROOT, docker
-from ..secrets import secret_delete, secret_get, secret_set
+from ..integrations.github import GITHUB_KEYCHAIN, github_token  # noqa: F401
+from ..integrations.github_oauth import (  # noqa: F401
+    DEVICE_ERRORS,
+    GITHUB_CLIENT_ID,
+    GITHUB_OAUTH_FILE,
+    GITHUB_OAUTH_KEYCHAIN,
+    _client_id,
+    _device,
+    _github_form,
+    _store_github_token,
+    github_device_poll,
+    github_device_start,
+    github_disconnect,
+    github_status,
+)
+from ..runtime import DATA, DOCKER_OFF, ROOT, docker  # noqa: F401
+from ..secrets import secret_delete, secret_get, secret_set  # noqa: F401
 from ..storage.db import db
 from ..storage.records import current_actor, event, set_actor
 
@@ -48,111 +62,7 @@ def agent_usage() -> dict:
     return out
 
 
-# ---------------------------------------------------------------- GitHub 연결 (TP-112, Device Flow TP-143)
-# Device Flow on the shared OAuth App "Ticket-pilot" (the maintainer's, Device Flow enabled): no client secret. A
-# client_id in data/github-oauth.json or keychain ticket-pilot-github-oauth (account client_id), left from the old web
-# flow or for another OAuth App, wins over the built-in one. The token goes to keychain ticket-pilot-github
-# (core.github_token); it and the device_code never go into a response, log or event.
-
-GITHUB_CLIENT_ID = "Ov23ctfLeH7Zm9ZDeT3p"  # not a secret
-GITHUB_OAUTH_KEYCHAIN = "ticket-pilot-github-oauth"
-GITHUB_OAUTH_FILE = DATA / "github-oauth.json"
-# shortcut: one pending login in memory; a dashboard restart drops it (press 연결 again)
-_device: dict = {}
-
-
-def _client_id() -> str:
-    try:
-        cid = json.loads(GITHUB_OAUTH_FILE.read_text()).get("client_id")
-    except (OSError, ValueError, AttributeError):
-        cid = None
-    return cid or secret_get(GITHUB_OAUTH_KEYCHAIN, "client_id") or GITHUB_CLIENT_ID
-
-
-def _github_form(url: str, data: dict) -> dict:
-    req = urllib.request.Request(url, method="POST", headers={"Accept": "application/json"},
-                                 data=urllib.parse.urlencode(data).encode())
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.loads(r.read())
-
-
-def _store_github_token(tok: str):
-    if not tok:
-        raise RuntimeError("GitHub가 토큰을 보내지 않았어요")
-    if not tok.replace("_", "").isalnum():  # it goes into a `security -i` command line (secret_set)
-        raise RuntimeError("GitHub가 예상과 다른 형식의 토큰을 보냈어요")
-    secret_set(GITHUB_KEYCHAIN, "github", tok)
-
-
-def github_device_start() -> dict:
-    """POST /api/github/device: asks GitHub for a user code; the device_code stays here."""
-    cid = _client_id()
-    j = _github_form("https://github.com/login/device/code", {"client_id": cid, "scope": "repo workflow"})
-    if not j.get("device_code") or not j.get("user_code"):
-        raise RuntimeError(f"GitHub가 코드를 주지 않았어요: {j.get('error_description') or j.get('error') or '알 수 없음'}")
-    expires, interval = int(j.get("expires_in") or 900), int(j.get("interval") or 5)
-    _device.clear()
-    _device.update(cid=cid, code=j["device_code"], interval=interval, exp=time.time() + expires)
-    return {"user_code": j["user_code"], "verification_uri": j.get("verification_uri") or "https://github.com/login/device",
-            "expires_in": expires, "interval": interval}
-
-
-DEVICE_ERRORS = {"expired_token": "코드가 만료됐어요. 다시 연결해 주세요",
-                 "access_denied": "GitHub에서 연결을 거부했어요. 다시 연결해 주세요"}
-
-
-def github_device_poll() -> dict:
-    """POST /api/github/device/poll: {"pending": True, "interval"} until GitHub hands out the token, then stores it
-    and returns {"connected": True}. Expired / denied / other errors end the login and raise."""
-    d = dict(_device)
-    if not d:
-        raise RuntimeError("진행 중인 연결이 없어요. 다시 연결해 주세요")
-    if d["exp"] < time.time():
-        _device.clear()
-        raise RuntimeError(DEVICE_ERRORS["expired_token"])
-    try:
-        j = _github_form("https://github.com/login/oauth/access_token", {
-            "client_id": d["cid"], "device_code": d["code"], "grant_type": "urn:ietf:params:oauth:grant-type:device_code"})
-    except OSError:  # a network blip must not drop a code the owner may already have entered; the expiry above ends it
-        return {"pending": True, "interval": d["interval"]}
-    same = _device.get("code") == d["code"]  # 새 코드 받기 during this call replaced it: leave the new one alone
-    err = j.get("error")
-    if err in ("authorization_pending", "slow_down"):
-        if err == "slow_down":  # GitHub sends the new interval; RFC 8628 says +5s otherwise
-            d["interval"] = int(j.get("interval") or d["interval"] + 5)
-            if same:
-                _device["interval"] = d["interval"]
-        return {"pending": True, "interval": d["interval"]}
-    if same:
-        _device.clear()
-    if err:
-        raise RuntimeError(DEVICE_ERRORS.get(err) or f"연결하지 못했어요: {j.get('error_description') or err}")
-    _store_github_token(j.get("access_token") or "")
-    return {"connected": True}
-
-
-def github_status() -> dict:
-    """Connected account login and scopes; never the token."""
-    try:
-        tok = github_token()
-    except RuntimeError as e:  # secrets.json unreadable: show why on 설정
-        return {"connected": True, "error": str(e)}
-    if not tok:
-        return {"connected": False}
-    req = urllib.request.Request("https://api.github.com/user", headers={
-        "Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return {"connected": True, "login": json.loads(r.read()).get("login"),
-                    "scopes": [x.strip() for x in (r.headers.get("X-OAuth-Scopes") or "").split(",") if x.strip()]}
-    except urllib.error.HTTPError as e:
-        return {"connected": True, "error": f"GitHub가 토큰을 거절했어요 ({e.code}). 다시 연결해 주세요"}
-    except OSError as e:
-        return {"connected": True, "error": f"GitHub에 닿지 못했어요: {e}"}
-
-
-def github_disconnect():
-    secret_delete(GITHUB_KEYCHAIN, "github")
+# GitHub OAuth helpers moved to ..integrations.github_oauth and re-exported above.
 
 
 # Asana 연결 (TP-115): the PAT the owner pastes on the 설정 page goes to the keychain service asana_keychain_service, account
@@ -247,7 +157,6 @@ def lan_share_set(enabled, org, actor: str) -> dict:
     G.update("global", {"lan_share": {"enabled": enabled, "org": org.strip() if isinstance(org, str) else ""}}, actor=actor)
     if enabled == was:
         return {"ok": True, "restart": False}
-    from .. import setup as SU
     if not SU.installed(_plist_dir() / "com.ticket-pilot.dashboard.plist"):  # Linux: its systemd unit
         return {"ok": True, "restart": False,
                 "note": "이 대시보드는 launchd(Linux: systemd)로 뜬 것이 아니라 다시 시작하지 않았어요. launchd/install.sh를 실행하세요"}

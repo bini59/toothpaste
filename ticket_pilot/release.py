@@ -19,106 +19,52 @@ import json
 import os
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
 
-from . import checks as K
+from . import checks as K  # noqa: F401
 from . import milestone as M
 from . import notifications as N
 from . import wake
 from .config_runtime import repo_rules, settings, train_repos
-from .integrations.asana import asana
+from .domain import (
+    BlockReason,
+    PRState,
+    ReleaseStatus,
+    ReviewVerdict,
+    RunState,
+    TicketSource,  # noqa: F401
+    is_milestone_gid,  # noqa: F401
+    issue_ref,  # noqa: F401
+    run_block_reason,
+    ticket_source,  # noqa: F401
+)
+from .integrations.asana import asana  # noqa: F401
 from .integrations.github import gh_json
-from .proc import run
+from .milestone import complete_asana
+from .pr_tracking import latest_run, run_pr
+from .project_layout import staged_by_repo, staged_pr_urls  # noqa: F401
+from .release_checks import AwaitingTests, PUBLIC_REPOSITORY, StagingAdvanced, merge_deployment_pr
+from .release_ops import (  # noqa: F401
+    CONFLICT_MSG,
+    NO_AI_OK,
+    _aws,
+    _execution_for,
+    _gh,
+    _tz,
+    approval_target,
+    cfg,
+    deploy_timeout_min,
+    next_release_at,
+    staging_branch,
+)
+from .review import review_overridden  # noqa: F401
+from .staging import active_release_pr_urls, restage
 from .storage.db import db
 from .storage.records import current_actor, event, meta_get, now
-from .domain import BlockReason, PRState, ReleaseStatus, ReviewVerdict, RunState, TicketSource, is_milestone_gid, run_block_reason, ticket_source
-from .pipeline import active_release_pr_urls, restage
-from .pr_tracking import latest_run, run_pr
-from .release_checks import AwaitingTests, PUBLIC_REPOSITORY, StagingAdvanced, merge_deployment_pr
-from .review import review_overridden
-
-
-def cfg() -> dict:
-    return settings()["release"]
-
-
-def _tz():
-    return ZoneInfo(cfg().get("timezone", "Asia/Seoul"))
-
-
-def _gh(args: list[str], cwd: str | None = None, timeout: int = 180):
-    return run(["gh", *args], cwd=cwd, timeout=timeout)
-
-
-def _aws(args: list[str]) -> dict:
-    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONHOME", "PYTHONPATH")}  # aws CLI ships its own Python
-    p = run(["aws", *args, "--region", "us-east-1", "--output", "json"], timeout=120, env=env)
-    return json.loads(p.stdout or "{}")
-
-
-def next_release_at(t: datetime | None = None) -> datetime:
-    c = cfg()
-    t = t or datetime.now(_tz())
-    hh, mm = map(int, c["at"].split(":"))
-    d = t.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    if d <= t:
-        d += timedelta(days=1)
-    while d.weekday() not in c["weekdays"]:
-        d += timedelta(days=1)
-    return d
+from .track import _ancestor, deployed_sha, track_rc
 
 
 # ---------------------------------------------------------------- approvals
-
-def staging_branch(repo: str | None) -> str | None:
-    rr = repo_rules(repo) if repo else None
-    return rr["staging"]["branch"] if rr and rr["staging"] and "staging" in rr["modes"] else None
-
-
-def approval_target(con, t):
-    """Return (pr, error). Shared by the dashboard (validation) and the host merge."""
-    if ticket_source(t["gid"]) == TicketSource.NOTION and t["milestone_error"]:
-        return None, t["milestone_error"]
-    r = latest_run(con, t["gid"])
-    pr = r and run_pr(con, r["id"])
-    if not pr or pr["state"] != PRState.OPEN:
-        return None, "열린 PR이 없어요"
-    if err := M.staging_config_error(t, pr["repo"]):
-        return None, err
-    stg = staging_branch(pr["repo"])
-    if not stg:
-        return None, f"{pr['repo']}는 staging 머지를 쓰지 않아요 (배포 규칙)"
-    # a milestone subtask merges into its milestone branch (milestone.py), everything else into staging
-    ms = M.base_for(t, pr["repo"])
-    want = ms if ms and ms.startswith(M.PREFIX) else stg
-    if pr["base"] != want:
-        return None, f"PR base가 {pr['base'] or '?'}예요 ({want}만 가능)"
-    if is_milestone_gid(t["gid"]):
-        busy = M.unfinished(con, t["parent_gid"])
-        if busy:
-            return None, (f"하위작업 {len(busy)}개가 아직 진행 중이에요 ({', '.join(s['key'] for s in busy[:3])}). "
-                          "모두 마일스톤에 들어오면 다시 승인해 주세요")
-        if not t["ms_done_at"]:
-            return None, "마일스톤 화면에서 '마일스톤 작업 완료'를 먼저 눌러 주세요"
-    # the AI review of the head; a tp check failure (source='check') is the check gate's business below
-    rv = con.execute("SELECT verdict FROM reviews WHERE pr_url=? AND head_sha=? AND source IS NULL ORDER BY id DESC LIMIT 1",
-                     (pr["url"], pr["head_sha"])).fetchone()
-    if not rv or rv["verdict"] != ReviewVerdict.APPROVE and not review_overridden(t, pr):
-        return None, NO_AI_OK
-    if pr["mergeable"] == "CONFLICTING":
-        return None, CONFLICT_MSG.format(branch=want)
-    # tp's own checks on the head (checks.py); repos without checks are not gated. Kept last: request_approval
-    # lets the owner override exactly this error with a reason.
-    err = K.gate_error(con, pr, override_sha=t["check_override_sha"] if "check_override_sha" in t.keys() else None)
-    if err:
-        return None, err
-    return pr, None
-
-
-NO_AI_OK = "최신 커밋에 AI '괜찮음' 판정이 없어요"
-
-
-CONFLICT_MSG = "{branch}와 충돌해요. 충돌을 풀고 재리뷰를 받은 뒤 다시 승인해 주세요"
+# (approval_target, NO_AI_OK, CONFLICT_MSG, cfg, _tz, _gh, _aws, next_release_at, staging_branch moved to .release_ops)
 # gh pr merge output when GitHub cannot build the merge commit (mergeable was stale/UNKNOWN at check time)
 _CONFLICT_HINTS = ("not mergeable", "cannot be cleanly created", "merge conflict")
 # GitHub usually computes mergeability within a minute; give up on an approval that stays UNKNOWN this long
@@ -365,33 +311,14 @@ def process_approvals(log=print) -> int:
     return merged
 
 
-# ---------------------------------------------------------------- release train
-
-def staged_by_repo(con, repos: list[str] | None = None) -> dict[str, list]:
-    """PRs merged into each repo's staging branch and still awaiting production."""
-    rules = repo_rules()
-    repos = train_repos() if repos is None else repos
-    out: dict[str, list] = {}
-    for name in repos:
-        rule = rules.get(name)
-        if not rule or not rule["staging"]:
-            continue
-        rows = con.execute("""SELECT p.*, t.key, t.name tname, t.gid tgid FROM prs p
-                              JOIN tickets t ON t.gid=p.ticket_gid
-                              WHERE p.repo=? AND p.base=? AND p.state='MERGED'
-                                AND p.release_id IS NULL AND p.prod_at IS NULL
-                              ORDER BY p.merged_at""", (name, rule["staging"]["branch"])).fetchall()
-        if rows:
-            out[name] = rows
-    return out
-
-
-def staged_pr_urls(con, repos: list[str] | None = None) -> dict[str, list[str]]:
-    return {name: [pr["url"] for pr in prs] for name, prs in staged_by_repo(con, repos).items()}
+# ---------------------------------------------------------------- release train (staged helpers moved to .project_layout)
 
 
 def _today() -> str:
     return datetime.now(_tz()).strftime("%Y-%m-%d")
+
+
+today = _today
 
 
 def _finish(con, rel, status, reason):
@@ -448,7 +375,7 @@ def _release_tick_body(con, day: str, log, force: bool) -> str:
         due = t.weekday() in c["weekdays"] and start <= t < start + timedelta(minutes=c.get("window_min", 120))
         if not force and (not due or meta_get(con, "release_hold", False)):
             return "not due" if not due else "on hold"
-        groups = staged_by_repo(con)
+        groups = staged_by_repo(con, train_repos())
         active_urls = active_release_pr_urls(con)
         for name, prs in groups.items():
             groups[name] = [p for p in prs if p["url"] not in active_urls]
@@ -577,18 +504,6 @@ def _start(con, rel, log) -> str:
         return "failed"
 
 
-def _execution_for(pipeline: str, sha: str) -> dict | None:
-    ex = _aws(["codepipeline", "list-pipeline-executions", "--pipeline-name", pipeline, "--max-items", "10"])
-    for e in ex.get("pipelineExecutionSummaries", []):
-        if any(s.get("revisionId") == sha for s in e.get("sourceRevisions", [])):
-            return e
-    return None
-
-
-def deploy_timeout_min() -> int:
-    return int(settings().get("deploy", {}).get("deploy_timeout_min", 45))
-
-
 def _workflow_run_for(github: str, workflow: str, branch: str, sha: str) -> dict | None:
     runs = gh_json(["run", "list", "--repo", github, "--workflow", workflow, "--branch", branch, "--commit", sha,
                     "-L", "5", "--json", "status,conclusion,headSha,databaseId"]) or []
@@ -598,7 +513,6 @@ def _workflow_run_for(github: str, workflow: str, branch: str, sha: str) -> dict
 def _live(rel, rc) -> bool:
     """Fallback when our own pipeline execution / workflow run was superseded or cancelled by a newer push:
     is the merge commit contained in what production runs now?"""
-    from .track import _ancestor, deployed_sha, track_rc
     sha, _ = deployed_sha(rel["github"], track_rc(rc))
     return bool(sha) and _ancestor(rel["github"], rel["merge_sha"], sha)
 
@@ -684,34 +598,6 @@ def verify_deploy(con, rel, log=print) -> str:
     finalize(con, rel)
     log(f"release {rel['repo']}: done")
     return "done"
-
-
-def complete_asana(con, ticket_gid: str, *, pr_url: str | None = None) -> str | None:
-    """(2026-10-19): complete the Asana task once its change is verified in production. Returns an error or None.
-    GitHub issue tickets (gid gh:<repo>#<n>) get the issue closed instead. An older PR can ship while the ticket
-    still has work in its latest run."""
-    from .pipeline import issue_ref
-    if is_milestone_gid(ticket_gid):
-        return M.complete(con, ticket_gid, pr_url=pr_url)
-    if pr_url is not None:
-        latest = latest_run(con, ticket_gid)
-        if latest:
-            current = run_pr(con, latest["id"])
-            if not current or current["url"] != pr_url:
-                return None
-    try:
-        ref = issue_ref(ticket_gid)
-        if ref:
-            _gh(["issue", "close", ref[1], "--repo", ref[0], "--comment", "Live in production (ticket-pilot)."])
-        elif ticket_source(ticket_gid) != TicketSource.NOTION:  # Notion writes its configured done status after the local commit.
-            asana("PUT", f"/tasks/{ticket_gid}", body={"completed": True})
-        con.execute("UPDATE tickets SET completed=1 WHERE gid=?", (ticket_gid,))
-        con.commit()
-        return None
-    except Exception as e:  # noqa: BLE001
-        if con.in_transaction:
-            con.rollback()
-        return str(e)[:200]
 
 
 def finalize(con, rel):

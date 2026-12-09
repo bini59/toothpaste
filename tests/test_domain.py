@@ -196,7 +196,7 @@ class BlockReasonPipelineTest(unittest.TestCase):
                     mock.patch.object(pr_tracking, "run", return_value=mock.Mock(stdout=str(wt))), \
                     mock.patch.object(pr_tracking, "refresh_prs"), \
                     mock.patch.object(pr_tracking.MU, "workspace_signal"), \
-                    mock.patch.object(pr_tracking.N.CH, "_layout", return_value=[]), \
+                    mock.patch.object(pr_tracking.N, "project_layout", return_value=[]), \
                     mock.patch.object(pr_tracking.wake, "notify"):
                 pr_tracking.ws_set("todo", "BLOCKED: need clarification", str(wt), restage=P.restage)
                 row = self.con.execute("SELECT block_reason FROM runs WHERE id=?", (rid,)).fetchone()
@@ -207,7 +207,7 @@ class BlockReasonPipelineTest(unittest.TestCase):
                 self.assertIsNone(row["block_reason"])
 
             with mock.patch.object(pr_tracking.R, "running", return_value=False), \
-                    mock.patch.object(pr_tracking.N.CH, "_layout", return_value=[]):
+                    mock.patch.object(pr_tracking.N, "project_layout", return_value=[]):
                 self.assertTrue(pr_tracking.flag_violation(self.con, self.con.execute("SELECT * FROM runs WHERE id=?", (rid,)).fetchone(), "pushed directly", "abc1234"))
                 self.assertEqual(
                     self.con.execute("SELECT block_reason FROM runs WHERE id=?", (rid,)).fetchone()["block_reason"],
@@ -218,7 +218,7 @@ class BlockReasonPipelineTest(unittest.TestCase):
             with mock.patch.object(pr_tracking.R, "is_handle", return_value=True), \
                     mock.patch.object(pr_tracking.R, "agent_state", return_value=(False, 1)), \
                     mock.patch.object(pr_tracking.R, "last_message", return_value="crash"), \
-                    mock.patch.object(pr_tracking.N.CH, "_layout", return_value=[]), \
+                    mock.patch.object(pr_tracking.N, "project_layout", return_value=[]), \
                     mock.patch.object(pr_tracking.MU, "workspace_signal"):
                 pr_tracking.agent_exits(self.con, run_ids=[rid])
                 self.assertEqual(
@@ -234,7 +234,7 @@ class BlockReasonPipelineTest(unittest.TestCase):
                 ("c" * 40,),
             )
             p_row = self.con.execute(checks._PR_SQL, ("https://github.com/o/app/pull/9",)).fetchone()
-            with mock.patch.object(P.N.CH, "_layout", return_value=[]), \
+            with mock.patch.object(P.N, "project_layout", return_value=[]), \
                     mock.patch.object(P, "db", lambda: self.con):
                 self.assertTrue(checks._escalate_unchanged(self.con, p_row))
                 self.assertEqual(
@@ -245,7 +245,7 @@ class BlockReasonPipelineTest(unittest.TestCase):
             # escalate_rework sets REWORK_CAP, and rework clears block_reason
             self.con.execute("UPDATE runs SET ws_status='in-review', ws_comment=NULL, block_reason=NULL WHERE id=?", (rid,))
             t_row = self.con.execute("SELECT * FROM tickets WHERE gid='T1'").fetchone()
-            with mock.patch.object(review.N.CH, "_layout", return_value=[]):
+            with mock.patch.object(review.N, "project_layout", return_value=[]):
                 self.assertTrue(review.escalate_rework(self.con, t_row, cap=1))
                 self.assertEqual(
                     self.con.execute("SELECT block_reason FROM runs WHERE id=?", (rid,)).fetchone()["block_reason"],

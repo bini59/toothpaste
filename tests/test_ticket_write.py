@@ -12,7 +12,7 @@ from unittest import mock
 import _fast_db
 from ticket_pilot import dispatch
 from ticket_pilot import ticket_sync
-from ticket_pilot import asana_write, cli, milestone, notion, pipeline, release
+from ticket_pilot import asana_write, cli, milestone, milestone_state, notion, pipeline, release
 from ticket_pilot.integrations import asana
 from ticket_pilot.integrations import github
 from ticket_pilot import runtime
@@ -205,7 +205,7 @@ class TicketWriteTest(unittest.TestCase):
         self.assertEqual(pipeline.find_ticket(self.con, gid)["stage"], "open")
         child = pipeline.find_ticket(self.con, "APP-13")
         self.assertEqual((child["parent_gid"], child["parent_name"], child["in_milestone"]), (gid, "Parent", 1))
-        with mock.patch.object(milestone, "_gh"):
+        with mock.patch.object(milestone_state, "_gh"):
             branch = milestone.ensure(self.con, child, "app")
         self.assertEqual(branch, "milestone/gh-example-app-12")
         msg = []
@@ -220,7 +220,7 @@ class TicketWriteTest(unittest.TestCase):
             self.con.execute("INSERT INTO prs(url,ticket_gid,repo,base,state) VALUES(?,?,'app',?,'MERGED')",
                              (f"pr-{n}", child_gid, branch))
             self.con.execute("UPDATE tickets SET stage='milestone' WHERE gid=?", (child_gid,))
-        with mock.patch.object(release, "_gh") as close:
+        with mock.patch.object(asana_write, "_gh") as close:
             self.assertIsNone(release.complete_asana(self.con, synthetic))
         self.assertCountEqual([c.args[0][:4] for c in close.call_args_list],
                               [["issue", "close", str(n), "--repo"] for n in (12, 13, 14, 15)])

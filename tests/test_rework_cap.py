@@ -28,7 +28,7 @@ class ReworkCapTest(unittest.TestCase):
                   mock.patch.object(P.R, "launch", return_value="1 /tmp/tp-test-agent.log"),
                   mock.patch.object(P.R, "running", return_value=False),
                   mock.patch.object(review, "max_rework_rounds", return_value=3),
-                  mock.patch.object(P.N.CH, "_layout", return_value=[]),
+                  mock.patch.object(P.N, "project_layout", return_value=[]),
                   mock.patch.object(D, "settings", return_value={"max_active_runs": 3, "agent": "codex"})]
         for x in self.p:
             x.start()

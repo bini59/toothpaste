@@ -11,18 +11,20 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
 
+from . import notifications as N
+from .agent_env import agent_path
 from .config_runtime import settings
 from .integrations.github import GitHubNotConnected, gh_env, github_token
-from .runtime import ROOT
+from .runtime import DOCKER_OFF, ROOT, docker
 from .storage.db import db
 from .storage.records import meta_get, meta_set, now
-from .runner import agent_path
 
 TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 FIRST = "v0.4.0"
@@ -164,11 +166,10 @@ def check_latest(con, root=ROOT, force=False):
 
 
 def auto_update(con, chk: dict, start, root=ROOT) -> str | None:
-    """update.auto (TP-186): tp tick starts `tp update` (start = server.start_update, the dashboard button's path) when
+    """update.auto (TP-186): tp tick starts `tp update` (start = update.start_update, the dashboard button's path) when
     the latest release tag is not in this checkout. Once per tag: a failed update is not retried every tick. When it
     cannot run (blocked, Docker) it notifies once and tries again next tick; a started run that has not brought the tag in
     after AUTO_STUCK_S notifies once (see update.log). Returns "started" / "blocked" / None."""
-    from . import notifications as N
     tag = chk.get("latest")
     if not settings().get("update", {}).get("auto") or not tag or not newer(root, tag):
         return None
@@ -373,4 +374,23 @@ def release(sha: str, repo: str, root=ROOT, version: str | None = None) -> str |
         _release_gh("release", "upload", v, str(f), "--repo", repo)
     print(f"{ASSET} attached")
     return v
+
+
+DOCKER_UPDATE = "git pull --ff-only && python3 -m ticket_pilot.docker_update_manager install"
+
+
+def start_update() -> int:
+    """POST /api/update: `tp update` in its own session (install.sh restarts this dashboard mid-way). Returns the
+    update.log size before it starts, for update_info(since). Docker mode: the host rebuilds the image instead."""
+    why = f"{DOCKER_OFF}. 호스트에서 실행하세요: {DOCKER_UPDATE}" if docker() else blocked()
+    if why:
+        raise SystemExit(why)
+    f = log_path()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    size = f.stat().st_size if f.exists() else 0
+    with open(f, "a") as err:  # stdout repeats what update.log gets; stderr (a crash) goes there too
+        subprocess.Popen([sys.executable, "-m", "ticket_pilot.cli", "update"], cwd=ROOT, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=err, start_new_session=True,
+                         env={**os.environ, "PYTHONPATH": str(ROOT)})
+    return size
 

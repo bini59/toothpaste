@@ -15,8 +15,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 import _fast_db
-from ticket_pilot import config as G
-from ticket_pilot import deploy, diffs, lan as L, milestone as M, pipeline, pr_tracking, release, server, track, usage
+from ticket_pilot import asana_write, config as G
+from ticket_pilot import deploy, diffs, lan as L, milestone as M, milestone_state, pipeline, pr_tracking, release, server, track, usage
 from ticket_pilot import runtime
 from ticket_pilot.storage import config_io
 from ticket_pilot.storage import db as storage_db
@@ -106,8 +106,8 @@ class SqliteExternalIoLockTest(unittest.TestCase):
             seen.append(("asana", method, path))
             return {}
 
-        with mock.patch.object(release, "_gh", side_effect=fake_gh), \
-                mock.patch.object(release, "asana", side_effect=fake_asana), \
+        with mock.patch.object(asana_write, "_gh", side_effect=fake_gh), \
+                mock.patch.object(asana_write, "asana", side_effect=fake_asana), \
                 mock.patch.object(release.N, "deploy"):
             release.finalize(self.con, rel)
         self.assertEqual(seen, [("gh", ("issue", "close", "1")), ("asana", "PUT", "/tasks/12345")])
@@ -134,7 +134,7 @@ class SqliteExternalIoLockTest(unittest.TestCase):
             ms_calls.append(path)
             return {}
 
-        with mock.patch.object(release, "asana", side_effect=fake_ms_asana):
+        with mock.patch.object(asana_write, "asana", side_effect=fake_ms_asana):
             self.assertIsNone(M.complete(self.con, "ms:P1:app"))
         self.assertEqual(ms_calls, ["/tasks/S1", "/tasks/S2", "/tasks/P1"])
 
@@ -205,8 +205,8 @@ class SqliteExternalIoLockTest(unittest.TestCase):
                     {"path": str(wt), "branch": "tp/app-1"},
                     {"path": str(wt2), "branch": "tp/app-2"},
                 ]), \
-                mock.patch.object(pr_tracking.M, "base_for", return_value="milestone/P1"), \
-                mock.patch.object(pr_tracking.M, "ensure", return_value="milestone/P1"), \
+                mock.patch.object(milestone_state, "base_for", return_value="milestone/P1"), \
+                mock.patch.object(milestone_state, "ensure", return_value="milestone/P1"), \
                 mock.patch.object(pr_tracking, "gh_json", side_effect=fake_gh_json), \
                 mock.patch.object(pr_tracking, "run", side_effect=fake_run), \
                 mock.patch.object(pr_tracking.R, "agent_state", return_value=(True, None)), \
@@ -249,7 +249,7 @@ class SqliteExternalIoLockTest(unittest.TestCase):
                 mock.patch.object(track, "deployed_sha", side_effect=lambda *_: (
                     self.assert_db_writable_from_other_connection("track:deployed_sha") or ("m1", "release v1")
                 )), \
-                mock.patch.object(release, "asana", side_effect=fake_asana):
+                mock.patch.object(asana_write, "asana", side_effect=fake_asana):
             shipped = track.track_deploys(log=lambda *_: None)
         self.assertEqual(shipped, 1)
         self.assertIn("pr", stages_checked)

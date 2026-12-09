@@ -12,7 +12,8 @@ from unittest import mock
 
 import test_lan  # module import: its LanTest must not be collected twice
 
-from ticket_pilot import cli, lan as L, server as S, sysjobs as SJ, tick, update
+from ticket_pilot import cli, lan as L, migrate, server as S, setup as setup_mod, sysjobs as SJ, tick, update
+from ticket_pilot.integrations import github_oauth
 from ticket_pilot import runtime
 from ticket_pilot.storage import config_io
 from ticket_pilot.storage import db as storage_db
@@ -154,7 +155,7 @@ class DockerPublicTest(unittest.TestCase):
             self.assertNotIn("Secure", self._login(AssertionError("admin"), {"login": "admin1"})[2])
 
     def test_cf_ip_is_recorded_only(self):
-        mock.patch.object(S, "_github_form", side_effect=lambda url, data: {
+        mock.patch.object(github_oauth, "_github_form", side_effect=lambda url, data: {
             "device_code": "d", "user_code": "U", "interval": 5, "expires_in": 900} if url.endswith("/device/code")
             else {"access_token": "t"}).start()
         mock.patch.object(L, "_api", return_value={"login": "admin1"}).start()
@@ -181,8 +182,8 @@ class DockerPublicTest(unittest.TestCase):
                                        headers=v and {"Cf-Connecting-IP": v})[0], 200, v)
 
     def test_login_rate_limit_is_per_visitor_behind_the_tunnel(self):
-        mock.patch.object(S, "_github_form", return_value={"device_code": "d", "user_code": "U"}).start()
-        mock.patch.object(S, "_client_id", return_value="cid").start()
+        mock.patch.object(github_oauth, "_github_form", return_value={"device_code": "d", "user_code": "U"}).start()
+        mock.patch.object(github_oauth, "_client_id", return_value="cid").start()
         for _ in range(L.LOGINS_PER_MIN):
             self.call("POST", "/api/lan/login", {}, ip=self.BRIDGE, origin=self.PUB, headers={"Cf-Connecting-IP": "203.0.113.1"})
 
@@ -246,8 +247,8 @@ class DockerStartTest(unittest.TestCase):
 
     def test_setup_migrate_update_are_off(self):
         for argv in (["setup"], ["migrate", "--to", "/tmp/x"], ["update"]):
-            with mock.patch.dict(os.environ, {"TP_MODE": "docker"}), mock.patch.object(cli.S, "setup") as su, \
-                    mock.patch.object(cli.M, "migrate") as mg, mock.patch.object(cli.U, "main") as up, \
+            with mock.patch.dict(os.environ, {"TP_MODE": "docker"}), mock.patch.object(setup_mod, "setup") as su, \
+                    mock.patch.object(migrate, "migrate") as mg, mock.patch.object(update, "main") as up, \
                     self.assertRaises(SystemExit) as e:
                 cli.main(argv)
             self.assertIn(runtime.DOCKER_OFF, str(e.exception.code), argv)

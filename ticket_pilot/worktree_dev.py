@@ -16,10 +16,10 @@ from uuid import uuid4
 
 from . import devserver as D
 from . import runner as R
+from .dev_ports import KEY, in_session, managed_pid, record, reserved_ports
 from .proc import run
 from .storage.records import meta_get, meta_set
 
-KEY = "worktree_dev_servers"
 READY_TIMEOUT = 60
 TERM_GRACE = 5
 
@@ -81,46 +81,7 @@ def node_path(wt: Path) -> str:
     raise D.DevError(f"{wt / '.nvmrc'}: {nvm}에 Node {want} 버전을 설치해주세요")
 
 
-def in_session(pid: int, session: int | None) -> bool:
-    try:
-        return session is not None and os.getsid(pid) == session
-    except (PermissionError, ProcessLookupError):
-        return False
-
-
-def managed_pid(rec: dict | None) -> int | None:
-    """A stale PID may now belong to someone else. Our session leader carries its unique log path as sh's $0."""
-    if not rec:
-        return None
-    pid, log = rec["pid"], rec["log"]
-    if R._alive(pid) and in_session(pid, pid):
-        args = run(["ps", "-ww", "-p", str(pid), "-o", "args="], check=False).stdout.rstrip("\n")
-        if args.endswith(" " + log):
-            return pid
-    # A child can outlive the leader or run in a new process group. Check its session and the unique log.
-    if not Path(log).is_file():
-        return None
-    if Path("/proc/self/fd").is_dir():
-        for proc in Path("/proc").glob("[0-9]*"):
-            if in_session(int(proc.name), pid):
-                try:
-                    if any(os.path.realpath(fd) == log for fd in (proc / "fd").iterdir()):
-                        return pid
-                except (FileNotFoundError, PermissionError, ProcessLookupError):
-                    continue
-    else:
-        holders = run(["lsof", "-t", "--", log], check=False, timeout=10).stdout.splitlines()
-        if any(p.isdigit() and in_session(int(p), pid) for p in holders):
-            return pid
-    return None
-
-
-def record(con, path: Path | str) -> dict | None:
-    return (meta_get(con, KEY) or {}).get(str(Path(path).resolve()))
-
-
-def reserved_ports(con) -> dict[int, str]:
-    return {r["port"]: path for path, r in (meta_get(con, KEY) or {}).items() if managed_pid(r)}
+# Port/PID registry helpers moved to .dev_ports and re-exported above.
 
 
 def _port_available(port: int, *, reuse: bool = True) -> bool:
