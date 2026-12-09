@@ -265,7 +265,8 @@ class StorageTest(unittest.TestCase):
                 );
                 CREATE TABLE reviews (
                   id INTEGER PRIMARY KEY AUTOINCREMENT, pr_url TEXT, ticket_gid TEXT, head_sha TEXT, verdict TEXT,
-                  summary TEXT, body TEXT, comment_url TEXT, posted INTEGER DEFAULT 0, created_at TEXT, rework_at TEXT
+                  summary TEXT, body TEXT, comment_url TEXT, posted INTEGER DEFAULT 0, created_at TEXT, rework_at TEXT,
+                  source TEXT, manual INTEGER, agent_log TEXT
                 );
                 CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, kind TEXT, ticket_gid TEXT, message TEXT);
                 CREATE TABLE ticket_history_event_details (event_id INTEGER PRIMARY KEY, detail TEXT, block_id INTEGER) WITHOUT ROWID;
@@ -331,9 +332,9 @@ class StorageTest(unittest.TestCase):
                 INSERT INTO prs(url, run_id, ticket_gid, repo, number, state) VALUES
                   ('https://github.com/o/a/pull/1', 10, 't1', 'app', 1, 'OPEN'),
                   ('https://github.com/o/a/pull/2', 999, 'ghost_ticket', 'app', 2, 'BOGUS');
-                INSERT INTO reviews(id, pr_url, ticket_gid, head_sha, verdict) VALUES
-                  (5, 'https://github.com/o/a/pull/1', 't1', 'sha1', 'approve'),
-                  (6, 'https://github.com/o/a/pull/missing', 'ghost_ticket', 'sha2', 'weird');
+                INSERT INTO reviews(id, pr_url, ticket_gid, head_sha, verdict, source, manual, agent_log) VALUES
+                  (5, 'https://github.com/o/a/pull/1', 't1', 'sha1', 'approve', 'check', 1, 'check.log'),
+                  (6, 'https://github.com/o/a/pull/missing', 'ghost_ticket', 'sha2', 'weird', NULL, 0, NULL);
                 INSERT INTO events(id, ts, kind, ticket_gid, message) VALUES (20, '2026-10-01', 'reply', 't1', 'ok');
                 INSERT INTO ticket_history_event_details(event_id, detail, block_id) VALUES (20, 'kept', 1), (999, 'orphan', 2);
                 INSERT INTO notifications(id, ts, kind, priority, title) VALUES (7, '2026-10-01', 'deploy_done', 'bad_prio', 'ok');
@@ -352,9 +353,29 @@ class StorageTest(unittest.TestCase):
         self.assertIsNone(con.execute("SELECT stage FROM tickets WHERE gid='t_bad'").fetchone()[0])
         self.assertEqual(con.execute("SELECT count(*) FROM config_project_repos").fetchone()[0], 1)
         self.assertEqual(tuple(con.execute("SELECT run_id, ticket_gid, state FROM prs WHERE url LIKE '%/2'").fetchone()), (None, None, "CLOSED"))
-        self.assertEqual(tuple(con.execute("SELECT pr_url, ticket_gid, verdict FROM reviews WHERE id=6").fetchone()), (None, None, "blocked"))
+        self.assertEqual(tuple(con.execute("SELECT pr_url, ticket_gid, verdict, source, manual, agent_log FROM reviews WHERE id=5").fetchone()),
+                         ("https://github.com/o/a/pull/1", "t1", "approve", "check", 1, "check.log"))
+        self.assertEqual(tuple(con.execute("SELECT pr_url, ticket_gid, verdict, source, manual, agent_log FROM reviews WHERE id=6").fetchone()),
+                         (None, None, "blocked", None, 0, None))
         self.assertEqual(con.execute("SELECT count(*) FROM ticket_history_event_details").fetchone()[0], 1)
         self.assertEqual(con.execute("SELECT priority FROM notifications WHERE id=7").fetchone()[0], "info")
+
+        # Schema parity across every table in _REBUILD_ORDER compared to a fresh DB
+        with closing(sqlite3.connect(":memory:")) as fresh:
+            fresh.row_factory = sqlite3.Row
+            fresh.execute("PRAGMA foreign_keys=ON")
+            fresh.executescript(core.SCHEMA)
+            migrations.migrate_schema(fresh, lambda _con: None)
+            for table in migrations._REBUILD_ORDER:
+                fresh_cols = [(r[1], r[2], r[3], r[4], r[5]) for r in fresh.execute(f"PRAGMA table_info({table})")]
+                migrated_cols = [(r[1], r[2], r[3], r[4], r[5]) for r in con.execute(f"PRAGMA table_info({table})")]
+                self.assertEqual(migrated_cols, fresh_cols, f"column mismatch on {table}")
+                fresh_fks = {(r[3], r[2], r[6].upper()) for r in fresh.execute(f"PRAGMA foreign_key_list({table})")}
+                migrated_fks = {(r[3], r[2], r[6].upper()) for r in con.execute(f"PRAGMA foreign_key_list({table})")}
+                self.assertEqual(migrated_fks, fresh_fks, f"FK mismatch on {table}")
+                fresh_idxs = sorted(r[1] for r in fresh.execute(f"PRAGMA index_list({table})") if not r[1].startswith("sqlite_autoindex_"))
+                migrated_idxs = sorted(r[1] for r in con.execute(f"PRAGMA index_list({table})") if not r[1].startswith("sqlite_autoindex_"))
+                self.assertEqual(migrated_idxs, fresh_idxs, f"index mismatch on {table}")
 
         # AUTOINCREMENT sequences preserved past highest legacy id
         new_rid = con.execute("INSERT INTO runs(ticket_gid, repo, state) VALUES ('t1', 'app', 'active')").lastrowid
@@ -374,3 +395,31 @@ class StorageTest(unittest.TestCase):
         core.close_db(con)
         reopened = self.open_db()
         self.assertEqual(reopened.execute("PRAGMA user_version").fetchone()[0], 1)
+
+    def test_create_rebuild_table_handles_inline_comments_and_table_constraints(self):
+        with closing(sqlite3.connect(":memory:")) as con:
+            con.execute("PRAGMA foreign_keys=OFF")
+            migrations._create_rebuild_table(con, "reviews", "__rebuild_reviews")
+            review_cols = {r[1]: r[2] for r in con.execute("PRAGMA table_info(__rebuild_reviews)")}
+            self.assertEqual(review_cols.get("rework_at"), "TEXT")
+            self.assertEqual(review_cols.get("source"), "TEXT")
+            self.assertEqual(review_cols.get("manual"), "INTEGER")
+            self.assertEqual(review_cols.get("agent_log"), "TEXT")
+
+            patched_cols = dict(
+                migrations._COLUMNS,
+                checks={**migrations._COLUMNS["checks"], "future_col": "TEXT"},
+            )
+            with mock.patch.object(migrations, "_COLUMNS", patched_cols):
+                migrations._create_rebuild_table(con, "checks", "__rebuild_checks")
+            check_cols = {r[1]: r[2] for r in con.execute("PRAGMA table_info(__rebuild_checks)")}
+            self.assertEqual(check_cols.get("future_col"), "TEXT")
+            con.execute(
+                "INSERT INTO __rebuild_checks(pr_url, head_sha, name, status, future_col) "
+                "VALUES ('https://github.com/o/a/pull/1', 'sha1', 'unit', 'pass', 'ok')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                con.execute(
+                    "INSERT INTO __rebuild_checks(pr_url, head_sha, name, status, future_col) "
+                    "VALUES ('https://github.com/o/a/pull/1', 'sha1', 'unit', 'pass', 'dup')"
+                )

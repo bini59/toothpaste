@@ -467,7 +467,7 @@ def _sanitize_legacy_data(con) -> None:
     con.execute("UPDATE gardener_proposals SET run_id=NULL WHERE run_id IS NOT NULL AND run_id NOT IN (SELECT id FROM gardener_runs)")
 
 
-def _build_full_table_ddl(table: str, temp_name: str) -> str:
+def _create_rebuild_table(con, table: str, temp_name: str) -> None:
     base_ddl = _SCHEMA_TABLES[table]
     # Replace table name in CREATE TABLE IF NOT EXISTS <table>
     ddl = re.sub(
@@ -477,25 +477,20 @@ def _build_full_table_ddl(table: str, temp_name: str) -> str:
         count=1,
         flags=re.I,
     )
+    con.execute(ddl)
+    existing = _cols(con, temp_name)
     extra_cols = dict(_COLUMNS.get(table, {}))
     if table == "events":
         extra_cols.setdefault("actor", "TEXT")
-    if extra_cols:
-        # Remove columns already present in base_ddl
-        no_comments = re.sub(r"--[^\n]*", "", base_ddl)
-        existing_in_base = set(re.findall(r"\b(\w+)\s+(?:TEXT|INTEGER|REAL)\b", no_comments, re.I))
-        to_add = [(c, t) for c, t in extra_cols.items() if c not in existing_in_base]
-        if to_add:
-            close_idx = ddl.rfind(")")
-            suffix = "".join(f",\n  {c} {t}" for c, t in to_add)
-            ddl = ddl[:close_idx].rstrip() + suffix + "\n" + ddl[close_idx:]
-    return ddl
+    for col, typ in extra_cols.items():
+        if col not in existing:
+            con.execute(f"ALTER TABLE {temp_name} ADD COLUMN {col} {typ}")
 
 
 def _rebuild_table(con, table: str) -> None:
     temp_name = f"__rebuild_{table}"
     con.execute(f"DROP TABLE IF EXISTS {temp_name}")
-    con.execute(_build_full_table_ddl(table, temp_name))
+    _create_rebuild_table(con, table, temp_name)
     old_cols = [r[1] for r in con.execute(f"PRAGMA table_info({table})")]
     new_cols = {r[1] for r in con.execute(f"PRAGMA table_info({temp_name})")}
     common = [c for c in old_cols if c in new_cols]
