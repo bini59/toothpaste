@@ -21,6 +21,7 @@ from .domain import (
     review_overridden,
     ticket_source,
 )
+from .effects import active_clock
 from .proc import run
 from .project_layout import staged_by_repo, staged_pr_urls
 from .storage.queries import latest_run, run_pr
@@ -65,7 +66,7 @@ def _aws(args: Sequence[str]) -> dict[str, Any]:
 
 def next_release_at(t: datetime | None = None) -> datetime:
     c = cfg()
-    cur = t or datetime.now(_tz())
+    cur = t or active_clock().now(_tz())
     hh, mm = map(int, str(c["at"]).split(":"))
     d = cur.replace(hour=hh, minute=mm, second=0, microsecond=0)
     if d <= cur:

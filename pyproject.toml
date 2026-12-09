@@ -49,6 +49,8 @@ strict = [
   "ticket_pilot/config_runtime.py",
   "ticket_pilot/dev_ports.py",
   "ticket_pilot/domain.py",
+  "ticket_pilot/effects.py",
+  "ticket_pilot/effects_default.py",
   "ticket_pilot/guide.py",
   "ticket_pilot/http_api/__init__.py",
   "ticket_pilot/integrations/__init__.py",

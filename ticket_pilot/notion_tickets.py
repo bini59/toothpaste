@@ -1,6 +1,7 @@
 """Project-scoped Notion filters, ticket projection and queue preview."""
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import shlex
@@ -9,6 +10,7 @@ from dataclasses import dataclass, field
 
 from . import milestone_state as milestone, notion, notion_membership
 from .domain import notion_ticket_key
+from .effects import active_effects
 from .runtime import ROOT
 from .storage.config_io import effective_config, read_config
 from .storage.records import event, meta_get, meta_set
@@ -474,9 +476,18 @@ def fetch(con, projects, work_tag, *, through=None):
             return {key: Listing(error=str(e))}
     accounts, running_by_project = prepare_fetch(con, selected, track_runs=through is None)
     track_runs = through is None
+    eff = active_effects()
+    if eff is not None and eff.deterministic:
+        return dict(
+            fetch_project(p, projects, work_tag, accounts, running_by_project, track_runs=track_runs)
+            for p in selected
+        )
+    parent_ctx = contextvars.copy_context()
     with ThreadPoolExecutor(max_workers=min(FETCH_MAX_WORKERS, len(selected))) as pool:
         results = pool.map(
-            lambda p: fetch_project(p, projects, work_tag, accounts, running_by_project, track_runs=track_runs),
+            lambda p: parent_ctx.copy().run(
+                fetch_project, p, projects, work_tag, accounts, running_by_project, track_runs=track_runs
+            ),
             selected,
         )
         return dict(results)

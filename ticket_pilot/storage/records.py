@@ -2,7 +2,8 @@
 
 import json
 import threading
-from datetime import datetime, timezone
+
+from ..effects import active_clock
 
 NOTIFICATION_PRIORITIES = ("urgent", "action", "info")
 NOTIFICATION_PRIORITY_SET = frozenset(NOTIFICATION_PRIORITIES)
@@ -55,7 +56,7 @@ def resolve_notification_priority(kind: str | None, title: str | None = None, pr
 
 
 def now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return active_clock().now_iso()
 
 
 _ACTOR = threading.local()

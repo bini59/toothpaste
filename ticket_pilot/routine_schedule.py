@@ -7,6 +7,8 @@ from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .effects import active_clock
+
 SCHEDULE_KINDS = ("interval", "daily", "weekly", "cron")
 DEFAULT_TIMEZONE = "Asia/Seoul"
 MAX_INTERVAL_MIN = 525_600
@@ -29,7 +31,7 @@ class RoutineConflict(RoutineError):
 
 
 def _now_dt(clock: datetime | Callable[[], datetime] | None = None) -> datetime:
-    dt = clock() if callable(clock) else (clock if clock is not None else datetime.now(timezone.utc))
+    dt = clock() if callable(clock) else (clock if clock is not None else active_clock().now_utc())
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)

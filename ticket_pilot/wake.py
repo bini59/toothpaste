@@ -9,11 +9,11 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from contextlib import contextmanager
 from pathlib import Path
 
 from . import runtime
+from .effects import active_clock, active_effects
 from .storage import records
 
 AUTOMATION_TARGETS = ("dispatch", "review", "diff", "cleanup", "gardener")
@@ -96,7 +96,7 @@ def ready_targets(payload: dict | None, *, now_ts: float | None = None, debounce
                   max_wait_s: float = MAX_DEBOUNCE_S, respect_debounce: bool = True) -> list[str]:
     if not payload or not payload.get("targets"):
         return []
-    t = time.time() if now_ts is None else now_ts
+    t = active_clock().time() if now_ts is None else now_ts
     due_at = payload.get("due_at") or {}
     out: list[str] = []
     for tgt in payload["targets"]:
@@ -118,7 +118,7 @@ def wait_remaining(payload: dict | None, *, now_ts: float | None = None, debounc
                    max_wait_s: float = MAX_DEBOUNCE_S) -> float | None:
     if not payload or not payload.get("targets"):
         return None
-    t = time.time() if now_ts is None else now_ts
+    t = active_clock().time() if now_ts is None else now_ts
     rem = min(_target_ready_at(payload, tgt, debounce_s=debounce_s, max_wait_s=max_wait_s) - t
               for tgt in payload["targets"])
     return 0.0 if rem <= 0 else rem
@@ -252,7 +252,7 @@ def request(targets, reason: str = "", *, con=None, base=None, spawn: bool = Fal
     if p is None:
         return None
     sig = signal_path(base=p)
-    ts = time.time() if now_ts is None else float(now_ts)
+    ts = active_clock().time() if now_ts is None else float(now_ts)
     delay = float(delay_s or 0.0)
     with _signal_lock(p):
         existing = _read_signal(sig) or {}
@@ -309,7 +309,8 @@ def request(targets, reason: str = "", *, con=None, base=None, spawn: bool = Fal
             payload["scope"] = scope
         _write_atomic(sig, payload)
     nudge()
-    if spawn and not runtime.docker() and not watcher_running(base=p):
+    eff = active_effects()
+    if spawn and not runtime.docker() and not (eff is not None and eff.deterministic) and not watcher_running(base=p):
         try:
             spawn_drain(base=p)
         except OSError:
@@ -511,13 +512,13 @@ def _drain_ready(p: Path, *, debounce_s: float, max_wait_s: float, poll_s: float
                 due_at = payload.get("due_at") or {}
                 if all(t in due_at for t in payload["targets"]) and rem > max(max_wait_s, debounce_s):
                     return ran
-                time.sleep(min(rem, poll_s))
+                active_clock().sleep(min(rem, poll_s))
                 continue
             if tick_busy(base=p):
                 if busy_deadline is None:
-                    busy_deadline = time.monotonic() + 30.0
-                if time.monotonic() < busy_deadline:
-                    time.sleep(min(0.1, poll_s or 0.05))
+                    busy_deadline = active_clock().monotonic() + 30.0
+                if active_clock().monotonic() < busy_deadline:
+                    active_clock().sleep(min(0.1, poll_s or 0.05))
                     continue
                 return ran
             busy_deadline = None

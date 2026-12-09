@@ -1,6 +1,7 @@
 """Import tickets from Asana, GitHub Issues and Notion into SQLite."""
 from __future__ import annotations
 
+import contextvars
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +11,7 @@ from . import milestone_state as M
 from . import notion_tickets
 from .config_runtime import project_map, settings
 from .domain import issue_ref  # noqa: F401
+from .effects import active_effects
 from .integrations.asana import AsanaError, TASK_FIELDS, asana, asana_all, asana_workspace
 from .proc import run
 from .staging import record_configuration_errors, restage
@@ -73,16 +75,21 @@ def _fetch_github_issues(gh_slugs: list[str]) -> dict[str, object]:
     unique = list(dict.fromkeys(gh_slugs))
     if not unique:
         return {}
-    if len(unique) == 1:
-        gh = unique[0]
-        try:
-            return {gh: _open_issues(gh)}
-        except Exception as exc:  # noqa: BLE001
-            return {gh: exc}
+    eff = active_effects()
+    if len(unique) == 1 or (eff is not None and eff.deterministic):
+        out: dict[str, object] = {}
+        for gh in unique:
+            try:
+                out[gh] = _open_issues(gh)
+            except Exception as exc:  # noqa: BLE001
+                out[gh] = exc
+        return out
+
+    parent_ctx = contextvars.copy_context()
 
     def fetch_one(gh: str):
         try:
-            return gh, _open_issues(gh)
+            return gh, parent_ctx.copy().run(_open_issues, gh)
         except Exception as exc:  # noqa: BLE001
             return gh, exc
 
@@ -187,12 +194,15 @@ def _fetch_asana(workspace: str, mapped: set[str], hidden: set[str], existing_gi
                 dep_gids.append(dgid)
 
     dep_cache: dict[str, dict] = {}
-    if len(dep_gids) == 1:
-        dgid = dep_gids[0]
-        dep_cache[dgid] = asana("GET", f"/tasks/{dgid}", {"opt_fields": "name,completed"})["data"]
+    eff = active_effects()
+    if len(dep_gids) == 1 or (len(dep_gids) > 1 and eff is not None and eff.deterministic):
+        for dgid in dep_gids:
+            dep_cache[dgid] = asana("GET", f"/tasks/{dgid}", {"opt_fields": "name,completed"})["data"]
     elif len(dep_gids) > 1:
+        parent_ctx = contextvars.copy_context()
+
         def fetch_dep(dgid: str):
-            return dgid, asana("GET", f"/tasks/{dgid}", {"opt_fields": "name,completed"})["data"]
+            return dgid, parent_ctx.copy().run(asana, "GET", f"/tasks/{dgid}", {"opt_fields": "name,completed"})["data"]
 
         with ThreadPoolExecutor(max_workers=min(SYNC_MAX_WORKERS, len(dep_gids))) as pool:
             dep_cache = dict(pool.map(fetch_dep, dep_gids))
@@ -209,12 +219,18 @@ def _fetch_asana(workspace: str, mapped: set[str], hidden: set[str], existing_gi
                     raise  # A failed lookup cannot tell us whether the ticket is still assigned.
                 return gid, None
 
-        if len(gone) == 1:
-            gid, val = fetch_gone(gone[0])
-            gone_results[gid] = val
+        if len(gone) == 1 or (eff is not None and eff.deterministic):
+            for gid in gone:
+                _, val = fetch_gone(gid)
+                gone_results[gid] = val
         else:
+            parent_ctx = contextvars.copy_context()
+
+            def fetch_gone_ctx(gid: str):
+                return parent_ctx.copy().run(fetch_gone, gid)
+
             with ThreadPoolExecutor(max_workers=min(SYNC_MAX_WORKERS, len(gone))) as pool:
-                gone_results = dict(pool.map(fetch_gone, gone))
+                gone_results = dict(pool.map(fetch_gone_ctx, gone))
     return {"tasks": tasks, "dep_cache": dep_cache, "me": me, "gone": gone_results}
 
 
@@ -358,11 +374,13 @@ def sync(log=print) -> dict:
     notion_listings = {} if not sources else (
         notion_tickets.fetch(con, sources, st["asana_tag"]) if not use_notion_prefetch else {}
     )
-    if len(work) == 1:
-        results = [work[0]()]
+    eff = active_effects()
+    if len(work) == 1 or (len(work) > 1 and eff is not None and eff.deterministic):
+        results = [fn() for fn in work]
     elif len(work) > 1:
+        parent_ctx = contextvars.copy_context()
         with ThreadPoolExecutor(max_workers=min(SYNC_MAX_WORKERS, len(work))) as pool:
-            results = list(pool.map(lambda fn: fn(), work))
+            results = list(pool.map(lambda fn: parent_ctx.copy().run(fn), work))
     else:
         results = []
     for kind, key, val in results:

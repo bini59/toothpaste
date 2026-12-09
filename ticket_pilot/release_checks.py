@@ -9,6 +9,7 @@ import subprocess
 from urllib.parse import urlencode
 
 from . import proc
+from .effects import active_effects
 from .integrations import github
 
 
@@ -27,6 +28,9 @@ class StagingAdvanced(AwaitingTests):
 
 
 def gh_api(endpoint, *, paginate=False, env=None):
+    if (eff := active_effects()) is not None:
+        args = ["api", endpoint, *(["--paginate", "--slurp"] if paginate else [])]
+        return json.loads(eff.github.run(args, timeout=30).stdout or "{}")
     command = ["gh", "api", endpoint]
     if paginate:
         command += ["--paginate", "--slurp"]
@@ -128,7 +132,7 @@ def merge_deployment_pr(repository, number, *, base, method, approved_head=None)
     if repository != PUBLIC_REPOSITORY or base != "main":
         return None
     # The host uses toothpaste's GitHub connection. Actions uses its job token directly.
-    api_get = partial(gh_api, env=github.gh_env())
+    api_get = partial(gh_api, env=None if active_effects() is not None else github.gh_env())
     api = f"repos/{repository}"
     pr = api_get(f"{api}/pulls/{number}")
     if pr["base"]["ref"] != base:

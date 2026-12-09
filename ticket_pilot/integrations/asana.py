@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from .. import config_runtime, secrets
+from ..effects import active_effects
 
 
 class AsanaError(RuntimeError):
@@ -66,7 +67,7 @@ def _fixture(path: str) -> dict[str, Any]:
     raise AsanaError(f"fixture miss: {path}")
 
 
-def asana(method: str, path: str, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None) -> dict[str, Any]:
+def _raw_asana(method: str, path: str, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None) -> dict[str, Any]:
     if not config_runtime.settings().get("asana_enabled", True):
         raise AsanaError("Asana 사용이 꺼져 있어요. 설정 → Asana 연결에서 켜세요")
     if os.environ.get("TP_ASANA_FIXTURE"):
@@ -86,17 +87,54 @@ def asana(method: str, path: str, params: dict[str, Any] | None = None, body: di
         raise AsanaError(f"{method} {path} -> {e.code}: {e.read()[:400]!r}", e.code) from None
 
 
-def asana_all(path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+def _raw_asana_all(path: str, params: dict[str, Any], *, use_raw: bool = False) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     query = dict(params, limit=100)
     while True:
-        j = asana("GET", path, query)
+        j = _raw_asana("GET", path, query) if use_raw else asana("GET", path, query)
         out += cast(list[dict[str, Any]], j.get("data", []))
         next_page = cast(dict[str, Any], j.get("next_page") or {})
         nxt: Any = next_page.get("offset")
         if not nxt:
             return out
         query["offset"] = nxt
+
+
+def _raw_asana_comments(gid: str, *, use_raw: bool = False) -> list[dict[str, Any]]:
+    params = {"opt_fields": "type,resource_subtype,text,created_by.name,created_at"}
+    st = _raw_asana_all(f"/tasks/{gid}/stories", params, use_raw=True) if use_raw else asana_all(f"/tasks/{gid}/stories", params)
+    return [s for s in st if s.get("type") == "comment" or s.get("resource_subtype") == "comment_added"]
+
+
+class DefaultAsanaClient:
+    """Default AsanaClient backed by urllib and settings/fixture resolution."""
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return _raw_asana(method, path, params=params, body=body)
+
+    def paginate(self, path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        return _raw_asana_all(path, params, use_raw=True)
+
+    def comments(self, gid: str) -> list[dict[str, Any]]:
+        return _raw_asana_comments(gid, use_raw=True)
+
+
+def asana(method: str, path: str, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    if (eff := active_effects()) is not None:
+        return eff.asana.request(method, path, params=params, body=body)
+    return _raw_asana(method, path, params=params, body=body)
+
+
+def asana_all(path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+    if (eff := active_effects()) is not None:
+        return eff.asana.paginate(path, params)
+    return _raw_asana_all(path, params)
 
 
 TASK_FIELDS: str = ",".join([
@@ -108,5 +146,6 @@ TASK_FIELDS: str = ",".join([
 
 
 def asana_comments(gid: str) -> list[dict[str, Any]]:
-    st = asana_all(f"/tasks/{gid}/stories", {"opt_fields": "type,resource_subtype,text,created_by.name,created_at"})
-    return [s for s in st if s.get("type") == "comment" or s.get("resource_subtype") == "comment_added"]
+    if (eff := active_effects()) is not None:
+        return eff.asana.comments(gid)
+    return _raw_asana_comments(gid)
