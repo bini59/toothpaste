@@ -312,7 +312,7 @@ def _docker(args: list[str], timeout: int) -> str:
     try:
         q = run(["docker", *args], cwd="/", env=env, check=False, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
-        raise DockerError(f"docker {' '.join(args[:2])}: {str(e)[-300:]}", [])
+        raise DockerError(f"docker {' '.join(args[:2])}: {str(e)[-300:]}", []) from e
     if q.returncode:
         raise DockerError(f"docker {' '.join(args[:2])}: {(q.stderr or q.stdout).strip()[-300:] or q.returncode}", [])
     return q.stdout
@@ -338,7 +338,7 @@ def compose_down(path: str) -> list[str]:
         _docker(["info", "--format", "{{.ServerVersion}}"], timeout=30)
     except DockerError:
         return []  # Docker Desktop not running
-    fmt = "{{.ID}}\t{{.Names}}\t{{.Label \"%s\"}}\t{{.Label \"%s\"}}" % (COMPOSE_PROJECT, COMPOSE_DIR)
+    fmt = f'{{{{.ID}}}}\t{{{{.Names}}}}\t{{{{.Label "{COMPOSE_PROJECT}"}}}}\t{{{{.Label "{COMPOSE_DIR}"}}}}'
     out = _docker(["ps", "-a", "--filter", f"label={COMPOSE_DIR}", "--format", fmt], timeout=30)
     paths = {path.rstrip("/"), os.path.realpath(path)}
     mine: dict[str, list[tuple[str, str]]] = {}  # project: [(id, name)]
@@ -376,7 +376,7 @@ def _drop_network(nid: str, project: str) -> None:
         return
     try:
         info = _docker(["network", "inspect", "--format",
-                        "{{index .Labels \"%s\"}}\t{{len .Containers}}\t{{.Name}}" % COMPOSE_PROJECT, nid], timeout=30)
+                        f'{{{{index .Labels "{COMPOSE_PROJECT}"}}}}\t{{{{len .Containers}}}}\t{{{{.Name}}}}', nid], timeout=30)
         label, count, name = (info.strip().split("\t") + ["", "", ""])[:3]
         if label != project or count != "0" or not name:
             return

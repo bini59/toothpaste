@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
 
 from . import core, routines, runner
 from .routines import RoutineConflict, RoutineError, RoutineNotFound

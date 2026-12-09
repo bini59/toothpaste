@@ -11,7 +11,6 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
-import time
 import unittest
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -26,7 +25,6 @@ from ticket_pilot import (
     config as G,
     core,
     gardener,
-    precheck,
     review_findings,
     runner,
     server as S,

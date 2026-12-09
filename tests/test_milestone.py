@@ -597,7 +597,8 @@ class MilestoneTest(unittest.TestCase):
             urls[gid] = self.pr(gid, "OPEN", "staging")
             kind = "review_approved" if gid == "T" else "review"  # both granular and legacy review kinds resolve href
             N.add(self.con, kind, gid, "b", urls[gid], gid)  # what review_save would store (it skips milestone work)
-        href = lambda: {a["ticket_gid"]: a["href"] for a in self.alerts()}
+        def href():
+            return {a["ticket_gid"]: a["href"] for a in self.alerts()}
         self.assertEqual(href(), {"T": "#projects/pul%20sar/board", "A": "#milestones/P1", MS: "#milestones/P1"})
         self.assertEqual(self.alerts()[-1]["pr_url"], urls["T"])
         self.con.execute("UPDATE tickets SET project_gid='G2' WHERE gid='T'")  # its Asana project's tp project wins

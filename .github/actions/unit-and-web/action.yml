@@ -1,5 +1,5 @@
 name: Unit and web checks
-description: Run the Python unit suite and build and check the web app in parallel.
+description: Run the Python unit suite, ruff/pyright checks, and web build/check in parallel.
 runs:
   using: composite
   steps:
@@ -11,6 +11,20 @@ runs:
         node-version: "24"  # runs the .ts check directly
         cache: npm
         cache-dependency-path: web/package-lock.json
+    - name: Cache Python dev tools
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cache/pip
+          ~/.cache/pyright-python
+        key: py-dev-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pyproject.toml') }}
+    - name: Install Python dev tools (ruff, pyright)
+      shell: bash
+      run: |
+        python3 -m venv "$RUNNER_TEMP/py-dev"
+        python3 -c 'import tomllib; print("\n".join(tomllib.load(open("pyproject.toml", "rb"))["dependency-groups"]["dev"]))' > "$RUNNER_TEMP/py-dev-req.txt"
+        PIP_CACHE_DIR="$HOME/.cache/pip" "$RUNNER_TEMP/py-dev/bin/python" -m pip install --disable-pip-version-check -r "$RUNNER_TEMP/py-dev-req.txt"
+        echo "$RUNNER_TEMP/py-dev/bin" >> "$GITHUB_PATH"
     - name: Cache web/node_modules
       id: web-node-modules
       uses: actions/cache@v4
@@ -25,7 +39,7 @@ runs:
         mkdir -p "$RUNNER_TEMP/site"
         echo 'import socket; socket.getfqdn = lambda name="": name or socket.gethostname()' > "$RUNNER_TEMP/site/sitecustomize.py"
         echo "PYTHONPATH=$RUNNER_TEMP/site" >> "$GITHUB_ENV"
-    - name: Run Python unit tests and web checks in parallel
+    - name: Run Python unit tests, lint/type checks, and web checks in parallel
       shell: bash
       env:
         WEB_CACHE_HIT: ${{ steps.web-node-modules.outputs.cache-hit }}
@@ -45,11 +59,23 @@ runs:
         ) >"$RUNNER_TEMP/web.log" 2>&1 &
         web_pid=$!
 
+        (
+          set -e
+          t0=$(date +%s)
+          RUFF_CACHE_DIR="$RUNNER_TEMP/ruff-cache" ruff check .
+          PYRIGHT_PYTHON_CACHE_DIR="$HOME/.cache" PYRIGHT_PYTHON_IGNORE_WARNINGS=1 pyright
+          echo "lint: $(($(date +%s)-t0))s"
+        ) >"$RUNNER_TEMP/lint.log" 2>&1 &
+        lint_pid=$!
+
         py_rc=0
         python3 scripts/run_unit_tests.py || py_rc=$?
 
         web_rc=0
         wait "$web_pid" || web_rc=$?
+
+        lint_rc=0
+        wait "$lint_pid" || lint_rc=$?
 
         if [ "$web_rc" -eq 0 ]; then
           echo "::group::Web build and check"
@@ -60,11 +86,20 @@ runs:
           cat "$RUNNER_TEMP/web.log"
         fi
 
+        if [ "$lint_rc" -eq 0 ]; then
+          echo "::group::Python lint and type checks (ruff, pyright)"
+          cat "$RUNNER_TEMP/lint.log"
+          echo "::endgroup::"
+        else
+          echo "::error::Python lint and type checks failed (exit $lint_rc)"
+          cat "$RUNNER_TEMP/lint.log"
+        fi
+
         if [ "$py_rc" -ne 0 ]; then
           echo "::error::Python unit tests failed (exit $py_rc)"
         fi
 
-        if [ "$py_rc" -ne 0 ] || [ "$web_rc" -ne 0 ]; then
-          echo "Parallel checks failed (Python exit: $py_rc, Web exit: $web_rc)"
+        if [ "$py_rc" -ne 0 ] || [ "$web_rc" -ne 0 ] || [ "$lint_rc" -ne 0 ]; then
+          echo "Parallel checks failed (Python exit: $py_rc, Web exit: $web_rc, Lint exit: $lint_rc)"
           exit 1
         fi

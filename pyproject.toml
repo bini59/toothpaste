@@ -1,0 +1,82 @@
+[project]
+name = "ticket-pilot"
+version = "0.0.0"
+description = "Ticket-driven autonomous coding pipeline (stdlib-only runtime)"
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+dev = [
+  "ruff==0.17.6",
+  "pyright==1.1.414",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+extend-exclude = ["data", "web", "docker/.update"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "BLE", "UP"]
+ignore = [
+  "E501",   # long strings, URLs, and Korean copy
+  "B905",   # intentional unequal-length zip() calls
+  "UP017",  # gradual timezone.utc -> datetime.UTC migration
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+[tool.pyright]
+include = ["ticket_pilot", "scripts"]
+exclude = ["**/__pycache__", "data", "web", "tests"]
+pythonVersion = "3.11"
+pythonPlatform = "All"
+typeCheckingMode = "basic"
+strict = [
+  "scripts/run_unit_tests.py",
+  "ticket_pilot/__init__.py",
+  "ticket_pilot/guide.py",
+  "ticket_pilot/http_api/__init__.py",
+  "ticket_pilot/storage/__init__.py",
+  "ticket_pilot/storage/connection.py",
+  "ticket_pilot/storage/schema.py",
+  "ticket_pilot/storage/settings_backup.py",
+]
+ignore = [
+  "ticket_pilot/accounts.py",
+  "ticket_pilot/agents/codex.py",
+  "ticket_pilot/agents/stream.py",
+  "ticket_pilot/antigravity.py",
+  "ticket_pilot/automation.py",
+  "ticket_pilot/checks.py",
+  "ticket_pilot/cleanup.py",
+  "ticket_pilot/codex_usage.py",
+  "ticket_pilot/config_store.py",
+  "ticket_pilot/core.py",
+  "ticket_pilot/deploy.py",
+  "ticket_pilot/diffs.py",
+  "ticket_pilot/dispatch.py",
+  "ticket_pilot/gardener/proposals.py",
+  "ticket_pilot/gardener/runs.py",
+  "ticket_pilot/http_api/routines.py",
+  "ticket_pilot/http_api/skills.py",
+  "ticket_pilot/http_api/tickets.py",
+  "ticket_pilot/milestone.py",
+  "ticket_pilot/notion.py",
+  "ticket_pilot/notion_stages.py",
+  "ticket_pilot/notion_write.py",
+  "ticket_pilot/pipeline.py",
+  "ticket_pilot/release.py",
+  "ticket_pilot/review.py",
+  "ticket_pilot/routine_builder.py",
+  "ticket_pilot/runner.py",
+  "ticket_pilot/skills.py",
+  "ticket_pilot/tick.py",
+  "ticket_pilot/ticket_sync.py",
+  "ticket_pilot/track.py",
+  "ticket_pilot/wake.py",
+  "ticket_pilot/worktree_dev.py",
+]

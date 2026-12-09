@@ -188,7 +188,7 @@ def cmd_config(a):
             try:
                 val = json.loads(a.value)
             except json.JSONDecodeError:
-                raise SystemExit(f"값은 JSON이어야 해요 (문자열은 따옴표까지: '\"staging\"'): {a.value}")
+                raise SystemExit(f"값은 JSON이어야 해요 (문자열은 따옴표까지: '\"staging\"'): {a.value}") from None
             _print_changes(G.set_path(a.path, val, actor="cli", dry_run=a.dry_run))
         elif a.op == "export":
             doc = G.export(a.file)

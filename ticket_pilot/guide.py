@@ -21,7 +21,7 @@ def sections() -> dict[str, str]:
 
 
 def topics() -> str:
-    lines = []
+    lines: list[str] = []
     for key, body in sections().items():
         title, desc = body.split("\n")[0].split(" · ", 1)[1], body.split("\n")[1]
         lines.append(f"  {key:<10} {title}: {desc}")

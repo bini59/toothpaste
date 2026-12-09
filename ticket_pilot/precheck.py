@@ -26,11 +26,11 @@ def release_steps(*, include_milestones: bool = True):
     for name, step in steps:
         try:
             step()
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001
             traceback.print_exc()
             try:
                 _record_error(name, error)
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass  # Even a failed error write must leave the remaining release steps runnable.
 
 
@@ -101,7 +101,7 @@ def review(*, release_state: dict | None = None, wake_context: dict | None = Non
     for name, step in steps:
         try:
             step()
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001
             traceback.print_exc()
             _record_error(name, error)
     return len(pipeline.review_queue())

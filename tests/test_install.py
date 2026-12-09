@@ -1,5 +1,4 @@
 """Host installer entry points, using temporary paths and fake service commands and curl."""
-import json
 import os
 import re
 import shutil

@@ -305,7 +305,8 @@ class DispatchTest(DispatchFixture):
                 mock.patch.object(cleanup, "_listening_in", return_value=["test server"]) as listeners, \
                 mock.patch.object(cleanup, "docker_prune"), \
                 mock.patch.object(cleanup, "remove", return_value="removed") as remove:
-            scan = lambda: cleanup.cleanup_scan(log=lambda *_: None)
+            def scan():
+                return cleanup.cleanup_scan(log=lambda *_: None)
             self.assertEqual(scan()["kept"], 1)
             self.assertIsNotNone(core.meta_get(self.con, f"dispatch_pending:{path}"))
             remove.assert_not_called()

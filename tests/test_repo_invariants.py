@@ -5,6 +5,7 @@ import ast
 import re
 import subprocess
 import sys
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -36,6 +37,104 @@ WORKTREE_REMOVE_ALLOWLIST = {
     "ticket_pilot/runner.py",
     "ticket_pilot/cleanup.py",
 }
+
+# Existing non-strict files under ticket_pilot/ and scripts/ (TOOTHPASTE-294).
+# Any brand-new Python file in those directories must be added to [tool.pyright].strict instead.
+PYRIGHT_LEGACY_NON_STRICT = frozenset({
+    "ticket_pilot/accounts.py",
+    "ticket_pilot/agent_instructions.py",
+    "ticket_pilot/agents/__init__.py",
+    "ticket_pilot/agents/agy.py",
+    "ticket_pilot/agents/claude.py",
+    "ticket_pilot/agents/codex.py",
+    "ticket_pilot/agents/stream.py",
+    "ticket_pilot/antigravity.py",
+    "ticket_pilot/asana_write.py",
+    "ticket_pilot/automation.py",
+    "ticket_pilot/briefs.py",
+    "ticket_pilot/chat.py",
+    "ticket_pilot/chat_usage.py",
+    "ticket_pilot/checks.py",
+    "ticket_pilot/cleanup.py",
+    "ticket_pilot/cli.py",
+    "ticket_pilot/codex_usage.py",
+    "ticket_pilot/config.py",
+    "ticket_pilot/config_schema.py",
+    "ticket_pilot/config_store.py",
+    "ticket_pilot/config_trials.py",
+    "ticket_pilot/config_validation.py",
+    "ticket_pilot/core.py",
+    "ticket_pilot/deploy.py",
+    "ticket_pilot/dev_package.py",
+    "ticket_pilot/devserver.py",
+    "ticket_pilot/diffs.py",
+    "ticket_pilot/dispatch.py",
+    "ticket_pilot/docker_update.py",
+    "ticket_pilot/docker_update_manager.py",
+    "ticket_pilot/gardener/__init__.py",
+    "ticket_pilot/gardener/common.py",
+    "ticket_pilot/gardener/proposals.py",
+    "ticket_pilot/gardener/prose_audit.py",
+    "ticket_pilot/gardener/recurrence.py",
+    "ticket_pilot/gardener/runs.py",
+    "ticket_pilot/gardener/signals.py",
+    "ticket_pilot/gardener/state.py",
+    "ticket_pilot/http_api/agent_mcp.py",
+    "ticket_pilot/http_api/chat.py",
+    "ticket_pilot/http_api/connections.py",
+    "ticket_pilot/http_api/gardener.py",
+    "ticket_pilot/http_api/operations.py",
+    "ticket_pilot/http_api/routes.py",
+    "ticket_pilot/http_api/routines.py",
+    "ticket_pilot/http_api/settings.py",
+    "ticket_pilot/http_api/skills.py",
+    "ticket_pilot/http_api/stream.py",
+    "ticket_pilot/http_api/tickets.py",
+    "ticket_pilot/lan.py",
+    "ticket_pilot/mcp_config.py",
+    "ticket_pilot/metrics.py",
+    "ticket_pilot/metrics_ci.py",
+    "ticket_pilot/metrics_usage.py",
+    "ticket_pilot/migrate.py",
+    "ticket_pilot/milestone.py",
+    "ticket_pilot/mode.py",
+    "ticket_pilot/notifications.py",
+    "ticket_pilot/notion.py",
+    "ticket_pilot/notion_membership.py",
+    "ticket_pilot/notion_stages.py",
+    "ticket_pilot/notion_tickets.py",
+    "ticket_pilot/notion_write.py",
+    "ticket_pilot/onboard.py",
+    "ticket_pilot/pipeline.py",
+    "ticket_pilot/pr_tracking.py",
+    "ticket_pilot/precheck.py",
+    "ticket_pilot/release.py",
+    "ticket_pilot/release_checks.py",
+    "ticket_pilot/review.py",
+    "ticket_pilot/review_findings.py",
+    "ticket_pilot/routine_builder.py",
+    "ticket_pilot/routine_lifecycle.py",
+    "ticket_pilot/routine_schedule.py",
+    "ticket_pilot/routine_store.py",
+    "ticket_pilot/routines.py",
+    "ticket_pilot/runner.py",
+    "ticket_pilot/server.py",
+    "ticket_pilot/setup.py",
+    "ticket_pilot/skills.py",
+    "ticket_pilot/storage/migrations.py",
+    "ticket_pilot/storage/records.py",
+    "ticket_pilot/sysjobs.py",
+    "ticket_pilot/themes.py",
+    "ticket_pilot/tick.py",
+    "ticket_pilot/ticket_history.py",
+    "ticket_pilot/ticket_sync.py",
+    "ticket_pilot/ticket_write.py",
+    "ticket_pilot/track.py",
+    "ticket_pilot/update.py",
+    "ticket_pilot/usage.py",
+    "ticket_pilot/wake.py",
+    "ticket_pilot/worktree_dev.py",
+})
 
 TOKEN_SINKS = {
     "print",
@@ -848,6 +947,63 @@ def check_ci_workflows(test_yml: str, staging_yml: str) -> list[str]:
     return errors
 
 
+def check_pyright_config(
+    pyproject: dict,
+    py_files: list[str],
+    legacy_non_strict: set[str] | frozenset[str],
+) -> list[str]:
+    """Ensure stdlib-only runtime, exact dev tool pins, and strict pyright coverage for new Python files."""
+    errors: list[str] = []
+    deps = pyproject.get("project", {}).get("dependencies")
+    if deps != []:
+        errors.append(f"pyproject.toml: [project].dependencies must be empty (stdlib-only runtime), got {deps!r}")
+
+    dev_deps = pyproject.get("dependency-groups", {}).get("dev")
+    if not isinstance(dev_deps, list):
+        errors.append("pyproject.toml: [dependency-groups].dev must be a list")
+    else:
+        for tool in ("ruff", "pyright"):
+            if not any(isinstance(item, str) and re.fullmatch(rf"{tool}==[0-9][0-9A-Za-z._-]*", item) for item in dev_deps):
+                errors.append(f"pyproject.toml: [dependency-groups].dev must pin {tool}==<version>")
+
+    pyright_cfg = pyproject.get("tool", {}).get("pyright", {})
+    strict_list = pyright_cfg.get("strict", [])
+    ignore_list = pyright_cfg.get("ignore", [])
+    if not isinstance(strict_list, list) or not isinstance(ignore_list, list):
+        errors.append("pyproject.toml: [tool.pyright].strict and ignore must be lists")
+        return errors
+
+    py_file_set = set(py_files)
+    strict_set = set(strict_list)
+    ignore_set = set(ignore_list)
+
+    if len(strict_list) != len(strict_set):
+        errors.append("pyproject.toml: duplicate entries in [tool.pyright].strict")
+    if len(ignore_list) != len(ignore_set):
+        errors.append("pyproject.toml: duplicate entries in [tool.pyright].ignore")
+
+    missing_strict = sorted(strict_set - py_file_set)
+    if missing_strict:
+        errors.append(f"pyproject.toml: nonexistent paths in [tool.pyright].strict: {missing_strict}")
+    missing_ignore = sorted(ignore_set - py_file_set)
+    if missing_ignore:
+        errors.append(f"pyproject.toml: nonexistent paths in [tool.pyright].ignore: {missing_ignore}")
+
+    overlap = sorted(strict_set & ignore_set)
+    if overlap:
+        errors.append(f"pyproject.toml: paths appear in both strict and ignore: {overlap}")
+
+    untracked_new = sorted(py_file_set - strict_set - set(legacy_non_strict))
+    if untracked_new:
+        errors.append(f"pyproject.toml: new Python files must be added to [tool.pyright].strict: {untracked_new}")
+
+    ignored_new = sorted(ignore_set - set(legacy_non_strict))
+    if ignored_new:
+        errors.append(f"pyproject.toml: new/strict files must not be added to [tool.pyright].ignore: {ignored_new}")
+
+    return errors
+
+
 class RepoInvariantsTest(unittest.TestCase):
     def test_python_stdlib_only(self):
         script_locals = {"ticket_pilot"} | {p.stem for p in SCRIPTS_DIR.glob("*.py")}
@@ -869,8 +1025,7 @@ class RepoInvariantsTest(unittest.TestCase):
         proc = subprocess.run(
             ["git", "ls-files", "-z"],
             cwd=ROOT,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             check=True,
         )
         tracked = [p for p in proc.stdout.decode("utf-8", errors="replace").split("\0") if p]
@@ -1020,6 +1175,48 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertTrue(check_ci_workflows(test_yml.replace("github.run_id", "github.ref"), staging_yml))
         self.assertTrue(check_ci_workflows(test_yml.replace('"mode"', '"extra"'), staging_yml))
         self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace("needs: [staging-ubuntu, staging-macos]", "needs: [staging-ubuntu]")))
+
+    def test_pyright_config_and_new_file_strictness(self):
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        py_files = [_rel(p) for p in _iter_py_files(TICKET_PILOT_DIR, SCRIPTS_DIR)]
+        self.assertEqual(check_pyright_config(pyproject, py_files, PYRIGHT_LEGACY_NON_STRICT), [])
+
+    def test_pyright_config_negative_self_tests(self):
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        py_files = [_rel(p) for p in _iter_py_files(TICKET_PILOT_DIR, SCRIPTS_DIR)]
+
+        bad_deps = {**pyproject, "project": {**pyproject["project"], "dependencies": ["requests"]}}
+        self.assertTrue(check_pyright_config(bad_deps, py_files, PYRIGHT_LEGACY_NON_STRICT))
+
+        bad_pin = {**pyproject, "dependency-groups": {"dev": ["ruff>=0.17.0", "pyright==1.1.414"]}}
+        self.assertTrue(check_pyright_config(bad_pin, py_files, PYRIGHT_LEGACY_NON_STRICT))
+
+        new_file = [*py_files, "ticket_pilot/new_module.py"]
+        self.assertTrue(check_pyright_config(pyproject, new_file, PYRIGHT_LEGACY_NON_STRICT))
+
+        bad_ignore = {
+            **pyproject,
+            "tool": {
+                **pyproject["tool"],
+                "pyright": {
+                    **pyproject["tool"]["pyright"],
+                    "ignore": [*pyproject["tool"]["pyright"]["ignore"], "ticket_pilot/new_module.py"],
+                },
+            },
+        }
+        self.assertTrue(check_pyright_config(bad_ignore, new_file, PYRIGHT_LEGACY_NON_STRICT))
+
+        overlap = {
+            **pyproject,
+            "tool": {
+                **pyproject["tool"],
+                "pyright": {
+                    **pyproject["tool"]["pyright"],
+                    "ignore": [*pyproject["tool"]["pyright"]["ignore"], pyproject["tool"]["pyright"]["strict"][0]],
+                },
+            },
+        }
+        self.assertTrue(check_pyright_config(overlap, py_files, PYRIGHT_LEGACY_NON_STRICT))
 
 
 if __name__ == "__main__":

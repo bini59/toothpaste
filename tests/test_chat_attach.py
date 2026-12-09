@@ -1,6 +1,5 @@
 """TP-72: chat attachments (validation, storage, agent delivery, file lookup, delete). Run: python3 -m unittest discover tests"""
 import base64
-import json
 import os
 import sqlite3
 import tempfile

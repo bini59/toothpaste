@@ -83,7 +83,7 @@ class AgentStreamParserTest(unittest.TestCase):
             "event": "step_update",
             "step_update": {"step_index": 3, "step_type": "agent_response", "text_delta": "안녕"},
         }, ensure_ascii=False) + "\n").encode("utf-8")
-        split_at = line3_bytes.index("안".encode("utf-8")) + 1
+        split_at = line3_bytes.index("안".encode()) + 1
         stream_file.write_bytes(line1.encode("utf-8") + line2.encode("utf-8") + line3_bytes[:split_at])
 
         events = reader.poll()

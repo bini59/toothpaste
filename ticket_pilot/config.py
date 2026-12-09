@@ -18,7 +18,7 @@ from pathlib import Path
 import shutil  # noqa: F401  re-exported for tests patching config.shutil.which
 
 from . import config_schema, config_store, config_trials, config_validation
-from .config_schema import (
+from .config_schema import (  # noqa: F401
     AGENT_EFFORTS,
     AGENT_KEYS,
     AGENT_ROLES,
@@ -45,7 +45,7 @@ from .config_schema import (
     clear_models_cache,
     codex_models,
 )
-from .config_store import (
+from .config_store import (  # noqa: F401
     _flat,
     _read_doc,
     _scope_of,
@@ -62,10 +62,10 @@ from .config_store import (
     scope_value,
     view,
 )
-from .config_trials import _alive, base_ref, check_runs
-from .config_validation import _int, _num, _text, preview_agents
+from .config_trials import _alive, base_ref, check_runs  # noqa: F401
+from .config_validation import _int, _num, _text, preview_agents  # noqa: F401
 from .core import ROOT, db, event, now  # noqa: F401
-from .storage.settings_backup import BACKUP_KEEP
+from .storage.settings_backup import BACKUP_KEEP  # noqa: F401
 
 
 def agent_models(*, refresh: bool = False) -> dict:

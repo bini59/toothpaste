@@ -26,8 +26,8 @@ def _json(line) -> dict:
 
 
 def _counts(usage: dict) -> Usage:
-    values = [usage.get(key) for key in FIELDS]
-    return tuple(n if type(n) is int and n >= 0 else 0 for n in values)
+    a, b, c, d = (n if type(n) is int and n >= 0 else 0 for n in (usage.get(key) for key in FIELDS))
+    return (a, b, c, d)
 
 
 def _total(calls) -> tuple:
