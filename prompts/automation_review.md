@@ -66,9 +66,9 @@ Work in this repo (329_ticket_pilot). Use `bin/tp`.
       []
       ```
       ````
-      `tp review-save` parses this block into `review_findings` and strips it from the Markdown before posting the GitHub PR comment (you may also pass a separate JSON file with `--findings <file>`).
+      `tp review-save` parses this block into `review_findings` (you may also pass a separate JSON file with `--findings <file>`).
    e. Save and post: `bin/tp review-save --pr <pr_url> --sha <head_sha> --verdict <approve|changes|blocked> --summary "<one line>" --file <that file>`
       plus one `--shot <png>` per screenshot from c2 and optionally `--findings <json>`. **`bin/tp review-save` will fail and refuse to post** if both the ```` ```findings ```` block and `--findings` are omitted; if it fails for that reason, append the ```` ```findings ```` block (or `[]`) and re-run `bin/tp review-save`. (This stores the review and structured findings in the DB, strips any ```` ```findings ```` block, and posts the Markdown PR comment with the images embedded;
       tp uploads them to the repo's `ticket-pilot-screenshots` branch).
-2. Never approve/merge via GitHub, never push (tp's screenshot upload is the only allowed write), never edit the PR branch, never touch Asana.
+2. Never approve/merge via GitHub, never push (tp's screenshot upload is the only allowed write), and never edit the PR branch.
 3. Finish with a short list: PR -> verdict -> one-line summary.

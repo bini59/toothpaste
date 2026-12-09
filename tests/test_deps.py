@@ -47,24 +47,34 @@ class DepsTest(unittest.TestCase):
         return compute_stage(self.con, self.con.execute("SELECT * FROM tickets WHERE gid=?", (gid,)).fetchone())
 
     def test_dep_merged_into_feature_base(self):
-        self.ticket("A"); self.ticket("B", ["A"]); self.pr("A", "MERGED")
+        self.ticket("A")
+        self.ticket("B", ["A"])
+        self.pr("A", "MERGED")
         self.assertEqual(self.stage("A"), "staged")
         self.assertEqual(self.stage("B"), "queued")
 
     def test_dep_pr_open(self):
-        self.ticket("A"); self.ticket("B", ["A"]); self.pr("A", "OPEN")
+        self.ticket("A")
+        self.ticket("B", ["A"])
+        self.pr("A", "OPEN")
         self.assertEqual(self.stage("B"), "waiting_dep")
 
     def test_dep_pr_closed(self):
-        self.ticket("A"); self.ticket("B", ["A"]); self.pr("A", "CLOSED")
+        self.ticket("A")
+        self.ticket("B", ["A"])
+        self.pr("A", "CLOSED")
         self.assertEqual(self.stage("B"), "waiting_dep")
 
     def test_dep_other_repo(self):
-        self.ticket("A", repo="32_Ticket_pilot"); self.ticket("B", ["A"]); self.pr("A", "MERGED", repo="32_Ticket_pilot")
+        self.ticket("A", repo="32_Ticket_pilot")
+        self.ticket("B", ["A"])
+        self.pr("A", "MERGED", repo="32_Ticket_pilot")
         self.assertEqual(self.stage("B"), "waiting_dep")
 
     def test_dep_merged_into_other_branch(self):
-        self.ticket("A"); self.ticket("B", ["A"]); self.pr("A", "MERGED", base="main")
+        self.ticket("A")
+        self.ticket("B", ["A"])
+        self.pr("A", "MERGED", base="main")
         self.assertEqual(self.stage("B"), "waiting_dep")
 
     def test_dep_unknown_to_ticket_pilot(self):
@@ -72,12 +82,14 @@ class DepsTest(unittest.TestCase):
         self.assertEqual(self.stage("B"), "waiting_dep")
 
     def test_no_feature_base_repo_waits_for_asana(self):
-        self.ticket("A", repo="32_Ticket_pilot"); self.ticket("B", ["A"], repo="32_Ticket_pilot")
+        self.ticket("A", repo="32_Ticket_pilot")
+        self.ticket("B", ["A"], repo="32_Ticket_pilot")
         self.pr("A", "MERGED", base="main", repo="32_Ticket_pilot")
         self.assertEqual(self.stage("B"), "waiting_dep")
 
     def test_blocked_agent_with_unreviewed_pr(self):
-        self.ticket("A"); self.pr("A", "OPEN")
+        self.ticket("A")
+        self.pr("A", "OPEN")
         self.con.execute("UPDATE runs SET state='active', ws_status='todo', ws_comment='BLOCKED: need a Api ticket'")
         self.assertEqual(self.stage("A"), "blocked")
 
@@ -87,7 +99,8 @@ class DepsTest(unittest.TestCase):
         self.con.execute("INSERT INTO project_map(project_gid,repo,is_default) VALUES ('GW','30_Api',1), "
                          "('GW','31_Web',0)")
         self.ticket("A", repo="30_Api", project="GW")
-        self.ticket("B", ["A"], repo=None, project="GW"); self.ticket("C", ["A"], repo="31_Web", project="GW")
+        self.ticket("B", ["A"], repo=None, project="GW")
+        self.ticket("C", ["A"], repo="31_Web", project="GW")
         self.pr("A", "OPEN", base="staging", repo="30_Api")
         self.assertEqual(self.stage("B"), "waiting_dep")
         self.con.execute("UPDATE prs SET state='MERGED'")

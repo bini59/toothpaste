@@ -15,6 +15,7 @@ export function MetricsTable<T>({ label, columns, rows, rowKey, renderRow, rowHe
     const el = host.current;
     if (!el) return;
     const observer = new ResizeObserver(([entry]) => {
+      if (!entry) return;
       setPerPage(Math.max(1, Math.floor((entry.contentRect.height - headerHeight) / rowHeight)));
     });
     observer.observe(el);

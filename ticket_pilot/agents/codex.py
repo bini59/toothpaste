@@ -76,7 +76,7 @@ def _scan_meta_lines(stream, limit: int = 8) -> tuple[dict | None, bool]:
 
 
 try:  # Python 3.14+
-    from compression import zstd as _zstd
+    from compression import zstd as _zstd  # pyright: ignore[reportMissingImports]
     _ZstdError = _zstd.ZstdError
 except ImportError:
     _zstd = None

@@ -13,7 +13,6 @@ from pathlib import Path
 from unittest import mock
 
 import _fast_db
-from ticket_pilot import core
 from ticket_pilot import devserver as DS
 
 GID = "ms:P1:30_Api"

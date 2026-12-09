@@ -136,6 +136,7 @@ def diff_scan(log=print) -> list[dict]:
     rules = repo_rules()
     # repos dropped from deploy.repos must leave the 배포 page too
     con.execute(f"DELETE FROM staging_diffs WHERE repo NOT IN ({','.join('?' * len(rules))})", list(rules))
+    con.commit()
     for name, rr in rules.items():
         if not rr["staging"] or rr["staging"]["branch"] == rr["target"]:
             continue  # repos with only main, or whose staging branch is production
@@ -156,6 +157,7 @@ def diff_scan(log=print) -> list[dict]:
         if row["verdict"] == "ready" and not prev:
             event(con, "diff", f"{name}: staging {row['staging_head'][:7]} has {row['ahead']} commit(s) not in "
                                f"{row['prod_branch']} and is green; ready to deploy")
+        con.commit()
         out.append(row)
         log(f"diff {name}: {row['verdict']} ahead={row.get('ahead')} hotfixes={row.get('hotfixes')} pipeline={row.get('pipeline')}"
             + (f" error={row['error']}" if row.get("error") else ""))

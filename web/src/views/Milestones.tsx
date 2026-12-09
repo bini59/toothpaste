@@ -28,7 +28,7 @@ const finished = (m: Milestone) => m.ms.length > 0 && m.ms.every((t) => t.stage 
 function Progress({ m }: { m: Milestone }) {
   const n = counts(m);
   const total = m.subtasks.length;
-  const done = n[MILESTONE_COLS.length - 1];
+  const done = n[MILESTONE_COLS.length - 1] ?? 0;
   return (
     <div>
       <div className="h-2 overflow-hidden rounded-full bg-grey-200">

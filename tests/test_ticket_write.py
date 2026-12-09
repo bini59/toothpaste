@@ -186,7 +186,7 @@ class TicketWriteTest(unittest.TestCase):
             self.assertEqual((issues[n]["labels"], issues[n]["parent_issue_id"]), ([{"name": "tp"}], issues[12]["id"]))
         extra = self.create("ticket", "--parent", ms["key"], "--tag", "bug", "--body", "Body")
         self.assertEqual(extra["key"], "APP-15")
-        self.assertEqual([l["name"] for l in issues[15]["labels"]], ["tp", "bug"])
+        self.assertEqual([label["name"] for label in issues[15]["labels"]], ["tp", "bug"])
         self.assertEqual(issues[15]["body"], "Body")
         self.assertEqual(self.create("ticket", "--milestone", extra["key"], status=4)["code"], "parent_not_found")
         issues[12]["labels"].append({"name": "tp"})  # even a dispatch label cannot queue the parent

@@ -5,7 +5,7 @@ import os
 from unittest import mock
 
 from test_notion import DOCS_DB, HOME_DB, MEMBER, OWNER, TEAM_DB, NotionDashboard, page, uid
-from ticket_pilot import cli, core, notion, notion_tickets, pipeline
+from ticket_pilot import cli, core, notion_tickets, pipeline
 
 
 def relation(*ids):

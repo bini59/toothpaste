@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import calendar
 import json
+from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
-from typing import Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SCHEDULE_KINDS = ("interval", "daily", "weekly", "cron")

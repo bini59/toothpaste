@@ -297,7 +297,7 @@ def detail(con, project, gid):
         memo_id = None
         if memo.upper().startswith("BLOCKED"):
             question = notifications.blocked_text(memo)
-            if notifications.matches_block(latest_block, memo):
+            if latest_block is not None and notifications.matches_block(latest_block, memo):
                 memo_id = anchors[latest_block["id"]]
             elif question not in reported_blocks or r is last_run:
                 ident = notifications.run_block_id(r["id"], latest_block and latest_block["id"])

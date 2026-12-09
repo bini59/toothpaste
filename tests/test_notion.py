@@ -273,7 +273,8 @@ class NotionDashboard(unittest.TestCase):
     def seed_connection(self, name="team"):
         workspace, owner, wid = self.fixture.names[name]
         key = f"{wid}:{owner}"
-        encode = lambda value: base64.b64encode(json.dumps(value).encode()).decode()
+        def encode(value):
+            return base64.b64encode(json.dumps(value).encode()).decode()
         core.SECRETS_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         core.SECRETS_FILE.parent.chmod(0o700)
         data = json.loads(core.SECRETS_FILE.read_text()) if core.SECRETS_FILE.exists() else {}

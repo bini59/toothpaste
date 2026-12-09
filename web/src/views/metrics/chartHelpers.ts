@@ -20,9 +20,10 @@ export function stackedShares(values: (number | null)[]): (number | null)[] {
 export function withAlpha(hex: string, alpha: number): string {
   const match = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex.trim());
   if (!match) return hex;
-  const r = parseInt(match[1], 16);
-  const g = parseInt(match[2], 16);
-  const b = parseInt(match[3], 16);
+  const [, rHex = "00", gHex = "00", bHex = "00"] = match;
+  const r = parseInt(rHex, 16);
+  const g = parseInt(gHex, 16);
+  const b = parseInt(bHex, 16);
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 

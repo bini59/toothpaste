@@ -1,8 +1,8 @@
 """Method, path and access policy for every dashboard API endpoint."""
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
-from typing import Callable
 from urllib.parse import urlsplit
 
 from . import agent_mcp, chat, connections, gardener, operations, routines, settings, skills, stream, tickets

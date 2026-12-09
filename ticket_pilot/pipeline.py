@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import json
 import os
-import re
+from collections.abc import Sequence
 from pathlib import Path
 
-from .core import (
+from .core import (  # noqa: F401
     ROOT, db, dispatch_lock, effective_config, event,
     meta_get, meta_set, now, project_map, read_config, repo_rules, repos_for_project, run, settings,
     feature_base,
@@ -15,14 +15,14 @@ from . import runner as R
 from . import metrics_usage as MU
 from . import milestone as M
 from . import notifications as N
-from . import notion, notion_stages, notion_tickets, pr_tracking, review, wake
-from .briefs import slug
-from .dispatch import chosen_repo, dispatch, resume_staging_error
+from . import notion, notion_stages, notion_tickets, pr_tracking, review, wake  # noqa: F401
+from .briefs import slug  # noqa: F401
+from .dispatch import chosen_repo, dispatch, resume_staging_error  # noqa: F401
 from .pr_tracking import VIOLATION, latest_run, legacy, repo_paths, run_pr
-from .review import escalate_rework, max_rework_rounds, resolve_conflict, review_overridden, review_queue, rework, unblock
+from .review import escalate_rework, max_rework_rounds, resolve_conflict, review_overridden, review_queue, rework, unblock  # noqa: F401
 from .runner import repo_extra
 from .storage.records import preserve_pending_reply
-from .ticket_sync import ISSUE_LABEL, field, issue_ref, issue_repos, sync
+from .ticket_sync import ISSUE_LABEL, field, issue_ref, issue_repos, sync  # noqa: F401
 
 ACTIVE_STAGES = ("dispatched", "in_progress")
 STAGE_ORDER = [
@@ -327,7 +327,7 @@ def ws_set(status: str, comment: str, path: str = ".") -> None:
     pr_tracking.ws_set(status, comment, path, restage=restage)
 
 
-def review_save(pr_url: str, sha: str, verdict: str, file: str, summary: str, post: bool = True, shots: list[str] = (),
+def review_save(pr_url: str, sha: str, verdict: str, file: str, summary: str, post: bool = True, shots: Sequence[str] = (),
                 findings_file: str | None = None, *, manual=False):
     return review.review_save(pr_url, sha, verdict, file, summary, post, shots, findings_file, manual=manual,
                               restage=restage)

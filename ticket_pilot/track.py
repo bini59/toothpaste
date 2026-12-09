@@ -101,6 +101,7 @@ def track_deploys(log=print) -> int:
 
     con = db()
     restage(con)
+    con.commit()
     cfg = track_config()
     active_urls = active_release_pr_urls(con)
     rows = con.execute("""SELECT p.*, t.key, rp.path repo_path FROM prs p JOIN tickets t ON t.gid=p.ticket_gid
@@ -117,6 +118,7 @@ def track_deploys(log=print) -> int:
                 info = gh_json(["pr", "view", p["url"], "--json", "baseRefName,mergedAt,mergeCommit"])
                 con.execute("UPDATE prs SET base=?, merged_at=?, merge_sha=? WHERE url=?",
                             (info["baseRefName"], info["mergedAt"], (info.get("mergeCommit") or {}).get("oid"), p["url"]))
+                con.commit()
                 if (info["baseRefName"] or "").startswith(M.PREFIX):
                     continue  # milestone completion verifies the subtasks as part of their round
                 p = con.execute("SELECT p.*, ? key, ? repo_path FROM prs p WHERE url=?", (p["key"], p["repo_path"], p["url"])).fetchone()
@@ -132,7 +134,9 @@ def track_deploys(log=print) -> int:
             updated = con.execute("""UPDATE prs SET track_sha=?, prod_at=?, prod_note=?
                                      WHERE url=? AND prod_at IS NULL AND release_id IS NULL""",
                                   (sha, now() if ok else None, how if ok else None, p["url"]))
-            if ok and updated.rowcount:
+            changed = updated.rowcount
+            con.commit()
+            if ok and changed:
                 shipped += 1
                 from .release import complete_asana
                 err = complete_asana(con, p["ticket_gid"], pr_url=p["url"])
@@ -141,7 +145,7 @@ def track_deploys(log=print) -> int:
                 N.add(con, "deploy_done", f"{p['key']} 프로덕션 반영", f"PR #{p['number']} ({how})", "#release",
                       p["ticket_gid"], priority="info")
                 log(f"track {p['key']}: PR #{p['number']} live ({how})")
-            con.commit()
+                con.commit()
         except Exception as e:  # noqa: BLE001
             con.rollback()
             event(con, "error", f"track {p['key']} PR #{p['number']}: {str(e)[:300]}", p["ticket_gid"])

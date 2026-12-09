@@ -13,7 +13,7 @@ import { ProjectSettings } from "./settings/ProjectSettings";
 import { SOURCE_LABEL } from "./settings/projectFields";
 import { Tickets } from "./Tickets";
 
-export { SECTIONS, parseProjectSub, projectHref, projectOfRepo } from "../app/navigation";
+export { projectHref } from "../app/navigation";
 
 function Meta({ p }: { p: Project }) {
   return (
@@ -53,7 +53,7 @@ function blockedSettingsHref(project: Project, projects: Project[], s: State, I:
     const override = s.repos.find((r) => r.name === ticket.repo_override)?.name;
     const mapped = reposFor(s, ticket.project_gid);
     const repo = ticket.stage === "needs_staging"
-      ? override ?? (mapped.length === 1 ? mapped[0].repo : null)
+      ? override ?? (mapped.length === 1 ? mapped[0]?.repo : null)
       : I.runBy[gid]?.at(-1)?.repo;
     if (repo) {
       const owner = project.repos.some((r) => r.name === repo) ? project : projectOfRepo(projects, repo);
@@ -66,7 +66,7 @@ function blockedSettingsHref(project: Project, projects: Project[], s: State, I:
 export function Projects({ s, I, sub, onChanged, actions, list, error, onReload: load, starred, onStar }: Props) {
   const { id, section, conv, part } = parseProjectSub(sub);
   const [adding, setAdding] = useState<"" | "project" | "repo">("");
-  useEffect(() => setAdding(""), [id, section]); // leaving through a project link closes the forms
+  useEffect(() => { void id; void section; setAdding(""); }, [id, section]); // leaving through a project link closes the forms
   const cur = list?.find((p) => p.id === id);
   if (!list) return <p className="text-sm text-text-muted">{error ? `프로젝트를 불러오지 못했어요: ${error}` : "불러오는 중…"}</p>;
 

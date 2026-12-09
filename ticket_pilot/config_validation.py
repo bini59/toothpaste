@@ -72,14 +72,15 @@ def _agent_conf_errors(path, ag, inherit, *, models=None, models_loader=None) ->
         pinned = antigravity.pinned_effort(model) if tool == "agy" else None
         levels = (pinned,) if pinned else (known or {}).get("efforts") or AGENT_EFFORTS[tool]
     need(ag.get("effort") is None or ag["effort"] in levels, f"{path}.effort",
-         f"{tool}{' ' + model if known else ''}: {', '.join(levels)} 중 하나여야 해요")
+         f"{tool}{' ' + model if known and model else ''}: {', '.join(levels)} 중 하나여야 해요")
     need(ag.get("ultracode") in (None, True, False), f"{path}.ultracode", "true/false여야 해요")
     need(not ag.get("ultracode") or tool == "claude", f"{path}.ultracode", "claude에서만 켤 수 있어요")
     return err
 
 
 def _validate_global(st: dict, pm: dict, err: list[str], *, models_loader=None) -> str | None:
-    need = lambda ok, path, msg: _need(err, ok, path, msg)
+    def need(ok, path, msg):
+        _need(err, ok, path, msg)
 
     need(_int(st.get("max_active_runs"), 1, 10), "global.max_active_runs", "1~10 사이 정수여야 해요")
     need(st.get("agent") in AGENTS, "global.agent", f"{', '.join(AGENTS)} 중 하나여야 해요")
@@ -196,7 +197,8 @@ def _validate_global(st: dict, pm: dict, err: list[str], *, models_loader=None) 
 
 
 def _validate_repo_checks(p: str, e: dict, err: list[str]) -> None:
-    need = lambda ok, path, msg: _need(err, ok, path, msg)
+    def need(ok, path, msg):
+        _need(err, ok, path, msg)
     checks = e.get("checks") or []
     if not isinstance(checks, list):
         err.append(f"{p}.checks: 목록이어야 해요")
@@ -231,7 +233,8 @@ def _validate_repo_garden(p: str, rg, err: list[str]) -> None:
     if not isinstance(rg, dict):
         err.append(f"{p}.garden: 객체여야 해요")
         return
-    need = lambda ok, path, msg: _need(err, ok, path, msg)
+    def need(ok, path, msg):
+        _need(err, ok, path, msg)
     extra = set(rg) - gardener.GARDEN_KEYS
     need(not extra, f"{p}.garden", f"알 수 없는 키 {', '.join(sorted(extra))}")
     if "enabled" in rg:
@@ -259,7 +262,8 @@ def _validate_repo_garden(p: str, rg, err: list[str]) -> None:
 
 
 def _validate_repos(pm: dict, oldrepos: dict, work_tool: str | None, err: list[str], *, models_loader=None) -> None:
-    need = lambda ok, path, msg: _need(err, ok, path, msg)
+    def need(ok, path, msg):
+        _need(err, ok, path, msg)
     for name, e in pm["repos"].items():
         p = f"repo.{name}"
         need(re.fullmatch(r"[A-Za-z0-9_.-]+", name) is not None, p, "레포 이름은 영문, 숫자, _ . - 만 써요")
@@ -305,7 +309,8 @@ def _validate_repos(pm: dict, oldrepos: dict, work_tool: str | None, err: list[s
 
 
 def _validate_deploy_repos(st: dict, err: list[str]) -> None:
-    need = lambda ok, path, msg: _need(err, ok, path, msg)
+    def need(ok, path, msg):
+        _need(err, ok, path, msg)
     for name, d in st["deploy"]["repos"].items():
         p = f"repo.{name}.deploy"
         if not isinstance(d, dict):
@@ -352,7 +357,8 @@ def _validate_deploy_repos(st: dict, err: list[str]) -> None:
 
 
 def _validate_projects(pm: dict, old: dict | None, con, err: list[str]) -> None:
-    need = lambda ok, path, msg: _need(err, ok, path, msg)
+    def need(ok, path, msg):
+        _need(err, ok, path, msg)
     seen, gids = set(), set()
     notion_configs = {}
     old_notion = {p["id"]: p["notion"] for p in (old or {}).get("project_map", {}).get("projects", [])

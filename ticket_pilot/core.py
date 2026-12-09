@@ -16,10 +16,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .storage import connection, migrations, settings_backup
-from .storage.connection import close_db
-from .storage.migrations import UNSORTED, norm_projects
-from .storage.records import NOTIFICATION_PRIORITIES, current_actor, event, meta_get, meta_set, now, set_actor
-from .storage.schema import SCHEMA
+from .storage.connection import close_db  # noqa: F401
+from .storage.migrations import UNSORTED, norm_projects  # noqa: F401
+from .storage.records import NOTIFICATION_PRIORITIES, current_actor, event, meta_get, meta_set, now, set_actor  # noqa: F401
+from .storage.schema import SCHEMA  # noqa: F401
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
@@ -595,8 +595,8 @@ def orca_json(args: list[str], timeout: int = 300) -> dict:
     p = run(["orca", *args, "--json"], timeout=timeout, check=False)
     try:
         j = json.loads(p.stdout)
-    except json.JSONDecodeError:
-        raise RuntimeError(f"orca {' '.join(args[:3])}: non-JSON output: {p.stdout[-400:]} {p.stderr[-400:]}")
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"orca {' '.join(args[:3])}: non-JSON output: {p.stdout[-400:]} {p.stderr[-400:]}") from e
     if not j.get("ok", False):
         raise RuntimeError(f"orca {' '.join(args[:3])}: {json.dumps(j.get('error') or j)[:800]}")
     return j["result"]

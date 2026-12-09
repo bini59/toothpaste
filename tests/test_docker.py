@@ -180,10 +180,12 @@ class DockerPublicTest(unittest.TestCase):
     def test_login_rate_limit_is_per_visitor_behind_the_tunnel(self):
         mock.patch.object(S, "_github_form", return_value={"device_code": "d", "user_code": "U"}).start()
         mock.patch.object(S, "_client_id", return_value="cid").start()
-        for i in range(L.LOGINS_PER_MIN):
+        for _ in range(L.LOGINS_PER_MIN):
             self.call("POST", "/api/lan/login", {}, ip=self.BRIDGE, origin=self.PUB, headers={"Cf-Connecting-IP": "203.0.113.1"})
-        code = lambda ip: self.call("POST", "/api/lan/login", {}, ip=self.BRIDGE, origin=self.PUB,
-                                    headers={"Cf-Connecting-IP": ip})[0]
+
+        def code(ip):
+            return self.call("POST", "/api/lan/login", {}, ip=self.BRIDGE, origin=self.PUB,
+                             headers={"Cf-Connecting-IP": ip})[0]
         self.assertEqual(code("203.0.113.1"), 400)  # this visitor is limited
         self.assertEqual(code("203.0.113.2"), 200)  # another one is not
 

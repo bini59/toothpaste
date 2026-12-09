@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS config_project_repos (
 );
 """
 
-SCHEMA = PROJECT_TABLES + """
+_CORE_SCHEMA = PROJECT_TABLES + """
 CREATE TABLE IF NOT EXISTS notion_connections (
   id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, workspace_name TEXT NOT NULL, user_id TEXT NOT NULL, user_name TEXT NOT NULL
 );
@@ -384,4 +384,4 @@ CREATE INDEX IF NOT EXISTS gardener_proposals_repo_status ON gardener_proposals(
 CREATE INDEX IF NOT EXISTS gardener_proposals_status_id ON gardener_proposals(status, id DESC);
 """
 
-SCHEMA = SCHEMA + ROUTINE_TABLES + REVIEW_FINDINGS_TABLES + GARDENER_TABLES
+SCHEMA = _CORE_SCHEMA + ROUTINE_TABLES + REVIEW_FINDINGS_TABLES + GARDENER_TABLES

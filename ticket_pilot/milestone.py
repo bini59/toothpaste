@@ -518,6 +518,7 @@ def reopen(con, log=print) -> int:
                         WHERE ms.gid LIKE 'ms:%' AND ms.parent_gid=? AND p.state='MERGED'
                         AND (p.prod_at IS NOT NULL OR p.release_id IS NOT NULL) LIMIT 1""", (parent,)).fetchone():
                     if parent.startswith("gh:"):
+                        con.commit()
                         _close_github_family(con, parent, {})
                     else:
                         notion_stages.enqueue(con, t, notion_stages.MILESTONE_DONE)
@@ -665,6 +666,7 @@ def open_pr(con, t, log=print) -> int:
     if not (r0 and not p0):  # a run without a PR row (refresh failed last time) is reused
         _insert_run(con, t, {"repo": repo}, wt | {"workspaceStatus": "in-review",
                                                 "comment": f"milestone PR {b} -> {fb}"}, None, "milestone")
+        con.commit()
     r = con.execute("SELECT r.*, rp.github FROM runs r LEFT JOIN repos rp ON rp.name=r.repo WHERE r.ticket_gid=? "
                     "ORDER BY r.id DESC LIMIT 1", (t["gid"],)).fetchone()
     refresh_prs(con, r, b)
@@ -686,6 +688,7 @@ def _close_parent(con, parent):
         if err := complete_asana(con, parent):
             return err
         event(con, "release", f"milestone {parent}: every repo is live; parent completed", parent)
+        con.commit()
 
 
 def _close_github_family(con, parent, children):
@@ -706,9 +709,11 @@ def _close_github_family(con, parent, children):
         if retries.get(parent) != pending:
             retries[parent] = pending
             meta_set(con, "github_milestone_close_retries", retries)
+            con.commit()
     elif parent in retries:
         del retries[parent]
         meta_set(con, "github_milestone_close_retries", retries)
+        con.commit()
     return errors
 
 
@@ -733,10 +738,13 @@ def complete(con, gid: str, *, pr_url: str | None = None) -> str | None:
                           """AND (s.completed=0 OR ((s.gid LIKE 'notion:%' OR s.gid LIKE 'gh:%') AND p.prod_at IS NULL))
                              AND (p.merged_at IS NULL OR p.merged_at <= :cut) ORDER BY p.merged_at, p.number""",
                           {"parent": parent, "repo": repo, "base": b, "cut": cut}).fetchall()
-    for s in {row["gid"]: row for row in shipped}.values():
+    shipped_rows = list({row["gid"]: row for row in shipped}.values())
+    for s in shipped_rows:
         con.execute("UPDATE prs SET prod_at=COALESCE(prod_at, ?), prod_note=COALESCE(prod_note, ?) "
                     "WHERE ticket_gid=? AND state='MERGED' AND repo=? AND base=? AND (merged_at IS NULL OR merged_at <= ?)",
                     (now(), f"마일스톤 {gid}로 배포", s["gid"], repo, b, cut))
+    con.commit()
+    for s in shipped_rows:
         if s["completed"]:
             continue
         if parent.startswith("gh:"):
@@ -749,6 +757,7 @@ def complete(con, gid: str, *, pr_url: str | None = None) -> str | None:
         if parent.startswith("notion:"):
             ticket = con.execute("SELECT * FROM tickets WHERE gid=?", (gid,)).fetchone()
             notion_stages.enqueue(con, ticket, notion_stages.MILESTONE_DONE)
+            con.commit()
         elif err := _close_parent(con, parent):
             errs.append(f"parent: {err}")
     return "; ".join(errs) or None

@@ -10,12 +10,15 @@ import type {
   ChatToolStatus,
 } from "./types";
 
+/** @testonly */
 export const CHAT_STREAM_TEXT_LIMIT = 200_000;
+/** @testonly */
 export const CHAT_STREAM_LOG_LIMIT = 4_000;
+/** @testonly */
 export const CHAT_STREAM_MAX_TOOLS = 100;
-export const CHAT_STREAM_RETRY_BASE_MS = 1_000;
-export const CHAT_STREAM_RETRY_MAX_MS = 15_000;
-export const CHAT_STREAM_FALLBACK_AFTER = 2;
+const CHAT_STREAM_RETRY_BASE_MS = 1_000;
+const CHAT_STREAM_RETRY_MAX_MS = 15_000;
+const CHAT_STREAM_FALLBACK_AFTER = 2;
 
 const VALID_TOOL_STATUS = new Set<ChatToolStatus>(["running", "completed", "failed"]);
 const VALID_PHASES = new Set<ChatStreamPhase>(["thinking", "working", "compacting", "error"]);
@@ -69,26 +72,28 @@ export function createInitialLiveTurn(
 }
 
 /** Merge or append a tool status entry, matching backend TurnStreamReader._upsert_tool semantics. */
-export function upsertTool(tools: ChatStreamTool[], incoming: ChatStreamTool): ChatStreamTool[] {
+function upsertTool(tools: ChatStreamTool[], incoming: ChatStreamTool): ChatStreamTool[] {
   const idx = tools.findIndex((t) => t.id === incoming.id);
   if (idx >= 0) {
     const existing = tools[idx];
-    const merged: ChatStreamTool = {
-      id: existing.id,
-      name: incoming.name || existing.name,
-      status: incoming.status,
-      summary: incoming.summary || existing.summary,
-    };
-    if (
-      merged.name === existing.name &&
-      merged.status === existing.status &&
-      merged.summary === existing.summary
-    ) {
-      return tools;
+    if (existing) {
+      const merged: ChatStreamTool = {
+        id: existing.id,
+        name: incoming.name || existing.name,
+        status: incoming.status,
+        summary: incoming.summary || existing.summary,
+      };
+      if (
+        merged.name === existing.name &&
+        merged.status === existing.status &&
+        merged.summary === existing.summary
+      ) {
+        return tools;
+      }
+      const next = tools.slice();
+      next[idx] = merged;
+      return next;
     }
-    const next = tools.slice();
-    next[idx] = merged;
-    return next;
   }
   const entry: ChatStreamTool = {
     id: incoming.id,
@@ -101,6 +106,7 @@ export function upsertTool(tools: ChatStreamTool[], incoming: ChatStreamTool): C
 }
 
 /** Reduce an incoming SSE event payload into the current ChatLiveTurn state. */
+/** @testonly */
 export function applyStreamEvent(state: ChatLiveTurn, eventName: string, payload: unknown): ChatLiveTurn {
   if (!isRecord(payload)) return state;
   if (
@@ -189,6 +195,7 @@ export function applyStreamEvent(state: ChatLiveTurn, eventName: string, payload
 }
 
 /** Merge a polled thread.busy snapshot when SSE is not actively live. */
+/** @testonly */
 export function applyBusySnapshot(
   state: ChatLiveTurn,
   busy: ChatBusy | null,
@@ -299,7 +306,7 @@ export function applyDoneToThread(thread: ChatThread | null, done: ChatStreamDon
   return thread;
 }
 
-export interface ChatTurnStreamMeta {
+interface ChatTurnStreamMeta {
   event: string;
   wasLive: boolean;
 }

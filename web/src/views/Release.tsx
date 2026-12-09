@@ -142,6 +142,7 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
     if (!staged && pr.staging_deploy_error)
       return <span className="text-xs text-danger-700">{pr.staging_deploy_error}</span>;
     const r = rules[pr.repo];
+    if (!r) return <span className="text-xs text-text-muted">{pr.direct_deploy_error ?? "이 레포 규칙이 없어요"}</span>;
     const busy = !!liveReleaseOf(s, t.gid);
     const out: React.ReactNode[] = [];
     if (!staged) {

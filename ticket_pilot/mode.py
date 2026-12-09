@@ -160,7 +160,7 @@ def check(paths=()) -> list[dict]:
     p = _sh(["docker", "compose", "version", "--short"], check=False, timeout=30) if have else None
     m = p and p.returncode == 0 and re.match(r"v?(\d+)", p.stdout.strip())
     item("compose", "docker compose v2", m and int(m.group(1)) >= 2,
-         f"compose {p.stdout.strip()}" if m else "docker compose가 없어요" if p else skip,
+         f"compose {p.stdout.strip()}" if p and m else "docker compose가 없어요" if p else skip,
          "Docker Desktop에 들어 있어요" if MAC else "compose 플러그인 설치: https://docs.docker.com/compose/install/linux/")
     free = shutil.disk_usage(Path.home()).free
     try:
@@ -667,7 +667,10 @@ def _steps_docker(j: dict) -> list:
         _dc("run", "--rm", "--no-deps", "-T", "--user", "0", "-v", _vol(os.path.dirname(j['backup']), "/import:ro"),
             "tp", "sh", "-c",
             f'set -e; cd {DATA_IN}; mkdir -p backups; '
-            f'if [ -f tp.db ]; then mv tp.db "backups/tp-before-mode-$(date +%s).db"; fi; '
+            f'if [ -f tp.db ]; then '
+            f'python3 -c "import sqlite3; c=sqlite3.connect(\'tp.db\'); c.execute(\'PRAGMA wal_checkpoint(TRUNCATE)\'); c.close()" 2>/dev/null || true; '
+            f'mv tp.db "backups/tp-before-mode-$(date +%s).db"; fi; '
+            f'rm -f tp.db-journal tp.db-wal tp.db-shm; '
             f'cp "/import/{name}" tp.db; chown -R {uid}:{gid} {DATA_IN}')
 
     def secrets():
@@ -748,7 +751,13 @@ def _steps_host(j: dict) -> list:
         if core.DB_PATH.exists():
             dst = core.DB_PATH.parent / "backups" / f"tp-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-host.db"
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(core.DB_PATH, dst)
+            src = sqlite3.connect(f"file:{core.DB_PATH}?mode=ro", uri=True)
+            out = sqlite3.connect(dst)
+            try:
+                src.backup(out)
+            finally:
+                out.close()
+                src.close()
             j["backup"] = str(dst)
             print(f"  {dst}")
 
@@ -788,7 +797,7 @@ def _steps_host(j: dict) -> list:
 def _undo_host(j: dict) -> list[str]:
     steps = []
     if "db" in j["done"] and j.get("backup"):
-        steps.append(f"cp {j['backup']} {core.DB_PATH} && chmod 444 {core.DB_PATH}   # 호스트 DB를 전과 같이")
+        steps.append(f"cp {j['backup']} {core.DB_PATH} && rm -f {core.DB_PATH}-wal {core.DB_PATH}-shm && chmod 444 {core.DB_PATH}   # 호스트 DB를 전과 같이")
     if "install" in j["done"] and j.get("services"):
         steps.append("서비스 멈추기: " + ("launchctl bootout gui/$(id -u)/com.ticket-pilot.tick (dashboard도)" if MAC
                                      else "systemctl --user disable --now ticket-pilot-tick.timer ticket-pilot-dashboard.service"))
@@ -1004,7 +1013,7 @@ def _switch(to: str, apply: bool, admins: str | None):
         undo = (_undo_docker if to == "docker" else _undo_host)(j) + [f"rm {sp}   # 안 지우면 다음 실행이 끝난 단계를 건너뛰어요"]
         raise SystemExit(f"\n실패: {e}\n끝난 단계: {', '.join(j['done']) or '(없음)'}\n\n"
                          f"고친 뒤 이어서 하려면 (끝난 단계는 건너뛰어요):\n  {core.ROOT}/bin/tp mode {to} --apply\n\n"
-                         "되돌리려면 (순서대로):\n" + "\n".join(f"  {i}. {s}" for i, s in enumerate(undo, 1)))
+                         "되돌리려면 (순서대로):\n" + "\n".join(f"  {i}. {s}" for i, s in enumerate(undo, 1))) from None
     finally:
         if lock:
             lock.close()

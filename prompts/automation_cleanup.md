@@ -13,5 +13,5 @@ Work in this repo (329_ticket_pilot). Use `bin/tp`.
    - If you cannot tell, it is not live. Deleting a worktree too early costs more than keeping it a little longer.
 3. Record it: `bin/tp cleanup-verdict --path <path> --prod-sha <prod_sha> --verdict <live|not_live> --note "<one line in Korean: which prod commit(s) carry it, or what is missing>"`.
    `live` makes tp remove the worktree right away (after its own safety checks: uncommitted changes, unpushed commits, open PRs, running agents or dev servers keep it).
-4. Never delete worktrees or branches yourself, never merge, push, deploy, comment on GitHub, or touch Asana. Do not edit any repo.
+4. Never delete worktrees or branches yourself, never merge, push, deploy, or comment on GitHub. Do not edit any repo.
 5. Finish with a short list: key -> verdict -> one line.

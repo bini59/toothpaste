@@ -134,7 +134,7 @@ function LogPanel({ job, baseHash }: { job: SystemJob; baseHash: string }) {
   const load = useCallback(() => {
     if (!job.logs.length) return;
     fetchSystemJobLog(job.id, i).then((l) => { setLog(l); setErr(""); }).catch((e) => setErr(String(e)));
-  }, [job.id, i]);
+  }, [job.id, job.logs.length, i]);
   useEffect(() => {
     load();
     if (!follow) return;
@@ -142,7 +142,7 @@ function LogPanel({ job, baseHash }: { job: SystemJob; baseHash: string }) {
     return () => clearInterval(id);
   }, [load, follow]);
   useEffect(() => {
-    if (follow && pre.current) pre.current.scrollTop = pre.current.scrollHeight;
+    if (follow && log && pre.current) pre.current.scrollTop = pre.current.scrollHeight;
   }, [log, follow]);
   useEffect(() => {
     pre.current?.closest("section")?.scrollIntoView({ behavior: "smooth", block: "start" });

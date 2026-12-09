@@ -122,7 +122,7 @@ function PipelineMetrics({
     keywords: item.series.flatMap((s) => [s.label, s.short ?? "", s.metric ?? s.key].filter(Boolean)),
   })), [charts]);
   const activeWeeklyChart = useMemo(
-    () => (chart.spread && chart.series.length > 1 ? selectSpreadStat(chart, weeklyStat) : chart),
+    () => (chart && chart.spread && chart.series.length > 1 ? selectSpreadStat(chart, weeklyStat) : chart),
     [chart, weeklyStat],
   );
   const overviewCharts = useMemo(() => overviewChartsFor(view), [view]);
@@ -139,6 +139,7 @@ function PipelineMetrics({
   const selectedMarker = report?.markers.find((m) => m.id === selected);
 
   useEffect(() => {
+    void reload;
     setReportError("");
     let current = true;
     getJson<Report>("/api/metrics?granularity=day").then((data) => {
@@ -160,11 +161,16 @@ function PipelineMetrics({
 
   function changeView(next: View) {
     // Keep the same metric (and active-time statistic) open in the weekly select when the comparison splits or joins charts.
-    const metric = activeWeeklyChart.series[0].metric ?? activeWeeklyChart.series[0].key;
+    const firstSeries = activeWeeklyChart?.series[0];
+    if (!firstSeries) {
+      setView(next);
+      return;
+    }
+    const metric = firstSeries.metric ?? firstSeries.key;
     const nextCharts = chartsFor(next);
     const nextIndex = Math.max(0, nextCharts.findIndex((c) => c.series.some((s) => (s.metric ?? s.key) === metric)));
     const nextChart = nextCharts[nextIndex];
-    if (nextChart.spread && nextChart.series.length > 1) {
+    if (nextChart && nextChart.spread && nextChart.series.length > 1) {
       const statMatch = nextChart.series.findIndex((s) => (s.metric ?? s.key) === metric);
       if (statMatch >= 0) setWeeklyStat(statMatch);
     }
@@ -273,9 +279,10 @@ function PipelineMetrics({
               const scope = overviewScopes[card.id] ?? "ticket";
               const activeSeries = overviewSeriesFor(card, scope);
               const list = seriesFor(activeSeries, view);
-              const singleDelta = list.length === 1 ? periodDelta(buckets, list[0]) : null;
-              const choices = overviewCharts[production.indexOf(activeSeries)];
-              const stat = Math.min(overviewStats[card.id] ?? 0, choices.length - 1);
+              const firstSeries = list[0];
+              const singleDelta = list.length === 1 && firstSeries ? periodDelta(buckets, firstSeries) : null;
+              const choices = overviewCharts[production.indexOf(activeSeries)] ?? [];
+              const stat = Math.min(overviewStats[card.id] ?? 0, Math.max(0, choices.length - 1));
               const activeChart = choices[stat];
               const hiddenOnMobile = mobileCard !== "all" && mobileCard !== card.id;
               return (
@@ -312,9 +319,11 @@ function PipelineMetrics({
                       <StatSegment value={stat} label={`${activeSeries.label} 통계`}
                         onChange={(next) => setOverviewStats((prev) => ({ ...prev, [card.id]: next }))} />
                     )}
-                    <PeriodChart key={`${view}:${activeChart.title}`} chart={activeChart} buckets={visibleBuckets}
-                      markers={report.markers} selected={selected} onMarkerSelect={chooseMarker}
-                      syncKey="metrics-overview" embedded />
+                    {activeChart && (
+                      <PeriodChart key={`${view}:${activeChart.title}`} chart={activeChart} buckets={visibleBuckets}
+                        markers={report.markers} selected={selected} onMarkerSelect={chooseMarker}
+                        syncKey="metrics-overview" embedded />
+                    )}
                   </div>
                 </Card>
               );
@@ -340,7 +349,7 @@ function PipelineMetrics({
               aria-label="추이 지표"
               size="sm"
               className="w-full sm:max-w-64"
-              value={charts.indexOf(chart)}
+              value={chart ? charts.indexOf(chart) : 0}
               onChange={setChartIndex}
               options={chartOptions}
               placeholder="추이 지표 선택"
@@ -353,16 +362,18 @@ function PipelineMetrics({
             </div>
             {markerDetails}
           </div>
-          {chart.series.some((s) => (s.metric ?? s.key) === "missing_ws_set") && (
+          {chart?.series.some((s) => (s.metric ?? s.key) === "missing_ws_set") && (
             <p className="shrink-0 text-xs text-text-muted">과거 실행은 종료·시간 초과 이벤트가 남은 누락만 확인할 수 있어요.</p>
           )}
           <div className="flex min-h-[260px] min-w-0 flex-1 flex-col">
-            <PeriodChart key={`${view}:${activeWeeklyChart.title}`} chart={activeWeeklyChart} buckets={visibleBuckets}
-              markers={report.markers}
-              headerAction={chart.spread && chart.series.length > 1
-                ? <StatSegment value={weeklyStat} onChange={setWeeklyStat} label={`${chart.title} 통계`} />
-                : undefined}
-              selected={selected} onMarkerSelect={chooseMarker} />
+            {activeWeeklyChart && (
+              <PeriodChart key={`${view}:${activeWeeklyChart.title}`} chart={activeWeeklyChart} buckets={visibleBuckets}
+                markers={report.markers}
+                headerAction={chart && chart.spread && chart.series.length > 1
+                  ? <StatSegment value={weeklyStat} onChange={setWeeklyStat} label={`${chart.title} 통계`} />
+                  : undefined}
+                selected={selected} onMarkerSelect={chooseMarker} />
+            )}
           </div>
         </>
       )}
@@ -456,9 +467,12 @@ function PeriodChart({ chart, buckets, markers, headerAction, selected, onMarker
   chart: Chart; buckets: Period[]; markers: Marker[]; headerAction?: ReactNode; selected: number | null;
   onMarkerSelect: (id: number) => void; syncKey?: string; embedded?: boolean;
 }) {
-  const start = buckets.length ? Date.parse(buckets[0].start) : 0;
-  const end = buckets.length ? Date.parse(buckets[buckets.length - 1].end) : 0;
-  const unit = chart.series[0].unit;
+  const firstBucket = buckets[0];
+  const lastBucket = buckets[buckets.length - 1];
+  const firstSeries = chart.series[0];
+  const start = firstBucket ? Date.parse(firstBucket.start) : 0;
+  const end = lastBucket ? Date.parse(lastBucket.end) : 0;
+  const unit = firstSeries?.unit ?? "count";
   const points = useMemo(() => buckets.map((bucket) => ({
     at: (Date.parse(bucket.start) + Date.parse(bucket.observed_until ?? bucket.end)) / 2,
     tick: day(bucket.start),
@@ -469,12 +483,12 @@ function PeriodChart({ chart, buckets, markers, headerAction, selected, onMarker
       // Each part's share of the stacked total in that bucket; the sample, the same tickets for both parts, goes below once.
       const values = chart.series.map((part) => bucket.values[part.key]?.value ?? 0);
       const total = values.reduce((sum, v) => sum + v, 0);
-      return total ? display(values[i] / total, "percent") : "";
+      return total ? display((values[i] ?? 0) / total, "percent") : "";
     }),
-    footnote: chart.stacked ? sample(bucket, chart.series[0])
-      : chart.spread && chart.series.length === 1 ? spreadSummary(bucket, chart.spread, chart.series[0].tool, unit)
+    footnote: chart.stacked && firstSeries ? sample(bucket, firstSeries)
+      : chart.spread && chart.series.length === 1 && firstSeries ? spreadSummary(bucket, chart.spread, firstSeries.tool, unit)
         : undefined,
-  })), [buckets, chart, unit]);
+  })), [buckets, chart, firstSeries, unit]);
   const markerLines = useMemo(() => markers.map((m) => ({
     id: m.id, at: Date.parse(m.at), label: m.label, date: day(m.at), details: markerLabel(m),
   })).filter((m) => m.at >= start && m.at < end), [markers, start, end]);
@@ -499,13 +513,13 @@ function OverviewValue({ period, series, named, delta }: { period: Period; serie
           {delta && <DeltaBadge delta={delta} />}
         </div>
       )}
-      <p className="text-2xl font-bold tabular-nums text-text-main">{display(period.values[series.key].value, series.unit)}
+      <p className="text-2xl font-bold tabular-nums text-text-main">{display(period.values[series.key]?.value ?? null, series.unit)}
         {series.unit === "tokens" && <span className="ml-1 text-xs font-medium text-text-muted">토큰</span>}
       </p>
       {series.spread && <p className="mt-1 text-xs tabular-nums text-text-main">{spreadLine(period, series)}</p>}
       {series.unit === "tokens" && <p className="mt-1 text-xs text-text-muted">
         {cacheRead.label.replace("프로덕션 티켓당 ", "")} {display(
-          period.values[series.tool ? `${cacheRead.key}_${series.tool}` : cacheRead.key].value, cacheRead.unit)} (따로 집계)
+          period.values[series.tool ? `${cacheRead.key}_${series.tool}` : cacheRead.key]?.value ?? null, cacheRead.unit)} (따로 집계)
       </p>}
       <p className="mt-1 text-xs text-text-muted">{sample(period, series)}
         {series.unit === "tokens" && scope.linked_runs > 0 && ` · 사용량 기록 ${scope.token_runs}/${scope.linked_runs}개`}
@@ -556,7 +570,7 @@ function PeriodComparison({ comparison: { before, after, complete }, view }: { c
               </span>}
           </th>
           {periods.map(({ label, period }) => <td key={label} className="px-1 sm:px-2">
-            {row.series.length === 1 ? <PeriodValue period={period} series={row.series[0]} />
+            {row.series.length === 1 && row.series[0] ? <PeriodValue period={period} series={row.series[0]} />
               : row.series.map((series) => <ToolValue key={series.key} period={period} series={series} />)}
           </td>)}
           <td className="px-1 sm:px-2">

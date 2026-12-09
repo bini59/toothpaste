@@ -280,7 +280,7 @@ Notion 하위 티켓을 만들 때는 같은 작업 DB의 부모 키(`NT-…`), 
 - PR / 리뷰 대기: 에이전트 완료, 리뷰 대기.
 - 리뷰 완료: AI 리뷰 통과, staging 머지 중.
 - 배포 대기: staging에 들어감, 머지됨, 배포 중, 마일스톤에 합침.
-- 완료: 프로덕션에서 확인됨. 그 밖에 닫힘(배정 해제, 완료됨), 건너뜀.
+- 완료: 프로덕션에서 확인됨. 그 밖에 닫힘(배정 해제, 완료됨), 건너뜀, 미투입.
 
 동시에 일하는 티켓 수는 설정 `max_active_runs`(기본 3)까지이고, 이미 투입된 에이전트가 막히면 답장하거나 그만둘 때까지 자리를 차지합니다. 충돌 수정과 리뷰 수정이 새 티켓보다 먼저 자리를 받아요.
 에이전트가 `agent_max_min`(기본 240분)보다 오래 돌면 멈추고 막힘이 됩니다.
@@ -372,8 +372,8 @@ AI 리뷰, 수정 라운드 상한, tp 검사, 사유를 적고 승인하기.
   그 head에만 적용되고 카드에 사유가 남습니다.
 
 **공개 toothpaste의 staging 검사**는 일반 티켓, 마일스톤, `main` 동기화 PR을 포함해 `staging`을 대상으로 하는 모든 PR에서 실행합니다.
-PR을 열거나 다시 열 때, 새 커밋을 올릴 때, 대상을 `staging`으로 바꿀 때 Ubuntu와 macOS에서 Python 3.12 단위 테스트와 Node 24 웹 빌드·검사를 실행해요.
-두 환경이 모두 성공해야 `staging-ci-passed`가 통과합니다. 제목이나 본문만 편집하면 진행 중인 검사와 기존 결과를 유지합니다.
+PR을 열거나 다시 열 때, 새 커밋을 올릴 때, 대상을 `staging`으로 바꿀 때 Ubuntu와 macOS에서 Python 3.12 단위 테스트와 Node 24 웹 빌드·검사(`staging-ubuntu`, `staging-macos`) 및 `scripts/oss-check.sh`(`oss-check`)를 실행하고, `docker/`·`ticket_pilot/mode.py` 등이 바뀌면 Docker·mode 검증(`staging-docker`, `staging-mode`)도 함께 실행해요.
+해당되는 모든 작업이 성공해야 `staging-ci-passed`가 통과합니다. 제목이나 본문만 편집하면 진행 중인 검사와 기존 결과를 유지합니다.
 
 1. 첫 `staging` 대상 PR의 **Checks**에서 **staging-ci** 실행이 성공하면 집계 검사 이름이 `staging-ci-passed`인지 확인하세요.
    실행 상세 URL의 `<RUN_ID>`로 아래 명령을 실행하면 검사 이름과 결론, 출처(`GitHub Actions`)를 확인할 수 있어요.

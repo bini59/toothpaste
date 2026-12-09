@@ -328,7 +328,7 @@ def _undo(j: dict) -> str:
     if j["launchd"]:  # install.sh may have started them from the new checkout already
         steps += [f"launchctl bootout gui/{os.getuid()}/{label}   # 떠 있으면 멈춤 (없다는 오류는 무시)" for label in LABELS]
     if "db" in j["done"] and j["backup"]:  # first: both paths are where the files are now
-        steps.append(f"cp {j['backup']} {j['db']}   # DB를 옮기기 전 상태로")
+        steps.append(f"cp {j['backup']} {j['db']} && rm -f {j['db']}-wal {j['db']}-shm   # DB를 옮기기 전 상태로")
     steps += [f"mv {n} {o}" for o, n in reversed(moved)]
     if moved:  # also when the repair step failed halfway: some repositories already point at the new paths
         steps += [f"git -C {_main(common)} worktree repair {' '.join(wts)}".rstrip() for common, wts in j["repair"].items()]
@@ -448,7 +448,7 @@ def migrate(to: str, apply: bool = False, confirm=input):
                 shutil.rmtree(o, ignore_errors=True)  # the copy is complete; finish deleting the original
             elif os.path.exists(o):
                 print(f"- 이동 {o} → {n}")
-                _move(o, n, lambda: (j["copied"].append(o), save()))
+                _move(o, n, lambda o=o: (j["copied"].append(o), save()))
             else:
                 print(f"- 이동 {o}: 이미 끝남")
         if j["backup"] and not os.path.exists(j["backup"]):
@@ -467,7 +467,7 @@ def migrate(to: str, apply: bool = False, confirm=input):
         app = j["root"][0] if os.path.exists(j["root"][0]) else j["root"][1]
         raise SystemExit(f"\n실패: {e}\n끝난 단계: {', '.join(j['done']) or '(없음)'}\n\n"
                          f"고친 뒤 이어서 하려면 (끝난 단계는 건너뛰어요):\n  {app}/bin/tp migrate --to {to} --apply\n\n"
-                         f"되돌리려면 (순서대로):\n{_undo(j)}")
+                         f"되돌리려면 (순서대로):\n{_undo(j)}") from None
     finally:
         if lock:
             lock.close()

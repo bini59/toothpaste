@@ -114,16 +114,19 @@ test("RepoSettings Garden numeric inputs preserve null, zero, and explicit edits
       return renderToStaticMarkup(createElement(
         QueryClientProvider,
         { client },
-        createElement(RepoSettings, {
-          name: "demo",
-          c,
-          s: { meta: { modes: {} } },
-          shown: "garden",
-          isDefault: true,
-          instructionFile: {},
-          onReload: () => {},
-          children: (_values, content) => content,
-        }),
+        createElement(
+          RepoSettings,
+          {
+            name: "demo",
+            c,
+            s: { meta: { modes: {} } },
+            shown: "garden",
+            isDefault: true,
+            instructionFile: {},
+            onReload: () => {},
+          },
+          (_values, content) => content,
+        ),
       ));
     };
 

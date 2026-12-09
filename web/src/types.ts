@@ -39,7 +39,7 @@ export interface Ticket {
   done_at: string | null;
   asana_modified_at: string | null;
 }
-export interface Run {
+interface Run {
   id: number;
   ticket_gid: string;
   repo: string;
@@ -117,7 +117,7 @@ export interface Review {
   /** set when this review was sent back to the agent as a fix round (review.rework_rounds) */
   rework_at: string | null;
 }
-export interface Repo {
+interface Repo {
   name: string;
   orca_repo_id: string;
   path: string;
@@ -130,7 +130,7 @@ export interface Repo {
   deploy: Pick<Rule, "train" | "modes" | "merge"> | null;
   max_rework: number;
 }
-export interface ProjectMapRow {
+interface ProjectMapRow {
   /** tp project id (TP-91) */
   project_id: string;
   /** its Asana project, null when it has none */
@@ -216,7 +216,7 @@ export interface DevServer {
   /** log tail while it is not (yet) listening */
   tail: string;
 }
-export interface DevProc {
+interface DevProc {
   pid: number | null;
   cmd: string;
   cwd: string | null;
@@ -323,7 +323,7 @@ export interface AutomationsResponse {
   items?: { automationId: string; usageSummary?: { lastRunStatus?: string; knownRuns?: number; estimatedCostUsd?: number } }[];
 }
 /** 시스템 자동화 page (ticket_pilot/sysjobs.py): launchd / cron / Codex app automations on this Mac */
-export interface SystemJobFile {
+interface SystemJobFile {
   label: string;
   path: string;
   size: number | null;
@@ -355,7 +355,7 @@ export interface SystemJobLog extends SystemJobFile {
   truncated: boolean;
   error?: string;
 }
-export interface UsageWindow {
+interface UsageWindow {
   /** percent used, 0-100 */
   utilization: number;
   resets_at: string | null;
@@ -374,7 +374,7 @@ export interface CodexWindow {
   remainingPercent: number | null;
   resetAt: number | null;
 }
-export interface CodexBucket {
+interface CodexBucket {
   id: string;
   name: string;
   windows: CodexWindow[];
@@ -385,7 +385,7 @@ export interface CodexUsage {
   checked_at?: string;
   error: string | null;
 }
-export type AntigravityUsage = { groups?: { name: string; limits: {
+type AntigravityUsage = { groups?: { name: string; limits: {
   name: string; used: number | null; remaining: number | null; reset_at: string | null;
 }[] }[]; error?: string };
 /** /api/agents/usage omits tools without an installed, authenticated CLI. */
@@ -413,7 +413,7 @@ export interface DeployRule {
   _note?: string;
   [k: string]: unknown;
 }
-export interface RepoLink {
+interface RepoLink {
   /** tp project id (TP-91); a link with only asana_gid goes to (or creates) the project of that Asana project */
   project_id?: string;
   asana_gid?: string;
@@ -430,7 +430,7 @@ export interface AgentConf {
 export type GardenInterval = "daily" | "weekly" | "biweekly" | "monthly";
 export type GardenScope = "findings" | "checks" | "reverts";
 export type GardenMode = "propose" | "auto_ticket";
-export interface GardenGlobalConf {
+interface GardenGlobalConf {
   enabled: boolean;
 }
 export interface RepoGardenConf {
@@ -536,7 +536,7 @@ export interface ProjectConf {
   [k: string]: unknown;
 }
 /** /api/agents/accounts returns account labels and the current Antigravity model catalog. */
-export type AgentLoginMethod = "cli" | "oauth_token" | "api_key";
+type AgentLoginMethod = "cli" | "oauth_token" | "api_key";
 export type AgentModel = { id: string; name: string; efforts: string[]; default_effort: string | null };
 export type AgentAccount = { installed: boolean; version: string | null; logged_in: boolean; account: string[];
   method: AgentLoginMethod | null; saved: AgentLoginMethod | null; models?: AgentModel[]; neon_reason?: string | null };
@@ -552,7 +552,7 @@ export interface HistoryRow {
   old: unknown;
   new: unknown;
 }
-export interface TrialResult {
+interface TrialResult {
   name: string;
   cmd: string;
   status: string;
@@ -605,7 +605,7 @@ export interface ConfigState {
 
 
 // ---------------------------------------------------------------- 프로젝트 page (chat.py)
-export interface ProjectRepo {
+interface ProjectRepo {
   name: string;
   role: string | null;
   default: boolean;
@@ -663,7 +663,7 @@ export interface NotificationSummary {
   actionable: number;
 }
 
-export interface NotificationsGlobalConf {
+interface NotificationsGlobalConf {
   push_min_priority: NotificationPriority;
 }
 
@@ -765,7 +765,7 @@ export type RoutineNotifyMode = "always" | "on_error" | "on_change" | "never";
 export type RoutineRunStatus = "running" | "completed" | "failed" | "timeout" | "stopped";
 export type RoutineRunTrigger = "schedule" | "manual";
 
-export interface RoutineRunTokens {
+interface RoutineRunTokens {
   input: number | null;
   cache_read_input: number | null;
   cache_creation_input: number | null;
@@ -796,7 +796,7 @@ export interface RoutineRun {
   tokens?: RoutineRunTokens;
 }
 
-export interface RoutineRunLogTail {
+interface RoutineRunLogTail {
   run_id: number;
   log_path: string | null;
   stdout: string;
@@ -830,7 +830,7 @@ export interface Routine {
   last_run?: RoutineRun | null;
 }
 
-export interface RoutineStats {
+interface RoutineStats {
   total: number;
   enabled: number;
   running: number;
@@ -927,7 +927,7 @@ export type GardenerRunTrigger = "schedule" | "manual";
 export type GardenerRunStatus = "running" | "proposed" | "created" | "noop" | "skipped" | "failed";
 export type GardenerProposalStatus = "pending" | "approved" | "dismissed";
 export type ReviewFindingStatus = "open" | "encoded" | "wontfix";
-export type ReviewFindingCategory =
+type ReviewFindingCategory =
   | "type-safety"
   | "dead-code"
   | "test-missing"
@@ -977,7 +977,7 @@ export interface GardenerProposal {
   created_at: string;
 }
 
-export interface GardenerOpenTicket {
+interface GardenerOpenTicket {
   gid: string;
   key: string;
   name: string;
@@ -985,7 +985,7 @@ export interface GardenerOpenTicket {
   stage: string;
 }
 
-export interface GardenerOpenPr {
+interface GardenerOpenPr {
   url: string;
   number: number;
   title: string | null;
@@ -1055,7 +1055,7 @@ export interface GardenerRecurrenceCategory {
   change_pct: number | null;
 }
 
-export interface GardenerRecurrenceSummary {
+interface GardenerRecurrenceSummary {
   completed_tickets: number;
   before_findings: number;
   after_findings: number;
@@ -1090,7 +1090,7 @@ export interface GardenerRunsResponse {
   total: number;
 }
 
-export interface GardenerRunLogTail {
+interface GardenerRunLogTail {
   run_id: number;
   log_path: string | null;
   stdout: string;
@@ -1121,7 +1121,7 @@ export interface ReviewFinding {
   created_at: string;
 }
 
-export interface ReviewFindingSummary {
+interface ReviewFindingSummary {
   category: string;
   path: string;
   symbol: string;

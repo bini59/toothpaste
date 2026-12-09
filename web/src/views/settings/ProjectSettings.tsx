@@ -42,7 +42,7 @@ function ProjectEditor({ project, c, s, repoParam, part, onReload, onRegister, o
   c: ConfigState; onReload: () => void;
 }) {
   const { id, unsorted } = project;
-  const orig = unsorted ? EMPTY : c.config.project[id];
+  const orig = (unsorted ? EMPTY : c.config.project[id]) ?? EMPTY;
   const { draft: d, edit: set, reset } = useConfigDraft(orig);
   const [add, setAdd] = useState("");
   const [delErr, setDelErr] = useState("");
@@ -90,7 +90,7 @@ function ProjectEditor({ project, c, s, repoParam, part, onReload, onRegister, o
                 <tr key={r.repo}>
                   <td className="font-mono text-xs">{r.repo}</td>
                   <td>
-                    <Input aria-label="role" className={cn(inputCls, "w-28")} value={text(r.role)} onChange={(e) => set((x) => void (x.repos[i].role = e.target.value))} />
+                    <Input aria-label="role" className={cn(inputCls, "w-28")} value={text(r.role)} onChange={(e) => set((x) => { const repoItem = x.repos[i]; if (repoItem) repoItem.role = e.target.value; })} />
                   </td>
                   <td>
                     {/* one default per project: the chat runs in its checkout, the others are opened with it */}

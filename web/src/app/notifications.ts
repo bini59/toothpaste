@@ -10,7 +10,7 @@ import type {
 
 export const NOTIFICATION_PRIORITIES: readonly NotificationPriority[] = ["urgent", "action", "info"];
 
-export const PRIORITY_RANK: Record<NotificationPriority, number> = {
+const PRIORITY_RANK: Record<NotificationPriority, number> = {
   info: 0,
   action: 1,
   urgent: 2,
@@ -40,7 +40,7 @@ export const PRIORITY_META: Record<
   },
 };
 
-export const NOTIFICATION_KIND_ORDER: readonly NotificationKind[] = [
+const NOTIFICATION_KIND_ORDER: readonly NotificationKind[] = [
   "blocked",
   "deploy_failed",
   "routine_failed",
@@ -63,7 +63,7 @@ const KIND_ORDER_INDEX = new Map<string, number>(
   NOTIFICATION_KIND_ORDER.map((kind, index) => [kind, index]),
 );
 
-export const NOTIFICATION_KIND_META: Record<
+const NOTIFICATION_KIND_META: Record<
   NotificationKind,
   { label: string; defaultPriority: NotificationPriority }
 > = {
@@ -104,7 +104,7 @@ export function normalizeNotificationPriority(
 }
 
 /** Mirror ticket_pilot/storage/records.py infer_notification_priority for legacy rows or mocks without priority. */
-export function inferNotificationPriority(
+function inferNotificationPriority(
   kind: string | null | undefined,
   title?: string | null,
 ): NotificationPriority {
@@ -133,6 +133,7 @@ export function inferNotificationPriority(
   return "info";
 }
 
+/** @testonly */
 export function resolveNotificationPriority(
   alert: Pick<InboxNotification, "kind" | "title"> & { priority?: string | null },
 ): NotificationPriority {
@@ -146,6 +147,7 @@ export function isReviewNotificationKind(kind: string): boolean {
   return kind === "review" || kind === "review_approved" || kind === "review_changes";
 }
 
+/** @testonly */
 export function meetsNotificationPriority(
   priority: NotificationPriority,
   minPriority: NotificationPriority = "action",
@@ -163,13 +165,14 @@ export function selectBrowserPushAlerts(
   minPriority: NotificationPriority,
 ): { nextSeenId: number | null; toPush: InboxNotification[] } {
   const fresh = notifications.filter((a) => a.id > seenId).sort((a, b) => a.id - b.id);
-  if (!fresh.length) return { nextSeenId: null, toPush: [] };
-  const nextSeenId = fresh[fresh.length - 1].id;
+  const latest = fresh.at(-1);
+  if (!latest) return { nextSeenId: null, toPush: [] };
+  const nextSeenId = latest.id;
   const toPush = fresh.filter((a) => meetsNotificationPriority(resolveNotificationPriority(a), minPriority));
   return { nextSeenId, toPush };
 }
 
-export function summarizeNotifications(alerts: readonly InboxNotification[]): NotificationSummary {
+function summarizeNotifications(alerts: readonly InboxNotification[]): NotificationSummary {
   const counts: NotificationSummary = { total: 0, urgent: 0, action: 0, info: 0, actionable: 0 };
   for (const alert of alerts) {
     const p = resolveNotificationPriority(alert);

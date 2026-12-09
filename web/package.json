@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "check": "node src/views/factory/layout.check.ts && node src/views/settings.check.mjs && node src/ui/button.check.mjs && node src/ui/design.check.mjs && node src/ui/segmentedControl.check.mjs && node src/monitoring.check.mjs && node --test src/app/query.check.mjs src/components/usage-card.check.mjs src/views/chat/pollChat.check.mjs src/views/chat/chatStream.check.mjs src/views/chat/imageViewer.check.mjs src/views/chat/imageAnnotation.check.mjs src/views/blockedTickets.check.mjs src/views/inbox.check.mjs src/views/automations/automations.check.mjs src/views/automations/builderHelpers.check.mjs src/views/gardener/gardener.check.mjs src/views/settings/repoSettings.check.mjs && node src/components/commandSelect.check.mjs && node src/views/metrics/chartHelpers.check.mjs && node src/views/metrics/compactionData.check.mjs && node src/views/metrics/weeklyData.check.mjs",
+    "lint": "biome lint .",
+    "knip": "knip",
+    "check": "npm run lint && npm run knip && node src/views/factory/layout.check.ts && node src/views/settings.check.mjs && node src/ui/button.check.mjs && node src/ui/design.check.mjs && node src/ui/segmentedControl.check.mjs && node src/monitoring.check.mjs && node --test src/app/query.check.mjs src/components/usage-card.check.mjs src/views/chat/pollChat.check.mjs src/views/chat/chatStream.check.mjs src/views/chat/imageViewer.check.mjs src/views/chat/imageAnnotation.check.mjs src/views/blockedTickets.check.mjs src/views/inbox.check.mjs src/views/automations/automations.check.mjs src/views/automations/builderHelpers.check.mjs src/views/gardener/gardener.check.mjs src/views/settings/repoSettings.check.mjs && node src/components/commandSelect.check.mjs && node src/views/metrics/chartHelpers.check.mjs && node src/views/metrics/compactionData.check.mjs && node src/views/metrics/weeklyData.check.mjs",
     "preview": "vite preview"
   },
   "dependencies": {
@@ -17,14 +19,15 @@
     "react-dom": "^19.2.0",
     "react-markdown": "^10.1.0",
     "remark-breaks": "^4.0.0",
-    "remark-gfm": "^4.0.1",
-    "uplot": "https://codeload.github.com/leeoniya/uPlot/tar.gz/8eafc9531b26596a2389cff331ad9cbfc5223f44"
+    "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
     "@tailwindcss/vite": "^4.3.1",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^5.0.0",
+    "knip": "^6.54.0",
     "tailwindcss": "^4.3.1",
     "typescript": "^5.7.0",
     "vite": "^6.0.0"

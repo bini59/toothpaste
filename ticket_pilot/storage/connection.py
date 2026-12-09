@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -27,9 +28,21 @@ def open_db(path: Path, migrate_schema: Callable[[sqlite3.Connection], None],
     con = sqlite3.connect(path, timeout=30)
     try:
         con.row_factory = sqlite3.Row
-        # Writers must be on the same kernel (TP-8). DELETE keeps tp.db a single file for cp/backup/VACUUM INTO.
-        con.execute("PRAGMA journal_mode=DELETE")
+        # Writers must be on the same kernel (TP-8). WAL lets dashboard reads and SSE polling run
+        # concurrently with background writers; VACUUM INTO and sqlite3.Connection.backup() still
+        # produce single-file snapshots.
         con.execute("PRAGMA busy_timeout=30000")
+        for attempt in range(20):
+            if (con.execute("PRAGMA journal_mode").fetchone() or ("",))[0].lower() == "wal":
+                break
+            try:
+                con.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError:
+                if attempt == 19:
+                    raise
+                # Concurrent open_db() on a legacy DELETE DB hits SQLITE_BUSY on SHARED->EXCLUSIVE upgrade.
+                time.sleep(0.05)
         existing = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'index')")}
         if not _SCHEMA_OBJECTS <= existing:
             con.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")

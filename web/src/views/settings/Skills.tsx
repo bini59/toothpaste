@@ -49,7 +49,7 @@ function ErrorMessage({ message }: { message: string }) {
 function archiveData(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(",", 2)[1]);
+    reader.onload = () => resolve(String(reader.result).split(",", 2)[1] ?? "");
     reader.onerror = () => reject(new Error("선택한 ZIP 파일을 읽을 수 없어요"));
     reader.readAsDataURL(file);
   });
@@ -65,6 +65,7 @@ function InstallSkill({ scope, locations, onCancel, onInstalled }: {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const location = locations.find((item) => item.id === chosen) ?? locations[0];
+  if (!location) return null;
   const install = async () => {
     setBusy(true);
     setError("");
@@ -130,6 +131,7 @@ function SkillEditor({ scope, skill, onClose, onChanged, onEditing }: {
   const [busy, setBusy] = useState("");
   const [reload, setReload] = useState(0);
   useEffect(() => {
+    void reload;
     const controller = new AbortController();
     setError("");
     setDetail(undefined);
@@ -211,6 +213,7 @@ function SkillInventory({ scope, editing, onEditing }: {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   useEffect(() => {
+    void reload;
     const controller = new AbortController();
     setError("");
     getJson<Inventory>(endpoint, controller.signal).then((result) => {

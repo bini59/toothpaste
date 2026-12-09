@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from ticket_pilot import checks, cli, config, core, deploy, milestone, pipeline, pr_tracking, release, review, runner, tick, ticket_write, wake
+from ticket_pilot import checks, cli, core, pipeline, pr_tracking, runner, tick, wake
 from ticket_pilot.http_api import tickets as http_tickets
 from ticket_pilot.storage import connection
 

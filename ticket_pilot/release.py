@@ -26,7 +26,7 @@ from . import milestone as M
 from . import notifications as N
 from . import wake
 from .core import asana, current_actor, db, event, gh_json, meta_get, now, repo_rules, run, settings, train_repos
-from .pipeline import active_deploy, active_release_pr_urls, restage
+from .pipeline import active_release_pr_urls, restage
 from .pr_tracking import VIOLATION, latest_run, mirror_orca, run_pr
 from .release_checks import AwaitingTests, PUBLIC_REPOSITORY, StagingAdvanced, merge_deployment_pr
 from .review import review_overridden
@@ -130,9 +130,7 @@ def _ticket(con, ticket_gid: str):
     return t
 
 
-def _override(con, t, reason: str):
-    """Record the owner's reason to ignore the tp checks of the open PR's head (that commit only). The head's failure is
-    not sent to the agent (if it was not yet), and the review queue hands the head to the AI review."""
+def _validate_override(con, t):
     r = latest_run(con, t["gid"])
     pr = r and run_pr(con, r["id"])
     if not pr or pr["state"] != "OPEN":
@@ -140,6 +138,13 @@ def _override(con, t, reason: str):
     err = K.gate_error(con, pr)
     if not err:
         raise SystemExit("이 커밋은 tp 검사를 통과해서 무시할 게 없어요")
+    return pr, err
+
+
+def _override(con, t, reason: str):
+    """Record the owner's reason to ignore the tp checks of the open PR's head (that commit only). The head's failure is
+    not sent to the agent (if it was not yet), and the review queue hands the head to the AI review."""
+    pr, err = _validate_override(con, t)
     con.execute("UPDATE tickets SET check_override=?, check_override_sha=? WHERE gid=?", (reason, pr["head_sha"], t["gid"]))
     K.withdraw(con, pr)
     event(con, "check_override", f"{t['key']}: PR #{pr['number']} ({pr['head_sha'][:7]}) checks ignored despite "
@@ -160,9 +165,7 @@ def override_checks(ticket_gid: str, reason: str):
     wake.notify(("review",), reason="release:check-override", con=con, ticket_gids=[t["gid"]])
 
 
-def _override_review(con, t, reason: str):
-    """Record the owner's reason to merge the open PR's head although the AI review said 'blocked' or 'changes'
-    (TP-99; that commit only, a new commit needs a new review). Logged as an event and a PR comment."""
+def _validate_override_review(con, t):
     r = latest_run(con, t["gid"])
     pr = r and run_pr(con, r["id"])
     if not pr or pr["state"] != "OPEN":
@@ -173,21 +176,33 @@ def _override_review(con, t, reason: str):
                      (pr["url"], pr["head_sha"])).fetchone()
     if not rv or rv["verdict"] not in ("blocked", "changes"):
         raise SystemExit("최신 커밋의 AI 판정이 '막힘'이나 '수정 필요'일 때만 사유를 적고 승인할 수 있어요")
-    con.execute("UPDATE tickets SET review_override=?, review_override_sha=? WHERE gid=?", (reason, pr["head_sha"], t["gid"]))
-    event(con, "review_override", f"{t['key']}: PR #{pr['number']} ({pr['head_sha'][:7]}) approved despite the AI "
-                                  f"verdict '{rv['verdict']}': {reason}", t["gid"])
     return pr, rv["verdict"]
 
 
+def _apply_override_review(con, t, pr, verdict: str, reason: str):
+    con.execute("UPDATE tickets SET review_override=?, review_override_sha=? WHERE gid=?", (reason, pr["head_sha"], t["gid"]))
+    event(con, "review_override", f"{t['key']}: PR #{pr['number']} ({pr['head_sha'][:7]}) approved despite the AI "
+                                  f"verdict '{verdict}': {reason}", t["gid"])
+
+
+def _override_review(con, t, reason: str):
+    """Record the owner's reason to merge the open PR's head although the AI review said 'blocked' or 'changes'
+    (TP-99; that commit only, a new commit needs a new review). Logged as an event and a PR comment."""
+    pr, verdict = _validate_override_review(con, t)
+    _apply_override_review(con, t, pr, verdict, reason)
+    return pr, verdict
+
+
 def _comment_review_override(con, pr, verdict: str, reason: str):
-    """Posted last, right before the commit: a refused approval rolls back, a GitHub comment would not. The reason
-    must be on the PR before it can merge, so a failed comment refuses (rolls back) the whole approval."""
+    """Posted before the commit transaction: a refused approval does not write to the DB, and a failed comment
+    refuses the whole approval without holding a SQLite write lock during the GitHub request."""
     try:
         _gh(["pr", "comment", pr["url"], "--body",
              f"**ticket-pilot:** {current_actor() or settings()['owner_name']} approved `{pr['head_sha'][:7]}` despite the AI review verdict "
              f"`{verdict}`.\n\n**Reason:** {reason}\n\nThis applies to this commit only."])
     except Exception as e:  # noqa: BLE001
-        con.rollback()
+        if con is not None and con.in_transaction:
+            con.rollback()
         raise SystemExit(f"PR에 승인 사유 코멘트를 남기지 못해 승인하지 않았어요. 다시 시도해 주세요: {str(e)[:200]}") from e
 
 
@@ -200,33 +215,74 @@ def request_approval(ticket_gid: str, cancel: bool = False, override: str | None
     if cancel:
         con.execute("UPDATE tickets SET approve_requested_at=NULL, check_override=NULL, check_override_sha=NULL, "
                     "review_override=NULL, review_override_sha=NULL WHERE gid=?", (t["gid"],))
+        restage(con)
+        con.commit()
+        return
+
+    # 1) Read-only validation (no write lock held while posting any GitHub comment).
+    t_view = dict(t)
+    _, err = approval_target(con, t_view)
+    override_review = (override_review or "").strip()
+    overrode = None
+    if err == NO_AI_OK and override_review:
+        overrode = _validate_override_review(con, t)
+        t_view["review_override"] = override_review
+        t_view["review_override_sha"] = overrode[0]["head_sha"]
+        _, err = approval_target(con, t_view)
+    override = (override or "").strip()
+    need_check_override = False
+    if err and override:
+        r = latest_run(con, t["gid"])
+        pr = r and run_pr(con, r["id"])
+        if not pr or err != K.gate_error(con, pr):
+            raise SystemExit(err)  # only the tp check gate can be overridden
+        _validate_override(con, t)
+        need_check_override = True
+        t_view["check_override"] = override
+        t_view["check_override_sha"] = pr["head_sha"]
+        _, err = approval_target(con, t_view)
+    if err:
+        raise SystemExit(err)
+
+    # 2) External I/O outside any DB write transaction.
+    if overrode:
+        _comment_review_override(con, *overrode, override_review)
+
+    # 3) Short atomic DB transaction to re-verify head/state and persist the approval.
+    started = not con.in_transaction
+    if started:
+        con.execute("BEGIN IMMEDIATE")
     else:
-        _, err = approval_target(con, t)
-        override_review = (override_review or "").strip()
-        overrode = None
-        if err == NO_AI_OK and override_review:
-            overrode = _override_review(con, t, override_review)
-            t = con.execute("SELECT * FROM tickets WHERE gid=?", (t["gid"],)).fetchone()
-            _, err = approval_target(con, t)
-        override = (override or "").strip()
-        if err and override:
-            r = latest_run(con, t["gid"])
-            pr = r and run_pr(con, r["id"])
-            if not pr or err != K.gate_error(con, pr):
-                raise SystemExit(err)  # only the tp check gate can be overridden
+        con.execute("SAVEPOINT req_approval")
+    try:
+        t = _ticket(con, t["gid"])
+        if overrode:
+            pr, verdict = _validate_override_review(con, t)
+            if pr["head_sha"] != overrode[0]["head_sha"]:
+                raise SystemExit("승인 중 새 커밋이 올라왔어요. 다시 확인해 주세요")
+            _apply_override_review(con, t, pr, verdict, override_review)
+            t = _ticket(con, t["gid"])
+        if need_check_override:
             _override(con, t, override)
-            t = con.execute("SELECT * FROM tickets WHERE gid=?", (t["gid"],)).fetchone()
-            _, err = approval_target(con, t)
+            t = _ticket(con, t["gid"])
+        _, err = approval_target(con, t)
         if err:
             raise SystemExit(err)
         con.execute("UPDATE tickets SET approve_requested_at=?, approve_error=NULL WHERE gid=?", (now(), t["gid"]))
         event(con, "approve", f"{t['key']}: staging merge approved on the dashboard", t["gid"])
-    restage(con)
-    if not cancel and overrode:
-        _comment_review_override(con, *overrode, override_review)
-    con.commit()
-    if not cancel:
-        wake.notify(("release",), reason="release:approve", con=con)
+        restage(con)
+        if not started:
+            con.execute("RELEASE SAVEPOINT req_approval")
+        con.commit()
+    except BaseException:
+        if started:
+            if con.in_transaction:
+                con.rollback()
+        else:
+            con.execute("ROLLBACK TO SAVEPOINT req_approval")
+            con.execute("RELEASE SAVEPOINT req_approval")
+        raise
+    wake.notify(("release",), reason="release:approve", con=con)
 
 
 def _mark_conflict(con, pr):
@@ -286,9 +342,9 @@ def process_approvals(log=print) -> int:
                 event(con, "merge", f"{t['key']}: PR #{pr['number']} merged into {stg} ({nxt})", t["gid"])
                 merged += 1
                 log(f"approved {t['key']}: PR #{pr['number']} merged into {stg}")
+                con.commit()
                 if r:
                     mirror_orca(r, "completed", f"PR #{pr['number']} merged to {stg}; waits for prod release")
-                con.commit()
                 continue
             except _Retry as e:
                 log(f"approve {t['key']}: PR #{pr['number']} {e}; retry next tick")
@@ -654,16 +710,22 @@ def complete_asana(con, ticket_gid: str, *, pr_url: str | None = None) -> str | 
         elif not ticket_gid.startswith("notion:"):  # Notion writes its configured done status after the local commit.
             asana("PUT", f"/tasks/{ticket_gid}", body={"completed": True})
         con.execute("UPDATE tickets SET completed=1 WHERE gid=?", (ticket_gid,))
+        con.commit()
         return None
     except Exception as e:  # noqa: BLE001
+        if con.in_transaction:
+            con.rollback()
         return str(e)[:200]
 
 
 def finalize(con, rel):
     """Released: mark the PRs, complete the Asana tasks (dependent tickets unblock on the next sync)."""
-    asana_errors = []
-    for p in json.loads(rel["prs_json"] or "[]"):
+    prs = json.loads(rel["prs_json"] or "[]")
+    for p in prs:
         con.execute("UPDATE prs SET release_id=?, prod_at=COALESCE(prod_at, ?) WHERE url=?", (rel["id"], now(), p["url"]))
+    con.commit()
+    asana_errors = []
+    for p in prs:
         if p.get("ticket_gid"):
             err = complete_asana(con, p["ticket_gid"], pr_url=p["url"])
             if err:

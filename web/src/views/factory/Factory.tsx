@@ -100,7 +100,7 @@ const ROBOT = [
   "..oooooooooooo..",
 ];
 /** a failed robot lies on its side */
-const FALLEN = ROBOT[0].split("").map((_, x) => ROBOT.map((r) => r[x]).reverse().join(""));
+const FALLEN = (ROBOT[0] ?? "").split("").map((_, x) => ROBOT.map((r) => r[x] ?? ".").reverse().join(""));
 const WHEEL = [".oooo.", "oggggo", "ogwwgo", "ogwwgo", "oggggo", ".oooo."];
 const HAT: Record<string, Record<string, string>> = {
   claude: { H: "warning-400", k: "warning-200", h: "warning-600" },
@@ -110,7 +110,7 @@ const HAT: Record<string, Record<string, string>> = {
 const BASE = { o: "grey-900", s: "warning-100", S: "warning-200", e: "grey-900", r: "grey-50", g: "grey-700", p: "info-800", P: "info-900", b: "grey-800", B: "grey-600" };
 /** a repo's color family: the worker's overalls and the tape on its cartons */
 const FAMILIES = ["success", "secondary", "primary", "info"];
-const family = (repo: string) => FAMILIES[[...repo].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % FAMILIES.length];
+const family = (repo: string) => FAMILIES[[...repo].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % FAMILIES.length] ?? "success";
 const CREW_COLOR: Record<CrewKey, string> = { dispatch: "warning", review: "info", diff: "secondary", release: "primary", cleanup: "success" };
 
 // ---- shades
@@ -128,8 +128,8 @@ const WOOD: Shade = {
 const flat = (t: string): Shade => ({ top: t, left: t, right: t });
 const hazard: Paint = (x, y) => (((x + 2 * y) >> 2) % 2 ? "warning-400" : "grey-900");
 const LIGHT = { pass: "success-400", fail: "danger-500", run: "warning-300", none: "grey-500" };
-export const TAG: Record<Reason, string> = { queued: "info-400", waiting_dep: "warning-400", needs_repo: "danger-400", unmapped: "danger-400" };
-export const REASON: Record<Reason, string> = { queued: "투입 대기", waiting_dep: "선행 작업 대기", needs_repo: "레포 선택 필요", unmapped: "매핑 없음" };
+const TAG: Record<Reason, string> = { queued: "info-400", waiting_dep: "warning-400", needs_repo: "danger-400", unmapped: "danger-400" };
+const REASON: Record<Reason, string> = { queued: "투입 대기", waiting_dep: "선행 작업 대기", needs_repo: "레포 선택 필요", unmapped: "매핑 없음" };
 
 // footprint [x0, y0, x1, y1, layer]: layer breaks ties between overlapping footprints (things on a belt or shelf)
 type Foot = [number, number, number, number, number?];
@@ -147,7 +147,8 @@ function order(d: Draw[]): Draw[] {
   while (left.length) {
     let i = left.findIndex((a) => !left.some((b) => b !== a && before(b[0], a[0])));
     if (i < 0) i = 0; // cycle: rare with these shapes, any order is close enough
-    out.push(left.splice(i, 1)[0]);
+    const picked = left.splice(i, 1)[0];
+    if (picked) out.push(picked);
   }
   return out;
 }
@@ -157,7 +158,6 @@ function order(d: Draw[]): Draw[] {
 type Label = [gx: number, gy: number, z: number, text: string, color: string, hit: string | null, along?: string, start?: boolean];
 /** a transparent click area over a footprint `h` art px tall (TP-128) */
 interface Hit { id: string; foot: Rect; h: number; name: string; t: Target }
-const SHELF_SPOTS: Spot[] = ["staged", "merged"];
 const MS_SPOTS: Spot[] = ["milestone", "ms_hold", "collecting"];
 const MS_TAPE: Record<string, string> = { milestone: "success-500", ms_hold: "warning-500", collecting: "info-500" };
 
@@ -224,7 +224,7 @@ function render(s: Scene, L: Layout, at: Proj, w: number, h: number, f: number) 
     const blocked = b?.stage === "blocked";
     if (b) {
       const [wx, wy] = at((worker[0] + worker[2]) / 2, (worker[1] + worker[3]) / 2);
-      const rows = blocked ? WAVE[f % 2] : WORKER;
+      const rows = (blocked ? WAVE[f % 2] : WORKER) ?? WORKER;
       const fam = family(b.repo);
       const pal = { ...BASE, ...(HAT[b.tool] ?? HAT.other), C: `${fam}-400`, c: `${fam}-600`, l: `${fam}-300` };
       d.push([worker, (Y) => Y.sprite(rows, pal, wx, wy + (b.stage === "in_progress" && f % 2 ? -1 : 0)), null]);
@@ -310,7 +310,7 @@ function render(s: Scene, L: Layout, at: Proj, w: number, h: number, f: number) 
       const ms = mine(...MS_SPOTS);
       d.push([lane.pallet, (Y) => {
         box(Y, at, mx0, my0, mx1, my1, 0, 4, { top: "warning-600", left: "warning-800", right: "warning-700", hi: "warning-400" });
-        ms.slice(0, 6).forEach((it, i) => carton(Y, mx0 + 0.22 + (i % 3) * 0.24, my0 + 0.17 + (Math.floor(i / 3) % 2) * 0.28, 4, MS_TAPE[it.at], 0.22));
+        ms.slice(0, 6).forEach((it, i) => { carton(Y, mx0 + 0.22 + (i % 3) * 0.24, my0 + 0.17 + (Math.floor(i / 3) % 2) * 0.28, 4, MS_TAPE[it.at] ?? "info-500", 0.22); });
       }, "grey-900"]);
       const n = (k: Spot) => ms.filter((it) => it.at === k).length;
       const txt = [["마일스톤", n("milestone")], ["완료 대기", n("ms_hold")], ["수집 중", n("collecting")]].filter(([, v]) => v).map(([k, v]) => `${k} ${v}`).join(" · ");
@@ -318,15 +318,15 @@ function render(s: Scene, L: Layout, at: Proj, w: number, h: number, f: number) 
     }
     // 창고 선반: staged below, merged (waiting for deploy) on top
     const [sx0, sy0, sx1, sy1] = lane.shelf!;
-    const [staged, merged] = SHELF_SPOTS.map((k) => mine(k));
+    const [staged, merged] = [mine("staged"), mine("merged")];
     d.push([lane.shelf!, (Y) => {
       const post = (x: number, y: number) => box(Y, at, x, y, x + 0.06, y + 0.06, 0, 30, { top: "info-500", left: "info-700", right: "info-600" });
       post(sx0, sy0);
       post(sx1 - 0.06, sy0);
       box(Y, at, sx0, sy0, sx1, sy1, 0, 2, { top: "grey-400", left: "grey-600", right: "grey-500" });
       box(Y, at, sx0, sy0, sx1, sy1, 15, 2, { top: "grey-400", left: "info-700", right: "info-600", hi: "grey-200" });
-      staged.slice(0, 4).forEach((_, i) => carton(Y, sx0 + 0.3 + (i % 2) * 0.45, sy0 + 0.35 + Math.floor(i / 2) * 0.5, 2, tape));
-      merged.slice(0, 4).forEach((_, i) => carton(Y, sx0 + 0.3 + (i % 2) * 0.45, sy0 + 0.35 + Math.floor(i / 2) * 0.5, 17, "success-500"));
+      staged.slice(0, 4).forEach((_, i) => { carton(Y, sx0 + 0.3 + (i % 2) * 0.45, sy0 + 0.35 + Math.floor(i / 2) * 0.5, 2, tape); });
+      merged.slice(0, 4).forEach((_, i) => { carton(Y, sx0 + 0.3 + (i % 2) * 0.45, sy0 + 0.35 + Math.floor(i / 2) * 0.5, 17, "success-500"); });
       post(sx0, sy1 - 0.06);
       post(sx1 - 0.06, sy1 - 0.06);
     }, "grey-900"]);
@@ -343,7 +343,7 @@ function render(s: Scene, L: Layout, at: Proj, w: number, h: number, f: number) 
       box(Y, at, dx0 + len + 0.04, dy0 + 0.05, dx1, dy1 - 0.05, 4, vh - 6, { top: "primary-400", left: "primary-700", right: "primary-600", hi: "primary-300" });
       face(Y, at, [dx1, dy0 + 0.15], [dx1, dy1 - 0.15], vh - 10, vh - 4, "info-200");
       face(Y, at, [dx0 + len + 0.12, dy1 - 0.05], [dx1 - 0.08, dy1 - 0.05], vh - 10, vh - 4, "info-300");
-      deploying.slice(0, 3).forEach((_, i) => carton(Y, dx0 + 0.25 + i * 0.32, (dy0 + dy1) / 2, 4 + vh, tape, 0.28));
+      deploying.slice(0, 3).forEach((_, i) => { carton(Y, dx0 + 0.25 + i * 0.32, (dy0 + dy1) / 2, 4 + vh, tape, 0.28); });
     }, "grey-900"]);
     for (const wx of [dx0 + 0.25, dx0 + len - 0.2, dx1 - 0.2]) {
       const [sx, sy] = at(wx, dy1, 0);
@@ -409,7 +409,7 @@ function render(s: Scene, L: Layout, at: Proj, w: number, h: number, f: number) 
   return { F, labels, hits };
 }
 /** back-wall span (grid x) of the 출하 전광판 */
-const BOARD = [6.3, 12.5];
+const BOARD: [number, number] = [6.3, 12.5];
 /** board text size in art px: it scales with the board so it always fits (3 lines over z 52..17, ~96 art px wide) */
 const BOARD_FONT = 8;
 
@@ -432,7 +432,7 @@ function summary(s: Scene) {
 }
 
 /** screen box (canvas art px) of a footprint `h` px tall */
-function bbox(at: Proj, [x0, y0, x1, y1]: Rect, h: number) {
+function bbox(at: Proj, [x0, y0, x1, y1]: Rect, h: number): [number, number, number, number] {
   const [l] = at(x0, y1);
   const [r] = at(x1, y0);
   const [, t] = at(x0, y0, h);
@@ -460,6 +460,7 @@ export function Factory({ s, onPick }: { s: Scene; onPick: (t: Target) => void }
     return () => ro.disconnect();
   }, [C]);
   useEffect(() => {
+    void theme;
     const ctx = ref.current!.getContext("2d")!;
     const tick = () => {
       const { F, labels, hits } = render(s, L, C.at, C.w, C.h, frame.current++);

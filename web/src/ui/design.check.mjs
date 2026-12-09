@@ -25,7 +25,7 @@ const TOKEN_OPACITY_RE = new RegExp(
 // Existing frosted sticky header uses bg-surface/80 with backdrop-blur-sm.
 const OPACITY_ALLOWLIST = new Set(["ui/Header.tsx:bg-surface/80"]);
 const RAW_HEX_ALLOWED_PREFIXES = ["theme/", "views/factory/", "views/metrics/"];
-const ALLOWED_LOCK_HOSTS = new Set(["registry.npmjs.org", "codeload.github.com"]);
+const ALLOWED_LOCK_HOSTS = new Set(["registry.npmjs.org"]);
 
 /** Strip // and /* * / comments while preserving string/template literals and line numbers. */
 export function stripComments(code, isCss = false) {
@@ -300,17 +300,17 @@ function runNegativeSelfTests() {
   assert.equal(checkCnDuplicateProperties("views/Demo.tsx", 'cn("bg-surface bg-grey-100")').length, 1);
   assert.equal(checkCnDuplicateProperties("views/Demo.tsx", 'cn("px-4 sm:px-6 gap-x-4 gap-y-1 border-t border-t-border", active && "px-2")').length, 0);
 
-  // 5. Private npm registry in package-lock.json
+  // 5. Private npm registry and non-npm hosts in package-lock.json
   const badLock = JSON.stringify({
     packages: {
       "node_modules/pkg": { resolved: "https://npm.example.invalid/pkg/-/pkg-1.0.0.tgz" },
+      "node_modules/uplot": { resolved: "https://codeload.github.com/leeoniya/uPlot/tar.gz/8eafc95" },
     },
   });
-  assert.equal(checkLockfileRegistries(badLock).length, 1);
+  assert.equal(checkLockfileRegistries(badLock).length, 2);
   const goodLock = JSON.stringify({
     packages: {
       "node_modules/react": { resolved: "https://registry.npmjs.org/react/-/react-19.2.0.tgz" },
-      "node_modules/uplot": { resolved: "https://codeload.github.com/leeoniya/uPlot/tar.gz/8eafc95" },
     },
   });
   assert.equal(checkLockfileRegistries(goodLock).length, 0);
