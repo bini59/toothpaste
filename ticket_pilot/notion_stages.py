@@ -8,8 +8,14 @@ from time import time
 
 from . import milestone_state as milestone, notion, notion_tickets, notion_write
 from . import runtime
+from .effects import active_effects
 from .storage import db as storage_db
 from .storage import records
+
+
+def _now_time() -> float:
+    eff = active_effects()
+    return eff.clock.time() if eff is not None else time()
 
 BATCH_SIZE = 8
 RETRY_SECONDS = 300
@@ -61,7 +67,7 @@ def enqueue(con, ticket, stage):
         if parent and source == cfg["data_source_id"]:
             gid = ticket["gid"]
         con.execute("""INSERT OR REPLACE INTO notion_status_queue(ticket_gid,project_id,data_source_id,stage,next_attempt_at)
-                       VALUES(?,?,?,?,?)""", (gid, pid, source, stage, time()))
+                       VALUES(?,?,?,?,?)""", (gid, pid, source, stage, _now_time()))
 
 
 @contextmanager
@@ -85,7 +91,7 @@ def worker_running():
 
 
 def start_worker(con):
-    if not con.execute("SELECT 1 FROM notion_status_queue WHERE next_attempt_at<=? LIMIT 1", (time(),)).fetchone():
+    if not con.execute("SELECT 1 FROM notion_status_queue WHERE next_attempt_at<=? LIMIT 1", (_now_time(),)).fetchone():
         return
     with _worker_lock("a") as lock:
         if lock is None:
@@ -100,8 +106,9 @@ def start_worker(con):
 
 def flush(con):
     """Process a batch of due pages, oldest due first. Keep network I/O outside SQLite transactions."""
+    now_ts = _now_time()
     pending = con.execute("""SELECT id, ticket_gid FROM notion_status_queue WHERE next_attempt_at<=?
-                             ORDER BY next_attempt_at, id LIMIT ?""", (time(), BATCH_SIZE)).fetchall()
+                             ORDER BY next_attempt_at, id LIMIT ?""", (now_ts, BATCH_SIZE)).fetchall()
     for job in pending:
         gid = job["ticket_gid"]
         if milestone.is_ms(gid):
@@ -109,7 +116,7 @@ def flush(con):
         page_id = gid.removeprefix("notion:")
         with notion_write.page_lock(page_id):
             row = con.execute("SELECT * FROM notion_status_queue WHERE id=? AND next_attempt_at<=?",
-                              (job["id"], time())).fetchone()
+                              (job["id"], _now_time())).fetchone()
             if not row:
                 continue
             try:
@@ -137,7 +144,7 @@ def flush(con):
                 con.execute("DELETE FROM notion_status_queue WHERE id=?", (row["id"],))
             except (notion.NotionError, KeyError, TypeError, ValueError) as e:
                 updated = con.execute("UPDATE notion_status_queue SET last_error=?, next_attempt_at=? WHERE id=?",
-                                      (str(e), time() + RETRY_SECONDS, row["id"]))
+                                      (str(e), _now_time() + RETRY_SECONDS, row["id"]))
                 if updated.rowcount and str(e) != row["last_error"]:
                     records.event(con, "error", f"Notion 상태 반영 대기 · {row['stage']} · {e}", gid)
             con.commit()

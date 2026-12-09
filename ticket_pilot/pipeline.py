@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 
+from . import contracts
 from . import metrics_usage as MU  # noqa: F401
 from . import notifications as N
 from . import pr_tracking, review, wake
@@ -54,9 +55,10 @@ def adopt(ticket_ref: str, worktree_ref: str, repo_name: str | None = None):
         r = con.execute("SELECT * FROM repos WHERE name=?", (repo_name or wt["repo"],)).fetchone()
         if not r:
             raise SystemExit("worktree repo is not in the repo settings (tp config get repo)")
-        insert_run(con, t, dict(r) | {"repo": r["name"]}, wt, None, RunOrigin.ADOPT)
+        run_id = insert_run(con, t, dict(r) | {"repo": r["name"]}, wt, None, RunOrigin.ADOPT)
         con.execute("DELETE FROM meta WHERE k=?", (f"dispatch_pending:{wt['path']}",))
-        event(con, "adopt", f"{t['key']}: adopted worktree {wt.get('displayName')}", t["gid"])
+        event(con, "adopt", f"{t['key']}: adopted worktree {wt.get('displayName')}", t["gid"],
+              run_id=run_id, data={"repo": r["name"], "worktree": wt.get("displayName")})
         restage(con)
         con.commit()
     print(f"adopted {t['key']} -> {r['name']}/{wt.get('displayName')}")
@@ -164,16 +166,24 @@ def drop(ticket_ref: str):
     if t["stage"] not in DROPPABLE:
         raise SystemExit(f"{t['key']} cannot be dropped at stage {t['stage']}")
     r = latest_run(con, t["gid"])
+    contracts.check_drop_pre(t["stage"], r)
     # best effort: the run is abandoned either way, a still-running agent just finishes into the void
     if R.is_handle(r["terminal"]):
         R.stop(r["terminal"])
     block_id = N.preserve_block(con, r)
     preserve_pending_reply(con, t, block_id)
     con.execute("UPDATE runs SET state=?, updated_at=? WHERE id=?", (RunState.ABANDONED, now(), r["id"]))
+    updated_run = con.execute("SELECT state FROM runs WHERE id=?", (r["id"],)).fetchone()
+    contracts.ensure(
+        bool(updated_run and updated_run["state"] == RunState.ABANDONED),
+        "drop.post",
+        "dropped run must be marked abandoned",
+        run_id=r["id"],
+    )
     con.execute("UPDATE tickets SET skip=1, reply=NULL, approve_requested_at=NULL WHERE gid=?", (t["gid"],))
     N.read_blocked(con, t["gid"])
     event(con, "abandoned", f"{t['key']}: the owner dropped the {t['stage']} run ({r['worktree_name']})", t["gid"],
-          block_id=block_id)
+          block_id=block_id, run_id=r["id"], data={"reason": "owner_drop", "repo": r["repo"], "stage": t["stage"]})
     restage(con)
     con.commit()
     wake.notify(("dispatch", "cleanup"), reason="pipeline:drop", con=con)

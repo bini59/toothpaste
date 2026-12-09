@@ -27,6 +27,7 @@ from . import notion_stages, wake
 from . import runner as R
 from .briefs import slug, write_brief
 from .domain import RunOrigin, WorkspaceStatus
+from .effects import Effects, use_effects
 from .milestone_state import (  # noqa: F401
     FINISHED,
     LANDED_PRS,
@@ -196,7 +197,12 @@ def reopen(con, log=print) -> int:
 
 # ---------------------------------------------------------------- tick (host, before process_approvals)
 
-def tick(log=print) -> dict:
+def tick(log=print, *, effects: Effects | None = None) -> dict:
+    with use_effects(effects):
+        return _tick_impl(log=log)
+
+
+def _tick_impl(log=print) -> dict:
     con = db()
     for parent in meta_get(con, "github_milestone_close_retries", {}):
         for err in _close_github_family(con, parent, {}):

@@ -66,6 +66,10 @@ _STATIC_FILE_TESTS: dict[str, tuple[str, ...]] = {
     "prompts/routine_run.md": ("test_routine_builder.py", "test_routines.py"),
     ".github/workflows/test.yml": ("test_verify_release.py",),
     ".github/workflows/release.yml": ("test_verify_release.py",),
+    "tests/golden/compute_stage.json": ("test_property_golden_stage.py",),
+    "tests/golden/milestone_stage.json": ("test_property_golden_stage.py",),
+    "tests/golden/config_validation.json": ("test_property_golden_config_schedule.py",),
+    "tests/golden/routine_schedule.json": ("test_property_golden_config_schedule.py",),
 }
 
 
@@ -176,7 +180,7 @@ def changed_files(root: Path = ROOT, base: str | None = None) -> list[str]:
 
 
 def extract_imported_modules(py_file: Path) -> set[str]:
-    """Extract imported `ticket_pilot.*` module names (and `_fast_db`) from a test file."""
+    """Extract imported `ticket_pilot.*` module names (and `_fast_db`, `_prop`) from a test file."""
     source = py_file.read_text(encoding="utf-8")
     tree = ast.parse(source, str(py_file))
     mods: set[str] = set()
@@ -184,12 +188,12 @@ def extract_imported_modules(py_file: Path) -> set[str]:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 name = alias.name
-                if name == "_fast_db" or name == "ticket_pilot" or name.startswith("ticket_pilot."):
+                if name in ("_fast_db", "_prop") or name == "ticket_pilot" or name.startswith("ticket_pilot."):
                     mods.add(name)
         elif isinstance(node, ast.ImportFrom) and node.module:
             mod = node.module
-            if mod == "_fast_db":
-                mods.add("_fast_db")
+            if mod in ("_fast_db", "_prop"):
+                mods.add(mod)
             elif mod == "ticket_pilot":
                 for alias in node.names:
                     mods.add(f"ticket_pilot.{alias.name}")
@@ -239,6 +243,12 @@ def select_changed_tests(
         if norm == "tests/_fast_db.py":
             for tp in all_tests:
                 if "_fast_db" in imports_of(tp):
+                    selected.add(tp)
+            continue
+
+        if norm == "tests/_prop.py":
+            for tp in all_tests:
+                if "_prop" in imports_of(tp):
                     selected.add(tp)
             continue
 

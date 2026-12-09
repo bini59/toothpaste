@@ -41,6 +41,7 @@ import tempfile
 from . import runner as R
 from . import devserver, worktree_dev
 from .config_runtime import project_map
+from .effects import active_effects
 from .integrations.github import gh_json
 from .proc import run
 from .storage.db import db, dispatch_lock
@@ -85,8 +86,7 @@ def _patch_live(repo_path: str, pr: dict, prod: str) -> bool:
     env = dict(os.environ, GIT_INDEX_FILE=idx)
     try:
         _git(repo_path, "read-tree", prod, check=True, env=env)
-        p = subprocess.run(["git", "-C", repo_path, "apply", "--cached", "--reverse", "--check", "-"], input=diff,
-                           capture_output=True, text=True, env=env, timeout=120)
+        p = _git(repo_path, "apply", "--cached", "--reverse", "--check", "-", input=diff, env=env, timeout=120)
         return p.returncode == 0
     finally:
         if os.path.exists(idx):
@@ -163,6 +163,8 @@ def _managed(path: str) -> bool:
 
 def _listening_in(path: str, managed: int | None = None) -> list[str]:
     """Listeners that need the worktree kept. Cleanup can terminate its registered tp dev session."""
+    if (eff := active_effects()) is not None and eff.deterministic:
+        return []
     if not shutil.which("lsof") and os.path.exists("/proc/net/tcp"):
         return [f"{p['name']}({p['pid']}) :{p['port']}" for p in devserver.proc_listeners(directory=path)
                 if p["name"] not in AGENT_PROCS and not worktree_dev.in_session(p["pid"], managed)]
@@ -304,6 +306,8 @@ def compose_down(path: str) -> list[str]:
     container removal raises DockerError: the caller keeps the worktree and the next cleanup tries again. Nothing is
     recorded between cleanups. Out of scope: the Docker context or daemon changing during a cleanup (one Docker
     Desktop per host). Returns the names of the containers taken down."""
+    if (eff := active_effects()) is not None and eff.deterministic:
+        return []
     if not shutil.which("docker"):  # no Docker here (e.g. inside tp's own container, TP-164)
         return []
     try:
@@ -577,6 +581,8 @@ DOCKER_PRUNE = [  # 2026-10-22: agent test builds filled the disk (~20G build ca
 
 def docker_prune(con, log=print):
     """Drop Docker build cache and unused images older than a day. Containers and volumes are never touched."""
+    if (eff := active_effects()) is not None and eff.deterministic:
+        return
     if not shutil.which("docker"):  # no Docker here (e.g. inside tp's own container, TP-164)
         return
     if run(["docker", "info", "--format", "{{.ServerVersion}}"], check=False, timeout=30).returncode != 0:

@@ -1,17 +1,20 @@
 """Track ticket PRs and run status from worktrees, agents and GitHub."""
 from __future__ import annotations
 
+import contextvars
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
+from . import contracts
 from . import metrics_usage as MU
 from . import milestone_state as M
 from . import notifications as N
 from . import runner as R
 from . import wake
 from .config_runtime import feature_base, repo_rules, settings
+from .effects import active_effects
 from .integrations.github import gh_json
 from .proc import run
 from .storage.db import db
@@ -26,6 +29,11 @@ from .domain import (
     WorkspaceStatus,
     infer_block_reason,
 )
+
+
+def _now_time() -> float:
+    eff = active_effects()
+    return eff.clock.time() if eff is not None else time.time()
 
 # ws_comment prefix of a run that broke a brief rule (_audit_repo_pushes / merged during the agent); shows as 막힘
 VIOLATION = VIOLATION_PREFIX
@@ -75,7 +83,8 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
         w = by_path.get(path)
         if not w:
             con.execute("UPDATE runs SET state=?, updated_at=? WHERE id=?", (RunState.ABANDONED, now(), r["id"]))
-            event(con, "abandoned", f"run {r['id']} worktree gone ({r['worktree_name']})", r["ticket_gid"])
+            event(con, "abandoned", f"run {r['id']} worktree gone ({r['worktree_name']})", r["ticket_gid"],
+                  run_id=r["id"], data={"reason": "worktree_gone", "repo": r["repo"], "worktree": r["worktree_name"]})
             continue
         branch = w["branch"] or r["branch"]
         con.execute("UPDATE runs SET branch=?, updated_at=? WHERE id=?", (branch, now(), r["id"]))
@@ -85,11 +94,20 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
     # Phase 1: parallel GitHub PR queries (no SQLite access in worker threads)
     pr_tasks = [(r["id"], r["github"], branch) for r, branch in live_runs if r["github"] and branch]
     fetched_prs: dict[int, object] = {}
-    if len(pr_tasks) > 1:
+    eff = active_effects()
+    if len(pr_tasks) == 1 or (len(pr_tasks) > 1 and eff is not None and eff.deterministic):
+        for rid, gh, br in pr_tasks:
+            try:
+                fetched_prs[rid] = _fetch_prs(gh, br)
+            except Exception as exc:  # noqa: BLE001
+                fetched_prs[rid] = exc
+    elif len(pr_tasks) > 1:
+        parent_ctx = contextvars.copy_context()
+
         def fetch_one_pr(spec):
             rid, gh, br = spec
             try:
-                return rid, _fetch_prs(gh, br)
+                return rid, parent_ctx.copy().run(_fetch_prs, gh, br)
             except Exception as exc:  # noqa: BLE001
                 return rid, exc
 
@@ -120,23 +138,25 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
         grp["specs"].append((r["id"], branch, r["ticket_key"], r["created_at"]))
 
     audit_results: dict[str, tuple[dict | None, Exception | None]] = {}
-    if len(audit_groups) > 1:
+    if len(audit_groups) == 1 or (len(audit_groups) > 1 and eff is not None and eff.deterministic):
+        for key, grp in audit_groups.items():
+            try:
+                audit_results[key] = (_audit_repo_pushes(grp["path"], grp["bases"], grp["specs"]), None)
+            except Exception as exc:  # noqa: BLE001
+                audit_results[key] = (None, exc)
+    elif len(audit_groups) > 1:
+        parent_ctx = contextvars.copy_context()
+
         def audit_one_repo(item):
             key, grp = item
             try:
-                return key, (_audit_repo_pushes(grp["path"], grp["bases"], grp["specs"]), None)
+                return key, (parent_ctx.copy().run(_audit_repo_pushes, grp["path"], grp["bases"], grp["specs"]), None)
             except Exception as exc:  # noqa: BLE001
                 return key, (None, exc)
 
         with ThreadPoolExecutor(max_workers=min(SCAN_MAX_WORKERS, len(audit_groups))) as pool:
             for key, res_pair in pool.map(audit_one_repo, audit_groups.items()):
                 audit_results[key] = res_pair
-    elif len(audit_groups) == 1:
-        key, grp = next(iter(audit_groups.items()))
-        try:
-            audit_results[key] = (_audit_repo_pushes(grp["path"], grp["bases"], grp["specs"]), None)
-        except Exception as exc:  # noqa: BLE001
-            audit_results[key] = (None, exc)
 
     for key, grp in audit_groups.items():
         hits, err = audit_results.get(key, ({}, None))
@@ -191,7 +211,8 @@ def _retarget_pr(con, r, t, pr) -> None:
     run(["gh", "api", "-X", "PATCH", f"repos/{r['github']}/pulls/{pr['number']}", "-f", f"base={target}"], timeout=120)
     pr["baseRefName"] = target
     pr["mergeable"] = None  # GitHub computed it against the old base.
-    event(con, "retarget", f"PR #{pr['number']} base {old_base} -> {target}", r["ticket_gid"])
+    event(con, "retarget", f"PR #{pr['number']} base {old_base} -> {target}", r["ticket_gid"],
+          run_id=r["id"], data={"pr_number": pr["number"], "old_base": old_base, "new_base": target})
 
 
 def _fetch_prs(github: str, branch: str):
@@ -245,7 +266,8 @@ def refresh_prs(con, r, branch, *, prefetched=None) -> int:
                               (r["ticket_gid"], f"%{p['headRefOid'][:7]}%")).fetchone()
             if t and not was:  # one event per head commit, not one per scan
                 event(con, "conflict", f"{t['key']}: PR #{p['number']} ({p['headRefOid'][:7]}) conflicts with "
-                                       f"{p.get('baseRefName')}; resolve it, re-review, then approve again", r["ticket_gid"])
+                                       f"{p.get('baseRefName')}; resolve it, re-review, then approve again", r["ticket_gid"],
+                      run_id=r["id"], data={"pr_number": p["number"], "head_sha": p["headRefOid"], "base": p.get("baseRefName")})
         if p["state"] in (PRState.MERGED, PRState.CLOSED):
             con.execute("UPDATE runs SET state=?, updated_at=? WHERE id=?", (RunState.FINISHED, now(), r["id"]))
         con.commit()
@@ -267,10 +289,11 @@ def agent_exits(con, *, run_ids=None) -> None:
         stopped_at = None
         if alive:
             started = R.started_at(r["terminal"])
-            if not (limit and started and time.time() - started > limit * 60):
+            now_ts = _now_time()
+            if not (limit and started and now_ts - started > limit * 60):
                 continue
             R.stop(r["terminal"])
-            stopped_at, code = time.time(), None
+            stopped_at, code = _now_time(), None
         timed_out = stopped_at is not None
         pr = run_pr(con, r["id"])
         log_path = r["terminal"].split(" ", 1)[-1]
@@ -289,7 +312,8 @@ def agent_exits(con, *, run_ids=None) -> None:
         )
         block_id = N.blocked(con, r["ticket_gid"], msg, r["repo"]) if st == WorkspaceStatus.TODO else None
         event(con, "agent_timeout" if timed_out else "agent_exit", f"{r['worktree_name']}: {msg[:300]}", r["ticket_gid"],
-              block_id=block_id)
+              block_id=block_id, run_id=r["id"],
+              data={"repo": r["repo"], "ws_status": st, "block_reason": reason, "exit_code": code, "timed_out": timed_out})
         MU.workspace_signal(con, r["terminal"], exit_event=True)
 
 
@@ -310,7 +334,8 @@ def flag_violation(con, r, what: str, ref: str) -> bool:
         (WorkspaceStatus.TODO, msg, BlockReason.VIOLATION, now(), r["id"]),
     )
     block_id = N.blocked(con, r["ticket_gid"], msg, r["repo"])
-    event(con, "violation", f"{t['key'] if t else r['worktree_name']}: {what} ({ref})", r["ticket_gid"], block_id=block_id)
+    event(con, "violation", f"{t['key'] if t else r['worktree_name']}: {what} ({ref})", r["ticket_gid"],
+          block_id=block_id, run_id=r["id"], data={"repo": r["repo"], "ref": ref})
     return True
 
 
@@ -324,7 +349,7 @@ def _during_agent(handle: str | None, merged_at: str) -> bool:
         ts = datetime.fromisoformat(merged_at.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return False
-    return start <= ts <= (end or time.time()) + 60
+    return start <= ts <= (end or _now_time()) + 60
 
 
 BASE_NAMES = {"main", "master", "staging", "dev", "develop", "production"}
@@ -388,6 +413,7 @@ def ws_set(status: str, comment: str, path: str = ".", *, restage) -> None:
             raise SystemExit(f"no active ticket run for {top}")
         for r in rows:
             reason = infer_block_reason(comment) if status == WorkspaceStatus.TODO else None
+            contracts.check_ws_set_contract(status, comment, reason)
             changed = (status, comment, reason) != (r["ws_status"], r["ws_comment"], r["block_reason"])
             if changed:
                 N.preserve_block(con, r)
@@ -399,11 +425,14 @@ def ws_set(status: str, comment: str, path: str = ".", *, restage) -> None:
             if reason is not None:
                 if changed or not N.matches_block(N.latest_block(con, r["ticket_gid"]), comment):
                     block_id = N.blocked(con, r["ticket_gid"], comment, r["repo"])
-                    event(con, "ws_set_blocked", "ws-set --status todo: BLOCKED", r["ticket_gid"], block_id=block_id)
+                    event(con, "ws_set_blocked", "ws-set --status todo: BLOCKED", r["ticket_gid"],
+                          block_id=block_id, run_id=r["id"],
+                          data={"repo": r["repo"], "ws_status": status, "block_reason": str(reason)})
             else:  # the agent moved on (e.g. in-review after the owner's answer): nothing waits for them
                 N.read_blocked(con, r["ticket_gid"])
                 if changed and comment:
-                    event(con, "agent_message", f"ws-set --status {status}", r["ticket_gid"], detail=comment)
+                    event(con, "agent_message", f"ws-set --status {status}", r["ticket_gid"],
+                          detail=comment, run_id=r["id"], data={"repo": r["repo"], "ws_status": status})
     # read the just-pushed head now: a stale head/mergeable would show the old review until the next scan
     for r in rows:
         try:

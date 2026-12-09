@@ -18,7 +18,7 @@ from ticket_pilot import server as S
 ROOT = Path(__file__).resolve().parent.parent
 TP = str(ROOT / "bin" / "tp")
 LINE = f"`{TP} guide`로 주제를 보고 `{TP} guide <주제>`로 읽으세요."
-TOPICS = ["start", "metrics", "ticket", "milestone", "review", "blocked", "deploy", "automations", "gardener", "agent", "update", "lan", "theme"]
+TOPICS = ["start", "metrics", "ticket", "milestone", "review", "blocked", "deploy", "automations", "gardener", "agent", "update", "lan", "theme", "doctor"]
 
 
 def tp(*args):
@@ -46,6 +46,14 @@ class GuideCliTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(p.stdout.startswith("## automations · 자동화 (루틴)\n"))
         for needle in ("실행 모니터링", "interval", "daily", "weekly", "cron", "[NO_ALERT]"):
+            self.assertIn(needle, p.stdout)
+        self.assertNotIn("## ", p.stdout[3:])
+
+    def test_doctor_topic(self):
+        p = tp("doctor")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(p.stdout.startswith("## doctor · 런타임 점검·관측성·카나리\n"))
+        for needle in ("tp doctor", "tick_id", "tp config canary", "run_prompt_evals.py"):
             self.assertIn(needle, p.stdout)
         self.assertNotIn("## ", p.stdout[3:])
 
