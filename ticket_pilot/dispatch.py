@@ -281,14 +281,19 @@ def _dispatch(con, dry_run, log, only):
             log(f"ERROR {t['key']}: {e}")
             continue
         if adopt:
-            insert_run(con, t, repo, clash, None, RunOrigin.ADOPT)
-            event(con, "adopt", f"{t['key']}: existing worktree {name} linked", t["gid"])
+            run_id = insert_run(con, t, repo, clash, None, RunOrigin.ADOPT)
+            event(con, "adopt", f"{t['key']}: existing worktree {name} linked", t["gid"],
+                  run_id=run_id, data={"repo": repo["repo"], "worktree": name, "branch": clash.get("branch")})
         else:
-            insert_run(con, t, repo, wt | {"workspaceStatus": WorkspaceStatus.IN_PROGRESS, "comment": f"{t['key']} {t['name']}"[:120]},
-                        handle, RunOrigin.DISPATCH)
+            run_id = insert_run(
+                con, t, repo,
+                wt | {"workspaceStatus": WorkspaceStatus.IN_PROGRESS, "comment": f"{t['key']} {t['name']}"[:120]},
+                handle, RunOrigin.DISPATCH,
+            )
             con.execute("DELETE FROM meta WHERE k=?", (f"dispatch_pending:{wt['path']}",))
             event(con, "dispatch", f"{t['key']} -> {repo['repo']}/{worktree_name} ({description}, "
-                                   f"{wt['branch']}{'; ' + prep if prep else ''})", t["gid"])
+                                   f"{wt['branch']}{'; ' + prep if prep else ''})", t["gid"],
+                  run_id=run_id, data={"repo": repo["repo"], "worktree": worktree_name, "branch": wt.get("branch"), "base": base})
         restage(con, ticket_gid=t["gid"])
         con.commit()
         if not adopt:

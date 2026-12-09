@@ -38,11 +38,39 @@ def cmd_config(a: Namespace) -> None:
             for h in reversed(G.history(a.scope, limit=a.limit)):
                 print(f"{h['ts']} {h['actor']:<9} {h['scope']:<20} {h['key']}: "
                       f"{json.dumps(h['old'], ensure_ascii=False)} -> {json.dumps(h['new'], ensure_ascii=False)}")
+        elif a.op == "canary":
+            con = db()
+            if a.canary_op == "plan":
+                patch = _parse_json_obj(a.patch, "--patch")
+                res = G.plan_canary_rollout(con, a.name, patch=patch, canary_repos=a.repos)
+            elif a.canary_op == "start":
+                patch = _parse_json_obj(a.patch, "--patch")
+                res = G.start_canary_rollout(con, a.name, patch=patch, canary_repos=a.repos, actor="cli", dry_run=a.dry_run)
+            elif a.canary_op == "status":
+                res = G.canary_status(con, a.name)
+            elif a.canary_op == "promote":
+                res = G.promote_canary_rollout(
+                    con, a.name, target_repos=a.repos or None, actor="cli",
+                    dry_run=a.dry_run, require_checks_pass=not a.force,
+                )
+            else:
+                res = G.rollback_canary_rollout(con, a.name, actor="cli", dry_run=a.dry_run)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
     except G.ConfigError as e:
         print("저장하지 않았어요:", file=sys.stderr)
         for x in e.errors:
             print(f"  - {x}", file=sys.stderr)
         sys.exit(1)
+
+
+def _parse_json_obj(raw: str, flag: str) -> dict[str, object]:
+    try:
+        val = json.loads(raw)
+    except json.JSONDecodeError:
+        raise SystemExit(f"{flag} 값은 JSON 객체여야 해요: {raw}") from None
+    if not isinstance(val, dict):
+        raise SystemExit(f"{flag} 값은 JSON 객체여야 해요")
+    return val
 
 
 def cmd_notion_app(a: Namespace) -> None:
@@ -83,6 +111,27 @@ def register(sp: Subparsers) -> None:
     x = cs.add_parser("history", help="change history, optionally of one scope (global, a repo name, project:<id>)")
     x.add_argument("scope", nargs="?")
     x.add_argument("--limit", type=int, default=100)
+    cn = cs.add_parser("canary", help="repo-scoped canary config rollout (plan | start | status | promote | rollback)")
+    cns = cn.add_subparsers(dest="canary_op", required=True)
+    p_plan = cns.add_parser("plan", help="preview a repo-scoped canary patch (dry-run)")
+    p_plan.add_argument("--name", required=True)
+    p_plan.add_argument("--repos", nargs="+", required=True)
+    p_plan.add_argument("--patch", required=True)
+    p_start = cns.add_parser("start", help="apply a config patch to canary repos only")
+    p_start.add_argument("--name", required=True)
+    p_start.add_argument("--repos", nargs="+", required=True)
+    p_start.add_argument("--patch", required=True)
+    p_start.add_argument("--dry-run", action="store_true")
+    p_status = cns.add_parser("status", help="show canary rollout status and health gate")
+    p_status.add_argument("name", nargs="?")
+    p_prom = cns.add_parser("promote", help="promote a canary patch to remaining (or --repos) repos")
+    p_prom.add_argument("name")
+    p_prom.add_argument("--repos", nargs="*")
+    p_prom.add_argument("--dry-run", action="store_true")
+    p_prom.add_argument("--force", action="store_true", help="skip canary check health gate")
+    p_rb = cns.add_parser("rollback", help="restore previous settings for all repos in a canary rollout")
+    p_rb.add_argument("name")
+    p_rb.add_argument("--dry-run", action="store_true")
     cf.set_defaults(fn=cmd_config)
 
     sp.add_parser("map-load").set_defaults(fn=action(lambda a: (lambda c: (load_map(c), P.restage(c), c.commit()))(db())))

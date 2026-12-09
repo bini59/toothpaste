@@ -62,7 +62,19 @@ from .config_store import (  # noqa: F401
     scope_value,
     view,
 )
-from .config_trials import _alive, base_ref, check_runs  # noqa: F401
+from .config_trials import (  # noqa: F401
+    _alive,
+    base_ref,
+    canary_status,
+    check_runs,
+    dry_run_config_change,
+    is_canary_repo,
+    plan_canary_rollout,
+    plan_check_run,
+    promote_canary_rollout,
+    rollback_canary_rollout,
+    start_canary_rollout,
+)
 from .config_validation import _int, _num, _text, preview_agents  # noqa: F401
 from .runtime import ROOT  # noqa: F401
 from .storage.db import db  # noqa: F401

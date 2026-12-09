@@ -670,3 +670,25 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
   (`color-grey-50`~`color-grey-900`, `color-primary-*`, `color-background`, `color-surface`, `color-text-main`, `color-border`, `font-sans` 등).
 - 색은 `#rrggbb`만, `font-sans`는 글꼴 이름 목록만 받아요. 모르는 토큰, 잘못된 값(`;`, `}`, `url(` 등), 읽을 수 없는 JSON은 무시하고
   설정 → 테마에 경고로 보여 줘요. 선택한 테마 파일이 없어지거나 깨지면 light로 보여요.
+
+## doctor · 런타임 점검·관측성·카나리
+런타임 불변식 검사(`tp doctor`), 구조화 이벤트·지연 메트릭, 카나리 설정 롤아웃, 프롬프트 회귀 Eval.
+
+- **런타임 불변식 검사 (`tp doctor`)**: DB 상태(`done`↔`prod_at`/`completed` 불일치, `done_at` 불일치, 티켓당 중복 `active` run, 계산된 `stage` 드리프트), `worktree_path`/브랜치·고아 워크트리, DB↔PR 상태, SQLite 무결성(`foreign_key_check` / `quick_check`), 동시 진행 `releases` 중복을 점검해요.
+  - CLI: `bin/tp doctor [--json] [--no-worktrees] [--github] [--notify] [--strict]`. 오류가 있으면 종료 코드 `1`을 반환해요(`--strict`는 warning 포함).
+  - 주기 점검: 일반 `tp tick`이 5분마다(`DOCTOR_INTERVAL_MIN`) 자동으로 불변식을 점검하고, 새 오류가 발견되면 `events`에 `doctor` 이벤트를 남기고 수신함에 `doctor_alert`(긴급) 알림을 생성해요. 오류가 모두 해소되면 `doctor_recovered`를 기록하고 알림을 읽음 처리해요.
+  - 핵심 상태 변경 함수(`worktrees.insert_run`, `staging.restage`, `pr_tracking.ws_set`, `review.review_save`, `pipeline.drop`, `release._finish`, `track.track_deploys`)는 실행 전후에 Design-by-Contract(`contracts.py`) 불변식을 검증해요.
+- **구조화 관측성과 단계별 지연 메트릭**:
+  - `events` 테이블은 `tick_id`, `run_id`, `ticket_gid`, `data_json` 상관 키를 함께 저장해 하나의 틱이나 실행 흐름을 추적할 수 있어요.
+  - `tp tick`은 스텝별 소요 시간(`gardener`, `automations`, `notion`, `routines`, `doctor`, `drain`, `total`)을 `meta.tick_latency_history` / `meta.last_tick_metrics`에 기록하고, `TP_STRUCTURED_LOG_PATH`가 설정되면 JSON 라인 로그를 출력해요.
+  - `staging.restage`는 단계 전이 시 이전 단계 체류 시간(`duration_s`)을 `events.data_json`에 기록하고, `metrics.report`가 `stage_latency` 요약을 함께 제공해요.
+- **카나리 설정 롤아웃 (`tp config canary`)**:
+  - 변경 전 `bin/tp config set <경로> <값> --dry-run` 또는 `plan_check_run` / `dry_run_config_change`로 DB 기록 없이 검증·영향 범위를 미리 볼 수 있어요.
+  - 레포 단위 카나리 배포:
+    1. `bin/tp config canary plan --name <이름> --repos <레포...> --patch '<JSON>'`로 적용 결과와 활성 실행 영향도를 미리 확인해요.
+    2. `bin/tp config canary start --name <이름> --repos <레포...> --patch '<JSON>' [--dry-run]`으로 지정한 카나리 레포에만 설정 패치를 적용해요(원래 설정 스냅샷을 저장해 언제든 롤백 가능).
+    3. `bin/tp config canary status [<이름>]`으로 카나리 레포의 최근 시험 실행(`config_check_runs`)과 `tp doctor` 건강 게이트 통과 여부를 확인해요.
+    4. `bin/tp config canary promote <이름> [--repos ...] [--dry-run] [--force]`로 건강 게이트 통과 후 나머지 레포로 승격하거나, 이상이 있으면 `bin/tp config canary rollback <이름> [--dry-run]`으로 변경된 레포를 이전 설정으로 되돌려요.
+- **프롬프트 회귀 Eval (`scripts/run_prompt_evals.py`)**:
+  - `evals/prompt_eval_cases.json`에 `prompts/automation_review.md`, `prompts/automation_gardener.md`, `prompts/work_brief.md`의 과거 diff·실패 회귀 사례를 담아 가드레일 유지 여부와 출력 루브릭(정답 통과·오답 실패 탐지)을 검증해요.
+  - 실행: `python3 scripts/run_prompt_evals.py --smoke [--json]` (실제 에이전트 CLI 평가 시 `--mode live --agent-cmd "<명령>"`).

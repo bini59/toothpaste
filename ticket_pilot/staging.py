@@ -1,11 +1,13 @@
 """Ticket stage computation, dependency resolution, repo choice, and restaging."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 import json
 import sqlite3
-from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
+from . import contracts
 from . import milestone_state as M
 from . import notion_stages, notion_tickets
 from .config_runtime import feature_base, repo_rules
@@ -332,6 +334,32 @@ def record_configuration_errors(
         _record_configuration_error(con, t, rules=rules)
 
 
+def _parse_iso_epoch(val: str | None) -> float | None:
+    if not val:
+        return None
+    try:
+        dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _stage_duration_s(con: sqlite3.Connection, t: Mapping[str, Any] | sqlite3.Row, now_ts_str: str) -> float | None:
+    now_epoch = _parse_iso_epoch(now_ts_str)
+    if now_epoch is None:
+        return None
+    prev = con.execute(
+        "SELECT ts FROM events WHERE ticket_gid=? AND kind='stage' ORDER BY id DESC LIMIT 1",
+        (t["gid"],),
+    ).fetchone()
+    prev_epoch = _parse_iso_epoch(prev["ts"] if prev else t["first_seen"])
+    if prev_epoch is None or now_epoch < prev_epoch:
+        return None
+    return round(now_epoch - prev_epoch, 3)
+
+
 def restage(con: sqlite3.Connection, *, ticket_gid: str | None = None) -> None:
     if not con.in_transaction:
         con.execute("BEGIN IMMEDIATE")
@@ -343,18 +371,35 @@ def restage(con: sqlite3.Connection, *, ticket_gid: str | None = None) -> None:
     for t in tickets:
         s = compute_stage(con, t)
         done = s in DONE_STAGES
+        done_at = (t["done_at"] or now()) if done else None
+        contracts.check_stage_post(str(t["gid"]), s, done_at, completed=int(t["completed"] or 0))
         if t["stage"] in BLOCKED_STAGES and s not in BLOCKED_STAGES:
             _record_configuration_error(con, t)
         if s != t["stage"] or done != bool(t["done_at"]):
             # done_at: kept while the ticket stays done/closed, cleared when it is reopened
             con.execute(
                 "UPDATE tickets SET stage=?, done_at=? WHERE gid=?",
-                (s, (t["done_at"] or now()) if done else None, t["gid"]),
+                (s, done_at, t["gid"]),
             )
         if s != t["stage"]:
             if ticket_source(str(t["gid"])) == TicketSource.NOTION:
                 notion_stages.enqueue(con, t, s)  # pyright: ignore[reportUnknownMemberType]
             if t["stage"] is not None and s != Stage.OPEN:
-                event(con, "stage", f"{t['key']}: {t['stage']} -> {s}", t["gid"])
+                ts_now = now()
+                dur_s = _stage_duration_s(con, t, ts_now)
+                r = latest_run(con, str(t["gid"]))
+                event(
+                    con,
+                    "stage",
+                    f"{t['key']}: {t['stage']} -> {s}",
+                    t["gid"],
+                    run_id=int(r["id"]) if r else None,
+                    data={
+                        "from_stage": str(t["stage"]),
+                        "to_stage": str(s),
+                        "duration_s": dur_s,
+                        "repo": str(r["repo"]) if r and r["repo"] else None,
+                    },
+                )
         if t["stage"] in BLOCKED_STAGES or s in BLOCKED_STAGES:
             _record_configuration_error(con, dict(t) | {"stage": s})
