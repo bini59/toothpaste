@@ -1,0 +1,14 @@
+{
+  "closed_pr_falls_through": null,
+  "merged_pr_idle": null,
+  "merged_pr_merged_since_no_done": "ms_hold",
+  "merged_pr_merged_since_with_done": "collecting",
+  "merged_pr_new_busy_subtask": "collecting",
+  "no_pr_busy": "collecting",
+  "no_pr_hold": "ms_hold",
+  "no_pr_ms_done": "collecting",
+  "no_pr_skip": "skipped",
+  "open_pr_busy": "collecting",
+  "open_pr_hold_without_done": "ms_hold",
+  "open_pr_ready_with_done": null
+}

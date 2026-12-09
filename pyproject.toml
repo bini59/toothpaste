@@ -36,6 +36,7 @@ pythonVersion = "3.11"
 pythonPlatform = "All"
 typeCheckingMode = "basic"
 strict = [
+  "scripts/run_mutation_tests.py",
   "scripts/run_unit_tests.py",
   "ticket_pilot/__init__.py",
   "ticket_pilot/agent_env.py",
@@ -66,6 +67,7 @@ strict = [
   "ticket_pilot/skills_store.py",
   "ticket_pilot/skills_sync.py",
   "ticket_pilot/staging.py",
+  "ticket_pilot/state_machine.py",
   "ticket_pilot/storage/__init__.py",
   "ticket_pilot/storage/config_io.py",
   "ticket_pilot/storage/connection.py",

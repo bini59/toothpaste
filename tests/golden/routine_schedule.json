@@ -1,0 +1,105 @@
+{
+  "cron_dom_or_dow_semantics": {
+    "kind": "cron",
+    "next_run": "2026-12-14T12:00:00+00:00",
+    "spec": {
+      "expr": "0 12 15 * 1"
+    }
+  },
+  "cron_leap_day_feb_29": {
+    "kind": "cron",
+    "next_run": "2028-02-29T00:00:00+00:00",
+    "spec": {
+      "expr": "0 0 29 2 *"
+    }
+  },
+  "cron_sunday_7_alias": {
+    "kind": "cron",
+    "next_run": "2026-12-13T05:15:00+00:00",
+    "spec": {
+      "expr": "15 14 * * 7"
+    }
+  },
+  "cron_year_rollover": {
+    "kind": "cron",
+    "next_run": "2026-12-31T15:00:00+00:00",
+    "spec": {
+      "expr": "0 0 1 1 *"
+    }
+  },
+  "daily_after_wall_time": {
+    "kind": "daily",
+    "next_run": "2026-12-09T23:00:00+00:00",
+    "spec": {
+      "hour": 8,
+      "minute": 0
+    }
+  },
+  "daily_before_wall_time": {
+    "kind": "daily",
+    "next_run": "2026-12-09T00:30:00+00:00",
+    "spec": {
+      "hour": 9,
+      "minute": 30
+    }
+  },
+  "daily_dst_fall_back_fold": {
+    "kind": "daily",
+    "next_run": "2026-11-01T05:30:00+00:00",
+    "spec": {
+      "hour": 1,
+      "minute": 30
+    }
+  },
+  "daily_dst_spring_skip_gap": {
+    "kind": "daily",
+    "next_run": "2026-03-09T06:30:00+00:00",
+    "spec": {
+      "hour": 2,
+      "minute": 30
+    }
+  },
+  "err_bad_kind": {
+    "error": "schedule_kind는 interval, daily, weekly, cron 중 하나여야 해요",
+    "error_status": 400
+  },
+  "err_bad_timezone": {
+    "error": "알 수 없는 타임존이에요: Mars/Olympus",
+    "error_status": 400
+  },
+  "err_cron_feb_30": {
+    "error": "존재하지 않는 월/일 조합이에요: 0 0 30 2 *",
+    "error_status": 400
+  },
+  "err_daily_hour_24": {
+    "error": "daily 스케줄은 {hour: 0~23, minute: 0~59} 형식이어야 해요",
+    "error_status": 400
+  },
+  "err_interval_zero": {
+    "error": "interval 스케줄은 {every_min: 1~525600} 형식이어야 해요",
+    "error_status": 400
+  },
+  "err_weekly_empty_days": {
+    "error": "weekly 스케줄은 {days: [0~6...], hour: 0~23, minute: 0~59} 형식이어야 해요 (0=일..6=토)",
+    "error_status": 400
+  },
+  "interval_60m": {
+    "kind": "interval",
+    "next_run": "2026-12-09T01:00:00+00:00",
+    "spec": {
+      "every_min": 60
+    }
+  },
+  "weekly_multi_day": {
+    "kind": "weekly",
+    "next_run": "2026-12-11T01:00:00+00:00",
+    "spec": {
+      "days": [
+        1,
+        5
+      ],
+      "hour": 10,
+      "minute": 0
+    }
+  }
+}
