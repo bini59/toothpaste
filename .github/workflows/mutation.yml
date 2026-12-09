@@ -1,0 +1,63 @@
+name: mutation
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Single target module path (leave empty for all core modules)"
+        required: false
+        default: ""
+      max_mutants:
+        description: "Maximum mutants per target"
+        required: false
+        default: "40"
+      min_score:
+        description: "Minimum required mutation score percent"
+        required: false
+        default: "0"
+  schedule:
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  mutation-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run isolated mutation testing
+        env:
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_MAX_MUTANTS: ${{ inputs.max_mutants }}
+          INPUT_MIN_SCORE: ${{ inputs.min_score }}
+        run: |
+          args=(--max-mutants "${INPUT_MAX_MUTANTS:-40}" --min-score "${INPUT_MIN_SCORE:-0}" --json-out mutation-report.json)
+          if [ -n "$INPUT_TARGET" ]; then
+            args+=(--target "$INPUT_TARGET")
+          fi
+          python3 scripts/run_mutation_tests.py "${args[@]}"
+      - name: Publish mutation summary
+        if: always() && hashFiles('mutation-report.json') != ''
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          reports = json.loads(open("mutation-report.json", encoding="utf-8").read())
+          print("## Mutation Testing Report\n")
+          print("| Target | Run / Total | Killed | Survived | Timeout | Score | Duration |")
+          print("|---|---:|---:|---:|---:|---:|---:|")
+          for r in reports:
+              print(f"| `{r['target']}` | {r['total_run']}/{r['total_discovered']} | {r['killed']} | {r['survived']} | {r['timeout']} | {r['score_pct']:.1f}% | {r['duration_s']:.1f}s |")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('mutation-report.json') != ''
+        with:
+          name: mutation-report
+          path: mutation-report.json
+          retention-days: 14
