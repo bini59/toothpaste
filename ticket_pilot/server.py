@@ -5,6 +5,7 @@ import fcntl
 import json
 import mimetypes
 import os
+import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -30,6 +31,11 @@ from .http_api.tickets import _state, factory_repo, state, version  # noqa: F401
 
 MAX_BODY = 64 * 1024 * 1024
 MAINTENANCE_ERROR = "Docker 업데이트 중이에요. 잠시 뒤 다시 시도하세요"
+DB_BUSY_ERROR = "데이터베이스가 일시적으로 바빠요. 잠시 뒤 다시 시도해 주세요"
+
+
+def _is_db_lock(exc: sqlite3.Error) -> bool:
+    return isinstance(exc, sqlite3.OperationalError) and any(h in str(exc).lower() for h in ("locked", "busy"))
 
 
 class H(BaseHTTPRequestHandler):
@@ -38,6 +44,11 @@ class H(BaseHTTPRequestHandler):
     admin = True  # may do what only 127.0.0.1 does (Docker mode: TP_ADMINS)
     login = None
     actor = None
+    _responded = False
+
+    def send_response(self, code, message=None):
+        self._responded = True
+        super().send_response(code, message)
 
     def _send(self, code, body, ctype="application/json; charset=utf-8", headers=()):
         b = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False, default=str).encode()
@@ -104,27 +115,33 @@ class H(BaseHTTPRequestHandler):
         events) and may they. 127.0.0.1 passes as before; a private-network address needs lan_share on and a session
         (and Origin == Host on a POST); anything else gets 403. Docker mode (TP-164): 127.0.0.1 is no exception and
         lan_share does not matter: every visitor needs a session, admins are the TP_ADMINS logins."""
-        kind = L.classify(self.client_address[0])
-        dock = docker()
-        self.local, self.login = kind == "local" and not dock, None
-        self.admin = self.local
-        self.actor = settings()["owner_name"] if self.local else None
-        set_actor(self.actor)
-        if self.local:
-            return True
-        if kind is None or not (dock or settings()["lan_share"]["enabled"]):
-            return self._deny(403, "forbidden")
-        if self.command == "POST" and not L.origin_ok(self.headers.get("Origin"), self.headers.get("Host")):
-            return self._deny(403, "forbidden")
-        self.login = self.actor = L.session_login(self._cookie(), L.org())
-        self.admin = L.is_admin(self.login)
-        set_actor(self.actor)
-        path = self.path.split("?", 1)[0]
-        if self.login or path in routes.PUBLIC_PATHS or not path.startswith("/api/"):
-            return True
-        return self._deny(401, "로그인이 필요해요")
+        try:
+            kind = L.classify(self.client_address[0])
+            dock = docker()
+            self.local, self.login = kind == "local" and not dock, None
+            self.admin = self.local
+            self.actor = settings()["owner_name"] if self.local else None
+            set_actor(self.actor)
+            if self.local:
+                return True
+            if kind is None or not (dock or settings()["lan_share"]["enabled"]):
+                return self._deny(403, "forbidden")
+            if self.command == "POST" and not L.origin_ok(self.headers.get("Origin"), self.headers.get("Host")):
+                return self._deny(403, "forbidden")
+            self.login = self.actor = L.session_login(self._cookie(), L.org())
+            self.admin = L.is_admin(self.login)
+            set_actor(self.actor)
+            path = self.path.split("?", 1)[0]
+            if self.login or path in routes.PUBLIC_PATHS or not path.startswith("/api/"):
+                return True
+            return self._deny(401, "로그인이 필요해요")
+        except sqlite3.Error as e:
+            if _is_db_lock(e):
+                return self._deny(503, DB_BUSY_ERROR)
+            return self._deny(500, str(e))
 
     def handle_one_request(self):
+        self._responded = False
         try:
             super().handle_one_request()
         finally:
@@ -158,7 +175,13 @@ class H(BaseHTTPRequestHandler):
             return
         if not self.path.startswith("/api/"):
             return self._static()
-        return self._dispatch()
+        try:
+            return self._dispatch()
+        except sqlite3.Error as e:
+            if not self._responded:
+                if _is_db_lock(e):
+                    return self._send(503, {"error": DB_BUSY_ERROR})
+                return self._send(500, {"error": str(e)})
 
     def do_POST(self):
         if docker() and DU.maintenance():
@@ -197,8 +220,16 @@ class H(BaseHTTPRequestHandler):
             return self._send(400, {"error": str(e)})
         except SystemExit as e:
             return self._send(400, {"error": str(e)})
+        except sqlite3.Error as e:
+            if not self._responded:
+                if _is_db_lock(e):
+                    return self._send(503, {"error": DB_BUSY_ERROR})
+                return self._send(500, {"error": str(e)})
+            return None
         except Exception as e:  # noqa: BLE001
-            return self._send(500, {"error": str(e)})
+            if not self._responded:
+                return self._send(500, {"error": str(e)})
+            return None
         if self.path.split("?", 1)[0] != "/api/view":
             stream.notify(self.server)
         return out

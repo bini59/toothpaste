@@ -328,7 +328,7 @@ def _undo(j: dict) -> str:
     if j["launchd"]:  # install.sh may have started them from the new checkout already
         steps += [f"launchctl bootout gui/{os.getuid()}/{label}   # 떠 있으면 멈춤 (없다는 오류는 무시)" for label in LABELS]
     if "db" in j["done"] and j["backup"]:  # first: both paths are where the files are now
-        steps.append(f"cp {j['backup']} {j['db']}   # DB를 옮기기 전 상태로")
+        steps.append(f"cp {j['backup']} {j['db']} && rm -f {j['db']}-wal {j['db']}-shm   # DB를 옮기기 전 상태로")
     steps += [f"mv {n} {o}" for o, n in reversed(moved)]
     if moved:  # also when the repair step failed halfway: some repositories already point at the new paths
         steps += [f"git -C {_main(common)} worktree repair {' '.join(wts)}".rstrip() for common, wts in j["repair"].items()]

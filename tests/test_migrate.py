@@ -95,8 +95,10 @@ class MigrateTest(unittest.TestCase):
         return out.getvalue()
 
     def tree(self):
+        # SQLite WAL-index (-shm) updates shared-memory read marks on read-only SELECTs;
+        # hashing tp.db and tp.db-wal still verifies that preview/aborted runs write nothing.
         return sorted((str(p), hashlib.md5(p.read_bytes()).hexdigest() if p.is_file() and not p.is_symlink() else "")
-                      for p in self.home.rglob("*"))
+                      for p in self.home.rglob("*") if not p.name.endswith("-shm"))
 
     def dump(self) -> str:
         con = sqlite3.connect(self.to / "app" / "data" / "tp.db")

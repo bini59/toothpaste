@@ -22,6 +22,7 @@ import json
 import os
 import secrets
 import socket
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -197,13 +198,30 @@ def session_login(sid: str | None, org: str) -> str | None:
                 or r["last_seen"] < _ts(timedelta(days=IDLE_DAYS))
                 or not (is_admin(r["login"]) or org)  # Docker mode: dropped from TP_ADMINS, no org
                 or (stale and not _still_member(r["login"], org))):
-            con.execute("DELETE FROM sessions WHERE id_hash=?", (h,))
-            con.commit()
+            con.execute("PRAGMA busy_timeout=500")
+            try:
+                con.execute("DELETE FROM sessions WHERE id_hash=?", (h,))
+                con.commit()
+            except sqlite3.OperationalError:
+                if con.in_transaction:
+                    con.rollback()
+            finally:
+                if not close:
+                    con.execute("PRAGMA busy_timeout=30000")
             return None
         if stale or r["last_seen"] < _ts(timedelta(minutes=1)):  # one write a minute at most
             t = now()
-            con.execute("UPDATE sessions SET last_seen=?, checked_at=? WHERE id_hash=?", (t, t if stale else r["checked_at"], h))
-            con.commit()
+            con.execute("PRAGMA busy_timeout=500")
+            try:
+                con.execute("UPDATE sessions SET last_seen=?, checked_at=? WHERE id_hash=?",
+                            (t, t if stale else r["checked_at"], h))
+                con.commit()
+            except sqlite3.OperationalError:
+                if con.in_transaction:
+                    con.rollback()
+            finally:
+                if not close:
+                    con.execute("PRAGMA busy_timeout=30000")
         return r["login"]
     finally:
         if close:
