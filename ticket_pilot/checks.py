@@ -21,6 +21,7 @@ Flow (host review precheck, before the review queue):
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import shutil
@@ -29,24 +30,30 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
+from . import notifications as N
 from . import wake
-from .core import DATA, ROOT, db, event, now, project_map, run, settings
+from .config_runtime import project_map, settings
+from .domain import BlockReason, CheckStatus, WorkspaceStatus, run_block_reason
+from .effects import active_clock, active_effects
+from .proc import run
+from .runtime import DATA, ROOT
+from .staging import restage
+from .storage.db import db
+from .storage.records import event, now
 
-OK = ("pass", "flaky")
-FAILED = ("fail", "timeout")      # the change broke it: back to the agent
-PENDING = ("running", "ci_pending")
+OK = (CheckStatus.PASS, CheckStatus.FLAKY)
+FAILED = (CheckStatus.FAIL, CheckStatus.TIMEOUT)      # the change broke it: back to the agent
+PENDING = (CheckStatus.RUNNING, CheckStatus.CI_PENDING)
 LOG_DIR = DATA / "checks"
 LOCKS = (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("package-lock.json", "npm"))
 INSTALL = {"pnpm": "pnpm install --frozen-lockfile", "yarn": "yarn install --frozen-lockfile", "npm": "npm ci"}
 TAIL_LINES = 80
 CI_MISSING_MIN = 30  # a CI repo whose PR still reports no checks this long after its last update is an error
 CI_REREAD_BACKOFF_MIN = (1.0, 2.0, 5.0)  # adaptive backoff (minutes) for re-reading failed/cancelled CI heads
-CI_REREAD_MIN = CI_REREAD_BACKOFF_MIN[0]
 CI_MAX_WORKERS = 6
 ERROR_RETRIES = 1    # a head whose checks tp could not run (error) is run again this many times
 
@@ -141,7 +148,7 @@ def tail(path: str | None, n: int = TAIL_LINES) -> str:
 
 def _age_min(ts: str | None) -> float:
     try:
-        return (datetime.now(timezone.utc) - datetime.fromisoformat((ts or "").replace("Z", "+00:00"))).total_seconds() / 60
+        return (active_clock().now_utc() - datetime.fromisoformat((ts or "").replace("Z", "+00:00"))).total_seconds() / 60
     except ValueError:
         return 1e9
 
@@ -169,7 +176,6 @@ def settle(con, pr, log=print) -> str:
     over = st["state"] not in ("none", "pass") and overridden(con, pr)
     if (over or st["state"] in ("none", "pass", "error")) and withdraw(con, pr):
         # The owner overrode the head, or a rerun no longer fails, before the failure reached the agent
-        from .pipeline import restage
         restage(con)
         con.commit()
     if over:
@@ -189,7 +195,6 @@ def settle(con, pr, log=print) -> str:
     key = t["key"] if t else "?"
     event(con, "check_fail", f"{key}: PR #{pr['number']} ({(pr['head_sha'] or '')[:7]}) {summary} -> back to the agent",
           pr["ticket_gid"])
-    from .pipeline import restage
     restage(con)
     con.commit()
     log(f"check fail {key} PR #{pr['number']}: {summary}")
@@ -201,19 +206,18 @@ def _escalate_unchanged(con, p, log=print) -> bool:
     no review can pass it. Ask the owner (BLOCKED) instead of looping; their reply relaunches the agent."""
     rv = con.execute("SELECT * FROM reviews WHERE pr_url=? ORDER BY id DESC LIMIT 1", (p["url"],)).fetchone()
     if not (rv and rv["source"] == "check" and rv["head_sha"] == p["head_sha"] and rv["rework_at"]
-            and p["ws_status"] in ("in-review", "completed") and not (p["ws_comment"] or "").upper().startswith("BLOCKED")
-            and p["worktree_path"]):
+            and p["ws_status"] in (WorkspaceStatus.IN_REVIEW, WorkspaceStatus.COMPLETED)
+            and run_block_reason(p) is None and p["worktree_path"]):
         return False
     q = (f"BLOCKED: tp 검사가 계속 실패해요 (PR #{p['number']}, 새 커밋 없음). "
          f"에이전트 설명을 PR에서 확인하고 답장해 주세요. {rv['summary'] or ''}")[:240]
-    from .pr_tracking import mirror_orca
-    mirror_orca(con.execute("SELECT * FROM runs WHERE id=?", (p["run_id"],)).fetchone(), "todo", q, unread=True)
-    con.execute("UPDATE runs SET ws_status='todo', ws_comment=?, updated_at=? WHERE id=?", (q, now(), p["run_id"]))
-    from . import notifications as N
+    con.execute(
+        "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=?, updated_at=? WHERE id=?",
+        (WorkspaceStatus.TODO, q, BlockReason.CHECK_FAIL, now(), p["run_id"]),
+    )
     block_id = N.blocked(con, p["ticket_gid"], q, p["repo"])
     event(con, "check_fail", f"{p['key']}: PR #{p['number']} still fails tp checks without a new commit -> asked the owner",
           p["ticket_gid"], block_id=block_id)
-    from .pipeline import restage
     restage(con)
     con.commit()
     log(f"check escalate {p['key']}: asked the owner")
@@ -292,7 +296,7 @@ def sync_ci(con, p, *, force: bool = False, prefetched=None) -> None:
 def _targets(con):
     """Same PRs review_queue looks at: open, agent done (in-review/completed), run not abandoned."""
     return con.execute("""
-      SELECT p.*, t.key, r.worktree_path, r.ws_status, r.ws_comment, r.id run_id, rp.path repo_path
+      SELECT p.*, t.key, r.worktree_path, r.ws_status, r.ws_comment, r.block_reason, r.id run_id, rp.path repo_path
       FROM prs p JOIN runs r ON r.id=p.run_id JOIN tickets t ON t.gid=p.ticket_gid LEFT JOIN repos rp ON rp.name=p.repo
       WHERE p.state='OPEN' AND r.ws_status IN ('in-review','completed') AND r.state != 'abandoned'
     """).fetchall()
@@ -347,11 +351,20 @@ def tick(log=print, spawn=None, *, force_ci: bool = False, ticket_gids=None, run
     ci_due = [(p["url"], p["head_sha"], p["github"], p["number"])
               for p, cfg in targets if cfg["ci"] and _should_sync_ci(head_rows(con, p["url"], p["head_sha"]), force=force_ci)]
     prefetched_ci: dict[tuple[str, str], object] = {}
-    if len(ci_due) > 1:
+    eff = active_effects()
+    if len(ci_due) > 1 and eff is not None and eff.deterministic:
+        for url, sha, github, number in ci_due:
+            try:
+                prefetched_ci[(url, sha)] = _fetch_ci_checks(github, number)
+            except Exception as exc:  # noqa: BLE001
+                prefetched_ci[(url, sha)] = exc
+    elif len(ci_due) > 1:
+        parent_ctx = contextvars.copy_context()
+
         def fetch_one(spec):
             url, sha, github, number = spec
             try:
-                return (url, sha), _fetch_ci_checks(github, number)
+                return (url, sha), parent_ctx.copy().run(_fetch_ci_checks, github, number)
             except Exception as exc:  # noqa: BLE001
                 return (url, sha), exc
 
@@ -465,7 +478,8 @@ def _tool_env() -> dict:
 
 def _exec(cmd: str, cwd: Path, log_path: Path, timeout_s: float, env: dict) -> tuple[str, int | None, float]:
     """Run one shell command, appending to its log. Returns (pass|fail|timeout, exit code, seconds)."""
-    t0 = time.time()
+    clk = active_clock()
+    t0 = clk.time()
     with open(log_path, "a") as f:
         f.write(f"$ {cmd}\n")
         f.flush()
@@ -477,9 +491,9 @@ def _exec(cmd: str, cwd: Path, log_path: Path, timeout_s: float, env: dict) -> t
             os.killpg(p.pid, signal.SIGKILL)
             p.wait()
             f.write(f"\n[tp check] timed out after {timeout_s / 60:.0f} min\n")
-            return "timeout", None, time.time() - t0
-        f.write(f"\n[tp check] exit {rc} in {time.time() - t0:.1f}s\n")
-    return ("pass" if rc == 0 else "fail"), rc, time.time() - t0
+            return "timeout", None, clk.time() - t0
+        f.write(f"\n[tp check] exit {rc} in {clk.time() - t0:.1f}s\n")
+    return ("pass" if rc == 0 else "fail"), rc, clk.time() - t0
 
 
 def _manager(d: Path) -> tuple[str | None, str | None]:
@@ -576,7 +590,7 @@ def run_checks(src_dirs: list[str], sha: str, cfg: dict, logs: dict, on_done, fe
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-_PR_SQL = """SELECT p.*, t.key, r.worktree_path, r.ws_status, r.ws_comment, r.id run_id, rp.path repo_path
+_PR_SQL = """SELECT p.*, t.key, r.worktree_path, r.ws_status, r.ws_comment, r.block_reason, r.id run_id, rp.path repo_path
              FROM prs p JOIN runs r ON r.id=p.run_id JOIN tickets t ON t.gid=p.ticket_gid
              LEFT JOIN repos rp ON rp.name=p.repo WHERE p.url=?"""
 

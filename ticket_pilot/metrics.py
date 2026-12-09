@@ -10,7 +10,8 @@ from datetime import datetime, timedelta, timezone
 from statistics import mean, median
 
 from . import metrics_ci
-from .core import meta_get
+from . import observability
+from .storage.records import meta_get
 from .metrics_usage import TOKEN_RETRY, _review_windows, review_saves, timestamp
 
 UTC = timezone.utc
@@ -124,7 +125,7 @@ def _records(con, rules):
                               UNION ALL
                               SELECT r.ticket_gid,r.updated_at,r.ws_comment FROM runs r
                               LEFT JOIN metric_agent_runs a ON a.handle=r.terminal
-                              WHERE r.ws_status='todo' AND upper(r.ws_comment) LIKE 'BLOCKED%'
+                              WHERE r.ws_status='todo' AND (r.block_reason IS NOT NULL OR upper(r.ws_comment) LIKE 'BLOCKED%')
                                 AND a.has_ws_set IS NULL"""):
         at, gid = timestamp(row["ts"]), row["ticket_gid"]
         if gid and at is not None and _reported_block(row["body"]):
@@ -664,6 +665,7 @@ def report(con, *, mark_id=None, days=DEFAULT_DAYS, granularity="week", at=None,
         "pending": con.execute("SELECT count(*) FROM metric_agent_runs WHERE finished_at IS NULL").fetchone()[0]
         + len(meta_get(con, TOKEN_RETRY) or []),
         "initialized": bool(meta_get(con, "metrics_history_discovered")),
+        "stage_latency": observability.stage_latency_report(con),
     }
     if granularity == "week":
         out["weeks"] = buckets

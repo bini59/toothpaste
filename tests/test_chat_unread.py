@@ -3,15 +3,17 @@ import sqlite3
 import unittest
 from unittest import mock
 
-from ticket_pilot import chat as CH, core
+from ticket_pilot import chat as CH
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
 
 
 class UnreadTest(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.pm = {"repos": {"r": {"path": "/tmp"}, "s": {"path": "/tmp"}},
                    "projects": [{"id": "p", "name": "P", "source": "none", "repos": [{"repo": "r", "default": True}]},
                                 {"id": "q", "name": "Q", "source": "none", "repos": [{"repo": "s", "default": True}]}]}
@@ -76,15 +78,15 @@ class UnreadTest(unittest.TestCase):
     def test_migration_starts_existing_conversations_read(self):
         con = sqlite3.connect(":memory:")
         con.row_factory = sqlite3.Row
-        con.executescript(core.SCHEMA)
-        core._migrate(con)
+        con.executescript(schema.SCHEMA)
+        storage_db._migrate(con)
         # a database from before TP-103: no read_id column yet
         con.execute("ALTER TABLE chat_conversations DROP COLUMN read_id")
         con.execute("INSERT INTO chat_conversations(id,repo,title) VALUES('old','r','t'), ('empty','r','t')")
         con.execute("INSERT INTO chat_messages(conversation_id,role,text) VALUES('old','user','q'), ('old','assistant','a')")
         con.execute("INSERT INTO chat_messages(conversation_id,role,text) VALUES('old','user','q2')")
         con.execute("INSERT INTO chat_messages(conversation_id,role) VALUES('old','assistant')")  # running at deploy
-        core._migrate(con)
+        storage_db._migrate(con)
         rows = {r["id"]: r["read_id"] for r in con.execute("SELECT id, read_id FROM chat_conversations")}
         self.assertEqual(rows, {"old": 3, "empty": 0})  # the running turn's reply will count as unread once done
 

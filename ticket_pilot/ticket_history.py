@@ -7,10 +7,13 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 
-from . import milestone, notifications, pipeline, release, runner
+from . import milestone_state as milestone, notifications, runner
 from .briefs import find_brief
-from .core import ROOT, UNSORTED
+from .domain import BLOCKED_STAGES, run_block_reason
 from .metrics_usage import timestamp
+from .project_layout import _in_project, _visible_ticket, project_for_ticket  # noqa: F401
+from .runtime import ROOT
+from .staging import configuration_error
 
 # The general events log also has process errors, command lines and other operational detail.
 SYSTEM_EVENTS = {
@@ -53,41 +56,7 @@ def visible_text(text):
     return text.strip() or None
 
 
-def _repo_names(con, project):
-    if project == UNSORTED:
-        return {r[0] for r in con.execute("SELECT name FROM repos WHERE name NOT IN "
-                                         "(SELECT repo FROM project_map WHERE repo IS NOT NULL)")}
-    return {r[0] for r in con.execute("SELECT m.repo FROM project_map m JOIN repos r ON r.name=m.repo "
-                                     "WHERE m.project_id=?", (project,))}
-
-
-def _in_project(con, project, ticket, runs, prs):
-    # Match web/src/lib.ts inProject() and ticketRepos(), including source ownership ahead of repo overlap.
-    links = con.execute("SELECT project_id,repo FROM project_map WHERE project_gid=?", (ticket["project_gid"],)).fetchall()
-    if links:
-        return any(row["project_id"] == project for row in links)
-    repos = ({ticket["repo_override"]} if ticket["repo_override"] else
-             {r["repo"] for r in (*runs, *prs) if r["repo"]})
-    if not repos and milestone.is_ms(ticket["gid"]):
-        repos = {milestone.parse(ticket["gid"])[1]}
-    return bool(repos & _repo_names(con, project))
-
-
-def _visible_ticket(con, ticket, runs, prs):
-    if (not ticket["completed"] and ticket["assigned"]) or runs:
-        return True
-    staged = release.staged_pr_urls(con, sorted({p["repo"] for p in prs if p["repo"]})) if prs else {}
-    return any(p["url"] in staged.get(p["repo"], ()) for p in prs)
-
-
-def project_for_ticket(con, ticket, layout):
-    """First project whose history page can show this ticket, in dashboard order."""
-    gid = ticket["gid"]
-    runs = con.execute("SELECT repo FROM runs WHERE ticket_gid=?", (gid,)).fetchall()
-    prs = con.execute("SELECT repo,url FROM prs WHERE ticket_gid=?", (gid,)).fetchall()
-    project = next((p["id"] for p in layout if (p["id"] != UNSORTED or p["repos"])
-                    and _in_project(con, p["id"], ticket, runs, prs)), None)
-    return project if project and _visible_ticket(con, ticket, runs, prs) else None
+# ticket-to-project matching moved to .project_layout and re-exported above.
 
 
 def _instructions(t):
@@ -186,7 +155,7 @@ def detail(con, project, gid):
     t = con.execute("SELECT * FROM tickets WHERE gid=?", (gid,)).fetchone()
     if not t:
         return None
-    runs = con.execute("""SELECT id,repo,worktree_name,worktree_path,terminal,ws_comment,ws_status,state,origin,created_at,updated_at
+    runs = con.execute("""SELECT id,repo,worktree_name,worktree_path,terminal,ws_comment,ws_status,block_reason,state,origin,created_at,updated_at
                           FROM runs WHERE ticket_gid=? ORDER BY id""", (gid,)).fetchall()
     prs = con.execute("""SELECT url,repo,run_id,number,title,state,is_draft,base,head_sha,created_at,merged_at,updated_at
                          FROM prs WHERE ticket_gid=?""", (gid,)).fetchall()
@@ -295,7 +264,7 @@ def detail(con, project, gid):
         if not (memo := r["ws_comment"]):
             continue
         memo_id = None
-        if memo.upper().startswith("BLOCKED"):
+        if run_block_reason(r) is not None:
             question = notifications.blocked_text(memo)
             if latest_block is not None and notifications.matches_block(latest_block, memo):
                 memo_id = anchors[latest_block["id"]]
@@ -339,14 +308,14 @@ def detail(con, project, gid):
                 continue
             add(execution_id + ":message", finished or started, "message", "agent_message", text, execution_id=execution_id)
 
-    error = pipeline.configuration_error(con, t)
+    error = configuration_error(con, t)
     if error:
         current_id = configuration_id if error == saved_configuration else add(
             "configuration:" + sha256(error.encode()).hexdigest()[:24], t["last_seen"], "system", "configuration", error)
     current_block = None
-    if t["stage"] in pipeline.BLOCKED_STAGES:
+    if t["stage"] in BLOCKED_STAGES:
         current_block = {"record_id": current_id, "reply_pending": bool(t["reply"]), "configuration_error": bool(error),
                          "can_reply": bool(t["stage"] == "blocked" and not error and last_run and last_run["worktree_path"])}
-    return {"project": project, "ticket": {k: visible_text(t[k]) if k in ("url", "name") else t[k]
+    return {"project": project, "ticket": {k: (t[k] or "open") if k == "stage" else visible_text(t[k]) if k in ("url", "name") else t[k]
                                           for k in ("gid", "key", "name", "url", "stage")},
             "current_block": current_block, "timeline": [record for _, record in sorted(entries, key=lambda item: item[0])]}

@@ -3,12 +3,12 @@
 
 read_dashboard_settings() {
   # tp setup may save a different port when the default is taken.
-  PORT=$(cd "$DIR" && PYTHONPATH="$DIR" "$TP_PYTHON" -c 'from ticket_pilot.core import settings; print(int(settings()["dashboard_port"]))') || {
+  PORT=$(cd "$DIR" && PYTHONPATH="$DIR" "$TP_PYTHON" -c 'from ticket_pilot.config_runtime import settings; print(int(settings()["dashboard_port"]))') || {
     echo "could not read the dashboard_port setting from data/tp.db (see the error above)" >&2
     return 1
   }
   # 로컬망 공유 (TP-152): listen on every interface only while sharing is on.
-  HOST=$(cd "$DIR" && PYTHONPATH="$DIR" "$TP_PYTHON" -c 'from ticket_pilot.core import settings; print("0.0.0.0" if settings()["lan_share"]["enabled"] else "127.0.0.1")') || {
+  HOST=$(cd "$DIR" && PYTHONPATH="$DIR" "$TP_PYTHON" -c 'from ticket_pilot.config_runtime import settings; print("0.0.0.0" if settings()["lan_share"]["enabled"] else "127.0.0.1")') || {
     echo "could not read the lan_share setting from data/tp.db (see the error above)" >&2
     return 1
   }

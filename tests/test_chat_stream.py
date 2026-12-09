@@ -16,7 +16,10 @@ from unittest import mock
 
 import _fast_db
 from ticket_pilot import antigravity as AGY
-from ticket_pilot import chat, config, core, lan as L, runner, server
+from ticket_pilot import chat, config, lan as L, runner, server
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
 from ticket_pilot.agents import stream as agent_stream
 from ticket_pilot.http_api import chat as chat_api, stream as sse_stream
 from ticket_pilot.storage import connection
@@ -353,7 +356,7 @@ class ChatStreamHTTPTest(unittest.TestCase):
         }
         for p in (
             mock.patch.dict(os.environ, env_patch),
-            mock.patch.object(core, "DB_PATH", self.root / "tp.db"),
+            mock.patch.object(runtime, "DB_PATH", self.root / "tp.db"),
             mock.patch.object(connection, "_main_connections", {}),
             mock.patch.object(server, "ROOT", self.root),
             mock.patch.object(chat, "DATA", self.root),
@@ -369,8 +372,8 @@ class ChatStreamHTTPTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
         config.update_many([
             {"scope": "global", "value": {"owner_name": "Owner", "asana_enabled": False,
                                          "lan_share": {"enabled": True, "org": "example-org"}}},
@@ -378,8 +381,8 @@ class ChatStreamHTTPTest(unittest.TestCase):
             {"scope": "project.demo", "value": {"name": "Demo", "source": "github",
                                                 "repos": [{"repo": "dashboard", "role": "app", "default": True}]}},
         ], actor="cli")
-        self.con = core.db()
-        self.addCleanup(core.close_db, self.con)
+        self.con = storage_db.db()
+        self.addCleanup(connection.close_db, self.con)
 
         ip = self.ip
 
@@ -434,37 +437,39 @@ class ChatStreamHTTPTest(unittest.TestCase):
         return frames
 
     def test_sse_end_to_end_claude_codex_agy(self):
-        claude_body = """import json, sys, time
+        gate_wait = (
+            "deadline = time.monotonic() + 5\n"
+            "while not pathlib.Path('__GATE__').exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+        )
+        claude_body = f"""import json, pathlib, sys, time
 sys.stdin.read()
-print(json.dumps({"type": "stream_event", "event": {"type": "message_start"}}), flush=True)
-print(json.dumps({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/a.py"}}}}), flush=True)
+print(json.dumps({{"type": "stream_event", "event": {{"type": "message_start"}}}}), flush=True)
+print(json.dumps({{"type": "stream_event", "event": {{"type": "content_block_start", "index": 0, "content_block": {{"type": "tool_use", "id": "t1", "name": "Read", "input": {{"file_path": "/a.py"}}}}}}}}), flush=True)
+{gate_wait}print(json.dumps({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": "t1", "is_error": False}}]}}}}), flush=True)
+print(json.dumps({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 1, "delta": {{"type": "text_delta", "text": "Hello "}}}}}}), flush=True)
 time.sleep(0.03)
-print(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": False}]}}), flush=True)
-print(json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Hello "}}}), flush=True)
-time.sleep(0.03)
-print(json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Claude"}}}), flush=True)
-print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "Hello Claude"}), flush=True)
+print(json.dumps({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 1, "delta": {{"type": "text_delta", "text": "Claude"}}}}}}), flush=True)
+print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "Hello Claude"}}), flush=True)
 """
-        codex_body = f"""import json, sys, time
+        codex_body = f"""import json, pathlib, sys, time
 args = sys.argv[1:]
 out_file = args[args.index("-o") + 1]
 sys.stdin.read()
 print(json.dumps({{"type": "thread.started", "thread_id": {CODEX_SID!r}}}), flush=True)
 print(json.dumps({{"type": "item.started", "item": {{"id": "c1", "type": "command_execution", "command": "ls", "status": "in_progress"}}}}), flush=True)
-time.sleep(0.03)
-print(json.dumps({{"type": "item.completed", "item": {{"id": "c1", "type": "command_execution", "command": "ls", "status": "completed", "exit_code": 0}}}}), flush=True)
+{gate_wait}print(json.dumps({{"type": "item.completed", "item": {{"id": "c1", "type": "command_execution", "command": "ls", "status": "completed", "exit_code": 0}}}}), flush=True)
 print(json.dumps({{"type": "item.agentMessage.delta", "item_id": "m1", "delta": "Hello "}}), flush=True)
 time.sleep(0.03)
 print(json.dumps({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": "Hello Codex"}}}}), flush=True)
 print(json.dumps({{"type": "turn.completed"}}), flush=True)
 open(out_file, "w").write("Hello Codex")
 """
-        agy_body = f"""import json, sys, time
+        agy_body = f"""import json, pathlib, sys, time
 json.loads(sys.stdin.readline())
 print(json.dumps({{"event": "init", "conversation_id": {AGY_SID!r}}}), flush=True)
 print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 1, "step_type": "tool", "tool_call_id": "g1", "tool_name": "read_file", "state": "ACTIVE", "tool_info": {{"call": {{"Path": "/b.py"}}}}}}}}), flush=True)
-time.sleep(0.03)
-print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 1, "step_type": "tool", "tool_call_id": "g1", "tool_name": "read_file", "state": "DONE", "tool_info": {{"call": {{"Path": "/b.py"}}}}}}}}), flush=True)
+{gate_wait}print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 1, "step_type": "tool", "tool_call_id": "g1", "tool_name": "read_file", "state": "DONE", "tool_info": {{"call": {{"Path": "/b.py"}}}}}}}}), flush=True)
 print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 2, "step_type": "agent_response", "text_delta": "Hello "}}}}), flush=True)
 time.sleep(0.03)
 print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 2, "step_type": "agent_response", "text_delta": "Agy"}}}}), flush=True)
@@ -476,7 +481,8 @@ print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "conversa
             ("agy", agy_body, "Hello Agy"),
         ):
             with self.subTest(tool=tool):
-                self._install_fake_cli(tool, body)
+                gate = self.root / f"sse-release-{tool}.gate"
+                self._install_fake_cli(tool, body.replace("'__GATE__'", repr(str(gate))))
                 config.update("global", {"agent": tool}, actor="cli")
                 cid = self.call("POST", "/api/chat/new", {"project": "demo"})[1]["id"]
                 code, sent, _ = self.call("POST", "/api/chat/send", {"id": cid, "text": "hi"})
@@ -487,6 +493,7 @@ print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "conversa
                 self.assertEqual(resp.status, 200)
                 self.assertTrue(resp.getheader("Content-Type", "").startswith("text/event-stream"))
                 self.assertEqual(resp.getheader("Cache-Control"), "no-cache")
+                gate.write_text("go")
 
                 frames = self._collect_until_done(resp)
                 events = [f[0] for f in frames]

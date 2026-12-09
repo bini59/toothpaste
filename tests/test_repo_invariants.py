@@ -31,13 +31,72 @@ ASANA_WRITE_ALLOWLIST = {
     "ticket_pilot/asana_write.py",
     "ticket_pilot/release.py",
     "ticket_pilot/ticket_write.py",
-    "ticket_pilot/core.py",
+    "ticket_pilot/integrations/asana.py",
 }
 
 WORKTREE_REMOVE_ALLOWLIST = {
     "ticket_pilot/runner.py",
     "ticket_pilot/cleanup.py",
 }
+
+LEGACY_ORCA_ALLOWLIST = frozenset({
+    "ticket_pilot/storage/schema.py",
+    "ticket_pilot/storage/migrations.py",
+})
+
+_LEGACY_ORCA_RE = re.compile(
+    r"\b(?:orca_json|mirror_orca|ORCA_ROOT_PATH|ORCA_WORKTREE_PATH|orca_repo_id|orca)\b|~/orca/workspaces",
+    re.IGNORECASE,
+)
+
+DEAD_SYMBOL_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
+
+# `ticket_pilot.domain` holds zero-dependency enums, record types, and `sql_check_in`
+# helpers shared by `storage/schema.py` and `storage/migrations.py`, so it lives in
+# foundation while business/workflow modules belong to the `domain` layer.
+ARCH_FOUNDATION_MODULES = frozenset({
+    "ticket_pilot",
+    "ticket_pilot.domain",
+    "ticket_pilot.effects",
+    "ticket_pilot.runtime",
+    "ticket_pilot.secrets",
+})
+ARCH_CONFIG_RUNTIME_MODULES = frozenset({
+    "ticket_pilot.config_runtime",
+})
+ARCH_INTEGRATION_EXTRA_MODULES = frozenset({
+    "ticket_pilot.notion",
+})
+ARCH_AGENT_SUPPORT_MODULES = frozenset({
+    "ticket_pilot.antigravity",
+    "ticket_pilot.chat_usage",
+})
+
+ARCH_LAYER_ALLOWED_DEPS: dict[str, frozenset[str]] = {
+    "foundation": frozenset({"foundation"}),
+    "storage": frozenset({"foundation", "storage"}),
+    "config_runtime": frozenset({"foundation", "storage", "config_runtime"}),
+    "integrations": frozenset({"foundation", "config_runtime", "integrations"}),
+    "agents": frozenset({"foundation", "agents"}),
+    "domain": frozenset({"foundation", "storage", "config_runtime", "integrations", "agents", "domain"}),
+    "http_api": frozenset({"foundation", "storage", "config_runtime", "integrations", "agents", "domain", "http_api"}),
+    "server": frozenset({"foundation", "storage", "config_runtime", "integrations", "agents", "domain", "http_api", "server"}),
+    "tick": frozenset({"foundation", "storage", "config_runtime", "integrations", "agents", "domain", "server", "tick"}),
+    "cli": frozenset({"foundation", "storage", "config_runtime", "integrations", "agents", "domain", "server", "tick", "cli"}),
+}
+
+LAZY_IMPORT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
+
+FRAMEWORK_METHOD_NAMES = frozenset({
+    "do_GET",
+    "do_POST",
+    "do_PUT",
+    "do_DELETE",
+    "do_HEAD",
+    "do_OPTIONS",
+    "do_PATCH",
+    "log_message",
+})
 
 # Existing non-strict files under ticket_pilot/ and scripts/ (TOOTHPASTE-294).
 # Any brand-new Python file in those directories must be added to [tool.pyright].strict instead.
@@ -64,7 +123,6 @@ PYRIGHT_LEGACY_NON_STRICT = frozenset({
     "ticket_pilot/config_store.py",
     "ticket_pilot/config_trials.py",
     "ticket_pilot/config_validation.py",
-    "ticket_pilot/core.py",
     "ticket_pilot/deploy.py",
     "ticket_pilot/dev_package.py",
     "ticket_pilot/devserver.py",
@@ -292,30 +350,32 @@ def check_forbidden_tracked_paths(paths: list[str]) -> list[str]:
 
 
 def _collect_asana_imports(tree: ast.AST) -> tuple[set[str], set[str], set[str]]:
-    core_aliases: set[str] = set()
+    asana_mod_aliases: set[str] = set()
     asana_fn_aliases: set[str] = set()
     asana_tok_aliases: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "ticket_pilot.core":
-                    core_aliases.add(alias.asname or "ticket_pilot.core")
+                if alias.name == "ticket_pilot.integrations.asana":
+                    asana_mod_aliases.add(alias.asname or "ticket_pilot.integrations.asana")
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
-            is_core = (mod == "ticket_pilot.core") or (node.level >= 1 and mod == "core")
-            is_pkg = (mod == "ticket_pilot") or (node.level >= 1 and mod == "")
-            if is_pkg:
-                for alias in node.names:
-                    if alias.name == "core":
-                        core_aliases.add(alias.asname or "core")
-            elif is_core:
+            is_asana_mod = (mod == "ticket_pilot.integrations.asana") or (
+                node.level >= 1 and mod in ("integrations.asana", "asana")
+            )
+            is_pkg = (mod == "ticket_pilot.integrations") or (node.level >= 1 and mod in ("", "integrations"))
+            if is_asana_mod:
                 for alias in node.names:
                     local = alias.asname or alias.name
                     if alias.name == "asana":
                         asana_fn_aliases.add(local)
                     elif alias.name == "asana_token":
                         asana_tok_aliases.add(local)
-    return core_aliases, asana_fn_aliases, asana_tok_aliases
+            elif is_pkg:
+                for alias in node.names:
+                    if alias.name == "asana":
+                        asana_mod_aliases.add(alias.asname or "asana")
+    return asana_mod_aliases, asana_fn_aliases, asana_tok_aliases
 
 
 def check_asana_writes(rel_path: str, source: str) -> list[str]:
@@ -406,8 +466,9 @@ def _assign_target_names(target: ast.AST) -> list[str]:
 def _walk_exprs_only(node: ast.AST):
     """Yield AST nodes within expressions without descending into child statement blocks."""
     yield node
+    skip_blocks = isinstance(node, (ast.stmt, ast.excepthandler, ast.match_case))
     for field, value in ast.iter_fields(node):
-        if field in ("body", "orelse", "finalbody", "handlers"):
+        if skip_blocks and field in ("body", "orelse", "finalbody", "handlers"):
             continue
         if isinstance(value, ast.AST):
             yield from _walk_exprs_only(value)
@@ -995,14 +1056,37 @@ def check_ci_workflows(test_yml: str, staging_yml: str) -> list[str]:
     return errors
 
 
-def extract_stage_order(pipeline_src: str) -> list[str]:
+def _extract_strenum_values(domain_src: str, enum_name: str) -> list[str]:
+    tree = ast.parse(domain_src, "ticket_pilot/domain.py")
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == enum_name:
+            values: list[str] = []
+            for stmt in node.body:
+                if isinstance(stmt, ast.Assign) and (val := _const_str(stmt.value)) is not None:
+                    values.append(val)
+            return values
+    return []
+
+
+def extract_stage_order(pipeline_src: str, domain_src: str | None = None) -> list[str]:
     tree = ast.parse(pipeline_src, "ticket_pilot/pipeline.py")
     for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "STAGE_ORDER":
-                    if isinstance(node.value, (ast.List, ast.Tuple)):
-                        return [s for elt in node.value.elts if (s := _const_str(elt)) is not None]
+        val_node: ast.AST | None = None
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "STAGE_ORDER" for t in node.targets):
+            val_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "STAGE_ORDER":
+            val_node = node.value
+        if val_node is not None:
+            if isinstance(val_node, (ast.List, ast.Tuple)):
+                return [s for elt in val_node.elts if (s := _const_str(elt)) is not None]
+            if (
+                isinstance(val_node, ast.Call)
+                and len(val_node.args) == 1
+                and isinstance(val_node.args[0], ast.Name)
+                and val_node.args[0].id == "Stage"
+            ):
+                src = domain_src if domain_src is not None else (TICKET_PILOT_DIR / "domain.py").read_text(encoding="utf-8")
+                return _extract_strenum_values(src, "Stage")
     return []
 
 
@@ -1235,6 +1319,611 @@ def check_pyright_config(
     return errors
 
 
+def _rel_to_mod(rel: str) -> str:
+    parts = rel[:-3].split("/")
+    if parts[-1] == "__init__":
+        parts.pop()
+    return ".".join(parts)
+
+
+def _resolve_relative_mod(cur_mod: str, is_pkg: bool, level: int, module: str | None) -> str:
+    parts = cur_mod.split(".")
+    if not is_pkg:
+        parts = parts[:-1]
+    if level > 1:
+        parts = parts[: -(level - 1)]
+    if module:
+        parts.extend(module.split("."))
+    return ".".join(parts)
+
+
+def _is_loaded_outside(tree: ast.AST, exclude: ast.AST, name: str) -> bool:
+    def walk(node: ast.AST) -> bool:
+        if node is exclude:
+            return False
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id == name:
+            return True
+        return any(walk(ch) for ch in ast.iter_child_nodes(node))
+
+    return walk(tree)
+
+
+def _dotted_parts(node: ast.AST) -> list[str] | None:
+    parts: list[str] = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return parts
+    return None
+
+
+def check_dead_python_symbols(
+    target_sources: dict[str, str],
+    reference_sources: dict[str, str],
+    *,
+    extra_text: str = "",
+    allowlist: frozenset[tuple[str, str]] = DEAD_SYMBOL_ALLOWLIST,
+) -> list[str]:
+    """Detect unused top-level functions/classes, module variables, and class methods across the repo."""
+    target_trees = {rel: ast.parse(src, rel) for rel, src in target_sources.items()}
+    ref_trees = {
+        rel: (target_trees[rel] if rel in target_trees else ast.parse(src, rel))
+        for rel, src in reference_sources.items()
+    }
+    mod_to_rel = {_rel_to_mod(rel): rel for rel in target_sources}
+
+    reexport_mods: dict[tuple[str, str], str] = {}
+    reexport_syms: dict[tuple[str, str], tuple[str, str]] = {}
+    for rel, tree in target_trees.items():
+        cur_mod = _rel_to_mod(rel)
+        is_pkg = rel.endswith("/__init__.py")
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    local = a.asname or a.name.split(".")[0]
+                    mod = a.name if a.asname else a.name.split(".")[0]
+                    if mod in mod_to_rel:
+                        reexport_mods[(rel, local)] = mod
+            elif isinstance(node, ast.ImportFrom):
+                base = (
+                    _resolve_relative_mod(cur_mod, is_pkg, node.level, node.module)
+                    if node.level > 0
+                    else (node.module or "")
+                )
+                for a in node.names:
+                    if a.name == "*":
+                        continue
+                    local = a.asname or a.name
+                    submod = f"{base}.{a.name}" if base else a.name
+                    if submod in mod_to_rel:
+                        reexport_mods[(rel, local)] = submod
+                    elif base in mod_to_rel:
+                        reexport_syms[(rel, local)] = (mod_to_rel[base], a.name)
+
+    referenced: set[tuple[str, str]] = set()
+    dynamic_attrs: set[str] = set()
+
+    for rel, tree in ref_trees.items():
+        cur_mod = _rel_to_mod(rel)
+        is_pkg = rel.endswith("/__init__.py")
+        mod_aliases: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    local = a.asname or a.name.split(".")[0]
+                    mod = a.name if a.asname else a.name.split(".")[0]
+                    mod_aliases[local] = mod
+                    if a.asname is None and "." in a.name:
+                        mod_aliases[a.name] = a.name
+            elif isinstance(node, ast.ImportFrom):
+                base = (
+                    _resolve_relative_mod(cur_mod, is_pkg, node.level, node.module)
+                    if node.level > 0
+                    else (node.module or "")
+                )
+                for a in node.names:
+                    if a.name == "*":
+                        if base in mod_to_rel:
+                            t_rel = mod_to_rel[base]
+                            for n in target_trees[t_rel].body:
+                                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                                    referenced.add((t_rel, n.name))
+                                elif isinstance(n, ast.Assign):
+                                    for t in n.targets:
+                                        if isinstance(t, ast.Name):
+                                            referenced.add((t_rel, t.id))
+                                elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+                                    referenced.add((t_rel, n.target.id))
+                        continue
+                    submod = f"{base}.{a.name}" if base else a.name
+                    local = a.asname or a.name
+                    if submod in mod_to_rel:
+                        mod_aliases[local] = submod
+                    elif base in mod_to_rel:
+                        t_rel = mod_to_rel[base]
+                        referenced.add((t_rel, a.name))
+                        if (t_rel, a.name) in reexport_mods:
+                            mod_aliases[local] = reexport_mods[(t_rel, a.name)]
+                        elif (t_rel, a.name) in reexport_syms:
+                            referenced.add(reexport_syms[(t_rel, a.name)])
+
+        def resolve_mod_target(expr: ast.AST, aliases: dict[str, str] = mod_aliases) -> str | None:
+            parts = _dotted_parts(expr)
+            if not parts or parts[0] not in aliases:
+                return None
+            head_mod = aliases[parts[0]]
+            if len(parts) == 1:
+                return mod_to_rel.get(head_mod)
+            full_mod = f"{head_mod}.{'.'.join(parts[1:])}"
+            if full_mod in mod_to_rel:
+                return mod_to_rel[full_mod]
+            if len(parts) == 2 and head_mod in mod_to_rel:
+                re_mod = reexport_mods.get((mod_to_rel[head_mod], parts[1]))
+                if re_mod:
+                    return mod_to_rel.get(re_mod)
+            return None
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                t_rel = resolve_mod_target(node.value)
+                if t_rel is not None:
+                    referenced.add((t_rel, node.attr))
+                    if (t_rel, node.attr) in reexport_syms:
+                        referenced.add(reexport_syms[(t_rel, node.attr)])
+                else:
+                    dynamic_attrs.add(node.attr)
+            elif isinstance(node, ast.Call):
+                fn_parts = _dotted_parts(node.func)
+                fn_name = fn_parts[-1] if fn_parts else ""
+                if fn_name in ("getattr", "hasattr", "setattr") and len(node.args) >= 2:
+                    attr_name = _const_str(node.args[1])
+                    if attr_name is not None:
+                        t_rel = resolve_mod_target(node.args[0])
+                        if t_rel is not None:
+                            referenced.add((t_rel, attr_name))
+                        else:
+                            dynamic_attrs.add(attr_name)
+                elif fn_parts and fn_parts[-2:] == ["patch", "object"]:
+                    target_expr = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "target"), None)
+                    attr_expr = node.args[1] if len(node.args) >= 2 else next((kw.value for kw in node.keywords if kw.arg == "attribute"), None)
+                    attr_name = _const_str(attr_expr) if attr_expr is not None else None
+                    if target_expr is not None and attr_name is not None:
+                        t_rel = resolve_mod_target(target_expr)
+                        if t_rel is not None:
+                            referenced.add((t_rel, attr_name))
+                        else:
+                            dynamic_attrs.add(attr_name)
+                elif fn_name == "patch":
+                    target_expr = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "target"), None)
+                    target_str = _const_str(target_expr) if target_expr is not None else None
+                    if target_str and "." in target_str:
+                        mod_p, sym_p = target_str.rsplit(".", 1)
+                        if mod_p in mod_to_rel:
+                            referenced.add((mod_to_rel[mod_p], sym_p))
+                        elif "." in mod_p:
+                            parent_mod, cls_name = mod_p.rsplit(".", 1)
+                            if parent_mod in mod_to_rel:
+                                referenced.add((mod_to_rel[parent_mod], cls_name))
+                                dynamic_attrs.add(sym_p)
+
+    errors: list[str] = []
+    used_allowlist: set[tuple[str, str]] = set()
+    for rel, tree in sorted(target_trees.items()):
+        exported_all: set[str] = set()
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets):
+                if isinstance(node.value, (ast.List, ast.Tuple)):
+                    for elt in node.value.elts:
+                        if (s := _const_str(elt)) is not None:
+                            exported_all.add(s)
+
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                name = node.name
+                if name.startswith("__") and name.endswith("__"):
+                    continue
+                is_ref = (
+                    (rel, name) in referenced
+                    or name in exported_all
+                    or _is_loaded_outside(tree, node, name)
+                    or (extra_text and re.search(rf"\b{re.escape(name)}\b", extra_text) is not None)
+                )
+                if (rel, name) in allowlist:
+                    if is_ref:
+                        errors.append(f"stale DEAD_SYMBOL_ALLOWLIST entry: {(rel, name)}")
+                    used_allowlist.add((rel, name))
+                elif not is_ref:
+                    errors.append(f"{rel}:{node.lineno}: unused top-level symbol '{name}'")
+                if isinstance(node, ast.ClassDef):
+                    is_http_handler = any(
+                        (_dotted_parts(b) or [""])[-1].endswith("HTTPRequestHandler")
+                        for b in node.bases
+                    )
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            mname = item.name
+                            if mname.startswith("__") and mname.endswith("__"):
+                                continue
+                            if is_http_handler and mname in FRAMEWORK_METHOD_NAMES:
+                                continue
+                            m_ref = (
+                                mname in dynamic_attrs
+                                or (rel, mname) in referenced
+                            )
+                            key = (rel, f"{name}.{mname}")
+                            if key in allowlist:
+                                if m_ref:
+                                    errors.append(f"stale DEAD_SYMBOL_ALLOWLIST entry: {key}")
+                                used_allowlist.add(key)
+                            elif not m_ref:
+                                errors.append(f"{rel}:{item.lineno}: unused method '{name}.{mname}'")
+            else:
+                targets: list[str] = []
+                if isinstance(node, ast.Assign):
+                    for t in node.targets:
+                        if isinstance(t, ast.Name):
+                            targets.append(t.id)
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    targets.append(node.target.id)
+                for name in targets:
+                    if name == "_" or (name.startswith("__") and name.endswith("__")):
+                        continue
+                    is_ref = (
+                        (rel, name) in referenced
+                        or name in exported_all
+                        or _is_loaded_outside(tree, node, name)
+                        or (extra_text and re.search(rf"\b{re.escape(name)}\b", extra_text) is not None)
+                    )
+                    if (rel, name) in allowlist:
+                        if is_ref:
+                            errors.append(f"stale DEAD_SYMBOL_ALLOWLIST entry: {(rel, name)}")
+                        used_allowlist.add((rel, name))
+                    elif not is_ref:
+                        errors.append(f"{rel}:{node.lineno}: unused module variable '{name}'")
+
+    for entry in sorted(allowlist - used_allowlist):
+        errors.append(f"stale DEAD_SYMBOL_ALLOWLIST entry (not found): {entry}")
+    return errors
+
+
+def _classify_architecture_layer(mod: str) -> str:
+    if mod in ARCH_FOUNDATION_MODULES:
+        return "foundation"
+    if mod == "ticket_pilot.storage" or mod.startswith("ticket_pilot.storage."):
+        return "storage"
+    if mod in ARCH_CONFIG_RUNTIME_MODULES:
+        return "config_runtime"
+    if mod == "ticket_pilot.integrations" or mod.startswith("ticket_pilot.integrations.") or mod in ARCH_INTEGRATION_EXTRA_MODULES:
+        return "integrations"
+    if mod == "ticket_pilot.agents" or mod.startswith("ticket_pilot.agents.") or mod in ARCH_AGENT_SUPPORT_MODULES:
+        return "agents"
+    if mod == "ticket_pilot.http_api" or mod.startswith("ticket_pilot.http_api."):
+        return "http_api"
+    if mod == "ticket_pilot.server":
+        return "server"
+    if mod == "ticket_pilot.tick":
+        return "tick"
+    if mod == "ticket_pilot.cli" or mod.startswith(("ticket_pilot.cli_", "ticket_pilot.cli.")):
+        return "cli"
+    return "domain"
+
+
+def _scan_module_import_edges(
+    rel: str,
+    src: str,
+    mod_to_rel: dict[str, str],
+) -> tuple[str, set[str], list[tuple[int, str]], list[tuple[int, str, str]]]:
+    cur_mod = _rel_to_mod(rel)
+    is_pkg = rel.endswith("/__init__.py")
+    tree = ast.parse(src, rel)
+    runtime_deps: set[str] = set()
+    all_edges: list[tuple[int, str]] = []
+    seen_edges: set[tuple[int, str]] = set()
+    lazy_imports: list[tuple[int, str, str]] = []
+
+    importlib_aliases: set[str] = set()
+    import_module_aliases: set[str] = set()
+    builtins_aliases: set[str] = set()
+    dunder_import_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "importlib":
+                    importlib_aliases.add(alias.asname or "importlib")
+                elif alias.asname is None and alias.name.startswith("importlib."):
+                    importlib_aliases.add("importlib")
+                elif alias.name == "builtins":
+                    builtins_aliases.add(alias.asname or "builtins")
+                elif alias.asname is None and alias.name.startswith("builtins."):
+                    builtins_aliases.add("builtins")
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            if node.module == "importlib":
+                for alias in node.names:
+                    if alias.name == "import_module":
+                        import_module_aliases.add(alias.asname or "import_module")
+            elif node.module == "builtins":
+                for alias in node.names:
+                    if alias.name == "__import__":
+                        dunder_import_aliases.add(alias.asname or "__import__")
+
+    def is_type_checking_if(node: ast.If) -> bool:
+        t = node.test
+        return (isinstance(t, ast.Name) and t.id == "TYPE_CHECKING") or (
+            isinstance(t, ast.Attribute) and t.attr == "TYPE_CHECKING"
+        )
+
+    def add_edge(tgt: str, lineno: int, *, in_tc: bool) -> None:
+        if tgt in mod_to_rel and tgt != cur_mod:
+            edge = (lineno, tgt)
+            if edge not in seen_edges:
+                seen_edges.add(edge)
+                all_edges.append(edge)
+            if not in_tc:
+                runtime_deps.add(tgt)
+
+    def record_import(tgt: str, lineno: int, *, in_fn: bool, in_tc: bool) -> None:
+        if tgt in mod_to_rel and tgt != cur_mod:
+            add_edge(tgt, lineno, in_tc=in_tc)
+            if in_fn and not in_tc:
+                lazy_imports.append((lineno, tgt, f"{rel}:{lineno}: lazy internal import '{tgt}'"))
+
+    def scan_dynamic_imports(stmt: ast.stmt, *, in_tc: bool) -> None:
+        for sub in _walk_exprs_only(stmt):
+            if not isinstance(sub, ast.Call):
+                continue
+            fn_name = _dotted_name(sub.func)
+            is_import_module = fn_name in import_module_aliases or any(
+                fn_name == f"{il}.import_module" for il in importlib_aliases
+            )
+            is_dunder_import = (
+                fn_name == "__import__"
+                or fn_name in dunder_import_aliases
+                or any(fn_name == f"{b}.__import__" for b in builtins_aliases)
+            )
+            if not (is_import_module or is_dunder_import):
+                continue
+
+            name_node = sub.args[0] if sub.args else next((kw.value for kw in sub.keywords if kw.arg == "name"), None)
+            raw_mod = _const_str(name_node) if name_node is not None else None
+            resolved: str | None = None
+            if raw_mod is not None:
+                if is_import_module and raw_mod.startswith("."):
+                    level = len(raw_mod) - len(raw_mod.lstrip("."))
+                    remainder = raw_mod[level:] or None
+                    pkg_node = sub.args[1] if len(sub.args) >= 2 else next(
+                        (kw.value for kw in sub.keywords if kw.arg == "package"),
+                        None,
+                    )
+                    if pkg_node is not None:
+                        pkg_str = _const_str(pkg_node)
+                        if pkg_str is not None:
+                            resolved = _resolve_relative_mod(pkg_str, True, level, remainder)
+                        elif isinstance(pkg_node, ast.Name) and pkg_node.id == "__package__":
+                            resolved = _resolve_relative_mod(cur_mod, is_pkg, level, remainder)
+                else:
+                    resolved = raw_mod
+
+            matched_targets: list[str] = []
+            if resolved is not None and resolved in mod_to_rel:
+                matched_targets.append(resolved)
+                if is_dunder_import:
+                    fromlist_node = sub.args[3] if len(sub.args) >= 4 else next(
+                        (kw.value for kw in sub.keywords if kw.arg == "fromlist"),
+                        None,
+                    )
+                    if isinstance(fromlist_node, (ast.Tuple, ast.List)):
+                        for elt in fromlist_node.elts:
+                            if (item := _const_str(elt)) is not None:
+                                sub_tgt = f"{resolved}.{item}"
+                                if sub_tgt in mod_to_rel and sub_tgt not in matched_targets:
+                                    matched_targets.append(sub_tgt)
+
+            if matched_targets:
+                for tgt in matched_targets:
+                    add_edge(tgt, sub.lineno, in_tc=in_tc)
+                    if not in_tc:
+                        lazy_imports.append((
+                            sub.lineno,
+                            tgt,
+                            f"{rel}:{sub.lineno}: dynamic internal import '{tgt}' via {fn_name}()",
+                        ))
+            elif not in_tc and not (resolved is not None and resolved.split(".")[0] in STDLIB_NAMES):
+                lazy_imports.append((
+                    sub.lineno,
+                    "<dynamic>",
+                    f"{rel}:{sub.lineno}: disallowed dynamic import via {fn_name}()",
+                ))
+
+    def walk(stmts: list[ast.stmt], *, in_fn: bool = False, in_tc: bool = False) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.If) and is_type_checking_if(stmt):
+                walk(stmt.body, in_fn=in_fn, in_tc=True)
+                walk(stmt.orelse, in_fn=in_fn, in_tc=in_tc)
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                scan_dynamic_imports(stmt, in_tc=in_tc)
+                walk(stmt.body, in_fn=True, in_tc=in_tc)
+                continue
+
+            scan_dynamic_imports(stmt, in_tc=in_tc)
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    record_import(alias.name, stmt.lineno, in_fn=in_fn, in_tc=in_tc)
+            elif isinstance(stmt, ast.ImportFrom):
+                base = (
+                    _resolve_relative_mod(cur_mod, is_pkg, stmt.level, stmt.module)
+                    if stmt.level > 0
+                    else (stmt.module or "")
+                )
+                sub_targets = [f"{base}.{alias.name}" if base else alias.name for alias in stmt.names]
+                only_submodules = bool(stmt.names) and all(
+                    alias.name != "*" and sub in mod_to_rel for alias, sub in zip(stmt.names, sub_targets)
+                )
+                is_ancestor_pkg = bool(base) and (cur_mod == base or cur_mod.startswith(f"{base}."))
+                if base in mod_to_rel and not (is_ancestor_pkg and only_submodules):
+                    record_import(base, stmt.lineno, in_fn=in_fn, in_tc=in_tc)
+                for sub in sub_targets:
+                    if sub in mod_to_rel:
+                        record_import(sub, stmt.lineno, in_fn=in_fn, in_tc=in_tc)
+
+            for attr in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, attr, None)
+                if isinstance(sub, list):
+                    walk(sub, in_fn=in_fn, in_tc=in_tc)
+            for handler in getattr(stmt, "handlers", ()) or ():
+                walk(handler.body, in_fn=in_fn, in_tc=in_tc)
+            for case in getattr(stmt, "cases", ()) or ():
+                walk(case.body, in_fn=in_fn, in_tc=in_tc)
+
+    walk(tree.body)
+    return cur_mod, runtime_deps, all_edges, lazy_imports
+
+
+def check_import_graph_acyclic_and_no_lazy_imports(
+    sources: dict[str, str],
+    *,
+    lazy_allowlist: frozenset[tuple[str, str]] = LAZY_IMPORT_ALLOWLIST,
+) -> list[str]:
+    """Check that internal imports form a DAG (0 SCCs of size > 1) with no function-body or dynamic imports."""
+    mod_to_rel = {_rel_to_mod(rel): rel for rel in sources}
+    edges: dict[str, set[str]] = {mod: set() for mod in mod_to_rel}
+    lazy_errors: list[str] = []
+    used_allowlist: set[tuple[str, str]] = set()
+
+    for rel, src in sorted(sources.items()):
+        cur_mod, deps, _, lazy = _scan_module_import_edges(rel, src, mod_to_rel)
+        edges[cur_mod] = deps
+        for _, tgt, msg in lazy:
+            key = (rel, tgt)
+            if key in lazy_allowlist:
+                used_allowlist.add(key)
+            else:
+                lazy_errors.append(msg)
+
+    idx_counter = [0]
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    indices: dict[str, int] = {}
+    low: dict[str, int] = {}
+    sccs: list[list[str]] = []
+
+    def strongconnect(v: str) -> None:
+        indices[v] = low[v] = idx_counter[0]
+        idx_counter[0] += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in sorted(edges[v]):
+            if w not in indices:
+                strongconnect(w)
+                low[v] = min(low[v], low[w])
+            elif w in on_stack:
+                low[v] = min(low[v], indices[w])
+        if low[v] == indices[v]:
+            comp: list[str] = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            if len(comp) > 1:
+                sccs.append(sorted(comp))
+
+    for mod in sorted(mod_to_rel):
+        if mod not in indices:
+            strongconnect(mod)
+
+    errors = [f"import cycle SCC ({len(comp)} modules): {comp}" for comp in sccs]
+    errors.extend(sorted(lazy_errors))
+    for entry in sorted(lazy_allowlist - used_allowlist):
+        errors.append(f"stale LAZY_IMPORT_ALLOWLIST entry: {entry}")
+    return errors
+
+
+def check_architecture_layer_boundaries(
+    sources: dict[str, str],
+    *,
+    allowed_deps: dict[str, frozenset[str]] = ARCH_LAYER_ALLOWED_DEPS,
+    verify_configured_modules: bool = False,
+) -> list[str]:
+    """Enforce unidirectional architecture layer boundaries across internal imports."""
+    errors: list[str] = []
+
+    # Verify the layer policy graph itself is acyclic (excluding self-edges).
+    policy_idx = [0]
+    policy_stack: list[str] = []
+    policy_on_stack: set[str] = set()
+    policy_indices: dict[str, int] = {}
+    policy_low: dict[str, int] = {}
+
+    def policy_scc(layer: str) -> None:
+        policy_indices[layer] = policy_low[layer] = policy_idx[0]
+        policy_idx[0] += 1
+        policy_stack.append(layer)
+        policy_on_stack.add(layer)
+        for nxt in sorted(allowed_deps.get(layer, frozenset()) - {layer}):
+            if nxt not in allowed_deps:
+                errors.append(f"architecture layer policy references unknown layer '{nxt}' from '{layer}'")
+                continue
+            if nxt not in policy_indices:
+                policy_scc(nxt)
+                policy_low[layer] = min(policy_low[layer], policy_low[nxt])
+            elif nxt in policy_on_stack:
+                policy_low[layer] = min(policy_low[layer], policy_indices[nxt])
+        if policy_low[layer] == policy_indices[layer]:
+            comp: list[str] = []
+            while True:
+                w = policy_stack.pop()
+                policy_on_stack.remove(w)
+                comp.append(w)
+                if w == layer:
+                    break
+            if len(comp) > 1:
+                errors.append(f"architecture layer policy cycle: {sorted(comp)}")
+
+    for layer in sorted(allowed_deps):
+        if layer not in policy_indices:
+            policy_scc(layer)
+
+    mod_to_rel = {_rel_to_mod(rel): rel for rel in sources}
+    if verify_configured_modules:
+        configured = (
+            ARCH_FOUNDATION_MODULES
+            | ARCH_CONFIG_RUNTIME_MODULES
+            | ARCH_INTEGRATION_EXTRA_MODULES
+            | ARCH_AGENT_SUPPORT_MODULES
+        )
+        for mod in sorted(configured):
+            if mod not in mod_to_rel:
+                errors.append(f"stale architecture layer module entry: '{mod}'")
+
+    for rel, src in sorted(sources.items()):
+        cur_mod, _, all_edges, _ = _scan_module_import_edges(rel, src, mod_to_rel)
+        src_layer = _classify_architecture_layer(cur_mod)
+        allowed_targets = allowed_deps.get(src_layer, frozenset())
+        for lineno, tgt_mod in all_edges:
+            tgt_layer = _classify_architecture_layer(tgt_mod)
+            if tgt_layer not in allowed_targets:
+                errors.append(
+                    f"{rel}:{lineno}: forbidden layer import {src_layer} -> {tgt_layer} ('{cur_mod}' -> '{tgt_mod}')"
+                )
+    return errors
+
+
+def check_no_legacy_orca(rel_path: str, source: str) -> list[str]:
+    if rel_path in LEGACY_ORCA_ALLOWLIST:
+        return []
+    errors: list[str] = []
+    for idx, line in enumerate(source.splitlines(), 1):
+        if m := _LEGACY_ORCA_RE.search(line):
+            errors.append(f"{rel_path}:{idx}: legacy Orca reference '{m.group(0)}' outside allowlist")
+    return errors
+
+
 class RepoInvariantsTest(unittest.TestCase):
     def test_python_stdlib_only(self):
         script_locals = {"ticket_pilot"} | {p.stem for p in SCRIPTS_DIR.glob("*.py")}
@@ -1249,7 +1938,7 @@ class RepoInvariantsTest(unittest.TestCase):
         bad = "import requests\nfrom yaml import safe_load\n"
         errs = check_stdlib_imports("ticket_pilot/example.py", bad, {"ticket_pilot"})
         self.assertEqual(len(errs), 2)
-        good = "import compression.zstd\nfrom . import core\nfrom ticket_pilot import cli\n"
+        good = "import compression.zstd\nfrom . import runtime\nfrom ticket_pilot import cli\n"
         self.assertEqual(check_stdlib_imports("ticket_pilot/example.py", good, {"ticket_pilot"}), [])
 
     def test_no_forbidden_tracked_paths(self):
@@ -1292,18 +1981,18 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertEqual(errors, [])
 
     def test_asana_negative_self_test(self):
-        bad_write = "from ticket_pilot import core\ncore.asana('POST', '/tasks/1/stories', body={'text': 'hi'})\n"
+        bad_write = "from ticket_pilot.integrations import asana\nasana.asana('POST', '/tasks/1/stories', body={'text': 'hi'})\n"
         self.assertEqual(len(check_asana_writes("ticket_pilot/other.py", bad_write)), 1)
-        bad_write_2 = "from .core import asana\nasana('PUT', '/tasks/1')\n"
+        bad_write_2 = "from .integrations.asana import asana\nasana('PUT', '/tasks/1')\n"
         self.assertEqual(len(check_asana_writes("ticket_pilot/other.py", bad_write_2)), 1)
         bad_write_3 = "import urllib.request\nurllib.request.Request(f'https://app.asana.com/api/1.0/tasks/{gid}', method='POST')\n"
         self.assertEqual(len(check_asana_writes("ticket_pilot/other.py", bad_write_3)), 1)
-        good_read = "from .core import asana\nasana('GET', '/users/me')\n"
+        good_read = "from .integrations.asana import asana\nasana('GET', '/users/me')\n"
         self.assertEqual(check_asana_writes("ticket_pilot/other.py", good_read), [])
 
         bad_leak = (
             "import logging\n"
-            "from .core import asana_token\n"
+            "from .integrations.asana import asana_token\n"
             "def f(cond):\n"
             "    print(asana_token())\n"
             "    tok = asana_token()\n"
@@ -1435,6 +2124,10 @@ class RepoInvariantsTest(unittest.TestCase):
         cli_src = (TICKET_PILOT_DIR / "cli.py").read_text(encoding="utf-8")
         nav_ts = (ROOT / "web" / "src" / "app" / "navigation.ts").read_text(encoding="utf-8")
         extra_cli = {
+            "cli_config": (TICKET_PILOT_DIR / "cli_config.py").read_text(encoding="utf-8"),
+            "cli_gardener": (TICKET_PILOT_DIR / "cli_gardener.py").read_text(encoding="utf-8"),
+            "cli_ops": (TICKET_PILOT_DIR / "cli_ops.py").read_text(encoding="utf-8"),
+            "cli_pipeline": (TICKET_PILOT_DIR / "cli_pipeline.py").read_text(encoding="utf-8"),
             "notion_write": (TICKET_PILOT_DIR / "notion_write.py").read_text(encoding="utf-8"),
             "ticket_write": (TICKET_PILOT_DIR / "ticket_write.py").read_text(encoding="utf-8"),
         }
@@ -1456,6 +2149,10 @@ class RepoInvariantsTest(unittest.TestCase):
         cli_src = (TICKET_PILOT_DIR / "cli.py").read_text(encoding="utf-8")
         nav_ts = (ROOT / "web" / "src" / "app" / "navigation.ts").read_text(encoding="utf-8")
         extra_cli = {
+            "cli_config": (TICKET_PILOT_DIR / "cli_config.py").read_text(encoding="utf-8"),
+            "cli_gardener": (TICKET_PILOT_DIR / "cli_gardener.py").read_text(encoding="utf-8"),
+            "cli_ops": (TICKET_PILOT_DIR / "cli_ops.py").read_text(encoding="utf-8"),
+            "cli_pipeline": (TICKET_PILOT_DIR / "cli_pipeline.py").read_text(encoding="utf-8"),
             "notion_write": (TICKET_PILOT_DIR / "notion_write.py").read_text(encoding="utf-8"),
             "ticket_write": (TICKET_PILOT_DIR / "ticket_write.py").read_text(encoding="utf-8"),
         }
@@ -1515,6 +2212,268 @@ class RepoInvariantsTest(unittest.TestCase):
             },
         }
         self.assertTrue(check_pyright_config(overlap, py_files, PYRIGHT_LEGACY_NON_STRICT))
+
+    def test_no_dead_python_symbols(self):
+        targets = {_rel(p): p.read_text(encoding="utf-8") for p in _iter_py_files(TICKET_PILOT_DIR, SCRIPTS_DIR)}
+        refs = {**targets, **{_rel(p): p.read_text(encoding="utf-8") for p in _iter_py_files(TESTS_DIR)}}
+        extra = (ROOT / "bin" / "tp").read_text(encoding="utf-8")
+        self.assertEqual(check_dead_python_symbols(targets, refs, extra_text=extra), [])
+
+    def test_dead_python_symbols_negative_self_tests(self):
+        bad_targets = {
+            "pkg/a.py": (
+                "from http.server import BaseHTTPRequestHandler\n"
+                "DEAD_CONST = 1\n"
+                "USED_CONST = 2\n"
+                "ALL_EXPORTED = 3\n"
+                "__all__ = ['ALL_EXPORTED']\n"
+                "def dead_fn():\n"
+                "    return 1\n"
+                "def dead_recursive(n):\n"
+                "    return dead_recursive(n - 1) if n > 0 else 0\n"
+                "class DeadClass:\n"
+                "    pass\n"
+                "class LiveClass:\n"
+                "    def live_method(self):\n"
+                "        return USED_CONST\n"
+                "    def dead_method(self):\n"
+                "        return 0\n"
+                "class Handler(BaseHTTPRequestHandler):\n"
+                "    def do_GET(self):\n"
+                "        return LiveClass().live_method()\n"
+                "def exported_fn():\n"
+                "    return 42\n"
+                "def patched_fn():\n"
+                "    return 99\n"
+            ),
+            "pkg/b.py": (
+                "from . import a\n"
+                "from .a import exported_fn\n"
+                "def run():\n"
+                "    return (a.Handler, exported_fn())\n"
+            ),
+        }
+        refs = {
+            **bad_targets,
+            "tests/test_pkg.py": (
+                "from unittest import mock\n"
+                "from pkg import a, b\n"
+                "def test_it():\n"
+                "    with mock.patch.object(a, 'patched_fn'):\n"
+                "        return b.run()\n"
+            ),
+        }
+        errs = check_dead_python_symbols(bad_targets, refs, allowlist=frozenset())
+        joined = "\n".join(errs)
+        self.assertEqual(len(errs), 5, joined)
+        self.assertIn("DEAD_CONST", joined)
+        self.assertIn("dead_fn", joined)
+        self.assertIn("dead_recursive", joined)
+        self.assertIn("DeadClass", joined)
+        self.assertIn("LiveClass.dead_method", joined)
+
+        stale_errs = check_dead_python_symbols(
+            bad_targets,
+            refs,
+            allowlist=frozenset({("pkg/a.py", "exported_fn"), ("pkg/missing.py", "ghost")}),
+        )
+        self.assertTrue(any("stale DEAD_SYMBOL_ALLOWLIST" in e and "exported_fn" in e for e in stale_errs))
+        self.assertTrue(any("stale DEAD_SYMBOL_ALLOWLIST" in e and "ghost" in e for e in stale_errs))
+
+    def test_no_legacy_orca_in_runtime(self):
+        errors: list[str] = []
+        for p in _iter_py_files(TICKET_PILOT_DIR):
+            errors.extend(check_no_legacy_orca(_rel(p), p.read_text(encoding="utf-8")))
+        self.assertEqual(errors, [])
+
+    def test_no_legacy_orca_negative_self_tests(self):
+        bad = "\n".join([
+            "from .core import orca_json",
+            "mirror_orca(r, 'todo', 'x')",
+            "env['ORCA_ROOT_PATH'] = p",
+            "env['ORCA_WORKTREE_PATH'] = w",
+            "id = r['orca_repo_id']",
+            "ws = '~/orca/workspaces'",
+            "run(['orca', 'worktree', 'list'])",
+        ])
+        self.assertEqual(len(check_no_legacy_orca("ticket_pilot/other.py", bad)), 7)
+        self.assertEqual(check_no_legacy_orca("ticket_pilot/storage/schema.py", bad), [])
+        self.assertEqual(check_no_legacy_orca("ticket_pilot/storage/migrations.py", bad), [])
+
+    def test_import_graph_is_dag_and_no_lazy_imports(self):
+        sources = {_rel(p): p.read_text(encoding="utf-8") for p in _iter_py_files(TICKET_PILOT_DIR)}
+        self.assertEqual(check_import_graph_acyclic_and_no_lazy_imports(sources), [])
+
+    def test_import_graph_negative_self_tests(self):
+        cyclic = {
+            "pkg/__init__.py": "",
+            "pkg/a.py": "from . import b\n",
+            "pkg/b.py": "def fn():\n    from . import a\n    return a\n",
+        }
+        errs = check_import_graph_acyclic_and_no_lazy_imports(cyclic)
+        self.assertTrue(any("import cycle SCC (2 modules): ['pkg.a', 'pkg.b']" in e for e in errs), errs)
+        self.assertTrue(any("pkg/b.py:2: lazy internal import 'pkg.a'" in e for e in errs), errs)
+
+        three_cycle = {
+            "pkg/__init__.py": "",
+            "pkg/a.py": "from . import b\n",
+            "pkg/b.py": "from . import c\n",
+            "pkg/c.py": "from . import a\n",
+        }
+        three_errs = check_import_graph_acyclic_and_no_lazy_imports(three_cycle)
+        self.assertEqual(
+            three_errs,
+            ["import cycle SCC (3 modules): ['pkg.a', 'pkg.b', 'pkg.c']"],
+        )
+
+        lazy_variants = {
+            "pkg/__init__.py": "",
+            "pkg/leaf.py": "VALUE = 1\n",
+            "pkg/a.py": (
+                "async def af():\n"
+                "    from .leaf import VALUE\n"
+                "    return VALUE\n"
+            ),
+            "pkg/b.py": (
+                "class C:\n"
+                "    def m(self, x):\n"
+                "        match x:\n"
+                "            case 1:\n"
+                "                import pkg.leaf\n"
+                "                return pkg.leaf.VALUE\n"
+            ),
+        }
+        lazy_errs = check_import_graph_acyclic_and_no_lazy_imports(lazy_variants)
+        self.assertEqual(len(lazy_errs), 2, lazy_errs)
+        self.assertTrue(any("pkg/a.py:2: lazy internal import 'pkg.leaf'" in e for e in lazy_errs), lazy_errs)
+        self.assertTrue(any("pkg/b.py:5: lazy internal import 'pkg.leaf'" in e for e in lazy_errs), lazy_errs)
+
+        dynamic_variants = {
+            "pkg/__init__.py": "",
+            "pkg/leaf.py": "VALUE = 1\n",
+            "pkg/a.py": (
+                "import importlib.util\n"
+                "from importlib import import_module as im\n"
+                "import json\n"
+                "m1 = importlib.import_module('pkg.leaf')\n"
+                "m2 = im('.leaf', 'pkg')\n"
+                "m3 = __import__('pkg.leaf')\n"
+                "m4 = (lambda: importlib.import_module('pkg.leaf'))()\n"
+                "m5 = importlib.import_module('pkg.leaf') if True else None\n"
+                "def dyn(name):\n"
+                "    return importlib.import_module(name)\n"
+                "ok_std = importlib.import_module('json')\n"
+            ),
+        }
+        dyn_errs = check_import_graph_acyclic_and_no_lazy_imports(dynamic_variants)
+        self.assertEqual(len(dyn_errs), 6, dyn_errs)
+        self.assertTrue(any("pkg/a.py:4: dynamic internal import 'pkg.leaf' via importlib.import_module()" in e for e in dyn_errs), dyn_errs)
+        self.assertTrue(any("pkg/a.py:5: dynamic internal import 'pkg.leaf' via im()" in e for e in dyn_errs), dyn_errs)
+        self.assertTrue(any("pkg/a.py:6: dynamic internal import 'pkg.leaf' via __import__()" in e for e in dyn_errs), dyn_errs)
+        self.assertTrue(any("pkg/a.py:7: dynamic internal import 'pkg.leaf' via importlib.import_module()" in e for e in dyn_errs), dyn_errs)
+        self.assertTrue(any("pkg/a.py:8: dynamic internal import 'pkg.leaf' via importlib.import_module()" in e for e in dyn_errs), dyn_errs)
+        self.assertTrue(any("pkg/a.py:10: disallowed dynamic import via importlib.import_module()" in e for e in dyn_errs), dyn_errs)
+
+        # Allowlist permits an explicit lazy/dynamic edge and rejects stale entries.
+        allowlisted = check_import_graph_acyclic_and_no_lazy_imports(
+            {
+                "pkg/__init__.py": "from . import a\n",
+                "pkg/leaf.py": "VALUE = 1\n",
+                "pkg/a.py": "def fn():\n    from . import leaf\n    return leaf.VALUE\n",
+            },
+            lazy_allowlist=frozenset({("pkg/a.py", "pkg.leaf")}),
+        )
+        self.assertEqual(allowlisted, [])
+
+        stale_allow = check_import_graph_acyclic_and_no_lazy_imports(
+            {"pkg/__init__.py": "", "pkg/leaf.py": "VALUE = 1\n"},
+            lazy_allowlist=frozenset({("pkg/missing.py", "pkg.leaf")}),
+        )
+        self.assertTrue(any("stale LAZY_IMPORT_ALLOWLIST entry" in e for e in stale_allow), stale_allow)
+
+        ok_type_checking = {
+            "pkg/__init__.py": "",
+            "pkg/a.py": "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from . import b\n",
+            "pkg/b.py": "from . import a\n",
+        }
+        self.assertEqual(check_import_graph_acyclic_and_no_lazy_imports(ok_type_checking), [])
+
+    def test_architecture_layer_boundaries(self):
+        sources = {_rel(p): p.read_text(encoding="utf-8") for p in _iter_py_files(TICKET_PILOT_DIR)}
+        self.assertEqual(check_architecture_layer_boundaries(sources, verify_configured_modules=True), [])
+
+    def test_architecture_layer_boundaries_negative_self_tests(self):
+        base_sources = {
+            "ticket_pilot/__init__.py": "",
+            "ticket_pilot/domain.py": "",
+            "ticket_pilot/effects.py": "",
+            "ticket_pilot/runtime.py": "",
+            "ticket_pilot/secrets.py": "",
+            "ticket_pilot/storage/__init__.py": "",
+            "ticket_pilot/storage/db.py": "from .. import domain, runtime\n",
+            "ticket_pilot/config_runtime.py": "from . import runtime\nfrom .storage import db\n",
+            "ticket_pilot/integrations/__init__.py": "",
+            "ticket_pilot/integrations/github.py": "from .. import runtime, secrets\n",
+            "ticket_pilot/notion.py": "from . import runtime, secrets\n",
+            "ticket_pilot/agents/__init__.py": "",
+            "ticket_pilot/agents/base.py": "from .. import domain\n",
+            "ticket_pilot/antigravity.py": "from . import secrets\n",
+            "ticket_pilot/chat_usage.py": "",
+            "ticket_pilot/pipeline.py": "from . import domain\nfrom .storage import db\nfrom .integrations import github\nfrom .agents import base\n",
+            "ticket_pilot/http_api/__init__.py": "",
+            "ticket_pilot/http_api/tickets.py": "from .. import pipeline\nfrom ..storage import db\n",
+            "ticket_pilot/server.py": "from .http_api import tickets\nfrom . import pipeline\n",
+            "ticket_pilot/tick.py": "from . import pipeline, server\n",
+            "ticket_pilot/cli.py": "from . import pipeline, server, tick\n",
+        }
+        self.assertEqual(check_architecture_layer_boundaries(base_sources, verify_configured_modules=True), [])
+
+        forbidden_cases = [
+            ("ticket_pilot/domain.py", "from .storage import db\n", "foundation -> storage"),
+            ("ticket_pilot/storage/db.py", "from .. import pipeline\n", "storage -> domain"),
+            ("ticket_pilot/storage/db.py", "from ..integrations import github\n", "storage -> integrations"),
+            ("ticket_pilot/storage/db.py", "from ..http_api import tickets\n", "storage -> http_api"),
+            (
+                "ticket_pilot/storage/db.py",
+                "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from .. import cli\n",
+                "storage -> cli",
+            ),
+            ("ticket_pilot/storage/db.py", "import importlib\nm = importlib.import_module('ticket_pilot.pipeline')\n", "storage -> domain"),
+            ("ticket_pilot/storage/db.py", "m = __import__('ticket_pilot', fromlist=['cli'])\n", "storage -> cli"),
+            ("ticket_pilot/storage/db.py", "f = lambda: __import__('ticket_pilot.pipeline')\n", "storage -> domain"),
+            ("ticket_pilot/integrations/github.py", "from .. import pipeline\n", "integrations -> domain"),
+            ("ticket_pilot/integrations/github.py", "from ..http_api import tickets\n", "integrations -> http_api"),
+            ("ticket_pilot/integrations/github.py", "from .. import cli\n", "integrations -> cli"),
+            ("ticket_pilot/notion.py", "from . import cli\n", "integrations -> cli"),
+            ("ticket_pilot/agents/base.py", "from ..storage import db\n", "agents -> storage"),
+            ("ticket_pilot/pipeline.py", "from .http_api import tickets\n", "domain -> http_api"),
+            ("ticket_pilot/pipeline.py", "from . import server\n", "domain -> server"),
+            ("ticket_pilot/pipeline.py", "from . import cli\n", "domain -> cli"),
+            ("ticket_pilot/http_api/tickets.py", "from .. import server\n", "http_api -> server"),
+            ("ticket_pilot/http_api/tickets.py", "from .. import cli\n", "http_api -> cli"),
+            ("ticket_pilot/server.py", "from . import cli\n", "server -> cli"),
+            ("ticket_pilot/tick.py", "from .http_api import tickets\n", "tick -> http_api"),
+            ("ticket_pilot/tick.py", "from . import cli\n", "tick -> cli"),
+            ("ticket_pilot/cli.py", "from .http_api import tickets\n", "cli -> http_api"),
+        ]
+        for rel, bad_src, expected in forbidden_cases:
+            mutated = {**base_sources, rel: bad_src}
+            errs = check_architecture_layer_boundaries(mutated)
+            self.assertTrue(
+                any(expected in e for e in errs),
+                f"expected {expected!r} violation for {rel}, got {errs}",
+            )
+
+        cyclic_policy = {
+            **ARCH_LAYER_ALLOWED_DEPS,
+            "storage": frozenset({"foundation", "storage", "domain"}),
+        }
+        policy_errs = check_architecture_layer_boundaries(base_sources, allowed_deps=cyclic_policy)
+        self.assertTrue(any("architecture layer policy cycle" in e for e in policy_errs), policy_errs)
+
+        missing_configured = {k: v for k, v in base_sources.items() if k != "ticket_pilot/chat_usage.py"}
+        stale_errs = check_architecture_layer_boundaries(missing_configured, verify_configured_modules=True)
+        self.assertTrue(any("stale architecture layer module entry: 'ticket_pilot.chat_usage'" in e for e in stale_errs), stale_errs)
 
 
 if __name__ == "__main__":

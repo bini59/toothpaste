@@ -7,9 +7,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import core
+from ticket_pilot import runtime
 
-SPEC = importlib.util.spec_from_file_location("run_unit_tests", core.ROOT / "scripts" / "run_unit_tests.py")
+SPEC = importlib.util.spec_from_file_location("run_unit_tests", runtime.ROOT / "scripts" / "run_unit_tests.py")
 assert SPEC is not None and SPEC.loader is not None
 RUNNER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RUNNER)

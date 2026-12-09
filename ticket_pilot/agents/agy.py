@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ..antigravity import CONVERSATION
 from ..chat_usage import _json, _total
-from . import timestamp
+from .base import timestamp
 
 SUBAGENT_MARKER = "Created the following subagent:"
 TRANSCRIPT_TAIL = Path(".system_generated") / "logs" / "transcript.jsonl"

@@ -14,7 +14,9 @@ from pathlib import Path
 from unittest import mock
 from urllib.request import urlopen
 
-from ticket_pilot import cleanup, core, devserver, worktree_dev as dev
+from ticket_pilot import cleanup, devserver, worktree_dev as dev
+from ticket_pilot.storage import records
+from ticket_pilot.storage import schema
 
 
 _NEXT_PORT = 21100
@@ -82,7 +84,7 @@ class WorktreeDevTest(unittest.TestCase):
         self.con = sqlite3.connect(":memory:")
         self.addCleanup(self.con.close)
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
+        self.con.executescript(schema.SCHEMA)
         self.con.execute("INSERT INTO runs(repo, worktree_path) VALUES('site', ?)", (str(self.wt),))
         self.con.commit()
         self.port = free_port()
@@ -90,7 +92,7 @@ class WorktreeDevTest(unittest.TestCase):
         patch = mock.patch.object(devserver, "LOGS", self.root / "logs")
         patch.start()
         self.addCleanup(patch.stop)
-        patch = mock.patch("ticket_pilot.pipeline.repo_extra", side_effect=self.repo_settings)
+        patch = mock.patch("ticket_pilot.runner.repo_extra", side_effect=self.repo_settings)
         self.detect = patch.start()
         self.addCleanup(patch.stop)
         self.addCleanup(self.stop)
@@ -126,7 +128,7 @@ class WorktreeDevTest(unittest.TestCase):
             foreign.bind(("127.0.0.1", self.port))
             foreign.listen(10)
             stale = {"pid": proc.pid, "port": self.port, "log": str(self.root / "old.log")}
-            core.meta_set(self.con, dev.KEY, {str(self.wt): stale})
+            records.meta_set(self.con, dev.KEY, {str(self.wt): stale})
             self.assertEqual(dev.status(self.con, self.wt)["status"], "stopped")
             Path(stale["log"]).touch()  # a retained log alone is no proof of ownership either
             result = dev.start(self.con, self.wt)
@@ -150,7 +152,7 @@ class WorktreeDevTest(unittest.TestCase):
     def test_explicit_port_for_script_without_a_default(self):
         (self.wt / "package.json").write_text(json.dumps({"scripts": {"dev": "node index.js"}}))
         (self.wt / "package-lock.json").touch()
-        with mock.patch("ticket_pilot.pipeline.repo_extra", return_value={}):
+        with mock.patch("ticket_pilot.runner.repo_extra", return_value={}):
             self.assertEqual(devserver.detect("site", self.wt, port_hint=self.port)["port"], self.port)
 
     def test_configured_vite_can_take_the_selected_port(self):
@@ -270,7 +272,7 @@ if (args.includes('build')) {
         with subprocess.Popen(["/bin/sh", "-c", "read -r line", str(log)], stdin=subprocess.PIPE,
                               start_new_session=True) as proc:
             rec = {"pid": proc.pid, "port": self.port, "log": str(log)}
-            core.meta_set(self.con, dev.KEY, {str(self.wt): rec})
+            records.meta_set(self.con, dev.KEY, {str(self.wt): rec})
             with mock.patch.object(os, "killpg", side_effect=PermissionError), self.assertRaises(PermissionError):
                 self.stop()
             self.assertEqual(dev.record(self.con, self.wt), rec)
@@ -378,7 +380,7 @@ if (args.includes('build')) {
             runs = [{"ticket_gid": "t1", "key": "T-1", "repo": "site", "repo_path": str(self.root),
                      "branch": "tp/t-1", "github": "org/site"}]
             stats = {"checked": 0, "removed": 0}
-            cleanup._clean_skipped(self.con, str(self.wt), runs, {}, {}, True, stats, lambda s: None)
+            cleanup._clean_skipped(self.con, str(self.wt), runs, {}, True, stats, lambda s: None)
             self.assertEqual(stats["removed"], 1)
         self.assertTrue(devserver.port_open(managed["port"]))
         # A second listener in this worktree must still keep it, even if it uses the same executable.
@@ -387,7 +389,7 @@ if (args.includes('build')) {
                                "s.listen(); print(s.getsockname()[1]); sys.stdin.read()"], cwd=self.wt,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as foreign:
             self.assertTrue(foreign.stdout.readline().strip().isdigit())
-            self.assertIn(str(foreign.pid), cleanup._busy(self.con, str(self.wt), {}, {}))
+            self.assertIn(str(foreign.pid), cleanup._busy(self.con, str(self.wt), {}))
             foreign.stdin.close()
         with mock.patch.object(cleanup.R, "remove") as remove:
             remove.side_effect = lambda *a, **kw: self.assertFalse(devserver.port_open(managed["port"]))

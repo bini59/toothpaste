@@ -31,10 +31,17 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from . import milestone as M
+from . import milestone_state as M
 from . import runner as R
-from .core import DATA, db, event, meta_get, meta_set, now, run
 from .dev_package import bind_port, declared_port
+from .dev_ports import reserved_ports
+from .domain import slug
+from .proc import run
+from .worktrees import prepare_worktree
+
+from .runtime import DATA
+from .storage.db import db
+from .storage.records import event, meta_get, meta_set, now
 
 KEY = "dev_servers"
 LOGS = DATA / "dev"
@@ -70,7 +77,6 @@ def _target(con, gid: str):
 
 def worktree(con, gid: str) -> tuple[Path, str, str, list[str]]:
     """(path, repo, main checkout, notes): the milestone branch checked out where open_pr puts it, up to date."""
-    from .pipeline import prepare_worktree, slug
     t, repo, repo_path, b = _target(con, gid)
     path = R.root() / repo / slug(t["key"])
     notes = []
@@ -119,8 +125,7 @@ def _env_files(top: Path) -> list[Path]:
 def env_check(repo: str, repo_path: str, wt: Path) -> dict:
     """Copy the main checkout's .env files the worktree lacks (unless auto_setup is off), then compare every
     .env.example (sample/template) with the real .env files of its folder: keys missing or empty there."""
-    from .pipeline import repo_extra
-    copied = R.copy_env(repo_path, str(wt)) if repo_extra(repo).get("auto_setup", True) is not False else []
+    copied = R.copy_env(repo_path, str(wt)) if R.repo_extra(repo).get("auto_setup", True) is not False else []
     files = _env_files(wt)
     real = [f for f in files if not EXAMPLE.match(f.name)]
     missing = {}
@@ -178,8 +183,7 @@ def _vite_port(wt: Path) -> int | None:
 
 def detect(repo: str, wt: Path, *, port_hint: int | None = None, ticket: bool = False) -> dict:
     """{cmd (with {port}), port, how}: what start() runs and on which port by default."""
-    from .pipeline import repo_extra
-    conf = repo_extra(repo).get("dev") or {}
+    conf = R.repo_extra(repo).get("dev") or {}
     try:
         scripts = json.loads((wt / "package.json").read_text()).get("scripts") or {}
     except (OSError, ValueError):
@@ -306,7 +310,6 @@ def _used_ports(con, gid: str) -> set[int]:
 
 
 def _port_users(con, port: int) -> tuple[list[dict], set[int]]:
-    from .worktree_dev import reserved_ports
     tickets = reserved_ports(con)
     busy = listeners(port)
     if not busy and port in tickets:

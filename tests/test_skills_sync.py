@@ -13,7 +13,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import cli, core, skills
+from ticket_pilot import cli, skills, skills_sync
+from ticket_pilot import config_runtime
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
 from test_config import mem_db, use_db
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -43,7 +48,7 @@ class SkillsSyncTest(unittest.TestCase):
     def _stop_patches(self):
         for p in self.patches:
             p.stop()
-        core.config_cache_clear()
+        config_io.config_cache_clear()
         self.con.close()
 
     def test_bundled_pstack_assets_and_metadata(self):
@@ -215,13 +220,13 @@ class SkillsSyncTest(unittest.TestCase):
         self.assertIn("건너뜀", text)
 
         # Also cover EROFS (e.g. Docker :ro bind mount when uid is root or statvfs reports ST_RDONLY)
-        with mock.patch.object(skills, "_is_readonly_path", side_effect=lambda p: p == ro_dir):
+        with mock.patch.object(skills_sync, "_is_readonly_path", side_effect=lambda p: p == ro_dir):
             chk = skills.sync_bundled(check=True)
         claude_chk = next(t for t in chk["targets"] if t["agent"] == "claude")
         self.assertTrue(claude_chk["readonly"])
         self.assertIn("tp skills sync", claude_chk["hint"])
 
-        with mock.patch.object(skills, "_install_bundled_skill", side_effect=OSError(errno.EROFS, "Read-only file system")):
+        with mock.patch.object(skills_sync, "_install_bundled_skill", side_effect=OSError(errno.EROFS, "Read-only file system")):
             erofs_report = skills.sync_bundled()
         self.assertTrue(erofs_report["has_readonly"])
         self.assertFalse(erofs_report["has_errors"])
@@ -230,9 +235,9 @@ class SkillsSyncTest(unittest.TestCase):
         db_file = self.tmp / "readonly.db"
         con = sqlite3.connect(db_file)
         con.row_factory = sqlite3.Row
-        con.executescript(core.SCHEMA)
-        core._migrate(con)
-        core.write_config(con, {"settings": {"skills": {"bundled": []}}, "project_map": {}})
+        con.executescript(schema.SCHEMA)
+        storage_db._migrate(con)
+        config_io.write_config(con, {"settings": {"skills": {"bundled": []}}, "project_map": {}})
         con.commit()
         con.close()
         db_file.chmod(0o444)
@@ -240,9 +245,9 @@ class SkillsSyncTest(unittest.TestCase):
 
         for p in self.patches:
             p.stop()
-        with mock.patch.object(core, "DB_PATH", db_file), \
-                mock.patch.object(core, "_config_con", side_effect=sqlite3.OperationalError("readonly database")):
-            core.config_cache_clear()
+        with mock.patch.object(runtime, "DB_PATH", db_file), \
+                mock.patch.object(config_runtime, "_config_con", side_effect=sqlite3.OperationalError("readonly database")):
+            config_io.config_cache_clear()
             report = skills.sync_bundled()
         self.assertEqual(report["packs"], [])
         self.assertEqual(report["skill_count"], 0)
@@ -305,12 +310,12 @@ class SkillsSyncTest(unittest.TestCase):
         (bundle / "pstack" / "delta").mkdir(parents=True)
         (bundle / "pstack" / "delta" / "SKILL.md").write_text("---\nname: delta\ndescription: v1\n---\n# delta\n", encoding="utf-8")
         with mock.patch.object(
-            skills,
+            skills_sync,
             "_install_bundled_skill",
             side_effect=lambda src, dst: (
                 (_ for _ in ()).throw(OSError(errno.EROFS, "ro"))
                 if dst.name == "delta"
-                else skills._copy_skill_tree(src, dst.mkdir() or dst)
+                else skills_sync._copy_skill_tree(src, dst.mkdir() or dst)
             ),
         ):
             res = skills.sync_bundled(bundled_root=bundle)

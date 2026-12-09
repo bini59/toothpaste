@@ -4,8 +4,9 @@ from __future__ import annotations
 import os
 import sqlite3
 
-from .. import core, ticket_write
-from ..core import event
+from .. import ticket_write
+from ..storage import config_io
+from ..storage.records import event
 from .common import (
     PROSE_AUDIT_TITLE_PREFIX,
     GardenerConflict,
@@ -46,7 +47,7 @@ def trigger_prose_audit(
     """Manually issue a one-off `/no-prose` audit ticket for `repo`."""
     if os.environ.get("TP_AGENT"):
         raise GardenerConflict("수동 /no-prose 감사는 에이전트나 자동화에서 실행할 수 없어요. 대시보드나 터미널에서 직접 실행하세요")
-    doc = core.effective_config(core.read_config(con))
+    doc = config_io.effective_config(config_io.read_config(con))
     repos_map = (doc.get("project_map") or {}).get("repos") or {}
     if repo not in repos_map:
         raise GardenerNotFound(f"설정에 없는 레포예요: {repo}")

@@ -7,7 +7,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import core, notifications as N, routines, runner
+from ticket_pilot import notifications as N, routines, runner
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import connection
 
 
@@ -16,23 +19,27 @@ class RoutineNotificationTest(unittest.TestCase):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.db_path = self.tmp / "data" / "tp.db"
         self.data_dir = self.tmp / "data"
-        self.enterContext(mock.patch.object(core, "DB_PATH", self.db_path))
-        self.enterContext(mock.patch.object(core, "DATA", self.data_dir))
+        self.enterContext(mock.patch.object(runtime, "DB_PATH", self.db_path))
+        self.enterContext(mock.patch.object(runtime, "DATA", self.data_dir))
         self.enterContext(mock.patch.object(routines, "DATA", self.data_dir))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
-        self.con = core.db()
-        self.addCleanup(core.close_db, self.con)
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
+        self.con = storage_db.db()
+        self.addCleanup(connection.close_db, self.con)
 
     def _insert_routine_and_run(self, *, routine_id="r_demo", name="일일 점검", notify_mode="always",
                                 status="completed", summary="첫 줄 요약", output="첫 줄 요약\n상세 내용", error=None):
         ts = "2026-10-21T09:00:00+00:00"
         self.con.execute(
-            """INSERT OR REPLACE INTO routines
+            """INSERT INTO routines
                (id, name, description, enabled, schedule_kind, schedule_spec, timezone,
                 prompt, timeout_min, notify_mode, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(id) DO UPDATE SET
+                 name=excluded.name,
+                 notify_mode=excluded.notify_mode,
+                 updated_at=excluded.updated_at""",
             (routine_id, name, "", 1, "daily", '{"hour":9,"minute":0}', "Asia/Seoul",
              "점검", 30, notify_mode, ts, ts),
         )

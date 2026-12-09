@@ -7,15 +7,17 @@ from pathlib import Path
 from unittest import mock
 
 from ticket_pilot import dispatch as D
-from ticket_pilot import core, pipeline as P, review
+from ticket_pilot import pipeline as P, review
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
 
 
 class ReworkCapTest(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.con.execute("INSERT INTO tickets(gid,key,name,has_tag,assigned,repo_override) VALUES ('A','A','t',1,1,'r')")
         rid = self.con.execute("""INSERT INTO runs(ticket_gid,repo,worktree_path,ws_status,state)
                                   VALUES ('A','r','/wt','in-review','active')""").lastrowid
@@ -26,7 +28,7 @@ class ReworkCapTest(unittest.TestCase):
                   mock.patch.object(P.R, "launch", return_value="1 /tmp/tp-test-agent.log"),
                   mock.patch.object(P.R, "running", return_value=False),
                   mock.patch.object(review, "max_rework_rounds", return_value=3),
-                  mock.patch.object(P.N.CH, "_layout", return_value=[]),
+                  mock.patch.object(P.N, "project_layout", return_value=[]),
                   mock.patch.object(D, "settings", return_value={"max_active_runs": 3, "agent": "codex"})]
         for x in self.p:
             x.start()

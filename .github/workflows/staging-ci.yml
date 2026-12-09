@@ -43,7 +43,7 @@ jobs:
           else
             echo "docker=false" >> "$GITHUB_OUTPUT"
           fi
-          if printf '%s\n' "$changed" | grep -qE '^(docker/|\.dockerignore$|ticket_pilot/mode\.py$)'; then
+          if printf '%s\n' "$changed" | grep -qE '^(docker/|\.dockerignore$|ticket_pilot/mode\.py$|ticket_pilot/mode_.*\.py$)'; then
             echo "mode=true" >> "$GITHUB_OUTPUT"
           else
             echo "mode=false" >> "$GITHUB_OUTPUT"

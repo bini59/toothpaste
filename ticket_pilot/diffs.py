@@ -1,4 +1,4 @@
-"""Production vs staging diff per repo (Orca automation "ticket-pilot: staging diff").
+"""Production vs staging diff per repo (automation "ticket-pilot: staging diff").
 
 Precheck (`tp precheck-diff`, deterministic, read-only on GitHub/AWS):
   for every repo whose deploy rule has a staging branch: compare <prod>...<staging>, group the commits into
@@ -21,7 +21,12 @@ from pathlib import Path
 
 import os
 
-from .core import db, event, gh_json, meta_set, now, project_map, repo_rules, run
+from .config_runtime import project_map, repo_rules
+from .integrations.github import gh_json
+from .proc import run
+from .release_ops import _execution_for
+from .storage.db import db
+from .storage.records import event, meta_set, now
 
 _PR_MERGE = re.compile(r"^Merge pull request #(\d+) from (\S+)")
 _SQUASH = re.compile(r"\(#(\d+)\)\s*$")
@@ -55,7 +60,7 @@ def _group(con, github: str, commits: list[dict], titles: dict[int, str]) -> lis
                                WHERE p.github=? AND p.number=?""", (github, n)).fetchone()
             base = {"number": n, "sha": c["sha"], "date": c["date"], "author": c["author"]}
             if t:
-                items.append({"kind": "ticket", **base, "key": t["key"], "title": t["name"], "url": t["url"], "stage": t["stage"]})
+                items.append({"kind": "ticket", **base, "key": t["key"], "title": t["name"], "url": t["url"], "stage": t["stage"] or "open"})
             else:
                 items.append({"kind": "pr", **base, "title": titles.get(n) or c["msg"]})
         elif len(c["parents"]) > 1:
@@ -99,8 +104,6 @@ def _mark_live(repo_path: str | None, prod_sha: str, stg_sha: str, items: list[d
 
 
 def scan_repo(con, name: str, rr: dict, github: str) -> dict:
-    from .release import _execution_for
-
     prod, stg = rr["prod"]["branch"], rr["staging"]["branch"]
     ahead, commits = _commits(github, prod, stg)
     row = {"repo": name, "github": github, "prod_branch": prod, "staging_branch": stg, "ahead": ahead,

@@ -18,7 +18,12 @@ from pathlib import Path
 from unittest import mock
 
 import _fast_db
-from ticket_pilot import core, mode as M, server as S
+from ticket_pilot import mode as M, mode_agents as MA, mode_env as ME, server as S
+from ticket_pilot.integrations import github
+from ticket_pilot import runtime
+from ticket_pilot import secrets
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import connection
 
 TOKEN = "ghp_SECRETvalue123"
@@ -31,7 +36,7 @@ def done(cmd, out=""):
 def _close_test_connection():
     con = connection._main_connections.get(os.getpid())
     if con is not None:
-        core.close_db(con)
+        connection.close_db(con)
 
 
 class FakeDocker:
@@ -63,10 +68,10 @@ class FakeDocker:
                 (self.vol / "tp.db").write_bytes(Path(src, name).read_bytes())
             elif "/export" in mnt:  # the volume's DB out
                 (Path(src) / "tp.db").write_bytes((self.vol / "tp.db").read_bytes())
-            elif script == M.SECRETS_IN:
+            elif script == ME.SECRETS_IN:
                 self.secrets = json.loads(input)
                 return done(cmd, "ok\n")
-            elif script == M.SECRETS_OUT:
+            elif script == ME.SECRETS_OUT:
                 return done(cmd, json.dumps(self.secrets) + "\n")
         return done(cmd)
 
@@ -85,31 +90,31 @@ class ModeTest(unittest.TestCase):
         self.db = _fast_db.seed_empty_db(t / "app" / "data" / "tp.db")
         self.docker = FakeDocker(vol)
         self.addCleanup(mock.patch.stopall)
-        for p in (mock.patch.object(core, "DB_PATH", self.db), mock.patch.object(connection, "_main_connections", {}),
+        for p in (mock.patch.object(runtime, "DB_PATH", self.db), mock.patch.object(connection, "_main_connections", {}),
                   mock.patch.dict(os.environ, {"HOME": str(self.home), "TP_MODE": "", "TP_LOG_DIR": str(t / "logs")}),
-                  mock.patch.object(core, "KEYCHAIN", False),
-                  mock.patch.object(core, "SECRETS_FILE", self.home / ".config" / "ticket-pilot" / "secrets.json"),
-                  mock.patch.object(M, "DOCKER_DIR", self.dock), mock.patch.object(M, "OVERRIDE", self.dock / "compose.override.yaml"),
-                  mock.patch.object(M, "ENV_FILE", self.dock / ".env"), mock.patch.object(M, "MAC", False),
-                  mock.patch.object(M, "_sh", self.docker), mock.patch.object(M, "_wait"),
-                  mock.patch.object(M, "_github_login", return_value="octo"),
+                  mock.patch.object(secrets, "KEYCHAIN", False),
+                  mock.patch.object(secrets, "SECRETS_FILE", self.home / ".config" / "ticket-pilot" / "secrets.json"),
+                  mock.patch.object(ME, "DOCKER_DIR", self.dock), mock.patch.object(ME, "OVERRIDE", self.dock / "compose.override.yaml"),
+                  mock.patch.object(ME, "ENV_FILE", self.dock / ".env"), mock.patch.object(ME, "MAC", False),
+                  mock.patch.object(ME, "_sh", self.docker), mock.patch.object(M, "_wait"),
+                  mock.patch.object(ME, "github_login", return_value="octo"),
                   mock.patch.object(M, "_services_installed", return_value=True),
                   mock.patch.object(M.migrate, "tick_lock", return_value=None)):
             p.start()
         self.stop = mock.patch.object(M, "_stop_services").start()
         self.install = mock.patch.object(M, "_install").start()
-        self.check = mock.patch.object(M, "check", return_value=[{"id": "docker", "title": "docker", "ok": True}]).start()
+        self.check = mock.patch.object(ME, "check", return_value=[{"id": "docker", "title": "docker", "ok": True}]).start()
         self.addCleanup(_close_test_connection)  # runs first
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
-        con = core.db()
-        core.write_config(con, {"settings": {"worktree_root": str(t / "wts"), "clone_root": "~/repos", "dashboard_port": 4100},
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
+        con = storage_db.db()
+        config_io.write_config(con, {"settings": {"worktree_root": str(t / "wts"), "clone_root": "~/repos", "dashboard_port": 4100},
                                 "project_map": {"repos": {"a": {"path": str(t / "repoA"), "github": "o/a"},
                                                           "sub": {"path": str(t / "repoA" / "x"), "github": "o/b"}},
                                                 "projects": []}})
-        core.load_map(con)
+        storage_db.load_map(con)
         con.commit()
-        core.secret_set(core.GITHUB_KEYCHAIN, "github", TOKEN)
+        secrets.secret_set(github.GITHUB_KEYCHAIN, "github", TOKEN)
 
     def run_mode(self, *a, **kw) -> str:
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -149,7 +154,7 @@ class ModeTest(unittest.TestCase):
         self.stop.assert_not_called()
 
     def test_no_admins_refuses(self):
-        with mock.patch.object(M, "_github_login", return_value=None), self.assertRaises(SystemExit) as e:
+        with mock.patch.object(ME, "github_login", return_value=None), self.assertRaises(SystemExit) as e:
             self.run_mode("docker", apply=True)
         self.assertIn("--admins", str(e.exception))
         with self.assertRaises(SystemExit):
@@ -186,14 +191,14 @@ class ModeTest(unittest.TestCase):
         self.assertEqual(self.docker.subs(), ["build", "run", "run", "up", "exec"])
         self.stop.assert_called_once()
         # the override: every folder at the same path (repoA/x is under repoA), host uid / gid / home
-        y = M.OVERRIDE.read_text()
+        y = ME.OVERRIDE.read_text()
         for p in (self.t / "repoA", self.t / "wts", self.home / "repos"):
             self.assertIn(f'source: "{p}"\n        target: "{p}"', y, p)
         self.assertNotIn("repoA/x", y)
         # TOOTHPASTE-141: HOME on its own volume (the container's logins), the agents' settings only, read-only
         self.assertIn(f'type: volume\n        source: tp-host-home\n        target: "{self.home}"', y)
         self.assertIn("volumes:\n  tp-host-home:\n# tp-sha256: ", y)
-        self.assertTrue(M._unedited(y))
+        self.assertTrue(ME.unedited(y))
         self.assert_settings_only(y, self.home)
         self.assertNotIn(".agents", y)  # missing on the host: not mounted
         # the folders holding them belong to the container user again (root made them for the mounts), one by one
@@ -215,13 +220,13 @@ class ModeTest(unittest.TestCase):
         self.assertIn(f'TP_UID: "{os.getuid()}"', y)
         self.assertIn(f'HOME: "{self.home}"', y)
         self.assertTrue((self.home / "repos").is_dir())  # clone_root made before mounting
-        self.assertEqual(M.ENV_FILE.read_text(), "TP_ADMINS=octo\nTP_PORT=4100\n")
+        self.assertEqual(ME.ENV_FILE.read_text(), "TP_ADMINS=octo\nTP_PORT=4100\n")
         # the DB went into the volume; the host one is read-only now
         self.assertEqual(sqlite3.connect(self.docker.vol / "tp.db").execute(
             "SELECT path FROM repos WHERE name='a'").fetchone()[0], str(self.t / "repoA"))
         self.assertFalse(os.stat(self.db).st_mode & 0o222)
         # the token: over stdin only, never in argv, output, the state file or the log
-        self.assertEqual(self.docker.secrets, {core.GITHUB_KEYCHAIN: {"github": TOKEN}})
+        self.assertEqual(self.docker.secrets, {github.GITHUB_KEYCHAIN: {"github": TOKEN}})
         self.assertFalse(any(TOKEN in " ".join(c) for c, _ in self.docker.calls))
         self.assertNotIn(TOKEN, out)
         self.assertNotIn(TOKEN, M.state_path().read_text())
@@ -254,7 +259,7 @@ class ModeTest(unittest.TestCase):
         lock = M.state_path().with_name("mode.lock")
         lock.parent.mkdir(parents=True, exist_ok=True)
         with open(lock, "w") as f:
-            M.fcntl.flock(f, M.fcntl.LOCK_EX)
+            fcntl.flock(f, fcntl.LOCK_EX)
             with self.assertRaises(SystemExit) as e:
                 self.to_docker()
         self.assertIn("다른 tp mode가 실행 중", str(e.exception))
@@ -281,7 +286,7 @@ class ModeTest(unittest.TestCase):
         con = sqlite3.connect(self.db)
         self.assertEqual(con.execute("SELECT COUNT(*) FROM events WHERE message='from docker'").fetchone()[0], 1)
         con.close()
-        self.assertEqual(core.secret_get("ticket-pilot-asana", "asana"), "1/asana-tok")
+        self.assertEqual(secrets.secret_get("ticket-pilot-asana", "asana"), "1/asana-tok")
         self.assertNotIn("asana-tok", out)
         self.assertEqual(M.current(), "linux")
         self.assertTrue(list((self.db.parent / "backups").glob("tp-*-host.db")))
@@ -310,12 +315,12 @@ class ModeTest(unittest.TestCase):
         self.assertIn("미리보기", out)
         self.assertIn(f"{self.home / '.claude/CLAUDE.md'} → /home/node/.claude/CLAUDE.md", out)
         self.assertNotIn(TOKEN, out)
-        self.assertFalse(M.OVERRIDE.exists())
+        self.assertFalse(ME.OVERRIDE.exists())
         self.assertEqual(self.docker.subs(), [])
         # --apply with no container yet: only the file
         out = self.run_agents(apply=True)
-        y = M.OVERRIDE.read_text()
-        self.assertTrue(y.startswith(M.AGENTS_HEAD))
+        y = ME.OVERRIDE.read_text()
+        self.assertTrue(y.startswith(ME.AGENTS_HEAD))
         self.assertNotIn("HOME", y.split("services:")[1])  # the image's user and home stay
         self.assertNotIn("build", y)
         self.assert_settings_only(y, "/home/node")
@@ -334,19 +339,19 @@ class ModeTest(unittest.TestCase):
                                   "up", "-d", "--no-deps", "tp"])
         own = self.docker.calls[-1][0]
         self.assertIn("compose.update.yaml", own)
-        self.assertEqual(own[own.index(M._OWN_SH) + 2:own.index("--")],
+        self.assertEqual(own[own.index(MA._OWN_SH) + 2:own.index("--")],
                          ["/home/node", "/home/node/.claude", "/home/node/.codex", "/home/node/.gemini",
                           "/home/node/.gemini/config", "/home/node/.gemini/antigravity-cli"])
         self.assertEqual(M.current(), "linux")  # still a compose install, no mode state
 
     def test_agents_leaves_a_hand_written_override(self):
         self.agent_files()
-        M.OVERRIDE.write_text("services:\n  tp:\n    volumes:\n      - /x:/x\n")
+        ME.OVERRIDE.write_text("services:\n  tp:\n    volumes:\n      - /x:/x\n")
         with self.assertRaises(SystemExit) as e:
             self.run_agents(apply=True)
         self.assertIn("직접 만들거나 고친 것 같아", str(e.exception))
         self.assertIn('target: "/home/node/.claude/CLAUDE.md"', str(e.exception))
-        self.assertEqual(M.OVERRIDE.read_text(), "services:\n  tp:\n    volumes:\n      - /x:/x\n")
+        self.assertEqual(ME.OVERRIDE.read_text(), "services:\n  tp:\n    volumes:\n      - /x:/x\n")
 
     def test_agents_after_an_older_switch(self):
         """A tp mode docker from before TOOTHPASTE-141 mounted the whole ~/.claude, ~/.codex (the host's logins)."""
@@ -359,7 +364,7 @@ class ModeTest(unittest.TestCase):
         self.agent_files()
         self.docker.calls = []
         self.run_agents(apply=True)
-        y = M.OVERRIDE.read_text()
+        y = ME.OVERRIDE.read_text()
         self.assertIn(f'TP_HOME: "{self.home}"', y)
         self.assertIn(f'source: "{self.t / "repoA"}"', y)
         self.assertIn("tp-host-home", y)
@@ -371,18 +376,18 @@ class ModeTest(unittest.TestCase):
     def test_agents_failed_recreate_restores_the_override(self):
         self.agent_files()
         self.run_agents(apply=True)
-        first = M.OVERRIDE.read_text()
+        first = ME.OVERRIDE.read_text()
         (self.home / ".codex" / "prompts").mkdir()
         self.docker.running, self.docker.calls = True, []
         self.docker.fail.add("up")
         with self.assertRaises(SystemExit) as e:
             self.run_agents(apply=True)
         self.assertIn("전으로 되돌렸어요", str(e.exception))
-        self.assertEqual(M.OVERRIDE.read_text(), first)
+        self.assertEqual(ME.OVERRIDE.read_text(), first)
         self.assertEqual(self.docker.subs()[-2:], ["up", "up"])  # the container again, with the old override
 
     def test_agents_refuses_the_leftover_of_tp_mode_docker(self):
-        M.OVERRIDE.write_text("# Written by `tp mode docker` (TP-165), gitignored.\nservices: {}\n")
+        ME.OVERRIDE.write_text("# Written by `tp mode docker` (TP-165), gitignored.\nservices: {}\n")
         with self.assertRaises(SystemExit) as e:
             self.run_agents(apply=True)
         self.assertIn("tp mode docker가 쓴 것", str(e.exception))
@@ -407,18 +412,18 @@ class ModeTest(unittest.TestCase):
         self.assertIn(str(self.home / ".claude"), j["mounts"])
         # tp mode agents afterwards: settings only, the container's own home
         self.run_agents(apply=True)
-        y = M.OVERRIDE.read_text()
+        y = ME.OVERRIDE.read_text()
         self.assertIn("tp-host-home", y)
         self.assert_settings_only(y, self.home)
         self.assertNotIn("legacy", json.loads(M.state_path().read_text()))
 
     def set_repo(self, path):
-        con = core.db()
-        core.write_config(con, {"settings": {"worktree_root": str(self.t / "wts"), "dashboard_port": 4100},
+        con = storage_db.db()
+        config_io.write_config(con, {"settings": {"worktree_root": str(self.t / "wts"), "dashboard_port": 4100},
                                 "project_map": {"repos": {"a": {"path": str(path), "github": "o/a"}}, "projects": []}})
-        core.load_map(con)
+        storage_db.load_map(con)
         con.commit()
-        core.config_cache_clear()
+        config_io.config_cache_clear()
 
     def test_registered_folder_with_the_logins_refuses(self):
         """A registered folder holding the home or an agent folder, or inside one, would bring the host's logins in:
@@ -429,12 +434,12 @@ class ModeTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as e:
                 self.run_mode("docker", apply=True)
             self.assertIn(f"등록된 경로 {path}가 홈", str(e.exception))
-            self.assertFalse(M.OVERRIDE.exists())
+            self.assertFalse(ME.OVERRIDE.exists())
             self.assertEqual(self.docker.subs(), [])
         # after a switch: tp mode agents --apply refuses the same way, the override stays
         self.set_repo(self.t / "repoA")
         self.to_docker()
-        first = M.OVERRIDE.read_text()
+        first = ME.OVERRIDE.read_text()
         self.set_repo(self.t)
         j = json.loads(M.state_path().read_text())
         j["mounts"] = [str(self.t)]
@@ -442,7 +447,7 @@ class ModeTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as e:
             self.run_agents(apply=True)
         self.assertIn(f"등록된 경로 {self.t}가 홈", str(e.exception))
-        self.assertEqual(M.OVERRIDE.read_text(), first)
+        self.assertEqual(ME.OVERRIDE.read_text(), first)
 
     def test_links_to_logins_are_not_mounted(self):
         """The mount source is the link's real path: a login file, another place in an agent folder, or a folder
@@ -476,13 +481,13 @@ class ModeTest(unittest.TestCase):
         self.assertIn(f"{h / 'clean'} → /home/node/.claude/commands", out)
         self.assertIn(f"{h / '.claude/skills'} → /home/node/.codex/skills", out)
         self.run_agents(apply=True)
-        y = M.OVERRIDE.read_text()
+        y = ME.OVERRIDE.read_text()
         for bad in ("auth.json", "projects", f'source: "{h}"\n', "CLAUDE.md", "GEMINI.md", ".agents", f'"{h / "dot"}"',
                     f'"{h / "dot2"}"', ".gemini/skills", ".gemini/config/skills"):
             self.assertNotIn(bad, y)
         self.assertIn(f'source: "{h / "clean"}"', y)
         # the same through tp mode docker
-        M.OVERRIDE.unlink()
+        ME.OVERRIDE.unlink()
         out = self.run_mode("docker")
         self.assertIn("연결하지 않은 항목 6개", out)
 
@@ -492,7 +497,7 @@ class ModeTest(unittest.TestCase):
         (h / ".codex" / "prompts").mkdir()
         for i in range(4):
             (h / ".codex" / "prompts" / f"p{i}.md").write_text("x")
-        with mock.patch.object(M, "DIR_SCAN_MAX", 3):
+        with mock.patch.object(ME, "DIR_SCAN_MAX", 3):
             self.assertIn("다 확인하지 못함", self.run_agents())
         self.assertNotIn("다 확인하지 못함", self.run_agents())
         if os.getuid() != 0:  # root reads everything
@@ -507,8 +512,8 @@ class ModeTest(unittest.TestCase):
         """The override tp mode docker wrote and the user changed (a port, an env value): never replaced."""
         self.agent_files()
         self.to_docker()
-        edited = M.OVERRIDE.read_text().replace("    environment:\n", "    environment:\n      FOO: \"1\"\n")
-        M.OVERRIDE.write_text(edited)
+        edited = ME.OVERRIDE.read_text().replace("    environment:\n", "    environment:\n      FOO: \"1\"\n")
+        ME.OVERRIDE.write_text(edited)
         (self.home / ".codex" / "prompts").mkdir()
         self.docker.calls = []
         for running in (False, True):
@@ -517,22 +522,22 @@ class ModeTest(unittest.TestCase):
                 self.run_agents(apply=True)
             self.assertIn("고친 것 같아 바꾸지 않았어요", str(e.exception))
             self.assertIn(f'target: "{self.home}/.codex/prompts"', str(e.exception))
-            self.assertEqual(M.OVERRIDE.read_text(), edited)
+            self.assertEqual(ME.OVERRIDE.read_text(), edited)
         self.assertEqual(self.docker.subs(), [])
         # the manual step names the compose files of the install: the update manager's compose.update.yaml too
-        (M.DOCKER_DIR / ".update").mkdir()
+        (ME.DOCKER_DIR / ".update").mkdir()
         with self.assertRaises(SystemExit) as e:
             self.run_agents(apply=True)
         self.assertIn("docker compose -f compose.yaml -f compose.override.yaml -f compose.update.yaml up -d --no-deps tp",
                       str(e.exception))
-        (M.DOCKER_DIR / ".update").rmdir()
+        (ME.DOCKER_DIR / ".update").rmdir()
         # an override from before the signature (unedited): recognized from the state and rewritten
         st = json.loads(M.state_path().read_text())
-        M.OVERRIDE.write_text(M.override_yaml(st["mounts"], os.getuid(), os.getgid(), str(self.home), None,
-                                              [tuple(m) for m in st["agent"]], True).rsplit(M.SIG, 1)[0])
+        ME.OVERRIDE.write_text(ME.override_yaml(st["mounts"], os.getuid(), os.getgid(), str(self.home), None,
+                                              [tuple(m) for m in st["agent"]], True).rsplit(ME.SIG, 1)[0])
         self.docker.running = False
         self.run_agents(apply=True)
-        self.assertIn(f'target: "{self.home}/.codex/prompts"', M.OVERRIDE.read_text())
+        self.assertIn(f'target: "{self.home}/.codex/prompts"', ME.OVERRIDE.read_text())
 
     def test_unsigned_override_with_a_folder_made_after_the_switch(self):
         """An override from before the signature left out a registered folder missing at the switch: recognized while
@@ -543,28 +548,28 @@ class ModeTest(unittest.TestCase):
         self.to_docker()
         st = json.loads(M.state_path().read_text())
         self.assertIn(str(self.t / "later"), st["mounts"])
-        unsigned = M.OVERRIDE.read_text().rsplit(M.SIG, 1)[0]
+        unsigned = ME.OVERRIDE.read_text().rsplit(ME.SIG, 1)[0]
         self.assertNotIn(str(self.t / "later"), unsigned)
         edited = unsigned.replace("    environment:\n", "    environment:\n      FOO: \"1\"\n")
-        M.OVERRIDE.write_text(edited)
+        ME.OVERRIDE.write_text(edited)
         with self.assertRaises(SystemExit) as e:
             self.run_agents(apply=True)
         self.assertIn("고친 것 같아", str(e.exception))
-        self.assertEqual(M.OVERRIDE.read_text(), edited)
-        M.OVERRIDE.write_text(unsigned)
+        self.assertEqual(ME.OVERRIDE.read_text(), edited)
+        ME.OVERRIDE.write_text(unsigned)
         self.run_agents(apply=True)
-        y = M.OVERRIDE.read_text()
-        self.assertTrue(M._unedited(y))
+        y = ME.OVERRIDE.read_text()
+        self.assertTrue(ME.unedited(y))
         self.assertNotIn(str(self.t / "later"), y)
         # the folder exists now: an unsigned file without it is unclear (missing then, or deleted by the user)
         (self.t / "later").mkdir()
-        M.OVERRIDE.write_text(unsigned)
+        ME.OVERRIDE.write_text(unsigned)
         self.docker.calls = []
         with self.assertRaises(SystemExit) as e:
             self.run_agents(apply=True)
         self.assertIn("알 수 없어요", str(e.exception))
         self.assertIn(str(self.t / "later"), str(e.exception))
-        self.assertEqual(M.OVERRIDE.read_text(), unsigned)
+        self.assertEqual(ME.OVERRIDE.read_text(), unsigned)
         self.assertEqual(self.docker.subs(), [])
 
     def test_unsigned_override_with_a_deleted_mount_is_kept(self):
@@ -572,12 +577,12 @@ class ModeTest(unittest.TestCase):
         rewritten (that would mount the folder again)."""
         self.agent_files()
         self.to_docker()
-        unsigned = M.OVERRIDE.read_text().rsplit(M.SIG, 1)[0]
+        unsigned = ME.OVERRIDE.read_text().rsplit(ME.SIG, 1)[0]
         repo = str(self.t / "repoA")
         block = f'      - type: bind\n        source: "{repo}"\n        target: "{repo}"\n'
         self.assertIn(block, unsigned)
         removed = unsigned.replace(block, "")
-        M.OVERRIDE.write_text(removed)
+        ME.OVERRIDE.write_text(removed)
         self.docker.calls = []
         for running in (False, True):
             self.docker.running = running
@@ -585,18 +590,18 @@ class ModeTest(unittest.TestCase):
                 self.run_agents(apply=True)
             self.assertIn("알 수 없어요", str(e.exception))
             self.assertIn(repo, str(e.exception))
-            self.assertEqual(M.OVERRIDE.read_text(), removed)
+            self.assertEqual(ME.OVERRIDE.read_text(), removed)
         self.assertEqual(self.docker.subs(), [])
 
     def test_agents_keeps_an_edited_override_of_a_compose_install(self):
         self.agent_files()
         self.run_agents(apply=True)
-        edited = M.OVERRIDE.read_text().replace("services:\n  tp:\n", "services:\n  tp:\n    ports: [\"9:9\"]\n")
-        M.OVERRIDE.write_text(edited)
+        edited = ME.OVERRIDE.read_text().replace("services:\n  tp:\n", "services:\n  tp:\n    ports: [\"9:9\"]\n")
+        ME.OVERRIDE.write_text(edited)
         with self.assertRaises(SystemExit) as e:
             self.run_agents(apply=True)
         self.assertIn("직접 만들거나 고친 것 같아", str(e.exception))
-        self.assertEqual(M.OVERRIDE.read_text(), edited)
+        self.assertEqual(ME.OVERRIDE.read_text(), edited)
 
     def test_back_to_host_skips_services_that_were_not_there(self):
         with mock.patch.object(M, "_services_installed", return_value=False):
@@ -607,15 +612,15 @@ class ModeTest(unittest.TestCase):
 
     def test_to_docker_waits_for_transient_maintenance_and_times_out(self):
         lock_path = self.db.parent / "maintenance.lock"
-        with mock.patch.object(M.migrate.tick, "DATA", self.db.parent):
-            with mock.patch.object(M, "MAINTENANCE_WAIT_S", 0.08), mock.patch.object(M, "MAINTENANCE_POLL_S", 0.02):
+        with mock.patch.object(runtime, "DATA", self.db.parent):
+            with mock.patch.object(ME, "MAINTENANCE_WAIT_S", 0.08), mock.patch.object(ME, "MAINTENANCE_POLL_S", 0.02):
                 with lock_path.open("w") as held:
                     fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     with self.assertRaises(SystemExit) as e:
                         self.run_mode("docker", apply=True)
                 self.assertIn("실행 중: 백그라운드 유지보수", str(e.exception))
 
-            with mock.patch.object(M, "MAINTENANCE_WAIT_S", 2.0), mock.patch.object(M, "MAINTENANCE_POLL_S", 0.02):
+            with mock.patch.object(ME, "MAINTENANCE_WAIT_S", 2.0), mock.patch.object(ME, "MAINTENANCE_POLL_S", 0.02):
                 lock = lock_path.open("w")
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 release = threading.Timer(0.1, lock.close)
@@ -632,11 +637,11 @@ class ModeTest(unittest.TestCase):
         self.docker.running = True
         self.docker.busy = []
         self.docker.calls.clear()
-        self.assertEqual(M._container_busy(), [])
+        self.assertEqual(MA._container_busy(), [])
         self.assertEqual(
             self.docker.calls[-1][0],
-            ["docker", "compose", "exec", "-T", "tp", "python3", "-P", "-c", M.BUSY_PY,
-             str(M.MAINTENANCE_WAIT_S), str(M.MAINTENANCE_POLL_S)],
+            ["docker", "compose", "exec", "-T", "tp", "python3", "-P", "-c", ME.BUSY_PY,
+             str(ME.MAINTENANCE_WAIT_S), str(ME.MAINTENANCE_POLL_S)],
         )
         self.docker.busy = ["백그라운드 유지보수"]
         with self.assertRaises(SystemExit) as e:
@@ -651,11 +656,11 @@ class CheckTest(unittest.TestCase):
             if cmd[1] == "info":
                 return subprocess.CompletedProcess(cmd, info, "27.0" if not info else "", "Cannot connect" if info else "")
             return subprocess.CompletedProcess(cmd, 0 if compose else 1, compose or "", "")
-        with mock.patch.object(M.shutil, "which", return_value=which), mock.patch.object(M, "_sh", sh), \
-                mock.patch.object(M.shutil, "disk_usage", return_value=mock.Mock(free=free * 2**30)), \
-                mock.patch.object(M.platform, "machine", return_value=arch), mock.patch.object(M, "MAC", mac), \
-                mock.patch.object(M, "_mac_shared", return_value=shared or M.MAC_SHARED):
-            return {c["id"]: c for c in M.check(paths)}
+        with mock.patch.object(ME.shutil, "which", return_value=which), mock.patch.object(ME, "_sh", sh), \
+                mock.patch.object(ME.shutil, "disk_usage", return_value=mock.Mock(free=free * 2**30)), \
+                mock.patch.object(ME.platform, "machine", return_value=arch), mock.patch.object(ME, "MAC", mac), \
+                mock.patch.object(ME, "_mac_shared", return_value=shared or ME.MAC_SHARED):
+            return {c["id"]: c for c in ME.check(paths)}
 
     def test_all_pass(self):
         r = self.check()
@@ -688,13 +693,13 @@ class CheckTest(unittest.TestCase):
 class PiecesTest(unittest.TestCase):
     def test_env_text_keeps_other_lines(self):
         old = "# c\nTP_ADMINS=\nTP_ORG=acme\n"
-        self.assertEqual(M.env_text(old, {"TP_ADMINS": "a,b", "TP_PORT": 3032}),
+        self.assertEqual(ME.env_text(old, {"TP_ADMINS": "a,b", "TP_PORT": 3032}),
                          "# c\nTP_ADMINS=a,b\nTP_ORG=acme\nTP_PORT=3032\n")
 
     def test_agent_parents_and_links(self):
         agent = [("/h/.claude/CLAUDE.md", "/home/node/.claude/CLAUDE.md"),
                  ("/h/.gemini/config/skills", "/home/node/.gemini/config/skills")]
-        self.assertEqual(M.agent_parents(agent, "/home/node"),
+        self.assertEqual(ME.agent_parents(agent, "/home/node"),
                          ["/home/node", "/home/node/.claude", "/home/node/.gemini", "/home/node/.gemini/config"])
         with tempfile.TemporaryDirectory() as d:
             d = Path(os.path.realpath(d))
@@ -704,11 +709,11 @@ class PiecesTest(unittest.TestCase):
             (skills / "out").symlink_to(d / "dotfiles" / "s")
             (skills / "in").symlink_to("own")
             with mock.patch.dict(os.environ, {"HOME": str(d / "h")}):
-                w = M.warnings([(str(skills), "/home/node/.claude/skills")])
+                w = ME.warnings([(str(skills), "/home/node/.claude/skills")])
         self.assertTrue(any("밖을 가리키는 링크 1개 (~/.claude/skills/out)" in x for x in w), w)
 
     def test_override_quotes_paths(self):
-        y = M.override_yaml(["/home/u/my repo: x"], 501, 20, "/home/u", "/home/u/.gitconfig")
+        y = ME.override_yaml(["/home/u/my repo: x"], 501, 20, "/home/u", "/home/u/.gitconfig")
         self.assertIn('source: "/home/u/my repo: x"', y)
         self.assertIn("read_only: true", y)
 
@@ -753,15 +758,15 @@ class BusyPyTest(unittest.TestCase):
     def _run_busy_py(self, data: Path, wait_s: float, poll_s: float) -> subprocess.CompletedProcess[str]:
         wrapper = (
             "import pathlib, sys\n"
-            "from ticket_pilot import core, tick\n"
+            "from ticket_pilot import runtime, tick\n"
             "data = pathlib.Path(sys.argv[1])\n"
-            "core.DATA = data\n"
-            "core.DB_PATH = data / 'tp.db'\n"
+            "runtime.DATA = data\n"
+            "runtime.DB_PATH = data / 'tp.db'\n"
             "tick.DATA = data\n"
             "sys.argv = ['busy', *sys.argv[2:]]\n"
-            + M.BUSY_PY
+            + ME.BUSY_PY
         )
-        env = {**os.environ, "TP_MODE": "", "PYTHONPATH": os.pathsep.join([str(core.ROOT), os.environ.get("PYTHONPATH", "")]).strip(os.pathsep)}
+        env = {**os.environ, "TP_MODE": "", "PYTHONPATH": os.pathsep.join([str(runtime.ROOT), os.environ.get("PYTHONPATH", "")]).strip(os.pathsep)}
         return subprocess.run(
             [sys.executable, "-c", wrapper, str(data), str(wait_s), str(poll_s)],
             capture_output=True, text=True, env=env, timeout=15,

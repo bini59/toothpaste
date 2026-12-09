@@ -5,8 +5,9 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta
 
-from .. import core
-from ..core import db, meta_get
+from ..storage import config_io
+from ..storage.db import db
+from ..storage.records import meta_get
 from .common import (
     GARDEN_INTERVAL_DAYS,
     GARDENER_META_KEY,
@@ -114,7 +115,7 @@ def repo_status(
         "garden": cfg,
         "last_run_at": last_run_at,
         "last_result": (last_run["status"] if last_run else None) or (run_info.get("last_result") if isinstance(run_info, dict) else None),
-        "last_tickets": run_info.get("last_tickets") if isinstance(run_info, dict) else [],
+        "last_tickets": list(run_info.get("last_tickets") or []) if isinstance(run_info, dict) else [],
         "last_run": last_run,
         "running_run": running_run,
         "merged_prs_since": merged_prs_since,
@@ -135,7 +136,7 @@ def status(con: sqlite3.Connection | None = None, *, now_dt: datetime | None = N
     try:
         current_dt = _utc_now(now_dt)
         finalize_running(con, now_dt=current_dt)
-        doc = core.effective_config(core.read_config(con))
+        doc = config_io.effective_config(config_io.read_config(con))
         st = doc["settings"]
         global_enabled = bool((st.get("garden") or {}).get("enabled", False))
         runs_meta = meta_get(con, GARDENER_META_KEY)

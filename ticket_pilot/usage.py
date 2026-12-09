@@ -16,10 +16,11 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .core import db, meta_get, meta_set, now
+from .storage.db import db
+from .storage.records import meta_get, meta_set, now
 
 URL = "https://api.anthropic.com/api/oauth/usage"
-SERVICES = ("Claude Code-credentials-347d3249", "Claude Code-credentials", "Orca Claude Code Managed Credentials")
+SERVICES = ("Claude Code-credentials-347d3249", "Claude Code-credentials")
 FILE = Path.home() / ".claude" / ".credentials.json"
 TTL = 300  # seconds between checks
 _locks: dict[str, threading.Lock] = {}

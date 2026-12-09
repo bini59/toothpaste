@@ -9,7 +9,9 @@ from unittest import mock
 from test_notion import DOCS_DB, MEMBER, OWNER, TEAM_DB, NotionDashboard, uid
 from ticket_pilot import ticket_sync
 from ticket_pilot import dispatch
-from ticket_pilot import chat, cli, core, migrate, notion, notion_stages, notion_tickets, pipeline, precheck, release, track
+from ticket_pilot import chat, cli, migrate, notion, notion_stages, notion_tickets, pipeline, precheck, release, track
+from ticket_pilot import runtime
+from ticket_pilot import secrets
 
 
 class NotionWrites(NotionDashboard):
@@ -157,14 +159,14 @@ class NotionWrites(NotionDashboard):
 
     @contextmanager
     def fake_agent(self):
-        (self.root / "prompts").symlink_to(core.ROOT / "prompts", target_is_directory=True)
+        (self.root / "prompts").symlink_to(runtime.ROOT / "prompts", target_is_directory=True)
         with mock.patch.object(dispatch, "ROOT", self.root), mock.patch.object(dispatch, "github_token", return_value="fixture"), \
                 mock.patch.object(pipeline.R, "worktrees", return_value=[]), \
                 mock.patch.object(pipeline.R, "local_branches", return_value=[]), \
                 mock.patch.object(pipeline.R, "create", return_value={
                     "path": str(self.root / "worktree"), "branch": "tp/example"}), \
                 mock.patch.object(pipeline.R, "mark_checkout", return_value="fixture"), \
-                mock.patch.object(pipeline, "prepare_worktree", return_value=(None, None)), \
+                mock.patch.object(dispatch, "prepare_worktree", return_value=(None, None)), \
                 mock.patch.object(pipeline.R, "launch", return_value="fixture") as launch:
             yield launch
 
@@ -318,8 +320,8 @@ class NotionWrites(NotionDashboard):
 
         # Route the actual worker process to the fixture server and its temporary credentials on both host platforms.
         (self.root / "sitecustomize.py").write_text(
-            f"from ticket_pilot import core, notion\ncore.KEYCHAIN = False\nnotion.API = {notion.API!r}\n")
-        env = {"PYTHONPATH": os.pathsep.join(map(str, (self.root, core.ROOT))), "TP_SECRETS_FILE": str(core.SECRETS_FILE)}
+            f"from ticket_pilot import notion, secrets as tp_secrets\ntp_secrets.KEYCHAIN = False\nnotion.API = {notion.API!r}\n")
+        env = {"PYTHONPATH": os.pathsep.join(map(str, (self.root, runtime.ROOT))), "TP_SECRETS_FILE": str(secrets.SECRETS_FILE)}
         issue = {"number": 42, "title": "다른 티켓", "url": "https://github.com/example/app/issues/42"}
         with mock.patch.object(self.fixture, "respond", slow_page), mock.patch.dict(os.environ, env):
             worker = notion_stages.start_worker(self.con)

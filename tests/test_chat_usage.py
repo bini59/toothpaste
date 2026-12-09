@@ -9,7 +9,9 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import chat, chat_usage, core, runner
+from ticket_pilot import chat, chat_usage, runner
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
 
 
 class ClaudeUsageTest(unittest.TestCase):
@@ -55,10 +57,10 @@ class ClaudeUsageTest(unittest.TestCase):
         con = sqlite3.connect(":memory:")
         self.addCleanup(con.close)
         con.row_factory = sqlite3.Row
-        con.executescript(core.SCHEMA)
+        con.executescript(schema.SCHEMA)
         con.execute("INSERT INTO chat_conversations(id) VALUES('c')")
         con.execute("INSERT INTO chat_messages(conversation_id,role,handle) VALUES('c','assistant',?)", (f"1 {log}",))
-        core._migrate(con)
+        storage_db._migrate(con)
         row = con.execute("SELECT * FROM chat_messages").fetchone()
         self.assertIsNone(row["context_tokens"])
         self.assertIsNone(row["claude_session_id"])
@@ -101,8 +103,8 @@ class CompactionReportTest(unittest.TestCase):
         con = sqlite3.connect(":memory:")
         self.addCleanup(con.close)
         con.row_factory = sqlite3.Row
-        con.executescript(core.SCHEMA)
-        core._migrate(con)
+        con.executescript(schema.SCHEMA)
+        storage_db._migrate(con)
         con.execute("INSERT INTO chat_conversations(id,title) VALUES ('c','Thread'), ('legacy','Old'), ('idle','Idle')")
         recent = "2026-11-18T12:00:00+00:00"
         old = "2026-09-01T12:00:00+00:00"

@@ -5,37 +5,38 @@ import base64
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import uuid
 from pathlib import Path
 
+from . import checks as K
+from . import contracts
 from . import metrics_usage as MU
-from . import milestone as M
+from . import milestone_state as M
 from . import notifications as N
 from . import notion, notion_tickets
 from . import review_findings as RF
 from . import runner as R
 from . import wake
 from .briefs import find_brief, render_agent_brief, slug, write_brief
-from .storage.records import preserve_pending_reply
-from .core import ROOT, db, event, gh_api, now, orca_json, project_map, run, settings
-from .pr_tracking import latest_run, mirror_orca, run_pr
-
-
-def review_overridden(t, pr) -> bool:
-    """The owner approved this head despite an AI 'blocked'/'changes' verdict, with a reason (TP-99; that commit only)."""
-    return bool("review_override" in t.keys() and t["review_override"] and t["review_override_sha"] == pr["head_sha"])
+from .config_runtime import project_map, settings
+from .domain import BlockReason, ReviewVerdict, WorkspaceStatus, review_overridden  # noqa: F401
+from .effects import active_clock, active_effects
+from .integrations.github import gh_api
+from .proc import run
+from .pr_tracking import latest_run, run_pr
+from .runtime import ROOT
+from .staging import restage
+from .storage.db import db
+from .storage.records import event, now, preserve_pending_reply
 
 
 def review_queue(con=None) -> list[dict]:
     """PRs waiting for an AI review of their head. Repos with tp checks (checks.py) only enter once every check of
     the head passed (or tp could not run it: 'error'); a failed head goes back to the agent instead, unless the owner
     overrode its checks with a reason (check_override)."""
-    from . import checks as K
     con = con or db()
     rows = con.execute("""
       SELECT p.*, t.key, t.name tname, t.url turl, t.check_override, t.check_override_sha,
@@ -77,8 +78,16 @@ def review_queue(con=None) -> list[dict]:
     return out
 
 
-VERDICT_LABEL = {"approve": "Looks good", "changes": "Changes requested", "blocked": "Blocked"}
-VERDICT_KO = {"approve": "승인", "changes": "수정 요청", "blocked": "막힘"}
+VERDICT_LABEL = {
+    ReviewVerdict.APPROVE: "Looks good",
+    ReviewVerdict.CHANGES: "Changes requested",
+    ReviewVerdict.BLOCKED: "Blocked",
+}
+VERDICT_KO = {
+    ReviewVerdict.APPROVE: "승인",
+    ReviewVerdict.CHANGES: "수정 요청",
+    ReviewVerdict.BLOCKED: "막힘",
+}
 SHOT_BRANCH = "ticket-pilot-screenshots"
 
 
@@ -103,29 +112,13 @@ def screenshot(url: str, out: str, wait_ms: int = 3000, device: str | None = Non
                repo: str = "."):
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     mods = Path(repo).resolve() / "node_modules"
-    if (mods / "playwright").is_dir():
-        p = subprocess.run(["node", str(Path(__file__).with_name("shot.cjs")), url, out, device or "Desktop Chrome HiDPI",
-                            str(wait_ms), js or ""],
-                           env={**os.environ, "NODE_PATH": str(mods)}, capture_output=True, text=True, timeout=180)
-        if p.returncode:
-            raise SystemExit(f"screenshot failed: {p.stderr.strip()[-800:]}")
-        print(json.dumps({"saved": out}))
-        return
-    if device:
-        raise SystemExit(f"--device needs Playwright installed in {mods} (pass --repo <worktree>)")
-    if not shutil.which("orca"):
+    if not (mods / "playwright").is_dir():
         raise SystemExit(f"no Playwright in {mods} (pass --repo <worktree with Playwright installed>)")
-    # shortcut: Orca fallback is desktop-only and subject to CORS; install Playwright in the repo for more
-    page = orca_json(["tab", "create", "--url", url])["browserPageId"]
-    try:
-        orca_json(["wait", "--page", page, "--timeout", str(wait_ms)])
-        if js:  # e.g. scroll to the area under review
-            orca_json(["eval", "--expression", js, "--page", page])
-            orca_json(["wait", "--page", page, "--timeout", "1000"])
-        data = orca_json(["screenshot", "--format", "png", "--page", page])["data"]
-        Path(out).write_bytes(base64.b64decode(data))
-    finally:
-        orca_json(["tab", "close", "--page", page])
+    p = subprocess.run(["node", str(Path(__file__).with_name("shot.cjs")), url, out, device or "Desktop Chrome HiDPI",
+                        str(wait_ms), js or ""],
+                       env={**os.environ, "NODE_PATH": str(mods)}, capture_output=True, text=True, timeout=180)
+    if p.returncode:
+        raise SystemExit(f"screenshot failed: {p.stderr.strip()[-800:]}")
     print(json.dumps({"saved": out}))
 
 
@@ -135,6 +128,7 @@ def review_save(pr_url: str, sha: str, verdict: str, file: str, summary: str, po
         raise SystemExit("verdict must be approve|changes|blocked")
     if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):  # a bad sha (e.g. "undefined") hides the approve button
         raise SystemExit(f"--sha must be the full 40-char head sha from review-queue, got {sha!r}")
+    contracts.check_review_save_pre(pr_url, sha, verdict)
     con = db()
     p = con.execute("SELECT p.*, t.key FROM prs p JOIN tickets t ON t.gid=p.ticket_gid WHERE p.url=?", (pr_url,)).fetchone()
     if not p:
@@ -177,7 +171,7 @@ def review_save(pr_url: str, sha: str, verdict: str, file: str, summary: str, po
     comment_url = None
     if post:
         if shots:  # upload before posting so a failure leaves the PR unreviewed and the next run retries
-            links = upload_shots(p["github"], f"pr-{p['number']}/{sha[:7]}-{int(time.time())}", list(shots))
+            links = upload_shots(p["github"], f"pr-{p['number']}/{sha[:7]}-{int(active_clock().time())}", list(shots))
             body += "\n\n## 스크린샷\n\n" + "\n\n".join(f"**{n}**\n\n![{n}]({u})" for n, u in links)
         text = (f"## AI review (ticket-pilot): {VERDICT_LABEL[verdict]}\n\n**Summary:** {summary}\n\n{body}\n\n---\n"
                 f"<sub>Automated review for {p['key']} at `{sha[:7]}`. Not a merge approval; a human decides.</sub>\n")
@@ -193,9 +187,12 @@ def review_save(pr_url: str, sha: str, verdict: str, file: str, summary: str, po
                        int(manual), review_log))
     saved_info = RF.save_findings(con, cur.lastrowid, parsed_findings, repo=p["repo"] or "", pr_url=pr_url,
                                   head_sha=sha, created_at=ts)
-    event(con, "review", f"{p['key']} PR #{p['number']}: {verdict}", p["ticket_gid"])
+    event(con, "review", f"{p['key']} PR #{p['number']}: {verdict}", p["ticket_gid"],
+          run_id=p["run_id"],
+          data={"pr_number": p["number"], "verdict": verdict, "head_sha": sha, "manual": bool(manual)})
     if manual and verdict == "changes":
-        event(con, "manual_rework", f"{p['key']} PR #{p['number']}: 수정 요청", p["ticket_gid"])
+        event(con, "manual_rework", f"{p['key']} PR #{p['number']}: 수정 요청", p["ticket_gid"],
+              run_id=p["run_id"], data={"pr_number": p["number"], "head_sha": sha})
     t = con.execute("SELECT * FROM tickets WHERE gid=?", (p["ticket_gid"],)).fetchone()
     if not (M.is_ms(t["gid"]) or M.in_milestone(t)):  # milestone work merges / waits on its own (TP-105)
         review_kind, review_priority = {
@@ -256,14 +253,16 @@ def escalate_rework(con, t, cap, dry_run=False, log=print) -> bool:
     if dry_run:
         log(f"--- would ask the owner instead of rework round {cap + 1}: {q}")
         return False
-    mirror_orca(r, "todo", q, unread=True)
     ts = now()
     # rework_at marks this review handled, so the reply relaunches only one agent (unblock), not a rework too
     con.execute("UPDATE reviews SET rework_at=? WHERE id=?", (ts, rv["id"]))
-    con.execute("UPDATE runs SET ws_status='todo', ws_comment=?, updated_at=? WHERE id=?", (q, ts, r["id"]))
+    con.execute(
+        "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=?, updated_at=? WHERE id=?",
+        (WorkspaceStatus.TODO, q, BlockReason.REWORK_CAP, ts, r["id"]),
+    )
     block_id = N.blocked(con, t["gid"], q, pr["repo"])
     event(con, "rework_cap", f"{t['key']}: PR #{pr['number']} still needs changes after {cap} rounds -> asked the owner",
-          t["gid"], block_id=block_id)
+          t["gid"], block_id=block_id, run_id=r["id"], data={"pr_number": pr["number"], "cap": cap})
     con.commit()
     log(f"rework cap {t['key']}: asked the owner")
     return True
@@ -314,12 +313,14 @@ def rework(con, t, dry_run=False, log=print) -> bool:
     ts = now()
     con.execute("UPDATE reviews SET rework_at=? WHERE id=?", (ts, rv["id"]))
     # back to in-progress so the review automation waits for the agent's in-review signal
-    con.execute("UPDATE runs SET ws_status='in-progress', ws_comment=?, terminal=?, updated_at=? WHERE id=?",
-                (comment, handle, ts, r["id"]))
+    con.execute(
+        "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
+        (WorkspaceStatus.IN_PROGRESS, comment, handle, ts, r["id"]),
+    )
     event(con, "rework", f"{t['key']}: PR #{pr['number']} {rv['summary'] if rv['source'] == 'check' else 'changes requested'}"
-                         f" -> agent relaunched in {r['worktree_name']}", t["gid"])
+                         f" -> agent relaunched in {r['worktree_name']}", t["gid"],
+          run_id=r["id"], data={"pr_number": pr["number"], "source": rv["source"] or "review", "repo": r["repo"]})
     con.commit()
-    mirror_orca(r, "in-progress", comment)
     log(f"rework {t['key']} -> {r['repo']}/{r['worktree_name']} terminal={handle}")
     return True
 
@@ -359,22 +360,21 @@ def resolve_conflict(con, t, dry_run=False, log=print) -> bool:
         return False
     ts = now()
     con.execute("UPDATE prs SET conflict_sha=?, conflict_at=? WHERE url=?", (pr["head_sha"], ts, pr["url"]))
-    con.execute("UPDATE runs SET ws_status='in-progress', ws_comment=?, terminal=?, updated_at=? WHERE id=?",
-                (comment, handle, ts, r["id"]))
+    con.execute(
+        "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
+        (WorkspaceStatus.IN_PROGRESS, comment, handle, ts, r["id"]),
+    )
     # a pending dashboard approval cannot merge a conflicting head; the new head needs a fresh review + approval
     con.execute("UPDATE tickets SET approve_requested_at=NULL, approve_error=NULL WHERE gid=?", (t["gid"],))
     event(con, "conflict_rework", f"{t['key']}: PR #{pr['number']} ({(pr['head_sha'] or '')[:7]}) conflicts with "
                                   f"{pr['base']} -> agent relaunched in {r['worktree_name']}", t["gid"])
     con.commit()
-    mirror_orca(r, "in-progress", comment)
     log(f"conflict {t['key']} -> {r['repo']}/{r['worktree_name']} terminal={handle}")
     return True
 
 
 def unblock(con, t, dry_run=False, log=print) -> bool:
     """BLOCKED + the owner's dashboard reply -> relaunch the agent in the same worktree with their answer."""
-    from .pipeline import restage
-
     r = latest_run(con, t["gid"])
     if not (r and r["worktree_path"]):
         log(f"unblock {t['key']}: missing run, skipped")
@@ -400,7 +400,7 @@ def unblock(con, t, dry_run=False, log=print) -> bool:
         if (current and current["stage"] == "blocked" and current["milestone_error"] is None
                 and current["reply"] and current["reply"] == t["reply"]
                 and current_run and all(current_run[k] == r[k] for k in (
-                    "id", "repo", "worktree_path", "branch", "ws_status", "ws_comment", "terminal", "state"))):
+                    "id", "repo", "worktree_path", "branch", "ws_status", "ws_comment", "block_reason", "terminal", "state"))):
             return True
         if own_transaction:
             con.rollback()
@@ -419,13 +419,15 @@ def unblock(con, t, dry_run=False, log=print) -> bool:
     block_id = N.preserve_block(con, r)
     preserve_pending_reply(con, t, block_id)
     N.read_blocked(con, t["gid"])
-    con.execute("UPDATE runs SET ws_status='in-progress', ws_comment=?, terminal=?, updated_at=? WHERE id=?",
-                (comment, handle, now(), r["id"]))
+    con.execute(
+        "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
+        (WorkspaceStatus.IN_PROGRESS, comment, handle, now(), r["id"]),
+    )
     con.execute("UPDATE tickets SET reply=NULL WHERE gid=?", (t["gid"],))
-    event(con, "unblock", f"{t['key']}: the owner answered -> agent relaunched in {r['worktree_name']}", t["gid"], block_id=block_id)
+    event(con, "unblock", f"{t['key']}: the owner answered -> agent relaunched in {r['worktree_name']}", t["gid"],
+          block_id=block_id, run_id=r["id"], data={"repo": r["repo"]})
     restage(con, ticket_gid=t["gid"])
     con.commit()
-    mirror_orca(r, "in-progress", comment)
     log(f"unblock {t['key']} -> {r['repo']}/{r['worktree_name']} terminal={handle}")
     return True
 
@@ -439,7 +441,9 @@ def _fetch_milestone_head(r) -> str | None:
         return None
     git = ["git", "-C", r["worktree_path"]]
     # Other Git commands in the same checkout can overwrite FETCH_HEAD.
-    ref = f"refs/ticket-pilot/relaunch/{uuid.uuid4().hex}"
+    eff = active_effects()
+    suffix = str(r["id"]) if eff is not None and eff.deterministic else uuid.uuid4().hex
+    ref = f"refs/ticket-pilot/relaunch/{suffix}"
     try:
         fetched = run([*git, "fetch", "-q", "--no-recurse-submodules", "--no-tags", "--no-prune",
                        "--no-write-fetch-head", "--refmap=", "origin", f"refs/heads/{r['branch']}:{ref}"],

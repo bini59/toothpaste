@@ -7,7 +7,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from ticket_pilot import core, pipeline, pr_tracking
+from ticket_pilot import cli_pipeline, milestone_state, pipeline, pr_tracking, review
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
 
 
 class PullRequestTrackingTest(unittest.TestCase):
@@ -17,8 +19,8 @@ class PullRequestTrackingTest(unittest.TestCase):
         self.con = sqlite3.connect(":memory:")
         self.addCleanup(self.con.close)
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.con.execute("INSERT INTO repos(name,path,github) VALUES ('app',?,'example/app')", (self.path,))
         self.con.execute("INSERT INTO tickets(gid,key,name,has_tag,assigned) VALUES ('A','APP-1','task',1,1)")
         self.handle = f"999999 {self.path}/agent.log"
@@ -29,8 +31,8 @@ class PullRequestTrackingTest(unittest.TestCase):
                    "title": "task", "headRefOid": "a" * 40, "createdAt": "2026-10-01", "updatedAt": "2026-10-01",
                    "baseRefName": "main", "mergeable": "CONFLICTING"}
         self.enterContext(mock.patch.object(pr_tracking, "db", return_value=self.con))
-        self.enterContext(mock.patch.object(pr_tracking.M, "base_for", return_value=None))
-        self.enterContext(mock.patch.object(pr_tracking.N.CH, "_layout", return_value=[]))
+        self.enterContext(mock.patch.object(milestone_state, "base_for", return_value=None))
+        self.enterContext(mock.patch.object(pr_tracking.N, "project_layout", return_value=[]))
         self.enterContext(mock.patch.object(pr_tracking.R, "worktrees", return_value=[
             {"path": self.path, "branch": "tp/app-1"}]))
 
@@ -193,3 +195,20 @@ class PullRequestTrackingTest(unittest.TestCase):
         wts.assert_not_called()
         gh.assert_not_called()
         git.assert_not_called()
+
+    def test_screenshot_requires_repo_playwright_without_orca_fallback(self):
+        tmp_repo = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        out = tmp_repo / "shot.png"
+        with self.assertRaises(SystemExit) as ctx:
+            review.screenshot("http://127.0.0.1:1", str(out), repo=str(tmp_repo))
+        self.assertIn("no Playwright in", str(ctx.exception))
+        self.assertNotIn("orca", str(ctx.exception).lower())
+
+    def test_cmd_attach_rejects_non_runner_handle_without_orca_message(self):
+        self.con.execute("UPDATE runs SET terminal='legacy-term' WHERE id=?", (self.rid,))
+        self.con.commit()
+        with mock.patch.object(cli_pipeline, "db", return_value=self.con):
+            with self.assertRaises(SystemExit) as ctx:
+                cli_pipeline.cmd_attach(SimpleNamespace(ticket="APP-1"))
+        self.assertIn("no local runner handle", str(ctx.exception))
+        self.assertNotIn("orca", str(ctx.exception).lower())

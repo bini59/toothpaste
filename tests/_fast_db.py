@@ -4,7 +4,11 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import config, core
+import os
+from ticket_pilot import config
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import connection
 
 
@@ -14,15 +18,15 @@ def empty_db_bytes() -> bytes:
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
         db_path = tmp / "tp.db"
-        with mock.patch.object(core, "DB_PATH", db_path), \
-                mock.patch.object(core, "CONFIG", tmp / "no-config"), \
+        with mock.patch.object(runtime, "DB_PATH", db_path), \
+                mock.patch.object(runtime, "CONFIG", tmp / "no-config"), \
                 mock.patch.object(connection, "_main_connections", {}):
-            core.config_cache_clear()
+            config_io.config_cache_clear()
             try:
-                con = core.db()
-                core.close_db(con)
+                con = storage_db.db()
+                connection.close_db(con)
             finally:
-                core.config_cache_clear()
+                config_io.config_cache_clear()
         return db_path.read_bytes()
 
 
@@ -39,18 +43,18 @@ def lan_db_bytes() -> bytes:
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
         db_path = seed_empty_db(tmp / "tp.db")
-        with mock.patch.object(core, "DB_PATH", db_path), \
+        with mock.patch.object(runtime, "DB_PATH", db_path), \
                 mock.patch.object(connection, "_main_connections", {}), \
                 mock.patch.object(config, "backup_dir", lambda: tmp / "backups"):
-            core.config_cache_clear()
+            config_io.config_cache_clear()
             try:
                 config.update("global", {"lan_share": {"enabled": True, "org": "example-org"}, "owner_name": "Owner"},
                               actor="cli")
-                con = connection._main_connections.get(core.os.getpid())
+                con = connection._main_connections.get(os.getpid())
                 if con is not None:
-                    core.close_db(con)
+                    connection.close_db(con)
             finally:
-                core.config_cache_clear()
+                config_io.config_cache_clear()
         return db_path.read_bytes()
 
 

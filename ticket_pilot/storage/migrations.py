@@ -4,11 +4,40 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from contextlib import contextmanager
+from enum import StrEnum
 
+from ..domain import (
+    BlockReason,
+    ChatRole,
+    CheckStatus,
+    CleanupAgentVerdict,
+    CleanupStatus,
+    ConfigCheckStatus,
+    GardenerProposalStatus,
+    GardenerRunStatus,
+    NotificationPriority,
+    PRMergeable,
+    PRState,
+    ReleaseStatus,
+    ReviewFindingStatus,
+    ReviewVerdict,
+    RoutineNotifyMode,
+    RoutineRunStatus,
+    RoutineScheduleKind,
+    RunOrigin,
+    RunState,
+    Stage,
+    StagingDiffVerdict,
+    TicketSource,
+    TriggerSource,
+    WorkspaceStatus,
+    infer_block_reason,
+    sql_check_in,
+)
 from .records import event, infer_notification_priority, meta_get, meta_set, now
-from .schema import GARDENER_TABLES, PROJECT_TABLES, REVIEW_FINDINGS_TABLES, ROUTINE_TABLES
-
+from .schema import GARDENER_TABLES, PROJECT_TABLES, REVIEW_FINDINGS_TABLES, ROUTINE_TABLES, SCHEMA, SCHEMA_VERSION
 
 UNSORTED = "unsorted"
 TOKEN_COLUMNS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
@@ -46,14 +75,20 @@ def norm_projects(projects: list) -> list:
 
 
 _COLUMNS = {
-    "notifications": {"history_id": "TEXT", "priority": "TEXT"},
+    "notifications": {
+        "history_id": "TEXT",
+        "priority": f"TEXT {sql_check_in('priority', NotificationPriority)}",
+    },
     "notion_status_queue": {"next_attempt_at": "REAL NOT NULL DEFAULT 0"},
     # source: NULL = AI review, 'check' = tp check failure sent back to the agent through the same rework flow
     "reviews": {"rework_at": "TEXT", "source": "TEXT", "manual": "INTEGER", "agent_log": "TEXT"},
     # attempt: checks.py reruns a head once when tp could not run its checks (error)
     "checks": {"attempt": "INTEGER"},
     # cleanup.py: when the ticket worktree was removed after its change was seen in production
-    "runs": {"removed_at": "TEXT"},
+    "runs": {
+        "removed_at": "TEXT",
+        "block_reason": f"TEXT {sql_check_in('block_reason', BlockReason)}",
+    },
     # reply: the owner's dashboard answer to a BLOCKED agent; tp dispatch relaunches the agent with it, then clears it
     # check_override(_sha): the owner's reason for approving a head whose tp checks did not pass (only that head commit)
     "tickets": {"approve_requested_at": "TEXT", "approve_error": "TEXT", "reply": "TEXT",
@@ -69,7 +104,9 @@ _COLUMNS = {
                 # pipeline.restage: when the stage became done/closed (NULL again once reopened); the board hides old ones
                 "done_at": "TEXT"},
     # mergeable: GitHub MERGEABLE | CONFLICTING | NULL (not computed yet; GitHub answers UNKNOWN lazily)
-    "prs": {"base": "TEXT", "merged_at": "TEXT", "merge_sha": "TEXT", "release_id": "INTEGER", "mergeable": "TEXT",
+    "prs": {"base": "TEXT", "merged_at": "TEXT", "merge_sha": "TEXT",
+            "release_id": "INTEGER REFERENCES releases(id) ON DELETE SET NULL",
+            "mergeable": f"TEXT {sql_check_in('mergeable', PRMergeable)}",
             # track.py: production verification for merged PRs outside the release train
             "prod_at": "TEXT", "prod_note": "TEXT", "track_sha": "TEXT",
             # review.resolve_conflict: head commit the agent was relaunched on to resolve a base-branch conflict
@@ -96,6 +133,8 @@ _COLUMNS = {
                  "requested_at": "TEXT", "lock_until": "TEXT"},
     # TOOTHPASTE-196: GitHub Actions created_at for CI/CD queue time (created_at -> run_started_at on attempt 1)
     "metric_ci_runs": {"created_at": "REAL"},
+    # TOOTHPASTE-309: structured correlation keys and payload on events
+    "events": {"tick_id": "TEXT", "run_id": "INTEGER", "data_json": "TEXT"},
 }
 
 
@@ -130,8 +169,8 @@ def _rebuild_projects(con, refresh_project_map):
     links = [dict(r) for r in con.execute("SELECT * FROM config_project_repos ORDER BY pos")]
     projects = norm_projects([{"asana_gid": p["asana_gid"], "name": p["name"]} for p in old])
     ids = {p["asana_gid"]: p["id"] for p in projects}
-    con.execute("DROP TABLE config_projects")
     con.execute("DROP TABLE config_project_repos")
+    con.execute("DROP TABLE config_projects")
     con.execute("DROP TABLE IF EXISTS project_map")
     for ddl in PROJECT_TABLES.split(";"):  # not executescript: that commits, this must stay one transaction
         if ddl.strip():
@@ -164,6 +203,7 @@ _REVIEW_FINDINGS_OBJECTS = frozenset(
 _GARDENER_OBJECTS = frozenset(
     re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", GARDENER_TABLES, re.I)
 )
+_EVENTS_INDEXES = frozenset({"events_tick_id", "events_run_id"})
 
 
 def _ensure_tables(con, ddl_sql: str, objects: frozenset[str]):
@@ -191,6 +231,323 @@ def _ensure_gardener_tables(con):
     _ensure_tables(con, GARDENER_TABLES, _GARDENER_OBJECTS)
 
 
+def _backfill_block_reason(con):
+    rows = con.execute("SELECT id, ws_comment FROM runs WHERE block_reason IS NULL AND ws_comment IS NOT NULL").fetchall()
+    updates = []
+    for r in rows:
+        reason = infer_block_reason(r["ws_comment"])
+        if reason is not None:
+            updates.append((reason.value, r["id"]))
+    if updates:
+        con.executemany("UPDATE runs SET block_reason=? WHERE id=?", updates)
+
+
+def _parse_schema_ddls() -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Extract canonical CREATE TABLE DDLs (by table) and CREATE INDEX DDLs (by table) from SCHEMA."""
+    tables: dict[str, str] = {}
+    indexes: dict[str, list[str]] = {}
+    pos = 0
+    n = len(SCHEMA)
+    table_re = re.compile(r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(\w+)\s*\(", re.I)
+    index_re = re.compile(r"CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+\w+\s+ON\s+(\w+)\s*\(", re.I)
+
+    def _scan_stmt_end(start_paren: int) -> int:
+        depth = 0
+        i = start_paren
+        in_sq = False
+        while i < n:
+            ch = SCHEMA[i]
+            if in_sq:
+                if ch == "'":
+                    if i + 1 < n and SCHEMA[i + 1] == "'":
+                        i += 2
+                        continue
+                    in_sq = False
+            elif ch == "'":
+                in_sq = True
+            elif ch == "-" and i + 1 < n and SCHEMA[i + 1] == "-":
+                nl = SCHEMA.find("\n", i)
+                i = n if nl == -1 else nl + 1
+                continue
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    semi = SCHEMA.find(";", i + 1)
+                    return n if semi == -1 else semi + 1
+            i += 1
+        return n
+
+    while pos < n:
+        tm = table_re.search(SCHEMA, pos)
+        im = index_re.search(SCHEMA, pos)
+        if tm and (not im or tm.start() < im.start()):
+            end = _scan_stmt_end(tm.end() - 1)
+            tables[tm.group(1)] = SCHEMA[tm.start():end].rstrip(";")
+            pos = end
+        elif im:
+            end = _scan_stmt_end(im.end() - 1)
+            indexes.setdefault(im.group(1), []).append(SCHEMA[im.start():end].rstrip(";"))
+            pos = end
+        else:
+            break
+    return tables, indexes
+
+
+_SCHEMA_TABLES, _SCHEMA_INDEXES = _parse_schema_ddls()
+
+
+def _enum_vals(enum_cls: type[StrEnum]) -> str:
+    return ", ".join(f"'{m.value}'" for m in enum_cls)
+
+
+_EXPECTED_CHECKS: dict[str, tuple[str, ...]] = {
+    "config_projects": (sql_check_in("source", TicketSource),),
+    "tickets": (sql_check_in("stage", Stage),),
+    "notion_status_queue": (sql_check_in("stage", Stage, nullable=False, extra=("milestone_done",)),),
+    "config_check_runs": (sql_check_in("status", ConfigCheckStatus),),
+    "runs": (
+        sql_check_in("ws_status", WorkspaceStatus),
+        sql_check_in("block_reason", BlockReason),
+        sql_check_in("state", RunState),
+        sql_check_in("origin", RunOrigin),
+    ),
+    "prs": (
+        sql_check_in("state", PRState),
+        sql_check_in("mergeable", PRMergeable),
+    ),
+    "reviews": (sql_check_in("verdict", ReviewVerdict),),
+    "notifications": (sql_check_in("priority", NotificationPriority),),
+    "staging_diffs": (sql_check_in("verdict", StagingDiffVerdict),),
+    "cleanups": (
+        sql_check_in("status", CleanupStatus),
+        sql_check_in("agent_verdict", CleanupAgentVerdict),
+    ),
+    "checks": (sql_check_in("status", CheckStatus),),
+    "releases": (sql_check_in("status", ReleaseStatus),),
+    "chat_messages": (sql_check_in("role", ChatRole),),
+    "routines": (
+        sql_check_in("schedule_kind", RoutineScheduleKind, nullable=False),
+        sql_check_in("notify_mode", RoutineNotifyMode, nullable=False),
+        sql_check_in("last_status", RoutineRunStatus),
+    ),
+    "routine_runs": (
+        sql_check_in("trigger", TriggerSource, nullable=False),
+        sql_check_in("status", RoutineRunStatus, nullable=False),
+    ),
+    "routine_builder_messages": ("CHECK (role IN ('user', 'assistant'))",),
+    "review_findings": (sql_check_in("status", ReviewFindingStatus, nullable=False),),
+    "gardener_runs": (
+        sql_check_in("trigger", TriggerSource, nullable=False),
+        sql_check_in("status", GardenerRunStatus, nullable=False),
+    ),
+    "gardener_proposals": (sql_check_in("status", GardenerProposalStatus, nullable=False),),
+}
+
+_EXPECTED_FKS: dict[str, set[tuple[str, str, str]]] = {
+    "config_project_repos": {("project_id", "config_projects", "CASCADE")},
+    "runs": {("ticket_gid", "tickets", "CASCADE")},
+    "prs": {("run_id", "runs", "SET NULL"), ("ticket_gid", "tickets", "CASCADE"), ("release_id", "releases", "SET NULL")},
+    "reviews": {("pr_url", "prs", "CASCADE"), ("ticket_gid", "tickets", "SET NULL")},
+    "ticket_history_event_details": {("event_id", "events", "CASCADE")},
+    "checks": {("pr_url", "prs", "CASCADE"), ("ticket_gid", "tickets", "SET NULL")},
+    "chat_messages": {("conversation_id", "chat_conversations", "CASCADE")},
+    "routine_runs": {("routine_id", "routines", "CASCADE")},
+    "routine_builder_chats": {("routine_id", "routines", "SET NULL")},
+    "routine_builder_messages": {("chat_id", "routine_builder_chats", "CASCADE")},
+    "review_findings": {("review_id", "reviews", "CASCADE")},
+    "gardener_proposals": {("run_id", "gardener_runs", "SET NULL")},
+}
+
+_REBUILD_ORDER = (
+    "config_projects",
+    "config_project_repos",
+    "tickets",
+    "notion_status_queue",
+    "config_check_runs",
+    "releases",
+    "runs",
+    "prs",
+    "reviews",
+    "review_findings",
+    "checks",
+    "ticket_history_event_details",
+    "notifications",
+    "staging_diffs",
+    "cleanups",
+    "chat_messages",
+    "routines",
+    "routine_runs",
+    "routine_builder_chats",
+    "routine_builder_messages",
+    "gardener_runs",
+    "gardener_proposals",
+)
+
+
+def _tables_missing_constraints(con) -> list[str]:
+    sql_by_name = {
+        r[0]: r[1] or ""
+        for r in con.execute("SELECT name, sql FROM sqlite_master WHERE type='table'")
+    }
+    missing: list[str] = []
+    for table in _REBUILD_ORDER:
+        ddl = sql_by_name.get(table)
+        if ddl is None:
+            continue
+        expected_checks = _EXPECTED_CHECKS.get(table, ())
+        if any(chk not in ddl for chk in expected_checks):
+            missing.append(table)
+            continue
+        expected_fks = _EXPECTED_FKS.get(table, set())
+        if expected_fks:
+            actual_fks = {(r[3], r[2], r[6].upper()) for r in con.execute(f"PRAGMA foreign_key_list({table})")}
+            if not expected_fks <= actual_fks:
+                missing.append(table)
+    return missing
+
+
+def _sanitize_legacy_data(con) -> None:
+    """Normalize invalid legacy enum strings and clean dangling foreign keys before table rebuild."""
+    # Enum values
+    con.execute(
+        f"UPDATE config_projects SET source = CASE WHEN asana_gid IS NOT NULL AND asana_gid != '' THEN 'asana' ELSE 'none' END "
+        f"WHERE source IS NOT NULL AND source NOT IN ({_enum_vals(TicketSource)})"
+    )
+    con.execute(f"UPDATE tickets SET stage=NULL WHERE stage IS NOT NULL AND stage NOT IN ({_enum_vals(Stage)})")
+    con.execute(f"DELETE FROM notion_status_queue WHERE stage != 'milestone_done' AND stage NOT IN ({_enum_vals(Stage)})")
+    con.execute(f"UPDATE config_check_runs SET status='error' WHERE status IS NOT NULL AND status NOT IN ({_enum_vals(ConfigCheckStatus)})")
+    con.execute(f"UPDATE runs SET ws_status=NULL WHERE ws_status IS NOT NULL AND ws_status NOT IN ({_enum_vals(WorkspaceStatus)})")
+    con.execute(f"UPDATE runs SET block_reason=NULL WHERE block_reason IS NOT NULL AND block_reason NOT IN ({_enum_vals(BlockReason)})")
+    _backfill_block_reason(con)
+    con.execute(f"UPDATE runs SET state='abandoned' WHERE state IS NOT NULL AND state NOT IN ({_enum_vals(RunState)})")
+    con.execute(f"UPDATE runs SET origin=NULL WHERE origin IS NOT NULL AND origin NOT IN ({_enum_vals(RunOrigin)})")
+    con.execute(f"UPDATE prs SET state='CLOSED' WHERE state IS NOT NULL AND state NOT IN ({_enum_vals(PRState)})")
+    con.execute(f"UPDATE prs SET mergeable=NULL WHERE mergeable IS NOT NULL AND mergeable NOT IN ({_enum_vals(PRMergeable)})")
+    con.execute(f"UPDATE reviews SET verdict='blocked' WHERE verdict IS NOT NULL AND verdict NOT IN ({_enum_vals(ReviewVerdict)})")
+    bad_notifs = con.execute(
+        f"SELECT id, kind, title FROM notifications WHERE priority IS NOT NULL AND priority NOT IN ({_enum_vals(NotificationPriority)})"
+    ).fetchall()
+    if bad_notifs:
+        con.executemany(
+            "UPDATE notifications SET priority=? WHERE id=?",
+            [(infer_notification_priority(r["kind"], r["title"]), r["id"]) for r in bad_notifs],
+        )
+    con.execute(f"UPDATE staging_diffs SET verdict='error' WHERE verdict IS NOT NULL AND verdict NOT IN ({_enum_vals(StagingDiffVerdict)})")
+    con.execute(f"UPDATE cleanups SET status='error' WHERE status IS NOT NULL AND status NOT IN ({_enum_vals(CleanupStatus)})")
+    con.execute(f"UPDATE cleanups SET agent_verdict=NULL WHERE agent_verdict IS NOT NULL AND agent_verdict NOT IN ({_enum_vals(CleanupAgentVerdict)})")
+    con.execute(f"UPDATE checks SET status='error' WHERE status IS NOT NULL AND status NOT IN ({_enum_vals(CheckStatus)})")
+    con.execute(f"UPDATE releases SET status='failed' WHERE status IS NOT NULL AND status NOT IN ({_enum_vals(ReleaseStatus)})")
+    con.execute(f"UPDATE chat_messages SET role=NULL WHERE role IS NOT NULL AND role NOT IN ({_enum_vals(ChatRole)})")
+    con.execute(f"UPDATE routines SET schedule_kind='interval' WHERE schedule_kind NOT IN ({_enum_vals(RoutineScheduleKind)})")
+    con.execute(f"UPDATE routines SET notify_mode='always' WHERE notify_mode NOT IN ({_enum_vals(RoutineNotifyMode)})")
+    con.execute(f"UPDATE routines SET last_status=NULL WHERE last_status IS NOT NULL AND last_status NOT IN ({_enum_vals(RoutineRunStatus)})")
+    con.execute(f"UPDATE routine_runs SET trigger='schedule' WHERE trigger NOT IN ({_enum_vals(TriggerSource)})")
+    con.execute(f"UPDATE routine_runs SET status='failed' WHERE status NOT IN ({_enum_vals(RoutineRunStatus)})")
+    con.execute("UPDATE routine_builder_messages SET role='assistant' WHERE role NOT IN ('user', 'assistant')")
+    con.execute(f"UPDATE review_findings SET status='open' WHERE status NOT IN ({_enum_vals(ReviewFindingStatus)})")
+    con.execute(f"UPDATE gardener_runs SET trigger='schedule' WHERE trigger NOT IN ({_enum_vals(TriggerSource)})")
+    con.execute(f"UPDATE gardener_runs SET status='failed' WHERE status NOT IN ({_enum_vals(GardenerRunStatus)})")
+    con.execute(f"UPDATE gardener_proposals SET status='pending' WHERE status NOT IN ({_enum_vals(GardenerProposalStatus)})")
+
+    # Dangling foreign keys
+    con.execute("DELETE FROM config_project_repos WHERE project_id IS NOT NULL AND project_id NOT IN (SELECT id FROM config_projects)")
+    con.execute("UPDATE runs SET ticket_gid=NULL WHERE ticket_gid IS NOT NULL AND ticket_gid NOT IN (SELECT gid FROM tickets)")
+    con.execute("UPDATE prs SET run_id=NULL WHERE run_id IS NOT NULL AND run_id NOT IN (SELECT id FROM runs)")
+    con.execute("UPDATE prs SET ticket_gid=NULL WHERE ticket_gid IS NOT NULL AND ticket_gid NOT IN (SELECT gid FROM tickets)")
+    con.execute("UPDATE prs SET release_id=NULL WHERE release_id IS NOT NULL AND release_id NOT IN (SELECT id FROM releases)")
+    con.execute("UPDATE reviews SET pr_url=NULL WHERE pr_url IS NOT NULL AND pr_url NOT IN (SELECT url FROM prs)")
+    con.execute("UPDATE reviews SET ticket_gid=NULL WHERE ticket_gid IS NOT NULL AND ticket_gid NOT IN (SELECT gid FROM tickets)")
+    con.execute("DELETE FROM checks WHERE pr_url IS NOT NULL AND pr_url NOT IN (SELECT url FROM prs)")
+    con.execute("UPDATE checks SET ticket_gid=NULL WHERE ticket_gid IS NOT NULL AND ticket_gid NOT IN (SELECT gid FROM tickets)")
+    con.execute("DELETE FROM ticket_history_event_details WHERE event_id NOT IN (SELECT id FROM events)")
+    con.execute("DELETE FROM chat_messages WHERE conversation_id IS NOT NULL AND conversation_id NOT IN (SELECT id FROM chat_conversations)")
+    con.execute("DELETE FROM routine_runs WHERE routine_id NOT IN (SELECT id FROM routines)")
+    con.execute("UPDATE routine_builder_chats SET routine_id=NULL WHERE routine_id IS NOT NULL AND routine_id NOT IN (SELECT id FROM routines)")
+    con.execute("DELETE FROM routine_builder_messages WHERE chat_id NOT IN (SELECT id FROM routine_builder_chats)")
+    con.execute("DELETE FROM review_findings WHERE review_id NOT IN (SELECT id FROM reviews)")
+    con.execute("UPDATE gardener_proposals SET run_id=NULL WHERE run_id IS NOT NULL AND run_id NOT IN (SELECT id FROM gardener_runs)")
+
+
+def _create_rebuild_table(con, table: str, temp_name: str) -> None:
+    base_ddl = _SCHEMA_TABLES[table]
+    # Replace table name in CREATE TABLE IF NOT EXISTS <table>
+    ddl = re.sub(
+        rf"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+{re.escape(table)}\b",
+        f"CREATE TABLE {temp_name}",
+        base_ddl,
+        count=1,
+        flags=re.I,
+    )
+    con.execute(ddl)
+    existing = _cols(con, temp_name)
+    extra_cols = dict(_COLUMNS.get(table, {}))
+    if table == "events":
+        extra_cols.setdefault("actor", "TEXT")
+    for col, typ in extra_cols.items():
+        if col not in existing:
+            con.execute(f"ALTER TABLE {temp_name} ADD COLUMN {col} {typ}")
+
+
+def _rebuild_table(con, table: str) -> None:
+    temp_name = f"__rebuild_{table}"
+    con.execute(f"DROP TABLE IF EXISTS {temp_name}")
+    _create_rebuild_table(con, table, temp_name)
+    old_cols = [r[1] for r in con.execute(f"PRAGMA table_info({table})")]
+    new_cols = {r[1] for r in con.execute(f"PRAGMA table_info({temp_name})")}
+    common = [c for c in old_cols if c in new_cols]
+    col_list = ", ".join(common)
+    con.execute(f"INSERT INTO {temp_name} ({col_list}) SELECT {col_list} FROM {table}")
+
+    has_seq = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'").fetchone()
+    old_seq = None
+    if has_seq:
+        row = con.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (table,)).fetchone()
+        if row is not None:
+            old_seq = row[0]
+
+    con.execute(f"DROP TABLE {table}")
+    con.execute(f"ALTER TABLE {temp_name} RENAME TO {table}")
+
+    if old_seq is not None:
+        cur_seq = con.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (table,)).fetchone()
+        if cur_seq is None:
+            con.execute("INSERT INTO sqlite_sequence(name, seq) VALUES(?, ?)", (table, old_seq))
+        elif cur_seq[0] < old_seq:
+            con.execute("UPDATE sqlite_sequence SET seq=? WHERE name=?", (old_seq, table))
+
+    for idx_ddl in _SCHEMA_INDEXES.get(table, ()):
+        con.execute(idx_ddl)
+
+
+def _migrate_constraints(con) -> None:
+    if con.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+        return
+    if con.in_transaction:
+        con.commit()
+    prev_fk = con.execute("PRAGMA foreign_keys").fetchone()[0]
+    if prev_fk:
+        con.execute("PRAGMA foreign_keys=OFF")
+    try:
+        with _write(con):
+            if con.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+                return
+            _backfill_block_reason(con)
+            to_rebuild = _tables_missing_constraints(con)
+            if to_rebuild:
+                _sanitize_legacy_data(con)
+                for table in to_rebuild:
+                    _rebuild_table(con, table)
+            fk_errors = con.execute("PRAGMA foreign_key_check").fetchall()
+            if fk_errors:
+                raise sqlite3.IntegrityError(f"foreign key check failed after migration: {fk_errors[:5]}")
+            con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    finally:
+        if prev_fk:
+            con.execute("PRAGMA foreign_keys=ON")
+
+
 def migrate_schema(con, refresh_project_map):
     """Use the presence of columns as markers. TP-152 precedes TP-91's event, and TP-91 precedes chat backfills."""
     # TP-152 records the dashboard actor. System events leave it NULL.
@@ -202,14 +559,19 @@ def migrate_schema(con, refresh_project_map):
     _ensure_routine_tables(con)
     _ensure_review_findings_tables(con)
     _ensure_gardener_tables(con)
-    if next(_missing_columns(con), None) is None:
-        return
-    with _write(con):
-        added = set()
-        for table, col, typ in _missing_columns(con):
-            con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
-            added.add((table, col))
-        _backfill(con, added)
+    if next(_missing_columns(con), None) is not None:
+        with _write(con):
+            added = set()
+            for table, col, typ in _missing_columns(con):
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+                added.add((table, col))
+            _backfill(con, added)
+    existing_indexes = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    if not _EVENTS_INDEXES <= existing_indexes:
+        with _write(con):
+            con.execute("CREATE INDEX IF NOT EXISTS events_tick_id ON events(tick_id)")
+            con.execute("CREATE INDEX IF NOT EXISTS events_run_id ON events(run_id)")
+    _migrate_constraints(con)
 
 
 def _backfill(con, added):
@@ -234,6 +596,8 @@ def _backfill(con, added):
                 "UPDATE notifications SET priority=? WHERE id=?",
                 [(infer_notification_priority(r["kind"], r["title"]), r["id"]) for r in rows],
             )
+    if ("runs", "block_reason") in added:
+        _backfill_block_reason(con)
 
 
 # TP-121 moved the two defaults above under ~/tp-work. An install from before that keeps these (pin_legacy_roots).

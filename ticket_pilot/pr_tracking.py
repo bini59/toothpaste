@@ -1,52 +1,43 @@
 """Track ticket PRs and run status from worktrees, agents and GitHub."""
 from __future__ import annotations
 
+import contextvars
 import os
-import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
+from . import contracts
 from . import metrics_usage as MU
-from . import milestone as M
+from . import milestone_state as M
 from . import notifications as N
 from . import runner as R
 from . import wake
-from .core import db, event, feature_base, gh_json, meta_set, now, orca_json, repo_rules, run, settings
+from .config_runtime import feature_base, repo_rules, settings
+from .effects import active_effects
+from .integrations.github import gh_json
+from .proc import run
+from .storage.db import db
+from .storage.queries import latest_run, repo_paths, run_pr  # noqa: F401
+from .storage.records import event, meta_set, now
+from .domain import (
+    VIOLATION_PREFIX,
+    BlockReason,
+    PRState,
+    RunState,
+    Stage,
+    WorkspaceStatus,
+    infer_block_reason,
+)
 
 
-# ws_comment prefix of a run that broke a brief rule (audit_pushes / merged during the agent); shows as 막힘
-VIOLATION = "BLOCKED: 규칙 위반"
+def _now_time() -> float:
+    eff = active_effects()
+    return eff.clock.time() if eff is not None else time.time()
+
+# ws_comment prefix of a run that broke a brief rule (_audit_repo_pushes / merged during the agent); shows as 막힘
+VIOLATION = VIOLATION_PREFIX
 SCAN_MAX_WORKERS = 6
-
-
-def latest_run(con, gid):
-    return con.execute("SELECT * FROM runs WHERE ticket_gid=? ORDER BY id DESC LIMIT 1", (gid,)).fetchone()
-
-
-def run_pr(con, run_id):
-    return con.execute("SELECT * FROM prs WHERE run_id=? ORDER BY number DESC LIMIT 1", (run_id,)).fetchone()
-
-
-def repo_paths(con) -> list[tuple[str, str]]:
-    return [(r["name"], r["path"]) for r in con.execute("SELECT name, path FROM repos")]
-
-
-def legacy(r) -> bool:
-    """A run whose agent Orca launched before the local runner (runs.terminal is an Orca terminal handle).
-    Its status still comes from Orca's workspace status until tp relaunches it (rework, conflict, unblock)."""
-    return bool(r["terminal"]) and not R.is_handle(r["terminal"]) and shutil.which("orca") is not None
-
-
-def mirror_orca(r, status: str, comment: str, unread: bool = False) -> None:
-    """Keep a legacy run's Orca workspace status in step with the DB, so scan() does not copy an old value back."""
-    if not legacy(r) or not r["worktree_path"]:
-        return
-    try:
-        orca_json(["worktree", "set", "--worktree", f"path:{r['worktree_path']}", "--workspace-status", status,
-                   *(["--unread"] if unread else []), "--comment", comment[:240]], timeout=60)
-    except Exception:  # noqa: BLE001  (Orca gone or the worktree unknown to it: the DB still has the status)
-        pass
 
 
 def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None) -> dict:
@@ -86,48 +77,37 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
     active_repos = {r["repo"] for r in runs if r["repo"]}
     wt_repos = [(name, path) for name, path in repo_paths(con) if name in active_repos]
     by_path = {w["path"]: w for w in R.worktrees(wt_repos)} if wt_repos else {}
-    orca_wts = None
-    if any(legacy(r) and (os.path.realpath(r["worktree_path"]) if r["worktree_path"] else None) in by_path for r in runs):
-        try:
-            lst = orca_json(["worktree", "list"])
-            orca_wts = {os.path.realpath(x.get("path") or ""): x for x in (lst.get("worktrees", lst) if isinstance(lst, dict) else lst)}
-        except Exception:  # noqa: BLE001
-            orca_wts = {}
     live_runs = []
     for r in runs:
         path = os.path.realpath(r["worktree_path"]) if r["worktree_path"] else None
         w = by_path.get(path)
         if not w:
-            con.execute("UPDATE runs SET state='abandoned', updated_at=? WHERE id=?", (now(), r["id"]))
-            event(con, "abandoned", f"run {r['id']} worktree gone ({r['worktree_name']})", r["ticket_gid"])
+            con.execute("UPDATE runs SET state=?, updated_at=? WHERE id=?", (RunState.ABANDONED, now(), r["id"]))
+            event(con, "abandoned", f"run {r['id']} worktree gone ({r['worktree_name']})", r["ticket_gid"],
+                  run_id=r["id"], data={"reason": "worktree_gone", "repo": r["repo"], "worktree": r["worktree_name"]})
             continue
         branch = w["branch"] or r["branch"]
         con.execute("UPDATE runs SET branch=?, updated_at=? WHERE id=?", (branch, now(), r["id"]))
-        if legacy(r):
-            ow = (orca_wts or {}).get(path)
-            if ow:
-                status, comment = ow.get("workspaceStatus"), ow.get("comment")
-                if (status, comment) != (r["ws_status"], r["ws_comment"]):
-                    N.preserve_block(con, r)
-                    if status == "todo" and (comment or "").upper().startswith("BLOCKED"):
-                        if not N.matches_block(N.latest_block(con, r["ticket_gid"]), comment):
-                            block_id = N.blocked(con, r["ticket_gid"], comment, r["repo"])
-                            event(con, "ws_set_blocked", "Orca workspace status: BLOCKED", r["ticket_gid"], block_id=block_id)
-                    else:
-                        N.read_blocked(con, r["ticket_gid"])
-                con.execute("UPDATE runs SET ws_status=?, ws_comment=? WHERE id=?",
-                            (status, comment, r["id"]))
         live_runs.append((r, branch))
     con.commit()
 
     # Phase 1: parallel GitHub PR queries (no SQLite access in worker threads)
     pr_tasks = [(r["id"], r["github"], branch) for r, branch in live_runs if r["github"] and branch]
     fetched_prs: dict[int, object] = {}
-    if len(pr_tasks) > 1:
+    eff = active_effects()
+    if len(pr_tasks) == 1 or (len(pr_tasks) > 1 and eff is not None and eff.deterministic):
+        for rid, gh, br in pr_tasks:
+            try:
+                fetched_prs[rid] = _fetch_prs(gh, br)
+            except Exception as exc:  # noqa: BLE001
+                fetched_prs[rid] = exc
+    elif len(pr_tasks) > 1:
+        parent_ctx = contextvars.copy_context()
+
         def fetch_one_pr(spec):
             rid, gh, br = spec
             try:
-                return rid, _fetch_prs(gh, br)
+                return rid, parent_ctx.copy().run(_fetch_prs, gh, br)
             except Exception as exc:  # noqa: BLE001
                 return rid, exc
 
@@ -158,23 +138,25 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
         grp["specs"].append((r["id"], branch, r["ticket_key"], r["created_at"]))
 
     audit_results: dict[str, tuple[dict | None, Exception | None]] = {}
-    if len(audit_groups) > 1:
+    if len(audit_groups) == 1 or (len(audit_groups) > 1 and eff is not None and eff.deterministic):
+        for key, grp in audit_groups.items():
+            try:
+                audit_results[key] = (_audit_repo_pushes(grp["path"], grp["bases"], grp["specs"]), None)
+            except Exception as exc:  # noqa: BLE001
+                audit_results[key] = (None, exc)
+    elif len(audit_groups) > 1:
+        parent_ctx = contextvars.copy_context()
+
         def audit_one_repo(item):
             key, grp = item
             try:
-                return key, (_audit_repo_pushes(grp["path"], grp["bases"], grp["specs"]), None)
+                return key, (parent_ctx.copy().run(_audit_repo_pushes, grp["path"], grp["bases"], grp["specs"]), None)
             except Exception as exc:  # noqa: BLE001
                 return key, (None, exc)
 
         with ThreadPoolExecutor(max_workers=min(SCAN_MAX_WORKERS, len(audit_groups))) as pool:
             for key, res_pair in pool.map(audit_one_repo, audit_groups.items()):
                 audit_results[key] = res_pair
-    elif len(audit_groups) == 1:
-        key, grp = next(iter(audit_groups.items()))
-        try:
-            audit_results[key] = (_audit_repo_pushes(grp["path"], grp["bases"], grp["specs"]), None)
-        except Exception as exc:  # noqa: BLE001
-            audit_results[key] = (None, exc)
 
     for key, grp in audit_groups.items():
         hits, err = audit_results.get(key, ({}, None))
@@ -229,7 +211,8 @@ def _retarget_pr(con, r, t, pr) -> None:
     run(["gh", "api", "-X", "PATCH", f"repos/{r['github']}/pulls/{pr['number']}", "-f", f"base={target}"], timeout=120)
     pr["baseRefName"] = target
     pr["mergeable"] = None  # GitHub computed it against the old base.
-    event(con, "retarget", f"PR #{pr['number']} base {old_base} -> {target}", r["ticket_gid"])
+    event(con, "retarget", f"PR #{pr['number']} base {old_base} -> {target}", r["ticket_gid"],
+          run_id=r["id"], data={"pr_number": pr["number"], "old_base": old_base, "new_base": target})
 
 
 def _fetch_prs(github: str, branch: str):
@@ -283,9 +266,10 @@ def refresh_prs(con, r, branch, *, prefetched=None) -> int:
                               (r["ticket_gid"], f"%{p['headRefOid'][:7]}%")).fetchone()
             if t and not was:  # one event per head commit, not one per scan
                 event(con, "conflict", f"{t['key']}: PR #{p['number']} ({p['headRefOid'][:7]}) conflicts with "
-                                       f"{p.get('baseRefName')}; resolve it, re-review, then approve again", r["ticket_gid"])
-        if p["state"] in ("MERGED", "CLOSED"):
-            con.execute("UPDATE runs SET state='finished', updated_at=? WHERE id=?", (now(), r["id"]))
+                                       f"{p.get('baseRefName')}; resolve it, re-review, then approve again", r["ticket_gid"],
+                      run_id=r["id"], data={"pr_number": p["number"], "head_sha": p["headRefOid"], "base": p.get("baseRefName")})
+        if p["state"] in (PRState.MERGED, PRState.CLOSED):
+            con.execute("UPDATE runs SET state=?, updated_at=? WHERE id=?", (RunState.FINISHED, now(), r["id"]))
         con.commit()
     return found_prs
 
@@ -300,29 +284,36 @@ def agent_exits(con, *, run_ids=None) -> None:
     for r in con.execute("SELECT * FROM runs WHERE state='active' AND (ws_status='in-progress' OR ws_status IS NULL) "
                          f"AND terminal IS NOT NULL{where_ids}", params).fetchall():
         if not R.is_handle(r["terminal"]):
-            continue  # legacy Orca run: Orca's workspace status (scan) decides
+            continue  # ignore non-runner terminal handles
         alive, code = R.agent_state(r["terminal"])
         stopped_at = None
         if alive:
             started = R.started_at(r["terminal"])
-            if not (limit and started and time.time() - started > limit * 60):
+            now_ts = _now_time()
+            if not (limit and started and now_ts - started > limit * 60):
                 continue
             R.stop(r["terminal"])
-            stopped_at, code = time.time(), None
+            stopped_at, code = _now_time(), None
         timed_out = stopped_at is not None
         pr = run_pr(con, r["id"])
         log_path = r["terminal"].split(" ", 1)[-1]
-        if code == 0 and pr and pr["state"] == "OPEN" and not timed_out:
-            st, msg = "in-review", f"PR #{pr['number']} ready (agent exited)"
+        if code == 0 and pr and pr["state"] == PRState.OPEN and not timed_out:
+            st, msg, reason = WorkspaceStatus.IN_REVIEW, f"PR #{pr['number']} ready (agent exited)", None
         else:
             said = R.last_message(r["terminal"], final_only=True, end=stopped_at)
             how = (f"agent stopped after {limit} min (agent_max_min) without marking the PR ready; log {log_path}"
                    if timed_out else f"agent exited (code {code}) without marking the PR ready; log {log_path}")
-            st, msg = "todo", (f"BLOCKED: {said}" + "\n" + f"({how})" if said else f"BLOCKED: {how}")
-        con.execute("UPDATE runs SET ws_status=?, ws_comment=?, updated_at=? WHERE id=?", (st, msg, now(), r["id"]))
-        block_id = N.blocked(con, r["ticket_gid"], msg, r["repo"]) if st == "todo" else None
+            st = WorkspaceStatus.TODO
+            msg = f"BLOCKED: {said}" + "\n" + f"({how})" if said else f"BLOCKED: {how}"
+            reason = BlockReason.AGENT_TIMEOUT if timed_out else BlockReason.AGENT_EXIT
+        con.execute(
+            "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=?, updated_at=? WHERE id=?",
+            (st, msg, reason, now(), r["id"]),
+        )
+        block_id = N.blocked(con, r["ticket_gid"], msg, r["repo"]) if st == WorkspaceStatus.TODO else None
         event(con, "agent_timeout" if timed_out else "agent_exit", f"{r['worktree_name']}: {msg[:300]}", r["ticket_gid"],
-              block_id=block_id)
+              block_id=block_id, run_id=r["id"],
+              data={"repo": r["repo"], "ws_status": st, "block_reason": reason, "exit_code": code, "timed_out": timed_out})
         MU.workspace_signal(con, r["terminal"], exit_event=True)
 
 
@@ -338,9 +329,13 @@ def flag_violation(con, r, what: str, ref: str) -> bool:
         R.stop(r["terminal"])
     t = con.execute("SELECT key FROM tickets WHERE gid=?", (r["ticket_gid"],)).fetchone()
     msg = f"{VIOLATION}: {what}. 확인한 뒤 답장(이어서 진행)하거나 그만두기를 눌러 주세요."
-    con.execute("UPDATE runs SET ws_status='todo', ws_comment=?, updated_at=? WHERE id=?", (msg, now(), r["id"]))
+    con.execute(
+        "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=?, updated_at=? WHERE id=?",
+        (WorkspaceStatus.TODO, msg, BlockReason.VIOLATION, now(), r["id"]),
+    )
     block_id = N.blocked(con, r["ticket_gid"], msg, r["repo"])
-    event(con, "violation", f"{t['key'] if t else r['worktree_name']}: {what} ({ref})", r["ticket_gid"], block_id=block_id)
+    event(con, "violation", f"{t['key'] if t else r['worktree_name']}: {what} ({ref})", r["ticket_gid"],
+          block_id=block_id, run_id=r["id"], data={"repo": r["repo"], "ref": ref})
     return True
 
 
@@ -354,7 +349,7 @@ def _during_agent(handle: str | None, merged_at: str) -> bool:
         ts = datetime.fromisoformat(merged_at.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return False
-    return start <= ts <= (end or time.time()) + 60
+    return start <= ts <= (end or _now_time()) + 60
 
 
 BASE_NAMES = {"main", "master", "staging", "dev", "develop", "production"}
@@ -403,24 +398,8 @@ def _audit_repo_pushes(repo_path: str, base_branches: set[str],
     return hits
 
 
-def audit_pushes(con, r, branch: str | None) -> None:
-    """A commit of this ticket ("[KEY] ..." subject, the brief's commit format) on a base branch while its PR is not
-    merged = the agent pushed there directly. Checked on every scan of an active run."""
-    pr = run_pr(con, r["id"])
-    if pr and pr["state"] == "MERGED":
-        return
-    t = con.execute("SELECT key FROM tickets WHERE gid=?", (r["ticket_gid"],)).fetchone()
-    rp = con.execute("SELECT path FROM repos WHERE name=?", (r["repo"],)).fetchone()
-    if not (t and t["key"] and rp and rp["path"] and os.path.isdir(rp["path"])):
-        return
-    hits = _audit_repo_pushes(rp["path"], _base_branches(r["repo"]), [(r["id"], branch, t["key"], r["created_at"])])
-    if hit := hits.get(r["id"]):
-        b, sha7 = hit
-        flag_violation(con, r, f"[{t['key']}] 커밋 {sha7}이 PR 없이 {b} 브랜치에 바로 올라갔어요", sha7)
-
-
 def ws_set(status: str, comment: str, path: str = ".", *, restage) -> None:
-    """Completion signal from the agent inside its worktree (replaces Orca's workspace status):
+    """Completion signal from the agent inside its worktree:
     in-review = PR ready for the AI review, todo + "BLOCKED: ..." = needs the owner."""
     top = os.path.realpath(run(["git", "-C", path, "rev-parse", "--show-toplevel"]).stdout.strip())
     con = db()
@@ -433,19 +412,27 @@ def ws_set(status: str, comment: str, path: str = ".", *, restage) -> None:
         if not rows:
             raise SystemExit(f"no active ticket run for {top}")
         for r in rows:
-            changed = (status, comment) != (r["ws_status"], r["ws_comment"])
+            reason = infer_block_reason(comment) if status == WorkspaceStatus.TODO else None
+            contracts.check_ws_set_contract(status, comment, reason)
+            changed = (status, comment, reason) != (r["ws_status"], r["ws_comment"], r["block_reason"])
             if changed:
                 N.preserve_block(con, r)
-            con.execute("UPDATE runs SET ws_status=?, ws_comment=?, updated_at=? WHERE id=?", (status, comment, now(), r["id"]))
+            con.execute(
+                "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=?, updated_at=? WHERE id=?",
+                (status, comment, reason, now(), r["id"]),
+            )
             MU.workspace_signal(con, r["terminal"])
-            if status == "todo" and comment.upper().startswith("BLOCKED"):
+            if reason is not None:
                 if changed or not N.matches_block(N.latest_block(con, r["ticket_gid"]), comment):
                     block_id = N.blocked(con, r["ticket_gid"], comment, r["repo"])
-                    event(con, "ws_set_blocked", "ws-set --status todo: BLOCKED", r["ticket_gid"], block_id=block_id)
+                    event(con, "ws_set_blocked", "ws-set --status todo: BLOCKED", r["ticket_gid"],
+                          block_id=block_id, run_id=r["id"],
+                          data={"repo": r["repo"], "ws_status": status, "block_reason": str(reason)})
             else:  # the agent moved on (e.g. in-review after the owner's answer): nothing waits for them
                 N.read_blocked(con, r["ticket_gid"])
                 if changed and comment:
-                    event(con, "agent_message", f"ws-set --status {status}", r["ticket_gid"], detail=comment)
+                    event(con, "agent_message", f"ws-set --status {status}", r["ticket_gid"],
+                          detail=comment, run_id=r["id"], data={"repo": r["repo"], "ws_status": status})
     # read the just-pushed head now: a stale head/mergeable would show the old review until the next scan
     for r in rows:
         try:
@@ -456,7 +443,7 @@ def ws_set(status: str, comment: str, path: str = ".", *, restage) -> None:
     con.commit()
     targets = ["review"]
     if any((row := con.execute("SELECT stage FROM tickets WHERE gid=?", (r["ticket_gid"],)).fetchone())
-           and row["stage"] == "conflict" for r in rows):
+           and row["stage"] == Stage.CONFLICT for r in rows):
         targets.append("dispatch")
     wake.notify(targets, reason=f"ws-set:{status}", con=con,
                 ticket_gids=[r["ticket_gid"] for r in rows], run_ids=[r["id"] for r in rows])

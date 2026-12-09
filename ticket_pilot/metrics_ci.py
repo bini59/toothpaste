@@ -22,7 +22,9 @@ from collections import defaultdict
 from statistics import mean
 from urllib.parse import quote
 
-from .core import GitHubNotConnected, gh_api, meta_get, meta_set
+from .config_runtime import repo_rules
+from .integrations.github import GitHubNotConnected, gh_api
+from .storage.records import meta_get, meta_set
 from .metrics_usage import timestamp
 
 STATUS = "metrics_ci_status"
@@ -246,7 +248,6 @@ def collect(con, *, now=None, rules=None):
     CI / CD values empty only when GitHub is not connected or every repo failed."""
     now = time.time() if now is None else now
     if rules is None:
-        from .core import repo_rules
         rules = repo_rules()
     repos = con.execute("SELECT name,github FROM repos WHERE github IS NOT NULL AND github!='' ORDER BY name").fetchall()
     if not repos:

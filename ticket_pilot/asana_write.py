@@ -11,7 +11,13 @@ from __future__ import annotations
 import os
 import sqlite3
 
-from .core import NO_WORKSPACE, asana, db, event, settings
+from .config_runtime import settings
+from .domain import TicketSource, is_milestone_gid, issue_ref, ticket_source
+from .integrations.asana import NO_WORKSPACE, asana
+from .proc import run
+from .storage.db import db
+from .storage.queries import latest_run, run_pr
+from .storage.records import event
 
 
 class CreateRecordError(RuntimeError):
@@ -190,3 +196,32 @@ def update(ref: str, completed: str | None = None, assignee: str | None = None, 
     shown += [f"title '{body['name'][:60]}'"] if "name" in body else []
     shown += ["notes"] if "notes" in body else []
     _log(con, actor, f"updated {label}: {', '.join(shown)}", gid)
+
+
+def _gh(args: list[str], cwd: str | None = None, timeout: int = 180):
+    return run(["gh", *args], cwd=cwd, timeout=timeout)
+
+
+def complete_ticket(con: sqlite3.Connection, ticket_gid: str, *, pr_url: str | None = None) -> str | None:
+    """Complete an Asana, GitHub issue, or Notion ticket once its change is verified in production."""
+    if is_milestone_gid(ticket_gid):
+        raise ValueError(f"milestone ticket must be completed via milestone.complete_asana: {ticket_gid}")
+    if pr_url is not None:
+        latest = latest_run(con, ticket_gid)
+        if latest:
+            current = run_pr(con, latest["id"])
+            if not current or current["url"] != pr_url:
+                return None
+    try:
+        ref = issue_ref(ticket_gid)
+        if ref:
+            _gh(["issue", "close", ref[1], "--repo", ref[0], "--comment", "Live in production (ticket-pilot)."])
+        elif ticket_source(ticket_gid) != TicketSource.NOTION:  # Notion writes its configured done status after the local commit.
+            asana("PUT", f"/tasks/{ticket_gid}", body={"completed": True})
+        con.execute("UPDATE tickets SET completed=1 WHERE gid=?", (ticket_gid,))
+        con.commit()
+        return None
+    except Exception as e:  # noqa: BLE001
+        if con.in_transaction:
+            con.rollback()
+        return str(e)[:200]

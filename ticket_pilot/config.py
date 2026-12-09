@@ -6,7 +6,7 @@ Every change goes through save(): validate -> write -> settings_history -> backu
 
 Scopes (CLI paths and POST /api/config):
   global            settings.json top level (deploy without its repos) + hidden_projects
-  repo.<name>       path, github, description, setup, worktree_base, orca_repo_id (legacy), dev, depends_on, checks, ci,
+  repo.<name>       path, github, description, setup, worktree_base, dev, depends_on, checks, ci,
                     review, deploy, links (the projects it belongs to)
   project.<id>      a project (TP-91): name, source (asana | github | notion | none), asana_gid or notion filters, repos
                     [{repo, role, default}], confidence / note. Its repos can also be edited through repo.<name>.links
@@ -62,9 +62,23 @@ from .config_store import (  # noqa: F401
     scope_value,
     view,
 )
-from .config_trials import _alive, base_ref, check_runs  # noqa: F401
+from .config_trials import (  # noqa: F401
+    _alive,
+    base_ref,
+    canary_status,
+    check_runs,
+    dry_run_config_change,
+    is_canary_repo,
+    plan_canary_rollout,
+    plan_check_run,
+    promote_canary_rollout,
+    rollback_canary_rollout,
+    start_canary_rollout,
+)
 from .config_validation import _int, _num, _text, preview_agents  # noqa: F401
-from .core import ROOT, db, event, now  # noqa: F401
+from .runtime import ROOT  # noqa: F401
+from .storage.db import db  # noqa: F401
+from .storage.records import event, now  # noqa: F401
 from .storage.settings_backup import BACKUP_KEEP  # noqa: F401
 
 
@@ -85,10 +99,6 @@ def _agent_conf_errors(path, ag, inherit, *, models=None) -> list[str]:
 def validate(doc: dict, old: dict | None = None, *, con=None) -> list[str]:
     """Problems with doc (empty = valid). Paths are checked on disk only where they are new or changed."""
     return config_validation.validate(doc, old, con=con, models_loader=agent_models)
-
-
-def _db():
-    return config_store._db(db_fn=db)
 
 
 def backup(con) -> Path:
@@ -153,10 +163,6 @@ def start_check_run(repo: str) -> int:
     return config_trials.start_check_run(repo, db_fn=db, base_ref_fn=base_ref)
 
 
-def _start_check_run(con, repo, K) -> int:
-    return config_trials._start_check_run(con, repo, K, base_ref_fn=base_ref)
-
-
 def record_check_run(rid: int, repo: str, ref: str):
     """Body of the detached trial: fetch the base branch, run the checks (checks.baseline), store the result."""
     return config_trials.record_check_run(rid, repo, ref, db_fn=db)
@@ -174,7 +180,3 @@ def repo_info(repo: str) -> dict | None:
 
 def api_state() -> dict:
     return config_trials.api_state(db_fn=db, backup_dir_fn=backup_dir)
-
-
-def _api_state(con) -> dict:
-    return config_trials._api_state(con, backup_dir_fn=backup_dir)

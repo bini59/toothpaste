@@ -20,9 +20,17 @@ from __future__ import annotations
 import os
 from datetime import datetime
 
+from . import contracts
 from . import milestone as M
 from . import notifications as N
-from .core import db, event, gh_json, now, repo_rules, run
+from .config_runtime import repo_rules
+from .integrations.github import gh_json
+from .milestone import complete_asana
+from .proc import run
+from .release_ops import _aws as aws
+from .staging import active_release_pr_urls, restage
+from .storage.db import db
+from .storage.records import event, now
 
 
 def track_rc(rr: dict) -> dict:
@@ -37,7 +45,6 @@ def track_config() -> dict[str, dict]:
 
 
 def _aws(args: list[str]) -> dict:
-    from .release import _aws as aws  # one place for the PYTHONHOME/PYTHONPATH workaround
     return aws(args)
 
 
@@ -97,8 +104,6 @@ def _cherry_picked(repo_path: str | None, github: str, number: int, head: str, d
 
 
 def track_deploys(log=print) -> int:
-    from .pipeline import active_release_pr_urls, restage
-
     con = db()
     restage(con)
     con.commit()
@@ -131,6 +136,8 @@ def track_deploys(log=print) -> int:
             if not sha or sha == p["track_sha"]:  # nothing new deployed since the last check
                 continue
             ok = _ancestor(p["github"], p["merge_sha"], sha) or _cherry_picked(p["repo_path"], p["github"], p["number"], p["head_sha"], sha)
+            if ok:
+                contracts.check_prod_mark_pre(p["state"])
             updated = con.execute("""UPDATE prs SET track_sha=?, prod_at=?, prod_note=?
                                      WHERE url=? AND prod_at IS NULL AND release_id IS NULL""",
                                   (sha, now() if ok else None, how if ok else None, p["url"]))
@@ -138,10 +145,10 @@ def track_deploys(log=print) -> int:
             con.commit()
             if ok and changed:
                 shipped += 1
-                from .release import complete_asana
                 err = complete_asana(con, p["ticket_gid"], pr_url=p["url"])
                 event(con, "release", f"{p['key']}: PR #{p['number']} is live in production ({how})"
-                                      + (f"; Asana 완료 처리 실패: {err}" if err else ""), p["ticket_gid"])
+                                      + (f"; Asana 완료 처리 실패: {err}" if err else ""), p["ticket_gid"],
+                      run_id=p["run_id"], data={"pr_number": p["number"], "repo": p["repo"], "track_sha": sha})
                 N.add(con, "deploy_done", f"{p['key']} 프로덕션 반영", f"PR #{p['number']} ({how})", "#release",
                       p["ticket_gid"], priority="info")
                 log(f"track {p['key']}: PR #{p['number']} live ({how})")

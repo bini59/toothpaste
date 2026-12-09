@@ -1,0 +1,25 @@
+{
+  "invalid_bool_as_int": [
+    "global.max_active_runs: 1~10 사이 정수여야 해요"
+  ],
+  "invalid_ci_and_active_checks": [
+    "repo.app.ci: GitHub 검사 읽기(ci)와 로컬 검사 명령(checks)은 같이 쓸 수 없어요. 하나를 끄세요"
+  ],
+  "invalid_duplicate_project_and_asana_gid": [
+    "project.proj-a: 같은 id의 프로젝트가 두 번 있어요",
+    "project.proj-a.asana_gid: 같은 Asana 프로젝트가 두 프로젝트에 연결돼 있어요"
+  ],
+  "invalid_port_below_1024": [
+    "global.dashboard_port: 1024~65535 사이 정수여야 해요"
+  ],
+  "invalid_promote_without_staging": [
+    "repo.app.deploy.staging: staging/promote/all 모드나 train, pr_into_staging을 쓰려면 staging 브랜치가 필요해요"
+  ],
+  "invalid_reserved_unsorted_project_id": [
+    "project.unsorted: id는 영문 소문자, 숫자, - 로 40자 이내예요 ('unsorted'는 미분류용이라 못 써요)"
+  ],
+  "invalid_ultracode_on_codex": [
+    "global.agents.work.ultracode: claude에서만 켤 수 있어요"
+  ],
+  "valid_baseline": []
+}

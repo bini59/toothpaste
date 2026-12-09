@@ -2,17 +2,19 @@
 from __future__ import annotations
 
 import fcntl
+import inspect
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import core
+from . import runtime
+from .effects import active_clock, active_effects
+from .storage import records
 
 AUTOMATION_TARGETS = ("dispatch", "review", "diff", "cleanup", "gardener")
 TARGETS = ("dispatch", "review", "diff", "cleanup", "gardener", "release")
@@ -31,7 +33,7 @@ def _db_path(con=None) -> Path | None:
         row = con.execute("PRAGMA database_list").fetchone()
         db_path = row[2] if row else ""
         return Path(db_path) if db_path else None
-    return core.DB_PATH
+    return runtime.DB_PATH
 
 
 def _resolve_base(*, con=None, base=None) -> Path | None:
@@ -94,7 +96,7 @@ def ready_targets(payload: dict | None, *, now_ts: float | None = None, debounce
                   max_wait_s: float = MAX_DEBOUNCE_S, respect_debounce: bool = True) -> list[str]:
     if not payload or not payload.get("targets"):
         return []
-    t = time.time() if now_ts is None else now_ts
+    t = active_clock().time() if now_ts is None else now_ts
     due_at = payload.get("due_at") or {}
     out: list[str] = []
     for tgt in payload["targets"]:
@@ -116,7 +118,7 @@ def wait_remaining(payload: dict | None, *, now_ts: float | None = None, debounc
                    max_wait_s: float = MAX_DEBOUNCE_S) -> float | None:
     if not payload or not payload.get("targets"):
         return None
-    t = time.time() if now_ts is None else now_ts
+    t = active_clock().time() if now_ts is None else now_ts
     rem = min(_target_ready_at(payload, tgt, debounce_s=debounce_s, max_wait_s=max_wait_s) - t
               for tgt in payload["targets"])
     return 0.0 if rem <= 0 else rem
@@ -250,7 +252,7 @@ def request(targets, reason: str = "", *, con=None, base=None, spawn: bool = Fal
     if p is None:
         return None
     sig = signal_path(base=p)
-    ts = time.time() if now_ts is None else float(now_ts)
+    ts = active_clock().time() if now_ts is None else float(now_ts)
     delay = float(delay_s or 0.0)
     with _signal_lock(p):
         existing = _read_signal(sig) or {}
@@ -307,7 +309,8 @@ def request(targets, reason: str = "", *, con=None, base=None, spawn: bool = Fal
             payload["scope"] = scope
         _write_atomic(sig, payload)
     nudge()
-    if spawn and not core.docker() and not watcher_running(base=p):
+    eff = active_effects()
+    if spawn and not runtime.docker() and not (eff is not None and eff.deterministic) and not watcher_running(base=p):
         try:
             spawn_drain(base=p)
         except OSError:
@@ -325,11 +328,11 @@ def notify(targets, reason: str = "", *, con=None, base=None, now_ts: float | No
 
 
 def adaptive_delay(con, key: str, fingerprint: str | None, *, schedule=ADAPTIVE_BACKOFF_S) -> float | None:
-    state = dict(core.meta_get(con, ADAPTIVE_POLL_META_KEY) or {})
+    state = dict(records.meta_get(con, ADAPTIVE_POLL_META_KEY) or {})
     if fingerprint is None:
         if key in state:
             del state[key]
-            core.meta_set(con, ADAPTIVE_POLL_META_KEY, state)
+            records.meta_set(con, ADAPTIVE_POLL_META_KEY, state)
         return None
     prev = state.get(key)
     if isinstance(prev, dict) and prev.get("fp") == fingerprint:
@@ -337,7 +340,7 @@ def adaptive_delay(con, key: str, fingerprint: str | None, *, schedule=ADAPTIVE_
     else:
         step = 0
     state[key] = {"fp": fingerprint, "step": step}
-    core.meta_set(con, ADAPTIVE_POLL_META_KEY, state)
+    records.meta_set(con, ADAPTIVE_POLL_META_KEY, state)
     return float(schedule[step])
 
 
@@ -445,7 +448,7 @@ def watcher_running(*, base=None) -> bool:
 
 
 def tick_busy(*, base=None) -> bool:
-    p = _resolve_base(base=base) or core.DB_PATH
+    p = _resolve_base(base=base) or runtime.DB_PATH
     tlock = p.parent / "tick.lock"
     if not tlock.exists():
         return False
@@ -459,10 +462,10 @@ def tick_busy(*, base=None) -> bool:
 
 def spawn_targeted_tick(targets, *, base=None, context: dict | None = None) -> subprocess.Popen:
     normalized = normalize_targets(targets)
-    p = _resolve_base(base=base) or core.DB_PATH
+    p = _resolve_base(base=base) or runtime.DB_PATH
     lp = log_path(base=p)
     lp.parent.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "PYTHONPATH": str(core.ROOT), "TP_DB": str(p.resolve())}
+    env = {**os.environ, "PYTHONPATH": str(runtime.ROOT), "TP_DB": str(p.resolve())}
     if context:
         ctx = {k: context[k] for k in ("reasons", "target_reasons", "scope", "review_full") if k in context}
         if ctx:
@@ -470,13 +473,13 @@ def spawn_targeted_tick(targets, *, base=None, context: dict | None = None) -> s
     with lp.open("a", encoding="utf-8") as log:
         return subprocess.Popen(
             [sys.executable, "-m", "ticket_pilot.cli", "tick", "--wake", *normalized],
-            cwd=core.ROOT, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            cwd=runtime.ROOT, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             start_new_session=True,
         )
 
 
 def spawn_drain(*, base=None) -> subprocess.Popen | None:
-    p = _resolve_base(base=base) or core.DB_PATH
+    p = _resolve_base(base=base) or runtime.DB_PATH
     tlp = trigger_lock_path(base=p)
     tlp.parent.mkdir(parents=True, exist_ok=True)
     lp = log_path(base=p)
@@ -486,12 +489,12 @@ def spawn_drain(*, base=None) -> subprocess.Popen | None:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return None
-        env = {**os.environ, "PYTHONPATH": str(core.ROOT), "TP_DB": str(p.resolve()),
+        env = {**os.environ, "PYTHONPATH": str(runtime.ROOT), "TP_DB": str(p.resolve()),
                "TP_WAKE_LOCK_FD": str(lock.fileno())}
         with lp.open("a", encoding="utf-8") as log:
             return subprocess.Popen(
                 [sys.executable, "-m", "ticket_pilot.cli", "wake", "--drain"],
-                cwd=core.ROOT, env=env, pass_fds=(lock.fileno(),), stdin=subprocess.DEVNULL,
+                cwd=runtime.ROOT, env=env, pass_fds=(lock.fileno(),), stdin=subprocess.DEVNULL,
                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
             )
 
@@ -509,13 +512,13 @@ def _drain_ready(p: Path, *, debounce_s: float, max_wait_s: float, poll_s: float
                 due_at = payload.get("due_at") or {}
                 if all(t in due_at for t in payload["targets"]) and rem > max(max_wait_s, debounce_s):
                     return ran
-                time.sleep(min(rem, poll_s))
+                active_clock().sleep(min(rem, poll_s))
                 continue
             if tick_busy(base=p):
                 if busy_deadline is None:
-                    busy_deadline = time.monotonic() + 30.0
-                if time.monotonic() < busy_deadline:
-                    time.sleep(min(0.1, poll_s or 0.05))
+                    busy_deadline = active_clock().monotonic() + 30.0
+                if active_clock().monotonic() < busy_deadline:
+                    active_clock().sleep(min(0.1, poll_s or 0.05))
                     continue
                 return ran
             busy_deadline = None
@@ -526,8 +529,9 @@ def _drain_ready(p: Path, *, debounce_s: float, max_wait_s: float, poll_s: float
                 return ran
             targets = list(consumed["targets"])
             if run_tick is None:
-                from . import tick
-                tick.run_tick(wake_targets=tuple(targets), wake_only=True, wake_context=consumed)
+                raise ValueError("run_tick callback is required for wake.drain")
+            if "wake_context" in inspect.signature(run_tick).parameters:
+                run_tick(wake_targets=tuple(targets), wake_only=True, wake_context=consumed)
             else:
                 run_tick(wake_targets=tuple(targets), wake_only=True)
             for t in targets:
@@ -539,7 +543,7 @@ def _drain_ready(p: Path, *, debounce_s: float, max_wait_s: float, poll_s: float
 
 def drain(*, base=None, debounce_s: float = DEBOUNCE_S, max_wait_s: float = MAX_DEBOUNCE_S,
           poll_s: float = 0.05, run_tick=None) -> list[str]:
-    p = _resolve_base(base=base) or core.DB_PATH
+    p = _resolve_base(base=base) or runtime.DB_PATH
     inherited = os.environ.pop("TP_WAKE_LOCK_FD", None)
     if inherited and inherited.isdigit():
         try:
@@ -561,7 +565,7 @@ def drain(*, base=None, debounce_s: float = DEBOUNCE_S, max_wait_s: float = MAX_
 
 def start_watcher(stop: threading.Event, *, spawn=None, base=None, debounce_s: float = DEBOUNCE_S,
                   max_wait_s: float = MAX_DEBOUNCE_S, poll_s: float = POLL_S) -> threading.Thread:
-    p = _resolve_base(base=base) or core.DB_PATH
+    p = _resolve_base(base=base) or runtime.DB_PATH
 
     def loop():
         with hold_watcher_lock(base=p) as lock:

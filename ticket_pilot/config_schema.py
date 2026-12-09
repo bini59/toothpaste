@@ -6,19 +6,24 @@ import json
 import shutil
 import subprocess
 import threading
+import time
 
-from . import antigravity, core
+from . import antigravity
+from .agent_env import agent_path
+from .storage import config_io
+from .storage import migrations
+from .storage import records
 from .storage.settings_backup import BACKUP_KEEP  # noqa: F401
 
-DEFAULT_SETTINGS = core.DEFAULT_SETTINGS
-DEFAULT_MAP = core.DEFAULT_MAP
-PROJECT_SOURCES = core.PROJECT_SOURCES
-UNSORTED = core.UNSORTED
+DEFAULT_SETTINGS = config_io.DEFAULT_SETTINGS
+DEFAULT_MAP = config_io.DEFAULT_MAP
+PROJECT_SOURCES = config_io.PROJECT_SOURCES
+UNSORTED = migrations.UNSORTED
 
 MODES = ("staging", "direct", "promote", "all")
 MERGES = ("merge", "squash")
 VERSIONS = ("npm-patch",)
-NOTIFICATION_PRIORITIES = core.NOTIFICATION_PRIORITIES
+NOTIFICATION_PRIORITIES = records.NOTIFICATION_PRIORITIES
 AGENTS = ("codex", "claude", "agy")
 # reasoning effort per agent CLI: claude --effort accepts these; codex models list theirs in `codex debug models`
 # (this is the union; a catalog model only takes its own levels, see agent_models)
@@ -42,7 +47,7 @@ READ_ONLY = ("dashboard_port", "asana_keychain_service")
 # auto_setup: false turns off the automatic worktree prep (.env copy + pnpm/yarn/npm install) for this repo
 # dev: {cmd, port} for the 마일스톤 page's dev server (devserver.py); empty = package.json script / framework default
 # depends_on: repos whose production may need this repo's staging change first (diffs.diff_queue -> the diff reviewer)
-REPO_INFO = ("path", "github", "orca_repo_id", "description", "setup", "worktree_base", "agent", "agent_instructions",
+REPO_INFO = ("path", "github", "description", "setup", "worktree_base", "agent", "agent_instructions",
              "auto_setup", "dev", "depends_on", "garden")
 REPO_KEYS = ("checks", "ci", "review", "deploy", "links")
 DEPLOY_KEYS = {"modes", "merge", "train", "staging", "prod", "via", "version", "pr_into_staging", "preview_label",
@@ -68,7 +73,6 @@ def clear_models_cache() -> None:
 def codex_models(*, refresh: bool = False) -> list[dict]:
     """Models the codex CLI lists for this login (`codex debug models`, visibility "list"), best first, each with its
     reasoning levels. Cached for MODELS_TTL_S; [] when codex is missing or fails (the page falls back to typing)."""
-    import time
     with _models_lock:
         if not refresh and time.time() - _models_cache["at"] < MODELS_TTL_S:
             return copy.deepcopy(_models_cache["codex"])
@@ -97,8 +101,6 @@ def agent_models(*, refresh: bool = False, codex_loader=None) -> dict:
 
 def agent_models_state(*, refresh: bool = False, models_loader=None) -> dict:
     """Full agent model catalog for GET /api/config/agent-models (TTL-cached; refresh=True bypasses cache)."""
-    from .runner import agent_path
-
     exe = shutil.which("agy", path=agent_path())
     agy = antigravity.account(exe, refresh=refresh) if exe else {"models": [], "neon_reason": None}
     loader = agent_models if models_loader is None else models_loader

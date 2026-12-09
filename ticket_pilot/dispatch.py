@@ -7,43 +7,33 @@ from itertools import count
 from pathlib import Path
 from subprocess import TimeoutExpired
 
-from . import milestone as M
+from . import milestone_state as M
 from . import notion, notion_tickets, review
 from . import runner as R
-from .briefs import render_agent_brief, slug, write_brief
-from .core import (
-    ROOT, GitHubNotConnected, asana_comments, db, dispatch_lock, event, gh_json,
-    github_token, meta_get, meta_set, repo_rules, repos_for_project, settings,
-)
+from .briefs import render_agent_brief, write_brief
+from .config_runtime import repo_rules, settings
+from .domain import RunOrigin, TicketSource, WorkspaceStatus, issue_ref, slug, ticket_source
+from .effects import Effects, use_effects
+from .integrations.asana import asana_comments
+from .integrations.github import GitHubNotConnected, gh_json, github_token
 from .pr_tracking import latest_run, repo_paths
-from .ticket_sync import issue_ref
-
-
-def chosen_repo(con, t, repos=None):
-    if repos is None:
-        repos = repos_for_project(con, t["project_gid"])
-    if t["repo_override"]:
-        r = con.execute("SELECT * FROM repos WHERE name=?", (t["repo_override"],)).fetchone()
-        if r:
-            base = next((x for x in repos if x["repo"] == r["name"]), {})
-            return {"repo": r["name"], "role": base.get("role"), "orca_repo_id": r["orca_repo_id"], "path": r["path"],
-                    "github": r["github"], "description": r["description"]}
-        # Older Notion rows can still name a deleted repo until their next sync.
-        if not t["gid"].startswith("notion:"):
-            return None
-    return repos[0] if len(repos) == 1 else None
+from .runtime import ROOT
+from .staging import chosen_repo, compute_stage, deps_status, restage, resume_staging_error  # noqa: F401
+from .storage.db import db, dispatch_lock, repos_for_project
+from .storage.records import event, meta_get, meta_set
+from .worktrees import insert_run, prepare_worktree
 
 
 def build_brief(con, t, repo: dict) -> str:
-    from .pipeline import deps_status
-
     tpl = (ROOT / "prompts" / "work_brief.md").read_text()
     ref = issue_ref(t["gid"])
-    is_notion = t["gid"].startswith("notion:")
+    is_notion = ticket_source(t["gid"]) == TicketSource.NOTION
     if is_notion:
         if err := M.staging_config_error(t, repo["repo"]):
             raise notion.NotionError(err)  # deploy settings may have changed since the ticket was queued
-        t, markdown = notion_tickets.queued_page(con, t, repo)
+        t, markdown = notion_tickets.queued_page(
+            con, t, repo, compute_stage_fn=compute_stage, chosen_repo_fn=chosen_repo
+        )
         notes = "\n\n".join(filter(None, (t["notes"], markdown)))
     else:
         notes = t["notes"] or ""
@@ -93,17 +83,10 @@ def build_brief(con, t, repo: dict) -> str:
     return render_agent_brief(tpl, t)
 
 
-def resume_staging_error(con, t, *, rules=None):
-    """A retry uses the existing worktree's repo even if the project mapping has changed."""
-    if (M.notion_milestone(t) or M.github_milestone(t)) and (r := latest_run(con, t["gid"])):
-        return M.staging_config_error(t, r["repo"], rules=rules)
-    return None
-
-
 def _start_guard(con, t, repo, base):
-    from .pipeline import compute_stage
-
-    notion_guard = notion_tickets.worktree_guard(con, t, repo)
+    notion_guard = notion_tickets.worktree_guard(
+        con, t, repo, compute_stage_fn=compute_stage, chosen_repo_fn=chosen_repo
+    )
 
     def check(*, lock=True):
         if notion_guard:
@@ -120,20 +103,19 @@ def _start_guard(con, t, repo, base):
     return check
 
 
-def dispatch(dry_run=False, log=print, only: str | None = None) -> list[str]:
+def dispatch(dry_run=False, log=print, only: str | None = None, *, effects: Effects | None = None) -> list[str]:
     """Run a dispatch pass and return the ticket keys it handled."""
-    con = db()
-    # Serialize manual and scheduled dispatch from slot selection through run registration.
-    if dry_run:
-        return _dispatch(con, dry_run, log, only)
-    with dispatch_lock(con):
-        return _dispatch(con, dry_run, log, only)
+    with use_effects(effects):
+        con = db()
+        # Serialize manual and scheduled dispatch from slot selection through run registration.
+        if dry_run:
+            return _dispatch(con, dry_run, log, only)
+        with dispatch_lock(con):
+            return _dispatch(con, dry_run, log, only)
 
 
 def _worktree_for(con, t, repo, name, base, existing):
     """Return the name, existing checkout (if any), and checkout ID for a reserved retry."""
-    from .pipeline import compute_stage
-
     retry_prefix = f"{name}--retry-"
     matches = {n: w for w in existing if w["repo"] == repo["repo"]
                and ((n := Path(w["path"]).name) == name or n.startswith(retry_prefix))}
@@ -171,8 +153,6 @@ def _worktree_for(con, t, repo, name, base, existing):
 
 
 def _dispatch(con, dry_run, log, only):
-    from .pipeline import _insert_run, compute_stage, prepare_worktree, restage
-
     st = settings()
     active = con.execute("SELECT count(*) c FROM tickets WHERE stage IN ('dispatched','in_progress','blocked')").fetchone()["c"]
     slots = max(0, st["max_active_runs"] - active)
@@ -303,14 +283,19 @@ def _dispatch(con, dry_run, log, only):
             log(f"ERROR {t['key']}: {e}")
             continue
         if adopt:
-            _insert_run(con, t, repo, clash, None, "adopt")
-            event(con, "adopt", f"{t['key']}: existing worktree {name} linked", t["gid"])
+            run_id = insert_run(con, t, repo, clash, None, RunOrigin.ADOPT)
+            event(con, "adopt", f"{t['key']}: existing worktree {name} linked", t["gid"],
+                  run_id=run_id, data={"repo": repo["repo"], "worktree": name, "branch": clash.get("branch")})
         else:
-            _insert_run(con, t, repo, wt | {"workspaceStatus": "in-progress", "comment": f"{t['key']} {t['name']}"[:120]},
-                        handle, "dispatch")
+            run_id = insert_run(
+                con, t, repo,
+                wt | {"workspaceStatus": WorkspaceStatus.IN_PROGRESS, "comment": f"{t['key']} {t['name']}"[:120]},
+                handle, RunOrigin.DISPATCH,
+            )
             con.execute("DELETE FROM meta WHERE k=?", (f"dispatch_pending:{wt['path']}",))
             event(con, "dispatch", f"{t['key']} -> {repo['repo']}/{worktree_name} ({description}, "
-                                   f"{wt['branch']}{'; ' + prep if prep else ''})", t["gid"])
+                                   f"{wt['branch']}{'; ' + prep if prep else ''})", t["gid"],
+                  run_id=run_id, data={"repo": repo["repo"], "worktree": worktree_name, "branch": wt.get("branch"), "base": base})
         restage(con, ticket_gid=t["gid"])
         con.commit()
         if not adopt:

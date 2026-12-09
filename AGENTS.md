@@ -15,8 +15,10 @@ ticket-pilot (`bin/tp`, `web/`): ticket -> worktree + headless agent -> PR -> AI
 | `STAGE_ORDER`·CLI·네비게이션 ↔ `docs/guide.md` 동기화 | `tests/test_repo_invariants.py` (`test_guide_sync_with_stages_cli_and_navigation`) |
 | `prompts/automation_*.md` 금지 명령 차단(머지·push·배포·worktree 삭제) | `tests/test_repo_invariants.py` (`check_worktree_remove_prompt`) |
 | Python stdlib 전용 런타임 & 신규 파일 pyright strict | `tests/test_repo_invariants.py` (`check_stdlib_imports`, `check_pyright_config`) |
+| Python dead code(미사용 심볼) & 레거시 Orca 코드 금지 | `tests/test_repo_invariants.py` (`check_dead_python_symbols`, `check_no_legacy_orca`) |
 | Asana 쓰기 경계·토큰 비노출 / worktree 삭제 allowlist | `tests/test_repo_invariants.py` (`check_asana_*`, `check_worktree_remove_py`) |
 | 테스트 위생(고정 포트·`WITHOUT ROWID`·미해결 `tempfile`·긴 `sleep`) | `tests/test_repo_invariants.py` (`test_test_hygiene_invariants`) |
+| 아키텍처 계층 단방향 import·순환 의존성(SCC>1)·lazy/동적 import 차단 | `tests/test_repo_invariants.py` (`check_architecture_layer_boundaries`, `check_import_graph_acyclic_and_no_lazy_imports`) |
 | `staging-ci` & `test` 워크플로 게이트·OSS·Docker/mode 검증 | `.github/workflows/staging-ci.yml`, `test.yml`, `check_ci_workflows` |
 | Web 타입·린트·미사용 코드·hermetic 빌드 | `web/tsconfig.json`, `web/biome.json`, `web/knip.json`, `npm run check` |
 

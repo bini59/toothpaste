@@ -23,7 +23,6 @@ from ticket_pilot import (
     automation,
     cli,
     config as G,
-    core,
     gardener,
     review_findings,
     runner,
@@ -31,6 +30,11 @@ from ticket_pilot import (
     tick,
     wake,
 )
+from ticket_pilot.integrations import github
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
 from ticket_pilot.storage import connection, migrations
 
 NOW = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
@@ -65,16 +69,16 @@ class GardenerTest(unittest.TestCase):
         self.other_dir = self.tmp / "api"
         self.other_dir.mkdir()
 
-        self.enterContext(mock.patch.object(core, "DB_PATH", self.db_path))
-        self.enterContext(mock.patch.object(core, "DATA", self.tmp / "data"))
+        self.enterContext(mock.patch.object(runtime, "DB_PATH", self.db_path))
+        self.enterContext(mock.patch.object(runtime, "DATA", self.tmp / "data"))
         self.enterContext(mock.patch.object(tick, "DATA", self.tmp / "data"))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
         self.enterContext(mock.patch.dict(os.environ, {"TP_MODE": "host", "TP_AGENT": ""}))
 
-        self.con = core.db()
-        self.addCleanup(core.close_db, self.con)
+        self.con = storage_db.db()
+        self.addCleanup(connection.close_db, self.con)
 
-        self.doc = core.effective_config({
+        self.doc = config_io.effective_config({
             "settings": {"garden": {"enabled": True}},
             "project_map": {
                 "repos": {
@@ -129,10 +133,17 @@ class GardenerTest(unittest.TestCase):
         created_at: str | None = None,
     ) -> int:
         ts = created_at or (NOW - timedelta(hours=2)).isoformat()
+        tgid = f"t-{pr_url}"
+        self.con.execute("INSERT OR IGNORE INTO tickets(gid, key, name) VALUES(?, ?, ?)", (tgid, tgid, tgid))
+        self.con.execute(
+            """INSERT OR IGNORE INTO prs(url, run_id, ticket_gid, repo, github, number, title, state, is_draft, head_sha, created_at, updated_at)
+               VALUES(?, NULL, ?, ?, ?, 1, 'PR', 'OPEN', 0, ?, ?, ?)""",
+            (pr_url, tgid, repo, f"org/{repo}", head_sha, ts, ts),
+        )
         cur = self.con.execute(
             """INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, summary, body, posted, created_at, source)
                VALUES(?, ?, ?, 'changes', 'summary', 'body', 1, ?, NULL)""",
-            (pr_url, f"t-{pr_url}", head_sha, ts),
+            (pr_url, tgid, head_sha, ts),
         )
         review_id = cur.lastrowid
         review_findings.save_findings(
@@ -159,23 +170,25 @@ class GardenerTest(unittest.TestCase):
     def _seed_merged_pr(self, repo: str = "app", number: int = 1, *, merged_at: datetime | None = None) -> str:
         ts = (merged_at or (NOW - timedelta(hours=3))).isoformat()
         url = f"https://github.com/org/{repo}/pull/{number}"
+        tgid = f"t-{repo}-{number}"
+        self.con.execute("INSERT OR IGNORE INTO tickets(gid, key, name) VALUES(?, ?, ?)", (tgid, tgid, tgid))
         self.con.execute(
             """INSERT INTO prs(url, run_id, ticket_gid, repo, github, number, title, state, is_draft, head_sha, created_at, updated_at, merged_at)
                VALUES(?, NULL, ?, ?, ?, ?, ?, 'MERGED', 0, ?, ?, ?, ?)""",
-            (url, f"t-{repo}-{number}", repo, f"org/{repo}", number, f"PR #{number}", f"sha{number}", ts, ts, ts),
+            (url, tgid, repo, f"org/{repo}", number, f"PR #{number}", f"sha{number}", ts, ts, ts),
         )
         self.con.commit()
         return url
 
     def test_defaults_and_config_storage_and_validation(self):
-        self.assertEqual(core.DEFAULT_SETTINGS["garden"], {"enabled": False})
+        self.assertEqual(config_io.DEFAULT_SETTINGS["garden"], {"enabled": False})
         self.assertEqual(gardener.DEFAULT_REPO_GARDEN["mode"], "propose")
         self.assertIn(("gardener", "ticket-pilot: codebase gardener", "automation_gardener.md", 60), automation.AUTOMATIONS)
         self.assertEqual(runner.AUTOMATION_ROLES["gardener"], "check")
         self.assertIn("gardener", wake.AUTOMATION_TARGETS)
         self.assertIn("gardener", wake.TARGETS)
 
-        stored = core.read_config(self.con)
+        stored = config_io.read_config(self.con)
         self.assertEqual(stored["settings"]["garden"], {"enabled": True})
         self.assertEqual(stored["project_map"]["repos"]["app"]["garden"]["interval"], "weekly")
         # Stored in config_repos.info JSON (not a separate column)
@@ -189,7 +202,7 @@ class GardenerTest(unittest.TestCase):
 
         # Valid mode overrides
         for valid_mode in ("propose", "auto_ticket"):
-            ok_doc = core.effective_config(self.doc)
+            ok_doc = config_io.effective_config(self.doc)
             ok_doc["project_map"]["repos"]["app"]["garden"]["mode"] = valid_mode
             self.assertEqual(G.validate(ok_doc), [])
 
@@ -213,7 +226,7 @@ class GardenerTest(unittest.TestCase):
             {"prose_audit": 1},
         ]
         for bad in bad_gardens:
-            bad_doc = core.effective_config(self.doc)
+            bad_doc = config_io.effective_config(self.doc)
             bad_doc["project_map"]["repos"]["app"]["garden"] = bad
             errs = G.validate(bad_doc)
             self.assertTrue(any("repo.app.garden" in e for e in errs), f"expected error for {bad}: {errs}")
@@ -315,7 +328,7 @@ class GardenerTest(unittest.TestCase):
         for idx in range(5):
             self.con.execute(
                 """INSERT INTO checks(pr_url, ticket_gid, head_sha, name, cmd, status, exit_code, duration_s, created_at)
-                   VALUES(?, 't-1', ?, 'slow-check', 'echo ok', 'pass', 0, 12.0, ?)""",
+                   VALUES(?, 't-app-1', ?, 'slow-check', 'echo ok', 'pass', 0, 12.0, ?)""",
                 (pr1, f"chk{idx}", NOW.isoformat()),
             )
         self.con.commit()
@@ -355,7 +368,7 @@ class GardenerTest(unittest.TestCase):
         self.assertEqual(rows[0]["href"], "https://github.com/org/app/issues/101")
 
     def test_auto_gardener_ticket_create_boundary(self):
-        with mock.patch.object(core, "gh_api") as gh_api:
+        with mock.patch.object(github, "gh_api") as gh_api:
             def fake_gh(method, path, body=None):
                 if method == "POST" and path == "repos/org/app/issues":
                     return {"number": 55, "html_url": "https://github.com/org/app/issues/55", "labels": [{"name": "tp"}, {"name": "gardener"}], "assignees": []}
@@ -406,7 +419,7 @@ class GardenerTest(unittest.TestCase):
             gardener.trigger_prose_audit(self.con, "app", actor="tester")
 
         G.set_path("repo.app.garden.prose_audit", True, actor="test")
-        with mock.patch.object(core, "gh_api") as gh_api:
+        with mock.patch.object(github, "gh_api") as gh_api:
             gh_api.return_value = {
                 "number": 77,
                 "html_url": "https://github.com/org/app/issues/77",
@@ -453,7 +466,7 @@ class GardenerTest(unittest.TestCase):
                 gardener.trigger_prose_audit(self.con, "app", actor="auto-gardener", force=True)
 
         # Multi-repo GitHub project targets the requested non-default repo, not the default repo
-        multi_doc = core.effective_config(self.doc)
+        multi_doc = config_io.effective_config(self.doc)
         multi_doc["project_map"]["projects"] = [{
             "id": "proj-multi",
             "name": "Multi Project",
@@ -465,7 +478,7 @@ class GardenerTest(unittest.TestCase):
         }]
         multi_doc["project_map"]["repos"]["api"]["garden"] = {"enabled": True, "prose_audit": True}
         G.save(self.con, multi_doc, actor="test")
-        with mock.patch.object(core, "gh_api") as gh_api:
+        with mock.patch.object(github, "gh_api") as gh_api:
             gh_api.return_value = {
                 "number": 88,
                 "html_url": "https://github.com/org/api/issues/88",
@@ -485,7 +498,7 @@ class GardenerTest(unittest.TestCase):
         )
 
     def test_gardener_prompt_has_boundaries_and_correct_checklist(self):
-        prompt = (core.ROOT / "prompts" / "automation_gardener.md").read_text(encoding="utf-8")
+        prompt = (runtime.ROOT / "prompts" / "automation_gardener.md").read_text(encoding="utf-8")
         for needle in (
             "{{TP}} gardener queue --json",
             "{{TP}} gardener propose",
@@ -611,7 +624,7 @@ class GardenerTest(unittest.TestCase):
         # Runs accumulate newest-first in gardener_runs and preserve meta.gardener_runs
         runs = gardener.list_runs(self.con, repo="app")
         self.assertEqual([r["id"] for r in runs], [r2["run_id"], r1["run_id"]])
-        meta = core.meta_get(self.con, gardener.GARDENER_META_KEY)
+        meta = records.meta_get(self.con, gardener.GARDENER_META_KEY)
         self.assertEqual(meta["app"]["last_result"], "proposed")
         self.assertEqual(meta["app"]["last_run_id"], r2["run_id"])
 
@@ -834,7 +847,7 @@ class GardenerTest(unittest.TestCase):
         self.assertEqual(run_row["finished_at"], NOW.isoformat(timespec="seconds"))
         self.assertEqual(run_row["duration_s"], 42.0)
 
-        with mock.patch.object(core, "DB_PATH", self.db_path), \
+        with mock.patch.object(runtime, "DB_PATH", self.db_path), \
                 mock.patch.object(connection, "_main_connections", {}):
             srv = ThreadingHTTPServer(("127.0.0.1", 0), S.H)
             threading.Thread(target=srv.serve_forever, args=(0.005,), daemon=True).start()
@@ -955,7 +968,7 @@ class GardenerTest(unittest.TestCase):
         gardener.dismiss_proposal(self.con, p_api["id"], reason="not needed", actor="owner", now_dt=NOW)
 
         # Limit scope to ["checks"] to confirm dismissed_proposals is included regardless of scope
-        doc = core.effective_config(core.read_config(self.con))
+        doc = config_io.effective_config(config_io.read_config(self.con))
         doc["project_map"]["repos"]["app"]["garden"]["scope"] = ["checks"]
         G.save(self.con, doc, actor="test")
 
@@ -991,16 +1004,18 @@ class GardenerTest(unittest.TestCase):
     ) -> int:
         pr_url = f"https://github.com/org/{repo}/pull/{pr_number}"
         ts = created_at.isoformat(timespec="seconds")
+        tgid = f"t-{repo}-{pr_number}"
+        self.con.execute("INSERT OR IGNORE INTO tickets(gid, key, name) VALUES(?, ?, ?)", (tgid, tgid, tgid))
         if include_pr:
             self.con.execute(
                 """INSERT OR IGNORE INTO prs(url, ticket_gid, repo, github, number, title, state, is_draft, created_at, updated_at, merged_at)
                    VALUES(?, ?, ?, ?, ?, ?, 'MERGED', 0, ?, ?, ?)""",
-                (pr_url, f"t-{repo}-{pr_number}", repo, f"org/{repo}", pr_number, f"PR {pr_number}", ts, ts, ts),
+                (pr_url, tgid, repo, f"org/{repo}", pr_number, f"PR {pr_number}", ts, ts, ts),
             )
         cur = self.con.execute(
             """INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, summary, body, posted, created_at, source)
                VALUES(?, ?, ?, 'changes', 'sum', 'body', 1, ?, NULL)""",
-            (pr_url, f"t-{repo}-{pr_number}", f"sha-{repo}-{pr_number}", ts),
+            (pr_url, tgid, f"sha-{repo}-{pr_number}", ts),
         )
         rv_id = cur.lastrowid
         review_findings.save_findings(
@@ -1117,7 +1132,7 @@ class GardenerTest(unittest.TestCase):
             finding_ids=[f_b1, f_b2],
             now_dt=completed_at - timedelta(days=2),
         )
-        with mock.patch.object(core, "gh_api", return_value={
+        with mock.patch.object(github, "gh_api", return_value={
             "number": 500,
             "html_url": "https://github.com/org/app/issues/500",
             "labels": [{"name": "tp"}, {"name": "gardener"}],
@@ -1130,9 +1145,6 @@ class GardenerTest(unittest.TestCase):
                       'https://github.com/org/app/issues/500', 1, 'done', ?, 0)""",
             (completed_at.isoformat(timespec="seconds"),),
         )
-        self._insert_finding(
-            "app", 501, category="boundary", created_at=completed_at - timedelta(hours=2), status="open", include_pr=False
-        )
         self.con.execute(
             """INSERT INTO prs(url, ticket_gid, repo, github, number, title, state, is_draft, created_at, updated_at, merged_at, prod_at)
                VALUES('https://github.com/org/app/pull/501', 'gh:org/app#500', 'app', 'org/app', 501, 'fix', 'MERGED', 0, ?, ?, ?, ?)""",
@@ -1142,6 +1154,9 @@ class GardenerTest(unittest.TestCase):
                 completed_at.isoformat(timespec="seconds"),
                 completed_at.isoformat(timespec="seconds"),
             ),
+        )
+        self._insert_finding(
+            "app", 501, category="boundary", created_at=completed_at - timedelta(hours=2), status="open", include_pr=False
         )
 
         # Approved proposal 2: category inferred from finding_ids (type-safety), completed with 0 after findings -> no_recurrence
@@ -1155,7 +1170,7 @@ class GardenerTest(unittest.TestCase):
             finding_ids=[f_ts],
             now_dt=completed_at - timedelta(days=1),
         )
-        with mock.patch.object(core, "gh_api", return_value={
+        with mock.patch.object(github, "gh_api", return_value={
             "number": 600,
             "html_url": "https://github.com/org/api/issues/600",
             "labels": [{"name": "tp"}, {"name": "gardener"}],
@@ -1178,7 +1193,7 @@ class GardenerTest(unittest.TestCase):
             category="security",
             now_dt=NOW,
         )
-        with mock.patch.object(core, "gh_api", return_value={
+        with mock.patch.object(github, "gh_api", return_value={
             "number": 601,
             "html_url": "https://github.com/org/api/issues/601",
             "labels": [{"name": "tp"}, {"name": "gardener"}],

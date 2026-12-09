@@ -16,7 +16,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import core, migrate as M
+from ticket_pilot import migrate as M
+from ticket_pilot import config_runtime
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
 from ticket_pilot.storage import connection
 
 
@@ -32,7 +37,7 @@ def munge(p):
 def _close_test_connection():
     con = connection._main_connections.get(os.getpid())
     if con is not None:
-        core.close_db(con)
+        connection.close_db(con)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "tp migrate moves a macOS (launchd) install")
@@ -60,20 +65,22 @@ class MigrateTest(unittest.TestCase):
         self.use(self.old)
         self.addCleanup(mock.patch.stopall)
         self.addCleanup(_close_test_connection)  # runs first
-        con = core.db()
-        core.write_config(con, {"settings": {"worktree_root": "~/wts", "clone_root": "~/clones"}, "project_map": {
+        con = storage_db.db()
+        config_io.write_config(con, {"settings": {"worktree_root": "~/wts", "clone_root": "~/clones"}, "project_map": {
             "repos": {"tp": {"path": "~/old/checkout", "github": "o/tp"}, "repoA": {"path": str(self.repo), "github": "o/a"}},
             "projects": []}})
-        core.load_map(con)
+        storage_db.load_map(con)
         log = self.old / "data" / "agents" / "t-1.log"
+        con.execute("INSERT INTO tickets(gid) VALUES('1')")
         con.execute("INSERT INTO runs(ticket_gid,repo,worktree_path,terminal,state) VALUES('1','repoA',?,?,'finished')",
                     (str(self.wt_a), f"999999 {log}"))
+        con.execute("INSERT INTO prs(url,ticket_gid) VALUES('u','1')")
         con.execute("INSERT INTO checks(pr_url,head_sha,name,log_path) VALUES('u','s','lint',?)",
                     (str(self.old / "data" / "checks" / "a.log"),))
         con.execute("INSERT INTO cleanups(path,status) VALUES(?,'waiting')", (str(self.wt_tp),))
         con.execute("INSERT INTO config_check_runs(repo,log_path) VALUES('tp',?)", (str(self.old / "data" / "c.log"),))
-        core.meta_set(con, "dev_servers", {"1": {"pid": 999999, "port": 1, "path": str(self.wt_a), "log": str(log)}})
-        core.event(con, "x", f"sibling {self.old}-2 and {self.home}/wts.bak stay")
+        records.meta_set(con, "dev_servers", {"1": {"pid": 999999, "port": 1, "path": str(self.wt_a), "log": str(log)}})
+        records.event(con, "x", f"sibling {self.old}-2 and {self.home}/wts.bak stay")
         con.commit()
 
     def use(self, root: Path):
@@ -82,11 +89,11 @@ class MigrateTest(unittest.TestCase):
             _close_test_connection()
         self.patched = True
         mock.patch.stopall()
-        for p in (mock.patch.object(core, "ROOT", root), mock.patch.object(core, "DB_PATH", root / "data" / "tp.db"),
+        for p in (mock.patch.object(runtime, "ROOT", root), mock.patch.object(runtime, "DB_PATH", root / "data" / "tp.db"),
                   mock.patch.object(connection, "_main_connections", {}), mock.patch.dict(os.environ, {"HOME": str(self.home)}),
                   mock.patch.object(M, "_launchd_stop"), mock.patch.object(M, "_install")):
             p.start()
-        core.config_cache_clear()
+        config_io.config_cache_clear()
 
     def run_migrate(self, apply=True, **kw):
         out = io.StringIO()
@@ -133,14 +140,14 @@ class MigrateTest(unittest.TestCase):
         for old in (str(self.old), str(self.wts), "~/wts", "~/old/checkout"):
             self.assertNotIn(old, dump.replace(sibling, ""))
         self.use(app)
-        st, con = core.settings(), core.db()
+        st, con = config_runtime.settings(), storage_db.db()
         self.assertEqual((st["worktree_root"], st["clone_root"]), ("~/new/worktrees", "~/new/repos"))
         self.assertEqual({r["name"]: r["path"] for r in con.execute("SELECT name,path FROM repos")},
                          {"tp": str(app), "repoA": str(self.repo)})
-        self.assertEqual(core.project_map()["repos"]["tp"]["path"], "~/new/app")
+        self.assertEqual(config_runtime.project_map()["repos"]["tp"]["path"], "~/new/app")
         r = con.execute("SELECT worktree_path, terminal FROM runs").fetchone()
         self.assertEqual(tuple(r), (f"{wts}/repoA/t-1", f"999999 {app}/data/agents/t-1.log"))
-        self.assertEqual(core.meta_get(con, "dev_servers")["1"]["path"], f"{wts}/repoA/t-1")
+        self.assertEqual(records.meta_get(con, "dev_servers")["1"]["path"], f"{wts}/repoA/t-1")
         self.assertEqual(con.execute("SELECT path FROM cleanups").fetchone()[0], f"{wts}/tp/t-2")
         self.assertTrue(list((app / "data" / "backups").glob("tp-*.db")))
         # Claude sessions are copied to the new names, originals kept
@@ -160,11 +167,13 @@ class MigrateTest(unittest.TestCase):
         p = subprocess.Popen(["sleep", "60"])
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
-        con = core.db()
+        con = storage_db.db()
+        con.execute("INSERT INTO tickets(gid) VALUES('2')")
         con.execute("INSERT INTO runs(ticket_gid,repo,worktree_path,terminal,state) VALUES('2','repoA',?,?,'active')",
                     (str(self.wt_a), f"{p.pid} {self.home}/none.log"))
+        con.execute("INSERT INTO prs(url,ticket_gid) VALUES('u2','2')")
         con.execute("INSERT INTO checks(pr_url,head_sha,name,status,created_at) VALUES('u2','s','lint','running',?)",
-                    (core.now(),))
+                    (records.now(),))
         con.commit()
         (self.to / "app").mkdir(parents=True)
         before = self.tree()
@@ -232,7 +241,7 @@ class LinuxTest(unittest.TestCase):
     def test_does_nothing_on_linux(self):
         out = io.StringIO()
         with mock.patch.object(M, "sys", mock.Mock(platform="linux")), mock.patch.object(M, "_plan") as plan, \
-                mock.patch.object(M.core, "db") as db, contextlib.redirect_stdout(out):
+                mock.patch.object(M.storage_db, "db") as db, contextlib.redirect_stdout(out):
             M.migrate("~/new", apply=True)
         plan.assert_not_called()
         db.assert_not_called()

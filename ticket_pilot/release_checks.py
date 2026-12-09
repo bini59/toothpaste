@@ -8,6 +8,10 @@ import re
 import subprocess
 from urllib.parse import urlencode
 
+from . import proc
+from .effects import active_effects
+from .integrations import github
+
 
 DEPLOYMENT_CHECK = "deployment-tests-passed"
 FULL_TEST_JOBS = {"oss-check", "unit (ubuntu-latest)", "unit (macos-latest)", "docker", "mode", DEPLOYMENT_CHECK}
@@ -24,6 +28,9 @@ class StagingAdvanced(AwaitingTests):
 
 
 def gh_api(endpoint, *, paginate=False, env=None):
+    if (eff := active_effects()) is not None:
+        args = ["api", endpoint, *(["--paginate", "--slurp"] if paginate else [])]
+        return json.loads(eff.github.run(args, timeout=30).stdout or "{}")
     command = ["gh", "api", endpoint]
     if paginate:
         command += ["--paginate", "--slurp"]
@@ -83,8 +90,6 @@ def successful_test(pr, repository, api_get, *, merged_at=None):
 
 
 def require_main_protection():
-    from .core import run
-
     query = """query($owner: String!, $name: String!) {
       repository(owner: $owner, name: $name) {
         ref(qualifiedName: "refs/heads/main") {
@@ -100,8 +105,8 @@ def require_main_protection():
       }
     }"""
     owner, name = PUBLIC_REPOSITORY.split("/")
-    result = run(["gh", "api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}"],
-                 timeout=30)
+    result = proc.run(["gh", "api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}"],
+                      timeout=30)
     rule = json.loads(result.stdout)["data"]["repository"]["ref"]["branchProtectionRule"]
     # GitHub represents the PR requirement with requiresApprovingReviews even with zero required approvals.
     if (not rule or not rule["isAdminEnforced"] or not rule["requiresApprovingReviews"] or not rule["requiresStatusChecks"]
@@ -127,9 +132,7 @@ def merge_deployment_pr(repository, number, *, base, method, approved_head=None)
     if repository != PUBLIC_REPOSITORY or base != "main":
         return None
     # The host uses toothpaste's GitHub connection. Actions uses its job token directly.
-    from .core import gh_env, run
-
-    api_get = partial(gh_api, env=gh_env())
+    api_get = partial(gh_api, env=None if active_effects() is not None else github.gh_env())
     api = f"repos/{repository}"
     pr = api_get(f"{api}/pulls/{number}")
     if pr["base"]["ref"] != base:
@@ -175,7 +178,7 @@ def merge_deployment_pr(repository, number, *, base, method, approved_head=None)
                "-f", f"sha={head_sha}", "-f", "merge_method=merge"]
     reported_sha = None
     try:
-        result = run(command, timeout=30, check=False)
+        result = proc.run(command, timeout=30, check=False)
     except subprocess.TimeoutExpired as error:
         failure = str(error)
     else:

@@ -1,8 +1,10 @@
 """User-defined automations (routines): public facade over schedule, store, and lifecycle modules."""
 from __future__ import annotations
 
-from . import config, core, notifications, runner
-from .core import ROOT, event
+from . import config, notifications, runner
+from . import runtime
+from .runtime import ROOT
+from .storage.records import event
 from .routine_lifecycle import (  # noqa: F401
     DEFAULT_LOG_TAIL_BYTES,
     DEFAULT_MAX_CONCURRENT,
@@ -70,7 +72,7 @@ from .routine_store import (  # noqa: F401
     validate_agent_config,
 )
 
-DATA = core.DATA
+DATA = runtime.DATA
 
 __all__ = [
     "DATA",
@@ -98,7 +100,6 @@ __all__ = [
     "advance",
     "compute_next_run",
     "config",
-    "core",
     "create_routine",
     "delete_routine",
     "event",

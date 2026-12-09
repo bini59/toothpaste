@@ -11,7 +11,8 @@ import threading
 import time
 from pathlib import Path
 
-from .. import core
+from .. import runtime
+from ..storage import config_io
 from .. import lan as L
 
 TOPICS = ("state", "projects", "monitoring", "chat", "automations")
@@ -27,7 +28,7 @@ _TOPIC_QUERIES: dict[str, tuple[str, ...]] = {
         "reply, approve_requested_at, approve_error, ms_done_at, milestone_error, check_override, "
         "check_override_sha, review_override, review_override_sha, done_at, open_deps, in_milestone, "
         "last_seen, asana_modified_at FROM tickets ORDER BY gid",
-        "SELECT id, ticket_gid, repo, state, ws_status, ws_comment, updated_at, removed_at FROM runs ORDER BY id",
+        "SELECT id, ticket_gid, repo, state, ws_status, ws_comment, block_reason, updated_at, removed_at FROM runs ORDER BY id",
         "SELECT url, title, state, is_draft, head_sha, base, merged_at, mergeable, prod_at, prod_note, "
         "conflict_sha, updated_at FROM prs ORDER BY url",
         "SELECT id, pr_url, head_sha, name, status, finished_at, attempt FROM checks ORDER BY id",
@@ -173,7 +174,7 @@ def _fingerprints(con: sqlite3.Connection | None) -> dict[str, bytes]:
 
 def _capture_baseline() -> dict[str, bytes]:
     try:
-        con = _open_ro(Path(core.DB_PATH))
+        con = _open_ro(Path(runtime.DB_PATH))
     except sqlite3.Error:
         return {topic: b"" for topic in TOPICS}
     if con is None:
@@ -289,7 +290,7 @@ class StreamHub:
             version = self._version
             clients = list(self._clients)
         if "state" in changed or "projects" in changed:
-            core.config_cache_clear()
+            config_io.config_cache_clear()
         for client in clients:
             client.push(changed, version)
 
@@ -318,7 +319,7 @@ class StreamHub:
                             self._poller = None
                         break
                 try:
-                    db_path = Path(core.DB_PATH)
+                    db_path = Path(runtime.DB_PATH)
                     try:
                         ino = os.stat(db_path).st_ino
                     except OSError:

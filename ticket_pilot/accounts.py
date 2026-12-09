@@ -21,8 +21,10 @@ import urllib.request
 from pathlib import Path
 
 from . import antigravity as AGY, usage as U
-from .core import docker, secret_delete, secret_get, secret_set
-from .runner import agent_path
+from .agent_env import agent_path
+from .config_schema import clear_models_cache
+from .runtime import docker
+from .secrets import secret_delete, secret_get, secret_set
 
 # tp's own Claude credential (TP-179): one of the two accounts, the other is deleted when one is saved
 CLAUDE_SVC = "ticket-pilot-claude"
@@ -502,13 +504,11 @@ def logout(tool: str):
         return
     cancel(tool)
     if tool == "codex":
-        from . import config
-
         exe = _exe("codex")
         p = subprocess.run([exe, "logout"], capture_output=True, text=True, timeout=30, env=_env())
         if p.returncode != 0 and codex(exe)[0]:
             raise RuntimeError(f"codex logout이 실패했어요: {_tail(p.stdout + p.stderr)}")
-        config.clear_models_cache()
+        clear_models_cache()
     else:
         for k in (OAUTH, API_KEY):
             secret_delete(CLAUDE_SVC, k)

@@ -13,7 +13,11 @@ from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import core, pipeline as P, review, review_findings as RF
+from ticket_pilot import pipeline as P, review, review_findings as RF
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
 from ticket_pilot.storage import connection, migrations
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,11 +50,11 @@ class ReviewFindingsSchemaMigrationTest(unittest.TestCase):
             db_path = root / "tp.db"
             cfg_dir = root / "config"
             cfg_dir.mkdir()
-            with mock.patch.object(core, "DB_PATH", db_path), \
-                    mock.patch.object(core, "CONFIG", cfg_dir), \
+            with mock.patch.object(runtime, "DB_PATH", db_path), \
+                    mock.patch.object(runtime, "CONFIG", cfg_dir), \
                     mock.patch.object(connection, "_main_connections", {}):
-                core.config_cache_clear()
-                con = core.db()
+                config_io.config_cache_clear()
+                con = storage_db.db()
                 try:
                     objects = {
                         r[0]
@@ -61,8 +65,8 @@ class ReviewFindingsSchemaMigrationTest(unittest.TestCase):
                     self.assertIn("review_findings_review_id", objects)
                     self.assertIn("review_findings_pr_url", objects)
                 finally:
-                    core.close_db(con)
-                    core.config_cache_clear()
+                    connection.close_db(con)
+                    config_io.config_cache_clear()
 
             # Simulate an older DB before review_findings existed, then run migrate_schema twice.
             with closing(sqlite3.connect(db_path)) as legacy:
@@ -198,8 +202,8 @@ class ReviewSaveAndDedupTest(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.patches = [
             mock.patch.dict(os.environ, {"TP_AGENT": ""}),

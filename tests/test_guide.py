@@ -11,13 +11,14 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import accounts, asana_write, briefs, chat, core, guide, review, runner
+from ticket_pilot import accounts, asana_write, briefs, chat, guide, review, runner
+from ticket_pilot.storage import config_io
 from ticket_pilot import server as S
 
 ROOT = Path(__file__).resolve().parent.parent
 TP = str(ROOT / "bin" / "tp")
 LINE = f"`{TP} guide`로 주제를 보고 `{TP} guide <주제>`로 읽으세요."
-TOPICS = ["start", "metrics", "ticket", "milestone", "review", "blocked", "deploy", "automations", "gardener", "agent", "update", "lan", "theme"]
+TOPICS = ["start", "metrics", "ticket", "milestone", "review", "blocked", "deploy", "automations", "gardener", "agent", "update", "lan", "theme", "doctor"]
 
 
 def tp(*args):
@@ -48,6 +49,14 @@ class GuideCliTest(unittest.TestCase):
             self.assertIn(needle, p.stdout)
         self.assertNotIn("## ", p.stdout[3:])
 
+    def test_doctor_topic(self):
+        p = tp("doctor")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(p.stdout.startswith("## doctor · 런타임 점검·관측성·카나리\n"))
+        for needle in ("tp doctor", "tick_id", "tp config canary", "run_prompt_evals.py"):
+            self.assertIn(needle, p.stdout)
+        self.assertNotIn("## ", p.stdout[3:])
+
     def test_unknown_topic(self):
         p = tp("nope")
         self.assertNotEqual(p.returncode, 0)
@@ -66,7 +75,7 @@ class GuidePromptTest(unittest.TestCase):
             self.assertIn("{{ASANA}}\n- ticket-pilot 사용법(마일스톤, 단계, 배포 등)이 필요하면 `{{TP}} guide`", s, f)
 
     def test_brief_and_chat_prompt_have_the_path(self):
-        st = core.DEFAULT_SETTINGS
+        st = config_io.DEFAULT_SETTINGS
         with mock.patch.object(briefs, "settings", lambda: st), mock.patch.object(chat, "settings", lambda: st), \
                 mock.patch.object(asana_write, "settings", lambda: st), mock.patch.object(runner, "settings", lambda: st):
             brief = review.build_conflict_brief({"key": "TP-1", "name": "n", "url": "u"}, {"branch": "b"},

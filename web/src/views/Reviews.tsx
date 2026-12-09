@@ -16,7 +16,7 @@ export function Reviews({ s, syncing }: { s: State; syncing: boolean }) {
       {data.reviews.map((v) => {
         const t = tk[v.ticket_gid];
         const p = prs.get(v.pr_url);
-        const [label, status] = VERDICT[v.verdict] ?? [v.verdict, "draft"];
+        const [label, status] = VERDICT[v.verdict];
         return (
           <Card key={v.id} className="p-5">
             <div className="mb-2.5 flex flex-wrap items-center gap-2 text-sm">

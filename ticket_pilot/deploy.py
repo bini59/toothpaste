@@ -15,7 +15,7 @@ away (no weekday window), step by step and resumable:
 When the ticket's commits cannot be merged as-is (PR base is not the target branch, or the PR is already in staging),
 a `release/<key>-<stamp>` branch is cut from the target, the PR's own non-merge commits are cherry-picked (-x) onto it,
 (+ package.json patch bump for `version: npm-patch`) and that branch is merged instead. Nothing is rolled back.
-Git work happens in a throwaway `git clone --shared` of the local checkout (never in the checkout or an Orca worktree).
+Git work happens in a throwaway `git clone --shared` of the local checkout (never in the checkout or a worktree).
 """
 from __future__ import annotations
 
@@ -28,15 +28,44 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import milestone as M
+from . import contracts
+from . import milestone_state as M
 from . import wake
-from .core import db, event, gh_json, now, repo_rules, run
-from .briefs import slug
-from .pipeline import restage
+from .config_runtime import repo_rules
+from .domain import ReleaseStatus, ReviewVerdict, slug
+from .effects import active_effects
+from .integrations.github import gh_json
+from .proc import run
 from .pr_tracking import latest_run, run_pr
 from .release import (_execution_for, _finish, _gh, _open_pr, _today, deploy_timeout_min, expire_stale_train,
                       request_approval, staged_by_repo, staging_branch, verify_deploy)
 from .release_checks import AwaitingTests, PUBLIC_REPOSITORY, merge_deployment_pr
+from .staging import restage
+from .storage.db import db
+from .storage.records import event, now
+
+
+def _now_utc() -> datetime:
+    eff = active_effects()
+    return eff.clock.now_utc() if eff is not None else datetime.now(timezone.utc)
+
+
+def _now_local() -> datetime:
+    eff = active_effects()
+    return eff.clock.now() if eff is not None else datetime.now()
+
+
+def _now_time() -> float:
+    eff = active_effects()
+    return eff.clock.time() if eff is not None else time.time()
+
+
+def _sleep(seconds: float) -> None:
+    eff = active_effects()
+    if eff is not None:
+        eff.clock.sleep(seconds)
+    else:
+        time.sleep(seconds)
 
 MODES = {
     "staging": "티켓 → staging",
@@ -45,7 +74,7 @@ MODES = {
     "all": "staging 전체 → prod",
     "preview": "티켓 → 프리뷰",
 }
-LIVE = ("requested", "running", "deploying")
+LIVE = (ReleaseStatus.REQUESTED, ReleaseStatus.RUNNING, ReleaseStatus.DEPLOYING)
 LOCK_MIN = 15
 POLL_S = 0  # non-blocking: yield immediately when checks/mergeability are pending and reschedule via wake
 _FAILED_CHECK = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
@@ -60,7 +89,7 @@ def _ticket(con, ref):
 def _approved(con, pr) -> bool:
     rv = con.execute("SELECT verdict FROM reviews WHERE pr_url=? AND head_sha=? ORDER BY id DESC LIMIT 1",
                      (pr["url"], pr["head_sha"])).fetchone()
-    return bool(rv) and rv["verdict"] == "approve"
+    return bool(rv) and rv["verdict"] == ReviewVerdict.APPROVE
 
 
 def milestone_deploy_errors(t, repo: str, base: str | None) -> dict[str, str]:
@@ -192,13 +221,16 @@ def request_deploy(mode: str, ticket: str | None = None, repo: str | None = None
 
 def cancel_deploy(rel_id: int):
     con = db()
+    cur_rel = con.execute("SELECT status FROM releases WHERE id=?", (rel_id,)).fetchone()
+    if cur_rel and cur_rel["status"] in ("requested", "pending"):
+        contracts.check_release_transition(cur_rel["status"], "cancelled")
     # a dashboard request before it starts, or a train row (mode NULL) still waiting for its turn
     n = con.execute("UPDATE releases SET status='cancelled', step='취소됨', finished_at=? WHERE id=? "
                     "AND (status='requested' OR (status='pending' AND mode IS NULL)) "
                     "AND (lock_until IS NULL OR lock_until<?)", (now(), rel_id, now())).rowcount
     if not n:
         raise SystemExit("이미 시작된 배포는 취소할 수 없어요")
-    event(con, "deploy", f"deploy #{rel_id} cancelled")
+    event(con, "deploy", f"deploy #{rel_id} cancelled", data={"release_id": rel_id, "status": "cancelled"})
     restage(con)
     con.commit()
 
@@ -241,7 +273,7 @@ def deploy_tick(log=print) -> int:
 
 
 def _claim(con, rel_id) -> bool:
-    t = datetime.now(timezone.utc)
+    t = _now_utc()
     n = con.execute("UPDATE releases SET lock_until=? WHERE id=? AND (lock_until IS NULL OR lock_until<?)",
                     ((t + timedelta(minutes=LOCK_MIN)).isoformat(timespec="seconds"), rel_id, t.isoformat(timespec="seconds"))).rowcount
     con.commit()
@@ -306,7 +338,7 @@ def _prepare(con, rel, rr, log) -> str:
     repo_path = (con.execute("SELECT path FROM repos WHERE name=?", (rel["repo"],)).fetchone() or {"path": None})["path"]
     target, prod = rr["target"], rr["prod"]["branch"]
     key = prs[0]["key"] if prs else rel["repo"]
-    stamp = datetime.now().strftime("%Y%m%d%H%M")
+    stamp = _now_local().strftime("%Y%m%d%H%M")
 
     if mode == "preview":
         p = prs[0]
@@ -419,7 +451,7 @@ def _merge(con, rel, rr, st, log) -> str:
     url, into = st["pr"], st["into"]
     fields = "state,isDraft,mergeable,statusCheckRollup,mergeCommit,baseRefName,number,headRefName,isCrossRepository"
     deadline = datetime.fromisoformat(st["since"]) + timedelta(minutes=deploy_timeout_min())
-    t0 = time.time()
+    t0 = _now_time()
     merged_now = False
     while True:
         info = gh_json(["pr", "view", url, "--json", fields])
@@ -454,13 +486,13 @@ def _merge(con, rel, rr, st, log) -> str:
                     _gh(["pr", "merge", url, f"--{st['method']}"])
                     merged_now = True
                     continue  # re-read the merge commit immediately
-        if datetime.now(timezone.utc) > deadline:
+        if _now_utc() > deadline:
             raise RuntimeError(f"PR #{info['number']}: {deploy_timeout_min()}분 동안 머지할 수 없었어요 "
                                f"(mergeable={info['mergeable']}, 대기 체크: {', '.join(pending[:5]) or '-'})")
-        if POLL_S <= 0 or time.time() - t0 >= POLL_S:
+        if POLL_S <= 0 or _now_time() - t0 >= POLL_S:
             _save(con, rel["id"], step=f"PR #{info['number']} 체크/머지 가능 여부 대기" + (f" ({', '.join(pending[:3])})" if pending else ""))
             return "waiting for checks"
-        time.sleep(min(1, POLL_S))
+        _sleep(min(1, POLL_S))
     notes = []
     if st.get("backsync"):  # the ticket PR also lands where it was aimed (staging/dev) so branches do not drift
         try:

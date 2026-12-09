@@ -28,7 +28,13 @@ from pathlib import Path
 
 # everything this needs is imported here: once the checkout has moved, a lazy import from the old path fails
 from . import config as G
-from . import core, notion_stages, runner, tick, worktree_dev
+from . import maintenance, notion_stages, runner, worktree_dev
+from . import config_runtime
+from . import runtime
+from .storage import config_io
+from .storage import connection
+from .storage import db as storage_db
+from .storage import records
 
 # the pre-TP-131 names too: a host that migrates before install.sh renamed its agents must still find and stop them
 LABELS = ("com.ticket-pilot.tick", "com.ticket-pilot.dashboard", "com.bini59.ticket-pilot.tick", "com.bini59.ticket-pilot.dashboard")
@@ -85,7 +91,7 @@ def busy(con, fix=lambda s: s) -> list[str]:
     out = []
     if notion_stages.worker_running():
         out.append("Notion 상태 반영")
-    if tick.maintenance_running():
+    if maintenance.maintenance_running():
         out.append(MAINTENANCE_BUSY)
     day_ago = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
     # Active runs, and runs touched in the last day (a rework agent may still run on a finished one). Not older ones:
@@ -94,16 +100,16 @@ def busy(con, fix=lambda s: s) -> list[str]:
                             WHERE r.state='active' OR r.updated_at > ?""", (day_ago,)):
         if running(r["terminal"]):
             out.append(f"티켓 에이전트 {r['key'] or ''} ({r['worktree_path']})")
-    for i in (core.meta_get(con, "automations") or {}).get("items", []):
+    for i in (records.meta_get(con, "automations") or {}).get("items", []):
         if running((i.get("usageSummary") or {}).get("handle")):
             out.append(f"자동화 {i.get('automationId')}의 AI 단계")
     for r in con.execute("SELECT conversation_id, handle FROM chat_messages WHERE text IS NULL AND handle IS NOT NULL"):
         if running(r["handle"]):
             out.append(f"채팅 {r['conversation_id']}")
-    for gid, d in (core.meta_get(con, "dev_servers") or {}).items():
+    for gid, d in (records.meta_get(con, "dev_servers") or {}).items():
         if runner._alive(d["pid"]):
             out.append(f"dev 서버 {gid} (포트 {d.get('port')})")
-    for path, d in (core.meta_get(con, worktree_dev.KEY) or {}).items():
+    for path, d in (records.meta_get(con, worktree_dev.KEY) or {}).items():
         if worktree_dev.managed_pid(d):
             out.append(f"dev 서버 {path} (포트 {d['port']})")
     # Detached `tp check` runs outlive the tick and write logs and rows by the old paths.
@@ -119,8 +125,8 @@ def busy(con, fix=lambda s: s) -> list[str]:
     return out
 
 
-def wait_busy(con, fix=lambda s: s, *, timeout: float = tick.MAINTENANCE_WAIT_S,
-              poll: float = tick.MAINTENANCE_POLL_S) -> list[str]:
+def wait_busy(con, fix=lambda s: s, *, timeout: float = maintenance.MAINTENANCE_WAIT_S,
+              poll: float = maintenance.MAINTENANCE_POLL_S) -> list[str]:
     """Like busy(), but if only background maintenance (`maintenance.lock`) is running, wait up to `timeout` seconds."""
     items = busy(con, fix)
     if items != [MAINTENANCE_BUSY] or timeout <= 0:
@@ -129,10 +135,10 @@ def wait_busy(con, fix=lambda s: s, *, timeout: float = tick.MAINTENANCE_WAIT_S,
     while items == [MAINTENANCE_BUSY]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            if not tick.maintenance_running():
+            if not maintenance.maintenance_running():
                 items = busy(con, fix)
             break
-        if not tick.maintenance_running():
+        if not maintenance.maintenance_running():
             items = busy(con, fix)
             if items != [MAINTENANCE_BUSY]:
                 break
@@ -143,9 +149,9 @@ def wait_busy(con, fix=lambda s: s, *, timeout: float = tick.MAINTENANCE_WAIT_S,
 def tick_lock():
     """Hold data/tick.lock (waits for a running tick, up to TICK_WAIT_S): a tick that starts later exits at once.
     Returns the open file (closing it releases the lock), None without data/. Also tp mode (TP-165)."""
-    if not (core.ROOT / "data").is_dir():
+    if not (runtime.ROOT / "data").is_dir():
         return None
-    lock = open(core.ROOT / "data" / "tick.lock", "w")
+    lock = open(runtime.ROOT / "data" / "tick.lock", "w")
     for i in range(TICK_WAIT_S):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -159,11 +165,11 @@ def tick_lock():
 
 
 def _plan(to: str) -> dict:
-    old_root, old_wt = str(core.ROOT), str(runner.root())
+    old_root, old_wt = str(runtime.ROOT), str(runner.root())
     new_root, new_wt = f"{to}/app", f"{to}/worktrees"
     moves = [[o, n] for o, n in ((old_wt, new_wt), (old_root, new_root)) if o != n and os.path.isdir(o)]
     # every spelling of a moved folder the DB may hold -> its new spelling (~ stays ~)
-    raw = core.settings().get("worktree_root") or ""
+    raw = config_runtime.settings().get("worktree_root") or ""
     spell = {}
     for o, n in moves:
         for s in {o, os.path.abspath(os.path.expanduser(raw))} if o == old_wt and raw else {o}:
@@ -182,7 +188,7 @@ def _plan(to: str) -> dict:
         repair.setdefault(os.path.realpath(f"{old_root}/.git"), [])  # its worktrees elsewhere point back at it
     ld_dir, ld_logs = _launchd()
     return {"to": to, "moves": moves, "root": [old_root, new_root], "wt": [old_wt, new_wt],
-            "db": os.path.realpath(core.DB_PATH), "spell": spell, "repair": repair,
+            "db": os.path.realpath(runtime.DB_PATH), "spell": spell, "repair": repair,
             "launchd": ld_dir == old_root, "launchd_dir": ld_dir, "old_logs": ld_logs, "backup": None, "done": []}
 
 
@@ -305,14 +311,14 @@ def _rewrite_db(j: dict, db: str):
                              (SELECT COALESCE(MAX(pos),-1)+1 FROM config_global WHERE ns='settings'))
                            ON CONFLICT(ns,k) DO UPDATE SET v=excluded.v""", (k, new))
             con.execute("INSERT INTO settings_history(ts,actor,scope,key,old,new) VALUES(?,?,?,?,?,?)",
-                        (core.now(), "cli", "global", k, r["v"] if r else "null", new))
+                        (records.now(), "cli", "global", k, r["v"] if r else "null", new))
         # no old path in here: after this the DB holds none
-        core.event(con, "config", f"tp migrate: 설치를 {j['to']}로 옮겼어요 (DB 경로 {sum(counts.values())}곳, "
+        records.event(con, "config", f"tp migrate: 설치를 {j['to']}로 옮겼어요 (DB 경로 {sum(counts.values())}곳, "
                                   f"예전 위치는 {j['to']}/{STATE})")
         con.commit()
         try:  # the newest settings backup should hold the new paths
-            core.DB_PATH = Path(db)
-            core.config_cache_clear()
+            runtime.DB_PATH = Path(db)
+            config_io.config_cache_clear()
             G.backup(con)
         except Exception:  # noqa: BLE001  the migration itself is done
             pass
@@ -370,7 +376,7 @@ def migrate(to: str, apply: bool = False, confirm=input):
         return
     to = os.path.realpath(os.path.expanduser(to))
     state = Path(to) / STATE
-    con = core.db()
+    con = storage_db.db()
     resumed = state.is_file()
     j = json.loads(state.read_text()) if resumed else _plan(to)
     moves = j["moves"]
@@ -419,7 +425,7 @@ def migrate(to: str, apply: bool = False, confirm=input):
         save()
 
     def backup():
-        dst = core.DB_PATH.parent / "backups" / f"tp-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.db"
+        dst = runtime.DB_PATH.parent / "backups" / f"tp-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.db"
         dst.parent.mkdir(parents=True, exist_ok=True)
         out = sqlite3.connect(dst)
         try:
@@ -442,7 +448,7 @@ def migrate(to: str, apply: bool = False, confirm=input):
         if again:
             raise RuntimeError("그 사이에 시작된 작업이 있어요: " + ", ".join(again))
         step("backup", "DB 백업", backup)
-        core.close_db(con)  # never core.db() after the move: it would create an empty data/tp.db at the old path
+        connection.close_db(con)  # never core.db() after the move: it would create an empty data/tp.db at the old path
         for o, n in moves:
             if o in j["copied"]:
                 shutil.rmtree(o, ignore_errors=True)  # the copy is complete; finish deleting the original

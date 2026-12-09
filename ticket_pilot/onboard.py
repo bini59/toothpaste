@@ -16,7 +16,9 @@ import threading
 import time
 from pathlib import Path
 
-from . import core
+from . import config_runtime
+from .integrations import asana
+from .integrations import github as github_api
 
 CACHE_S = 300
 GITHUB_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -39,14 +41,14 @@ def _cached(key: str, fetch, refresh: bool) -> list:
 def _fetch_github() -> list[dict]:
     p = subprocess.run(["gh", "api", "user/repos?affiliation=owner,collaborator,organization_member&per_page=100",
                         "--paginate", "--jq", ".[] | select(.archived | not) | {full_name, description, default_branch}"],
-                       capture_output=True, text=True, timeout=120, env=core.gh_env())
+                       capture_output=True, text=True, timeout=120, env=github_api.gh_env())
     if p.returncode != 0:
         raise RuntimeError(f"gh api user/repos 실패 (대시보드 설정의 GitHub 연결 확인): {p.stderr.strip()[-400:]}")
     return sorted((json.loads(ln) for ln in p.stdout.splitlines() if ln.strip()), key=lambda r: r["full_name"].lower())
 
 
 def _fetch_asana() -> list[dict]:
-    ps = core.asana_all("/projects", {"workspace": core.asana_workspace(), "archived": False, "opt_fields": "name"})
+    ps = asana.asana_all("/projects", {"workspace": asana.asana_workspace(), "archived": False, "opt_fields": "name"})
     return sorted(({"gid": str(p["gid"]), "name": p.get("name") or ""} for p in ps), key=lambda p: p["name"].lower())
 
 
@@ -56,17 +58,17 @@ def github_repos(refresh: bool = False) -> dict:
         repos = _cached("github", _fetch_github, refresh)
     except Exception as e:  # noqa: BLE001  shown as a hint, the wizard still works with a typed path
         return {"repos": [], "error": str(e)}
-    taken = {norm_github(r.get("github") or "") for r in core.project_map()["repos"].values()}
+    taken = {norm_github(r.get("github") or "") for r in config_runtime.project_map()["repos"].values()}
     return {"repos": [r for r in repos if r["full_name"].lower() not in taken]}
 
 
 def asana_projects(refresh: bool = False) -> dict:
     """{projects: [{gid, name}]} of the workspace without hidden_projects, or {projects: [], error}."""
     try:
-        ps = _cached("asana:" + core.asana_workspace(), _fetch_asana, refresh)  # a newly picked workspace refetches
+        ps = _cached("asana:" + asana.asana_workspace(), _fetch_asana, refresh)  # a newly picked workspace refetches
     except Exception as e:  # noqa: BLE001  AsanaError (no PAT, API) / no workspace
         return {"projects": [], "error": str(e)}
-    hidden = {str(g) for g in core.project_map().get("hidden_projects") or {}}
+    hidden = {str(g) for g in config_runtime.project_map().get("hidden_projects") or {}}
     return {"projects": [p for p in ps if p["gid"] not in hidden]}
 
 
@@ -105,7 +107,7 @@ def check_path(path, github) -> dict:
 
 
 def clone_root() -> Path:
-    return Path(os.path.realpath(os.path.expanduser(core.settings()["clone_root"])))
+    return Path(os.path.realpath(os.path.expanduser(config_runtime.settings()["clone_root"])))
 
 
 def clone_target(name) -> Path:
@@ -139,7 +141,7 @@ def start_clone(github, name) -> dict:
 def _clone(job: dict):
     try:
         p = subprocess.run(["gh", "repo", "clone", job["github"], job["path"]], capture_output=True, text=True,
-                           timeout=1800, stdin=subprocess.DEVNULL, env=core.gh_env())
+                           timeout=1800, stdin=subprocess.DEVNULL, env=github_api.gh_env())
         job.update(status="done" if p.returncode == 0 else "error",
                    error=None if p.returncode == 0 else (p.stderr.strip() or p.stdout.strip())[-2000:])
     except Exception as e:  # noqa: BLE001  timeout, gh missing

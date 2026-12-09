@@ -29,7 +29,12 @@ from urllib.parse import quote
 
 from . import notion_tickets
 from . import runner as R
-from .core import DATA, ROOT, UNSORTED, db, now, project_map, settings
+from .config_runtime import project_map, settings
+from .project_layout import project_layout
+from .runtime import DATA, ROOT
+from .storage.db import db
+from .storage.migrations import UNSORTED
+from .storage.records import now
 
 _CORE_DB = db
 
@@ -54,31 +59,7 @@ _BAD_NAME = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|]')
 def _layout() -> list[dict]:
     """Projects in settings order with their repos (default repo first), then 미분류 (UNSORTED) with the repos no
     project links. A repo in two projects is in both. repo/path/agent = the default repo the chat runs in."""
-    pm = project_map()
-    out, linked = [], set()
-
-    def repo(name, rr):
-        e = pm["repos"].get(name) or {}
-        path = os.path.expanduser(e.get("path") or "")
-        return {"name": name, "role": rr.get("role"), "default": bool(rr.get("default")),
-                "description": e.get("description") or "", "github": e.get("github") or "", "path": path,
-                "path_ok": bool(path) and os.path.isdir(path), "agent_conf": e.get("agent")}
-
-    def project(pid, name, source, gid, repos, description=""):
-        repos.sort(key=lambda r: not r["default"])  # stable: settings order after the default repo
-        d = repos[0] if repos else {}
-        return {"id": pid, "name": name, "source": source, "asana_gid": gid, "unsorted": pid == UNSORTED,
-                "repos": repos, "repo": d.get("name"), "description": description or d.get("description") or "",
-                "github": d.get("github") or "", "path": d.get("path") or "", "path_ok": bool(d.get("path_ok")),
-                "agent": R.describe(d.get("agent_conf"))}
-
-    for p in pm["projects"]:
-        repos = [repo(rr["repo"], rr) for rr in p.get("repos") or [] if rr.get("repo") in pm["repos"]]
-        linked |= {r["name"] for r in repos}
-        out.append(project(p["id"], p["name"], p.get("source"), p.get("asana_gid"), repos))
-    rest = [repo(n, {}) for n in pm["repos"] if n not in linked]
-    out.append(project(UNSORTED, "미분류", "none", None, rest, "어느 프로젝트에도 속하지 않은 레포"))
-    return out
+    return project_layout(pm=project_map(), describe_fn=R.describe)
 
 
 def _focus(p: dict, repo: str | None) -> dict:

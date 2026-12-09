@@ -67,7 +67,7 @@ def free() -> int:
 class DetectTest(unittest.TestCase):
     def setUp(self):
         self.d = Path(tempfile.mkdtemp())
-        self.extra = mock.patch("ticket_pilot.pipeline.repo_extra", lambda repo: self.conf)
+        self.extra = mock.patch("ticket_pilot.runner.repo_extra", lambda repo: self.conf)
         self.extra.start()
         self.conf = {}
 
@@ -218,7 +218,7 @@ class StartTest(unittest.TestCase):
         self.assertIsNone(self.ps[0].poll())  # the other process was left alone
 
     def test_milestone_respects_an_unbound_ticket_port(self):
-        with mock.patch("ticket_pilot.worktree_dev.reserved_ports", return_value={self.port: "/ticket"}):
+        with mock.patch("ticket_pilot.devserver.reserved_ports", return_value={self.port: "/ticket"}):
             with self.assertRaises(DS.PortBusy) as err:
                 DS.start(GID)
             self.assertNotEqual(err.exception.info["free"], self.port)

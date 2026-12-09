@@ -12,7 +12,14 @@ from unittest import mock
 
 import _fast_db
 from ticket_pilot import ticket_sync
-from ticket_pilot import config as G, core, onboard as OB, pipeline as P
+from pathlib import Path
+from ticket_pilot import config as G, onboard as OB, pipeline as P
+from ticket_pilot import config_runtime
+from ticket_pilot.integrations import asana
+from ticket_pilot import runtime
+from ticket_pilot import secrets
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import connection
 from ticket_pilot import server as S
 from ticket_pilot.http_api import connections
@@ -37,16 +44,16 @@ class AsanaConnectTest(unittest.TestCase):
         # a throwaway DB: settings are the code defaults (asana_workspace_gid ""), saves go through config.save
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        db_path = _fast_db.seed_empty_db(core.Path(tmp.name) / "tp.db")
-        mock.patch.object(core, "DB_PATH", db_path).start()
+        db_path = _fast_db.seed_empty_db(Path(tmp.name) / "tp.db")
+        mock.patch.object(runtime, "DB_PATH", db_path).start()
         mock.patch.object(connection, "_main_connections", {}).start()
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
         mock.patch.dict(os.environ).start()
         os.environ.pop("ASANA_PAT", None)
         self.kc = {}  # (service, account) -> token, stands in for the keychain
-        mock.patch.object(core, "KEYCHAIN", True).start()  # the macOS path on every OS; `security` is faked below
-        mock.patch.object(core, "secret_get", side_effect=lambda s, a=None: self.kc.get((s, a or "asana"))).start()
+        mock.patch.object(secrets, "KEYCHAIN", True).start()  # the macOS path on every OS; `security` is faked below
+        mock.patch.object(secrets, "secret_get", side_effect=lambda s, a=None: self.kc.get((s, a or "asana"))).start()
         self.sp = mock.patch.object(connections.subprocess, "run", side_effect=self._security).start()
         self.srv = None
 
@@ -84,7 +91,7 @@ class AsanaConnectTest(unittest.TestCase):
         self.assertEqual(op.call_args.args[0].get_header("Authorization"), f"Bearer {PAT}")
         self.assertEqual(self.sp.call_args.args[0], ["security", "-i"])  # token not in argv
         self.assertEqual(self.kc[("ticket-pilot-asana", "asana")], PAT)
-        self.assertEqual(core.asana_token(), PAT)  # what the next scan reads
+        self.assertEqual(asana.asana_token(), PAT)  # what the next scan reads
 
     def test_rejected_pat_keeps_old_token(self):
         self.kc[("ticket-pilot-asana", "asana")] = "old"
@@ -116,17 +123,17 @@ class AsanaConnectTest(unittest.TestCase):
             self.assertNotIn(PAT, out)
         self.assertEqual(self._call("POST", "/api/asana/disconnect", {})[0], 200)
         self.assertNotIn(("ticket-pilot-asana", "asana"), self.kc)
-        with self.assertRaisesRegex(core.AsanaError, "대시보드 설정에서 Asana PAT를 등록하세요"):
-            core.asana_token()
+        with self.assertRaisesRegex(asana.AsanaError, "대시보드 설정에서 Asana PAT를 등록하세요"):
+            asana.asana_token()
 
     def _ws(self):
-        return core.settings()["asana_workspace_gid"]
+        return config_runtime.settings()["asana_workspace_gid"]
 
     def test_one_workspace_is_chosen_when_empty(self):
         with mock.patch.object(connections.urllib.request, "urlopen", return_value=_resp(ME)):
             S.asana_save(PAT)
         self.assertEqual(self._ws(), "77")
-        con = core.db()
+        con = storage_db.db()
         row = con.execute("SELECT actor, key, old, new FROM settings_history").fetchone()
         self.assertEqual(tuple(row), ("dashboard", "asana_workspace_gid", '""', '"77"'))
 
@@ -150,7 +157,7 @@ class AsanaConnectTest(unittest.TestCase):
                              origin="http://127.0.0.1:3032")
         self.assertEqual(code, 200)  # no longer read-only on the dashboard
         self.assertEqual(self._ws(), "88")  # settings() right away, no restart
-        self.assertEqual(core.asana_workspace(), "88")
+        self.assertEqual(asana.asana_workspace(), "88")
 
     def test_name_saved_after_pat_keeps_workspace(self):
         # 시작하기 order: PAT (auto-picks 77), then 이름 저장 sends only owner_name (Start.tsx saveName)
@@ -169,7 +176,7 @@ class AsanaConnectTest(unittest.TestCase):
         self.assertIn("설정 → Asana 연결에서 워크스페이스를 고르세요", OB.asana_projects(refresh=True)["error"])
 
     def test_github_issue_is_imported_without_asana_workspace(self):
-        con = core.db()
+        con = storage_db.db()
         issue = {"number": 1, "title": "mobile", "body": "", "url": "https://example.test/1",
                  "updatedAt": "now", "labels": [{"name": "tp"}]}
         sources = {"repo": ("REPO", "tp")}
@@ -184,7 +191,7 @@ class AsanaConnectTest(unittest.TestCase):
 
     def test_disabled_asana_preserves_existing_tickets_and_syncs_github(self):
         G.update("global", {"asana_enabled": False}, actor="cli")
-        con = core.db()
+        con = storage_db.db()
         con.execute("INSERT INTO tickets(gid,key,name,assigned,completed) VALUES ('123','AS-123','existing',1,0)")
         con.commit()
         with mock.patch.object(ticket_sync, "asana_all") as api, mock.patch.object(ticket_sync, "sync_issues") as github:
@@ -194,18 +201,18 @@ class AsanaConnectTest(unittest.TestCase):
         self.assertNotIn("asana_error", result)
         self.assertEqual(tuple(con.execute("SELECT assigned,completed FROM tickets WHERE gid='123'").fetchone()), (1, 0))
         self.assertEqual(S.asana_status(), {"connected": False, "enabled": False})
-        with self.assertRaisesRegex(core.AsanaError, "꺼져"):
-            core.asana("GET", "/users/me")
+        with self.assertRaisesRegex(asana.AsanaError, "꺼져"):
+            asana.asana("GET", "/users/me")
 
     def test_asana_failure_rolls_back_partial_changes(self):
         G.update("global", {"asana_workspace_gid": "1"}, actor="cli")
-        con = core.db()
+        con = storage_db.db()
         con.execute("INSERT INTO tickets(gid,key,name,assigned,completed) VALUES ('123','AS-123','existing',1,0)")
         con.commit()
         def partial(con, st, mapped, names, hidden, ts, tagged):
             con.execute("UPDATE tickets SET assigned=0 WHERE gid='123'")
             tagged.append("AS-123")
-            raise core.AsanaError("offline")
+            raise asana.AsanaError("offline")
         with mock.patch.object(ticket_sync, "_sync_asana", side_effect=partial), mock.patch.object(ticket_sync, "sync_issues") as github:
             result = P.sync(log=lambda *a: None)
         self.assertEqual(result["asana_error"], "offline")
@@ -215,13 +222,13 @@ class AsanaConnectTest(unittest.TestCase):
 
     def test_missing_task_lookup_distinguishes_deletion_from_read_failure(self):
         G.update("global", {"asana_workspace_gid": "1"}, actor="cli")
-        con = core.db()
+        con = storage_db.db()
         con.execute("INSERT INTO tickets(gid,key,name,assigned,completed) VALUES ('123','AS-123','existing',1,0)")
         con.commit()
         with mock.patch.object(ticket_sync, "asana_all", return_value=[]), \
                 mock.patch.object(ticket_sync, "asana", side_effect=[
-                    {"data": {"gid": "1"}}, core.AsanaError("unavailable", 503),
-                    {"data": {"gid": "1"}}, core.AsanaError("deleted", 404),
+                    {"data": {"gid": "1"}}, asana.AsanaError("unavailable", 503),
+                    {"data": {"gid": "1"}}, asana.AsanaError("deleted", 404),
                 ]):
             self.assertEqual(P.sync(log=lambda *_: None)["asana_error"], "unavailable")
             self.assertEqual(con.execute("SELECT assigned FROM tickets WHERE gid='123'").fetchone()[0], 1)

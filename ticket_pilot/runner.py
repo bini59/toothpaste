@@ -1,4 +1,4 @@
-"""Local runner (replaces Orca): ticket worktrees via `git worktree`, agents as detached headless processes.
+"""Local runner: ticket worktrees via `git worktree`, agents as detached headless processes.
 
 An agent is `codex exec`, `claude -p`, or `agy` (settings.agent) started by a small /bin/sh wrapper in its own session, so it
 outlives the tick that launched it. Its handle "<pid> <log path>" is stored in runs.terminal (and in meta.automations
@@ -6,8 +6,8 @@ for the automations' AI steps). The wrapper writes "<log>.exit" with the exit co
 after its process is gone; "<log>.json" keeps the agent name and session id for `tp attach` (resume by hand).
 
 The agent signals completion itself with `tp ws-set` (pipeline.ws_set); an agent that exits without it is handled by
-pr_tracking.agent_exits. A repo's settings `setup` script (what Orca's worktree setup ran: install deps, copy .env) runs
-first, in the same wrapper and log, with TP_/ORCA_ROOT_PATH (main checkout) and TP_/ORCA_WORKTREE_PATH set.
+pr_tracking.agent_exits. A repo's settings `setup` script (install deps, copy .env) runs
+first, in the same wrapper and log, with TP_ROOT_PATH (main checkout) and TP_WORKTREE_PATH set.
 """
 from __future__ import annotations
 
@@ -19,21 +19,25 @@ import shutil
 import signal
 import subprocess
 import sys
-import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from subprocess import TimeoutExpired
 
-from . import agents, antigravity, chat_usage, core, wake
+from . import accounts, agents, antigravity, chat_usage, wake
+from . import runtime
+from .agent_env import AUTOMATION_ROLES, agent_path, node_bin, resolve_with_sources  # noqa: F401
 from .agents import stream as agent_stream
 from .asana_write import rules as asana_rules
-from .core import DATA, ROOT, feature_base, gh_env, project_map, run, settings
+from .config_runtime import feature_base, project_map, settings
+from .effects import active_clock, active_effects
+from .integrations.github import gh_env, raw_gh_env
+from .proc import _raw_run, run
+from .runtime import DATA, ROOT
 
 LOGS = DATA / "agents"
 # Full access like the owner's interactive sessions: agents push branches, open PRs and call bin/tp (writes data/tp.db).
-# Hook trust: an untrusted hook used to stop every Orca codex session on a "Hooks need review" screen (2026-10-29);
-# The owner answered "Trust all" there, and headless runs have nobody to answer.
+# Hook trust: headless codex runs have nobody to answer an interactive "Hooks need review" prompt.
 CODEX = ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust"]
 CLAUDE = ["claude", "-p", "--dangerously-skip-permissions"]
 HANDLE = re.compile(r"^(\d+) (/.+\.log)$")
@@ -51,32 +55,11 @@ def repo_extra(repo: str | None) -> dict:
 
 def worktree_base(repo: str) -> str | None:
     """Branch new ticket worktrees start from: the feature base (PRs target it), else the repo's worktree_base
-    setting (what Orca's per-repo base ref was, e.g. staging or dev), else origin's default branch."""
+    setting (e.g. staging or dev), else origin's default branch."""
     return feature_base(repo) or (repo_extra(repo).get("worktree_base") or "").removeprefix("origin/") or None
 
 
-def node_bin() -> str | None:
-    """bin dir of nvm's default node. nvm loads only in interactive zsh (~/.zshrc), so launchd processes and the
-    agents' `zsh -lc` commands would not find node, pnpm or yarn from it (Orca handed its interactive env over)."""
-    nvm = Path(os.environ.get("NVM_DIR") or Path.home() / ".nvm")
-    try:
-        want = (nvm / "alias" / "default").read_text().strip().lstrip("v")
-    except OSError:
-        return None
-    vers = sorted((p for p in (nvm / "versions" / "node").glob("v*") if p.name[1:].startswith(want)),
-                  key=lambda p: [int(x) if x.isdigit() else 0 for x in p.name[1:].split(".")])
-    return str(vers[-1] / "bin") if vers else None
-
-
-def agent_path() -> str:
-    nb = node_bin()
-    paths = os.environ.get("PATH", "").split(os.pathsep)
-    local = str(Path.home() / ".local" / "bin")  # the Antigravity installer uses this on host and Docker
-    if local not in paths:
-        paths.append(local)
-    if nb and nb not in paths:
-        paths.insert(0, nb)
-    return os.pathsep.join(paths)
+# role of each automation's AI step (automation.AUTOMATIONS ids) for the agents.<role> setting (TP-168)
 
 
 def install_cmd(path: str) -> str | None:
@@ -124,13 +107,18 @@ def _git(cwd, *args, check=True, timeout=300):
     return run(["git", "-C", str(cwd), *args], check=check, timeout=timeout)
 
 
-def worktrees(repos) -> list[dict]:
-    """Linked worktrees (main checkouts excluded) of the given repos [(name, path)], Orca-made ones included."""
+def _git_raw(cwd, *args, check=True, timeout=300):
+    return _raw_run(["git", "-C", str(cwd), *args], check=check, timeout=timeout, use_raw_env=True)
+
+
+def _raw_worktrees(repos, *, raw_git=False) -> list[dict]:
+    """Linked worktrees (main checkouts excluded) of the given repos [(name, path)]."""
+    git_fn = _git_raw if raw_git else _git
     out = []
     for name, path in repos:
         if not path or not os.path.isdir(path):
             continue
-        p = _git(path, "worktree", "list", "--porcelain", check=False)
+        p = git_fn(path, "worktree", "list", "--porcelain", check=False)
         if p.returncode:
             continue
         for i, block in enumerate(p.stdout.strip().split("\n\n")):
@@ -142,98 +130,113 @@ def worktrees(repos) -> list[dict]:
     return out
 
 
-def _checkout_marker(path: str) -> Path:
+def worktrees(repos) -> list[dict]:
+    if (eff := active_effects()) is not None:
+        return eff.agent.worktrees(list(repos))
+    return _raw_worktrees(repos)
+
+
+def _checkout_marker(path: str, *, raw_git: bool = False) -> Path:
     if not (Path(path) / ".git").is_file():
         raise OSError(f"Not a linked worktree: {path}")
-    git_dir = _git(path, "rev-parse", "--absolute-git-dir", timeout=10).stdout.rstrip("\n")
+    git_fn = _git_raw if raw_git else _git
+    git_dir = git_fn(path, "rev-parse", "--absolute-git-dir", timeout=10).stdout.rstrip("\n")
     return Path(git_dir) / "ticket-pilot-checkout-id"
 
 
-def mark_checkout(path: str) -> str:
+def _raw_mark_checkout(path: str, *, raw_git: bool = False) -> str:
     """Record a new checkout's identity in Git's per-worktree directory, which Git removes with the registration."""
     checkout_id = uuid.uuid4().hex
-    with _checkout_marker(path).open("x", encoding="ascii") as f:
+    with _checkout_marker(path, raw_git=raw_git).open("x", encoding="ascii") as f:
         f.write(checkout_id)
     return checkout_id
 
 
-def owns_checkout(path: str, branch: str, checkout_id: str | None) -> bool:
+def mark_checkout(path: str) -> str:
+    if (eff := active_effects()) is not None:
+        return eff.agent.mark_checkout(path)
+    return _raw_mark_checkout(path)
+
+
+def _raw_owns_checkout(path: str, branch: str, checkout_id: str | None, *, raw_git: bool = False) -> bool:
     if not checkout_id:
         return False
     try:
-        marker = _checkout_marker(path)
+        marker = _checkout_marker(path, raw_git=raw_git)
         head = marker.with_name("HEAD").read_bytes().rstrip(b"\n")
         return head == os.fsencode(f"ref: refs/heads/{branch}") and marker.read_text(encoding="ascii") == checkout_id
     except (OSError, RuntimeError, TimeoutExpired, UnicodeError):
         return False
 
 
+def owns_checkout(path: str, branch: str, checkout_id: str | None) -> bool:
+    if (eff := active_effects()) is not None:
+        return eff.agent.owns_checkout(path, branch, checkout_id)
+    return _raw_owns_checkout(path, branch, checkout_id)
+
+
 def branch_prefix() -> str:
     return settings().get("branch_prefix", "tp/")
 
 
+def _raw_local_branches(repo_path: str, *, raw_git: bool = False) -> list[str]:
+    git_fn = _git_raw if raw_git else _git
+    return git_fn(repo_path, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/").stdout.splitlines()
+
+
 def local_branches(repo_path: str) -> list[str]:
-    return _git(repo_path, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/").stdout.splitlines()
+    if (eff := active_effects()) is not None:
+        return eff.agent.local_branches(repo_path)
+    return _raw_local_branches(repo_path)
 
 
-def create(repo: str, repo_path: str, name: str, base: str | None, *, before_add=None) -> dict:
+def _raw_create(repo: str, repo_path: str, name: str, base: str | None, *, before_add=None, raw_git: bool = False) -> dict:
     """New branch <branch_prefix><name> from origin/<base> (or origin's default branch) in <root>/<repo>/<name>."""
+    git_fn = _git_raw if raw_git else _git
     path = root() / repo / name
     if path.exists():
         raise RuntimeError(f"{path} already exists")
     path.parent.mkdir(parents=True, exist_ok=True)
-    _git(repo_path, "fetch", "-q", "origin")
+    git_fn(repo_path, "fetch", "-q", "origin")
     start = f"origin/{base}" if base else (
-        _git(repo_path, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD", check=False).stdout.strip() or "HEAD")
+        git_fn(repo_path, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD", check=False).stdout.strip() or "HEAD")
     branch = f"{branch_prefix()}{name}"
     if before_add:
         before_add()
     # --no-track: the agent pushes its own upstream (`git push -u`); tracking origin/<base> would make a bare
     # `git push` target the base branch
-    _git(repo_path, "worktree", "add", "-q", "--no-track", "-b", branch, str(path), start)
+    git_fn(repo_path, "worktree", "add", "-q", "--no-track", "-b", branch, str(path), start)
     return {"id": str(path), "path": str(path), "repo": repo, "displayName": name, "branch": branch}
 
 
-def checkout(repo: str, repo_path: str, name: str, branch: str) -> dict:
+def create(repo: str, repo_path: str, name: str, base: str | None, *, before_add=None) -> dict:
+    if (eff := active_effects()) is not None:
+        return eff.agent.create_worktree(repo, repo_path, name, base, before_add=before_add)
+    return _raw_create(repo, repo_path, name, base, before_add=before_add)
+
+
+def _raw_checkout(repo: str, repo_path: str, name: str, branch: str, *, raw_git: bool = False) -> dict:
     """Worktree <root>/<repo>/<name> on an existing remote branch (a milestone branch, milestone.py): local branch
     <branch> at origin/<branch>, tracking it, so the conflict / rework agent pushes the milestone PR's head."""
+    git_fn = _git_raw if raw_git else _git
     path = root() / repo / name
     if path.exists():
         raise RuntimeError(f"{path} already exists")
     path.parent.mkdir(parents=True, exist_ok=True)
-    _git(repo_path, "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
-    _git(repo_path, "worktree", "add", "-q", "--track", "-B", branch, str(path), f"origin/{branch}")
+    git_fn(repo_path, "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+    git_fn(repo_path, "worktree", "add", "-q", "--track", "-B", branch, str(path), f"origin/{branch}")
     return {"id": str(path), "path": str(path), "repo": repo, "displayName": name, "branch": branch}
 
 
-# role of each automation's AI step (automation.AUTOMATIONS ids) for the agents.<role> setting (TP-168)
-AUTOMATION_ROLES = {"dispatch": "check", "review": "review", "diff": "check", "cleanup": "check", "gardener": "check"}
+def checkout(repo: str, repo_path: str, name: str, branch: str) -> dict:
+    if (eff := active_effects()) is not None:
+        return eff.agent.checkout_worktree(repo, repo_path, name, branch)
+    return _raw_checkout(repo, repo_path, name, branch)
 
 
 def resolve(conf: dict | None, role: str = "work") -> dict:
-    """Agent settings {tool, model, effort, ultracode}: repo settings (repo.<name>.agent, ticket work and project chat)
-    > the role card (global agents.<role>: work | review | check) > the global agent tool. The first non-empty one
-    gives model/effort/ultracode as a whole; an empty tool there falls back to the role card's tool, then the global
-    agent (the 설정 page offers the models of that tool). Empty model/effort = the CLI's own config."""
+    """Resolve agent settings for a repo/role using runner.settings so test patches on runner.settings apply."""
     return resolve_with_sources(conf, role, settings())[0]
-
-
-def resolve_with_sources(conf: dict | None, role: str, st: dict) -> tuple[dict, dict]:
-    """Resolve an explicit settings snapshot and identify the origin of each launch setting."""
-    card = (st.get("agents") or {}).get(role) or {}
-    source = "repo" if conf and any(conf.values()) else "role"
-    if source == "role":
-        conf = card
-    if tool := conf.get("tool"):
-        tool_source = source
-    elif tool := card.get("tool"):
-        tool_source = "role"
-    else:
-        tool, tool_source = st["agent"], "global"
-    values = {"tool": tool, "model": conf.get("model") or None, "effort": conf.get("effort") or None,
-              "ultracode": bool(conf.get("ultracode")) and tool == "claude"}
-    sources = {key: source if values[key] else "cli" for key in ("model", "effort", "ultracode")}
-    return values, {"tool": tool_source, **sources}
 
 
 def describe(conf: dict | None, role: str = "work") -> str:
@@ -299,12 +302,12 @@ def command(a: dict, log: Path) -> list[str]:
     return [*cmd, "-o", f"{log}.last", *([a["resume"]] if a.get("resume") else []), "-"]
 
 
-def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path: str | None = None,
-           agent: dict | None = None, resume: str | None = None, split_stderr: bool = False,
-           images: list[str] | None = None, add_dirs: list[str] | None = None, role: str = "work",
-           compact: bool = False, chat_turn: tuple[str, int] | None = None, capture_final: bool = False,
-           repo: str | None = None, wake_targets: tuple[str, ...] | list[str] = (),
-           stream_events: bool = False) -> str:
+def _raw_launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path: str | None = None,
+                agent: dict | None = None, resume: str | None = None, split_stderr: bool = False,
+                images: list[str] | None = None, add_dirs: list[str] | None = None, role: str = "work",
+                compact: bool = False, chat_turn: tuple[str, int] | None = None, capture_final: bool = False,
+                repo: str | None = None, wake_targets: tuple[str, ...] | list[str] = (),
+                stream_events: bool = False, *, use_raw_env: bool = False) -> str:
     """Start the agent (agent = a repo's agent settings, see resolve()) in cwd with the prompt on stdin, detached;
     returns the handle "<pid> <log>". setup (a repo's worktree setup script) runs first in the same wrapper; its
     failure is logged, the agent still runs. resume = a session id of the same tool to continue. split_stderr
@@ -321,7 +324,8 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     a["compact"] = compact
     a["stream_events"] = bool(stream_events) and not compact
     LOGS.mkdir(parents=True, exist_ok=True)
-    log = LOGS / f"{re.sub(r'[^A-Za-z0-9._-]+', '-', tag)}-{datetime.now():%Y%m%d-%H%M%S-%f}.log"
+    clk = active_clock()
+    log = LOGS / f"{re.sub(r'[^A-Za-z0-9._-]+', '-', tag)}-{clk.now():%Y%m%d-%H%M%S-%f}.log"
     prompt_file = log.with_suffix(".prompt.md")
     # briefs call ticket-pilot's CLI from inside the target repo's worktree; {{ASANA}} = the agent's Asana rules
     st = settings()
@@ -342,7 +346,7 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
         a["session"] = resume or str(uuid.uuid4())
     cmd = command(a, log)
     transcript_home = os.environ.get({"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}.get(a["tool"], ""))
-    started_ts = time.time()
+    started_ts = clk.time()
     meta = {"agent": a["tool"], "model": a["model"], "effort": a["effort"], "ultracode": a["ultracode"],
             "session": a.get("session") or resume, "cmd": cmd, "cwd": cwd, "started": started_ts,
             "transcript_home": transcript_home, "stream_events": a["stream_events"]}
@@ -351,10 +355,11 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
         cmd = [sys.executable, chat_usage.__file__, str(log), *cmd]
     elif a["tool"] == "agy":
         cmd = [sys.executable, "-I", antigravity.__file__, str(log), *cmd]
-    invoke = '"$@" < "$TP_PROMPT"; echo $? > "$TP_EXIT"'
+    write_exit = 'printf "%s\\n" "$code" > "$TP_EXIT.tmp" && mv -f "$TP_EXIT.tmp" "$TP_EXIT"'
+    invoke = f'"$@" < "$TP_PROMPT"; code=$?; {write_exit}'
     final_env = {}
     if capture_final and a["tool"] == "claude" and not compact:
-        invoke = '"$@" < "$TP_PROMPT" > "$TP_FINAL_ANSWER"; code=$?; cat "$TP_FINAL_ANSWER"; echo "$code" > "$TP_EXIT"'
+        invoke = f'"$@" < "$TP_PROMPT" > "$TP_FINAL_ANSWER"; code=$?; cat "$TP_FINAL_ANSWER"; {write_exit}'
         final_env["TP_FINAL_ANSWER"] = f"{log}.last"
     gardener_preamble = 'export TP_GARDENER_HANDLE="$$ $TP_GARDENER_LOG"; ' if tag == "auto-gardener" else ""
     script = WAKE_PREAMBLE + gardener_preamble + SETUP_WRAPPER + invoke + WAKE_POST
@@ -369,16 +374,16 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     if wake_targets:
         wake_env = {
             "TP_WAKE_TARGETS": " ".join(wake.normalize_targets(wake_targets)),
-            "TP_WAKE_DB": str(Path(parent_env.get("TP_DB") or core.DB_PATH).resolve()),
+            "TP_WAKE_DB": str(Path(parent_env.get("TP_DB") or runtime.DB_PATH).resolve()),
             "TP_WAKE_PYTHON": sys.executable,
             "TP_WAKE_ROOT": str(ROOT),
         }
-    env = gh_env({**parent_env, **final_env, **wake_env, "TP_PROMPT": str(prompt_file),
+    env_fn = raw_gh_env if use_raw_env else gh_env
+    env = env_fn({**parent_env, **final_env, **wake_env, "TP_PROMPT": str(prompt_file),
                   "TP_EXIT": f"{log}.exit", "TP_SETUP": setup or "", "TP_MARK": uuid.uuid4().hex,
                   "TP_BIN": str(ROOT / "bin" / "tp"),
                   "PATH": agent_path(), "TP_AGENT": tag}, required=False)
-    from .accounts import agent_env  # accounts imports this module
-    env.update(agent_env(a["tool"]))  # tp's Claude token / API key, only without the CLI's own login (TP-179)
+    env.update(accounts.agent_env(a["tool"]))  # tp's Claude token / API key, only without the CLI's own login (TP-179)
     if chat_turn:
         ident, turn = chat_turn
         env.update(TP_CHAT_ID=ident, TP_CHAT_TURN_ID=str(turn))
@@ -392,10 +397,8 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     if a["stream_events"]:
         env["TP_STREAM_EVENTS"] = "1"
     if repo_path:
-        for k in ("TP_ROOT_PATH", "ORCA_ROOT_PATH"):
-            env[k] = repo_path
-        for k in ("TP_WORKTREE_PATH", "ORCA_WORKTREE_PATH"):
-            env[k] = cwd
+        env["TP_ROOT_PATH"] = repo_path
+        env["TP_WORKTREE_PATH"] = cwd
     with open(log, "w") as out, open(f"{log}.err" if split_stderr else os.devnull, "w") as err:
         p = subprocess.Popen(["/bin/sh", "-c", script, "sh", *cmd], cwd=cwd, stdout=out,
                              stderr=err if split_stderr else subprocess.STDOUT,
@@ -403,8 +406,29 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     return f"{p.pid} {log}"
 
 
+def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path: str | None = None,
+           agent: dict | None = None, resume: str | None = None, split_stderr: bool = False,
+           images: list[str] | None = None, add_dirs: list[str] | None = None, role: str = "work",
+           compact: bool = False, chat_turn: tuple[str, int] | None = None, capture_final: bool = False,
+           repo: str | None = None, wake_targets: tuple[str, ...] | list[str] = (),
+           stream_events: bool = False) -> str:
+    if (eff := active_effects()) is not None:
+        return eff.agent.launch(
+            cwd, prompt, tag, setup=setup, repo_path=repo_path, agent=agent, resume=resume,
+            split_stderr=split_stderr, images=images, add_dirs=add_dirs, role=role, compact=compact,
+            chat_turn=chat_turn, capture_final=capture_final, repo=repo, wake_targets=wake_targets,
+            stream_events=stream_events,
+        )
+    return _raw_launch(
+        cwd, prompt, tag, setup=setup, repo_path=repo_path, agent=agent, resume=resume,
+        split_stderr=split_stderr, images=images, add_dirs=add_dirs, role=role, compact=compact,
+        chat_turn=chat_turn, capture_final=capture_final, repo=repo, wake_targets=wake_targets,
+        stream_events=stream_events,
+    )
+
+
 def is_handle(handle: str | None) -> bool:
-    """A handle from launch() (Orca terminal handles of runs started before the local runner are not)."""
+    """A handle from launch()."""
     return bool(HANDLE.match(handle or ""))
 
 
@@ -434,30 +458,54 @@ def _alive(pid: int) -> bool:
         return True
 
 
-def agent_state(handle: str | None) -> tuple[bool, int | None]:
+def _read_exit_code(ex: Path) -> int | None:
+    try:
+        raw = ex.read_text().strip()
+    except FileNotFoundError:
+        return None
+    if not raw:
+        return -1
+    try:
+        return int(raw)
+    except ValueError:
+        return -1
+
+
+def _raw_agent_state(handle: str | None) -> tuple[bool, int | None]:
     """(running, exit code). Exit code None = killed before the wrapper could record it, or not a runner handle."""
     pid, log = _parts(handle)
     if not pid:
         return False, None
     ex = Path(f"{log}.exit")
-    if ex.exists():
-        try:
-            return False, int(ex.read_text().strip() or -1)
-        except ValueError:
-            return False, -1
-    return _alive(pid), None
+    if (code := _read_exit_code(ex)) is not None:
+        return False, code
+    if _alive(pid):
+        return True, None
+    return False, _read_exit_code(ex)
+
+
+def agent_state(handle: str | None) -> tuple[bool, int | None]:
+    if (eff := active_effects()) is not None:
+        return eff.agent.agent_state(handle)
+    return _raw_agent_state(handle)
 
 
 def running(handle: str | None) -> bool:
     return agent_state(handle)[0]
 
 
-def started_at(handle: str | None) -> float | None:
+def _raw_started_at(handle: str | None) -> float | None:
     _, log = _parts(handle)
     try:
         return json.loads(Path(f"{log}.json").read_text()).get("started")
     except (OSError, ValueError, TypeError):
         return None
+
+
+def started_at(handle: str | None) -> float | None:
+    if (eff := active_effects()) is not None:
+        return eff.agent.started_at(handle)
+    return _raw_started_at(handle)
 
 
 def _exit_time(log: Path) -> float | None:
@@ -467,16 +515,22 @@ def _exit_time(log: Path) -> float | None:
         return None
 
 
-def window(handle: str | None) -> tuple[float | None, float | None]:
+def _raw_window(handle: str | None) -> tuple[float | None, float | None]:
     """(start, end) of an agent as unix times; end None while it runs (the exit file's mtime once it ended)."""
     _, log = _parts(handle)
-    return (started_at(handle), _exit_time(log)) if log else (None, None)
+    return (_raw_started_at(handle), _exit_time(log)) if log else (None, None)
 
 
-def stop(handle: str | None, wait_s: float = 5) -> bool:
+def window(handle: str | None) -> tuple[float | None, float | None]:
+    if (eff := active_effects()) is not None:
+        return eff.agent.window(handle)
+    return _raw_window(handle)
+
+
+def _raw_stop(handle: str | None, wait_s: float = 5) -> bool:
     """SIGTERM the agent's whole process group (wrapper, agent, its children), SIGKILL after wait_s."""
     pid, _ = _parts(handle)
-    if not pid or not running(handle):
+    if not pid or not _raw_agent_state(handle)[0]:
         return False
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
@@ -486,8 +540,14 @@ def stop(handle: str | None, wait_s: float = 5) -> bool:
         for _ in range(int(wait_s * 10)):
             if not _alive(pid):
                 return True
-            time.sleep(0.1)
+            active_clock().sleep(0.1)
     return True
+
+
+def stop(handle: str | None, wait_s: float = 5) -> bool:
+    if (eff := active_effects()) is not None:
+        return eff.agent.stop(handle, wait_s=wait_s)
+    return _raw_stop(handle, wait_s=wait_s)
 
 
 def session(handle: str | None) -> tuple[str | None, str | None]:
@@ -700,7 +760,7 @@ def stream_snapshot(handle: str | None) -> dict:
     return reader.snapshot()
 
 
-def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = False, end: float | None = None) -> str:
+def _raw_last_message(handle: str | None, limit: int = 4000, *, final_only: bool = False, end: float | None = None) -> str:
     """Read the agent's final message, keeping the end where the question usually is.
 
     With final_only, use the dedicated output file or the session's assistant text within the execution window.
@@ -736,6 +796,63 @@ def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = Fa
     return ""
 
 
-def remove(repo_path: str, path: str, force: bool = False) -> None:
+def last_message(handle: str | None, limit: int = 4000, *, final_only: bool = False, end: float | None = None) -> str:
+    if (eff := active_effects()) is not None:
+        return eff.agent.last_message(handle, limit=limit, final_only=final_only, end=end)
+    return _raw_last_message(handle, limit=limit, final_only=final_only, end=end)
+
+
+def _raw_remove(repo_path: str, path: str, force: bool = False, *, raw_git: bool = False) -> None:
     """git worktree remove (refuses dirty worktrees unless force); cleanup.safety() decided that already."""
-    _git(repo_path, "worktree", "remove", *(["--force"] if force else []), path)
+    git_fn = _git_raw if raw_git else _git
+    git_fn(repo_path, "worktree", "remove", *(["--force"] if force else []), path)
+
+
+def remove(repo_path: str, path: str, force: bool = False) -> None:
+    if (eff := active_effects()) is not None:
+        eff.agent.remove_worktree(repo_path, path, force=force)
+        return
+    _raw_remove(repo_path, path, force=force)
+
+
+class DefaultAgentProcessManager:
+    """Default AgentProcessManager backed by runner.py worktree and subprocess helpers."""
+
+    def launch(self, cwd: str, prompt: str, tag: str, **kwargs) -> str:
+        return _raw_launch(cwd, prompt, tag, **kwargs, use_raw_env=True)
+
+    def agent_state(self, handle: str | None) -> tuple[bool, int | None]:
+        return _raw_agent_state(handle)
+
+    def started_at(self, handle: str | None) -> float | None:
+        return _raw_started_at(handle)
+
+    def window(self, handle: str | None) -> tuple[float | None, float | None]:
+        return _raw_window(handle)
+
+    def stop(self, handle: str | None, wait_s: float = 5) -> bool:
+        return _raw_stop(handle, wait_s=wait_s)
+
+    def last_message(self, handle: str | None, limit: int = 4000, *, final_only: bool = False, end: float | None = None) -> str:
+        return _raw_last_message(handle, limit=limit, final_only=final_only, end=end)
+
+    def worktrees(self, repos) -> list[dict]:
+        return _raw_worktrees(repos, raw_git=True)
+
+    def local_branches(self, repo_path: str) -> list[str]:
+        return _raw_local_branches(repo_path, raw_git=True)
+
+    def create_worktree(self, repo: str, repo_path: str, name: str, base: str | None, *, before_add=None) -> dict:
+        return _raw_create(repo, repo_path, name, base, before_add=before_add, raw_git=True)
+
+    def checkout_worktree(self, repo: str, repo_path: str, name: str, branch: str) -> dict:
+        return _raw_checkout(repo, repo_path, name, branch, raw_git=True)
+
+    def mark_checkout(self, path: str) -> str:
+        return _raw_mark_checkout(path, raw_git=True)
+
+    def owns_checkout(self, path: str, branch: str, checkout_id: str | None) -> bool:
+        return _raw_owns_checkout(path, branch, checkout_id, raw_git=True)
+
+    def remove_worktree(self, repo_path: str, path: str, force: bool = False) -> None:
+        _raw_remove(repo_path, path, force=force, raw_git=True)

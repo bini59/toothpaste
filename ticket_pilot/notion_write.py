@@ -13,7 +13,11 @@ from contextlib import contextmanager
 from datetime import date
 from functools import cached_property
 
-from . import core, notion, notion_membership, notion_tickets
+from . import notion, notion_membership, notion_tickets
+from . import config_runtime
+from . import runtime
+from .storage import db as storage_db
+from .storage import records
 
 
 class InvalidFields(notion.NotionError):
@@ -39,7 +43,7 @@ def page_lock(page_id):
     """Serialize tp's read/modify/write of a page across dashboard, tick and CLI processes."""
     if not notion.valid_id(page_id):
         raise notion.NotionError("Notion 페이지 ID를 확인할 수 없어요")
-    folder = core.DB_PATH.parent / "notion-page-locks"
+    folder = runtime.DB_PATH.parent / "notion-page-locks"
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / page_id).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -231,7 +235,7 @@ class ProjectPages:
             if milestone:
                 if option := self.cfg.get("tag_option"):
                     tags.append(_option(col, option, by_id=True))
-                work_tag = core.settings()["asana_tag"]
+                work_tag = config_runtime.settings()["asana_tag"]
                 work_option = next((o for o in col["options"] if o["name"].casefold() == work_tag.casefold()), None)
                 choice = {"id": work_option["id"]} if work_option else {"name": work_tag}
                 if choice not in tags:
@@ -384,7 +388,7 @@ def run(args, *, milestone=None, milestone_parent=False, with_subtasks=False, al
     tag = os.environ.get("TP_AGENT", "")
     if tag.startswith("auto-") and not (allow_gardener and args.op == "create" and tag == "auto-gardener"):
         raise notion.NotionError("자동화 에이전트는 Notion 페이지를 수정할 수 없어요")
-    con = core.db()
+    con = storage_db.db()
     try:
         pid = args.project
         if args.op != "create":
@@ -432,13 +436,13 @@ def run(args, *, milestone=None, milestone_parent=False, with_subtasks=False, al
             with con:
                 if args.op == "create" and not milestone_parent:
                     # Return a usable key before sync, including when the page doesn't match the import filter.
-                    ts = core.now()
+                    ts = records.now()
                     inserted = con.execute("""INSERT INTO tickets(gid,key,name,url,project_gid,assigned,first_seen,last_seen)
                                               VALUES(?,?,?,?,?,0,?,?) ON CONFLICT(gid) DO NOTHING""",
                                            (gid, key, args.title, url, "notion:" + pid, ts, ts))
                     if inserted.rowcount:
                         notion_tickets.page_edited(con, gid, page, pages.source, pages.schema)
-                core.event(con, "notion_write", f"{actor} · {pid} · {key} · {args.op}", gid)
+                records.event(con, "notion_write", f"{actor} · {pid} · {key} · {args.op}", gid)
         except sqlite3.Error as e:
             message = f"Notion 요청은 처리됐어요 ({key} {url}). 로컬 DB 기록을 저장할 수 없어요"
             if args.op == "create":

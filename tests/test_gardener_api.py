@@ -15,7 +15,11 @@ from pathlib import Path
 from unittest import mock
 
 import _fast_db
-from ticket_pilot import config as G, core, gardener, review_findings, runner, server as S
+from ticket_pilot import config as G, gardener, review_findings, runner, server as S
+from ticket_pilot.integrations import github
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import connection
 
 NOW = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
@@ -33,17 +37,17 @@ class GardenerHTTPTest(unittest.TestCase):
         self.api_dir.mkdir()
 
         self.enterContext(mock.patch.dict(os.environ, {"TP_MODE": "host", "TP_AGENT": ""}))
-        self.enterContext(mock.patch.object(core, "DB_PATH", self.db_path))
-        self.enterContext(mock.patch.object(core, "DATA", self.tmp / "data"))
+        self.enterContext(mock.patch.object(runtime, "DB_PATH", self.db_path))
+        self.enterContext(mock.patch.object(runtime, "DATA", self.tmp / "data"))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
         self.enterContext(mock.patch.object(G, "backup_dir", return_value=self.tmp / "backups"))
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
 
-        self.con = core.db()
-        self.addCleanup(core.close_db, self.con)
+        self.con = storage_db.db()
+        self.addCleanup(connection.close_db, self.con)
 
-        doc = core.effective_config({
+        doc = config_io.effective_config({
             "settings": {"owner_name": "Owner", "asana_enabled": False, "garden": {"enabled": True}},
             "project_map": {
                 "repos": {
@@ -95,10 +99,17 @@ class GardenerHTTPTest(unittest.TestCase):
     def _seed_finding(self, repo: str = "app", pr_number: int = 1, category: str = "boundary", status: str = "open") -> int:
         ts = (NOW - timedelta(hours=1)).isoformat()
         pr_url = f"https://github.com/org/{repo}/pull/{pr_number}"
+        tgid = f"t-{repo}-{pr_number}"
+        self.con.execute("INSERT OR IGNORE INTO tickets(gid, key, name) VALUES(?, ?, ?)", (tgid, tgid, tgid))
+        self.con.execute(
+            """INSERT OR IGNORE INTO prs(url, run_id, ticket_gid, repo, github, number, title, state, is_draft, head_sha, created_at, updated_at)
+               VALUES(?, NULL, ?, ?, ?, ?, ?, 'MERGED', 0, ?, ?, ?)""",
+            (pr_url, tgid, repo, f"org/{repo}", pr_number, f"PR #{pr_number}", f"sha{pr_number}", ts, ts),
+        )
         cur = self.con.execute(
             """INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, summary, body, posted, created_at, source)
                VALUES(?, ?, ?, 'changes', 'sum', 'body', 1, ?, NULL)""",
-            (pr_url, f"t-{repo}-{pr_number}", f"sha{pr_number}", ts),
+            (pr_url, tgid, f"sha{pr_number}", ts),
         )
         review_id = cur.lastrowid
         review_findings.save_findings(
@@ -322,7 +333,7 @@ class GardenerHTTPTest(unittest.TestCase):
                 }
             raise AssertionError(f"unexpected gh_api: {method} {path}")
 
-        with mock.patch.object(core, "gh_api", side_effect=fake_gh):
+        with mock.patch.object(github, "gh_api", side_effect=fake_gh):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 futs = [
                     pool.submit(self.call, "POST", "/api/gardener/proposals/approve", {"id": prop1["id"]})
@@ -365,7 +376,7 @@ class GardenerHTTPTest(unittest.TestCase):
             self.assertEqual(code2, 409)
 
         # Existing prose-audit endpoint remains operational
-        with mock.patch.object(core, "gh_api") as gh_api:
+        with mock.patch.object(github, "gh_api") as gh_api:
             gh_api.return_value = {
                 "number": 80,
                 "html_url": "https://github.com/org/app/issues/80",
@@ -391,7 +402,7 @@ class GardenerHTTPTest(unittest.TestCase):
             category="boundary",
             now_dt=done_at - timedelta(days=1),
         )
-        with mock.patch.object(core, "gh_api", return_value={
+        with mock.patch.object(github, "gh_api", return_value={
             "number": 91,
             "html_url": "https://github.com/org/app/issues/91",
             "labels": [{"name": "tp"}, {"name": "gardener"}],

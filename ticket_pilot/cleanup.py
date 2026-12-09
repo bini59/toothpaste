@@ -1,7 +1,7 @@
 """Remove ticket worktrees once their change is live in production (2026-10-19).
 
 Scope: only worktrees ticket-pilot knows from its runs or failed-start reservations. Manually created worktrees
-(Orca or git) are never touched unless adopted. A merge into staging/dev is not enough to count as live.
+(git) are never touched unless adopted. A merge into staging/dev is not enough to count as live.
 
 For every ticket worktree whose PRs are all merged (none open), each merged PR is checked against the sha production
 runs now (`track.deployed_sha`: prod CodePipeline / deploy workflow, ECS rollout) in this order:
@@ -12,8 +12,7 @@ runs now (`track.deployed_sha`: prod CodePipeline / deploy workflow, ECS rollout
   agent   none of the above, but production shows signs of the PR (its number/key/commit shas in commit messages, or
           its files changed in production after the merge): the automation "ticket-pilot: worktree cleanup"
           compares the code and records live / not_live for that deployed sha (`tp cleanup-verdict`)
-When every merged PR is live, the worktree is removed right away (`git worktree remove`; worktrees Orca made before the
-local runner with `orca worktree rm`, verified with `git worktree list` + the path), then the local branch is deleted. The
+When every merged PR is live, the worktree is removed right away (`git worktree remove`), then the local branch is deleted. The
 remote branch and the PR stay. Before that, docker compose containers whose working_dir is the worktree (agent
 preview containers, often `restart: unless-stopped`) are removed by the IDs listed (`docker rm -f`, not `compose down`,
 so containers another checkout starts under the same project name meanwhile stay), then their compose networks if
@@ -27,9 +26,8 @@ started with tp dev is stopped on removal. This also covers worktrees reserved b
 Remote branch and PR stay.
 
 Kept (reason stored, checked again next tick) when: uncommitted changes, local commits that are in neither the PR heads
-nor production, an open PR from the branch, a ticket agent still running (runner handle; Orca agent state for legacy
-worktrees), or a process listening on a port with its cwd inside the worktree (dev server). Main worktrees and paths
-outside runner.root() (and ~/orca/workspaces for legacy worktrees) are never removed.
+nor production, an open PR from the branch, a ticket agent still running (runner handle), or a process listening on a port
+with its cwd inside the worktree (dev server). Main worktrees and paths outside runner.root() are never removed.
 """
 from __future__ import annotations
 
@@ -39,17 +37,19 @@ import re
 import shutil
 import subprocess
 import tempfile
-import time
 
 from . import runner as R
 from . import devserver, worktree_dev
-from .core import db, dispatch_lock, event, gh_json, now, orca_json, project_map, run
+from .config_runtime import project_map
+from .effects import active_effects
+from .integrations.github import gh_json
+from .proc import run
+from .storage.db import db, dispatch_lock
+from .storage.records import event, now
 from .track import deployed_sha, track_config
 
-WORKSPACES = os.path.expanduser("~/orca/workspaces") + "/"  # legacy: worktrees Orca made before the local runner
-SAFE_AGENT_STATES = {"done"}
-# agent CLIs keep a localhost port open while idle; the runner handle / Orca's agent state decides whether they are busy
-AGENT_PROCS = {"codex", "claude", "agy", "node_repl", "orca"}
+# agent CLIs keep a localhost port open while idle; the runner handle decides whether they are busy
+AGENT_PROCS = {"codex", "claude", "agy", "node_repl"}
 
 
 def _git(repo: str, *args: str, check: bool = False, timeout: int = 120, **kw):
@@ -86,8 +86,7 @@ def _patch_live(repo_path: str, pr: dict, prod: str) -> bool:
     env = dict(os.environ, GIT_INDEX_FILE=idx)
     try:
         _git(repo_path, "read-tree", prod, check=True, env=env)
-        p = subprocess.run(["git", "-C", repo_path, "apply", "--cached", "--reverse", "--check", "-"], input=diff,
-                           capture_output=True, text=True, env=env, timeout=120)
+        p = _git(repo_path, "apply", "--cached", "--reverse", "--check", "-", input=diff, env=env, timeout=120)
         return p.returncode == 0
     finally:
         if os.path.exists(idx):
@@ -159,26 +158,13 @@ def check_pr(con, repo_path: str, github: str, p, key: str, prod: str, fetched: 
 # ---------------------------------------------------------------- safety
 
 def _managed(path: str) -> bool:
-    real = os.path.realpath(path)
-    return real.startswith(str(R.root()) + "/") or real.startswith(os.path.realpath(WORKSPACES) + "/")
-
-
-def _legacy(path: str) -> bool:
-    return os.path.realpath(path).startswith(os.path.realpath(WORKSPACES) + "/") and shutil.which("orca") is not None
-
-
-def _ps_entries() -> dict[str, dict]:
-    if not shutil.which("orca"):
-        return {}
-    try:
-        r = orca_json(["worktree", "ps", "--limit", "1000"], timeout=60)
-        return {w["path"]: w for w in r.get("worktrees", [])}
-    except Exception:  # noqa: BLE001
-        return {}
+    return os.path.realpath(path).startswith(str(R.root()) + "/")
 
 
 def _listening_in(path: str, managed: int | None = None) -> list[str]:
     """Listeners that need the worktree kept. Cleanup can terminate its registered tp dev session."""
+    if (eff := active_effects()) is not None and eff.deterministic:
+        return []
     if not shutil.which("lsof") and os.path.exists("/proc/net/tcp"):
         return [f"{p['name']}({p['pid']}) :{p['port']}" for p in devserver.proc_listeners(directory=path)
                 if p["name"] not in AGENT_PROCS and not worktree_dev.in_session(p["pid"], managed)]
@@ -202,13 +188,13 @@ def _listening_in(path: str, managed: int | None = None) -> list[str]:
     return out
 
 
-def safety(con, path: str, repo_path: str, github: str, branch: str, keep_shas: list[str] | None, wt: dict, ps: dict) -> str | None:
+def safety(con, path: str, repo_path: str, github: str, branch: str, keep_shas: list[str] | None, wt: dict) -> str | None:
     """None when the worktree can go, else the reason to keep it. keep_shas=None (skipped ticket): the owner threw the
     work away, so local changes and open PRs do not keep it."""
     if wt.get("isMainWorktree") or not _managed(path) or os.path.realpath(path) == os.path.realpath(repo_path):
         return "메인 워크트리/관리 경로 밖"
     if keep_shas is None:
-        return _busy(con, path, ps, wt)
+        return _busy(con, path, wt)
     st = _git(path, "status", "--porcelain")
     if st.returncode != 0:
         return f"git status 실패: {st.stderr.strip()[:120]}"
@@ -221,15 +207,12 @@ def safety(con, path: str, repo_path: str, github: str, branch: str, keep_shas: 
         open_prs = gh_json(["pr", "list", "--repo", github, "--head", branch, "--state", "open", "--json", "number"]) or []
         if open_prs:
             return f"열린 PR #{open_prs[0]['number']}"
-    return _busy(con, path, ps, wt)
+    return _busy(con, path, wt)
 
 
-def _busy(con, path: str, ps: dict, wt: dict) -> str | None:
+def _busy(con, path: str, wt: dict) -> str | None:
     if any(R.running(h) for h in wt.get("handles") or []):
         return "티켓 에이전트 실행 중"
-    busy = [a.get("state") for a in (ps.get(path) or {}).get("agents", []) if a.get("state") not in SAFE_AGENT_STATES]
-    if busy:
-        return f"Orca 에이전트 실행 중 ({busy[0]})"
     srv = _listening_in(os.path.realpath(path), worktree_dev.managed_pid(worktree_dev.record(con, path)))
     if srv:
         return f"워크트리에서 서버 실행 중: {srv[0]}"
@@ -257,11 +240,9 @@ def _drop_branch(repo_path: str, branch: str) -> str:
     return f"로컬 브랜치 {branch} 삭제"
 
 
-def remove(con, path: str, repo_path: str, branch: str, wait_s: int = 120, force: bool = False, *,
-           checkout_id: str | None = None) -> str | None:
-    """git worktree remove (force: a skipped ticket's local changes go too), then delete the local branch.
-    Legacy Orca worktrees: orca worktree rm, then wait for it (Orca answers before the checkout is gone).
-    Returns a note, or None while an Orca removal is still in progress (finished on a later tick)."""
+def remove(con, path: str, repo_path: str, branch: str, force: bool = False, *,
+           checkout_id: str | None = None) -> str:
+    """git worktree remove (force: a skipped ticket's local changes go too), then delete the local branch."""
     # Both scan paths commit "removing" before this call, so new tp dev starts stay out during removal.
     worktree_dev.stop(con, path)
     if checkout_id and not R.owns_checkout(path, branch, checkout_id):
@@ -274,20 +255,13 @@ def remove(con, path: str, repo_path: str, branch: str, wait_s: int = 120, force
         failed = None
     docker_note = "Docker 컨테이너 내림: " + ", ".join(downed) + ", " if downed else ""
     if downed:
-        # recorded now: the containers are gone even if the worktree removal below fails (or Orca is still at it)
+        # recorded now: the containers are gone even if the worktree removal below fails
         event(con, "cleanup", f"{os.path.basename(path)}: {docker_note.rstrip(', ')}")
         con.commit()
     if failed is not None:
         raise failed  # the worktree stays and the run stays a cleanup candidate: the next cleanup tries again
-    if checkout_id or not _legacy(path):
-        R.remove(repo_path, path, force=force)
-        return docker_note + "워크트리 삭제, " + _drop_branch(repo_path, branch)
-    orca_json(["worktree", "rm", "--worktree", f"path:{path}", *(["--force"] if force else [])], timeout=300)
-    for _ in range(wait_s // 3):
-        if _gone(path, repo_path):
-            return docker_note + "워크트리 삭제, " + _drop_branch(repo_path, branch)
-        time.sleep(3)
-    return None
+    R.remove(repo_path, path, force=force)
+    return docker_note + "워크트리 삭제, " + _drop_branch(repo_path, branch)
 
 
 class DockerError(RuntimeError):
@@ -332,6 +306,8 @@ def compose_down(path: str) -> list[str]:
     container removal raises DockerError: the caller keeps the worktree and the next cleanup tries again. Nothing is
     recorded between cleanups. Out of scope: the Docker context or daemon changing during a cleanup (one Docker
     Desktop per host). Returns the names of the containers taken down."""
+    if (eff := active_effects()) is not None and eff.deterministic:
+        return []
     if not shutil.which("docker"):  # no Docker here (e.g. inside tp's own container, TP-164)
         return []
     try:
@@ -421,14 +397,14 @@ def _candidates(con):
     return by_path
 
 
-def _clean_skipped(con, path: str, runs: list, wt: dict, ps: dict, dry_run: bool, stats: dict, log, *, reservation=None) -> None:
+def _clean_skipped(con, path: str, runs: list, wt: dict, dry_run: bool, stats: dict, log, *, reservation=None) -> None:
     """Remove the worktree of a skipped ticket (no production check, see module doc)."""
     last = reservation if reservation is not None else runs[-1]
     branch = (wt.get("branch") or "").replace("refs/heads/", "") or last["branch"] or ""
     base = dict(ticket_gid=last["ticket_gid"], key=last["key"], repo=last["repo"], branch=branch, checked_at=now())
     stats["checked"] += 1
     prev = con.execute("SELECT status, reason FROM cleanups WHERE path=?", (path,)).fetchone()
-    why = safety(con, path, last["repo_path"], last["github"], branch, None, wt, ps)
+    why = safety(con, path, last["repo_path"], last["github"], branch, None, wt)
     if why:
         if not dry_run:
             _upsert(con, path, status="kept", reason=why, **base)
@@ -446,16 +422,13 @@ def _clean_skipped(con, path: str, runs: list, wt: dict, ps: dict, dry_run: bool
     con.commit()
     ownership = {"checkout_id": reservation["checkout_id"]} if reservation is not None else {}
     note = remove(con, path, last["repo_path"], branch, force=True, **ownership)
-    if note is None:
-        log(f"cleanup {last['key']}: orca worktree rm still running, finishing next tick")
-        return
     _finish(con, path, runs, base, note, wt.get("displayName") or os.path.basename(path), "", "", last["key"],
             last["ticket_gid"], skipped=True)
     stats["removed"] += 1
     log(f"cleanup {last['key']}: removed {path} (skipped ticket); {note}")
 
 
-def _clean_pending_skipped(con, wts, repos, ps, dry_run, stats, log):
+def _clean_pending_skipped(con, wts, repos, dry_run, stats, log):
     """Failed starts have a dispatch reservation in place of a run."""
     reservations = con.execute("SELECT k,v FROM meta WHERE k GLOB 'dispatch_pending:*'").fetchall()
     for row in reservations:
@@ -475,7 +448,7 @@ def _clean_pending_skipped(con, wts, repos, ps, dry_run, stats, log):
                     and (repo_path := repos.get(wt["repo"])) and R.owns_checkout(path, branch, checkout_id)):
                 last = dict(ticket_gid=gid, key=t["key"], repo=wt["repo"], repo_path=repo_path, github=None,
                             branch=branch, checkout_id=checkout_id)
-                _clean_skipped(con, path, [], wt, ps, dry_run, stats, log, reservation=last)
+                _clean_skipped(con, path, [], wt, dry_run, stats, log, reservation=last)
             elif not wt and not dry_run and not os.path.lexists(path):
                 # Once the checkout is gone, the reservation cannot establish ownership of a remaining branch.
                 con.execute("DELETE FROM meta WHERE k=?", (row["k"],))
@@ -495,13 +468,12 @@ def _clean_pending_skipped(con, wts, repos, ps, dry_run, stats, log):
 def cleanup_scan(dry_run: bool = False, log=print) -> dict:
     con = db()
     cfg = track_config()
-    ps = _ps_entries()
     deployed: dict[str, tuple[str | None, str]] = {}
     stats = {"checked": 0, "removed": 0, "kept": 0, "waiting": 0, "ambiguous": 0}
     with dispatch_lock(con):
         repos = dict(con.execute("SELECT name, path FROM repos"))
         wts = {w["path"]: w for w in R.worktrees(repos.items())}
-        _clean_pending_skipped(con, wts, repos, ps, dry_run, stats, log)
+        _clean_pending_skipped(con, wts, repos, dry_run, stats, log)
     for path, runs in _candidates(con).items():
         last = runs[-1]
         wt = wts.get(os.path.realpath(path))
@@ -520,7 +492,7 @@ def cleanup_scan(dry_run: bool = False, log=print) -> dict:
             continue  # gone (scan() handles active runs whose worktree vanished)
         if last["stage"] == "skipped" and last["repo_path"]:
             try:
-                _clean_skipped(con, path, runs, wt, ps, dry_run, stats, log)
+                _clean_skipped(con, path, runs, wt, dry_run, stats, log)
             except Exception as e:  # noqa: BLE001
                 con.rollback()
                 _upsert(con, path, status="error", reason=str(e)[:300], key=last["key"], repo=last["repo"], checked_at=now())
@@ -570,7 +542,7 @@ def cleanup_scan(dry_run: bool = False, log=print) -> dict:
                 con.commit()
                 continue
             keep = [r["head_sha"] for r in results] + [prod]
-            why = safety(con, path, last["repo_path"], last["github"], branch, keep, wt, ps)
+            why = safety(con, path, last["repo_path"], last["github"], branch, keep, wt)
             methods = ", ".join(f"#{r['number']} {r['live']}" for r in results)
             if why:
                 _upsert(con, path, status="kept", reason=why, **base)
@@ -587,9 +559,6 @@ def cleanup_scan(dry_run: bool = False, log=print) -> dict:
             _upsert(con, path, status="removing", reason="worktree 삭제 중", **base)
             con.commit()
             note = remove(con, path, last["repo_path"], branch)
-            if note is None:
-                log(f"cleanup {last['key']}: orca worktree rm still running, finishing next tick")
-                continue
             _finish(con, path, runs, base, note, wt.get("displayName") or os.path.basename(path), methods, how, last["key"], last["ticket_gid"])
             stats["removed"] += 1
             log(f"cleanup {last['key']}: removed {path} ({methods}; {how}); {note}")
@@ -612,6 +581,8 @@ DOCKER_PRUNE = [  # 2026-10-22: agent test builds filled the disk (~20G build ca
 
 def docker_prune(con, log=print):
     """Drop Docker build cache and unused images older than a day. Containers and volumes are never touched."""
+    if (eff := active_effects()) is not None and eff.deterministic:
+        return
     if not shutil.which("docker"):  # no Docker here (e.g. inside tp's own container, TP-164)
         return
     if run(["docker", "info", "--format", "{{.ServerVersion}}"], check=False, timeout=30).returncode != 0:
