@@ -24,7 +24,7 @@ class AlertTest(unittest.TestCase):
         self.con.execute("INSERT INTO runs(ticket_gid,repo,worktree_path,ws_status,state,terminal) "
                          "VALUES ('A','r','/tmp','in-progress','active','1 /tmp/x.log')")
         for x in (mock.patch.object(P, "db", lambda: self.con), mock.patch.object(PT, "db", lambda: self.con),
-                  mock.patch.object(N, "db", lambda: self.con), mock.patch.object(N.CH, "_layout", return_value=[])):
+                  mock.patch.object(N, "db", lambda: self.con), mock.patch.object(N, "project_layout", return_value=[])):
             x.start()
             self.addCleanup(x.stop)
 
@@ -61,7 +61,7 @@ class AlertTest(unittest.TestCase):
         [a] = self.alerts("blocked")
         self.assertEqual((a["title"], a["ticket_gid"], a["href"], a["priority"]),
                          ("TP-1 답변 필요: still which table?", "A", "#board", "urgent"))
-        with mock.patch.object(N.CH, "_layout", side_effect=ValueError("bad settings")), \
+        with mock.patch.object(N, "project_layout", side_effect=ValueError("bad settings")), \
              mock.patch.object(PT, "run", return_value=SimpleNamespace(stdout="/tmp\n")), mock.patch.object(PT, "refresh_prs"):
             P.ws_set("todo", "BLOCKED: third")  # the status is saved and the alert still made
         [a] = self.alerts("blocked")
@@ -117,8 +117,8 @@ class AlertTest(unittest.TestCase):
                 mock.patch.object(T, "track_config", return_value={"r": {"prod_branch": "main"}}), \
                 mock.patch.object(T, "deployed_sha", return_value=("prodsha", "branch main")), \
                 mock.patch.object(T, "_ancestor", return_value=True), \
-                mock.patch.object(R, "complete_asana", return_value=None), \
-                mock.patch.object(P, "restage"):
+                mock.patch.object(T, "complete_asana", return_value=None), \
+                mock.patch.object(T, "restage"):
             self.assertEqual(T.track_deploys(log=lambda *_: None), 1)
         tracked = [a for a in self.alerts("deploy_done") if a["ticket_gid"] == "A"]
         self.assertEqual(len(tracked), 1)

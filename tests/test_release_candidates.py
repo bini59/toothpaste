@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import deploy, release, server, track, wake
+from ticket_pilot import asana_write, deploy, release, server, track, wake
 from ticket_pilot import config_runtime
 from ticket_pilot.storage import config_io
 from ticket_pilot.storage import db as storage_db
@@ -181,7 +181,7 @@ class ReleaseCandidatesTest(unittest.TestCase):
                 mock.patch.object(track, "track_config", return_value={"api": {"workflow": "deploy.yml"}}), \
                 mock.patch.object(track, "deployed_sha", return_value=("live", "job")), \
                 mock.patch.object(track, "_ancestor", return_value=True) as ancestor, \
-                mock.patch.object(release, "complete_asana") as complete:
+                mock.patch.object(track, "complete_asana") as complete:
             self.assertEqual(track.track_deploys(log=lambda _: None), 1)
         ancestor.assert_called_once_with("o/api", "merge1", "live")
         complete.assert_called_once_with(self.con, "T-1", pr_url=waiting)
@@ -190,7 +190,7 @@ class ReleaseCandidatesTest(unittest.TestCase):
     def test_verified_older_pr_preserves_newer_ticket_work(self):
         url = self.pr(1)
         self.con.execute("INSERT INTO runs(ticket_gid,repo,state) VALUES ('T-1','api','active')")
-        with mock.patch.object(release, "asana") as asana:
+        with mock.patch.object(asana_write, "asana") as asana:
             self.assertIsNone(release.complete_asana(self.con, "T-1", pr_url=url))
         asana.assert_not_called()
         self.assertFalse(self.con.execute("SELECT completed FROM tickets WHERE gid='T-1'").fetchone()[0])

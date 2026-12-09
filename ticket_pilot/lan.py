@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 
 from .config_runtime import settings
 from .integrations.github import github_token
+from .integrations import github_oauth
 from .runtime import docker
 from .storage.db import db
 from .storage.records import now
@@ -287,10 +288,9 @@ def _limit(key: tuple, n: int):
 def login_start(ip: str, seen: str | None = None) -> dict:
     """A GitHub device code for this browser; the device_code stays here under a random pending id. The rate limit is
     per seen_ip: behind the tunnel every visitor's peer is cloudflared, one shared bucket would let anyone lock out all."""
-    from .server import _client_id, _github_form
     _limit(("start", seen or ip), LOGINS_PER_MIN)
-    cid = _client_id()
-    j = _github_form("https://github.com/login/device/code", {"client_id": cid, "scope": "read:org"})
+    cid = github_oauth._client_id()
+    j = github_oauth._github_form("https://github.com/login/device/code", {"client_id": cid, "scope": "read:org"})
     if not j.get("device_code") or not j.get("user_code"):
         raise LoginError(f"GitHub가 코드를 주지 않았어요: {j.get('error_description') or j.get('error') or '알 수 없음'}")
     expires, interval = int(j.get("expires_in") or 900), int(j.get("interval") or 5)
@@ -323,7 +323,6 @@ def _member_login(tok: str, org: str) -> str:
 def login_poll(pid: str, ip: str, org: str, seen: str | None = None) -> dict:
     """{"pending": True, "interval"} until GitHub hands out the token; then the org check and {"login", "sid"}.
     The token is only used for the two checks. ip (the peer) binds the login; seen (seen_ip) is recorded and rate limited."""
-    from .server import DEVICE_ERRORS, _github_form
     _limit(("poll", seen or ip), POLLS_PER_MIN)
     with _lock:
         d = dict(_pending.get(pid) or {})
@@ -333,7 +332,7 @@ def login_poll(pid: str, ip: str, org: str, seen: str | None = None) -> dict:
         _pending.pop(pid, None)
         raise LoginError("코드가 만료됐어요. 다시 시도해 주세요")
     try:
-        j = _github_form("https://github.com/login/oauth/access_token", {
+        j = github_oauth._github_form("https://github.com/login/oauth/access_token", {
             "client_id": d["cid"], "device_code": d["code"], "grant_type": "urn:ietf:params:oauth:grant-type:device_code"})
     except OSError:
         return {"pending": True, "interval": d["interval"]}
@@ -347,7 +346,7 @@ def login_poll(pid: str, ip: str, org: str, seen: str | None = None) -> dict:
         return {"pending": True, "interval": d["interval"]}
     _pending.pop(pid, None)
     if err:
-        raise LoginError(DEVICE_ERRORS.get(err) or f"로그인하지 못했어요: {j.get('error_description') or err}")
+        raise LoginError(github_oauth.DEVICE_ERRORS.get(err) or f"로그인하지 못했어요: {j.get('error_description') or err}")
     tok = j.get("access_token")
     if not tok:
         raise LoginError("GitHub가 토큰을 보내지 않았어요")

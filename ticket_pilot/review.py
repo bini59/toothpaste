@@ -12,8 +12,9 @@ import time
 import uuid
 from pathlib import Path
 
+from . import checks as K
 from . import metrics_usage as MU
-from . import milestone as M
+from . import milestone_state as M
 from . import notifications as N
 from . import notion, notion_tickets
 from . import review_findings as RF
@@ -21,26 +22,20 @@ from . import runner as R
 from . import wake
 from .briefs import find_brief, render_agent_brief, slug, write_brief
 from .config_runtime import project_map, settings
+from .domain import BlockReason, ReviewVerdict, WorkspaceStatus, review_overridden  # noqa: F401
 from .integrations.github import gh_api
 from .proc import run
-from .runtime import ROOT
-from .storage.db import db
-from .storage.records import event, now
-from .domain import BlockReason, ReviewVerdict, WorkspaceStatus
 from .pr_tracking import latest_run, run_pr
-from .storage.records import preserve_pending_reply
-
-
-def review_overridden(t, pr) -> bool:
-    """The owner approved this head despite an AI 'blocked'/'changes' verdict, with a reason (TP-99; that commit only)."""
-    return bool("review_override" in t.keys() and t["review_override"] and t["review_override_sha"] == pr["head_sha"])
+from .runtime import ROOT
+from .staging import restage
+from .storage.db import db
+from .storage.records import event, now, preserve_pending_reply
 
 
 def review_queue(con=None) -> list[dict]:
     """PRs waiting for an AI review of their head. Repos with tp checks (checks.py) only enter once every check of
     the head passed (or tp could not run it: 'error'); a failed head goes back to the agent instead, unless the owner
     overrode its checks with a reason (check_override)."""
-    from . import checks as K
     con = con or db()
     rows = con.execute("""
       SELECT p.*, t.key, t.name tname, t.url turl, t.check_override, t.check_override_sha,
@@ -374,8 +369,6 @@ def resolve_conflict(con, t, dry_run=False, log=print) -> bool:
 
 def unblock(con, t, dry_run=False, log=print) -> bool:
     """BLOCKED + the owner's dashboard reply -> relaunch the agent in the same worktree with their answer."""
-    from .pipeline import restage
-
     r = latest_run(con, t["gid"])
     if not (r and r["worktree_path"]):
         log(f"unblock {t['key']}: missing run, skipped")

@@ -28,20 +28,19 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import milestone as M
+from . import milestone_state as M
 from . import wake
 from .config_runtime import repo_rules
+from .domain import ReleaseStatus, ReviewVerdict, slug
 from .integrations.github import gh_json
 from .proc import run
-from .storage.db import db
-from .storage.records import event, now
-from .domain import ReleaseStatus, ReviewVerdict
-from .briefs import slug
-from .pipeline import restage
 from .pr_tracking import latest_run, run_pr
 from .release import (_execution_for, _finish, _gh, _open_pr, _today, deploy_timeout_min, expire_stale_train,
                       request_approval, staged_by_repo, staging_branch, verify_deploy)
 from .release_checks import AwaitingTests, PUBLIC_REPOSITORY, merge_deployment_pr
+from .staging import restage
+from .storage.db import db
+from .storage.records import event, now
 
 MODES = {
     "staging": "티켓 → staging",

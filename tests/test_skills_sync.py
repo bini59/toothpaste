@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import cli, skills
+from ticket_pilot import cli, skills, skills_sync
 from ticket_pilot import config_runtime
 from ticket_pilot import runtime
 from ticket_pilot.storage import config_io
@@ -220,13 +220,13 @@ class SkillsSyncTest(unittest.TestCase):
         self.assertIn("건너뜀", text)
 
         # Also cover EROFS (e.g. Docker :ro bind mount when uid is root or statvfs reports ST_RDONLY)
-        with mock.patch.object(skills, "_is_readonly_path", side_effect=lambda p: p == ro_dir):
+        with mock.patch.object(skills_sync, "_is_readonly_path", side_effect=lambda p: p == ro_dir):
             chk = skills.sync_bundled(check=True)
         claude_chk = next(t for t in chk["targets"] if t["agent"] == "claude")
         self.assertTrue(claude_chk["readonly"])
         self.assertIn("tp skills sync", claude_chk["hint"])
 
-        with mock.patch.object(skills, "_install_bundled_skill", side_effect=OSError(errno.EROFS, "Read-only file system")):
+        with mock.patch.object(skills_sync, "_install_bundled_skill", side_effect=OSError(errno.EROFS, "Read-only file system")):
             erofs_report = skills.sync_bundled()
         self.assertTrue(erofs_report["has_readonly"])
         self.assertFalse(erofs_report["has_errors"])
@@ -310,12 +310,12 @@ class SkillsSyncTest(unittest.TestCase):
         (bundle / "pstack" / "delta").mkdir(parents=True)
         (bundle / "pstack" / "delta" / "SKILL.md").write_text("---\nname: delta\ndescription: v1\n---\n# delta\n", encoding="utf-8")
         with mock.patch.object(
-            skills,
+            skills_sync,
             "_install_bundled_skill",
             side_effect=lambda src, dst: (
                 (_ for _ in ()).throw(OSError(errno.EROFS, "ro"))
                 if dst.name == "delta"
-                else skills._copy_skill_tree(src, dst.mkdir() or dst)
+                else skills_sync._copy_skill_tree(src, dst.mkdir() or dst)
             ),
         ):
             res = skills.sync_bundled(bundled_root=bundle)

@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 import _fast_db
-from ticket_pilot import briefs, cleanup, dispatch as D, milestone, pipeline as P, review, runner
+from ticket_pilot import briefs, cleanup, dispatch as D, milestone, milestone_state, pipeline as P, review, runner
 from ticket_pilot import runtime
 from ticket_pilot.storage import config_io
 from ticket_pilot.storage import db as storage_db
@@ -35,7 +35,7 @@ class DispatchFixture(unittest.TestCase):
         self.enterContext(mock.patch.object(D, "github_token", return_value="fixture"))
         self.enterContext(mock.patch.object(D, "asana_comments", return_value=[]))
         self.enterContext(mock.patch.object(D, "gh_json", return_value={"comments": []}))
-        self.enterContext(mock.patch.object(P, "prepare_worktree", return_value=(None, "")))
+        self.enterContext(mock.patch.object(D, "prepare_worktree", return_value=(None, "")))
         self.launch = self.enterContext(mock.patch.object(runner, "launch", return_value="fixture"))
 
     def ticket(self, key, *, gid=None, deps=(), parent=None, due=None):
@@ -112,7 +112,7 @@ class DispatchTest(DispatchFixture):
         parent = "gh:owner/other#7"
         self.ticket("APP-9", gid="gh:owner/app#9", parent=parent)
         base = milestone.branch(parent)
-        with mock.patch.object(milestone, "ensure", return_value=base) as ensure:
+        with mock.patch.object(milestone_state, "ensure", return_value=base) as ensure:
             self.launch.side_effect = [OSError("start failed"), "fixture"]
             self.assertEqual(self.run_dispatch(), [])
             self.assertIsNone(P.latest_run(self.con, "gh:owner/app#9"))
@@ -150,7 +150,7 @@ class DispatchTest(DispatchFixture):
         gid = "gh:owner/app#9"
         self.ticket("APP-9", gid=gid, parent="gh:owner/other#7")
         self.launch.side_effect = [OSError("start failed"), "fixture"]
-        with mock.patch.object(milestone, "ensure"):
+        with mock.patch.object(milestone_state, "ensure"):
             self.assertEqual(self.run_dispatch(), [])
             self.con.execute("UPDATE tickets SET parent_gid='gh:owner/other#8' WHERE gid=?", (gid,))
             self.con.commit()
@@ -198,7 +198,7 @@ class DispatchTest(DispatchFixture):
                 raise RuntimeError("pass interrupted")
             restage(con, ticket_gid=ticket_gid)
 
-        with mock.patch.object(P, "restage", side_effect=interrupt), self.assertRaisesRegex(RuntimeError, "interrupted"):
+        with mock.patch.object(D, "restage", side_effect=interrupt), self.assertRaisesRegex(RuntimeError, "interrupted"):
             self.run_dispatch()
         self.assertEqual(P.find_ticket(self.con, "A")["stage"], "in_progress")
         self.assertEqual(self.run_dispatch(), [])

@@ -6,7 +6,7 @@ from unittest import mock
 
 from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import schema
-from ticket_pilot import pipeline as P
+from ticket_pilot import pipeline as P, staging
 from ticket_pilot.storage import migrations
 
 
@@ -30,14 +30,14 @@ class DoneAtTest(unittest.TestCase):
 
     def test_set_on_done_kept_then_cleared_on_reopen(self):
         self.add("t1", "in_progress", completed=1)
-        with mock.patch.object(P, "now", lambda: "2026-11-01T00:00:00+00:00"):
+        with mock.patch.object(staging, "now", lambda: "2026-11-01T00:00:00+00:00"):
             P.restage(self.con)
         self.assertEqual(self.done_at("t1"), "2026-11-01T00:00:00+00:00")
-        with mock.patch.object(P, "now", lambda: "2026-11-05T00:00:00+00:00"):
+        with mock.patch.object(staging, "now", lambda: "2026-11-05T00:00:00+00:00"):
             P.restage(self.con)  # still done: keeps the first time
         self.assertEqual(self.done_at("t1"), "2026-11-01T00:00:00+00:00")
         self.con.execute("UPDATE tickets SET completed=0 WHERE gid='t1'")
-        with mock.patch.object(P, "compute_stage", lambda con, t: "in_progress"):
+        with mock.patch.object(staging, "compute_stage", lambda con, t: "in_progress"):
             P.restage(self.con)
         self.assertIsNone(self.done_at("t1"))
 

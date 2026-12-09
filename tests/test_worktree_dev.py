@@ -92,7 +92,7 @@ class WorktreeDevTest(unittest.TestCase):
         patch = mock.patch.object(devserver, "LOGS", self.root / "logs")
         patch.start()
         self.addCleanup(patch.stop)
-        patch = mock.patch("ticket_pilot.pipeline.repo_extra", side_effect=self.repo_settings)
+        patch = mock.patch("ticket_pilot.runner.repo_extra", side_effect=self.repo_settings)
         self.detect = patch.start()
         self.addCleanup(patch.stop)
         self.addCleanup(self.stop)
@@ -152,7 +152,7 @@ class WorktreeDevTest(unittest.TestCase):
     def test_explicit_port_for_script_without_a_default(self):
         (self.wt / "package.json").write_text(json.dumps({"scripts": {"dev": "node index.js"}}))
         (self.wt / "package-lock.json").touch()
-        with mock.patch("ticket_pilot.pipeline.repo_extra", return_value={}):
+        with mock.patch("ticket_pilot.runner.repo_extra", return_value={}):
             self.assertEqual(devserver.detect("site", self.wt, port_hint=self.port)["port"], self.port)
 
     def test_configured_vite_can_take_the_selected_port(self):

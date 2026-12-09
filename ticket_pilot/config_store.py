@@ -14,6 +14,7 @@ from .storage import db as storage_db
 from .storage import migrations
 from .config_schema import BACKUP_KEEP, READ_ONLY, REPO_INFO, REPO_KEYS, ConfigError
 from .config_validation import validate
+from .staging import record_configuration_errors
 from .storage.records import event, now
 from .storage import settings_backup
 
@@ -228,8 +229,6 @@ def save(con, new: dict, actor: str, note: str | None = None, *, old=None,
          validate_fn=None, backup_fn=None) -> list[dict]:
     """Validate and store new (a full doc); record each changed key and back up. Returns the changes.
     Running work is not touched: the next tick (and the dashboard within CONFIG_TTL_S) reads the new values."""
-    from .pipeline import record_configuration_errors
-
     old = old if old is not None else current(con)
     new = config_io.effective_config(new)
     errs = (validate if validate_fn is None else validate_fn)(new, old, con=con)

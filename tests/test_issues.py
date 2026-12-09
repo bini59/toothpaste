@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 from ticket_pilot import ticket_sync as S
-from ticket_pilot import milestone, notion_tickets
+from ticket_pilot import milestone, notion_tickets, staging
 from ticket_pilot import config_runtime
 from ticket_pilot.storage import config_io
 from ticket_pilot.storage import db as storage_db
@@ -173,8 +173,6 @@ class SyncIssuesTest(unittest.TestCase):
         self.assertEqual(self.row("gh:o/old#1"), ("OLD-1", 0, 1))
 
     def test_sync_fetches_asana_github_and_notion_concurrently_and_skips_when_idle(self):
-        from ticket_pilot import pipeline
-
         pm = {
             "repos": {"tp": {"github": "o/tp", "path": "/tmp"}},
             "projects": [
@@ -207,8 +205,8 @@ class SyncIssuesTest(unittest.TestCase):
                 mock.patch.object(notion_tickets, "prepare_fetch", return_value=({}, {})), \
                 mock.patch.object(notion_tickets, "fetch_project", side_effect=fake_notion_fetch_project), \
                 mock.patch.object(notion_tickets, "sync", return_value={}), \
-                mock.patch.object(pipeline, "record_configuration_errors"), \
-                mock.patch.object(pipeline, "restage"):
+                mock.patch.object(staging, "record_configuration_errors"), \
+                mock.patch.object(S, "restage"):
             res = S.sync(log=lambda *_: None)
         self.assertEqual(res["new_tagged"], ["TP-42"])
         self.assertEqual(self.row("gh:o/tp#42"), ("TP-42", 0, 1))
@@ -222,8 +220,8 @@ class SyncIssuesTest(unittest.TestCase):
                 mock.patch.object(S, "_fetch_asana") as fa, \
                 mock.patch.object(S, "_open_issues") as fo, \
                 mock.patch.object(notion_tickets, "fetch_project") as fn, \
-                mock.patch.object(pipeline, "record_configuration_errors"), \
-                mock.patch.object(pipeline, "restage"):
+                mock.patch.object(staging, "record_configuration_errors"), \
+                mock.patch.object(S, "restage"):
             S.sync(log=lambda *_: None)
         fa.assert_not_called()
         fo.assert_not_called()

@@ -23,7 +23,7 @@ from .config_runtime import settings
 from .runtime import ROOT
 from .storage.config_io import read_config
 from .storage.db import db
-from .runner import agent_path
+from .agent_env import agent_path
 
 PY_ORG = "/Library/Frameworks/Python.framework/Versions/Current/bin/python3"  # launchd/install.sh prefers it
 PLIST = Path.home() / "Library" / "LaunchAgents" / "com.ticket-pilot.dashboard.plist"

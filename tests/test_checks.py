@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from ticket_pilot import dispatch as D
-from ticket_pilot import checks as K, pipeline as P, release as R, review, wake
+from ticket_pilot import checks as K, pipeline as P, release as R, release_ops, review, wake
 from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import records
 from ticket_pilot.storage import schema
@@ -39,7 +39,7 @@ class CheckGateTest(unittest.TestCase):
                   mock.patch.object(D, "db", lambda: self.con),
                   mock.patch.object(D, "github_token", return_value="tok"),
                   mock.patch.object(R, "db", lambda: self.con),
-                  mock.patch.object(R, "staging_branch", return_value="staging"),
+                  mock.patch.object(release_ops, "staging_branch", return_value="staging"),
                   mock.patch.object(K, "LOG_DIR", self.tmp / "logs"),
                   mock.patch.object(K, "conf", return_value={"timeout_min": 0.05, "max_parallel": 2}),
                   mock.patch.object(P.R, "launch", return_value="1 /tmp/tp-test-agent.log"),

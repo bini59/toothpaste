@@ -28,7 +28,7 @@ from pathlib import Path
 
 # everything this needs is imported here: once the checkout has moved, a lazy import from the old path fails
 from . import config as G
-from . import notion_stages, runner, tick, worktree_dev
+from . import maintenance, notion_stages, runner, worktree_dev
 from . import config_runtime
 from . import runtime
 from .storage import config_io
@@ -91,7 +91,7 @@ def busy(con, fix=lambda s: s) -> list[str]:
     out = []
     if notion_stages.worker_running():
         out.append("Notion 상태 반영")
-    if tick.maintenance_running():
+    if maintenance.maintenance_running():
         out.append(MAINTENANCE_BUSY)
     day_ago = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
     # Active runs, and runs touched in the last day (a rework agent may still run on a finished one). Not older ones:
@@ -125,8 +125,8 @@ def busy(con, fix=lambda s: s) -> list[str]:
     return out
 
 
-def wait_busy(con, fix=lambda s: s, *, timeout: float = tick.MAINTENANCE_WAIT_S,
-              poll: float = tick.MAINTENANCE_POLL_S) -> list[str]:
+def wait_busy(con, fix=lambda s: s, *, timeout: float = maintenance.MAINTENANCE_WAIT_S,
+              poll: float = maintenance.MAINTENANCE_POLL_S) -> list[str]:
     """Like busy(), but if only background maintenance (`maintenance.lock`) is running, wait up to `timeout` seconds."""
     items = busy(con, fix)
     if items != [MAINTENANCE_BUSY] or timeout <= 0:
@@ -135,10 +135,10 @@ def wait_busy(con, fix=lambda s: s, *, timeout: float = tick.MAINTENANCE_WAIT_S,
     while items == [MAINTENANCE_BUSY]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            if not tick.maintenance_running():
+            if not maintenance.maintenance_running():
                 items = busy(con, fix)
             break
-        if not tick.maintenance_running():
+        if not maintenance.maintenance_running():
             items = busy(con, fix)
             if items != [MAINTENANCE_BUSY]:
                 break

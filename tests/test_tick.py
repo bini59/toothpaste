@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import accounts, automation, cli, config as G, gardener, precheck, runner, tick, wake
+from ticket_pilot import accounts, automation, cli, config as G, gardener, maintenance, precheck, runner, tick, wake
 from ticket_pilot import runtime
 from ticket_pilot.storage import config_io
 from ticket_pilot.storage import db as storage_db
@@ -111,6 +111,7 @@ class CliTest(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime, "DB_PATH", self.data / "tp.db"))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
         self.enterContext(mock.patch.object(tick, "DATA", self.data))
+        self.enterContext(mock.patch.object(runtime, "DATA", self.data))
         self.enterContext(mock.patch.dict(os.environ, {"TP_MODE": ""}))
 
     def db(self):
@@ -344,9 +345,9 @@ class CliTest(unittest.TestCase):
 
         sleeps = []
         clock = iter([0.0, 0.0, 0.5, 0.75])
-        with mock.patch.object(tick, "maintenance_running", side_effect=[True, True, True, False]), \
-                mock.patch.object(tick.time, "monotonic", side_effect=lambda: next(clock)), \
-                mock.patch.object(tick.time, "sleep", side_effect=sleeps.append):
+        with mock.patch.object(maintenance, "maintenance_running", side_effect=[True, True, True, False]), \
+                mock.patch.object(maintenance.time, "monotonic", side_effect=lambda: next(clock)), \
+                mock.patch.object(maintenance.time, "sleep", side_effect=sleeps.append):
             self.assertTrue(tick.wait_maintenance(timeout=0.75, poll=0.5))
         self.assertEqual(sleeps, [0.5, 0.25])
 

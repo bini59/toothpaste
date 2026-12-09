@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import checks as K
 from . import config_runtime
 from .integrations import github
 from .storage import db as storage_db
@@ -57,7 +58,6 @@ def check_runs(con) -> dict:
 
 def start_check_run(repo: str, *, db_fn=None, base_ref_fn=None) -> int:
     """Run the saved checks of repo on its base branch in the background (tp check --repo --ref --record)."""
-    from . import checks as K
     cfg = K.repo_checks(repo)
     if not cfg or cfg["ci"]:
         raise ConfigError([f"{repo}: 로컬 검사 명령이 없어요 (CI를 쓰는 레포는 GitHub 검사를 읽어요)"])
@@ -88,7 +88,6 @@ def _start_check_run(con, repo, K, *, base_ref_fn=None) -> int:
 
 def record_check_run(rid: int, repo: str, ref: str, *, db_fn=None):
     """Body of the detached trial: fetch the base branch, run the checks (checks.baseline), store the result."""
-    from . import checks as K
     con = (storage_db.db if db_fn is None else db_fn)()
     try:
         path = os.path.expanduser(config_runtime.project_map()["repos"][repo]["path"])
@@ -108,7 +107,6 @@ def record_check_run(rid: int, repo: str, ref: str, *, db_fn=None):
 
 def trial_log(rid: int, name: str | None = None, *, db_fn=None) -> str | None:
     """Log of a trial run (one check's log, or the run's own output); only files under data/checks are served."""
-    from . import checks as K
     with _db(db_fn=db_fn) as con:
         r = con.execute("SELECT * FROM config_check_runs WHERE id=?", (rid,)).fetchone()
     if not r:

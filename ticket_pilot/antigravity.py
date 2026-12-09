@@ -17,6 +17,13 @@ from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
+if __package__ in (None, ""):
+    _root = str(Path(__file__).resolve().parent.parent)
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
+
+from ticket_pilot.secrets import secret_get, secret_set  # noqa: E402
+
 SERVICE = "ticket-pilot-antigravity"
 API_KEY = "api_key"
 SETTINGS = ("--settings", '{"modelProvider":"gemini"}')
@@ -38,8 +45,6 @@ def clear_account_cache() -> None:
 
 def credentials() -> tuple[str | None, bool]:
     """(key in use, whether tp must set the provider for this invocation)."""
-    from ticket_pilot.secrets import secret_get
-
     saved = secret_get(SERVICE, API_KEY)
     if saved:
         return saved, True
@@ -78,8 +83,6 @@ def _api_models(key: str) -> frozenset[str]:
 
 
 def save_key(value) -> None:
-    from .secrets import secret_set
-
     key = value.strip() if isinstance(value, str) else ""
     if not re.fullmatch(r"[A-Za-z0-9._-]{20,512}", key):
         raise RuntimeError("Google AI Studio의 Gemini API 키를 그대로 붙여넣으세요")
@@ -269,11 +272,8 @@ def run_turn(log: str, cmd: list[str], *, saved_key: str | None = None, stream_e
 
 if __name__ == "__main__":
     # The runner starts this adapter after worktree setup. Read the saved key here so only agy receives it.
-    # With Python -I, import the host checkout's secret store and retain the PATH selected by the runner.
+    # With Python -I, retain the PATH selected by the runner.
     agent_path = os.environ["PATH"]
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from ticket_pilot.secrets import secret_get
-
     os.environ["PATH"] = agent_path
     sys.exit(run_turn(sys.argv[1], sys.argv[2:], saved_key=secret_get(SERVICE, API_KEY),
                       stream_events=os.environ.get("TP_STREAM_EVENTS") == "1"))

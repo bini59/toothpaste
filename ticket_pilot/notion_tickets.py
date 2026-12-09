@@ -7,7 +7,8 @@ import shlex
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from . import notion, notion_membership
+from . import milestone_state as milestone, notion, notion_membership
+from .domain import notion_ticket_key
 from .runtime import ROOT
 from .storage.config_io import effective_config, read_config
 from .storage.records import event, meta_get, meta_set
@@ -133,8 +134,7 @@ def uses_milestone_kind(con, ticket):
     return bool(cfg and saved_milestone_kinds(con, cfg["data_source_id"]))
 
 
-def ticket_key(page_id):
-    return "NT-" + page_id.replace("-", "")
+ticket_key = notion_ticket_key
 
 
 def column(schema, cfg, role):
@@ -566,26 +566,27 @@ def retry_error(con, ticket, *, lock=False):
         return current["milestone_error"]
 
 
-def _queued_ticket(con, ticket, repo, source):
-    from .pipeline import chosen_repo, compute_stage
+def _queued_ticket(con, ticket, repo, source, *, compute_stage_fn, chosen_repo_fn):
     project_gid = ticket["project_gid"]
     current = con.execute("SELECT * FROM tickets WHERE gid=?", (ticket["gid"],)).fetchone()
     if (not current or current["project_gid"] != project_gid or current["parent_gid"] != ticket["parent_gid"]
-            or compute_stage(con, current) != "queued"
-            or chosen_repo(con, current) != repo or _dispatch_source(con, project_gid, current["gid"]) != source):
+            or compute_stage_fn(con, current) != "queued"
+            or chosen_repo_fn(con, current) != repo or _dispatch_source(con, project_gid, current["gid"]) != source):
         raise notion.NotionError("페이지를 읽는 동안 대기열이나 프로젝트 설정이 바뀌었어요")
     return current
 
 
-def queued_page(con, ticket, repo):
+def queued_page(con, ticket, repo, *, compute_stage_fn, chosen_repo_fn):
     source = _dispatch_source(con, ticket["project_gid"], ticket["gid"])
     client = notion.Client(con, source[0])
     markdown = client.markdown(ticket["gid"].removeprefix("notion:"))
     # A sync, skip or project edit can finish while the body is in flight. Build the brief from the current row.
-    return _queued_ticket(con, ticket, repo, source), markdown
+    return _queued_ticket(
+        con, ticket, repo, source, compute_stage_fn=compute_stage_fn, chosen_repo_fn=chosen_repo_fn
+    ), markdown
 
 
-def worktree_guard(con, ticket, repo):
+def worktree_guard(con, ticket, repo, *, compute_stage_fn, chosen_repo_fn):
     # A separate source can switch to the task DB while worktree discovery or git fetch is running.
     if ticket["gid"].startswith("notion:"):
         source = _dispatch_source(con, ticket["project_gid"], ticket["gid"])
@@ -594,7 +595,9 @@ def worktree_guard(con, ticket, repo):
             # After the git fetch, serialize the local worktree/adoption and run insert with role changes.
             if lock and not con.in_transaction:
                 con.execute("BEGIN IMMEDIATE")
-            _queued_ticket(con, ticket, repo, source)
+            _queued_ticket(
+                con, ticket, repo, source, compute_stage_fn=compute_stage_fn, chosen_repo_fn=chosen_repo_fn
+            )
 
         return check
 
@@ -607,7 +610,6 @@ def _repo_override(old, project_gid, repos):
 
 
 def sync(con, generation, listings, ts, new_tagged):
-    from . import milestone
     if generation is None:
         return {}
     # Settings may have changed during the network reads. Apply results against the same snapshot as the write.
@@ -683,8 +685,7 @@ def sync(con, generation, listings, ts, new_tagged):
     return errors
 
 
-def preview(con, projects, project, work_tag):
-    from .pipeline import compute_stage
+def preview(con, projects, project, work_tag, *, compute_stage_fn):
     cfg = project["notion"]
     validate(cfg)
     # All rules on the same source determine membership. Only earlier projects break ties.
@@ -709,6 +710,6 @@ def preview(con, projects, project, work_tag):
             old = con.execute("SELECT * FROM tickets WHERE gid=?", (gid,)).fetchone()
             ticket = {"completed": 0, "skip": 0, "open_deps": 0, **(dict(old) if old else {}), **row, **listing.parents[gid],
                       "repo_override": _repo_override(old, row["project_gid"], registered), "assigned": 1}
-            stage = "other_project" if gid not in owned else compute_stage(con, ticket, repos=repos)
+            stage = "other_project" if gid not in owned else compute_stage_fn(con, ticket, repos=repos)
             items.append({"gid": gid, "title": row["name"], "stage": stage, "auto_start": stage == "queued"})
         return {"count": len(items), "tickets": items}

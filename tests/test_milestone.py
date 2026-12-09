@@ -9,14 +9,14 @@ import tempfile
 import unittest
 from unittest import mock
 
-from ticket_pilot import cli, deploy, pr_tracking, review
+from ticket_pilot import asana_write, cli, cli_pipeline, deploy, pr_tracking, review
 from ticket_pilot import config_runtime
 from ticket_pilot.storage import config_io
 from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import migrations
 from ticket_pilot.storage import records
 from ticket_pilot.storage import schema
-from ticket_pilot import milestone as M
+from ticket_pilot import milestone as M, milestone_state
 from ticket_pilot import notifications as N
 from ticket_pilot import pipeline as P
 from ticket_pilot import release as R
@@ -87,7 +87,7 @@ class MilestoneTest(unittest.TestCase):
         parent, child = "gh:o/api#12", "gh:o/api#13"
         self.ticket(parent, parent=None, in_ms=0, tags=("tp-milestone",))
         self.ticket(child, parent=parent)
-        with mock.patch.object(M, "_gh"):
+        with mock.patch.object(milestone_state, "_gh"):
             base = M.ensure(self.con, self.row(child), API)
         gid = M.ms_gid(parent, API)
         url = self.pr(child, "MERGED", base, merged_at="2026-11-01")
@@ -95,7 +95,7 @@ class MilestoneTest(unittest.TestCase):
         self.assertEqual(M.landed_parents(self.con)[child]["parent_gid"], parent)
         self.assertTrue(M.ready(self.con, parent))
         self.assertEqual([r["gid"] for r in M.subtasks(self.con, parent)], [child])
-        with mock.patch.object(R, "_gh") as close:
+        with mock.patch.object(asana_write, "_gh") as close:
             self.assertIsNone(M.complete(self.con, gid))
         self.assertEqual([c.args[0][2] for c in close.call_args_list], ["12"])
         self.assertIsNotNone(self.con.execute("SELECT prod_at FROM prs WHERE url=?", (url,)).fetchone()[0])
@@ -104,14 +104,14 @@ class MilestoneTest(unittest.TestCase):
         parent, child = "gh:o/api#12", "gh:o/api#13"
         self.ticket(parent, parent=None, in_ms=0, tags=("tp-milestone",))
         self.ticket(child, parent=parent)
-        with mock.patch.object(M, "_gh"):
+        with mock.patch.object(milestone_state, "_gh"):
             base = M.ensure(self.con, self.row(child), API)
         url = self.pr(child, "MERGED", base, merged_at="2026-11-01")
-        with mock.patch.object(R, "_gh", side_effect=RuntimeError("offline")) as close:
+        with mock.patch.object(asana_write, "_gh", side_effect=RuntimeError("offline")) as close:
             self.assertIn("offline", M.complete(self.con, M.ms_gid(parent, API)))
             self.assertEqual([c.args[0][2] for c in close.call_args_list], ["13"])
         self.assertEqual(records.meta_get(self.con, "github_milestone_close_retries"), {parent: {child: url}})
-        with mock.patch.object(M, "db", return_value=self.con), mock.patch.object(R, "_gh") as close:
+        with mock.patch.object(M, "db", return_value=self.con), mock.patch.object(asana_write, "_gh") as close:
             M.tick(log=lambda *_: None)
             M.tick(log=lambda *_: None)
             self.assertEqual([c.args[0][2] for c in close.call_args_list], ["13", "12"])
@@ -131,11 +131,11 @@ class MilestoneTest(unittest.TestCase):
         parent, child, added = "gh:o/api#12", "gh:o/api#13", "gh:o/shop#1"
         self.ticket(parent, parent=None, in_ms=0, tags=("tp-milestone",))
         self.ticket(child, parent=parent)
-        with mock.patch.object(M, "_gh"):
+        with mock.patch.object(milestone_state, "_gh"):
             base = M.ensure(self.con, self.row(child), API)
         self.pr(child, "MERGED", base, merged_at="2026-11-01")
         self.ticket(added, parent=parent, repo="14_Shop", stage="queued")
-        with mock.patch.object(M, "db", return_value=self.con), mock.patch.object(R, "_gh") as close:
+        with mock.patch.object(M, "db", return_value=self.con), mock.patch.object(asana_write, "_gh") as close:
             self.assertIsNone(M.complete(self.con, M.ms_gid(parent, API)))
             self.assertFalse(self.row(parent)["completed"])
             self.con.execute("UPDATE tickets SET assigned=0 WHERE gid=?", (added,))
@@ -180,7 +180,7 @@ class MilestoneTest(unittest.TestCase):
                    "createdAt": "2026-10-01", "updatedAt": "x", "baseRefName": "staging", "mergedAt": None,
                    "mergeCommit": None, "mergeable": "MERGEABLE"}]
         with mock.patch.object(pr_tracking, "gh_json", return_value=listed), mock.patch.object(pr_tracking, "run") as run, \
-                mock.patch.object(M, "ensure") as ensure:
+                mock.patch.object(milestone_state, "ensure") as ensure:
             pr_tracking.refresh_prs(self.con, r, "tp/a")
         ensure.assert_called_once()
         self.assertIn("base=milestone/P1", run.call_args[0][0])
@@ -266,7 +266,7 @@ class MilestoneTest(unittest.TestCase):
         parent, child = "gh:o/api#12", "gh:o/api#13"
         self.ticket(parent, parent=None, in_ms=0, tags=("tp-milestone",))
         self.ticket(child, parent=parent)
-        with mock.patch.object(M, "_gh"):
+        with mock.patch.object(milestone_state, "_gh"):
             base = M.ensure(self.con, self.row(child), API)
         self.pr(child, "MERGED", base, merged_at="2026-11-01T01")
         self.con.execute("UPDATE tickets SET parent_gid=NULL, in_milestone=0, assigned=0 WHERE gid=?", (child,))
@@ -468,7 +468,7 @@ class MilestoneTest(unittest.TestCase):
         self.pr("A", "MERGED", "milestone/P1", merged_at="2026-10-30T01")
         self.ticket(MS, in_ms=0)
         self.pr(MS, "MERGED", "staging", merged_at="2026-10-30T02", prod_at="2026-10-30T03")
-        with mock.patch.object(R, "asana"):
+        with mock.patch.object(asana_write, "asana"):
             R.complete_asana(self.con, MS)
         self.restage()
         self.assertEqual(self.stage(MS), "done")
@@ -524,7 +524,7 @@ class MilestoneTest(unittest.TestCase):
         shipped = self.pr(MS, "MERGED", "staging", merged_at="2026-10-30T02")
         self.pr(MS, "OPEN", "staging")
         done = []
-        with mock.patch.object(R, "asana", side_effect=lambda m, path, body=None: done.append(path)):
+        with mock.patch.object(asana_write, "asana", side_effect=lambda m, path, body=None: done.append(path)):
             R.complete_asana(self.con, MS, pr_url=shipped)
         self.assertEqual(done, ["/tasks/A"])
         self.assertFalse(self.row(MS)["completed"])
@@ -537,7 +537,7 @@ class MilestoneTest(unittest.TestCase):
         self.ticket(MS, in_ms=0)
         self.ticket("ms:P1:31_Web", in_ms=0, repo="31_Web")
         done = []
-        with mock.patch.object(R, "asana", side_effect=lambda m, path, body=None: done.append(path)):
+        with mock.patch.object(asana_write, "asana", side_effect=lambda m, path, body=None: done.append(path)):
             self.assertIsNone(R.complete_asana(self.con, MS))
             self.assertEqual(done, ["/tasks/A"])  # Web's milestone is not live yet: parent stays open
             self.assertIsNotNone(self.con.execute("SELECT prod_at FROM prs WHERE ticket_gid='A'").fetchone()["prod_at"])
@@ -674,7 +674,7 @@ class MilestoneTest(unittest.TestCase):
 
     def _show(self, ref):
         out = io.StringIO()
-        with mock.patch.object(cli, "db", lambda: self.con), contextlib.redirect_stdout(out):
+        with mock.patch.object(cli_pipeline, "db", lambda: self.con), contextlib.redirect_stdout(out):
             cli.main(["show", ref])
         return json.loads(out.getvalue())
 

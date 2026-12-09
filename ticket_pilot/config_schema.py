@@ -6,8 +6,10 @@ import json
 import shutil
 import subprocess
 import threading
+import time
 
 from . import antigravity
+from .agent_env import agent_path
 from .storage import config_io
 from .storage import migrations
 from .storage import records
@@ -71,7 +73,6 @@ def clear_models_cache() -> None:
 def codex_models(*, refresh: bool = False) -> list[dict]:
     """Models the codex CLI lists for this login (`codex debug models`, visibility "list"), best first, each with its
     reasoning levels. Cached for MODELS_TTL_S; [] when codex is missing or fails (the page falls back to typing)."""
-    import time
     with _models_lock:
         if not refresh and time.time() - _models_cache["at"] < MODELS_TTL_S:
             return copy.deepcopy(_models_cache["codex"])
@@ -100,8 +101,6 @@ def agent_models(*, refresh: bool = False, codex_loader=None) -> dict:
 
 def agent_models_state(*, refresh: bool = False, models_loader=None) -> dict:
     """Full agent model catalog for GET /api/config/agent-models (TTL-cached; refresh=True bypasses cache)."""
-    from .runner import agent_path
-
     exe = shutil.which("agy", path=agent_path())
     agy = antigravity.account(exe, refresh=refresh) if exe else {"models": [], "neon_reason": None}
     loader = agent_models if models_loader is None else models_loader
