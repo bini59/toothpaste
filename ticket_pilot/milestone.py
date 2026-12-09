@@ -23,7 +23,10 @@ import json
 import os
 import re
 
-from .core import db, default_repo, event, feature_base, meta_get, meta_set, now, project_map, repo_rules, run, settings
+from .config_runtime import default_repo, feature_base, project_map, repo_rules, settings
+from .proc import run
+from .storage.db import db
+from .storage.records import event, meta_get, meta_set, now
 from .domain import RunOrigin, TicketSource, WorkspaceStatus, is_milestone_gid, ticket_source
 from . import notifications as N
 from . import runner as R
@@ -633,7 +636,7 @@ def open_pr(con, t, log=print) -> int:
     """Every subtask is finished: check the milestone branch out in a worktree, open its PR into the feature base and
     give the milestone ticket a run (in review). A branch with nothing to ship completes the ticket."""
     from .briefs import slug, write_brief
-    from .core import ROOT
+    from .runtime import ROOT
     from .pipeline import _insert_run
     from .pr_tracking import latest_run, refresh_prs, run_pr
     parent, repo = parse(t["gid"])

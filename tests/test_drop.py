@@ -4,15 +4,17 @@ import sqlite3
 import unittest
 from unittest import mock
 
-from ticket_pilot import core, pipeline as P
+from ticket_pilot import pipeline as P
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
 
 
 class DropTest(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.con.execute("INSERT INTO tickets(gid,key,has_tag,assigned,repo_override) VALUES ('A','A',1,1,'r')")
         rid = self.con.execute("""INSERT INTO runs(ticket_gid,repo,worktree_path,ws_status,state,terminal)
                                   VALUES ('A','r','/wt','in-review','active','1 /tmp/tp-test-agent.log')""").lastrowid

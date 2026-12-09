@@ -25,10 +25,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from subprocess import TimeoutExpired
 
-from . import agents, antigravity, chat_usage, core, wake
+from . import agents, antigravity, chat_usage, wake
+from . import runtime
 from .agents import stream as agent_stream
 from .asana_write import rules as asana_rules
-from .core import DATA, ROOT, feature_base, gh_env, project_map, run, settings
+from .config_runtime import feature_base, project_map, settings
+from .integrations.github import gh_env
+from .proc import run
+from .runtime import DATA, ROOT
 
 LOGS = DATA / "agents"
 # Full access like the owner's interactive sessions: agents push branches, open PRs and call bin/tp (writes data/tp.db).
@@ -368,7 +372,7 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     if wake_targets:
         wake_env = {
             "TP_WAKE_TARGETS": " ".join(wake.normalize_targets(wake_targets)),
-            "TP_WAKE_DB": str(Path(parent_env.get("TP_DB") or core.DB_PATH).resolve()),
+            "TP_WAKE_DB": str(Path(parent_env.get("TP_DB") or runtime.DB_PATH).resolve()),
             "TP_WAKE_PYTHON": sys.executable,
             "TP_WAKE_ROOT": str(ROOT),
         }

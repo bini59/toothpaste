@@ -8,7 +8,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import core, onboard as OB
+from ticket_pilot import onboard as OB
+from ticket_pilot import config_runtime
+from ticket_pilot.integrations import asana
+from ticket_pilot.integrations import github
 
 
 def git(*a, cwd):
@@ -62,7 +65,7 @@ class CloneTest(unittest.TestCase):
         self.p = mock.patch.object(OB, "clone_root", lambda: Path(os.path.realpath(self.root)))
         self.p.start()
         self.addCleanup(mock.patch.stopall)
-        mock.patch.object(core, "gh_env", return_value={}).start()
+        mock.patch.object(github, "gh_env", return_value={}).start()
 
     def tearDown(self):
         self.p.stop()
@@ -101,10 +104,10 @@ class ListTest(unittest.TestCase):
     def setUp(self):
         OB._cache.clear()
         pm = {"repos": {"shop": {"github": "https://github.com/O/Shop.git"}}, "projects": [], "hidden_projects": {"2": "Old"}}
-        self.p = [mock.patch.object(core, "project_map", lambda: pm), mock.patch.object(core, "gh_env", return_value={}),
-                  mock.patch.object(core, "settings", lambda: {"asana_workspace_gid": "1"}),
+        self.p = [mock.patch.object(config_runtime, "project_map", lambda: pm), mock.patch.object(github, "gh_env", return_value={}),
+                  mock.patch.object(config_runtime, "settings", lambda: {"asana_workspace_gid": "1"}),
                   mock.patch.dict(os.environ, {"TP_ASANA_FIXTURE": "unused"}),
-                  mock.patch.object(core, "_FIXTURE", {"/projects": {"data": [{"gid": "3", "name": "b"}, {"gid": "2", "name": "old"},
+                  mock.patch.object(asana, "_FIXTURE", {"/projects": {"data": [{"gid": "3", "name": "b"}, {"gid": "2", "name": "old"},
                                                                               {"gid": "1", "name": "A"}]}})]
         for p in self.p:
             p.start()
@@ -136,14 +139,14 @@ class ListTest(unittest.TestCase):
         self.assertIn("not logged in", r["error"])
 
     def test_asana_cached_and_hidden_filtered(self):
-        with mock.patch.object(core, "asana_all", wraps=core.asana_all) as aa:
+        with mock.patch.object(asana, "asana_all", wraps=asana.asana_all) as aa:
             r = OB.asana_projects()
             OB.asana_projects()
             self.assertEqual(aa.call_count, 1)
         self.assertEqual(r, {"projects": [{"gid": "1", "name": "A"}, {"gid": "3", "name": "b"}]})
 
     def test_asana_error_is_a_message(self):
-        with mock.patch.object(core, "asana_all", side_effect=core.AsanaError("Asana PAT not found")):
+        with mock.patch.object(asana, "asana_all", side_effect=asana.AsanaError("Asana PAT not found")):
             r = OB.asana_projects()
         self.assertEqual((r["projects"], r["error"]), ([], "Asana PAT not found"))
 

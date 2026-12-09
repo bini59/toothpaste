@@ -14,7 +14,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from ticket_pilot import checks, cli, core, pipeline, pr_tracking, runner, tick, wake
+from ticket_pilot import checks, cli, pipeline, pr_tracking, runner, tick, wake
+from ticket_pilot.integrations import github
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
 from ticket_pilot.http_api import tickets as http_tickets
 from ticket_pilot.storage import connection
 
@@ -23,7 +28,7 @@ class WakeSignalTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.db_path = self.tmp / "tp.db"
-        self.enterContext(mock.patch.object(core, "DB_PATH", self.db_path))
+        self.enterContext(mock.patch.object(runtime, "DB_PATH", self.db_path))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
         self.enterContext(mock.patch.dict(os.environ, {"TP_MODE": "host"}))
 
@@ -111,8 +116,8 @@ class WakeSignalTest(unittest.TestCase):
         self.assertEqual(wake.consume(base=self.db_path, only_if_ready=True, now_ts=103.6)["targets"], ["release"])
 
     def test_adaptive_delay_and_schedule_adaptive_backoff_and_reset(self):
-        con = core.db()
-        self.addCleanup(core.close_db, con)
+        con = storage_db.db()
+        self.addCleanup(connection.close_db, con)
         delays = [wake.schedule_adaptive(con, "deploy", ("release",), "fp1", reason="poll:deploy", now_ts=200.0 + i)
                   for i in range(5)]
         self.assertEqual(delays, [3.0, 5.0, 10.0, 15.0, 15.0])
@@ -122,7 +127,7 @@ class WakeSignalTest(unittest.TestCase):
         self.assertEqual(wake.adaptive_delay(con, "deploy", "fp2"), 3.0)
         # Clearing fingerprint removes adaptive state.
         self.assertIsNone(wake.schedule_adaptive(con, "deploy", ("release",), None, reason="poll:deploy"))
-        self.assertEqual(core.meta_get(con, wake.ADAPTIVE_POLL_META_KEY), {})
+        self.assertEqual(records.meta_get(con, wake.ADAPTIVE_POLL_META_KEY), {})
         wake.consume(base=self.db_path, include_delayed=True)
 
     def test_review_scope_coalescing_and_widening(self):
@@ -146,7 +151,7 @@ class WakeHostAndDockerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.db_path = self.tmp / "tp.db"
-        self.enterContext(mock.patch.object(core, "DB_PATH", self.db_path))
+        self.enterContext(mock.patch.object(runtime, "DB_PATH", self.db_path))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
         self.enterContext(mock.patch.dict(os.environ, {"TP_MODE": "host"}))
 
@@ -334,10 +339,10 @@ class PipelineWakeWiringTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.db_path = self.tmp / "tp.db"
-        self.enterContext(mock.patch.object(core, "DB_PATH", self.db_path))
+        self.enterContext(mock.patch.object(runtime, "DB_PATH", self.db_path))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
         self.enterContext(mock.patch.dict(os.environ, {"TP_MODE": "host"}))
-        self.con = core.db()
+        self.con = storage_db.db()
         self.addCleanup(self.con.close)
 
     def _consume_targets(self):
@@ -397,10 +402,10 @@ class PipelineWakeWiringTest(unittest.TestCase):
             },
         }
         with self.con:
-            core.write_config(self.con, doc)
-        self.addCleanup(core.config_cache_clear)
+            config_io.write_config(self.con, doc)
+        self.addCleanup(config_io.config_cache_clear)
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(core, "gh_api", return_value={"number": 42, "html_url": "https://github.com/example/app/issues/42",
+        with mock.patch.object(github, "gh_api", return_value={"number": 42, "html_url": "https://github.com/example/app/issues/42",
                                                              "labels": [{"name": "tp"}], "assignees": []}), \
                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
             cli.main(["ticket", "create", "--project", "proj", "--title", "Fast wake"])

@@ -9,7 +9,8 @@ from tempfile import NamedTemporaryFile
 from . import milestone as M
 from . import notion_tickets
 from . import runner as R
-from .core import ROOT, project_map, settings
+from .config_runtime import project_map, settings
+from .runtime import ROOT
 
 
 # briefs call ticket-pilot's CLI by absolute path from inside the target repo's worktree

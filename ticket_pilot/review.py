@@ -20,7 +20,12 @@ from . import review_findings as RF
 from . import runner as R
 from . import wake
 from .briefs import find_brief, render_agent_brief, slug, write_brief
-from .core import ROOT, db, event, gh_api, now, project_map, run, settings
+from .config_runtime import project_map, settings
+from .integrations.github import gh_api
+from .proc import run
+from .runtime import ROOT
+from .storage.db import db
+from .storage.records import event, now
 from .domain import BlockReason, ReviewVerdict, WorkspaceStatus
 from .pr_tracking import latest_run, run_pr
 from .storage.records import preserve_pending_reply

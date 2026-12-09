@@ -20,14 +20,16 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import core
-from .core import project_map
+from . import config_runtime
+from . import runtime
+from .storage import config_io
+from .config_runtime import project_map
 
 MAX_MARKDOWN = 256 * 1024
 MAX_PACKAGE = 10 * 1024 * 1024
 MAX_FILES = 256
 LOCK = threading.Lock()
-BUNDLED_ROOT = core.ROOT / "skills_bundled"
+BUNDLED_ROOT = runtime.ROOT / "skills_bundled"
 SYNC_MANIFEST = ".tp-bundled-manifest.json"
 SYNC_AGENTS = ("codex", "claude", "agy")
 RO_ERRNOS = frozenset({errno.EROFS, errno.EACCES, errno.EPERM})
@@ -425,17 +427,17 @@ def available_bundled_packs(bundled_root: Path | None = None) -> tuple[str, ...]
 def _configured_bundled_packs() -> list[str]:
     """Read configured `global.skills.bundled`, falling back to read-only SQLite or defaults."""
     try:
-        raw = (core.settings().get("skills") or {}).get("bundled", [])
+        raw = (config_runtime.settings().get("skills") or {}).get("bundled", [])
         if isinstance(raw, list):
             return [str(x) for x in raw]
     except (sqlite3.OperationalError, OSError):
-        db_path = Path(core.DB_PATH)
+        db_path = Path(runtime.DB_PATH)
         if db_path.is_file():
             con = None
             try:
                 con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
                 con.row_factory = sqlite3.Row
-                raw = ((core.effective_config(core.read_config(con))["settings"].get("skills") or {}).get("bundled", []))
+                raw = ((config_io.effective_config(config_io.read_config(con))["settings"].get("skills") or {}).get("bundled", []))
                 if isinstance(raw, list):
                     return [str(x) for x in raw]
             except (sqlite3.Error, OSError, KeyError, TypeError):
@@ -443,7 +445,7 @@ def _configured_bundled_packs() -> list[str]:
             finally:
                 if con is not None:
                     con.close()
-    return list(core.DEFAULT_SETTINGS["skills"]["bundled"])
+    return list(config_io.DEFAULT_SETTINGS["skills"]["bundled"])
 
 
 def _dir_file_hashes(directory: Path) -> dict[str, str] | None:

@@ -7,7 +7,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import checks, core, pipeline as P, pr_tracking, release, review
+from ticket_pilot import checks, pipeline as P, pr_tracking, release, review
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
 from ticket_pilot.domain import (
     BlockReason,
     PRRecord,
@@ -96,8 +98,8 @@ class DomainTypesTest(unittest.TestCase):
     def test_domain_record_from_row(self):
         con = sqlite3.connect(":memory:")
         con.row_factory = sqlite3.Row
-        con.executescript(core.SCHEMA)
-        core._migrate(con)
+        con.executescript(schema.SCHEMA)
+        storage_db._migrate(con)
         con.execute(
             "INSERT INTO tickets(gid, key, name, stage, has_tag, assigned) VALUES('gh:o/r#1', 'GH-1', 'Fix', 'pr_open', 1, 1)"
         )
@@ -140,8 +142,8 @@ class BlockReasonPipelineTest(unittest.TestCase):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
         self.con.execute("PRAGMA foreign_keys=ON")
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.con.execute("INSERT INTO repos(name, github) VALUES('app', 'o/app')")
         self.con.execute(
             "INSERT INTO tickets(gid, key, name, has_tag, assigned, repo_override) VALUES('T1', 'T-1', 'Task', 1, 1, 'app')"

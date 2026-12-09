@@ -11,7 +11,8 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import accounts, asana_write, briefs, chat, core, guide, review, runner
+from ticket_pilot import accounts, asana_write, briefs, chat, guide, review, runner
+from ticket_pilot.storage import config_io
 from ticket_pilot import server as S
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -66,7 +67,7 @@ class GuidePromptTest(unittest.TestCase):
             self.assertIn("{{ASANA}}\n- ticket-pilot 사용법(마일스톤, 단계, 배포 등)이 필요하면 `{{TP}} guide`", s, f)
 
     def test_brief_and_chat_prompt_have_the_path(self):
-        st = core.DEFAULT_SETTINGS
+        st = config_io.DEFAULT_SETTINGS
         with mock.patch.object(briefs, "settings", lambda: st), mock.patch.object(chat, "settings", lambda: st), \
                 mock.patch.object(asana_write, "settings", lambda: st), mock.patch.object(runner, "settings", lambda: st):
             brief = review.build_conflict_brief({"key": "TP-1", "name": "n", "url": "u"}, {"branch": "b"},

@@ -12,7 +12,13 @@ from unittest import mock
 import _fast_db
 from ticket_pilot import dispatch
 from ticket_pilot import ticket_sync
-from ticket_pilot import asana_write, cli, core, milestone, notion, pipeline, release
+from ticket_pilot import asana_write, cli, milestone, notion, pipeline, release
+from ticket_pilot.integrations import asana
+from ticket_pilot.integrations import github
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
 from ticket_pilot.storage import connection
 
 
@@ -35,12 +41,12 @@ class TicketWriteTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.db = _fast_db.seed_empty_db(Path(tmp.name) / "tp.db")
-        self.enterContext(mock.patch.object(core, "DB_PATH", self.db))
+        self.enterContext(mock.patch.object(runtime, "DB_PATH", self.db))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
         self.enterContext(mock.patch.dict(os.environ, TP_AGENT="chat-app"))
-        self.con = core.db()
+        self.con = storage_db.db()
         self.addCleanup(self.con.close)
-        self.addCleanup(core.config_cache_clear)
+        self.addCleanup(config_io.config_cache_clear)
         self.doc = {"settings": {"asana_workspace_gid": "1", "milestone_tag": "Ship", "asana_tag": "work",
                                  "deploy": {"repos": {"app": {"pr_into_staging": True, "modes": ["staging"],
                                                               "staging": {"branch": "dev"}, "prod": {"branch": "main"}}}}},
@@ -48,15 +54,15 @@ class TicketWriteTest(unittest.TestCase):
                                               "other": {"github": "example/tools", "path": tmp.name}},
                                     "projects": []}}
         self.asana = self.enterContext(mock.patch.object(asana_write, "asana"))
-        self.read_asana = self.enterContext(mock.patch.object(core, "asana"))
-        self.gh = self.enterContext(mock.patch.object(core, "gh_api"))
+        self.read_asana = self.enterContext(mock.patch.object(asana, "asana"))
+        self.gh = self.enterContext(mock.patch.object(github, "gh_api"))
         self.notion = self.enterContext(mock.patch.object(notion, "Client"))
 
     def project(self, source, **kwargs):
         self.doc["project_map"]["projects"] = [{"id": "proj", "name": "Project", "source": source,
                                                "repos": [{"repo": "other"}, {"repo": "app", "default": True}], **kwargs}]
         with self.con:
-            core.write_config(self.con, self.doc)
+            config_io.write_config(self.con, self.doc)
 
     def create(self, kind="ticket", *opts, title="Parent", status=0):
         return command(kind, "create", "--project", "proj", "--title", title, *opts, status=status)
@@ -246,7 +252,7 @@ class TicketWriteTest(unittest.TestCase):
     def test_github_event_failure_reports_the_created_issue(self):
         self.project("github")
         self.gh.return_value = {"number": 12, "html_url": "url/12", "labels": [{"name": "tp"}]}
-        with mock.patch.object(core, "event", side_effect=sqlite3.OperationalError("disk full")):
+        with mock.patch.object(records, "event", side_effect=sqlite3.OperationalError("disk full")):
             result = self.create(status=5)
         self.assertEqual(result["code"], "upstream_error")
         self.assertEqual(result["created"], {"key": "APP-12", "gid": "gh:example/app#12", "url": "url/12"})
@@ -256,7 +262,7 @@ class TicketWriteTest(unittest.TestCase):
         fixture = self.db.with_suffix(".json")
         fixture.write_text(json.dumps({"/tasks": {"data": {"gid": "91", "permalink_url": "https://example.test/91"}}}))
         env = {**os.environ, "TP_DB": str(self.db), "TP_ASANA_FIXTURE": str(fixture)}
-        args = [core.ROOT / "bin/tp", "ticket", "create", "--project", "proj", "--title", "Login"]
+        args = [runtime.ROOT / "bin/tp", "ticket", "create", "--project", "proj", "--title", "Login"]
         p = subprocess.run(args, capture_output=True, text=True, env=env, check=True)
         self.assertEqual(json.loads(p.stdout), {"ok": True, "source": "asana", "key": "AS-91", "gid": "91",
                                                "url": "https://example.test/91"})
@@ -311,7 +317,7 @@ class TicketWriteTest(unittest.TestCase):
             if method == "GET":
                 gid = path.rsplit("/", 1)[1]
                 if gid == "999":
-                    raise core.AsanaError("not found", 404)
+                    raise asana.AsanaError("not found", 404)
                 return {"data": {"gid": gid}}
             if path.endswith("/addDependencies"):
                 asana_deps.append((path, body))
@@ -418,7 +424,7 @@ class TicketWriteTest(unittest.TestCase):
 
     def test_prompts_enforce_ticket_and_milestone_create(self):
         for name in ("chat.md", "work_brief.md"):
-            text = (core.ROOT / "prompts" / name).read_text(encoding="utf-8")
+            text = (runtime.ROOT / "prompts" / name).read_text(encoding="utf-8")
             self.assertIn("ticket create", text, name)
             self.assertIn("milestone create", text, name)
             self.assertIn("milestone list", text, name)

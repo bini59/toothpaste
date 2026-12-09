@@ -6,24 +6,29 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import core, deploy, release, server, track, wake
+from ticket_pilot import deploy, release, server, track, wake
+from ticket_pilot import config_runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
+from ticket_pilot.storage import schema
 
 
 class ReleaseCandidatesTest(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
-        core.write_config(self.con, {"settings": {"deploy": {"repos": {
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
+        config_io.write_config(self.con, {"settings": {"deploy": {"repos": {
             "api": {"train": True, "modes": ["staging", "promote", "all"],
                     "staging": {"branch": "dev"}, "prod": {"branch": "main"}},
             "store": {"staging": {"branch": "staging"}, "prod": {"branch": "main"}},
             "site": {"prod": {"branch": "main"}},
         }}}})
         self.addCleanup(self.con.close)
-        self.addCleanup(core.config_cache_clear)
-        self.enterContext(mock.patch.object(core, "_config_con", return_value=self.con))
+        self.addCleanup(config_io.config_cache_clear)
+        self.enterContext(mock.patch.object(config_runtime, "_config_con", return_value=self.con))
 
     def pr(self, number, *, repo="api", base="dev", state="MERGED", stage="staged",
            gid=None, release_id=None, prod_at=None):
@@ -195,9 +200,9 @@ class ReleaseCandidatesTest(unittest.TestCase):
         db_path = tmp / "tp.db"
         fcon = sqlite3.connect(db_path)
         fcon.row_factory = sqlite3.Row
-        fcon.executescript(core.SCHEMA)
-        core._migrate(fcon)
-        core.write_config(fcon, {"settings": {"deploy": {"repos": {
+        fcon.executescript(schema.SCHEMA)
+        storage_db._migrate(fcon)
+        config_io.write_config(fcon, {"settings": {"deploy": {"repos": {
             "api": {"train": True, "modes": ["staging"], "staging": {"branch": "dev"}, "prod": {"branch": "main"}},
         }}}})
         self.addCleanup(fcon.close)
@@ -223,11 +228,11 @@ class ReleaseCandidatesTest(unittest.TestCase):
         mergeable = {**unknown, "mergeable": "MERGEABLE"}
         merged = {"state": "MERGED", "mergedAt": "2026-11-01T00:00:00Z", "mergeCommit": {"oid": "m1"}, "baseRefName": "dev"}
         with mock.patch.object(release, "db", lambda: fcon), \
-                mock.patch.object(core, "_config_con", return_value=fcon), \
+                mock.patch.object(config_runtime, "_config_con", return_value=fcon), \
                 mock.patch.object(release, "gh_json", side_effect=[unknown, unknown, mergeable, merged]), \
                 mock.patch.object(release, "_gh"), \
                 mock.patch.object(wake, "notify", wraps=wake.notify) as notify:
-            core.config_cache_clear()
+            config_io.config_cache_clear()
             self.assertEqual(release.process_approvals(log=lambda *_: None), 0)
             self.assertAlmostEqual(notify.call_args.kwargs["delay_s"], 3.0)
             self.assertEqual(release.process_approvals(log=lambda *_: None), 0)
@@ -237,15 +242,15 @@ class ReleaseCandidatesTest(unittest.TestCase):
             notify.reset_mock()
             self.assertEqual(release.process_approvals(log=lambda *_: None), 1)
             notify.assert_not_called()
-            self.assertNotIn("approvals", core.meta_get(fcon, wake.ADAPTIVE_POLL_META_KEY))
+            self.assertNotIn("approvals", records.meta_get(fcon, wake.ADAPTIVE_POLL_META_KEY))
 
     def test_release_tick_schedules_adaptive_wake_while_deploying_and_clears_when_done(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         db_path = tmp / "tp.db"
         fcon = sqlite3.connect(db_path)
         fcon.row_factory = sqlite3.Row
-        fcon.executescript(core.SCHEMA)
-        core._migrate(fcon)
+        fcon.executescript(schema.SCHEMA)
+        storage_db._migrate(fcon)
         self.addCleanup(fcon.close)
 
         rid = fcon.execute("INSERT INTO releases(day,repo,status,merge_sha) VALUES ('2026-10-23','api','deploying','sha1')").lastrowid
@@ -265,4 +270,4 @@ class ReleaseCandidatesTest(unittest.TestCase):
             fcon.commit()
             self.assertEqual(release.release_tick(), "done for today")
             notify.assert_not_called()
-            self.assertNotIn("release_train", core.meta_get(fcon, wake.ADAPTIVE_POLL_META_KEY))
+            self.assertNotIn("release_train", records.meta_get(fcon, wake.ADAPTIVE_POLL_META_KEY))

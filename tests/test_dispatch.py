@@ -7,7 +7,11 @@ from pathlib import Path
 from unittest import mock
 
 import _fast_db
-from ticket_pilot import briefs, cleanup, core, dispatch as D, milestone, pipeline as P, review, runner
+from ticket_pilot import briefs, cleanup, dispatch as D, milestone, pipeline as P, review, runner
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
 from ticket_pilot.storage import connection
 
 
@@ -15,17 +19,17 @@ class DispatchFixture(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         _fast_db.seed_empty_db(self.root / "tp.db")
-        self.enterContext(mock.patch.object(core, "DB_PATH", self.root / "tp.db"))
+        self.enterContext(mock.patch.object(runtime, "DB_PATH", self.root / "tp.db"))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
-        self.addCleanup(core.config_cache_clear)
-        self.con = core.db()
-        self.addCleanup(core.close_db, self.con)
+        self.addCleanup(config_io.config_cache_clear)
+        self.con = storage_db.db()
+        self.addCleanup(connection.close_db, self.con)
         self.con.execute("INSERT INTO repos(name, path, github) VALUES ('app', ?, 'owner/app')", (str(self.root),))
         settings = {"max_active_runs": 1, "worktree_root": str(self.root / "worktrees"), "deploy": {"repos": {
             "app": {"train": True, "modes": ["staging"], "staging": {"branch": "dev"}, "prod": {"branch": "main"}},
         }}}
-        core.write_config(self.con, {"settings": settings, "project_map": {}})
-        (self.root / "prompts").symlink_to(core.ROOT / "prompts")
+        config_io.write_config(self.con, {"settings": settings, "project_map": {}})
+        (self.root / "prompts").symlink_to(runtime.ROOT / "prompts")
         self.enterContext(mock.patch.object(D, "ROOT", self.root))
         self.enterContext(mock.patch.object(review, "ROOT", self.root))
         self.enterContext(mock.patch.object(D, "github_token", return_value="fixture"))
@@ -75,7 +79,7 @@ class DispatchTest(DispatchFixture):
         self.ticket("A", due="2026-01-01")
         self.ticket("B", deps=("A",))
         self.ticket("C")
-        core.meta_set(self.con, "github_missing_logged", True)
+        records.meta_set(self.con, "github_missing_logged", True)
         self.con.commit()
         changes = self.con.total_changes
         lines = []
@@ -121,13 +125,13 @@ class DispatchTest(DispatchFixture):
         self.assertIn(f"--base {base}", self.launch.call_args.args[1])
         self.assertEqual(self.launch.call_args.args[0], self.existing[0]["path"])
         self.assertEqual([tuple(r) for r in self.con.execute("SELECT origin, terminal FROM runs")], [("dispatch", "fixture")])
-        self.assertIsNone(core.meta_get(self.con, f"dispatch_pending:{self.existing[0]['path']}"))
+        self.assertIsNone(records.meta_get(self.con, f"dispatch_pending:{self.existing[0]['path']}"))
 
     def test_start_failure_recovers_when_the_staging_base_changes(self):
         self.ticket("APP-9", gid="gh:owner/app#9")
         self.launch.side_effect = [OSError("start failed"), OSError("start failed again"), "fixture"]
         self.assertEqual(self.run_dispatch(), [])
-        core.write_config(self.con, {"settings": {"max_active_runs": 1, "deploy": {"repos": {
+        config_io.write_config(self.con, {"settings": {"max_active_runs": 1, "deploy": {"repos": {
             "app": {"train": True, "modes": ["staging"], "staging": {"branch": "next"}, "prod": {"branch": "main"}},
         }}}, "project_map": {}})
 
@@ -140,7 +144,7 @@ class DispatchTest(DispatchFixture):
         self.assertEqual([c.args[0] for c in self.launch.call_args_list], [old["path"], new["path"], new["path"]])
         self.assertIn("--base next", self.launch.call_args.args[1])
         self.assertEqual(P.latest_run(self.con, "gh:owner/app#9")["worktree_path"], new["path"])
-        self.assertIsNone(core.meta_get(self.con, f"dispatch_pending:{new['path']}"))
+        self.assertIsNone(records.meta_get(self.con, f"dispatch_pending:{new['path']}"))
 
     def test_start_failure_recovers_when_the_milestone_changes(self):
         gid = "gh:owner/app#9"
@@ -239,7 +243,7 @@ class DispatchTest(DispatchFixture):
         self.assertEqual(self.run_dispatch(only="A-B"), [])
         original_path = self.existing[0]["path"]
         reservation_key = f"dispatch_pending:{original_path}"
-        reservation = core.meta_get(self.con, reservation_key)
+        reservation = records.meta_get(self.con, reservation_key)
         self.assertEqual(reservation["ticket_gid"], "A-B")
 
         self.con.execute(owner_update, ("A-B",))
@@ -250,7 +254,7 @@ class DispatchTest(DispatchFixture):
         self.assertEqual(run["worktree_name"], "a-b--retry-1")
         self.assertEqual(self.launch.call_args.args[0], run["worktree_path"])
         self.assertNotEqual(run["worktree_path"], original_path)
-        self.assertEqual(core.meta_get(self.con, reservation_key), reservation)
+        self.assertEqual(records.meta_get(self.con, reservation_key), reservation)
         self.assertIsNone(P.latest_run(self.con, "A-B"))
 
     def test_pending_worktree_does_not_block_after_ticket_completion(self):
@@ -281,7 +285,7 @@ class DispatchTest(DispatchFixture):
         self.launch.side_effect = [OSError("start failed"), "fixture"]
         self.assertEqual(self.run_dispatch(), [])
         path = self.existing[0]["path"]
-        core.meta_set(self.con, f"dispatch_pending:{path}", {"ticket_gid": "A", "repo": "app", "branch": "tp/a", "base": "dev"})
+        records.meta_set(self.con, f"dispatch_pending:{path}", {"ticket_gid": "A", "repo": "app", "branch": "tp/a", "base": "dev"})
         P.set_skip("A", True)
         with mock.patch.object(cleanup, "docker_prune"), mock.patch.object(cleanup, "remove") as remove:
             self.assertEqual(cleanup.cleanup_scan(log=lambda *_: None)["removed"], 0)
@@ -305,7 +309,7 @@ class DispatchTest(DispatchFixture):
             def scan():
                 return cleanup.cleanup_scan(log=lambda *_: None)
             self.assertEqual(scan()["kept"], 1)
-            self.assertIsNotNone(core.meta_get(self.con, f"dispatch_pending:{path}"))
+            self.assertIsNotNone(records.meta_get(self.con, f"dispatch_pending:{path}"))
             remove.assert_not_called()
 
             listeners.return_value = []
@@ -314,7 +318,7 @@ class DispatchTest(DispatchFixture):
             self.existing.clear()  # cleanup removed the checkout
             self.assertEqual(scan()["removed"], 0)
 
-        self.assertIsNone(core.meta_get(self.con, f"dispatch_pending:{path}"))
+        self.assertIsNone(records.meta_get(self.con, f"dispatch_pending:{path}"))
         self.assertIsNone(P.latest_run(self.con, "A-B"))
         self.assertEqual(self.run_dispatch(only="A B"), ["A B"])
         self.assertEqual(self.launch.call_args.args[0], path)
@@ -405,9 +409,9 @@ class DispatchGitTest(DispatchFixture):
         commit("base", origin)
         git("clone", "-q", str(origin), ".")
         self.con.execute("UPDATE repos SET path=? WHERE name='app'", (str(repo),))
-        config = core.read_config(self.con)
+        config = config_io.read_config(self.con)
         config["settings"]["branch_prefix"] = "work/"
-        core.write_config(self.con, config)
+        config_io.write_config(self.con, config)
 
         self.ticket("A-B")
         self.launch.side_effect = [OSError("start failed"), "fixture"]
@@ -416,16 +420,16 @@ class DispatchGitTest(DispatchFixture):
         commit("preserved local work", path)
         leftover_head = git("rev-parse", "refs/heads/work/a-b")
         reserved = f"dispatch_pending:{path}"
-        self.assertIsNotNone(core.meta_get(self.con, reserved))
+        self.assertIsNotNone(records.meta_get(self.con, reserved))
         P.set_skip("A-B", True)
         with mock.patch.object(cleanup, "_listening_in", return_value=[]), \
                 mock.patch.object(cleanup, "docker_prune"):
             with mock.patch.object(cleanup, "_drop_branch", side_effect=OSError("branch deletion failed")):
                 cleanup.cleanup_scan(log=lambda *_: None)
             self.assertFalse(Path(path).exists())
-            self.assertIsNotNone(core.meta_get(self.con, reserved))
+            self.assertIsNotNone(records.meta_get(self.con, reserved))
             cleanup.cleanup_scan(log=lambda *_: None)
-        self.assertIsNone(core.meta_get(self.con, reserved))
+        self.assertIsNone(records.meta_get(self.con, reserved))
 
         git("branch", "work/a-b--retry-1")
         self.ticket("A B")

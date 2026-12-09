@@ -19,7 +19,7 @@ import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .core import DOCKER_OFF, docker
+from .runtime import DOCKER_OFF, docker
 
 LAUNCH_AGENTS = Path(os.environ.get("TP_LAUNCH_AGENTS", "~/Library/LaunchAgents")).expanduser()
 CODEX_AUTOMATIONS = Path(os.environ.get("TP_CODEX_AUTOMATIONS", "~/.codex/automations")).expanduser()

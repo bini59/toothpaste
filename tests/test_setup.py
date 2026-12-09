@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import config as G, core, setup as S
+from ticket_pilot import config as G, setup as S
+from ticket_pilot.storage import config_io
 
 from test_config import mem_db, use_db
 
@@ -77,11 +78,11 @@ class SetupTest(unittest.TestCase):
     def tearDown(self):
         for p in self.p:
             p.stop()
-        core.config_cache_clear()
+        config_io.config_cache_clear()
 
     def stored(self):
-        core.config_cache_clear()
-        return ((core.read_config(self.con) or {}).get("settings") or {}).get("dashboard_port")
+        config_io.config_cache_clear()
+        return ((config_io.read_config(self.con) or {}).get("settings") or {}).get("dashboard_port")
 
     def test_port_skips_busy_and_keeps_stored(self):
         self.assertEqual(S.pick_port(free=lambda p: p != 3032, is_installed=lambda: False), (3033, True))

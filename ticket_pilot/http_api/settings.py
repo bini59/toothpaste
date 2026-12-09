@@ -3,7 +3,8 @@ import json
 from contextlib import closing
 
 from .. import agent_instructions, chat, config, guide, lan, notion, notion_tickets, notifications, onboard, release, themes
-from ..core import db, project_map, settings
+from ..config_runtime import project_map, settings
+from ..storage.db import db
 from . import Forbidden
 
 

@@ -5,7 +5,8 @@ import os
 from unittest import mock
 
 from test_notion import DOCS_DB, HOME_DB, MEMBER, OWNER, TEAM_DB, NotionDashboard, page, uid
-from ticket_pilot import cli, core, notion_tickets, pipeline
+from ticket_pilot import cli, notion_tickets, pipeline
+from ticket_pilot import config_runtime
 
 
 def relation(*ids):
@@ -91,7 +92,7 @@ class NotionMembershipTest(NotionDashboard):
         self.assertEqual(self.call("rows", {**cfg, "data_source_id": "wrong"})[0], 400)
         self.fixture.props["소속"] = self.fixture.props.pop("프로젝트")
         self.save(cfg, "toothpaste")
-        self.assertEqual(core.project_map()["projects"][0]["notion"], cfg)
+        self.assertEqual(config_runtime.project_map()["projects"][0]["notion"], cfg)
         parent = self.create("--title", "일반 작업", "--assignee", "me", "--tag", "tp")
         self.create("--title", "하위 작업", "--parent", parent["key"], "--assignee", "me", "--tag", "tp")
         for row in self.fixture.pages[TEAM_DB][-2:]:

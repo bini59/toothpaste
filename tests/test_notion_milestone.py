@@ -8,7 +8,23 @@ from urllib.request import urlopen
 
 from test_notion import DOCS_DB, HOME_DB, MEMBER, OWNER, TEAM_DB, NotionDashboard, uid
 from test_ticket_write import command
-from ticket_pilot import cli, core, dispatch, deploy, milestone, notion, notion_stages, notion_tickets, pipeline, pr_tracking, release, review, server
+from ticket_pilot import (
+    cli,
+    dispatch,
+    deploy,
+    milestone,
+    notion,
+    notion_stages,
+    notion_tickets,
+    pipeline,
+    pr_tracking,
+    release,
+    review,
+    server,
+)
+from ticket_pilot import config_runtime
+from ticket_pilot import runtime
+from ticket_pilot.storage import records
 
 
 def relation(*ids):
@@ -561,7 +577,7 @@ class NotionMilestones(NotionDashboard):
                 pipeline.sync()
             self.assertNotIn("add", args)
             return mock.Mock(returncode=0, stdout="")
-        (self.root / "prompts").symlink_to(core.ROOT / "prompts", target_is_directory=True)
+        (self.root / "prompts").symlink_to(runtime.ROOT / "prompts", target_is_directory=True)
         with mock.patch.object(dispatch, "ROOT", self.root), mock.patch.object(dispatch, "github_token", return_value="fixture"), \
                 mock.patch.object(pipeline.R, "worktrees", return_value=[]), \
                 mock.patch.object(pipeline.R, "root", return_value=self.root), \
@@ -663,7 +679,7 @@ class NotionMilestones(NotionDashboard):
                 "source": "notion", "name": "second", "notion": self.cfg}})
         self.assertEqual(status, 400)
         self.assertIn("다시 저장", result["error"])
-        self.assertEqual(core.settings()["max_active_runs"], 1)
+        self.assertEqual(config_runtime.settings()["max_active_runs"], 1)
         self.assertIsNone(notion_tickets.project_config(self.con, "second"))
 
     def test_multiple_links_hold_only_that_ticket_and_recover(self):
@@ -880,7 +896,7 @@ class NotionMilestones(NotionDashboard):
         cli.main(["sync"])
         run = dict(pipeline.latest_run(self.con, self.gid), github="example/app")
         pr = {"number": 1, "url": url, "state": "OPEN", "isDraft": True, "headRefOid": "head", "title": "task",
-              "createdAt": core.now(), "updatedAt": core.now(), "baseRefName": old, "mergeable": "CONFLICTING"}
+              "createdAt": records.now(), "updatedAt": records.now(), "baseRefName": old, "mergeable": "CONFLICTING"}
         fork = "a" * 40
         for ahead in (1, 0):
             reads = [[pr.copy()]]
@@ -938,7 +954,7 @@ class NotionMilestones(NotionDashboard):
         self.add_repo("app")
         run = pipeline.latest_run(self.con, self.gid)
         pr = {"number": 1, "url": url, "state": "OPEN", "isDraft": True, "headRefOid": "head", "title": "task",
-              "createdAt": core.now(), "updatedAt": core.now(), "baseRefName": "main", "mergeable": "MERGEABLE"}
+              "createdAt": records.now(), "updatedAt": records.now(), "baseRefName": "main", "mergeable": "MERGEABLE"}
         with mock.patch.object(pr_tracking, "gh_json", return_value=[pr]), mock.patch.object(pr_tracking, "run") as retarget, \
                 mock.patch.object(milestone, "_gh", return_value=mock.Mock(returncode=0)):
             pr_tracking.refresh_prs(self.con, {**dict(run), "github": "example/app"}, "tp/example")
@@ -1057,7 +1073,7 @@ class NotionMilestones(NotionDashboard):
         url = self.reviewed_pr(gid, "staging")
         self.assert_direct_blocked(gid, url, "staging")
         self.assertIsNone(release.approval_target(self.con, self.ticket(gid))[1])
-        self.con.execute("UPDATE prs SET state='MERGED',merged_at=? WHERE url=?", (core.now(), url))
+        self.con.execute("UPDATE prs SET state='MERGED',merged_at=? WHERE url=?", (records.now(), url))
         self.con.commit()
         self.post("/api/deploy", {"mode": "promote", "ticket": gid, "pr_url": url})
 

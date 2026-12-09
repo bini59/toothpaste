@@ -12,7 +12,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import cli, core, precheck, routine_lifecycle, routine_schedule, routine_store, routines, runner, tick
+from ticket_pilot import cli, precheck, routine_lifecycle, routine_schedule, routine_store, routines, runner, tick
+from ticket_pilot import config_runtime
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
 from ticket_pilot.storage import connection, migrations
 from ticket_pilot.storage.schema import SCHEMA
 
@@ -24,18 +29,18 @@ class RoutineTestBase(unittest.TestCase):
         self.config_dir = self.tmp / "config"
         self.config_dir.mkdir()
         self.data_dir = self.tmp / "data"
-        self.enterContext(mock.patch.object(core, "DB_PATH", self.db_path))
-        self.enterContext(mock.patch.object(core, "CONFIG", self.config_dir))
-        self.enterContext(mock.patch.object(core, "DATA", self.data_dir))
+        self.enterContext(mock.patch.object(runtime, "DB_PATH", self.db_path))
+        self.enterContext(mock.patch.object(runtime, "CONFIG", self.config_dir))
+        self.enterContext(mock.patch.object(runtime, "DATA", self.data_dir))
         self.enterContext(mock.patch.object(routines, "DATA", self.data_dir))
         self.enterContext(mock.patch.object(tick, "DATA", self.data_dir))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
 
     def db(self):
-        con = core.db()
-        self.addCleanup(core.close_db, con)
+        con = storage_db.db()
+        self.addCleanup(connection.close_db, con)
         return con
 
 
@@ -290,7 +295,7 @@ class CrudAndLifecycleTest(RoutineTestBase):
                 ],
             }],
         }
-        self.enterContext(mock.patch.object(core, "project_map", return_value=pm))
+        self.enterContext(mock.patch.object(config_runtime, "project_map", return_value=pm))
 
         # 1. Neutral workspace when neither project nor repo is set
         r_neutral = self._create_sample(con, notify_mode="on_change")
@@ -565,7 +570,7 @@ class TickAndCliIntegrationTest(RoutineTestBase):
             [r[0] for r in con.execute("SELECT message FROM events WHERE kind='error'")],
             ["routines: routine boom"],
         )
-        self.assertIsNotNone(core.meta_get(con, "automations"))
+        self.assertIsNotNone(records.meta_get(con, "automations"))
 
     def test_cli_routine_subcommands(self):
         con = self.db()

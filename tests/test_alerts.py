@@ -5,7 +5,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from ticket_pilot import core
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
 from ticket_pilot import notifications as N
 from ticket_pilot import pipeline as P
 from ticket_pilot import pr_tracking as PT
@@ -17,8 +18,8 @@ class AlertTest(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.con.execute("INSERT INTO tickets(gid,key,name,has_tag,assigned,repo_override) VALUES ('A','TP-1','t',1,1,'r')")
         self.con.execute("INSERT INTO runs(ticket_gid,repo,worktree_path,ws_status,state,terminal) "
                          "VALUES ('A','r','/tmp','in-progress','active','1 /tmp/x.log')")
@@ -126,8 +127,8 @@ class AlertTest(unittest.TestCase):
     def test_migration_backfill_and_legacy_fallback(self):
         con = sqlite3.connect(":memory:")
         con.row_factory = sqlite3.Row
-        con.executescript(core.SCHEMA)
-        core._migrate(con)
+        con.executescript(schema.SCHEMA)
+        storage_db._migrate(con)
         # Simulate an older DB before notifications.priority existed
         con.execute("ALTER TABLE notifications DROP COLUMN priority")
         legacy_rows = [
@@ -147,7 +148,7 @@ class AlertTest(unittest.TestCase):
         for k, t in legacy_rows:
             con.execute("INSERT INTO notifications(ts,kind,title,body,href) VALUES('2026-10-21T00:00:00Z',?,?,?,?)",
                         (k, t, "", "#board"))
-        core._migrate(con)
+        storage_db._migrate(con)
         got = [(r["kind"], r["title"], r["priority"])
                for r in con.execute("SELECT kind, title, priority FROM notifications ORDER BY id")]
         self.assertEqual(got, [

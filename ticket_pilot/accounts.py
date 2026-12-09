@@ -21,7 +21,8 @@ import urllib.request
 from pathlib import Path
 
 from . import antigravity as AGY, usage as U
-from .core import docker, secret_delete, secret_get, secret_set
+from .runtime import docker
+from .secrets import secret_delete, secret_get, secret_set
 from .runner import agent_path
 
 # tp's own Claude credential (TP-179): one of the two accounts, the other is deleted when one is saved

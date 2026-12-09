@@ -18,7 +18,12 @@ from pathlib import Path
 from unittest import mock
 
 import _fast_db
-from ticket_pilot import core, mode as M, server as S
+from ticket_pilot import mode as M, server as S
+from ticket_pilot.integrations import github
+from ticket_pilot import runtime
+from ticket_pilot import secrets
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import connection
 
 TOKEN = "ghp_SECRETvalue123"
@@ -31,7 +36,7 @@ def done(cmd, out=""):
 def _close_test_connection():
     con = connection._main_connections.get(os.getpid())
     if con is not None:
-        core.close_db(con)
+        connection.close_db(con)
 
 
 class FakeDocker:
@@ -85,10 +90,10 @@ class ModeTest(unittest.TestCase):
         self.db = _fast_db.seed_empty_db(t / "app" / "data" / "tp.db")
         self.docker = FakeDocker(vol)
         self.addCleanup(mock.patch.stopall)
-        for p in (mock.patch.object(core, "DB_PATH", self.db), mock.patch.object(connection, "_main_connections", {}),
+        for p in (mock.patch.object(runtime, "DB_PATH", self.db), mock.patch.object(connection, "_main_connections", {}),
                   mock.patch.dict(os.environ, {"HOME": str(self.home), "TP_MODE": "", "TP_LOG_DIR": str(t / "logs")}),
-                  mock.patch.object(core, "KEYCHAIN", False),
-                  mock.patch.object(core, "SECRETS_FILE", self.home / ".config" / "ticket-pilot" / "secrets.json"),
+                  mock.patch.object(secrets, "KEYCHAIN", False),
+                  mock.patch.object(secrets, "SECRETS_FILE", self.home / ".config" / "ticket-pilot" / "secrets.json"),
                   mock.patch.object(M, "DOCKER_DIR", self.dock), mock.patch.object(M, "OVERRIDE", self.dock / "compose.override.yaml"),
                   mock.patch.object(M, "ENV_FILE", self.dock / ".env"), mock.patch.object(M, "MAC", False),
                   mock.patch.object(M, "_sh", self.docker), mock.patch.object(M, "_wait"),
@@ -100,16 +105,16 @@ class ModeTest(unittest.TestCase):
         self.install = mock.patch.object(M, "_install").start()
         self.check = mock.patch.object(M, "check", return_value=[{"id": "docker", "title": "docker", "ok": True}]).start()
         self.addCleanup(_close_test_connection)  # runs first
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
-        con = core.db()
-        core.write_config(con, {"settings": {"worktree_root": str(t / "wts"), "clone_root": "~/repos", "dashboard_port": 4100},
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
+        con = storage_db.db()
+        config_io.write_config(con, {"settings": {"worktree_root": str(t / "wts"), "clone_root": "~/repos", "dashboard_port": 4100},
                                 "project_map": {"repos": {"a": {"path": str(t / "repoA"), "github": "o/a"},
                                                           "sub": {"path": str(t / "repoA" / "x"), "github": "o/b"}},
                                                 "projects": []}})
-        core.load_map(con)
+        storage_db.load_map(con)
         con.commit()
-        core.secret_set(core.GITHUB_KEYCHAIN, "github", TOKEN)
+        secrets.secret_set(github.GITHUB_KEYCHAIN, "github", TOKEN)
 
     def run_mode(self, *a, **kw) -> str:
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -221,7 +226,7 @@ class ModeTest(unittest.TestCase):
             "SELECT path FROM repos WHERE name='a'").fetchone()[0], str(self.t / "repoA"))
         self.assertFalse(os.stat(self.db).st_mode & 0o222)
         # the token: over stdin only, never in argv, output, the state file or the log
-        self.assertEqual(self.docker.secrets, {core.GITHUB_KEYCHAIN: {"github": TOKEN}})
+        self.assertEqual(self.docker.secrets, {github.GITHUB_KEYCHAIN: {"github": TOKEN}})
         self.assertFalse(any(TOKEN in " ".join(c) for c, _ in self.docker.calls))
         self.assertNotIn(TOKEN, out)
         self.assertNotIn(TOKEN, M.state_path().read_text())
@@ -281,7 +286,7 @@ class ModeTest(unittest.TestCase):
         con = sqlite3.connect(self.db)
         self.assertEqual(con.execute("SELECT COUNT(*) FROM events WHERE message='from docker'").fetchone()[0], 1)
         con.close()
-        self.assertEqual(core.secret_get("ticket-pilot-asana", "asana"), "1/asana-tok")
+        self.assertEqual(secrets.secret_get("ticket-pilot-asana", "asana"), "1/asana-tok")
         self.assertNotIn("asana-tok", out)
         self.assertEqual(M.current(), "linux")
         self.assertTrue(list((self.db.parent / "backups").glob("tp-*-host.db")))
@@ -413,12 +418,12 @@ class ModeTest(unittest.TestCase):
         self.assertNotIn("legacy", json.loads(M.state_path().read_text()))
 
     def set_repo(self, path):
-        con = core.db()
-        core.write_config(con, {"settings": {"worktree_root": str(self.t / "wts"), "dashboard_port": 4100},
+        con = storage_db.db()
+        config_io.write_config(con, {"settings": {"worktree_root": str(self.t / "wts"), "dashboard_port": 4100},
                                 "project_map": {"repos": {"a": {"path": str(path), "github": "o/a"}}, "projects": []}})
-        core.load_map(con)
+        storage_db.load_map(con)
         con.commit()
-        core.config_cache_clear()
+        config_io.config_cache_clear()
 
     def test_registered_folder_with_the_logins_refuses(self):
         """A registered folder holding the home or an agent folder, or inside one, would bring the host's logins in:
@@ -753,15 +758,15 @@ class BusyPyTest(unittest.TestCase):
     def _run_busy_py(self, data: Path, wait_s: float, poll_s: float) -> subprocess.CompletedProcess[str]:
         wrapper = (
             "import pathlib, sys\n"
-            "from ticket_pilot import core, tick\n"
+            "from ticket_pilot import runtime, tick\n"
             "data = pathlib.Path(sys.argv[1])\n"
-            "core.DATA = data\n"
-            "core.DB_PATH = data / 'tp.db'\n"
+            "runtime.DATA = data\n"
+            "runtime.DB_PATH = data / 'tp.db'\n"
             "tick.DATA = data\n"
             "sys.argv = ['busy', *sys.argv[2:]]\n"
             + M.BUSY_PY
         )
-        env = {**os.environ, "TP_MODE": "", "PYTHONPATH": os.pathsep.join([str(core.ROOT), os.environ.get("PYTHONPATH", "")]).strip(os.pathsep)}
+        env = {**os.environ, "TP_MODE": "", "PYTHONPATH": os.pathsep.join([str(runtime.ROOT), os.environ.get("PYTHONPATH", "")]).strip(os.pathsep)}
         return subprocess.run(
             [sys.executable, "-c", wrapper, str(data), str(wait_s), str(poll_s)],
             capture_output=True, text=True, env=env, timeout=15,

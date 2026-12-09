@@ -31,7 +31,7 @@ ASANA_WRITE_ALLOWLIST = {
     "ticket_pilot/asana_write.py",
     "ticket_pilot/release.py",
     "ticket_pilot/ticket_write.py",
-    "ticket_pilot/core.py",
+    "ticket_pilot/integrations/asana.py",
 }
 
 WORKTREE_REMOVE_ALLOWLIST = {
@@ -87,7 +87,6 @@ PYRIGHT_LEGACY_NON_STRICT = frozenset({
     "ticket_pilot/config_store.py",
     "ticket_pilot/config_trials.py",
     "ticket_pilot/config_validation.py",
-    "ticket_pilot/core.py",
     "ticket_pilot/deploy.py",
     "ticket_pilot/dev_package.py",
     "ticket_pilot/devserver.py",
@@ -315,30 +314,32 @@ def check_forbidden_tracked_paths(paths: list[str]) -> list[str]:
 
 
 def _collect_asana_imports(tree: ast.AST) -> tuple[set[str], set[str], set[str]]:
-    core_aliases: set[str] = set()
+    asana_mod_aliases: set[str] = set()
     asana_fn_aliases: set[str] = set()
     asana_tok_aliases: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "ticket_pilot.core":
-                    core_aliases.add(alias.asname or "ticket_pilot.core")
+                if alias.name == "ticket_pilot.integrations.asana":
+                    asana_mod_aliases.add(alias.asname or "ticket_pilot.integrations.asana")
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
-            is_core = (mod == "ticket_pilot.core") or (node.level >= 1 and mod == "core")
-            is_pkg = (mod == "ticket_pilot") or (node.level >= 1 and mod == "")
-            if is_pkg:
-                for alias in node.names:
-                    if alias.name == "core":
-                        core_aliases.add(alias.asname or "core")
-            elif is_core:
+            is_asana_mod = (mod == "ticket_pilot.integrations.asana") or (
+                node.level >= 1 and mod in ("integrations.asana", "asana")
+            )
+            is_pkg = (mod == "ticket_pilot.integrations") or (node.level >= 1 and mod in ("", "integrations"))
+            if is_asana_mod:
                 for alias in node.names:
                     local = alias.asname or alias.name
                     if alias.name == "asana":
                         asana_fn_aliases.add(local)
                     elif alias.name == "asana_token":
                         asana_tok_aliases.add(local)
-    return core_aliases, asana_fn_aliases, asana_tok_aliases
+            elif is_pkg:
+                for alias in node.names:
+                    if alias.name == "asana":
+                        asana_mod_aliases.add(alias.asname or "asana")
+    return asana_mod_aliases, asana_fn_aliases, asana_tok_aliases
 
 
 def check_asana_writes(rel_path: str, source: str) -> list[str]:
@@ -1576,7 +1577,7 @@ class RepoInvariantsTest(unittest.TestCase):
         bad = "import requests\nfrom yaml import safe_load\n"
         errs = check_stdlib_imports("ticket_pilot/example.py", bad, {"ticket_pilot"})
         self.assertEqual(len(errs), 2)
-        good = "import compression.zstd\nfrom . import core\nfrom ticket_pilot import cli\n"
+        good = "import compression.zstd\nfrom . import runtime\nfrom ticket_pilot import cli\n"
         self.assertEqual(check_stdlib_imports("ticket_pilot/example.py", good, {"ticket_pilot"}), [])
 
     def test_no_forbidden_tracked_paths(self):
@@ -1619,18 +1620,18 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertEqual(errors, [])
 
     def test_asana_negative_self_test(self):
-        bad_write = "from ticket_pilot import core\ncore.asana('POST', '/tasks/1/stories', body={'text': 'hi'})\n"
+        bad_write = "from ticket_pilot.integrations import asana\nasana.asana('POST', '/tasks/1/stories', body={'text': 'hi'})\n"
         self.assertEqual(len(check_asana_writes("ticket_pilot/other.py", bad_write)), 1)
-        bad_write_2 = "from .core import asana\nasana('PUT', '/tasks/1')\n"
+        bad_write_2 = "from .integrations.asana import asana\nasana('PUT', '/tasks/1')\n"
         self.assertEqual(len(check_asana_writes("ticket_pilot/other.py", bad_write_2)), 1)
         bad_write_3 = "import urllib.request\nurllib.request.Request(f'https://app.asana.com/api/1.0/tasks/{gid}', method='POST')\n"
         self.assertEqual(len(check_asana_writes("ticket_pilot/other.py", bad_write_3)), 1)
-        good_read = "from .core import asana\nasana('GET', '/users/me')\n"
+        good_read = "from .integrations.asana import asana\nasana('GET', '/users/me')\n"
         self.assertEqual(check_asana_writes("ticket_pilot/other.py", good_read), [])
 
         bad_leak = (
             "import logging\n"
-            "from .core import asana_token\n"
+            "from .integrations.asana import asana_token\n"
             "def f(cond):\n"
             "    print(asana_token())\n"
             "    tok = asana_token()\n"

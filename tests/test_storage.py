@@ -11,7 +11,12 @@ from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import core
+from ticket_pilot import config_runtime
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
+from ticket_pilot.storage import schema
 from ticket_pilot.storage import connection, migrations
 
 
@@ -21,45 +26,45 @@ class StorageTest(unittest.TestCase):
         self.path = root / "db" / "tp.db"
         self.config = root / "config"
         self.config.mkdir()
-        self.enterContext(mock.patch.object(core, "DB_PATH", self.path))
-        self.enterContext(mock.patch.object(core, "CONFIG", self.config))
+        self.enterContext(mock.patch.object(runtime, "DB_PATH", self.path))
+        self.enterContext(mock.patch.object(runtime, "CONFIG", self.config))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
 
     def open_db(self):
-        con = core.db()
-        self.addCleanup(core.close_db, con)
+        con = storage_db.db()
+        self.addCleanup(connection.close_db, con)
         return con
 
     def test_new_db_and_connection_ownership(self):
         main = self.open_db()
-        self.assertIs(core.db(), main)
+        self.assertIs(storage_db.db(), main)
         self.assertEqual(main.execute("PRAGMA journal_mode").fetchone()[0], "wal")
         self.assertEqual(main.execute("PRAGMA busy_timeout").fetchone()[0], 30000)
         self.assertEqual(main.execute("PRAGMA foreign_keys").fetchone()[0], 1)
         self.assertEqual(main.execute("PRAGMA user_version").fetchone()[0], 1)
         self.assertIsInstance(main.execute("SELECT 1").fetchone(), sqlite3.Row)
         self.assertFalse(main.in_transaction)
-        self.assertEqual(core.settings()["asana_tag"], "tp")
-        self.assertTrue(core.meta_get(main, "roots_pinned"))
-        self.assertTrue(core.meta_get(main, "tags_pinned"))
-        self.assertIsNone(core.meta_get(main, "config_imported"))
-        core.meta_set(main, "example", {"retained": True})
+        self.assertEqual(config_runtime.settings()["asana_tag"], "tp")
+        self.assertTrue(records.meta_get(main, "roots_pinned"))
+        self.assertTrue(records.meta_get(main, "tags_pinned"))
+        self.assertIsNone(records.meta_get(main, "config_imported"))
+        records.meta_set(main, "example", {"retained": True})
         main.commit()
 
         def request():
-            with closing(core.db()) as first, closing(core.db()) as second:
+            with closing(storage_db.db()) as first, closing(storage_db.db()) as second:
                 self.assertIsNot(first, main)
                 self.assertIsNot(first, second)
-                self.assertEqual(core.meta_get(second, "example"), {"retained": True})
+                self.assertEqual(records.meta_get(second, "example"), {"retained": True})
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             pool.submit(request).result()
-        core.close_db(main)
+        connection.close_db(main)
         reopened = self.open_db()
         self.assertIsNot(reopened, main)
-        self.assertEqual(core.meta_get(reopened, "example"), {"retained": True})
+        self.assertEqual(records.meta_get(reopened, "example"), {"retained": True})
 
     @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
     def test_fork_opens_fresh_connection(self):
@@ -68,16 +73,16 @@ class StorageTest(unittest.TestCase):
         if pid == 0:
             result = 1
             try:
-                child = core.db()
-                if child is not parent and core.meta_get(child, "tags_pinned"):
-                    core.close_db(child)
+                child = storage_db.db()
+                if child is not parent and records.meta_get(child, "tags_pinned"):
+                    connection.close_db(child)
                     result = 0
             finally:
                 os._exit(result)
         _, status = os.waitpid(pid, 0)
         self.assertEqual(os.waitstatus_to_exitcode(status), 0)
-        self.assertIs(core.db(), parent)
-        self.assertTrue(core.meta_get(parent, "tags_pinned"))
+        self.assertIs(storage_db.db(), parent)
+        self.assertTrue(records.meta_get(parent, "tags_pinned"))
 
     def seed_legacy(self):
         self.path.parent.mkdir()
@@ -87,7 +92,7 @@ class StorageTest(unittest.TestCase):
                 CREATE TABLE config_project_repos (asana_gid TEXT, repo TEXT, pos INTEGER, role TEXT,
                                                    is_default INTEGER, PRIMARY KEY (asana_gid, repo));
             """)
-            con.executescript(core.SCHEMA)
+            con.executescript(schema.SCHEMA)
             con.executescript("""
                 INSERT INTO config_projects VALUES ('11',0,'Web','{}');
                 INSERT INTO config_project_repos VALUES ('11','shop',0,'main',1);
@@ -109,7 +114,7 @@ class StorageTest(unittest.TestCase):
 
         def request():
             start.wait()
-            with closing(core.db()) as con:
+            with closing(storage_db.db()) as con:
                 self.assertFalse(con.in_transaction)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -119,12 +124,12 @@ class StorageTest(unittest.TestCase):
 
         (self.config / "settings.json").write_text('{"max_active_runs":9}')
         con = self.open_db()
-        settings = core.settings()
+        settings = config_runtime.settings()
         self.assertEqual(settings["max_active_runs"], 2)
         self.assertEqual(settings["worktree_root"], "~/ticket-pilot/worktrees")
         self.assertEqual(settings["asana_tag"], "custom")
         self.assertEqual(settings["milestone_tag"], "orca-milestone")
-        self.assertEqual(core.project_map()["projects"][0]["id"], "web")
+        self.assertEqual(config_runtime.project_map()["projects"][0]["id"], "web")
         self.assertEqual(tuple(con.execute("SELECT stage,done_at FROM tickets").fetchone()), ("done", "2026-10-01"))
         self.assertEqual(tuple(con.execute("SELECT ticket_gid,repo,state FROM runs").fetchone()), ("old", "shop", "finished"))
         self.assertEqual(tuple(con.execute("SELECT title,project_id,read_id FROM chat_conversations").fetchone()),
@@ -142,18 +147,18 @@ class StorageTest(unittest.TestCase):
         self.seed_legacy()
         with mock.patch.object(migrations, "_backfill", side_effect=RuntimeError("interrupted")):
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
-                core.db()
+                storage_db.db()
         with closing(sqlite3.connect(self.path)) as con:
             self.assertNotIn("done_at", {row[1] for row in con.execute("PRAGMA table_info(tickets)")})
             self.assertEqual(con.execute("SELECT name FROM config_projects WHERE id='web'").fetchone(), ("Web",))
             self.assertEqual(con.execute("SELECT count(*) FROM meta").fetchone(), (0,))
         con = self.open_db()
         self.assertEqual(con.execute("SELECT done_at FROM tickets WHERE gid='old'").fetchone()[0], "2026-10-01")
-        self.assertTrue(core.meta_get(con, "config_imported"))
+        self.assertTrue(records.meta_get(con, "config_imported"))
 
     def test_wal_allows_concurrent_reads_and_single_file_backups(self):
         main = self.open_db()
-        core.meta_set(main, "before", {"ok": True})
+        records.meta_set(main, "before", {"ok": True})
         main.commit()
 
         # Simulate a large uncommitted write transaction spilling past cache_size: readers still proceed in WAL.
@@ -161,7 +166,7 @@ class StorageTest(unittest.TestCase):
         main.execute("BEGIN IMMEDIATE")
         main.executemany(
             "INSERT INTO events(ts,kind,message) VALUES (?,?,?)",
-            [(core.now(), "test", "x" * 2000) for _ in range(200)],
+            [(records.now(), "test", "x" * 2000) for _ in range(200)],
         )
         with closing(sqlite3.connect(self.path, timeout=0.2)) as reader:
             reader.execute("PRAGMA query_only=ON")
@@ -364,7 +369,7 @@ class StorageTest(unittest.TestCase):
         with closing(sqlite3.connect(":memory:")) as fresh:
             fresh.row_factory = sqlite3.Row
             fresh.execute("PRAGMA foreign_keys=ON")
-            fresh.executescript(core.SCHEMA)
+            fresh.executescript(schema.SCHEMA)
             migrations.migrate_schema(fresh, lambda _con: None)
             for table in migrations._REBUILD_ORDER:
                 fresh_cols = [(r[1], r[2], r[3], r[4], r[5]) for r in fresh.execute(f"PRAGMA table_info({table})")]
@@ -392,7 +397,7 @@ class StorageTest(unittest.TestCase):
         self.assertIn("WITHOUT ROWID", ddl.upper())
 
         # Re-opening is idempotent
-        core.close_db(con)
+        connection.close_db(con)
         reopened = self.open_db()
         self.assertEqual(reopened.execute("PRAGMA user_version").fetchone()[0], 1)
 

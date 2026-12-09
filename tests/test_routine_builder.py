@@ -8,7 +8,10 @@ from pathlib import Path
 from unittest import mock
 
 import _fast_db
-from ticket_pilot import config, core, routine_builder, routines, runner, tick
+from ticket_pilot import config, routine_builder, routines, runner, tick
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import connection
 
 
@@ -20,16 +23,16 @@ class RoutineBuilderTestBase(unittest.TestCase):
         self.config_dir.mkdir()
         self.data_dir = self.tmp / "data"
         _fast_db.seed_empty_db(self.db_path)
-        self.enterContext(mock.patch.object(core, "DB_PATH", self.db_path))
-        self.enterContext(mock.patch.object(core, "CONFIG", self.config_dir))
-        self.enterContext(mock.patch.object(core, "DATA", self.data_dir))
+        self.enterContext(mock.patch.object(runtime, "DB_PATH", self.db_path))
+        self.enterContext(mock.patch.object(runtime, "CONFIG", self.config_dir))
+        self.enterContext(mock.patch.object(runtime, "DATA", self.data_dir))
         self.enterContext(mock.patch.object(routines, "DATA", self.data_dir))
         self.enterContext(mock.patch.object(routine_builder, "DATA", self.data_dir))
         self.enterContext(mock.patch.object(tick, "DATA", self.data_dir))
         self.enterContext(mock.patch.object(config, "backup_dir", return_value=self.tmp / "backups"))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
 
         self.repo_dir = self.tmp / "repos" / "demo"
         self.repo_dir.mkdir(parents=True)
@@ -48,8 +51,8 @@ class RoutineBuilderTestBase(unittest.TestCase):
         ], actor="cli")
 
     def db(self):
-        con = core.db()
-        self.addCleanup(core.close_db, con)
+        con = storage_db.db()
+        self.addCleanup(connection.close_db, con)
         return con
 
 

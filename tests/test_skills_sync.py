@@ -13,7 +13,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import cli, core, skills
+from ticket_pilot import cli, skills
+from ticket_pilot import config_runtime
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import schema
 from test_config import mem_db, use_db
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -43,7 +48,7 @@ class SkillsSyncTest(unittest.TestCase):
     def _stop_patches(self):
         for p in self.patches:
             p.stop()
-        core.config_cache_clear()
+        config_io.config_cache_clear()
         self.con.close()
 
     def test_bundled_pstack_assets_and_metadata(self):
@@ -230,9 +235,9 @@ class SkillsSyncTest(unittest.TestCase):
         db_file = self.tmp / "readonly.db"
         con = sqlite3.connect(db_file)
         con.row_factory = sqlite3.Row
-        con.executescript(core.SCHEMA)
-        core._migrate(con)
-        core.write_config(con, {"settings": {"skills": {"bundled": []}}, "project_map": {}})
+        con.executescript(schema.SCHEMA)
+        storage_db._migrate(con)
+        config_io.write_config(con, {"settings": {"skills": {"bundled": []}}, "project_map": {}})
         con.commit()
         con.close()
         db_file.chmod(0o444)
@@ -240,9 +245,9 @@ class SkillsSyncTest(unittest.TestCase):
 
         for p in self.patches:
             p.stop()
-        with mock.patch.object(core, "DB_PATH", db_file), \
-                mock.patch.object(core, "_config_con", side_effect=sqlite3.OperationalError("readonly database")):
-            core.config_cache_clear()
+        with mock.patch.object(runtime, "DB_PATH", db_file), \
+                mock.patch.object(config_runtime, "_config_con", side_effect=sqlite3.OperationalError("readonly database")):
+            config_io.config_cache_clear()
             report = skills.sync_bundled()
         self.assertEqual(report["packs"], [])
         self.assertEqual(report["skill_count"], 0)

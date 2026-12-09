@@ -3,7 +3,11 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from ticket_pilot import core, metrics, metrics_ci
+from ticket_pilot import metrics, metrics_ci
+from ticket_pilot.integrations import github
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
+from ticket_pilot.storage import schema
 from ticket_pilot.metrics_usage import timestamp
 
 NOW = timestamp("2026-11-20T00:00:00Z")
@@ -60,8 +64,8 @@ class MetricsCiTests(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.addCleanup(self.con.close)
         self.con.execute("INSERT INTO repos(name,github) VALUES('tp','o/tp')")
         for gid, branch in (("t1", "tp/a-1"), ("t2", "tp/a-2"), ("ms", "milestone/9")):
@@ -105,7 +109,7 @@ class MetricsCiTests(unittest.TestCase):
         self.collect(gh, NOW + metrics_ci.INTERVAL + 1)
         self.assertEqual([c for c in gh.calls if "/actions/runs?" not in c], [])
         self.assertEqual(len(self.stored()), 5)
-        self.assertEqual(core.meta_get(self.con, metrics_ci.STATUS)["ok"], True)
+        self.assertEqual(records.meta_get(self.con, metrics_ci.STATUS)["ok"], True)
 
     def test_call_budget_resumes_on_next_tick(self):
         runs = [run(i, "tp/a-1", "2026-11-17T00:00:00Z", 1) for i in range(1, 251)]
@@ -115,11 +119,11 @@ class MetricsCiTests(unittest.TestCase):
             self.assertEqual(len(self.stored()), 200)
             self.collect(gh, NOW + 60)
         self.assertEqual(len(self.stored()), 250)
-        self.assertNotIn("page", core.meta_get(self.con, metrics_ci.STATE + "tp"))
+        self.assertNotIn("page", records.meta_get(self.con, metrics_ci.STATE + "tp"))
 
     def test_failure_or_no_github_blanks_only_ci_values(self):
-        self.collect(FakeGitHub([], fail=core.GitHubNotConnected()))
-        self.assertEqual(core.meta_get(self.con, metrics_ci.STATUS)["error"], "not_connected")
+        self.collect(FakeGitHub([], fail=github.GitHubNotConnected()))
+        self.assertEqual(records.meta_get(self.con, metrics_ci.STATUS)["error"], "not_connected")
         data = metrics.report(self.con, at=NOW, rules=RULES)
         self.assertEqual(data["period"]["values"]["ci_per_ticket"], {"value": None, "n": 0})
         self.assertEqual(data["period"]["ci"]["status"], "not_connected")
@@ -173,7 +177,7 @@ class MetricsCiTests(unittest.TestCase):
             ("aaa", 2, "test", "tp/a-2", None, None, NOW - 7200, NOW - 4500),       # t2: 45 minutes
             ("aaa", 3, "release", "staging", "main", 7, NOW - 7200, NOW - 6600),    # release PR #7 of aaa
         ])
-        core.meta_set(self.con, metrics_ci.STATUS, {"at": NOW, "ok": True, "failed": {"aaa": "404"}})
+        records.meta_set(self.con, metrics_ci.STATUS, {"at": NOW, "ok": True, "failed": {"aaa": "404"}})
         self.con.commit()
         data = metrics.report(self.con, at=NOW, rules=RULES)
         for period in (data["period"], data["weeks"][-1]):
@@ -181,7 +185,7 @@ class MetricsCiTests(unittest.TestCase):
             self.assertEqual(values["ci_per_ticket"], {"value": 5.0, "n": 1})
             self.assertEqual(values["cd_per_release"], {"value": None, "n": 0})
             self.assertEqual([w["repo"] for w in period["ci"]["workflows"]], ["tp"])
-        core.meta_set(self.con, metrics_ci.STATUS, {"at": NOW, "ok": True, "failed": {}})
+        records.meta_set(self.con, metrics_ci.STATUS, {"at": NOW, "ok": True, "failed": {}})
         self.assertEqual(metrics.report(self.con, at=NOW, rules=RULES)["period"]["values"]["ci_per_ticket"],
                          {"value": 25.0, "n": 2})
 
@@ -192,7 +196,7 @@ class MetricsCiTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.collect(gh)
         self.assertEqual(len(self.stored()), 1)
-        status = core.meta_get(self.con, metrics_ci.STATUS)
+        status = records.meta_get(self.con, metrics_ci.STATUS)
         self.assertEqual((status["ok"], status["failed"]), (True, {"aaa": "404"}))
         period = metrics.report(self.con, at=NOW, rules=RULES)["period"]
         self.assertEqual((period["ci"]["status"], period["ci"]["failed"]), ("ok", ["aaa"]))
@@ -260,7 +264,7 @@ class MetricsCiTests(unittest.TestCase):
         self.collect(gh)
         self.assertEqual(len(gh.calls), 3)                      # 0 -> 12 -> 24 -> 36 s: no call after the limit
         self.assertEqual(gh.timeouts, [20, 18, 6])  # the last gets what is left
-        self.assertEqual(core.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
+        self.assertEqual(records.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
         self.assertEqual(len(self.stored()), 300)
         gh.clock = 1000                                         # next tick: a new time limit, the pass goes on
         self.collect(gh, NOW + 60)
@@ -271,8 +275,8 @@ class MetricsCiTests(unittest.TestCase):
         gh.clock = 0
         with patch.object(metrics_ci, "TIME_LIMIT", 5):
             self.collect(gh)
-        self.assertEqual(core.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
-        self.assertIn("page", core.meta_get(self.con, metrics_ci.STATE + "tp"))
+        self.assertEqual(records.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
+        self.assertIn("page", records.meta_get(self.con, metrics_ci.STATE + "tp"))
         with self.assertRaises(subprocess.TimeoutExpired):     # a full-length timeout is a failure
             self.collect(gh, NOW + metrics_ci.INTERVAL + 1)
 
@@ -287,13 +291,13 @@ class MetricsCiTests(unittest.TestCase):
         gh.delay, gh.strict = 12, True
         self.collect(gh)
         self.assertEqual(self.stored(), [])
-        self.assertEqual(core.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
+        self.assertEqual(records.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
         gh.calls.clear()
         gh.clock = 1000
         self.collect(gh, NOW + 60)
         self.assertEqual(gh.calls, ["repos/o/tp/actions/runs/1/attempts/1"])
         self.assertEqual(self.stored(), [(1, 1, "test", 7, "staging"), (1, 2, "test", 7, "staging")])
-        self.assertNotIn("page", core.meta_get(self.con, metrics_ci.STATE + "tp"))
+        self.assertNotIn("page", records.meta_get(self.con, metrics_ci.STATE + "tp"))
 
     def test_deleted_run_is_skipped_and_the_pass_goes_on(self):
         # The run list was read while run 1 existed; run 1 is deleted before its earlier attempt is fetched.
@@ -301,8 +305,8 @@ class MetricsCiTests(unittest.TestCase):
         gh = FakeGitHub([deleted, run(2, "tp/a-2", "2026-11-17T00:00:00Z", 4)])
         self.collect(gh)
         self.assertEqual(self.stored(), [(2, 1, "test", None, None)])
-        self.assertEqual(core.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
-        state = core.meta_get(self.con, metrics_ci.STATE + "tp")
+        self.assertEqual(records.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
+        state = records.meta_get(self.con, metrics_ci.STATE + "tp")
         self.assertNotIn("page", state)
         self.assertNotIn("failed_at", state)
         # Next pass: the run list no longer has run 1, and nothing calls its attempts again.
@@ -318,14 +322,14 @@ class MetricsCiTests(unittest.TestCase):
                         fail=("/commits/", RuntimeError("gh api -X GET... failed (1): gh: No commit found (HTTP 422)")))
         self.collect(gh)
         self.assertEqual(self.stored(), [(1, 1, "test", None, None), (2, 1, "test", None, None)])
-        self.assertEqual(core.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
+        self.assertEqual(records.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
 
     def test_other_api_errors_still_fail_the_repo(self):
         gh = FakeGitHub([run(1, "tp/a-1", "2026-11-17T01:00:00Z", 5, attempt=2, created="2026-11-17T00:00:00Z")],
                         fail=("/attempts/", RuntimeError("gh: Server Error (HTTP 502)")))
         with self.assertRaises(RuntimeError):
             self.collect(gh)
-        self.assertIn("failed_at", core.meta_get(self.con, metrics_ci.STATE + "tp"))
+        self.assertIn("failed_at", records.meta_get(self.con, metrics_ci.STATE + "tp"))
 
     def test_failed_repo_stays_marked_until_github_answers(self):
         self.con.execute("INSERT INTO repos(name,github) VALUES('aaa','o/aaa')")
@@ -338,10 +342,10 @@ class MetricsCiTests(unittest.TestCase):
         with patch.object(metrics_ci, "TIME_LIMIT", 11):        # the retry is cut before GitHub answers
             gh.clock = 1000
             self.collect(gh, later)
-        self.assertEqual(core.meta_get(self.con, metrics_ci.STATUS)["failed"], {"aaa": "404"})
+        self.assertEqual(records.meta_get(self.con, metrics_ci.STATUS)["failed"], {"aaa": "404"})
         gh.clock = 2000
         self.collect(gh, later + 60)
-        self.assertEqual(core.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
+        self.assertEqual(records.meta_get(self.con, metrics_ci.STATUS)["failed"], {})
 
     def test_time_limit_takes_turns_between_repos(self):
         self.con.execute("INSERT INTO repos(name,github) VALUES('aaa','o/aaa')")
@@ -386,17 +390,17 @@ class MetricsCiTests(unittest.TestCase):
         # Simulate a pre-migration metric_ci_runs table without created_at, then migrate.
         legacy = sqlite3.connect(":memory:")
         legacy.row_factory = sqlite3.Row
-        legacy.executescript(core.SCHEMA)
-        core._migrate(legacy)
+        legacy.executescript(schema.SCHEMA)
+        storage_db._migrate(legacy)
         legacy.execute("ALTER TABLE metric_ci_runs DROP COLUMN created_at")
         legacy.execute("INSERT INTO repos(name,github) VALUES('tp','o/tp')")
         legacy.execute("INSERT INTO runs(ticket_gid,repo,branch) VALUES('t1','tp','tp/a-1')")
         legacy.execute("INSERT INTO prs(url,ticket_gid,repo,number,prod_at) VALUES('t1','t1','tp',1,'2026-11-18T00:00:00Z')")
         legacy.execute("""INSERT INTO metric_ci_runs(repo,run_id,run_attempt,workflow,head_branch,run_started_at,updated_at,conclusion)
                           VALUES('tp',99,1,'test','tp/a-1',?,?,'success')""", (NOW - 3600, NOW - 3300))
-        core.meta_set(legacy, metrics_ci.STATUS, {"at": NOW, "ok": True, "failed": {}})
+        records.meta_set(legacy, metrics_ci.STATUS, {"at": NOW, "ok": True, "failed": {}})
         legacy.commit()
-        core._migrate(legacy)
+        storage_db._migrate(legacy)
         cols = {r[1] for r in legacy.execute("PRAGMA table_info(metric_ci_runs)")}
         self.assertIn("created_at", cols)
         rep = metrics.report(legacy, at=NOW, rules=RULES)["period"]
@@ -454,7 +458,7 @@ class MetricsCiTests(unittest.TestCase):
         self.assertEqual(after_vals["cd_queue_per_release"], {"value": 0.2, "n": 1})
 
         # Failed repo excludes its runs from queue metrics too
-        core.meta_set(self.con, metrics_ci.STATUS, {"at": NOW, "ok": True, "failed": {"tp": "500"}})
+        records.meta_set(self.con, metrics_ci.STATUS, {"at": NOW, "ok": True, "failed": {"tp": "500"}})
         self.con.commit()
         failed_period = metrics.report(self.con, at=NOW, rules=RULES)["period"]
         self.assertEqual(failed_period["values"]["ci_queue_per_ticket"], {"value": None, "n": 0})

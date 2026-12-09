@@ -6,7 +6,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from ticket_pilot import chat_usage, core, metrics, metrics_usage, update
+from ticket_pilot import chat_usage, metrics, metrics_usage, update
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
+from ticket_pilot.storage import schema
 
 MONDAY = "2026-11-16T00:00:00Z"
 
@@ -15,8 +18,8 @@ class MetricsTests(unittest.TestCase):
     def setUp(self):
         self.con = sqlite3.connect(":memory:")
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(core.SCHEMA)
-        core._migrate(self.con)
+        self.con.executescript(schema.SCHEMA)
+        storage_db._migrate(self.con)
         self.addCleanup(self.con.close)
 
     def pr(self, gid, prod, *, base="main", created=None, merged=None, url=None):
@@ -255,7 +258,7 @@ class MetricsTests(unittest.TestCase):
                                 VALUES(?,'work','t',?,?,'codex')""", (str(root / "old.log"), start, start + 300))
             self.con.execute("INSERT INTO metric_agent_runs(log,kind,ticket_gid) VALUES(?,'work','t')",
                              (str(root / "new.log"),))
-            core.meta_set(self.con, "metrics_history_discovered", True)
+            records.meta_set(self.con, "metrics_history_discovered", True)
             with patch.object(metrics_usage.codex, "_zstd", None), patch.dict(os.environ, {"PATH": str(root)}):
                 for _ in range(2):
                     metrics_usage.collect(self.con)
@@ -534,7 +537,7 @@ class MetricsTests(unittest.TestCase):
         for column in columns + ("split_unreadable",):
             self.con.execute(f"ALTER TABLE metric_agent_runs DROP COLUMN {column}")
         self.con.execute("INSERT INTO metric_agent_runs(log,kind,started_at,finished_at,tokens) VALUES('a','work',4,5,100)")
-        core._migrate(self.con)
+        storage_db._migrate(self.con)
         row = self.con.execute("SELECT * FROM metric_agent_runs").fetchone()
         self.assertEqual((row["finished_at"], row["tokens"], row["input_tokens"], row["split_unreadable"]), (5, 100, None, None))
         # Rollback: the code from before the split still writes both tables the way it did
@@ -575,7 +578,7 @@ class MetricsTests(unittest.TestCase):
                 self.con.execute("""INSERT INTO metric_agent_runs(log,kind,started_at,finished_at,tool,tokens,tool_calls,
                                     help_calls) VALUES(?,'work',?,?,?,?,2,1)""",
                                  (str(log), start, finished and start + finished, tool, tokens))
-            core.meta_set(self.con, "metrics_history_discovered", True)
+            records.meta_set(self.con, "metrics_history_discovered", True)
 
             def table():
                 return {Path(r[0]).stem: tuple(r)[1:] for r in self.con.execute(
@@ -585,13 +588,13 @@ class MetricsTests(unittest.TestCase):
             metrics_usage._backfill_codex(self.con)
             # finished Codex runs without tokens are listed for a re-read; no row changes (their times stay)
             self.assertEqual(table(), before)
-            self.assertEqual(set(core.meta_get(self.con, metrics_usage.TOKEN_RETRY)),
+            self.assertEqual(set(records.meta_get(self.con, metrics_usage.TOKEN_RETRY)),
                              {str(root / "found.log"), str(root / "no-rollout.log")})
             metrics_usage.collect(self.con)
             # a re-read that finds no session keeps what was measured before
             self.assertEqual(table(), {**before, "found": (start, start + 60, 34, 0, 0)})
-            self.assertEqual(core.meta_get(self.con, metrics_usage.TOKEN_RETRY), [])
-            self.assertTrue(core.meta_get(self.con, metrics_usage.BACKFILL))
+            self.assertEqual(records.meta_get(self.con, metrics_usage.TOKEN_RETRY), [])
+            self.assertTrue(records.meta_get(self.con, metrics_usage.BACKFILL))
             self.con.execute("UPDATE metric_agent_runs SET tokens=NULL WHERE log LIKE '%found.log'")
             with patch.object(metrics_usage, "measure", side_effect=AssertionError):
                 metrics_usage.collect(self.con)  # once per DB
@@ -688,8 +691,8 @@ class MetricsTests(unittest.TestCase):
             self.con.executemany("INSERT INTO metric_review_starts VALUES(?,?,?)", [
                 (review_log, start + 2, "one"), (review_log, start + 20, "two"),
             ])
-            core.meta_set(self.con, "metrics_history_discovered", True)
-            core.meta_set(self.con, metrics_usage.BACKFILL, 1)
+            records.meta_set(self.con, "metrics_history_discovered", True)
+            records.meta_set(self.con, metrics_usage.BACKFILL, 1)
 
             def table():
                 return {Path(r[0]).stem: tuple(r)[1:] for r in self.con.execute("""
@@ -701,13 +704,13 @@ class MetricsTests(unittest.TestCase):
             # Without an agy reader, backfill waits without marking itself done.
             with patch.object(metrics_usage, "reader", lambda tool: None):
                 metrics_usage._backfill_agy(self.con)
-                self.assertIsNone(core.meta_get(self.con, metrics_usage.AGY_BACKFILL))
-                self.assertIsNone(core.meta_get(self.con, metrics_usage.TOKEN_RETRY))
+                self.assertIsNone(records.meta_get(self.con, metrics_usage.AGY_BACKFILL))
+                self.assertIsNone(records.meta_get(self.con, metrics_usage.TOKEN_RETRY))
 
             with patch.object(metrics_usage, "reader", lambda tool: FakeAgyReader() if tool == "agy" else None):
                 metrics_usage._backfill_agy(self.con)
                 self.assertEqual(table(), before)
-                self.assertEqual(set(core.meta_get(self.con, metrics_usage.TOKEN_RETRY)),
+                self.assertEqual(set(records.meta_get(self.con, metrics_usage.TOKEN_RETRY)),
                                  {str(root / "found.log"), review_log, str(root / "no-transcript.log")})
                 metrics_usage.collect(self.con)
                 self.assertEqual(table(), {
@@ -721,8 +724,8 @@ class MetricsTests(unittest.TestCase):
                     LEFT JOIN metric_review_token_split s USING (log,ticket_gid)
                     ORDER BY r.ticket_gid""")]
                 self.assertEqual(shares, [("one", 90, 30, 50, 0, 10), ("two", 115, 40, 60, 0, 15)])
-                self.assertEqual(core.meta_get(self.con, metrics_usage.TOKEN_RETRY), [])
-                self.assertTrue(core.meta_get(self.con, metrics_usage.AGY_BACKFILL))
+                self.assertEqual(records.meta_get(self.con, metrics_usage.TOKEN_RETRY), [])
+                self.assertTrue(records.meta_get(self.con, metrics_usage.AGY_BACKFILL))
                 self.con.execute("UPDATE metric_agent_runs SET tokens=NULL WHERE log LIKE '%found.log'")
                 with patch.object(metrics_usage, "measure", side_effect=AssertionError):
                     metrics_usage.collect(self.con)  # once per DB
@@ -749,8 +752,8 @@ class MetricsTests(unittest.TestCase):
                     "started": start + offset}))
                 self.con.execute("""INSERT INTO metric_agent_runs(log,kind,started_at,finished_at,tool,tokens,tool_calls)
                                     VALUES(?,'work',?,?,'codex',1350,0)""", (str(log), start + offset, start + offset + 60))
-            core.meta_set(self.con, "metrics_history_discovered", True)
-            core.meta_set(self.con, metrics_usage.BACKFILL, 1)
+            records.meta_set(self.con, "metrics_history_discovered", True)
+            records.meta_set(self.con, metrics_usage.BACKFILL, 1)
 
             def table():
                 return {Path(r[0]).stem: tuple(r)[1:] for r in self.con.execute(
@@ -796,8 +799,8 @@ class MetricsTests(unittest.TestCase):
             for i in range(4):  # newer compressed backfills ahead of the plain one
                 add(f"zst-{i}", 0x10 + i, 100 + i, True, True)
             add("older-plain", 0x1, 0, False, True)
-            core.meta_set(self.con, "metrics_history_discovered", True)
-            core.meta_set(self.con, metrics_usage.BACKFILL, 1)
+            records.meta_set(self.con, "metrics_history_discovered", True)
+            records.meta_set(self.con, metrics_usage.BACKFILL, 1)
             clock = [0.0]
             locate = metrics_usage.codex.CodexReader.locate
 

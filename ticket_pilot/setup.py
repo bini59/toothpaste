@@ -19,7 +19,10 @@ from pathlib import Path
 from . import config as G
 from . import skills as SK
 from . import update as U
-from .core import ROOT, db, read_config, settings
+from .config_runtime import settings
+from .runtime import ROOT
+from .storage.config_io import read_config
+from .storage.db import db
 from .runner import agent_path
 
 PY_ORG = "/Library/Frameworks/Python.framework/Versions/Current/bin/python3"  # launchd/install.sh prefers it

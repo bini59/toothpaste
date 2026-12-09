@@ -6,11 +6,10 @@ import os
 from collections.abc import Sequence
 from pathlib import Path
 
-from .core import (  # noqa: F401
-    ROOT, db, dispatch_lock, effective_config, event,
-    meta_get, meta_set, now, project_map, read_config, repo_rules, repos_for_project, run, settings,
-    feature_base,
-)
+from .config_runtime import feature_base, repo_rules
+from .storage.config_io import effective_config, read_config
+from .storage.db import db, dispatch_lock, repos_for_project
+from .storage.records import event, meta_get, meta_set, now
 from . import runner as R
 from . import metrics_usage as MU
 from . import milestone as M

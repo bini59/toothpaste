@@ -7,7 +7,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import core, notifications as N, routines, runner
+from ticket_pilot import notifications as N, routines, runner
+from ticket_pilot import runtime
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import connection
 
 
@@ -16,14 +19,14 @@ class RoutineNotificationTest(unittest.TestCase):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.db_path = self.tmp / "data" / "tp.db"
         self.data_dir = self.tmp / "data"
-        self.enterContext(mock.patch.object(core, "DB_PATH", self.db_path))
-        self.enterContext(mock.patch.object(core, "DATA", self.data_dir))
+        self.enterContext(mock.patch.object(runtime, "DB_PATH", self.db_path))
+        self.enterContext(mock.patch.object(runtime, "DATA", self.data_dir))
         self.enterContext(mock.patch.object(routines, "DATA", self.data_dir))
         self.enterContext(mock.patch.object(connection, "_main_connections", {}))
-        core.config_cache_clear()
-        self.addCleanup(core.config_cache_clear)
-        self.con = core.db()
-        self.addCleanup(core.close_db, self.con)
+        config_io.config_cache_clear()
+        self.addCleanup(config_io.config_cache_clear)
+        self.con = storage_db.db()
+        self.addCleanup(connection.close_db, self.con)
 
     def _insert_routine_and_run(self, *, routine_id="r_demo", name="일일 점검", notify_mode="always",
                                 status="completed", summary="첫 줄 요약", output="첫 줄 요약\n상세 내용", error=None):

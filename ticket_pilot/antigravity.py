@@ -38,7 +38,7 @@ def clear_account_cache() -> None:
 
 def credentials() -> tuple[str | None, bool]:
     """(key in use, whether tp must set the provider for this invocation)."""
-    from .core import secret_get
+    from ticket_pilot.secrets import secret_get
 
     saved = secret_get(SERVICE, API_KEY)
     if saved:
@@ -78,7 +78,7 @@ def _api_models(key: str) -> frozenset[str]:
 
 
 def save_key(value) -> None:
-    from .core import secret_set
+    from .secrets import secret_set
 
     key = value.strip() if isinstance(value, str) else ""
     if not re.fullmatch(r"[A-Za-z0-9._-]{20,512}", key):
@@ -272,7 +272,7 @@ if __name__ == "__main__":
     # With Python -I, import the host checkout's secret store and retain the PATH selected by the runner.
     agent_path = os.environ["PATH"]
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from ticket_pilot.core import secret_get
+    from ticket_pilot.secrets import secret_get
 
     os.environ["PATH"] = agent_path
     sys.exit(run_turn(sys.argv[1], sys.argv[2:], saved_key=secret_get(SERVICE, API_KEY),

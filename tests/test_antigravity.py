@@ -11,7 +11,12 @@ from unittest import mock
 
 import test_lan
 
-from ticket_pilot import accounts, antigravity as AGY, chat, core, runner
+from ticket_pilot import accounts, antigravity as AGY, chat, runner
+from ticket_pilot import secrets as tp_secrets
+from ticket_pilot.storage import config_io
+from ticket_pilot.storage import db as storage_db
+from ticket_pilot.storage import records
+from ticket_pilot.storage import schema
 
 SID = "055a398f-db14-4c5f-abbb-1bf03f8120a7"
 NEON = "gemini-4-neon-high"
@@ -109,8 +114,8 @@ class TestAntigravity(unittest.TestCase):
         for patch in (
             mock.patch.dict(os.environ, {"HOME": tmp.name, "PATH": f"{tmp.name}:/usr/bin:/bin", "CODEX_HOME": tmp.name,
                                          "TP_SECRETS_FILE": str(secrets)}, clear=True),
-            mock.patch.object(core, "KEYCHAIN", False),
-            mock.patch.object(core, "SECRETS_FILE", secrets),
+            mock.patch.object(tp_secrets, "KEYCHAIN", False),
+            mock.patch.object(tp_secrets, "SECRETS_FILE", secrets),
             mock.patch.object(runner, "LOGS", self.work / "logs"),
             mock.patch.object(runner, "asana_rules", lambda: ""),
             mock.patch.object(runner, "gh_env", lambda env, required: env),
@@ -126,9 +131,9 @@ class TestAntigravity(unittest.TestCase):
         test_lan.LanTest.setUp(self)
         self.work.joinpath("auth.json").write_text('{"tokens":{"access_token":"fixture"}}')
         # Both Claude and Codex have saved usage. Only the installed and authenticated tool is returned.
-        con = core.db()
+        con = storage_db.db()
         for tool in ("claude", "codex"):
-            core.meta_set(con, f"{tool}_usage", {"checked_at": core.now(), "cached": True})
+            records.meta_set(con, f"{tool}_usage", {"checked_at": records.now(), "cached": True})
         con.commit()
         status, body, _ = self.call("GET", "/api/agents/usage", ip="127.0.0.1")
         self.assertEqual((status, list(body)), (200, ["codex"]))
@@ -168,7 +173,7 @@ class TestAntigravity(unittest.TestCase):
         _, body, _ = self.call("GET", "/api/agents/usage", ip="127.0.0.1")
         self.assertEqual(body, {"agy": {"error": "unsupported_auth"}})
         self.assertEqual(self.call("POST", "/api/agents/agy/logout", {}, ip="127.0.0.1")[0], 200)
-        self.assertIsNone(core.secret_get(AGY.SERVICE, AGY.API_KEY))
+        self.assertIsNone(tp_secrets.secret_get(AGY.SERVICE, AGY.API_KEY))
 
     def test_account_cache_shared_between_accounts_and_agent_models(self):
         from ticket_pilot import config as G
@@ -215,9 +220,9 @@ class TestAntigravity(unittest.TestCase):
         self.fail("agy did not exit")
 
     def test_saved_key_is_only_in_agy_environment(self):
-        core.secret_set(AGY.SERVICE, AGY.API_KEY, KEY)
+        tp_secrets.secret_set(AGY.SERVICE, AGY.API_KEY, KEY)
         setup = 'if [ "${GEMINI_API_KEY+x}" = x ]; then echo present; else echo absent; fi > setup-key; exit 17'
-        with mock.patch.object(runner, "settings", return_value=core.DEFAULT_SETTINGS):
+        with mock.patch.object(runner, "settings", return_value=config_io.DEFAULT_SETTINGS):
             handle = runner.launch(str(self.work), "check saved key", "fixture", setup=setup,
                                    agent={"tool": "agy", "model": NEON})
             self.assertEqual(self.wait_for(handle), 0)
@@ -232,10 +237,10 @@ class TestAntigravity(unittest.TestCase):
         con = sqlite3.connect(":memory:")
         self.addCleanup(con.close)
         con.row_factory = sqlite3.Row
-        con.executescript(core.SCHEMA)
-        core._migrate(con)
+        con.executescript(schema.SCHEMA)
+        storage_db._migrate(con)
         agent = {"tool": "agy", "model": NEON}
-        config = {**core.DEFAULT_SETTINGS, "agents": dict.fromkeys(("work", "review"), agent)}
+        config = {**config_io.DEFAULT_SETTINGS, "agents": dict.fromkeys(("work", "review"), agent)}
         pm = {"repos": {"r": {"path": str(self.work), "agent": agent}}, "projects": [
             {"id": "p", "name": "Project", "source": "none", "repos": [{"repo": "r", "default": True}]}]}
         with mock.patch.object(runner, "settings", return_value=config), mock.patch.object(chat, "db", return_value=con), \
