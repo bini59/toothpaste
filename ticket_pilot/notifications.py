@@ -22,6 +22,7 @@ from urllib.parse import quote
 from . import chat as CH
 from . import milestone as M
 from .core import db, event, now, settings
+from .domain import run_block_reason
 from .storage.records import (
     NOTIFICATION_PRIORITY_RANK,
     NOTIFICATION_PRIORITY_SET,
@@ -211,7 +212,7 @@ def run_block_id(run_id, previous_id):
 
 def preserve_block(con, r) -> int | None:
     """Preserve an older workspace question that was saved before it had an alert."""
-    if not r or not (r["ws_comment"] or "").upper().startswith("BLOCKED"):
+    if not r or run_block_reason(r) is None:
         return None
     latest = latest_block(con, r["ticket_gid"])
     if matches_block(latest, r["ws_comment"]):

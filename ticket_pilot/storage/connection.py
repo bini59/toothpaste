@@ -47,6 +47,7 @@ def open_db(path: Path, migrate_schema: Callable[[sqlite3.Connection], None],
         if not _SCHEMA_OBJECTS <= existing:
             con.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
         migrate_schema(con)
+        con.execute("PRAGMA foreign_keys=ON")
         migrate_settings(con)
     except BaseException:
         con.close()

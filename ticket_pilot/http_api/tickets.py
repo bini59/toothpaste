@@ -95,7 +95,7 @@ def _state(con) -> dict:
                  "version": version(con)},
         "staging_diffs": rows("SELECT * FROM staging_diffs ORDER BY repo"),
         "tickets": tickets,
-        "runs": rows("SELECT id,ticket_gid,repo,worktree_name,worktree_path,branch,terminal,ws_status,ws_comment,state,origin,created_at,updated_at FROM runs"),
+        "runs": rows("SELECT id,ticket_gid,repo,worktree_name,worktree_path,branch,terminal,ws_status,ws_comment,block_reason,state,origin,created_at,updated_at FROM runs"),
         "prs": prs,
         "staged_pr_urls": staged_pr_urls,
         "repos": [{**r, **factory_repo(r["name"])} for r in rows("SELECT * FROM repos")],

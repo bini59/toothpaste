@@ -15,6 +15,7 @@ from .core import (
     ROOT, GitHubNotConnected, asana_comments, db, dispatch_lock, event, gh_json,
     github_token, meta_get, meta_set, repo_rules, repos_for_project, settings,
 )
+from .domain import RunOrigin, TicketSource, WorkspaceStatus, ticket_source
 from .pr_tracking import latest_run, repo_paths
 from .ticket_sync import issue_ref
 
@@ -29,7 +30,7 @@ def chosen_repo(con, t, repos=None):
             return {"repo": r["name"], "role": base.get("role"), "path": r["path"],
                     "github": r["github"], "description": r["description"]}
         # Older Notion rows can still name a deleted repo until their next sync.
-        if not t["gid"].startswith("notion:"):
+        if ticket_source(t["gid"]) != TicketSource.NOTION:
             return None
     return repos[0] if len(repos) == 1 else None
 
@@ -39,7 +40,7 @@ def build_brief(con, t, repo: dict) -> str:
 
     tpl = (ROOT / "prompts" / "work_brief.md").read_text()
     ref = issue_ref(t["gid"])
-    is_notion = t["gid"].startswith("notion:")
+    is_notion = ticket_source(t["gid"]) == TicketSource.NOTION
     if is_notion:
         if err := M.staging_config_error(t, repo["repo"]):
             raise notion.NotionError(err)  # deploy settings may have changed since the ticket was queued
@@ -303,11 +304,11 @@ def _dispatch(con, dry_run, log, only):
             log(f"ERROR {t['key']}: {e}")
             continue
         if adopt:
-            _insert_run(con, t, repo, clash, None, "adopt")
+            _insert_run(con, t, repo, clash, None, RunOrigin.ADOPT)
             event(con, "adopt", f"{t['key']}: existing worktree {name} linked", t["gid"])
         else:
-            _insert_run(con, t, repo, wt | {"workspaceStatus": "in-progress", "comment": f"{t['key']} {t['name']}"[:120]},
-                        handle, "dispatch")
+            _insert_run(con, t, repo, wt | {"workspaceStatus": WorkspaceStatus.IN_PROGRESS, "comment": f"{t['key']} {t['name']}"[:120]},
+                        handle, RunOrigin.DISPATCH)
             con.execute("DELETE FROM meta WHERE k=?", (f"dispatch_pending:{wt['path']}",))
             event(con, "dispatch", f"{t['key']} -> {repo['repo']}/{worktree_name} ({description}, "
                                    f"{wt['branch']}{'; ' + prep if prep else ''})", t["gid"])

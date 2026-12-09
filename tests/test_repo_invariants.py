@@ -49,9 +49,7 @@ _LEGACY_ORCA_RE = re.compile(
     re.IGNORECASE,
 )
 
-DEAD_SYMBOL_ALLOWLIST = frozenset({
-    ("ticket_pilot/pipeline.py", "STAGE_ORDER"),
-})
+DEAD_SYMBOL_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 
 FRAMEWORK_METHOD_NAMES = frozenset({
     "do_GET",
@@ -1020,14 +1018,37 @@ def check_ci_workflows(test_yml: str, staging_yml: str) -> list[str]:
     return errors
 
 
-def extract_stage_order(pipeline_src: str) -> list[str]:
+def _extract_strenum_values(domain_src: str, enum_name: str) -> list[str]:
+    tree = ast.parse(domain_src, "ticket_pilot/domain.py")
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == enum_name:
+            values: list[str] = []
+            for stmt in node.body:
+                if isinstance(stmt, ast.Assign) and (val := _const_str(stmt.value)) is not None:
+                    values.append(val)
+            return values
+    return []
+
+
+def extract_stage_order(pipeline_src: str, domain_src: str | None = None) -> list[str]:
     tree = ast.parse(pipeline_src, "ticket_pilot/pipeline.py")
     for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "STAGE_ORDER":
-                    if isinstance(node.value, (ast.List, ast.Tuple)):
-                        return [s for elt in node.value.elts if (s := _const_str(elt)) is not None]
+        val_node: ast.AST | None = None
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "STAGE_ORDER" for t in node.targets):
+            val_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "STAGE_ORDER":
+            val_node = node.value
+        if val_node is not None:
+            if isinstance(val_node, (ast.List, ast.Tuple)):
+                return [s for elt in val_node.elts if (s := _const_str(elt)) is not None]
+            if (
+                isinstance(val_node, ast.Call)
+                and len(val_node.args) == 1
+                and isinstance(val_node.args[0], ast.Name)
+                and val_node.args[0].id == "Stage"
+            ):
+                src = domain_src if domain_src is not None else (TICKET_PILOT_DIR / "domain.py").read_text(encoding="utf-8")
+                return _extract_strenum_values(src, "Stage")
     return []
 
 

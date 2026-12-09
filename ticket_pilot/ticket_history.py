@@ -10,6 +10,7 @@ from pathlib import Path
 from . import milestone, notifications, pipeline, release, runner
 from .briefs import find_brief
 from .core import ROOT, UNSORTED
+from .domain import run_block_reason
 from .metrics_usage import timestamp
 
 # The general events log also has process errors, command lines and other operational detail.
@@ -186,7 +187,7 @@ def detail(con, project, gid):
     t = con.execute("SELECT * FROM tickets WHERE gid=?", (gid,)).fetchone()
     if not t:
         return None
-    runs = con.execute("""SELECT id,repo,worktree_name,worktree_path,terminal,ws_comment,ws_status,state,origin,created_at,updated_at
+    runs = con.execute("""SELECT id,repo,worktree_name,worktree_path,terminal,ws_comment,ws_status,block_reason,state,origin,created_at,updated_at
                           FROM runs WHERE ticket_gid=? ORDER BY id""", (gid,)).fetchall()
     prs = con.execute("""SELECT url,repo,run_id,number,title,state,is_draft,base,head_sha,created_at,merged_at,updated_at
                          FROM prs WHERE ticket_gid=?""", (gid,)).fetchall()
@@ -295,7 +296,7 @@ def detail(con, project, gid):
         if not (memo := r["ws_comment"]):
             continue
         memo_id = None
-        if memo.upper().startswith("BLOCKED"):
+        if run_block_reason(r) is not None:
             question = notifications.blocked_text(memo)
             if latest_block is not None and notifications.matches_block(latest_block, memo):
                 memo_id = anchors[latest_block["id"]]

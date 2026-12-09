@@ -31,6 +31,7 @@ from pathlib import Path
 from . import milestone as M
 from . import wake
 from .core import db, event, gh_json, now, repo_rules, run
+from .domain import ReleaseStatus, ReviewVerdict
 from .briefs import slug
 from .pipeline import restage
 from .pr_tracking import latest_run, run_pr
@@ -45,7 +46,7 @@ MODES = {
     "all": "staging 전체 → prod",
     "preview": "티켓 → 프리뷰",
 }
-LIVE = ("requested", "running", "deploying")
+LIVE = (ReleaseStatus.REQUESTED, ReleaseStatus.RUNNING, ReleaseStatus.DEPLOYING)
 LOCK_MIN = 15
 POLL_S = 0  # non-blocking: yield immediately when checks/mergeability are pending and reschedule via wake
 _FAILED_CHECK = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
@@ -60,7 +61,7 @@ def _ticket(con, ref):
 def _approved(con, pr) -> bool:
     rv = con.execute("SELECT verdict FROM reviews WHERE pr_url=? AND head_sha=? ORDER BY id DESC LIMIT 1",
                      (pr["url"], pr["head_sha"])).fetchone()
-    return bool(rv) and rv["verdict"] == "approve"
+    return bool(rv) and rv["verdict"] == ReviewVerdict.APPROVE
 
 
 def milestone_deploy_errors(t, repo: str, base: str | None) -> dict[str, str]:

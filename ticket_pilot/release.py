@@ -26,8 +26,9 @@ from . import milestone as M
 from . import notifications as N
 from . import wake
 from .core import asana, current_actor, db, event, gh_json, meta_get, now, repo_rules, run, settings, train_repos
+from .domain import BlockReason, PRState, ReleaseStatus, ReviewVerdict, RunState, TicketSource, is_milestone_gid, run_block_reason, ticket_source
 from .pipeline import active_release_pr_urls, restage
-from .pr_tracking import VIOLATION, latest_run, run_pr
+from .pr_tracking import latest_run, run_pr
 from .release_checks import AwaitingTests, PUBLIC_REPOSITORY, StagingAdvanced, merge_deployment_pr
 from .review import review_overridden
 
@@ -71,11 +72,11 @@ def staging_branch(repo: str | None) -> str | None:
 
 def approval_target(con, t):
     """Return (pr, error). Shared by the dashboard (validation) and the host merge."""
-    if t["gid"].startswith("notion:") and t["milestone_error"]:
+    if ticket_source(t["gid"]) == TicketSource.NOTION and t["milestone_error"]:
         return None, t["milestone_error"]
     r = latest_run(con, t["gid"])
     pr = r and run_pr(con, r["id"])
-    if not pr or pr["state"] != "OPEN":
+    if not pr or pr["state"] != PRState.OPEN:
         return None, "열린 PR이 없어요"
     if err := M.staging_config_error(t, pr["repo"]):
         return None, err
@@ -87,7 +88,7 @@ def approval_target(con, t):
     want = ms if ms and ms.startswith(M.PREFIX) else stg
     if pr["base"] != want:
         return None, f"PR base가 {pr['base'] or '?'}예요 ({want}만 가능)"
-    if M.is_ms(t["gid"]):
+    if is_milestone_gid(t["gid"]):
         busy = M.unfinished(con, t["parent_gid"])
         if busy:
             return None, (f"하위작업 {len(busy)}개가 아직 진행 중이에요 ({', '.join(s['key'] for s in busy[:3])}). "
@@ -97,7 +98,7 @@ def approval_target(con, t):
     # the AI review of the head; a tp check failure (source='check') is the check gate's business below
     rv = con.execute("SELECT verdict FROM reviews WHERE pr_url=? AND head_sha=? AND source IS NULL ORDER BY id DESC LIMIT 1",
                      (pr["url"], pr["head_sha"])).fetchone()
-    if not rv or rv["verdict"] != "approve" and not review_overridden(t, pr):
+    if not rv or rv["verdict"] != ReviewVerdict.APPROVE and not review_overridden(t, pr):
         return None, NO_AI_OK
     if pr["mergeable"] == "CONFLICTING":
         return None, CONFLICT_MSG.format(branch=want)
@@ -168,13 +169,13 @@ def override_checks(ticket_gid: str, reason: str):
 def _validate_override_review(con, t):
     r = latest_run(con, t["gid"])
     pr = r and run_pr(con, r["id"])
-    if not pr or pr["state"] != "OPEN":
+    if not pr or pr["state"] != PRState.OPEN:
         raise SystemExit("열린 PR이 없어요")
-    if (r["ws_comment"] or "").startswith(VIOLATION):
+    if run_block_reason(r) == BlockReason.VIOLATION:
         raise SystemExit("규칙 위반으로 멈춘 티켓은 답장하거나 그만두기로 정해 주세요")
     rv = con.execute("SELECT verdict FROM reviews WHERE pr_url=? AND head_sha=? AND source IS NULL ORDER BY id DESC LIMIT 1",
                      (pr["url"], pr["head_sha"])).fetchone()
-    if not rv or rv["verdict"] not in ("blocked", "changes"):
+    if not rv or rv["verdict"] not in (ReviewVerdict.BLOCKED, ReviewVerdict.CHANGES):
         raise SystemExit("최신 커밋의 AI 판정이 '막힘'이나 '수정 필요'일 때만 사유를 적고 승인할 수 있어요")
     return pr, rv["verdict"]
 
@@ -324,7 +325,7 @@ def process_approvals(log=print) -> int:
                 # staging moved: the other open PRs' mergeability is stale until the next scan re-reads it
                 con.execute("UPDATE prs SET mergeable=NULL WHERE repo=? AND state='OPEN' AND base=?",
                             (pr["repo"], stg))
-                con.execute("UPDATE runs SET state='finished', updated_at=? WHERE id=?", (now(), r["id"]))
+                con.execute("UPDATE runs SET state=?, updated_at=? WHERE id=?", (RunState.FINISHED, now(), r["id"]))
                 con.execute("UPDATE tickets SET approve_requested_at=NULL, approve_error=NULL WHERE gid=?", (t["gid"],))
                 rr = repo_rules(pr["repo"])
                 nxt = ("ships with its milestone PR" if stg.startswith(M.PREFIX)
@@ -685,7 +686,7 @@ def complete_asana(con, ticket_gid: str, *, pr_url: str | None = None) -> str | 
     GitHub issue tickets (gid gh:<repo>#<n>) get the issue closed instead. An older PR can ship while the ticket
     still has work in its latest run."""
     from .pipeline import issue_ref
-    if M.is_ms(ticket_gid):
+    if is_milestone_gid(ticket_gid):
         return M.complete(con, ticket_gid, pr_url=pr_url)
     if pr_url is not None:
         latest = latest_run(con, ticket_gid)
@@ -697,7 +698,7 @@ def complete_asana(con, ticket_gid: str, *, pr_url: str | None = None) -> str | 
         ref = issue_ref(ticket_gid)
         if ref:
             _gh(["issue", "close", ref[1], "--repo", ref[0], "--comment", "Live in production (ticket-pilot)."])
-        elif not ticket_gid.startswith("notion:"):  # Notion writes its configured done status after the local commit.
+        elif ticket_source(ticket_gid) != TicketSource.NOTION:  # Notion writes its configured done status after the local commit.
             asana("PUT", f"/tasks/{ticket_gid}", body={"completed": True})
         con.execute("UPDATE tickets SET completed=1 WHERE gid=?", (ticket_gid,))
         con.commit()
@@ -721,6 +722,6 @@ def finalize(con, rel):
             if err:
                 asana_errors.append(f"{p.get('key')}: {err}")
     note = (rel["reason"] + " / ") if rel["reason"] else ""
-    _finish(con, rel, "done", (note + "Asana 완료 처리 실패: " + "; ".join(asana_errors)) if asana_errors else (rel["reason"] or None))
+    _finish(con, rel, ReleaseStatus.DONE, (note + "Asana 완료 처리 실패: " + "; ".join(asana_errors)) if asana_errors else (rel["reason"] or None))
     restage(con)
     con.commit()
