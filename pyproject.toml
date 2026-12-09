@@ -38,6 +38,7 @@ typeCheckingMode = "basic"
 strict = [
   "scripts/run_unit_tests.py",
   "ticket_pilot/__init__.py",
+  "ticket_pilot/domain.py",
   "ticket_pilot/guide.py",
   "ticket_pilot/http_api/__init__.py",
   "ticket_pilot/storage/__init__.py",

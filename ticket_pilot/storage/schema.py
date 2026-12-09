@@ -1,28 +1,56 @@
 """Base SQLite tables for new and existing installations."""
 
+from ..domain import (
+    BlockReason,
+    ChatRole,
+    CheckStatus,
+    CleanupAgentVerdict,
+    CleanupStatus,
+    ConfigCheckStatus,
+    GardenerProposalStatus,
+    GardenerRunStatus,
+    NotificationPriority,
+    PRState,
+    ReleaseStatus,
+    ReviewFindingStatus,
+    ReviewVerdict,
+    RoutineNotifyMode,
+    RoutineRunStatus,
+    RoutineScheduleKind,
+    RunOrigin,
+    RunState,
+    Stage,
+    StagingDiffVerdict,
+    TicketSource,
+    TriggerSource,
+    WorkspaceStatus,
+    sql_check_in,
+)
+
+SCHEMA_VERSION = 1
+
 # TP-91 project tables (also what _migrate_projects recreates). project_map: derived from config_projects (load_map);
 # project_gid links tickets to repos: Asana gid or notion:<tp project id>, otherwise NULL.
-PROJECT_TABLES = """
+PROJECT_TABLES = f"""
 CREATE TABLE IF NOT EXISTS project_map (
   project_gid TEXT, project_name TEXT, repo TEXT, role TEXT, is_default INTEGER,
   confidence TEXT, note TEXT, project_id TEXT,
   PRIMARY KEY (project_id, repo)
 );
 CREATE TABLE IF NOT EXISTS config_projects (
-  id TEXT PRIMARY KEY, pos INTEGER, name TEXT, source TEXT, asana_gid TEXT, extra TEXT
+  id TEXT PRIMARY KEY, pos INTEGER, name TEXT,
+  source TEXT {sql_check_in("source", TicketSource)},
+  asana_gid TEXT, extra TEXT
 );
 CREATE TABLE IF NOT EXISTS config_project_repos (
-  project_id TEXT, repo TEXT, pos INTEGER, role TEXT, is_default INTEGER, PRIMARY KEY (project_id, repo)
+  project_id TEXT REFERENCES config_projects(id) ON DELETE CASCADE,
+  repo TEXT, pos INTEGER, role TEXT, is_default INTEGER, PRIMARY KEY (project_id, repo)
 );
 """
 
-_CORE_SCHEMA = PROJECT_TABLES + """
+_CORE_SCHEMA = PROJECT_TABLES + f"""
 CREATE TABLE IF NOT EXISTS notion_connections (
   id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, workspace_name TEXT NOT NULL, user_id TEXT NOT NULL, user_name TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS notion_status_queue (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_gid TEXT UNIQUE NOT NULL, project_id TEXT NOT NULL,
-  data_source_id TEXT NOT NULL, stage TEXT NOT NULL, last_error TEXT, next_attempt_at REAL NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS tickets (
   gid TEXT PRIMARY KEY,
@@ -38,16 +66,24 @@ CREATE TABLE IF NOT EXISTS tickets (
   notes TEXT,
   tags TEXT,
   has_tag INTEGER DEFAULT 0,
-  deps_json TEXT,          -- [{gid,name,completed}]
+  deps_json TEXT,          -- [{{gid,name,completed}}]
   open_deps INTEGER DEFAULT 0,
   completed INTEGER DEFAULT 0,
   assigned INTEGER DEFAULT 1,
   asana_modified_at TEXT,
   first_seen TEXT,
   last_seen TEXT,
-  stage TEXT,
+  stage TEXT {sql_check_in("stage", Stage)},
   repo_override TEXT,
   skip INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS notion_status_queue (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ticket_gid TEXT UNIQUE NOT NULL,
+  project_id TEXT NOT NULL,
+  data_source_id TEXT NOT NULL,
+  stage TEXT NOT NULL {sql_check_in("stage", Stage, nullable=False, extra=("milestone_done",))},
+  last_error TEXT, next_attempt_at REAL NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS repos (
   name TEXT PRIMARY KEY, orca_repo_id TEXT, path TEXT, github TEXT, description TEXT  -- orca_repo_id kept for DB compatibility
@@ -56,7 +92,7 @@ CREATE TABLE IF NOT EXISTS repos (
 -- config_global: top-level keys; ns 'settings' (deploy without its repos) or 'project_map' (comments). v = JSON
 CREATE TABLE IF NOT EXISTS config_global (ns TEXT, k TEXT, v TEXT, pos INTEGER, PRIMARY KEY (ns, k));
 -- one row per repo: map entry (info = path/github/description JSON; NULL = deploy rule only), checks
--- ([{name, cmd, dir?, off?, reason?}]; off = kept with a reason but not run), ci, review overrides, deploy rule JSON.
+-- ([{{name, cmd, dir?, off?, reason?}}]; off = kept with a reason but not run), ci, review overrides, deploy rule JSON.
 -- map_pos / deploy_pos keep the JSON order (deploy order = release train order)
 CREATE TABLE IF NOT EXISTS config_repos (
   name TEXT PRIMARY KEY, map_pos INTEGER, info TEXT, checks TEXT, ci INTEGER, review TEXT,
@@ -69,35 +105,38 @@ CREATE TABLE IF NOT EXISTS settings_history (
 );
 -- 설정 page "base 브랜치에서 시험 실행": detached `tp check --repo --ref --record <id>`
 CREATE TABLE IF NOT EXISTS config_check_runs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT, ref TEXT, sha TEXT, status TEXT, results TEXT, log_path TEXT,
+  id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT, ref TEXT, sha TEXT,
+  status TEXT {sql_check_in("status", ConfigCheckStatus)},
+  results TEXT, log_path TEXT,
   pid INTEGER, error TEXT, started_at TEXT, finished_at TEXT
 );
 CREATE TABLE IF NOT EXISTS runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ticket_gid TEXT,
+  ticket_gid TEXT REFERENCES tickets(gid) ON DELETE CASCADE,
   repo TEXT,
   worktree_id TEXT,
   worktree_name TEXT,
   worktree_path TEXT,
   branch TEXT,
   terminal TEXT,
-  ws_status TEXT,
+  ws_status TEXT {sql_check_in("ws_status", WorkspaceStatus)},
   ws_comment TEXT,
-  state TEXT,              -- active | finished | abandoned
-  origin TEXT,             -- dispatch | adopt
+  block_reason TEXT {sql_check_in("block_reason", BlockReason)},
+  state TEXT {sql_check_in("state", RunState)},              -- active | finished | abandoned
+  origin TEXT {sql_check_in("origin", RunOrigin)},             -- dispatch | adopt
   created_at TEXT,
   updated_at TEXT,
   raw_json TEXT
 );
 CREATE TABLE IF NOT EXISTS prs (
   url TEXT PRIMARY KEY,
-  run_id INTEGER,
-  ticket_gid TEXT,
+  run_id INTEGER REFERENCES runs(id) ON DELETE SET NULL,
+  ticket_gid TEXT REFERENCES tickets(gid) ON DELETE CASCADE,
   repo TEXT,
   github TEXT,
   number INTEGER,
   title TEXT,
-  state TEXT,
+  state TEXT {sql_check_in("state", PRState)},
   is_draft INTEGER,
   head_sha TEXT,
   created_at TEXT,
@@ -105,10 +144,10 @@ CREATE TABLE IF NOT EXISTS prs (
 );
 CREATE TABLE IF NOT EXISTS reviews (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  pr_url TEXT,
-  ticket_gid TEXT,
+  pr_url TEXT REFERENCES prs(url) ON DELETE CASCADE,
+  ticket_gid TEXT REFERENCES tickets(gid) ON DELETE SET NULL,
   head_sha TEXT,
-  verdict TEXT,            -- approve | changes | blocked
+  verdict TEXT {sql_check_in("verdict", ReviewVerdict)},            -- approve | changes | blocked
   summary TEXT,
   body TEXT,
   comment_url TEXT,
@@ -123,7 +162,7 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS events_ticket_gid ON events(ticket_gid);
 -- Details scoped to ticket history. Preserve the events rowid for callers that use last_insert_rowid().
 CREATE TABLE IF NOT EXISTS ticket_history_event_details (
-  event_id INTEGER PRIMARY KEY, detail TEXT, block_id INTEGER
+  event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE, detail TEXT, block_id INTEGER
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS metric_markers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -169,7 +208,8 @@ CREATE TABLE IF NOT EXISTS metric_review_token_split (
 -- TP-105 수신함 alerts the owner has to look at (events is the log): priority urgent | action | info; read_at NULL = unread
 CREATE TABLE IF NOT EXISTS notifications (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts TEXT, kind TEXT, priority TEXT, ticket_gid TEXT, title TEXT, body TEXT, href TEXT, read_at TEXT
+  ts TEXT, kind TEXT, priority TEXT {sql_check_in("priority", NotificationPriority)},
+  ticket_gid TEXT, title TEXT, body TEXT, href TEXT, read_at TEXT
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 -- TP-152 로컬망 공유 logins (lan.py): id_hash = sha256 of the cookie (the cookie itself is never stored), org = the
@@ -187,9 +227,9 @@ CREATE TABLE IF NOT EXISTS staging_diffs (
   hotfixes INTEGER,          -- non-merge commits in prod that staging lacks (staging -> prod may conflict)
   via_ahead INTEGER,         -- via repos: commits in main that production lacks
   pipeline TEXT,             -- staging pipeline status for staging_head (Succeeded/InProgress/Failed/...) or NULL
-  verdict TEXT,              -- ready | building | broken | none | error
+  verdict TEXT {sql_check_in("verdict", StagingDiffVerdict)},              -- ready | building | broken | none | error
   oldest_at TEXT,            -- committer date of the oldest commit not in prod
-  items_json TEXT,           -- [{kind: ticket|pr|commit|merge, ...}]
+  items_json TEXT,           -- [{{kind: ticket|pr|commit|merge, ...}}]
   error TEXT,
   checked_at TEXT,
   note_md TEXT, note_level TEXT, note_head TEXT, note_at TEXT
@@ -199,20 +239,23 @@ CREATE TABLE IF NOT EXISTS cleanups (
   path TEXT PRIMARY KEY,     -- ticket worktree path (runs.worktree_path)
   ticket_gid TEXT, key TEXT, repo TEXT, branch TEXT,
   heads TEXT,                -- sorted head shas of the merged PRs that were checked
-  prs_json TEXT,             -- [{number, url, merge_sha, head_sha, live: merge|cherry|patch|agent|null, signals}]
+  prs_json TEXT,             -- [{{number, url, merge_sha, head_sha, live: merge|cherry|patch|agent|null, signals}}]
   prod_sha TEXT, prod_note TEXT,
-  status TEXT,               -- waiting | ambiguous | kept | removing | removed | error
+  status TEXT {sql_check_in("status", CleanupStatus)},               -- waiting | ambiguous | kept | removing | removed | error
   reason TEXT,
-  agent_verdict TEXT, agent_note TEXT, agent_sha TEXT,
+  agent_verdict TEXT {sql_check_in("agent_verdict", CleanupAgentVerdict)},
+  agent_note TEXT, agent_sha TEXT,
   checked_at TEXT, removed_at TEXT
 );
 -- ^ cleanup.py: remove ticket worktrees once production has their change (automation "ticket-pilot: worktree cleanup")
 CREATE TABLE IF NOT EXISTS checks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  pr_url TEXT, ticket_gid TEXT, head_sha TEXT,
+  pr_url TEXT REFERENCES prs(url) ON DELETE CASCADE,
+  ticket_gid TEXT REFERENCES tickets(gid) ON DELETE SET NULL,
+  head_sha TEXT,
   name TEXT,               -- project_map.json repos.<name>.checks[].name, or the GitHub check name for "ci" repos
   cmd TEXT,
-  status TEXT,             -- running | pass | fail | flaky (failed, passed on the rerun) | timeout | error | ci_pending
+  status TEXT {sql_check_in("status", CheckStatus)},             -- running | pass | fail | flaky (failed, passed on the rerun) | timeout | error | ci_pending
   exit_code INTEGER,
   duration_s REAL,
   log_path TEXT,           -- data/checks/<repo>-<n>-<sha7>-<name>.log, or the GitHub details URL
@@ -227,9 +270,9 @@ CREATE TABLE IF NOT EXISTS releases (
   day TEXT,                -- KST date of the release train
   repo TEXT,               -- repos.name ('' for a "nothing to release" marker)
   github TEXT,
-  status TEXT,             -- pending | deploying | done | aborted | failed | empty
+  status TEXT {sql_check_in("status", ReleaseStatus)},             -- pending | deploying | done | aborted | failed | empty
   reason TEXT,
-  prs_json TEXT,           -- [{url, number, key, title}]
+  prs_json TEXT,           -- [{{url, number, key, title}}]
   release_pr_url TEXT,     -- the staging -> main PR
   merge_sha TEXT,
   started_at TEXT,
@@ -245,19 +288,22 @@ CREATE TABLE IF NOT EXISTS chat_conversations (
 -- one row per message or compaction. A NULL text marks a running process (handle = runner handle).
 -- A finished compaction stores the handoff in text, which chat.messages displays as a divider.
 CREATE TABLE IF NOT EXISTS chat_messages (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT, role TEXT, text TEXT, ts TEXT,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation_id TEXT REFERENCES chat_conversations(id) ON DELETE CASCADE,
+  role TEXT {sql_check_in("role", ChatRole)},
+  text TEXT, ts TEXT,
   handle TEXT, failed INTEGER DEFAULT 0, finished_at TEXT
 );
 CREATE INDEX IF NOT EXISTS chat_messages_conv ON chat_messages(conversation_id, id);
 """
 
-ROUTINE_TABLES = """
+ROUTINE_TABLES = f"""
 CREATE TABLE IF NOT EXISTS routines (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
   enabled INTEGER NOT NULL DEFAULT 1,
-  schedule_kind TEXT NOT NULL,
+  schedule_kind TEXT NOT NULL {sql_check_in("schedule_kind", RoutineScheduleKind, nullable=False)},
   schedule_spec TEXT NOT NULL,
   timezone TEXT NOT NULL DEFAULT 'Asia/Seoul',
   prompt TEXT NOT NULL,
@@ -265,19 +311,19 @@ CREATE TABLE IF NOT EXISTS routines (
   repo TEXT,
   agent_json TEXT,
   timeout_min INTEGER NOT NULL DEFAULT 30,
-  notify_mode TEXT NOT NULL DEFAULT 'always',
+  notify_mode TEXT NOT NULL DEFAULT 'always' {sql_check_in("notify_mode", RoutineNotifyMode, nullable=False)},
   builder_chat_id TEXT,
   last_run_at TEXT,
   next_run_at TEXT,
-  last_status TEXT,
+  last_status TEXT {sql_check_in("last_status", RoutineRunStatus)},
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS routine_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  routine_id TEXT NOT NULL,
-  trigger TEXT NOT NULL,
-  status TEXT NOT NULL,
+  routine_id TEXT NOT NULL REFERENCES routines(id) ON DELETE CASCADE,
+  trigger TEXT NOT NULL {sql_check_in("trigger", TriggerSource, nullable=False)},
+  status TEXT NOT NULL {sql_check_in("status", RoutineRunStatus, nullable=False)},
   handle TEXT,
   log_path TEXT,
   started_at TEXT NOT NULL,
@@ -297,7 +343,7 @@ CREATE INDEX IF NOT EXISTS routine_runs_routine ON routine_runs(routine_id, id D
 CREATE INDEX IF NOT EXISTS routine_runs_status ON routine_runs(status);
 CREATE TABLE IF NOT EXISTS routine_builder_chats (
   id TEXT PRIMARY KEY,
-  routine_id TEXT,
+  routine_id TEXT REFERENCES routines(id) ON DELETE SET NULL,
   title TEXT NOT NULL DEFAULT '',
   session TEXT,
   tool TEXT,
@@ -307,8 +353,8 @@ CREATE TABLE IF NOT EXISTS routine_builder_chats (
 );
 CREATE TABLE IF NOT EXISTS routine_builder_messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  chat_id TEXT NOT NULL,
-  role TEXT NOT NULL,
+  chat_id TEXT NOT NULL REFERENCES routine_builder_chats(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
   text TEXT,
   ts TEXT NOT NULL,
   handle TEXT,
@@ -318,10 +364,10 @@ CREATE TABLE IF NOT EXISTS routine_builder_messages (
 CREATE INDEX IF NOT EXISTS routine_builder_messages_chat ON routine_builder_messages(chat_id, id);
 """
 
-REVIEW_FINDINGS_TABLES = """
+REVIEW_FINDINGS_TABLES = f"""
 CREATE TABLE IF NOT EXISTS review_findings (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  review_id INTEGER NOT NULL REFERENCES reviews(id),
+  review_id INTEGER NOT NULL REFERENCES reviews(id) ON DELETE CASCADE,
   repo TEXT NOT NULL DEFAULT '',
   pr_url TEXT NOT NULL,
   head_sha TEXT NOT NULL,
@@ -330,7 +376,7 @@ CREATE TABLE IF NOT EXISTS review_findings (
   symbol TEXT NOT NULL DEFAULT '',
   summary TEXT NOT NULL,
   rule_candidate TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'open',
+  status TEXT NOT NULL DEFAULT 'open' {sql_check_in("status", ReviewFindingStatus, nullable=False)},
   encoded_by TEXT,
   created_at TEXT NOT NULL
 );
@@ -339,12 +385,12 @@ CREATE INDEX IF NOT EXISTS review_findings_review_id ON review_findings(review_i
 CREATE INDEX IF NOT EXISTS review_findings_pr_url ON review_findings(pr_url);
 """
 
-GARDENER_TABLES = """
+GARDENER_TABLES = f"""
 CREATE TABLE IF NOT EXISTS gardener_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   repo TEXT NOT NULL,
-  trigger TEXT NOT NULL DEFAULT 'schedule',
-  status TEXT NOT NULL,
+  trigger TEXT NOT NULL DEFAULT 'schedule' {sql_check_in("trigger", TriggerSource, nullable=False)},
+  status TEXT NOT NULL {sql_check_in("status", GardenerRunStatus, nullable=False)},
   summary TEXT NOT NULL DEFAULT '',
   note TEXT NOT NULL DEFAULT '',
   tickets_json TEXT NOT NULL DEFAULT '[]',
@@ -361,7 +407,7 @@ CREATE INDEX IF NOT EXISTS gardener_runs_repo ON gardener_runs(repo, id DESC);
 CREATE INDEX IF NOT EXISTS gardener_runs_status ON gardener_runs(status);
 CREATE TABLE IF NOT EXISTS gardener_proposals (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  run_id INTEGER REFERENCES gardener_runs(id),
+  run_id INTEGER REFERENCES gardener_runs(id) ON DELETE SET NULL,
   repo TEXT NOT NULL,
   title TEXT NOT NULL,
   body TEXT NOT NULL,
@@ -370,8 +416,8 @@ CREATE TABLE IF NOT EXISTS gardener_proposals (
   symbol TEXT NOT NULL DEFAULT '',
   pr_count INTEGER NOT NULL DEFAULT 0,
   finding_ids_json TEXT NOT NULL DEFAULT '[]',
-  evidence_json TEXT NOT NULL DEFAULT '{}',
-  status TEXT NOT NULL DEFAULT 'pending',
+  evidence_json TEXT NOT NULL DEFAULT '{{}}',
+  status TEXT NOT NULL DEFAULT 'pending' {sql_check_in("status", GardenerProposalStatus, nullable=False)},
   ticket_key TEXT,
   ticket_gid TEXT,
   ticket_url TEXT,

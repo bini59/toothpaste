@@ -36,10 +36,11 @@ from pathlib import Path
 
 from . import wake
 from .core import DATA, ROOT, db, event, now, project_map, run, settings
+from .domain import BlockReason, CheckStatus, WorkspaceStatus, run_block_reason
 
-OK = ("pass", "flaky")
-FAILED = ("fail", "timeout")      # the change broke it: back to the agent
-PENDING = ("running", "ci_pending")
+OK = (CheckStatus.PASS, CheckStatus.FLAKY)
+FAILED = (CheckStatus.FAIL, CheckStatus.TIMEOUT)      # the change broke it: back to the agent
+PENDING = (CheckStatus.RUNNING, CheckStatus.CI_PENDING)
 LOG_DIR = DATA / "checks"
 LOCKS = (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("package-lock.json", "npm"))
 INSTALL = {"pnpm": "pnpm install --frozen-lockfile", "yarn": "yarn install --frozen-lockfile", "npm": "npm ci"}
@@ -200,12 +201,15 @@ def _escalate_unchanged(con, p, log=print) -> bool:
     no review can pass it. Ask the owner (BLOCKED) instead of looping; their reply relaunches the agent."""
     rv = con.execute("SELECT * FROM reviews WHERE pr_url=? ORDER BY id DESC LIMIT 1", (p["url"],)).fetchone()
     if not (rv and rv["source"] == "check" and rv["head_sha"] == p["head_sha"] and rv["rework_at"]
-            and p["ws_status"] in ("in-review", "completed") and not (p["ws_comment"] or "").upper().startswith("BLOCKED")
-            and p["worktree_path"]):
+            and p["ws_status"] in (WorkspaceStatus.IN_REVIEW, WorkspaceStatus.COMPLETED)
+            and run_block_reason(p) is None and p["worktree_path"]):
         return False
     q = (f"BLOCKED: tp 검사가 계속 실패해요 (PR #{p['number']}, 새 커밋 없음). "
          f"에이전트 설명을 PR에서 확인하고 답장해 주세요. {rv['summary'] or ''}")[:240]
-    con.execute("UPDATE runs SET ws_status='todo', ws_comment=?, updated_at=? WHERE id=?", (q, now(), p["run_id"]))
+    con.execute(
+        "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=?, updated_at=? WHERE id=?",
+        (WorkspaceStatus.TODO, q, BlockReason.CHECK_FAIL, now(), p["run_id"]),
+    )
     from . import notifications as N
     block_id = N.blocked(con, p["ticket_gid"], q, p["repo"])
     event(con, "check_fail", f"{p['key']}: PR #{p['number']} still fails tp checks without a new commit -> asked the owner",
@@ -289,7 +293,7 @@ def sync_ci(con, p, *, force: bool = False, prefetched=None) -> None:
 def _targets(con):
     """Same PRs review_queue looks at: open, agent done (in-review/completed), run not abandoned."""
     return con.execute("""
-      SELECT p.*, t.key, r.worktree_path, r.ws_status, r.ws_comment, r.id run_id, rp.path repo_path
+      SELECT p.*, t.key, r.worktree_path, r.ws_status, r.ws_comment, r.block_reason, r.id run_id, rp.path repo_path
       FROM prs p JOIN runs r ON r.id=p.run_id JOIN tickets t ON t.gid=p.ticket_gid LEFT JOIN repos rp ON rp.name=p.repo
       WHERE p.state='OPEN' AND r.ws_status IN ('in-review','completed') AND r.state != 'abandoned'
     """).fetchall()
@@ -573,7 +577,7 @@ def run_checks(src_dirs: list[str], sha: str, cfg: dict, logs: dict, on_done, fe
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-_PR_SQL = """SELECT p.*, t.key, r.worktree_path, r.ws_status, r.ws_comment, r.id run_id, rp.path repo_path
+_PR_SQL = """SELECT p.*, t.key, r.worktree_path, r.ws_status, r.ws_comment, r.block_reason, r.id run_id, rp.path repo_path
              FROM prs p JOIN runs r ON r.id=p.run_id JOIN tickets t ON t.gid=p.ticket_gid
              LEFT JOIN repos rp ON rp.name=p.repo WHERE p.url=?"""
 

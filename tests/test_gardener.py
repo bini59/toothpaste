@@ -129,10 +129,17 @@ class GardenerTest(unittest.TestCase):
         created_at: str | None = None,
     ) -> int:
         ts = created_at or (NOW - timedelta(hours=2)).isoformat()
+        tgid = f"t-{pr_url}"
+        self.con.execute("INSERT OR IGNORE INTO tickets(gid, key, name) VALUES(?, ?, ?)", (tgid, tgid, tgid))
+        self.con.execute(
+            """INSERT OR IGNORE INTO prs(url, run_id, ticket_gid, repo, github, number, title, state, is_draft, head_sha, created_at, updated_at)
+               VALUES(?, NULL, ?, ?, ?, 1, 'PR', 'OPEN', 0, ?, ?, ?)""",
+            (pr_url, tgid, repo, f"org/{repo}", head_sha, ts, ts),
+        )
         cur = self.con.execute(
             """INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, summary, body, posted, created_at, source)
                VALUES(?, ?, ?, 'changes', 'summary', 'body', 1, ?, NULL)""",
-            (pr_url, f"t-{pr_url}", head_sha, ts),
+            (pr_url, tgid, head_sha, ts),
         )
         review_id = cur.lastrowid
         review_findings.save_findings(
@@ -159,10 +166,12 @@ class GardenerTest(unittest.TestCase):
     def _seed_merged_pr(self, repo: str = "app", number: int = 1, *, merged_at: datetime | None = None) -> str:
         ts = (merged_at or (NOW - timedelta(hours=3))).isoformat()
         url = f"https://github.com/org/{repo}/pull/{number}"
+        tgid = f"t-{repo}-{number}"
+        self.con.execute("INSERT OR IGNORE INTO tickets(gid, key, name) VALUES(?, ?, ?)", (tgid, tgid, tgid))
         self.con.execute(
             """INSERT INTO prs(url, run_id, ticket_gid, repo, github, number, title, state, is_draft, head_sha, created_at, updated_at, merged_at)
                VALUES(?, NULL, ?, ?, ?, ?, ?, 'MERGED', 0, ?, ?, ?, ?)""",
-            (url, f"t-{repo}-{number}", repo, f"org/{repo}", number, f"PR #{number}", f"sha{number}", ts, ts, ts),
+            (url, tgid, repo, f"org/{repo}", number, f"PR #{number}", f"sha{number}", ts, ts, ts),
         )
         self.con.commit()
         return url
@@ -315,7 +324,7 @@ class GardenerTest(unittest.TestCase):
         for idx in range(5):
             self.con.execute(
                 """INSERT INTO checks(pr_url, ticket_gid, head_sha, name, cmd, status, exit_code, duration_s, created_at)
-                   VALUES(?, 't-1', ?, 'slow-check', 'echo ok', 'pass', 0, 12.0, ?)""",
+                   VALUES(?, 't-app-1', ?, 'slow-check', 'echo ok', 'pass', 0, 12.0, ?)""",
                 (pr1, f"chk{idx}", NOW.isoformat()),
             )
         self.con.commit()
@@ -991,16 +1000,18 @@ class GardenerTest(unittest.TestCase):
     ) -> int:
         pr_url = f"https://github.com/org/{repo}/pull/{pr_number}"
         ts = created_at.isoformat(timespec="seconds")
+        tgid = f"t-{repo}-{pr_number}"
+        self.con.execute("INSERT OR IGNORE INTO tickets(gid, key, name) VALUES(?, ?, ?)", (tgid, tgid, tgid))
         if include_pr:
             self.con.execute(
                 """INSERT OR IGNORE INTO prs(url, ticket_gid, repo, github, number, title, state, is_draft, created_at, updated_at, merged_at)
                    VALUES(?, ?, ?, ?, ?, ?, 'MERGED', 0, ?, ?, ?)""",
-                (pr_url, f"t-{repo}-{pr_number}", repo, f"org/{repo}", pr_number, f"PR {pr_number}", ts, ts, ts),
+                (pr_url, tgid, repo, f"org/{repo}", pr_number, f"PR {pr_number}", ts, ts, ts),
             )
         cur = self.con.execute(
             """INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, summary, body, posted, created_at, source)
                VALUES(?, ?, ?, 'changes', 'sum', 'body', 1, ?, NULL)""",
-            (pr_url, f"t-{repo}-{pr_number}", f"sha-{repo}-{pr_number}", ts),
+            (pr_url, tgid, f"sha-{repo}-{pr_number}", ts),
         )
         rv_id = cur.lastrowid
         review_findings.save_findings(
@@ -1130,9 +1141,6 @@ class GardenerTest(unittest.TestCase):
                       'https://github.com/org/app/issues/500', 1, 'done', ?, 0)""",
             (completed_at.isoformat(timespec="seconds"),),
         )
-        self._insert_finding(
-            "app", 501, category="boundary", created_at=completed_at - timedelta(hours=2), status="open", include_pr=False
-        )
         self.con.execute(
             """INSERT INTO prs(url, ticket_gid, repo, github, number, title, state, is_draft, created_at, updated_at, merged_at, prod_at)
                VALUES('https://github.com/org/app/pull/501', 'gh:org/app#500', 'app', 'org/app', 501, 'fix', 'MERGED', 0, ?, ?, ?, ?)""",
@@ -1142,6 +1150,9 @@ class GardenerTest(unittest.TestCase):
                 completed_at.isoformat(timespec="seconds"),
                 completed_at.isoformat(timespec="seconds"),
             ),
+        )
+        self._insert_finding(
+            "app", 501, category="boundary", created_at=completed_at - timedelta(hours=2), status="open", include_pr=False
         )
 
         # Approved proposal 2: category inferred from finding_ids (type-safety), completed with 0 after findings -> no_recurrence

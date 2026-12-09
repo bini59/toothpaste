@@ -95,10 +95,17 @@ class GardenerHTTPTest(unittest.TestCase):
     def _seed_finding(self, repo: str = "app", pr_number: int = 1, category: str = "boundary", status: str = "open") -> int:
         ts = (NOW - timedelta(hours=1)).isoformat()
         pr_url = f"https://github.com/org/{repo}/pull/{pr_number}"
+        tgid = f"t-{repo}-{pr_number}"
+        self.con.execute("INSERT OR IGNORE INTO tickets(gid, key, name) VALUES(?, ?, ?)", (tgid, tgid, tgid))
+        self.con.execute(
+            """INSERT OR IGNORE INTO prs(url, run_id, ticket_gid, repo, github, number, title, state, is_draft, head_sha, created_at, updated_at)
+               VALUES(?, NULL, ?, ?, ?, ?, ?, 'MERGED', 0, ?, ?, ?)""",
+            (pr_url, tgid, repo, f"org/{repo}", pr_number, f"PR #{pr_number}", f"sha{pr_number}", ts, ts),
+        )
         cur = self.con.execute(
             """INSERT INTO reviews(pr_url, ticket_gid, head_sha, verdict, summary, body, posted, created_at, source)
                VALUES(?, ?, ?, 'changes', 'sum', 'body', 1, ?, NULL)""",
-            (pr_url, f"t-{repo}-{pr_number}", f"sha{pr_number}", ts),
+            (pr_url, tgid, f"sha{pr_number}", ts),
         )
         review_id = cur.lastrowid
         review_findings.save_findings(

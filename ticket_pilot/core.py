@@ -137,7 +137,7 @@ def read_config(con) -> dict | None:
 def write_config(con, doc: dict):
     """Replace the stored settings with doc ({"settings", "project_map"}, the export shape). No commit."""
     st, pm = doc.get("settings") or {}, doc.get("project_map") or {}
-    for t in ("config_global", "config_repos", "config_projects", "config_project_repos", "config_hidden"):
+    for t in ("config_global", "config_repos", "config_project_repos", "config_projects", "config_hidden"):
         con.execute(f"DELETE FROM {t}")
     for i, (k, v) in enumerate(st.items()):
         if k == "deploy":

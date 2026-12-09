@@ -124,7 +124,7 @@ def _records(con, rules):
                               UNION ALL
                               SELECT r.ticket_gid,r.updated_at,r.ws_comment FROM runs r
                               LEFT JOIN metric_agent_runs a ON a.handle=r.terminal
-                              WHERE r.ws_status='todo' AND upper(r.ws_comment) LIKE 'BLOCKED%'
+                              WHERE r.ws_status='todo' AND (r.block_reason IS NOT NULL OR upper(r.ws_comment) LIKE 'BLOCKED%')
                                 AND a.has_ws_set IS NULL"""):
         at, gid = timestamp(row["ts"]), row["ticket_gid"]
         if gid and at is not None and _reported_block(row["body"]):

@@ -29,10 +29,14 @@ class RoutineNotificationTest(unittest.TestCase):
                                 status="completed", summary="첫 줄 요약", output="첫 줄 요약\n상세 내용", error=None):
         ts = "2026-10-21T09:00:00+00:00"
         self.con.execute(
-            """INSERT OR REPLACE INTO routines
+            """INSERT INTO routines
                (id, name, description, enabled, schedule_kind, schedule_spec, timezone,
                 prompt, timeout_min, notify_mode, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(id) DO UPDATE SET
+                 name=excluded.name,
+                 notify_mode=excluded.notify_mode,
+                 updated_at=excluded.updated_at""",
             (routine_id, name, "", 1, "daily", '{"hour":9,"minute":0}', "Asia/Seoul",
              "점검", 30, notify_mode, ts, ts),
         )
