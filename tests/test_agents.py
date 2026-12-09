@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -1032,6 +1033,67 @@ class AgentReaderTest(unittest.TestCase):
             subagents=False,
         )
         self.assertEqual((no_sub_calls, no_sub_tools), ([], []))
+
+    def test_agent_state_reads_exit_code_across_races_and_corrupt_files(self):
+        log = self.root / "race.log"
+        handle = f"12345 {log}"
+
+        # TOCTOU race: .exit appears while _alive(pid) is checking and returns False.
+        def write_exit_on_alive(_pid):
+            Path(f"{log}.exit").write_text("0\n", encoding="utf-8")
+            return False
+
+        with mock.patch.object(runner, "_alive", side_effect=write_exit_on_alive):
+            self.assertEqual(runner.agent_state(handle), (False, 0))
+
+        # Process killed before wrapper writes .exit -> (False, None).
+        Path(f"{log}.exit").unlink()
+        with mock.patch.object(runner, "_alive", return_value=False):
+            self.assertEqual(runner.agent_state(handle), (False, None))
+
+        # Empty or non-integer .exit -> (False, -1).
+        for bad in ("", "   \n", "not-an-int\n"):
+            Path(f"{log}.exit").write_text(bad, encoding="utf-8")
+            self.assertEqual(runner.agent_state(handle), (False, -1))
+
+    def test_launch_writes_exit_file_atomically(self):
+        popen = subprocess.Popen
+        spawned: list[subprocess.Popen[str]] = []
+
+        def tracked_popen(*args, **kwargs):
+            proc = popen(*args, **kwargs)
+            spawned.append(proc)
+            return proc
+
+        self.addCleanup(lambda: [p.wait(timeout=5) for p in spawned])
+
+        for expected_code, capture_final in ((0, False), (7, True)):
+            with self.subTest(expected_code=expected_code, capture_final=capture_final), mock.patch.object(
+                runner, "LOGS", self.root
+            ), mock.patch.object(
+                runner, "command", return_value=["sh", "-c", f"echo 'reply'; exit {expected_code}"]
+            ), mock.patch.object(
+                runner, "gh_env", side_effect=lambda env, **_: env
+            ), mock.patch(
+                "ticket_pilot.accounts.agent_env", return_value={}
+            ), mock.patch.object(
+                subprocess, "Popen", side_effect=tracked_popen
+            ):
+                handle = runner.launch(
+                    str(self.cwd),
+                    "hi",
+                    f"exit-{expected_code}",
+                    agent={"tool": "claude"},
+                    capture_final=capture_final,
+                )
+            deadline = time.monotonic() + 5.0
+            while runner.running(handle) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(runner.agent_state(handle), (False, expected_code))
+            log = runner.log_path(handle)
+            self.assertIsNotNone(log)
+            self.assertTrue(Path(f"{log}.exit").exists())
+            self.assertFalse(Path(f"{log}.exit.tmp").exists())
 
 
 if __name__ == "__main__":

@@ -355,10 +355,11 @@ def _raw_launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_
         cmd = [sys.executable, chat_usage.__file__, str(log), *cmd]
     elif a["tool"] == "agy":
         cmd = [sys.executable, "-I", antigravity.__file__, str(log), *cmd]
-    invoke = '"$@" < "$TP_PROMPT"; echo $? > "$TP_EXIT"'
+    write_exit = 'printf "%s\\n" "$code" > "$TP_EXIT.tmp" && mv -f "$TP_EXIT.tmp" "$TP_EXIT"'
+    invoke = f'"$@" < "$TP_PROMPT"; code=$?; {write_exit}'
     final_env = {}
     if capture_final and a["tool"] == "claude" and not compact:
-        invoke = '"$@" < "$TP_PROMPT" > "$TP_FINAL_ANSWER"; code=$?; cat "$TP_FINAL_ANSWER"; echo "$code" > "$TP_EXIT"'
+        invoke = f'"$@" < "$TP_PROMPT" > "$TP_FINAL_ANSWER"; code=$?; cat "$TP_FINAL_ANSWER"; {write_exit}'
         final_env["TP_FINAL_ANSWER"] = f"{log}.last"
     gardener_preamble = 'export TP_GARDENER_HANDLE="$$ $TP_GARDENER_LOG"; ' if tag == "auto-gardener" else ""
     script = WAKE_PREAMBLE + gardener_preamble + SETUP_WRAPPER + invoke + WAKE_POST
@@ -457,18 +458,30 @@ def _alive(pid: int) -> bool:
         return True
 
 
+def _read_exit_code(ex: Path) -> int | None:
+    try:
+        raw = ex.read_text().strip()
+    except FileNotFoundError:
+        return None
+    if not raw:
+        return -1
+    try:
+        return int(raw)
+    except ValueError:
+        return -1
+
+
 def _raw_agent_state(handle: str | None) -> tuple[bool, int | None]:
     """(running, exit code). Exit code None = killed before the wrapper could record it, or not a runner handle."""
     pid, log = _parts(handle)
     if not pid:
         return False, None
     ex = Path(f"{log}.exit")
-    if ex.exists():
-        try:
-            return False, int(ex.read_text().strip() or -1)
-        except ValueError:
-            return False, -1
-    return _alive(pid), None
+    if (code := _read_exit_code(ex)) is not None:
+        return False, code
+    if _alive(pid):
+        return True, None
+    return False, _read_exit_code(ex)
 
 
 def agent_state(handle: str | None) -> tuple[bool, int | None]:
