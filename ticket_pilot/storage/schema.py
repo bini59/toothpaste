@@ -157,7 +157,8 @@ CREATE TABLE IF NOT EXISTS reviews (
 );
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts TEXT, kind TEXT, ticket_gid TEXT, message TEXT
+  ts TEXT, kind TEXT, ticket_gid TEXT, message TEXT,
+  tick_id TEXT, run_id INTEGER, data_json TEXT
 );
 CREATE INDEX IF NOT EXISTS events_ticket_gid ON events(ticket_gid);
 -- Details scoped to ticket history. Preserve the events rowid for callers that use last_insert_rowid().

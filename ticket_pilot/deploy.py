@@ -28,6 +28,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from . import contracts
 from . import milestone_state as M
 from . import wake
 from .config_runtime import repo_rules
@@ -196,13 +197,16 @@ def request_deploy(mode: str, ticket: str | None = None, repo: str | None = None
 
 def cancel_deploy(rel_id: int):
     con = db()
+    cur_rel = con.execute("SELECT status FROM releases WHERE id=?", (rel_id,)).fetchone()
+    if cur_rel and cur_rel["status"] in ("requested", "pending"):
+        contracts.check_release_transition(cur_rel["status"], "cancelled")
     # a dashboard request before it starts, or a train row (mode NULL) still waiting for its turn
     n = con.execute("UPDATE releases SET status='cancelled', step='취소됨', finished_at=? WHERE id=? "
                     "AND (status='requested' OR (status='pending' AND mode IS NULL)) "
                     "AND (lock_until IS NULL OR lock_until<?)", (now(), rel_id, now())).rowcount
     if not n:
         raise SystemExit("이미 시작된 배포는 취소할 수 없어요")
-    event(con, "deploy", f"deploy #{rel_id} cancelled")
+    event(con, "deploy", f"deploy #{rel_id} cancelled", data={"release_id": rel_id, "status": "cancelled"})
     restage(con)
     con.commit()
 

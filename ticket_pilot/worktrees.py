@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
+from . import contracts
 from . import metrics_usage as MU
 from . import runner as R
 from .domain import RunState, infer_block_reason
@@ -42,18 +43,22 @@ def insert_run(
     handle: str | None,
     origin: str,
     raw: Mapping[str, Any] | None = None,
-) -> None:
+) -> int:
+    ticket_gid = str(t["gid"])
+    repo_name = str(repo["repo"])
+    origin_str = str(origin)
+    contracts.check_insert_run_pre(con, ticket_gid, repo_name, origin_str)
     branch = str(wt.get("branch") or "").replace("refs/heads/", "")
     ts = now()
     comment = wt.get("comment")
     comment_str = str(comment) if comment is not None else None
     reason = infer_block_reason(comment_str)
-    con.execute(
+    cur = con.execute(
         """INSERT INTO runs(ticket_gid,repo,worktree_id,worktree_name,worktree_path,branch,terminal,ws_status,
            ws_comment,block_reason,state,origin,created_at,updated_at,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
-            t["gid"],
-            repo["repo"],
+            ticket_gid,
+            repo_name,
             wt.get("id"),
             wt.get("displayName") or Path(str(wt.get("path", ""))).name,
             wt.get("path"),
@@ -63,10 +68,13 @@ def insert_run(
             comment_str,
             reason,
             RunState.ACTIVE,
-            origin,
+            origin_str,
             ts,
             ts,
             json.dumps(raw or dict(wt))[:20000],
         ),
     )
-    MU.register(con, handle, "work", t["gid"], track_ws_set=True)  # pyright: ignore[reportUnknownMemberType]
+    run_id = int(cur.lastrowid or 0)
+    contracts.ensure(run_id > 0, "insert_run.post", "inserted run_id must be positive", ticket_gid=ticket_gid)
+    MU.register(con, handle, "work", ticket_gid, track_ws_set=True)  # pyright: ignore[reportUnknownMemberType]
+    return run_id

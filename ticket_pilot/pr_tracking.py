@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
+from . import contracts
 from . import metrics_usage as MU
 from . import milestone_state as M
 from . import notifications as N
@@ -75,7 +76,8 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
         w = by_path.get(path)
         if not w:
             con.execute("UPDATE runs SET state=?, updated_at=? WHERE id=?", (RunState.ABANDONED, now(), r["id"]))
-            event(con, "abandoned", f"run {r['id']} worktree gone ({r['worktree_name']})", r["ticket_gid"])
+            event(con, "abandoned", f"run {r['id']} worktree gone ({r['worktree_name']})", r["ticket_gid"],
+                  run_id=r["id"], data={"reason": "worktree_gone", "repo": r["repo"], "worktree": r["worktree_name"]})
             continue
         branch = w["branch"] or r["branch"]
         con.execute("UPDATE runs SET branch=?, updated_at=? WHERE id=?", (branch, now(), r["id"]))
@@ -191,7 +193,8 @@ def _retarget_pr(con, r, t, pr) -> None:
     run(["gh", "api", "-X", "PATCH", f"repos/{r['github']}/pulls/{pr['number']}", "-f", f"base={target}"], timeout=120)
     pr["baseRefName"] = target
     pr["mergeable"] = None  # GitHub computed it against the old base.
-    event(con, "retarget", f"PR #{pr['number']} base {old_base} -> {target}", r["ticket_gid"])
+    event(con, "retarget", f"PR #{pr['number']} base {old_base} -> {target}", r["ticket_gid"],
+          run_id=r["id"], data={"pr_number": pr["number"], "old_base": old_base, "new_base": target})
 
 
 def _fetch_prs(github: str, branch: str):
@@ -245,7 +248,8 @@ def refresh_prs(con, r, branch, *, prefetched=None) -> int:
                               (r["ticket_gid"], f"%{p['headRefOid'][:7]}%")).fetchone()
             if t and not was:  # one event per head commit, not one per scan
                 event(con, "conflict", f"{t['key']}: PR #{p['number']} ({p['headRefOid'][:7]}) conflicts with "
-                                       f"{p.get('baseRefName')}; resolve it, re-review, then approve again", r["ticket_gid"])
+                                       f"{p.get('baseRefName')}; resolve it, re-review, then approve again", r["ticket_gid"],
+                      run_id=r["id"], data={"pr_number": p["number"], "head_sha": p["headRefOid"], "base": p.get("baseRefName")})
         if p["state"] in (PRState.MERGED, PRState.CLOSED):
             con.execute("UPDATE runs SET state=?, updated_at=? WHERE id=?", (RunState.FINISHED, now(), r["id"]))
         con.commit()
@@ -289,7 +293,8 @@ def agent_exits(con, *, run_ids=None) -> None:
         )
         block_id = N.blocked(con, r["ticket_gid"], msg, r["repo"]) if st == WorkspaceStatus.TODO else None
         event(con, "agent_timeout" if timed_out else "agent_exit", f"{r['worktree_name']}: {msg[:300]}", r["ticket_gid"],
-              block_id=block_id)
+              block_id=block_id, run_id=r["id"],
+              data={"repo": r["repo"], "ws_status": st, "block_reason": reason, "exit_code": code, "timed_out": timed_out})
         MU.workspace_signal(con, r["terminal"], exit_event=True)
 
 
@@ -310,7 +315,8 @@ def flag_violation(con, r, what: str, ref: str) -> bool:
         (WorkspaceStatus.TODO, msg, BlockReason.VIOLATION, now(), r["id"]),
     )
     block_id = N.blocked(con, r["ticket_gid"], msg, r["repo"])
-    event(con, "violation", f"{t['key'] if t else r['worktree_name']}: {what} ({ref})", r["ticket_gid"], block_id=block_id)
+    event(con, "violation", f"{t['key'] if t else r['worktree_name']}: {what} ({ref})", r["ticket_gid"],
+          block_id=block_id, run_id=r["id"], data={"repo": r["repo"], "ref": ref})
     return True
 
 
@@ -388,6 +394,7 @@ def ws_set(status: str, comment: str, path: str = ".", *, restage) -> None:
             raise SystemExit(f"no active ticket run for {top}")
         for r in rows:
             reason = infer_block_reason(comment) if status == WorkspaceStatus.TODO else None
+            contracts.check_ws_set_contract(status, comment, reason)
             changed = (status, comment, reason) != (r["ws_status"], r["ws_comment"], r["block_reason"])
             if changed:
                 N.preserve_block(con, r)
@@ -399,11 +406,14 @@ def ws_set(status: str, comment: str, path: str = ".", *, restage) -> None:
             if reason is not None:
                 if changed or not N.matches_block(N.latest_block(con, r["ticket_gid"]), comment):
                     block_id = N.blocked(con, r["ticket_gid"], comment, r["repo"])
-                    event(con, "ws_set_blocked", "ws-set --status todo: BLOCKED", r["ticket_gid"], block_id=block_id)
+                    event(con, "ws_set_blocked", "ws-set --status todo: BLOCKED", r["ticket_gid"],
+                          block_id=block_id, run_id=r["id"],
+                          data={"repo": r["repo"], "ws_status": status, "block_reason": str(reason)})
             else:  # the agent moved on (e.g. in-review after the owner's answer): nothing waits for them
                 N.read_blocked(con, r["ticket_gid"])
                 if changed and comment:
-                    event(con, "agent_message", f"ws-set --status {status}", r["ticket_gid"], detail=comment)
+                    event(con, "agent_message", f"ws-set --status {status}", r["ticket_gid"],
+                          detail=comment, run_id=r["id"], data={"repo": r["repo"], "ws_status": status})
     # read the just-pushed head now: a stale head/mergeable would show the old review until the next scan
     for r in rows:
         try:

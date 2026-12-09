@@ -1,7 +1,9 @@
 """Shared event log, notification priority helpers, and metadata operations on an open connection."""
 
+from contextlib import contextmanager
 import json
 import threading
+import uuid
 from datetime import datetime, timezone
 
 NOTIFICATION_PRIORITIES = ("urgent", "action", "info")
@@ -10,6 +12,7 @@ NOTIFICATION_PRIORITY_RANK = {"info": 0, "action": 1, "urgent": 2}
 NOTIFICATION_KIND_PRIORITY = {
     "blocked": "urgent",
     "deploy_failed": "urgent",
+    "doctor_alert": "urgent",
     "update_failed": "urgent",
     "routine_failed": "urgent",
     "ms_ready": "action",
@@ -59,6 +62,8 @@ def now() -> str:
 
 
 _ACTOR = threading.local()
+_CORR = threading.local()
+_UNSET = object()
 
 
 def set_actor(name: str | None):
@@ -70,9 +75,60 @@ def current_actor() -> str | None:
     return getattr(_ACTOR, "name", None)
 
 
-def event(con, kind: str, message: str, ticket_gid: str | None = None, *, detail=None, block_id=None):
-    cur = con.execute("INSERT INTO events(ts,kind,ticket_gid,message,actor) VALUES(?,?,?,?,?)",
-                      (now(), kind, ticket_gid, message, current_actor()))
+def new_tick_id() -> str:
+    """Generate a unique correlation ID for a tick invocation."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"tick-{stamp}-{uuid.uuid4().hex[:8]}"
+
+
+def current_correlation() -> dict[str, str | int | None]:
+    """Return active thread-local correlation keys (tick_id, run_id, ticket_gid)."""
+    return {
+        "tick_id": getattr(_CORR, "tick_id", None),
+        "run_id": getattr(_CORR, "run_id", None),
+        "ticket_gid": getattr(_CORR, "ticket_gid", None),
+    }
+
+
+@contextmanager
+def correlation_context(*, tick_id: object = _UNSET, run_id: object = _UNSET, ticket_gid: object = _UNSET):
+    """Temporarily bind correlation keys on the current thread."""
+    prev = current_correlation()
+    if tick_id is not _UNSET:
+        _CORR.tick_id = tick_id
+    if run_id is not _UNSET:
+        _CORR.run_id = run_id
+    if ticket_gid is not _UNSET:
+        _CORR.ticket_gid = ticket_gid
+    try:
+        yield current_correlation()
+    finally:
+        _CORR.tick_id = prev["tick_id"]
+        _CORR.run_id = prev["run_id"]
+        _CORR.ticket_gid = prev["ticket_gid"]
+
+
+def event(
+    con,
+    kind: str,
+    message: str,
+    ticket_gid: str | None = None,
+    *,
+    detail=None,
+    block_id=None,
+    tick_id: str | None = None,
+    run_id: int | None = None,
+    data: dict | None = None,
+):
+    corr = current_correlation()
+    eff_ticket_gid = ticket_gid if ticket_gid is not None else corr["ticket_gid"]
+    eff_tick_id = tick_id if tick_id is not None else corr["tick_id"]
+    eff_run_id = run_id if run_id is not None else corr["run_id"]
+    data_json = json.dumps(data, ensure_ascii=False, separators=(",", ":")) if data is not None else None
+    cur = con.execute(
+        "INSERT INTO events(ts,kind,ticket_gid,message,actor,tick_id,run_id,data_json) VALUES(?,?,?,?,?,?,?,?)",
+        (now(), kind, eff_ticket_gid, message, current_actor(), eff_tick_id, eff_run_id, data_json),
+    )
     if detail is not None or block_id is not None:
         con.execute("INSERT INTO ticket_history_event_details(event_id,detail,block_id) VALUES(?,?,?)",
                     (cur.lastrowid, detail, block_id))

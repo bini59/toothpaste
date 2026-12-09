@@ -133,6 +133,8 @@ _COLUMNS = {
                  "requested_at": "TEXT", "lock_until": "TEXT"},
     # TOOTHPASTE-196: GitHub Actions created_at for CI/CD queue time (created_at -> run_started_at on attempt 1)
     "metric_ci_runs": {"created_at": "REAL"},
+    # TOOTHPASTE-309: structured correlation keys and payload on events
+    "events": {"tick_id": "TEXT", "run_id": "INTEGER", "data_json": "TEXT"},
 }
 
 
@@ -201,6 +203,7 @@ _REVIEW_FINDINGS_OBJECTS = frozenset(
 _GARDENER_OBJECTS = frozenset(
     re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", GARDENER_TABLES, re.I)
 )
+_EVENTS_INDEXES = frozenset({"events_tick_id", "events_run_id"})
 
 
 def _ensure_tables(con, ddl_sql: str, objects: frozenset[str]):
@@ -563,6 +566,11 @@ def migrate_schema(con, refresh_project_map):
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
                 added.add((table, col))
             _backfill(con, added)
+    existing_indexes = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    if not _EVENTS_INDEXES <= existing_indexes:
+        with _write(con):
+            con.execute("CREATE INDEX IF NOT EXISTS events_tick_id ON events(tick_id)")
+            con.execute("CREATE INDEX IF NOT EXISTS events_run_id ON events(run_id)")
     _migrate_constraints(con)
 
 
