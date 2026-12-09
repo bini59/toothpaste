@@ -27,7 +27,7 @@ _TOPIC_QUERIES: dict[str, tuple[str, ...]] = {
         "reply, approve_requested_at, approve_error, ms_done_at, milestone_error, check_override, "
         "check_override_sha, review_override, review_override_sha, done_at, open_deps, in_milestone, "
         "last_seen, asana_modified_at FROM tickets ORDER BY gid",
-        "SELECT id, ticket_gid, repo, state, ws_status, ws_comment, updated_at, removed_at FROM runs ORDER BY id",
+        "SELECT id, ticket_gid, repo, state, ws_status, ws_comment, block_reason, updated_at, removed_at FROM runs ORDER BY id",
         "SELECT url, title, state, is_draft, head_sha, base, merged_at, mergeable, prod_at, prod_note, "
         "conflict_sha, updated_at FROM prs ORDER BY url",
         "SELECT id, pr_url, head_sha, name, status, finished_at, attempt FROM checks ORDER BY id",

@@ -1,4 +1,4 @@
-// Screenshot via the target repo's Playwright (Orca's device emulation renders blank/tiled frames).
+// Screenshot via the target repo's Playwright.
 // Web security is off so a local dev server can call a remote API that has no CORS rule for localhost.
 // usage: NODE_PATH=<repo>/node_modules node shot.cjs <url> <out.png> <device> <wait_ms> [js]
 const { chromium, devices } = require("playwright");

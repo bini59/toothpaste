@@ -4,7 +4,7 @@ import { Button, Card } from "../ui";
 import { Select } from "../components/Select";
 import { TicketCard } from "../components/TicketCard";
 import { BOARD, DONE_KEEP_DAYS, byDue, inProject, isOverdue, onBoard, openTickets, staleDone, type Index } from "../lib";
-import type { Project, State, Ticket } from "../types";
+import type { Project, Stage, State, Ticket } from "../types";
 
 export interface BoardActions {
   onAssign: (gid: string, repo: string) => void;
@@ -23,7 +23,7 @@ interface Props extends BoardActions {
 }
 
 // 충돌 대기 / 수정 대기 go first: tp dispatch takes them ahead of new tickets
-const first = (t: { stage: string }) => (t.stage === "conflict" ? 2 : t.stage === "rework" ? 1 : 0);
+const first = (t: { stage: Stage }) => (t.stage === "conflict" ? 2 : t.stage === "rework" ? 1 : 0);
 const projOf = (t: Ticket) => t.project_name || "(없음)";
 
 export function Board({ s, I, project, projects, ...actions }: Props) {

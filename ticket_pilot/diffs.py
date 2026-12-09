@@ -1,4 +1,4 @@
-"""Production vs staging diff per repo (Orca automation "ticket-pilot: staging diff").
+"""Production vs staging diff per repo (automation "ticket-pilot: staging diff").
 
 Precheck (`tp precheck-diff`, deterministic, read-only on GitHub/AWS):
   for every repo whose deploy rule has a staging branch: compare <prod>...<staging>, group the commits into
@@ -55,7 +55,7 @@ def _group(con, github: str, commits: list[dict], titles: dict[int, str]) -> lis
                                WHERE p.github=? AND p.number=?""", (github, n)).fetchone()
             base = {"number": n, "sha": c["sha"], "date": c["date"], "author": c["author"]}
             if t:
-                items.append({"kind": "ticket", **base, "key": t["key"], "title": t["name"], "url": t["url"], "stage": t["stage"]})
+                items.append({"kind": "ticket", **base, "key": t["key"], "title": t["name"], "url": t["url"], "stage": t["stage"] or "open"})
             else:
                 items.append({"kind": "pr", **base, "title": titles.get(n) or c["msg"]})
         elif len(c["parents"]) > 1:

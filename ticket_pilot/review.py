@@ -5,7 +5,6 @@ import base64
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,9 +20,10 @@ from . import review_findings as RF
 from . import runner as R
 from . import wake
 from .briefs import find_brief, render_agent_brief, slug, write_brief
+from .core import ROOT, db, event, gh_api, now, project_map, run, settings
+from .domain import BlockReason, ReviewVerdict, WorkspaceStatus
+from .pr_tracking import latest_run, run_pr
 from .storage.records import preserve_pending_reply
-from .core import ROOT, db, event, gh_api, now, orca_json, project_map, run, settings
-from .pr_tracking import latest_run, mirror_orca, run_pr
 
 
 def review_overridden(t, pr) -> bool:
@@ -77,8 +77,16 @@ def review_queue(con=None) -> list[dict]:
     return out
 
 
-VERDICT_LABEL = {"approve": "Looks good", "changes": "Changes requested", "blocked": "Blocked"}
-VERDICT_KO = {"approve": "승인", "changes": "수정 요청", "blocked": "막힘"}
+VERDICT_LABEL = {
+    ReviewVerdict.APPROVE: "Looks good",
+    ReviewVerdict.CHANGES: "Changes requested",
+    ReviewVerdict.BLOCKED: "Blocked",
+}
+VERDICT_KO = {
+    ReviewVerdict.APPROVE: "승인",
+    ReviewVerdict.CHANGES: "수정 요청",
+    ReviewVerdict.BLOCKED: "막힘",
+}
 SHOT_BRANCH = "ticket-pilot-screenshots"
 
 
@@ -103,29 +111,13 @@ def screenshot(url: str, out: str, wait_ms: int = 3000, device: str | None = Non
                repo: str = "."):
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     mods = Path(repo).resolve() / "node_modules"
-    if (mods / "playwright").is_dir():
-        p = subprocess.run(["node", str(Path(__file__).with_name("shot.cjs")), url, out, device or "Desktop Chrome HiDPI",
-                            str(wait_ms), js or ""],
-                           env={**os.environ, "NODE_PATH": str(mods)}, capture_output=True, text=True, timeout=180)
-        if p.returncode:
-            raise SystemExit(f"screenshot failed: {p.stderr.strip()[-800:]}")
-        print(json.dumps({"saved": out}))
-        return
-    if device:
-        raise SystemExit(f"--device needs Playwright installed in {mods} (pass --repo <worktree>)")
-    if not shutil.which("orca"):
+    if not (mods / "playwright").is_dir():
         raise SystemExit(f"no Playwright in {mods} (pass --repo <worktree with Playwright installed>)")
-    # shortcut: Orca fallback is desktop-only and subject to CORS; install Playwright in the repo for more
-    page = orca_json(["tab", "create", "--url", url])["browserPageId"]
-    try:
-        orca_json(["wait", "--page", page, "--timeout", str(wait_ms)])
-        if js:  # e.g. scroll to the area under review
-            orca_json(["eval", "--expression", js, "--page", page])
-            orca_json(["wait", "--page", page, "--timeout", "1000"])
-        data = orca_json(["screenshot", "--format", "png", "--page", page])["data"]
-        Path(out).write_bytes(base64.b64decode(data))
-    finally:
-        orca_json(["tab", "close", "--page", page])
+    p = subprocess.run(["node", str(Path(__file__).with_name("shot.cjs")), url, out, device or "Desktop Chrome HiDPI",
+                        str(wait_ms), js or ""],
+                       env={**os.environ, "NODE_PATH": str(mods)}, capture_output=True, text=True, timeout=180)
+    if p.returncode:
+        raise SystemExit(f"screenshot failed: {p.stderr.strip()[-800:]}")
     print(json.dumps({"saved": out}))
 
 
@@ -256,11 +248,13 @@ def escalate_rework(con, t, cap, dry_run=False, log=print) -> bool:
     if dry_run:
         log(f"--- would ask the owner instead of rework round {cap + 1}: {q}")
         return False
-    mirror_orca(r, "todo", q, unread=True)
     ts = now()
     # rework_at marks this review handled, so the reply relaunches only one agent (unblock), not a rework too
     con.execute("UPDATE reviews SET rework_at=? WHERE id=?", (ts, rv["id"]))
-    con.execute("UPDATE runs SET ws_status='todo', ws_comment=?, updated_at=? WHERE id=?", (q, ts, r["id"]))
+    con.execute(
+        "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=?, updated_at=? WHERE id=?",
+        (WorkspaceStatus.TODO, q, BlockReason.REWORK_CAP, ts, r["id"]),
+    )
     block_id = N.blocked(con, t["gid"], q, pr["repo"])
     event(con, "rework_cap", f"{t['key']}: PR #{pr['number']} still needs changes after {cap} rounds -> asked the owner",
           t["gid"], block_id=block_id)
@@ -314,12 +308,13 @@ def rework(con, t, dry_run=False, log=print) -> bool:
     ts = now()
     con.execute("UPDATE reviews SET rework_at=? WHERE id=?", (ts, rv["id"]))
     # back to in-progress so the review automation waits for the agent's in-review signal
-    con.execute("UPDATE runs SET ws_status='in-progress', ws_comment=?, terminal=?, updated_at=? WHERE id=?",
-                (comment, handle, ts, r["id"]))
+    con.execute(
+        "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
+        (WorkspaceStatus.IN_PROGRESS, comment, handle, ts, r["id"]),
+    )
     event(con, "rework", f"{t['key']}: PR #{pr['number']} {rv['summary'] if rv['source'] == 'check' else 'changes requested'}"
                          f" -> agent relaunched in {r['worktree_name']}", t["gid"])
     con.commit()
-    mirror_orca(r, "in-progress", comment)
     log(f"rework {t['key']} -> {r['repo']}/{r['worktree_name']} terminal={handle}")
     return True
 
@@ -359,14 +354,15 @@ def resolve_conflict(con, t, dry_run=False, log=print) -> bool:
         return False
     ts = now()
     con.execute("UPDATE prs SET conflict_sha=?, conflict_at=? WHERE url=?", (pr["head_sha"], ts, pr["url"]))
-    con.execute("UPDATE runs SET ws_status='in-progress', ws_comment=?, terminal=?, updated_at=? WHERE id=?",
-                (comment, handle, ts, r["id"]))
+    con.execute(
+        "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
+        (WorkspaceStatus.IN_PROGRESS, comment, handle, ts, r["id"]),
+    )
     # a pending dashboard approval cannot merge a conflicting head; the new head needs a fresh review + approval
     con.execute("UPDATE tickets SET approve_requested_at=NULL, approve_error=NULL WHERE gid=?", (t["gid"],))
     event(con, "conflict_rework", f"{t['key']}: PR #{pr['number']} ({(pr['head_sha'] or '')[:7]}) conflicts with "
                                   f"{pr['base']} -> agent relaunched in {r['worktree_name']}", t["gid"])
     con.commit()
-    mirror_orca(r, "in-progress", comment)
     log(f"conflict {t['key']} -> {r['repo']}/{r['worktree_name']} terminal={handle}")
     return True
 
@@ -400,7 +396,7 @@ def unblock(con, t, dry_run=False, log=print) -> bool:
         if (current and current["stage"] == "blocked" and current["milestone_error"] is None
                 and current["reply"] and current["reply"] == t["reply"]
                 and current_run and all(current_run[k] == r[k] for k in (
-                    "id", "repo", "worktree_path", "branch", "ws_status", "ws_comment", "terminal", "state"))):
+                    "id", "repo", "worktree_path", "branch", "ws_status", "ws_comment", "block_reason", "terminal", "state"))):
             return True
         if own_transaction:
             con.rollback()
@@ -419,13 +415,14 @@ def unblock(con, t, dry_run=False, log=print) -> bool:
     block_id = N.preserve_block(con, r)
     preserve_pending_reply(con, t, block_id)
     N.read_blocked(con, t["gid"])
-    con.execute("UPDATE runs SET ws_status='in-progress', ws_comment=?, terminal=?, updated_at=? WHERE id=?",
-                (comment, handle, now(), r["id"]))
+    con.execute(
+        "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
+        (WorkspaceStatus.IN_PROGRESS, comment, handle, now(), r["id"]),
+    )
     con.execute("UPDATE tickets SET reply=NULL WHERE gid=?", (t["gid"],))
     event(con, "unblock", f"{t['key']}: the owner answered -> agent relaunched in {r['worktree_name']}", t["gid"], block_id=block_id)
     restage(con, ticket_gid=t["gid"])
     con.commit()
-    mirror_orca(r, "in-progress", comment)
     log(f"unblock {t['key']} -> {r['repo']}/{r['worktree_name']} terminal={handle}")
     return True
 

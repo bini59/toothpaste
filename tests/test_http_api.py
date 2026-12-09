@@ -1469,6 +1469,10 @@ class DashboardHTTPTest(unittest.TestCase):
             "INSERT INTO tickets(gid, key, name, project_gid, assigned, completed, stage) "
             "VALUES('t1', 'DASH-1', 'Test ticket', 'p1', 1, 0, 'queued')"
         )
+        self.con.execute(
+            "INSERT INTO prs(url, ticket_gid, repo, number, state) "
+            "VALUES('https://github.com/example/dashboard/pull/1', 't1', 'dashboard', 1, 'OPEN')"
+        )
         self.con.commit()
         t0 = time.monotonic()
         ev, data, _ = self._read_sse_frame(resp)

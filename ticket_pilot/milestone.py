@@ -24,6 +24,7 @@ import os
 import re
 
 from .core import db, default_repo, event, feature_base, meta_get, meta_set, now, project_map, repo_rules, run, settings
+from .domain import RunOrigin, TicketSource, WorkspaceStatus, is_milestone_gid, ticket_source
 from . import notifications as N
 from . import runner as R
 from . import notion_membership, notion_stages, notion_tickets, wake
@@ -53,7 +54,7 @@ def has_tag(tags: list[str]) -> bool:
 
 
 def is_ms(gid: str | None) -> bool:
-    return bool(gid) and gid.startswith("ms:")
+    return is_milestone_gid(gid)
 
 
 def ms_gid(parent_gid: str, repo: str) -> str:
@@ -130,16 +131,18 @@ def supported(project: dict, *, for_subtasks: bool = False) -> tuple[bool, str]:
 
 
 def notion_milestone(t) -> bool:
-    return t["gid"].startswith("ms:notion:") or (t["gid"].startswith("notion:") and in_milestone(t))
+    gid = t["gid"]
+    return ticket_source(gid, unwrap_milestone=True) == TicketSource.NOTION and (is_ms(gid) or in_milestone(t))
 
 
 def github_milestone(t) -> bool:
-    return t["gid"].startswith("ms:gh:") or (t["gid"].startswith("gh:") and in_milestone(t))
+    gid = t["gid"]
+    return ticket_source(gid, unwrap_milestone=True) == TicketSource.GITHUB and (is_ms(gid) or in_milestone(t))
 
 
 def on_milestone_branch(t, base: str | None) -> bool:
     # An open subtask PR can still point here after sync clears its relation.
-    return t["gid"].startswith(("notion:", "gh:")) and (base or "").startswith(PREFIX)
+    return ticket_source(t["gid"]) in (TicketSource.NOTION, TicketSource.GITHUB) and (base or "").startswith(PREFIX)
 
 
 def staging_config_error(t, repo: str, *, rules=None) -> str | None:
@@ -664,8 +667,8 @@ def open_pr(con, t, log=print) -> int:
         _gh(["pr", "create", "--repo", gh, "--base", fb, "--head", b, "--title",
              f"[{t['key']}] {t['parent_name'] or t['key']}"[:200], "--body", body], timeout=180)
     if not (r0 and not p0):  # a run without a PR row (refresh failed last time) is reused
-        _insert_run(con, t, {"repo": repo}, wt | {"workspaceStatus": "in-review",
-                                                "comment": f"milestone PR {b} -> {fb}"}, None, "milestone")
+        _insert_run(con, t, {"repo": repo}, wt | {"workspaceStatus": WorkspaceStatus.IN_REVIEW,
+                                                "comment": f"milestone PR {b} -> {fb}"}, None, RunOrigin.MILESTONE)
         con.commit()
     r = con.execute("SELECT r.*, rp.github FROM runs r LEFT JOIN repos rp ON rp.name=r.repo WHERE r.ticket_gid=? "
                     "ORDER BY r.id DESC LIMIT 1", (t["gid"],)).fetchone()

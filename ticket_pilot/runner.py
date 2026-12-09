@@ -1,4 +1,4 @@
-"""Local runner (replaces Orca): ticket worktrees via `git worktree`, agents as detached headless processes.
+"""Local runner: ticket worktrees via `git worktree`, agents as detached headless processes.
 
 An agent is `codex exec`, `claude -p`, or `agy` (settings.agent) started by a small /bin/sh wrapper in its own session, so it
 outlives the tick that launched it. Its handle "<pid> <log path>" is stored in runs.terminal (and in meta.automations
@@ -6,8 +6,8 @@ for the automations' AI steps). The wrapper writes "<log>.exit" with the exit co
 after its process is gone; "<log>.json" keeps the agent name and session id for `tp attach` (resume by hand).
 
 The agent signals completion itself with `tp ws-set` (pipeline.ws_set); an agent that exits without it is handled by
-pr_tracking.agent_exits. A repo's settings `setup` script (what Orca's worktree setup ran: install deps, copy .env) runs
-first, in the same wrapper and log, with TP_/ORCA_ROOT_PATH (main checkout) and TP_/ORCA_WORKTREE_PATH set.
+pr_tracking.agent_exits. A repo's settings `setup` script (install deps, copy .env) runs
+first, in the same wrapper and log, with TP_ROOT_PATH (main checkout) and TP_WORKTREE_PATH set.
 """
 from __future__ import annotations
 
@@ -32,8 +32,7 @@ from .core import DATA, ROOT, feature_base, gh_env, project_map, run, settings
 
 LOGS = DATA / "agents"
 # Full access like the owner's interactive sessions: agents push branches, open PRs and call bin/tp (writes data/tp.db).
-# Hook trust: an untrusted hook used to stop every Orca codex session on a "Hooks need review" screen (2026-10-29);
-# The owner answered "Trust all" there, and headless runs have nobody to answer.
+# Hook trust: headless codex runs have nobody to answer an interactive "Hooks need review" prompt.
 CODEX = ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust"]
 CLAUDE = ["claude", "-p", "--dangerously-skip-permissions"]
 HANDLE = re.compile(r"^(\d+) (/.+\.log)$")
@@ -51,13 +50,13 @@ def repo_extra(repo: str | None) -> dict:
 
 def worktree_base(repo: str) -> str | None:
     """Branch new ticket worktrees start from: the feature base (PRs target it), else the repo's worktree_base
-    setting (what Orca's per-repo base ref was, e.g. staging or dev), else origin's default branch."""
+    setting (e.g. staging or dev), else origin's default branch."""
     return feature_base(repo) or (repo_extra(repo).get("worktree_base") or "").removeprefix("origin/") or None
 
 
 def node_bin() -> str | None:
     """bin dir of nvm's default node. nvm loads only in interactive zsh (~/.zshrc), so launchd processes and the
-    agents' `zsh -lc` commands would not find node, pnpm or yarn from it (Orca handed its interactive env over)."""
+    agents' `zsh -lc` commands would not find node, pnpm or yarn from it."""
     nvm = Path(os.environ.get("NVM_DIR") or Path.home() / ".nvm")
     try:
         want = (nvm / "alias" / "default").read_text().strip().lstrip("v")
@@ -125,7 +124,7 @@ def _git(cwd, *args, check=True, timeout=300):
 
 
 def worktrees(repos) -> list[dict]:
-    """Linked worktrees (main checkouts excluded) of the given repos [(name, path)], Orca-made ones included."""
+    """Linked worktrees (main checkouts excluded) of the given repos [(name, path)]."""
     out = []
     for name, path in repos:
         if not path or not os.path.isdir(path):
@@ -392,10 +391,8 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
     if a["stream_events"]:
         env["TP_STREAM_EVENTS"] = "1"
     if repo_path:
-        for k in ("TP_ROOT_PATH", "ORCA_ROOT_PATH"):
-            env[k] = repo_path
-        for k in ("TP_WORKTREE_PATH", "ORCA_WORKTREE_PATH"):
-            env[k] = cwd
+        env["TP_ROOT_PATH"] = repo_path
+        env["TP_WORKTREE_PATH"] = cwd
     with open(log, "w") as out, open(f"{log}.err" if split_stderr else os.devnull, "w") as err:
         p = subprocess.Popen(["/bin/sh", "-c", script, "sh", *cmd], cwd=cwd, stdout=out,
                              stderr=err if split_stderr else subprocess.STDOUT,
@@ -404,7 +401,7 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
 
 
 def is_handle(handle: str | None) -> bool:
-    """A handle from launch() (Orca terminal handles of runs started before the local runner are not)."""
+    """A handle from launch()."""
     return bool(HANDLE.match(handle or ""))
 
 

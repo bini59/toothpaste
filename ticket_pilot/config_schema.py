@@ -42,7 +42,7 @@ READ_ONLY = ("dashboard_port", "asana_keychain_service")
 # auto_setup: false turns off the automatic worktree prep (.env copy + pnpm/yarn/npm install) for this repo
 # dev: {cmd, port} for the 마일스톤 page's dev server (devserver.py); empty = package.json script / framework default
 # depends_on: repos whose production may need this repo's staging change first (diffs.diff_queue -> the diff reviewer)
-REPO_INFO = ("path", "github", "orca_repo_id", "description", "setup", "worktree_base", "agent", "agent_instructions",
+REPO_INFO = ("path", "github", "description", "setup", "worktree_base", "agent", "agent_instructions",
              "auto_setup", "dev", "depends_on", "garden")
 REPO_KEYS = ("checks", "ci", "review", "deploy", "links")
 DEPLOY_KEYS = {"modes", "merge", "train", "staging", "prod", "via", "version", "pr_into_staging", "preview_label",

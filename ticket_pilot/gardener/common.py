@@ -49,8 +49,6 @@ GARDENER_TITLE_PREFIX = "[gardener]"
 PROSE_AUDIT_TITLE_PREFIX = "[gardener][no-prose]"
 GARDENER_META_KEY = "gardener_runs"
 
-_CLOSED_TICKET_STAGES = frozenset({"done", "closed", "skipped"})
-
 
 class GardenerError(ValueError):
     """Raised on invalid gardener operations or blocked manual audits."""
@@ -271,7 +269,7 @@ def _open_gardener_work(
                 "key": row["key"],
                 "name": row["name"],
                 "url": row["url"],
-                "stage": row["stage"],
+                "stage": row["stage"] or "open",
             })
     return open_tickets, open_prs
 

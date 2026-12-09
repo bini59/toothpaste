@@ -4,7 +4,7 @@ import { DevServerPanel } from "../components/DevServer";
 import { StageBadge } from "../components/StageBadge";
 import { TicketCard } from "../components/TicketCard";
 import { MILESTONE_COLS, ago, busySubtasks, byDue, inProject, milestoneRepo, milestones, type Index, type Milestone } from "../lib";
-import type { Project, State } from "../types";
+import type { Project, Stage, State } from "../types";
 
 interface Props {
   s: State;
@@ -21,7 +21,7 @@ interface Props {
   onReload: () => void;
 }
 
-const colOf = (stage: string) => MILESTONE_COLS.findIndex((c) => c.stages.includes(stage));
+const colOf = (stage: Stage) => MILESTONE_COLS.findIndex((c) => c.stages.includes(stage));
 const counts = (m: Milestone) => MILESTONE_COLS.map((_, i) => m.subtasks.filter((t) => colOf(t.stage) === i).length);
 const finished = (m: Milestone) => m.ms.length > 0 && m.ms.every((t) => t.stage === "done");
 

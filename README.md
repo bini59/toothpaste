@@ -72,12 +72,10 @@ Dashboard: http://127.0.0.1:3032 (setting dashboard_port; launchd agent com.tick
 An automation's AI step is the same headless agent, started in this checkout; at most one runs per automation, and one
 still running after 60 min is stopped. The dashboard's 로그 page shows the snapshot `tp tick` writes (meta.automations).
 Agent logs, prompts and exit codes are in `data/agents/`. `tp attach KEY` prints the command that resumes a ticket's
-agent session by hand (`codex resume <id>` / `claude --resume <id>` / `agy --conversation <id>`). Orca is not needed; runs Orca started before the
-local runner keep reading their status from Orca until tp relaunches them, and cleanup removes their worktrees with
-`orca worktree rm`.
+agent session by hand (`codex resume <id>` / `claude --resume <id>` / `agy --conversation <id>`).
 
 Agents run with the owner's gh login and no sandbox, and the base branches are not protected on GitHub, so the brief's
-"never merge / never push to main or staging" rules are checked after the fact on every scan (`pr_tracking.audit_pushes`):
+"never merge / never push to main or staging" rules are checked after the fact on every scan (`pr_tracking._audit_repo_pushes`):
 a `[KEY] ...` commit of the ticket on main/master/staging/dev/develop/production or the repo's deploy branches while
 its PR is unmerged, or a PR merged while tp's agent for it was running. Either stops the agent, blocks the ticket with
 `BLOCKED: 규칙 위반: ...` (shown as 막힘 even over an approved review) and logs a `violation` event, once per commit/PR.
@@ -460,7 +458,7 @@ patch-equivalent there (`git cherry` in the local clone, after fetching objects 
 ## Worktree cleanup (`ticket_pilot/cleanup.py`)
 
 2026-10-19: once a ticket's change is in production, its worktree goes away right away. Only ticket worktrees
-(`runs.worktree_path`); manually created worktrees (git or Orca) are never touched. Production is the criterion, so a merge into
+(`runs.worktree_path`); manually created git worktrees are never touched. Production is the criterion, so a merge into
 staging/dev is not enough, and cherry-pick releases count. For each merged PR of the worktree (no open PR allowed), against
 the sha production runs now (`track.deployed_sha`):
 
@@ -471,10 +469,9 @@ the sha production runs now (`track.deployed_sha`):
    automation's agent compares the code and records `live` / `not_live` for that deployed sha (`tp cleanup-verdict`).
 
 Safety checks keep the worktree (reason in `cleanups.reason` + a `cleanup` event in 로그): uncommitted changes, local commits in
-neither the PR heads nor production, an open PR from the branch, a ticket agent still running (or an Orca agent not in
-state `done` for worktrees Orca made), or a process listening on a port with its cwd in the worktree (dev server; idle
-agent CLIs are ignored). Removal is `git worktree remove` (no --force; `orca worktree rm` for worktrees Orca made, verified
-with `git worktree list` + the path), then `git branch -D` of the local branch. The run gets `removed_at`.
+neither the PR heads nor production, an open PR from the branch, a ticket agent still running, or a process listening
+on a port with its cwd in the worktree (dev server; idle agent CLIs are ignored). Removal is `git worktree remove`
+(no --force), then `git branch -D` of the local branch. The run gets `removed_at`.
 Results are cached per deployed sha + PR heads, so a worktree is re-compared only after a new production deploy.
 
 Each scan then prunes Docker (2026-10-22; agent test builds filled the disk): build cache and images older than 24h
@@ -582,7 +579,7 @@ Settings are host state (checkout paths, deploy rules), so they live in SQLite, 
 description / `agent` (`{tool, model, effort, ultracode}` for this repo's ticket agents: codex or claude, model name or
 alias, reasoning effort, Claude's ultracode toggle passed as `--settings '{"ultracode": true}'`; empty values = the
 global `agent` tool and the CLI's own config; the 설정 page's 에이전트 section) / `setup` (script run in each new ticket worktree before the agent: install deps, copy `.env` from
-`$TP_ROOT_PATH`; `$ORCA_ROOT_PATH` / `$ORCA_WORKTREE_PATH` work too) / `worktree_base` (start branch when the repo has no
+`$TP_ROOT_PATH`) / `worktree_base` (start branch when the repo has no
 feature base), `checks`, `ci`,
 `review` overrides, deploy rule), `config_projects` + `config_project_repos` (Asana project ↔ repo links, role,
 default), `config_hidden` (hidden Asana projects) and `settings_history`. `core.settings()`, `core.repo_rules()`,
@@ -628,7 +625,7 @@ bin/tp review-queue --json
 bin/tp check [--pr URL [--sha SHA]] [--repo NAME --ref REF]   # tp's own repo checks (see "tp check" below)
 bin/tp config get|set|export|import|history ...              # settings (see "Settings" above)
 bin/tp review-save --pr URL --sha SHA --verdict approve|changes|blocked --summary "..." --file review.md [--shot a.png ...] [--no-post]
-bin/tp screenshot --url URL --out shot.png [--repo WORKTREE] [--device "iPhone 12"] [--js EXPR] [--wait-ms N]   # UI review capture (repo's Playwright, else Orca if installed)
+bin/tp screenshot --url URL --out shot.png [--repo WORKTREE] [--device "iPhone 12"] [--js EXPR] [--wait-ms N]   # UI review capture (repo's Playwright)
 bin/tp tick [--only dispatch review diff cleanup] [--force]   # what launchd runs every minute
 bin/tp ws-set --status in-review|todo --comment "..."         # agent completion signal (from its worktree)
 bin/tp attach KEY                                             # how to resume a ticket's agent session by hand

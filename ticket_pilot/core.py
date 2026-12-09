@@ -1,4 +1,4 @@
-"""Shared plumbing: paths, settings, Asana, gh helpers (and Orca for legacy runs)."""
+"""Shared plumbing: paths, settings, Asana, gh helpers."""
 from __future__ import annotations
 
 import fcntl
@@ -137,7 +137,7 @@ def read_config(con) -> dict | None:
 def write_config(con, doc: dict):
     """Replace the stored settings with doc ({"settings", "project_map"}, the export shape). No commit."""
     st, pm = doc.get("settings") or {}, doc.get("project_map") or {}
-    for t in ("config_global", "config_repos", "config_projects", "config_project_repos", "config_hidden"):
+    for t in ("config_global", "config_repos", "config_project_repos", "config_projects", "config_hidden"):
         con.execute(f"DELETE FROM {t}")
     for i, (k, v) in enumerate(st.items()):
         if k == "deploy":
@@ -256,7 +256,7 @@ def feature_base(repo: str | None, *, rules=None) -> str | None:
 
 
 def project_map() -> dict:
-    """{"repos": {name: {orca_repo_id, path, github, description, checks?, ci?, review?}}, "projects": [...],
+    """{"repos": {name: {path, github, description, checks?, ci?, review?}}, "projects": [...],
     "hidden_projects": {gid: name}}: the old config/project_map.json shape, read from the DB."""
     return json.loads(json.dumps(config()["project_map"]))
 
@@ -308,8 +308,8 @@ def load_map(con, m: dict | None = None):
     con.execute("DELETE FROM repos")
     for name, r in m["repos"].items():
         con.execute(
-            "INSERT INTO repos(name,orca_repo_id,path,github,description) VALUES(?,?,?,?,?)",
-            (name, r.get("orca_repo_id"), os.path.expanduser(r["path"]), r.get("github"), r.get("description")),
+            "INSERT INTO repos(name,path,github,description) VALUES(?,?,?,?)",
+            (name, os.path.expanduser(r["path"]), r.get("github"), r.get("description")),
         )
     con.execute("DELETE FROM project_map")
     for p in m["projects"]:
@@ -331,7 +331,7 @@ def repos_for_project(con, project_gid: str | None):
     if not project_gid:
         return []
     return [dict(r) for r in con.execute(
-        "SELECT pm.*, r.orca_repo_id, r.path, r.github, r.description FROM project_map pm "
+        "SELECT pm.*, r.path, r.github, r.description FROM project_map pm "
         "JOIN repos r ON r.name = pm.repo WHERE pm.project_gid=? ORDER BY pm.is_default DESC", (project_gid,))]
 
 
@@ -578,7 +578,7 @@ def gh_env(base: dict | None = None, required: bool = True) -> dict:
     return env
 
 
-# ---------------------------------------------------------------- Orca / gh / shell
+# ---------------------------------------------------------------- gh / shell
 
 def run(cmd: list[str], cwd: str | None = None, timeout: int = 300, check: bool = True,
         env: dict | None = None, input: str | None = None) -> subprocess.CompletedProcess:
@@ -589,17 +589,6 @@ def run(cmd: list[str], cwd: str | None = None, timeout: int = 300, check: bool 
     if check and p.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd[:4])}... failed ({p.returncode}): {p.stderr.strip()[-800:] or p.stdout.strip()[-800:]}")
     return p
-
-
-def orca_json(args: list[str], timeout: int = 300) -> dict:
-    p = run(["orca", *args, "--json"], timeout=timeout, check=False)
-    try:
-        j = json.loads(p.stdout)
-    except json.JSONDecodeError as e:
-        raise RuntimeError(f"orca {' '.join(args[:3])}: non-JSON output: {p.stdout[-400:]} {p.stderr[-400:]}") from e
-    if not j.get("ok", False):
-        raise RuntimeError(f"orca {' '.join(args[:3])}: {json.dumps(j.get('error') or j)[:800]}")
-    return j["result"]
 
 
 def gh_api(method: str, path: str, body: dict | None = None, timeout: float = 120) -> dict:

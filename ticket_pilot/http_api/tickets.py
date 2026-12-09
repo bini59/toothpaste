@@ -61,6 +61,7 @@ def _state(con) -> dict:
                       OR gid IN ({','.join('?' for _ in staged_gids)})""", *staged_gids)
     landed = MS.landed_parents(con)
     for t in tickets:
+        t["stage"] = t["stage"] or "open"
         if t["stage"] == "needs_staging" and (repo := P.chosen_repo(con, t)):
             t["staging_config_error"] = MS.staging_config_error(t, repo["repo"])
         elif t["stage"] == "blocked":
@@ -95,7 +96,7 @@ def _state(con) -> dict:
                  "version": version(con)},
         "staging_diffs": rows("SELECT * FROM staging_diffs ORDER BY repo"),
         "tickets": tickets,
-        "runs": rows("SELECT id,ticket_gid,repo,worktree_name,worktree_path,branch,terminal,ws_status,ws_comment,state,origin,created_at,updated_at FROM runs"),
+        "runs": rows("SELECT id,ticket_gid,repo,worktree_name,worktree_path,branch,terminal,ws_status,ws_comment,block_reason,state,origin,created_at,updated_at FROM runs"),
         "prs": prs,
         "staged_pr_urls": staged_pr_urls,
         "repos": [{**r, **factory_repo(r["name"])} for r in rows("SELECT * FROM repos")],

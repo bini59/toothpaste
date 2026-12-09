@@ -37,7 +37,7 @@ Work in this repo (329_ticket_pilot). Use `bin/tp`.
       - Start the app from `worktree_path` the way its README/AGENTS.md says (dev server in the background on a free port).
         Worktrees often lack `.env`: load the main checkout's (`repo_path`) into the server's shell instead of copying it. If the configured API is a local backend that isn't running, point the API URL env var at a public read-only API rather than reviewing empty/skeleton screens.
       - For each affected screen: `bin/tp screenshot --repo <worktree_path> --url <url> --out data/reviews/shots/<github with / replaced by _>-<number>-<head_sha first 7>/<NN-short-name>.png`
-        (file names become captions, e.g. `01-login-page.png`). With `--repo` it uses that repo's Playwright (CORS off, so a localhost app can call a remote API); without Playwright it falls back to Orca's browser when Orca is installed.
+        (file names become captions, e.g. `01-login-page.png`). With `--repo` it uses that repo's Playwright (CORS off, so a localhost app can call a remote API).
         `--device "iPhone 12"` for mobile bugs, `--js "<expr>"` to scroll to the area or click before capture, `--wait-ms` for slow pages.
         Remove the Next.js dev overlay in `--js` (`document.querySelectorAll('nextjs-portal').forEach(e=>e.remove())`). For invisible changes (aria-label, alt, title), draw the attribute values onto the page in `--js` so the shot proves them.
       - For visual bug fixes, also capture the same screen from the base branch (the main checkout at `repo_path` when it sits at the PR's merge-base) as a before/after pair.

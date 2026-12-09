@@ -1,3 +1,42 @@
+export type Stage =
+  | "conflict"
+  | "rework"
+  | "queued"
+  | "needs_repo"
+  | "unmapped"
+  | "waiting_dep"
+  | "milestone_error"
+  | "needs_staging"
+  | "ms_hold"
+  | "collecting"
+  | "dispatched"
+  | "in_progress"
+  | "blocked"
+  | "agent_done"
+  | "pr_open"
+  | "reviewed"
+  | "approving"
+  | "milestone"
+  | "deploying"
+  | "staged"
+  | "merged"
+  | "done"
+  | "closed"
+  | "skipped"
+  | "open";
+
+type RunState = "active" | "finished" | "abandoned";
+type RunOrigin = "dispatch" | "adopt" | "milestone";
+type WorkspaceStatus = "todo" | "in-progress" | "in-review" | "completed";
+type BlockReason = "blocked" | "violation" | "agent_exit" | "agent_timeout" | "rework_cap" | "check_fail";
+type PRState = "OPEN" | "MERGED" | "CLOSED";
+type PRMergeable = "MERGEABLE" | "CONFLICTING";
+export type CheckStatus = "running" | "pass" | "fail" | "flaky" | "timeout" | "error" | "ci_pending";
+export type ReviewVerdict = "approve" | "changes" | "blocked";
+type StagingDiffVerdict = "ready" | "building" | "broken" | "none" | "error";
+export type ReleaseStatus = "requested" | "pending" | "running" | "deploying" | "done" | "aborted" | "failed" | "cancelled" | "empty";
+type ConfigCheckStatus = "running" | "pass" | "fail" | "error";
+
 export interface Ticket {
   gid: string;
   key: string;
@@ -19,7 +58,7 @@ export interface Ticket {
   open_deps: number;
   completed: number;
   assigned: number;
-  stage: string;
+  stage: Stage;
   repo_override: string | null;
   skip: number;
   approve_requested_at: string | null;
@@ -46,10 +85,12 @@ interface Run {
   worktree_name: string;
   worktree_path: string | null;
   branch: string | null;
-  ws_status: string | null;
+  terminal: string | null;
+  ws_status: WorkspaceStatus | null;
   ws_comment: string | null;
-  state: string | null;
-  origin: string | null;
+  block_reason: BlockReason | null;
+  state: RunState | null;
+  origin: RunOrigin | null;
   created_at: string;
   updated_at: string;
 }
@@ -59,12 +100,12 @@ export interface PR {
   url: string;
   number: number;
   title: string | null;
-  state: string;
+  state: PRState;
   is_draft: number;
   head_sha: string | null;
   /** Verdicts for this head, with and without check-generated reviews. */
-  head_verdict: Review["verdict"] | null;
-  head_ai_verdict: Review["verdict"] | null;
+  head_verdict: ReviewVerdict | null;
+  head_ai_verdict: ReviewVerdict | null;
   latest_review_summary: string | null;
   rework_count: number;
   base: string | null;
@@ -75,7 +116,7 @@ export interface PR {
   prod_at: string | null;
   prod_note: string | null;
   /** GitHub mergeability vs its base; null = not computed yet (scan re-reads it every 5 min) */
-  mergeable: "MERGEABLE" | "CONFLICTING" | null;
+  mergeable: PRMergeable | null;
   /** open PRs only: tp's own checks of the head commit (checks.py) */
   checks?: PrChecks;
   /** Milestone routing reason shown in place of a direct deploy action on an open PR. */
@@ -87,7 +128,7 @@ export interface CheckRow {
   id: number;
   name: string;
   cmd: string;
-  status: "running" | "pass" | "fail" | "flaky" | "timeout" | "error" | "ci_pending";
+  status: CheckStatus;
   exit_code: number | null;
   duration_s: number | null;
   /** data/checks/... log, or the GitHub details URL for CI repos */
@@ -106,7 +147,7 @@ export interface Review {
   id: number;
   ticket_gid: string;
   pr_url: string;
-  verdict: "approve" | "changes" | "blocked";
+  verdict: ReviewVerdict;
   summary: string;
   body: string;
   comment_url: string | null;
@@ -119,7 +160,6 @@ export interface Review {
 }
 interface Repo {
   name: string;
-  orca_repo_id: string;
   path: string;
   github: string | null;
   description: string | null;
@@ -161,13 +201,10 @@ export interface LanMe {
   public_url?: string | null;
 }
 /** 설정 → 고급 "외부 공개" (TP-166): the cloudflared container's state */
-export interface TunnelStatus {
+export type TunnelStatus =
   /** TP-172: false in host mode, the only field then */
-  docker?: false;
-  public_url: string | null;
-  running: boolean;
-  connections: number;
-}
+  | { docker: false }
+  | { docker?: true; public_url: string | null; running: boolean; connections: number };
 export interface LanStatus {
   enabled: boolean;
   org: string;
@@ -252,12 +289,12 @@ export interface DiffItem {
   key?: string;
   title?: string;
   url?: string;
-  stage?: string;
+  stage?: Stage;
   msg?: string;
   /** already in production through a cherry-pick */
   live?: boolean;
 }
-/** diffs.py: production vs staging per repo (Orca automation "ticket-pilot: staging diff") */
+/** diffs.py: production vs staging per repo ("ticket-pilot: staging diff") */
 export interface StagingDiff {
   repo: string;
   github: string;
@@ -268,7 +305,7 @@ export interface StagingDiff {
   hotfixes: number | null;
   via_ahead: number | null;
   pipeline: string | null;
-  verdict: "ready" | "building" | "broken" | "none" | "error";
+  verdict: StagingDiffVerdict;
   oldest_at: string | null;
   items_json: string | null;
   error: string | null;
@@ -301,7 +338,7 @@ export interface Release {
   repo: string;
   github: string | null;
   /** train rows: pending | deploying | done | aborted | failed | empty; dashboard deploys add requested | running | cancelled */
-  status: "requested" | "running" | "pending" | "deploying" | "done" | "aborted" | "failed" | "empty" | "cancelled";
+  status: ReleaseStatus;
   /** null = weekday train */
   mode: Mode | null;
   ticket_gid: string | null;
@@ -446,7 +483,6 @@ export interface RepoGardenConf {
 export interface RepoConf {
   path: string | null;
   github: string | null;
-  orca_repo_id: string | null;
   description: string | null;
   /** shell script run in each new ticket worktree before the agent starts (deps, .env) */
   setup?: string | null;
@@ -464,7 +500,7 @@ export interface RepoConf {
   checks: CheckCmd[];
   ci: boolean;
   review: { max_rework_rounds?: number | string | null };
-  garden?: RepoGardenConf | null;
+  garden?: Partial<RepoGardenConf> | null;
   deploy: DeployRule | null;
   links: RepoLink[];
   [k: string]: unknown;
@@ -524,7 +560,7 @@ export interface NotionFilters {
   tag_option?: string;
   status_property?: string;
   status_option?: string;
-  stage_statuses?: Record<string, string>;
+  stage_statuses?: Partial<Record<Stage, string>>;
 }
 /** project.<id> (TP-91): a project's own name, where its tickets come from, and its repos */
 export interface ProjectConf {
@@ -555,7 +591,7 @@ export interface HistoryRow {
 interface TrialResult {
   name: string;
   cmd: string;
-  status: string;
+  status: CheckStatus;
   exit_code: number | null;
   duration_s: number;
   log: string;
@@ -565,7 +601,7 @@ export interface TrialRun {
   repo: string;
   ref: string;
   sha: string | null;
-  status: "running" | "pass" | "fail" | "error";
+  status: ConfigCheckStatus;
   results: TrialResult[];
   error: string | null;
   started_at: string;
@@ -982,7 +1018,7 @@ interface GardenerOpenTicket {
   key: string;
   name: string;
   url: string | null;
-  stage: string;
+  stage: Stage;
 }
 
 interface GardenerOpenPr {
@@ -1111,7 +1147,7 @@ export interface ReviewFinding {
   repo: string;
   pr_url: string;
   head_sha: string;
-  category: ReviewFindingCategory | string;
+  category: ReviewFindingCategory;
   path: string;
   symbol: string;
   summary: string;

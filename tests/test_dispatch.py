@@ -268,8 +268,7 @@ class DispatchTest(DispatchFixture):
         self.assertEqual(self.run_dispatch(), [])
         self.existing[0] = self.existing[0] | {"checkout_id": "manual"}
         P.set_skip("A", True)
-        with mock.patch.object(cleanup, "_ps_entries", return_value={}), \
-                mock.patch.object(cleanup, "docker_prune"), mock.patch.object(cleanup, "remove") as remove:
+        with mock.patch.object(cleanup, "docker_prune"), mock.patch.object(cleanup, "remove") as remove:
             self.assertEqual(cleanup.cleanup_scan(log=lambda *_: None)["removed"], 0)
             remove.assert_not_called()
 
@@ -284,8 +283,7 @@ class DispatchTest(DispatchFixture):
         path = self.existing[0]["path"]
         core.meta_set(self.con, f"dispatch_pending:{path}", {"ticket_gid": "A", "repo": "app", "branch": "tp/a", "base": "dev"})
         P.set_skip("A", True)
-        with mock.patch.object(cleanup, "_ps_entries", return_value={}), \
-                mock.patch.object(cleanup, "docker_prune"), mock.patch.object(cleanup, "remove") as remove:
+        with mock.patch.object(cleanup, "docker_prune"), mock.patch.object(cleanup, "remove") as remove:
             self.assertEqual(cleanup.cleanup_scan(log=lambda *_: None)["removed"], 0)
             remove.assert_not_called()
 
@@ -301,7 +299,6 @@ class DispatchTest(DispatchFixture):
         path = self.existing[0]["path"]
         P.set_skip("A-B", True)
         with mock.patch.object(runner, "root", return_value=self.root), \
-                mock.patch.object(cleanup, "_ps_entries", return_value={}), \
                 mock.patch.object(cleanup, "_listening_in", return_value=["test server"]) as listeners, \
                 mock.patch.object(cleanup, "docker_prune"), \
                 mock.patch.object(cleanup, "remove", return_value="removed") as remove:
@@ -329,8 +326,7 @@ class DispatchTest(DispatchFixture):
         self.assertEqual(self.run_dispatch(only="A-B"), [])
         self.existing[0]["branch"] = "manual-branch"
         P.set_skip("A-B", True)
-        with mock.patch.object(cleanup, "_ps_entries", return_value={}), \
-                mock.patch.object(cleanup, "docker_prune"), mock.patch.object(cleanup, "remove") as remove:
+        with mock.patch.object(cleanup, "docker_prune"), mock.patch.object(cleanup, "remove") as remove:
             self.assertEqual(cleanup.cleanup_scan(log=lambda *_: None)["removed"], 0)
             remove.assert_not_called()
         self.assertEqual(self.run_dispatch(only="A B"), ["A B"])
@@ -346,7 +342,6 @@ class DispatchTest(DispatchFixture):
             self.existing[0] = self.existing[0] | {"checkout_id": "manual"}
 
         with mock.patch.object(runner, "root", return_value=self.root), \
-                mock.patch.object(cleanup, "_ps_entries", return_value={}), \
                 mock.patch.object(cleanup, "_listening_in", return_value=[]), \
                 mock.patch.object(cleanup, "docker_prune"), \
                 mock.patch.object(cleanup.worktree_dev, "stop", side_effect=replace_checkout), \
@@ -423,8 +418,7 @@ class DispatchGitTest(DispatchFixture):
         reserved = f"dispatch_pending:{path}"
         self.assertIsNotNone(core.meta_get(self.con, reserved))
         P.set_skip("A-B", True)
-        with mock.patch.object(cleanup, "_ps_entries", return_value={}), \
-                mock.patch.object(cleanup, "_listening_in", return_value=[]), \
+        with mock.patch.object(cleanup, "_listening_in", return_value=[]), \
                 mock.patch.object(cleanup, "docker_prune"):
             with mock.patch.object(cleanup, "_drop_branch", side_effect=OSError("branch deletion failed")):
                 cleanup.cleanup_scan(log=lambda *_: None)

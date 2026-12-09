@@ -378,7 +378,7 @@ if (args.includes('build')) {
             runs = [{"ticket_gid": "t1", "key": "T-1", "repo": "site", "repo_path": str(self.root),
                      "branch": "tp/t-1", "github": "org/site"}]
             stats = {"checked": 0, "removed": 0}
-            cleanup._clean_skipped(self.con, str(self.wt), runs, {}, {}, True, stats, lambda s: None)
+            cleanup._clean_skipped(self.con, str(self.wt), runs, {}, True, stats, lambda s: None)
             self.assertEqual(stats["removed"], 1)
         self.assertTrue(devserver.port_open(managed["port"]))
         # A second listener in this worktree must still keep it, even if it uses the same executable.
@@ -387,7 +387,7 @@ if (args.includes('build')) {
                                "s.listen(); print(s.getsockname()[1]); sys.stdin.read()"], cwd=self.wt,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as foreign:
             self.assertTrue(foreign.stdout.readline().strip().isdigit())
-            self.assertIn(str(foreign.pid), cleanup._busy(self.con, str(self.wt), {}, {}))
+            self.assertIn(str(foreign.pid), cleanup._busy(self.con, str(self.wt), {}))
             foreign.stdin.close()
         with mock.patch.object(cleanup.R, "remove") as remove:
             remove.side_effect = lambda *a, **kw: self.assertFalse(devserver.port_open(managed["port"]))

@@ -217,7 +217,7 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
               const pending = pendingItems(d);
               const liveN = items.filter((i) => i.live).length;
               const kinds = (k: string) => pending.filter((i) => i.kind === k).length;
-              const [vl, vs] = DIFF_VERDICT[d.verdict] ?? [d.verdict, "draft"];
+              const [vl, vs] = DIFF_VERDICT[d.verdict];
               const noteFresh = !!d.note_md && d.note_head === d.staging_head;
               return (
                 <Card key={d.repo} className="flex min-w-0 flex-col gap-2.5 px-5 py-4">
@@ -285,7 +285,7 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
           <Table head={["#", "방식", "레포", "대상", "단계", "요청", ""]}>
             {live.map((r) => {
               const prs = JSON.parse(r.prs_json || "[]") as { url: string; number: number; key: string; title: string }[];
-              const [label, status] = REL_STATUS[r.status] ?? [r.status, "draft"];
+              const [label, status] = REL_STATUS[r.status];
               return (
                 <tr key={r.id}>
                   <td className="whitespace-nowrap text-text-muted">{r.id}</td>
@@ -437,7 +437,7 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
           <Table head={["날짜", "방식", "레포", "상태", "포함 PR", "배포 PR", "사유", "완료"]}>
             {history.map((r) => {
               const prs = JSON.parse(r.prs_json || "[]") as { url: string; number: number; key: string; title: string }[];
-              const [label, status] = REL_STATUS[r.status] ?? [r.status, "draft"];
+              const [label, status] = REL_STATUS[r.status];
               return (
                 <tr key={r.id}>
                   <td className="whitespace-nowrap">{r.day}</td>
