@@ -112,7 +112,7 @@ def cmd_attach(a):
         raise SystemExit(f"{t['key']} has no run")
     h = r["terminal"]
     if not runner.is_handle(h):
-        raise SystemExit(f"{t['key']}: started by Orca ({h or 'no agent'}); open its worktree in Orca: {r['worktree_path']}")
+        raise SystemExit(f"{t['key']}: no local runner handle ({h or 'no agent'}); worktree: {r['worktree_path']}")
     alive, code = runner.agent_state(h)
     a = runner.settings_of(h)
     how = " ".join(str(x) for x in (a.get("agent"), a.get("model"), a.get("effort"), "ultracode" if a.get("ultracode") else None) if x)
@@ -736,12 +736,12 @@ def main(argv=None):
         sub.add_argument("--worktree", type=Path, required=True, help="ticket worktree path")
         if op == "start":
             sub.add_argument("--port", type=int, help="preferred port (default: detect from the repo)")
-    sc = sp.add_parser("screenshot", help="capture a URL into a PNG (the repo's Playwright; Orca's browser as fallback)")
+    sc = sp.add_parser("screenshot", help="capture a URL into a PNG (using the repo's Playwright)")
     sc.add_argument("--url", required=True)
     sc.add_argument("--out", required=True)
     sc.add_argument("--wait-ms", type=int, default=3000)
     sc.add_argument("--device", help='Playwright device, e.g. "iPhone 12" (default: desktop)')
-    sc.add_argument("--repo", default=".", help="worktree; uses its Playwright if installed, else Orca's browser")
+    sc.add_argument("--repo", default=".", help="worktree whose Playwright installation is used")
     sc.add_argument("--js", help="JS to run before capture, e.g. scroll")
     sc.set_defaults(fn=lambda a: review.screenshot(a.url, a.out, a.wait_ms, a.device, a.js, a.repo))
 

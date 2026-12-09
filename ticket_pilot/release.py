@@ -27,7 +27,7 @@ from . import notifications as N
 from . import wake
 from .core import asana, current_actor, db, event, gh_json, meta_get, now, repo_rules, run, settings, train_repos
 from .pipeline import active_release_pr_urls, restage
-from .pr_tracking import VIOLATION, latest_run, mirror_orca, run_pr
+from .pr_tracking import VIOLATION, latest_run, run_pr
 from .release_checks import AwaitingTests, PUBLIC_REPOSITORY, StagingAdvanced, merge_deployment_pr
 from .review import review_overridden
 
@@ -185,14 +185,6 @@ def _apply_override_review(con, t, pr, verdict: str, reason: str):
                                   f"verdict '{verdict}': {reason}", t["gid"])
 
 
-def _override_review(con, t, reason: str):
-    """Record the owner's reason to merge the open PR's head although the AI review said 'blocked' or 'changes'
-    (TP-99; that commit only, a new commit needs a new review). Logged as an event and a PR comment."""
-    pr, verdict = _validate_override_review(con, t)
-    _apply_override_review(con, t, pr, verdict, reason)
-    return pr, verdict
-
-
 def _comment_review_override(con, pr, verdict: str, reason: str):
     """Posted before the commit transaction: a refused approval does not write to the DB, and a failed comment
     refuses the whole approval without holding a SQLite write lock during the GitHub request."""
@@ -343,8 +335,6 @@ def process_approvals(log=print) -> int:
                 merged += 1
                 log(f"approved {t['key']}: PR #{pr['number']} merged into {stg}")
                 con.commit()
-                if r:
-                    mirror_orca(r, "completed", f"PR #{pr['number']} merged to {stg}; waits for prod release")
                 continue
             except _Retry as e:
                 log(f"approve {t['key']}: PR #{pr['number']} {e}; retry next tick")

@@ -105,7 +105,6 @@ test("Gardener UI adheres to design tokens, helpers preserve repo fields, and al
     const repoConf = {
       path: "/tmp/tp",
       github: "example/toothpaste",
-      orca_repo_id: null,
       description: "치약",
       checks: [{ name: "test", cmd: "npm test" }],
       ci: true,

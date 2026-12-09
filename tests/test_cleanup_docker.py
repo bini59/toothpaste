@@ -103,7 +103,7 @@ class ComposeDownTest(unittest.TestCase):
         return [json.loads(ln) for ln in f.read_text().splitlines()] if f.exists() else []
 
     def remove(self, side_effect=None):
-        with mock.patch.object(cleanup.worktree_dev, "stop"), mock.patch.object(cleanup, "_legacy", return_value=False), \
+        with mock.patch.object(cleanup.worktree_dev, "stop"), \
                 mock.patch.object(cleanup.R, "remove", side_effect=side_effect) as remove, \
                 mock.patch.object(cleanup, "_drop_branch", return_value="로컬 브랜치 없음"):
             return cleanup.remove(self.con, str(self.wt), self.main, ""), remove

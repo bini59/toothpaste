@@ -275,7 +275,7 @@ def _validate_repos(pm: dict, oldrepos: dict, work_tool: str | None, err: list[s
             changed = (oldrepos.get(name) or {}).get("path") != e["path"]
             if changed and not Path(os.path.expanduser(e["path"])).is_dir():
                 err.append(f"{p}.path: 폴더가 없어요 ({e['path']})")
-        for k in ("orca_repo_id", "setup", "worktree_base", "agent_instructions"):
+        for k in ("setup", "worktree_base", "agent_instructions"):
             need(e.get(k) is None or isinstance(e[k], str), f"{p}.{k}", "문자열이어야 해요")
         need(e.get("auto_setup") in (None, True, False), f"{p}.auto_setup", "true/false여야 해요")
         dv = e.get("dev")

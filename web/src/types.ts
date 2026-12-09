@@ -119,7 +119,6 @@ export interface Review {
 }
 interface Repo {
   name: string;
-  orca_repo_id: string;
   path: string;
   github: string | null;
   description: string | null;
@@ -257,7 +256,7 @@ export interface DiffItem {
   /** already in production through a cherry-pick */
   live?: boolean;
 }
-/** diffs.py: production vs staging per repo (Orca automation "ticket-pilot: staging diff") */
+/** diffs.py: production vs staging per repo ("ticket-pilot: staging diff") */
 export interface StagingDiff {
   repo: string;
   github: string;
@@ -446,7 +445,6 @@ export interface RepoGardenConf {
 export interface RepoConf {
   path: string | null;
   github: string | null;
-  orca_repo_id: string | null;
   description: string | null;
   /** shell script run in each new ticket worktree before the agent starts (deps, .env) */
   setup?: string | null;

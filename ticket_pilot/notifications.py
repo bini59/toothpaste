@@ -23,8 +23,6 @@ from . import chat as CH
 from . import milestone as M
 from .core import db, event, now, settings
 from .storage.records import (
-    NOTIFICATION_KIND_PRIORITY,
-    NOTIFICATION_PRIORITIES,
     NOTIFICATION_PRIORITY_RANK,
     NOTIFICATION_PRIORITY_SET,
     infer_notification_priority,
@@ -32,10 +30,8 @@ from .storage.records import (
     resolve_notification_priority,
 )
 
-PRIORITIES = NOTIFICATION_PRIORITIES
 PRIORITY_SET = NOTIFICATION_PRIORITY_SET
 PRIORITY_RANK = NOTIFICATION_PRIORITY_RANK
-KIND_PRIORITY = NOTIFICATION_KIND_PRIORITY
 REVIEW_KINDS = frozenset({"review", "review_approved", "review_changes"})
 infer_priority = infer_notification_priority
 resolve_priority = resolve_notification_priority

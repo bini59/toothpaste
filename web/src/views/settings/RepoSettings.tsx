@@ -527,7 +527,7 @@ export const REPO_SECTIONS: SectionDef[] = [
 ];
 
 const EMPTY_REPO: RepoConf = {
-  path: null, github: null, orca_repo_id: null, description: null, checks: [], ci: false, review: {}, deploy: null, links: [],
+  path: null, github: null, description: null, checks: [], ci: false, review: {}, deploy: null, links: [],
 };
 
 /** Provides the selected repo's draft and one section to the project settings layout. */

@@ -70,7 +70,7 @@ export const liveReleaseOf = (s: State, gid: string) =>
 
 const today = () => new Date().toISOString().slice(0, 10);
 
-/** monitoring roles: one Orca automation each (matched by name); events by meaning, not by which automation emitted them.
+/** monitoring roles: one automation each (matched by name); events by meaning, not by which automation emitted them.
  * `stage` events are noisy and belong to nobody, so they only show in the full log. */
 export const ROLES = {
   dispatch: {

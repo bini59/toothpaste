@@ -18,13 +18,12 @@ from . import notifications as N
 from . import notion, notion_stages, notion_tickets, pr_tracking, review, wake  # noqa: F401
 from .briefs import slug  # noqa: F401
 from .dispatch import chosen_repo, dispatch, resume_staging_error  # noqa: F401
-from .pr_tracking import VIOLATION, latest_run, legacy, repo_paths, run_pr
+from .pr_tracking import VIOLATION, latest_run, repo_paths, run_pr
 from .review import escalate_rework, max_rework_rounds, resolve_conflict, review_overridden, review_queue, rework, unblock  # noqa: F401
 from .runner import repo_extra
 from .storage.records import preserve_pending_reply
 from .ticket_sync import ISSUE_LABEL, field, issue_ref, issue_repos, sync  # noqa: F401
 
-ACTIVE_STAGES = ("dispatched", "in_progress")
 STAGE_ORDER = [
     "conflict", "rework", "queued", "needs_repo", "unmapped", "waiting_dep", "milestone_error", "needs_staging",
     "ms_hold", "collecting", "dispatched", "in_progress",
@@ -416,8 +415,6 @@ def drop(ticket_ref: str):
     # best effort: the run is abandoned either way, a still-running agent just finishes into the void
     if R.is_handle(r["terminal"]):
         R.stop(r["terminal"])
-    elif legacy(r) and r["worktree_path"]:
-        run(["orca", "terminal", "close", "--worktree", f"path:{r['worktree_path']}", "--all", "--json"], timeout=60, check=False)
     block_id = N.preserve_block(con, r)
     preserve_pending_reply(con, t, block_id)
     con.execute("UPDATE runs SET state='abandoned', updated_at=? WHERE id=?", (now(), r["id"]))

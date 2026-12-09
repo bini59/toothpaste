@@ -1,4 +1,4 @@
-"""Production vs staging diff per repo (Orca automation "ticket-pilot: staging diff").
+"""Production vs staging diff per repo (automation "ticket-pilot: staging diff").
 
 Precheck (`tp precheck-diff`, deterministic, read-only on GitHub/AWS):
   for every repo whose deploy rule has a staging branch: compare <prod>...<staging>, group the commits into
