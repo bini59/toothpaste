@@ -49,6 +49,7 @@ strict = [
   "ticket_pilot/cli_pipeline.py",
   "ticket_pilot/config_runtime.py",
   "ticket_pilot/contracts.py",
+  "ticket_pilot/core.py",
   "ticket_pilot/dev_ports.py",
   "ticket_pilot/doctor.py",
   "ticket_pilot/domain.py",
