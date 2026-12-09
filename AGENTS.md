@@ -2,14 +2,31 @@
 
 ticket-pilot (`bin/tp`, `web/`): ticket -> worktree + headless agent -> PR -> AI review -> deploy. See `README.md`.
 
-- **User flow**: PRs changing tags, stages, approvals, deploys, or screens must also update `docs/guide.md` (`tp guide` / dashboard help).
-- **Host & automation boundaries**: Keep the host checkout on `main`; do ticket work in worktrees. Releases (`release.py`, `deploy.py`), milestone merges (`milestone.py`), and worktree removals (`cleanup.py`) run only in host code — never merge PRs, `staging -> main`, or milestone branches, deploy, or remove worktrees from an automation prompt or agent.
-- **Asana**: Read-only except production-verified completion (`release.finalize`, `track.py`) and `tp asana` (`global.agent_asana_write`). Do not add other writes unless asked.
-- **CI & cross-platform**: `staging-ci` and `test` run parallel tests on Ubuntu and macOS (`Path.resolve()` temp paths, SQLite parity, deadline polling, port `0`); `docker`/`mode` jobs run only on `staging -> main` PRs (`test.yml`).
+## 판단이 필요한 규칙
+
+- **User flow**: 태그·단계·승인·배포·화면의 동작 설명·카피 변경은 `docs/guide.md`도 함께 갱신합니다(`tp guide` / 대시보드 도움말).
+- **Host & automation boundaries**: 호스트 체크아웃은 `main`에 두고 티켓 작업은 worktree에서 수행합니다. 릴리즈(`release.py`, `deploy.py`), 마일스톤 머지(`milestone.py`), worktree 정리(`cleanup.py`)는 호스트 코드에서만 실행합니다.
+- **Asana**: 요청이 없는 한 새 쓰기 경로를 추가하지 마세요.
+
+## 규칙 ↔ 강제 장치
+
+| 규칙 | 강제 장치 |
+|---|---|
+| `STAGE_ORDER`·CLI·네비게이션 ↔ `docs/guide.md` 동기화 | `tests/test_repo_invariants.py` (`test_guide_sync_with_stages_cli_and_navigation`) |
+| `prompts/automation_*.md` 금지 명령 차단(머지·push·배포·worktree 삭제) | `tests/test_repo_invariants.py` (`check_worktree_remove_prompt`) |
+| Python stdlib 전용 런타임 & 신규 파일 pyright strict | `tests/test_repo_invariants.py` (`check_stdlib_imports`, `check_pyright_config`) |
+| Asana 쓰기 경계·토큰 비노출 / worktree 삭제 allowlist | `tests/test_repo_invariants.py` (`check_asana_*`, `check_worktree_remove_py`) |
+| 테스트 위생(고정 포트·`WITHOUT ROWID`·미해결 `tempfile`·긴 `sleep`) | `tests/test_repo_invariants.py` (`test_test_hygiene_invariants`) |
+| `staging-ci` & `test` 워크플로 게이트·OSS·Docker/mode 검증 | `.github/workflows/staging-ci.yml`, `test.yml`, `check_ci_workflows` |
+| Web 타입·린트·미사용 코드·hermetic 빌드 | `web/tsconfig.json`, `web/biome.json`, `web/knip.json`, `npm run check` |
+
 - **Offline sync test**:
   `TP_DB=/tmp/x.db bin/tp config set global.asana_workspace_gid '"1"'`
   `TP_DB=/tmp/x.db TP_ASANA_FIXTURE=<json> bin/tp sync`
 - **Checks**:
-  `python3 scripts/run_unit_tests.py`
+  `ruff check .`
+  `pyright`
+  `python3 scripts/run_unit_tests.py --changed` (빠른 증분 테스트)
+  `python3 scripts/run_unit_tests.py` (전체 테스트)
   `cd web && npm ci && npm run build && npm run check`
   `scripts/oss-check.sh`

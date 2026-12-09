@@ -26,6 +26,7 @@ import socket
 import subprocess
 import threading
 import time
+from collections.abc import Collection
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -291,7 +292,7 @@ def _no_listener(port: int) -> bool:
     return not port_open(port) and not listeners(port)
 
 
-def free_port(start: int, skip: set[int] = frozenset(), *, available=_no_listener) -> int:
+def free_port(start: int, skip: Collection[int] = frozenset(), *, available=_no_listener) -> int:
     for offset in range(1, 200):
         p = 1024 + (start - 1024 + offset) % (65536 - 1024)
         if p not in skip and available(p):

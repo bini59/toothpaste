@@ -41,8 +41,8 @@ class CrontabTest(unittest.TestCase):
             "@reboot /opt/run.sh\nbroken line\n")
         self.assertEqual([j["name"] for j in jobs], ["backup.sh", "python3", "run.sh"])
         self.assertEqual(jobs[0]["schedule"], "10분마다")
-        self.assertEqual([l["path"] for l in jobs[0]["logs"]], ["/tmp/backup.log"])
-        self.assertEqual([(l["path"], l["label"]) for l in jobs[1]["logs"]], [("/tmp/x.err", "stderr")])
+        self.assertEqual([line["path"] for line in jobs[0]["logs"]], ["/tmp/backup.log"])
+        self.assertEqual([(line["path"], line["label"]) for line in jobs[1]["logs"]], [("/tmp/x.err", "stderr")])
         self.assertEqual(jobs[2]["logs"], [])
 
 
@@ -75,7 +75,7 @@ class LaunchdTest(unittest.TestCase):
                     mock.patch.object(S, "_run", lambda a: lc.get(tuple(a), "")):
                 [job] = S.collect()["jobs"]
                 self.assertEqual((job["status"], job["last_exit"], job["schedule"]), ("failed", 1, "1시간마다"))
-                self.assertEqual([(l["label"], l["path"]) for l in job["logs"]], [("stdout+stderr", str(log))])
+                self.assertEqual([(line["label"], line["path"]) for line in job["logs"]], [("stdout+stderr", str(log))])
                 got = S.read_log("launchd:com.me.job", 0, tail=100)
                 self.assertTrue(got["truncated"])
                 self.assertTrue(got["log"].endswith("line 4999\n"))

@@ -178,6 +178,7 @@ export function AnnotatedImageViewer({
 
   // Reset per-image annotation state on open/close or image change.
   useEffect(() => {
+    void activeKey;
     clearEditingState();
     if (!open) {
       setTool("none");

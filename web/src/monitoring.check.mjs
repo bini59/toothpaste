@@ -109,30 +109,30 @@ try {
   for (const route of [...routes, ...compactionRoutes]) {
     const html = render(`#${route}`, false);
     assert.match(html, /<a\b[^>]+href="#monitoring"[^>]+aria-current="location"/);
-    assert.match(html, /<header\b[^]*?href="#monitoring"[^>]*>모니터링<\/a>/);
+    assert.match(html, /<header\b[\s\S]*?href="#monitoring"[^>]*>모니터링<\/a>/);
   }
   for (const route of ["automations", "automations/new", "automations/runs", "automations/system", "automations/r_123", "automations/r_123/edit", "automations/r_123/runs/42"]) {
     const html = render(`#${route}`, false);
     assert.match(html, /<a\b[^>]+href="#automations"[^>]+aria-current="page"/);
-    assert.match(html, /<header\b[^]*?>자동화</);
+    assert.match(html, /<header\b[\s\S]*?>자동화</);
   }
   const autoEditHtml = render("#automations/r_123/edit", false);
-  assert.match(autoEditHtml, /<header\b[^]*?href="#automations"[^>]*>자동화<\/a>/);
-  assert.match(autoEditHtml, /<header\b[^]*?href="#automations\/r_123"[^>]*>r_123<\/a>/);
-  assert.match(autoEditHtml, /<header\b[^]*?>AI와 수정하기</);
+  assert.match(autoEditHtml, /<header\b[\s\S]*?href="#automations"[^>]*>자동화<\/a>/);
+  assert.match(autoEditHtml, /<header\b[\s\S]*?href="#automations\/r_123"[^>]*>r_123<\/a>/);
+  assert.match(autoEditHtml, /<header\b[\s\S]*?>AI와 수정하기</);
   const autoRunHtml = render("#automations/r_123/runs/42", false);
-  assert.match(autoRunHtml, /<header\b[^]*?href="#automations"[^>]*>자동화<\/a>/);
-  assert.match(autoRunHtml, /<header\b[^]*?href="#automations\/r_123"[^>]*>r_123<\/a>/);
-  assert.match(autoRunHtml, /<header\b[^]*?>실행 #42</);
+  assert.match(autoRunHtml, /<header\b[\s\S]*?href="#automations"[^>]*>자동화<\/a>/);
+  assert.match(autoRunHtml, /<header\b[\s\S]*?href="#automations\/r_123"[^>]*>r_123<\/a>/);
+  assert.match(autoRunHtml, /<header\b[\s\S]*?>실행 #42</);
 
   for (const route of ["gardener", "gardener/toothpaste"]) {
     const html = render(`#${route}`, false);
     assert.match(html, /<a\b[^>]+href="#gardener"[^>]+aria-current="page"/);
-    assert.match(html, /<header\b[^]*?>정원사</);
+    assert.match(html, /<header\b[\s\S]*?>정원사</);
   }
   const gardenerRepoHtml = render("#gardener/toothpaste", false);
-  assert.match(gardenerRepoHtml, /<header\b[^]*?href="#gardener"[^>]*>정원사<\/a>/);
-  assert.match(gardenerRepoHtml, /<header\b[^]*?>toothpaste</);
+  assert.match(gardenerRepoHtml, /<header\b[\s\S]*?href="#gardener"[^>]*>정원사<\/a>/);
+  assert.match(gardenerRepoHtml, /<header\b[\s\S]*?>toothpaste</);
 
   {
     location.hash = "#gardener";
@@ -155,7 +155,7 @@ try {
     location.hash = `#${route}`;
     const { prelude } = await prerender(withClient(createElement(App, { me: {} })));
     const html = await new Response(prelude).text();
-    assert.match(html, /<main\b[^]*?<a\b[^>]+href="#metrics\/chat-compactions"[^>]+aria-current="page"/);
+    assert.match(html, /<main\b[\s\S]*?<a\b[^>]+href="#metrics\/chat-compactions"[^>]+aria-current="page"/);
   }
   console.log("monitoring navigation check ok");
 } finally {

@@ -45,7 +45,7 @@ export const MONITORING_TABS = PALETTE_TABS.filter((t) => t.group === MONITORING
 /** #tab or #tab/<sub>. Keep the original hash for bookmarks and browser history. */
 export function parseHash(hash: string) {
   const route = hash === "#chat-compactions" ? COMPACTIONS_ROUTE : hash.slice(1);
-  const [key, ...segments] = route.split("/");
+  const [key = "", ...segments] = route.split("/");
   const tab = Object.hasOwn(TABS, key) ? (key as Tab) : "board";
   const view = key === tab && segments[0] ? `${tab}/${segments[0]}` : tab;
   const rawSub = segments.join("/");

@@ -60,9 +60,15 @@ def bump(last: str | None, labels) -> str:
     return f"v{x + 1}.0.0" if "major" in labels else f"v{x}.{y + 1}.0" if "minor" in labels else f"v{x}.{y}.{z + 1}"
 
 
+def _tag_key(tag: str) -> tuple[int, ...]:
+    m = TAG.match(tag)
+    assert m is not None
+    return tuple(map(int, m.groups()))
+
+
 def latest(tags) -> str | None:
     vs = [t for t in tags if TAG.match(t)]
-    return max(vs, key=lambda t: tuple(map(int, TAG.match(t).groups()))) if vs else None
+    return max(vs, key=_tag_key) if vs else None
 
 
 def latest_tag(root=ROOT) -> str | None:
@@ -115,7 +121,7 @@ def notes(root, old: str, new: str) -> list[dict]:
     (empty when gh cannot read them)."""
     tags = _git(root, "tag", "-l", "v*", "--merged", new, "--no-merged", old, check=False).split()
     out = []
-    for t in sorted((t for t in tags if TAG.match(t)), key=lambda t: tuple(map(int, TAG.match(t).groups())), reverse=True):
+    for t in sorted((t for t in tags if TAG.match(t)), key=_tag_key, reverse=True):
         try:
             p = subprocess.run(["gh", "release", "view", t, "--json", "body", "--jq", ".body"], cwd=root,
                                env=_auth_env(), capture_output=True, text=True, timeout=30)

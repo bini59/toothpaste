@@ -299,12 +299,12 @@ def _execute_maintenance() -> None:
     con = db()
     try:
         chat.compact_idle(con)
-    except Exception as e:  # keep the regular tick running if chat compaction fails
+    except Exception as e:  # noqa: BLE001  keep the regular tick running if chat compaction fails
         con.rollback()
         print(f"chat compaction: {e}", file=sys.stderr, flush=True)
     try:
         routine_builder.finalize_all(con)
-    except Exception as e:  # keep maintenance running if builder finalization fails
+    except Exception as e:  # noqa: BLE001  keep maintenance running if builder finalization fails
         con.rollback()
         print(f"routine builder finalize: {e}", file=sys.stderr, flush=True)
     _after_automations(con)
@@ -359,17 +359,17 @@ def _after_automations(con):
             from .server import start_update
             update.auto_update(con, chk, start_update)
         con.commit()
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         con.rollback()
         print(f"update check: {e}", file=sys.stderr, flush=True)
     try:
         metrics_usage.collect(con)
-    except Exception as e:  # a missing or malformed transcript must not stop regular automation
+    except Exception as e:  # noqa: BLE001  a missing or malformed transcript must not stop regular automation
         con.rollback()
         print(f"metrics: {e}", file=sys.stderr, flush=True)
     try:
         metrics_ci.collect(con)
-    except Exception as e:  # GitHub Actions times stay empty on the metrics page; nothing else depends on them
+    except Exception as e:  # noqa: BLE001  GitHub Actions times stay empty on the metrics page; nothing else depends on them
         con.rollback()
         print(f"metrics (GitHub Actions): {e}", file=sys.stderr, flush=True)
 

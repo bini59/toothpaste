@@ -58,6 +58,7 @@ function Servers({ tool, repo, claudeLocal, busy, setBusy }: {
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
   useEffect(() => {
+    void reload;
     const controller = new AbortController();
     const url = "/api/agents/mcp?" + new URLSearchParams({ tool, repo, claude_local: claudeLocal ? "1" : "0" });
     getJson<ServerList>(url, controller.signal).then(

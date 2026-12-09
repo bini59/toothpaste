@@ -13,6 +13,53 @@ concurrency:
   group: staging-ci-${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && github.run_id || github.ref }}
   cancel-in-progress: true
 jobs:
+  changes:
+    name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'changes' || 'changes-metadata-edit' }}
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docker: ${{ steps.filter.outputs.docker }}
+      mode: ${{ steps.filter.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Detect Docker and mode changes
+        id: filter
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            changed=$(git diff --name-only HEAD^1...HEAD^2)
+          else
+            changed=$(git diff --name-only "$BASE_SHA...$HEAD_SHA")
+          fi
+          if printf '%s\n' "$changed" | grep -qE '^(docker/|\.dockerignore$|ticket_pilot/docker_update(_manager)?\.py$|tests/docker_update_integration\.py$)'; then
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docker=false" >> "$GITHUB_OUTPUT"
+          fi
+          if printf '%s\n' "$changed" | grep -qE '^(docker/|\.dockerignore$|ticket_pilot/mode\.py$)'; then
+            echo "mode=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  oss-check:
+    name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'oss-check' || 'oss-check-metadata-edit' }}
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: scripts/oss-check.sh
+
   staging-ubuntu:
     name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-ubuntu' || 'staging-ubuntu-metadata-edit' }}
     if: github.event.action != 'edited' || github.event.changes.base.ref.from
@@ -35,21 +82,177 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/unit-and-web
 
+  staging-docker:
+    name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-docker' || 'staging-docker-metadata-edit' }}
+    needs: changes
+    if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.docker == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: compose files are valid (TP-166 tunnel profile included)
+        run: docker compose -f docker/compose.yaml --profile tunnel config -q
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@v3
+      - name: build
+        uses: docker/build-push-action@v6
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          tags: ticket-pilot:ci
+          load: true
+          cache-from: |
+            type=gha,scope=ci-docker
+            type=registry,ref=ghcr.io/bini59/toothpaste:buildcache-amd64
+          cache-to: ${{ github.event.pull_request.head.repo.full_name == github.repository && 'type=gha,mode=max,scope=ci-docker' || '' }}
+      - name: no TP_ADMINS, no TP_ORG -> does not start
+        run: |
+          if out=$(docker run --rm -e TP_ADMINS= -e TP_ORG= ticket-pilot:ci 2>&1); then echo "started: $out"; exit 1; fi
+          echo "$out" | grep TP_ADMINS
+      - name: /api/state needs a login; tp and claude run
+        run: |
+          docker run -d --name tp -e TP_ADMINS=ci-admin -p 127.0.0.1:3032:3032 ticket-pilot:ci
+          for _ in $(seq 150); do curl -s -o /dev/null http://127.0.0.1:3032/api/lan/me && break; sleep 0.2; done
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3032/api/state)
+          [ "$code" = 401 ] || { echo "/api/state: $code"; docker logs tp; exit 1; }
+          docker exec tp tp --help >/dev/null
+          docker exec tp claude --version
+          docker stop tp
+          docker logs tp 2>&1 | grep "tp run: stopped"
+      - name: update button replaces tp and rolls back a failed image
+        env:
+          DOCKER_BUILDKIT: "1"
+          BUILDX_BUILDER: default
+        run: PYTHONPATH=. python3 tests/docker_update_integration.py
+
+  staging-mode:
+    name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-mode' || 'staging-mode-metadata-edit' }}
+    needs: changes
+    if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.mode == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@v3
+      - name: capture host user for build cache
+        id: host
+        run: |
+          echo "uid=$(id -u)" >> "$GITHUB_OUTPUT"
+          echo "gid=$(id -g)" >> "$GITHUB_OUTPUT"
+          echo "home=$HOME" >> "$GITHUB_OUTPUT"
+      - name: warm build cache
+        uses: docker/build-push-action@v6
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          tags: ticket-pilot:local
+          load: true
+          build-args: |
+            TP_UID=${{ steps.host.outputs.uid }}
+            TP_GID=${{ steps.host.outputs.gid }}
+            TP_HOME=${{ steps.host.outputs.home }}
+          cache-from: |
+            type=gha,scope=ci-docker-mode
+            type=gha,scope=ci-docker
+            type=registry,ref=ghcr.io/bini59/toothpaste:buildcache-amd64
+          cache-to: ${{ github.event.pull_request.head.repo.full_name == github.repository && 'type=gha,mode=max,scope=ci-docker-mode' || '' }}
+      - name: prepare web-dist context from warmed image
+        run: |
+          rm -rf web/dist
+          cid=$(docker create ticket-pilot:local)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          docker cp "$cid:/opt/tp/web/dist" web/dist
+          test -f web/dist/index.html
+          {
+            echo "services:"
+            echo "  tp:"
+            echo "    build:"
+            echo "      additional_contexts:"
+            printf '        web-dist: "%s/web/dist"\n' "$GITHUB_WORKSPACE"
+          } > "$RUNNER_TEMP/compose.ci.yaml"
+      - name: a host install
+        run: |
+          mkdir -p "$RUNNER_TEMP/wt" && echo hi > "$RUNNER_TEMP/wt/marker"
+          bin/tp config set global.worktree_root "\"$RUNNER_TEMP/wt\""
+          bin/tp config set global.owner_name '"ci-marker"'
+          bin/tp mode
+      - name: preview changes nothing
+        run: |
+          bin/tp mode docker --admins ci-admin
+          test ! -e docker/compose.override.yaml && test ! -e ~/tp-work/mode-state.json
+      - name: tp mode docker --apply
+        env:
+          DOCKER_BUILDKIT: "1"
+          COMPOSE_BAKE: "true"
+          BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
+          COMPOSE_FILE: compose.yaml:compose.override.yaml:${{ runner.temp }}/compose.ci.yaml
+        run: bin/tp mode docker --apply --admins ci-admin
+      - name: the container has the DB and the worktree folder
+        working-directory: docker
+        run: |
+          docker compose exec -T tp tp config get global.owner_name | grep ci-marker
+          docker compose exec -T tp cat "$RUNNER_TEMP/wt/marker" | grep hi
+          docker compose exec -T tp tp config set global.owner_name '"from-docker"'
+          test ! -w ../data/tp.db
+      - name: tp mode host --apply
+        run: |
+          bin/tp mode host --apply
+          bin/tp config get global.owner_name | grep from-docker
+          test -w data/tp.db
+      - if: failure()
+        working-directory: docker
+        run: docker compose logs tp || true; cat ~/tp-work/mode-state.json || true
+
   staging-ci-passed:
     # A skipped job with the required name could satisfy branch protection.
     name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-ci-passed' || 'staging-ci-metadata-edit' }}
     if: always() && (github.event.action != 'edited' || github.event.changes.base.ref.from)
-    needs: [staging-ubuntu, staging-macos]
+    needs: [changes, oss-check, staging-ubuntu, staging-macos, staging-docker, staging-mode]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require both platforms to pass
+      - name: Require all applicable staging checks to pass
         env:
+          CHANGES: ${{ needs.changes.result }}
+          OSS: ${{ needs.oss-check.result }}
           UBUNTU: ${{ needs.staging-ubuntu.result }}
           MACOS: ${{ needs.staging-macos.result }}
+          DOCKER: ${{ needs.staging-docker.result }}
+          MODE: ${{ needs.staging-mode.result }}
+          DOCKER_NEEDED: ${{ needs.changes.outputs.docker }}
+          MODE_NEEDED: ${{ needs.changes.outputs.mode }}
         shell: bash
         run: |
-          if [ "$UBUNTU" != success ] || [ "$MACOS" != success ]; then
-            echo "::error::Staging CI did not pass (Ubuntu: $UBUNTU, macOS: $MACOS)"
+          if [ "$CHANGES" != success ] || [ "$OSS" != success ] || [ "$UBUNTU" != success ] || [ "$MACOS" != success ]; then
+            echo "::error::Staging CI did not pass (changes: $CHANGES, oss: $OSS, Ubuntu: $UBUNTU, macOS: $MACOS)"
+            exit 1
+          fi
+          if [ "$DOCKER_NEEDED" = true ]; then
+            if [ "$DOCKER" != success ]; then
+              echo "::error::staging-docker was required but result was $DOCKER"
+              exit 1
+            fi
+          elif [ "$DOCKER_NEEDED" != false ] || [ "$DOCKER" != skipped ]; then
+            echo "::error::Unexpected staging-docker state (needed=$DOCKER_NEEDED, result=$DOCKER)"
+            exit 1
+          fi
+          if [ "$MODE_NEEDED" = true ]; then
+            if [ "$MODE" != success ]; then
+              echo "::error::staging-mode was required but result was $MODE"
+              exit 1
+            fi
+          elif [ "$MODE_NEEDED" != false ] || [ "$MODE" != skipped ]; then
+            echo "::error::Unexpected staging-mode state (needed=$MODE_NEEDED, result=$MODE)"
             exit 1
           fi

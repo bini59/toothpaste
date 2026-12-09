@@ -305,7 +305,7 @@ class HostMergeTest(ReleaseFixture):
             ({"state": "closed"}, "no longer open"),
             ({"base": dict(original_pr["base"], ref="other")}, "no longer the same-repository"),
         ):
-            def change_pr_after_tests(endpoint, **kwargs):
+            def change_pr_after_tests(endpoint, changes=changes, **kwargs):
                 response = self.mock_api(endpoint, **kwargs)
                 if endpoint.endswith(f"/git/commits/{TESTED}"):
                     self.responses["pulls/54"] = dict(original_pr, **changes)
@@ -331,7 +331,7 @@ class HostMergeTest(ReleaseFixture):
 
     def test_host_only_recovers_a_timeout_for_a_confirmed_pr_merge(self):
         for confirmed in (False, True):
-            def lose_response(command, **kwargs):
+            def lose_response(command, confirmed=confirmed, **kwargs):
                 self.responses["pulls/54"] = (dict(self.pr, state="closed") if confirmed
                                                else dict(self.open_pr, state="closed"))
                 raise TimeoutExpired(command, kwargs["timeout"])
@@ -377,7 +377,7 @@ class HostMergeTest(ReleaseFixture):
             for strict in (False, True):
                 rule = dict(STRICT_PROTECTION, requiresStrictStatusChecks=strict)
 
-                def github(command, **kwargs):
+                def github(command, rule=rule, strict=strict, **kwargs):
                     if command[:3] == ["gh", "api", "graphql"]:
                         return protection_result(rule)
                     self.assertTrue(strict, "loose protection would allow the untested merge")

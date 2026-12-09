@@ -8,7 +8,7 @@ import subprocess
 import threading
 
 from . import antigravity, core
-from .storage.settings_backup import BACKUP_KEEP
+from .storage.settings_backup import BACKUP_KEEP  # noqa: F401
 
 DEFAULT_SETTINGS = core.DEFAULT_SETTINGS
 DEFAULT_MAP = core.DEFAULT_MAP

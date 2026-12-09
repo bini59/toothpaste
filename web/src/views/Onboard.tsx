@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Check, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { Button, Card, Input, cn } from "../ui";
@@ -40,9 +40,9 @@ function RepoPicker({ taken, picked, onAdd, onPending }: {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => onPending(!!gh), [gh]); // eslint-disable-line react-hooks/exhaustive-deps
-  const loadRepos = (refresh = false) => { setRepos(null); getJson<typeof repos & object>(`/api/onboard/github-repos${refresh ? "?refresh=1" : ""}`).then(setRepos).catch((e) => setRepos({ repos: [], error: String(e) })); };
-  useEffect(() => loadRepos(), []);
+  useEffect(() => onPending(!!gh), [gh, onPending]);
+  const loadRepos = useCallback((refresh = false) => { setRepos(null); getJson<typeof repos & object>(`/api/onboard/github-repos${refresh ? "?refresh=1" : ""}`).then(setRepos).catch((e) => setRepos({ repos: [], error: String(e) })); }, []);
+  useEffect(() => { void loadRepos(); }, [loadRepos]);
 
   const shown = useMemo(() => {
     const t = q.trim().toLowerCase();
@@ -52,9 +52,9 @@ function RepoPicker({ taken, picked, onAdd, onPending }: {
 
   const reset = () => { setCheck(null); setError(""); };
   const pick = (r: GithubRepo) => {
-    setGh(r); setName(r.full_name.split("/")[1]); setDescription(r.description ?? ""); setPath(""); setJob(null); reset();
+    setGh(r); setName(r.full_name.split("/")[1] ?? r.full_name); setDescription(r.description ?? ""); setPath(""); setJob(null); reset();
   };
-  const runCheck = async (p: string) => {
+  const runCheck = useCallback(async (p: string) => {
     if (!gh) return;
     setBusy(true);
     try {
@@ -65,7 +65,7 @@ function RepoPicker({ taken, picked, onAdd, onPending }: {
     } finally {
       setBusy(false);
     }
-  };
+  }, [gh]);
   const startClone = async () => {
     if (!gh) return;
     reset();
@@ -96,7 +96,7 @@ function RepoPicker({ taken, picked, onAdd, onPending }: {
       }
     }, 2000);
     return () => { live = false; clearInterval(id); };
-  }, [job]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [job, runCheck]);
 
   const nameErr = !name ? "이름을 정해 주세요" : !NAME_RE.test(name) ? "영문, 숫자, _ . - 만 써요" : taken.includes(name) ? "이미 있는 레포 이름이에요" : "";
   const cloning = job?.status === "running";
@@ -203,16 +203,16 @@ export function Onboard({ projectId, onCancel, onSaved }: { projectId?: string; 
   const [errors, setErrors] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
 
-  const loadAsana = (refresh = false) => { setAsana(null); getJson<typeof asana & object>(`/api/onboard/asana-projects${refresh ? "?refresh=1" : ""}`).then(setAsana).catch((e) => setAsana({ projects: [], error: String(e) })); };
+  const loadAsana = useCallback((refresh = false) => { setAsana(null); getJson<typeof asana & object>(`/api/onboard/asana-projects${refresh ? "?refresh=1" : ""}`).then(setAsana).catch((e) => setAsana({ projects: [], error: String(e) })); }, []);
   useEffect(() => {
     if (!projectId) loadAsana();
-  }, [projectId]);
+  }, [projectId, loadAsana]);
 
   const unsorted = projectId === UNSORTED;
   const existing: ProjectConf | null = projectId && !unsorted ? c?.config.project[projectId] ?? null : null;
   // an existing project's default stays unless the owner picks another one here (a project without one keeps none)
   const oldDflt = existing?.repos.find((r) => r.default)?.repo ?? "";
-  useEffect(() => { if (oldDflt && !dflt) setDflt(oldDflt); }, [oldDflt]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (oldDflt) setDflt((cur) => cur || oldDflt); }, [oldDflt]);
 
   const pid = projectId ?? (newId || slug(name));
   const idErr = !pid ? "id를 정해 주세요 (영문 소문자, 숫자, -)" : !ID_RE.test(pid) ? "영문 소문자, 숫자, - 로 40자 이내" : pid === UNSORTED || (c && pid in c.config.project) ? "이미 있는 id예요" : "";
@@ -254,7 +254,7 @@ export function Onboard({ projectId, onCancel, onSaved }: { projectId?: string; 
       if (dry) setChanges(r.changes);
       else {
         await invalidateConfigQueries(queryClient, { projects: true, state: true, allRepos: true });
-        onSaved(unsorted ? added[0].name : pid);
+        onSaved(unsorted ? (added[0]?.name ?? "") : pid);
       }
     } catch (e) {
       setChanges(null);
@@ -263,8 +263,14 @@ export function Onboard({ projectId, onCancel, onSaved }: { projectId?: string; 
       setBusy(false);
     }
   };
+  const runRef = useRef(run);
+  runRef.current = run;
   // the confirm step always shows a fresh dry run of what the other steps hold now
-  useEffect(() => { if (last) void run(true); else { setChanges(null); setErrors([]); } }, [step]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    void step;
+    if (last) void runRef.current(true);
+    else { setChanges(null); setErrors([]); }
+  }, [step, last]);
 
   const addRepo = (r: NewRepo) => { setAdded((a) => [...a, r]); if (!dflt && !existing) setDflt(r.name); };
   const setRole = (repo: string, role: string) => setAdded((a) => a.map((r) => (r.name === repo ? { ...r, role } : r)));
@@ -277,8 +283,9 @@ export function Onboard({ projectId, onCancel, onSaved }: { projectId?: string; 
   if (!c) return <p className="text-sm text-text-muted">{cErr ? `설정을 불러오지 못했어요: ${cErr}` : "불러오는 중…"}</p>;
   if (projectId && !unsorted && !existing) return <p className="text-sm text-text-muted">설정에 없는 프로젝트예요: {projectId}</p>;
 
+  const currentStep = steps[step];
   const pane = (title: string, children: React.ReactNode) => (
-    <div hidden={steps[step].title !== title} className="space-y-3">{children}</div>
+    <div hidden={currentStep?.title !== title} className="space-y-3">{children}</div>
   );
   return (
     <div className="max-w-3xl space-y-4">
@@ -397,7 +404,7 @@ export function Onboard({ projectId, onCancel, onSaved }: { projectId?: string; 
                   {linkable.map((n) => <option key={n} value={n}>{n}</option>)}
                 </Select>
                 <Button size="sm" variant="secondary" disabled={!link}
-                  onClick={() => { addRepo({ name: link, github: c.config.repo[link].github ?? "", description: "", path: "", role: "app", registered: true }); setLink(""); }}>
+                  onClick={() => { addRepo({ name: link, github: c.config.repo[link]?.github ?? "", description: "", path: "", role: "app", registered: true }); setLink(""); }}>
                   <Plus className="h-4 w-4" /> 넣기
                 </Button>
               </div>
@@ -433,10 +440,10 @@ export function Onboard({ projectId, onCancel, onSaved }: { projectId?: string; 
           {last ? (
             <Button size="sm" disabled={busy || !changes} onClick={() => run(false)}>저장</Button>
           ) : (
-            <Button size="sm" disabled={!!steps[step].err} onClick={() => setStep(step + 1)}>다음</Button>
+            <Button size="sm" disabled={!!currentStep?.err} onClick={() => setStep(step + 1)}>다음</Button>
           )}
-          {!last && steps[step].err && <span className="text-xs text-text-muted">{steps[step].err}</span>}
-          {!projectId && steps[step].title === "레포" && <span className="text-xs text-text-muted">레포는 몇 개든 추가할 수 있어요.</span>}
+          {!last && currentStep?.err && <span className="text-xs text-text-muted">{currentStep.err}</span>}
+          {!projectId && currentStep?.title === "레포" && <span className="text-xs text-text-muted">레포는 몇 개든 추가할 수 있어요.</span>}
         </div>
       </Card>
     </div>

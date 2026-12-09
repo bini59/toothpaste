@@ -3,6 +3,7 @@
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 BACKUP_KEEP = 50
 
@@ -11,7 +12,7 @@ def backup_dir(db_path: Path) -> Path:
     return db_path.parent / "backups"
 
 
-def write_backup(doc: dict, directory: Path, keep: int = BACKUP_KEEP) -> Path:
+def write_backup(doc: dict[str, Any], directory: Path, keep: int = BACKUP_KEEP) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     path = directory / f"config-{stamp}.json"

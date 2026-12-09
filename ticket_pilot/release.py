@@ -26,7 +26,7 @@ from . import milestone as M
 from . import notifications as N
 from . import wake
 from .core import asana, current_actor, db, event, gh_json, meta_get, now, repo_rules, run, settings, train_repos
-from .pipeline import active_deploy, active_release_pr_urls, restage
+from .pipeline import active_release_pr_urls, restage
 from .pr_tracking import VIOLATION, latest_run, mirror_orca, run_pr
 from .release_checks import AwaitingTests, PUBLIC_REPOSITORY, StagingAdvanced, merge_deployment_pr
 from .review import review_overridden

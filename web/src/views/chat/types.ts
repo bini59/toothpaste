@@ -42,12 +42,12 @@ export interface ChatStreamTool {
 
 export type ChatStreamPhase = "thinking" | "working" | "compacting" | "error";
 
-export interface ChatStreamStatus {
+type ChatStreamStatus = {
   phase: ChatStreamPhase;
   detail: string;
-}
+};
 
-export type ChatStreamConnection = "idle" | "connecting" | "live" | "reconnecting" | "fallback";
+type ChatStreamConnection = "idle" | "connecting" | "live" | "reconnecting" | "fallback";
 
 export interface ChatBusy {
   since: string;
@@ -74,36 +74,6 @@ export interface ChatLiveTurn {
   status: ChatStreamStatus | null;
   connection: ChatStreamConnection;
   retryCount: number;
-}
-
-export interface ChatStreamReadyEvent {
-  conversation_id: string;
-  turn: number | null;
-  role: "assistant" | "compaction" | null;
-  agent: string | null;
-  running: boolean;
-  since: string | null;
-  text: string;
-  tools: ChatStreamTool[];
-  log: string;
-}
-
-export interface ChatStreamDeltaEvent {
-  turn: number;
-  text: string;
-}
-
-export interface ChatStreamToolEvent extends ChatStreamTool {
-  turn: number;
-}
-
-export interface ChatStreamStatusEvent extends ChatStreamStatus {
-  turn: number;
-}
-
-export interface ChatStreamLogEvent {
-  turn: number;
-  text: string;
 }
 
 export interface ChatStreamDoneEvent {

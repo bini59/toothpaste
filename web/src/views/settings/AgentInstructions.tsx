@@ -24,7 +24,7 @@ const isDirty = ({ doc, draft }: FileEditor) => !!doc && draft !== editorText(do
 export function useInstructionFileEditor(active: boolean, repo?: string) {
   const [editors, setEditors] = useState(() => new Map<string | undefined, FileEditor>());
   const editor = editors.get(repo) ?? emptyEditor;
-  const { files, file, read, doc, draft, saving, error } = editor;
+  const { files, file, read, doc, draft, error } = editor;
   const scope = repo ? `repo=${encodeURIComponent(repo)}` : "";
   const dirty = isDirty(editor);
   const loading = !!read || (!files && !error);

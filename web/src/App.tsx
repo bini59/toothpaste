@@ -41,6 +41,11 @@ const Metrics = lazy(() => import("./views/Metrics").then(
   () => ({ default: MetricsLoadError }),
 ));
 
+const saveStars = (next: string[]) => {
+  localStorage.setItem("tp.projects.starred", JSON.stringify(next));
+  return next;
+};
+
 function MetricsLoadError() {
   return (
     <div className="space-y-3">
@@ -90,7 +95,6 @@ export default function App({ me }: { me: LanMe }) {
     try { return JSON.parse(localStorage.getItem("tp.projects.starred") || "[]"); } catch { return []; }
   });
   useEffect(() => localStorage.setItem("tp.collapsed", collapsed ? "1" : ""), [collapsed]);
-  const saveStars = (next: string[]) => { localStorage.setItem("tp.projects.starred", JSON.stringify(next)); return next; };
   const onStar = (id: string) => setStarred((cur) => saveStars(cur.includes(id) ? cur.filter((n) => n !== id) : [...cur, id]));
   useEffect(() => {
     // stars held repo names before TP-91: each becomes the project with that repo
@@ -304,10 +308,10 @@ export default function App({ me }: { me: LanMe }) {
                 <h2 className="mb-3 text-base font-bold text-text-main sm:text-lg">리뷰 결과</h2>
                 <Reviews s={s} syncing={syncing} />
               </section>
-              <Log s={s} role="reviews" syncing={syncing} />
+              <Log s={s} jobRole="reviews" syncing={syncing} />
             </>
           ) : tab === "dispatch" || tab === "deploy" || tab === "cleanup" ? (
-            <Log s={s} role={tab} syncing={syncing} />
+            <Log s={s} jobRole={tab} syncing={syncing} />
           ) : (
             <Log s={s} syncing={syncing} />
           )}

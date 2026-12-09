@@ -306,12 +306,20 @@ export function Messages({
   const liveLogLen = (liveTurn?.log ?? thread.busy?.log ?? "").length;
 
   useEffect(() => {
+    void count;
+    void sending;
     // Keep a block body: Chromium can return a Promise from scrollIntoView (TP-71).
     pinnedToBottom.current = true;
     end.current?.scrollIntoView({ block: "end" });
   }, [count, sending]);
 
   useEffect(() => {
+    void lastText;
+    void liveText;
+    void liveToolsSig;
+    void liveStatusSig;
+    void liveLogLen;
+    void liveTurn?.connection;
     if (!pinnedToBottom.current) return;
     end.current?.scrollIntoView({ block: "end" });
   }, [lastText, liveText, liveToolsSig, liveStatusSig, liveLogLen, liveTurn?.connection]);

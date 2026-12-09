@@ -2,9 +2,10 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { invalidateStreamTopics, STREAM_TOPICS, type StreamTopic } from "./query";
 
+/** @testonly */
 export const STREAM_SAFETY_NET_MS = 300_000;
-export const STREAM_RETRY_BASE_MS = 1_000;
-export const STREAM_RETRY_MAX_MS = 30_000;
+const STREAM_RETRY_BASE_MS = 1_000;
+const STREAM_RETRY_MAX_MS = 30_000;
 
 export type StreamEvent = { data?: string };
 
@@ -13,7 +14,7 @@ export interface StreamSource {
   close(): void;
 }
 
-export interface DashboardStreamOptions {
+interface DashboardStreamOptions {
   queryClient: QueryClient;
   url?: string;
   createEventSource?: (url: string) => StreamSource;
@@ -24,7 +25,7 @@ export interface DashboardStreamOptions {
   onTopic?: (topic: StreamTopic) => void;
 }
 
-export interface DashboardStream {
+interface DashboardStream {
   getConnected: () => boolean;
   subscribe: (listener: () => void) => () => void;
   reconnectNow: () => void;
@@ -53,7 +54,8 @@ export function reconnectDelayMs(
   return Math.min(baseMs * 2 ** Math.max(0, attempt), maxMs);
 }
 
-/** Manage a single SSE connection with query invalidation and exponential-backoff reconnect. */
+/** Manage a single SSE connection with query invalidation and exponential-backoff reconnect.
+ * @testonly */
 export function createDashboardStream(opts: DashboardStreamOptions): DashboardStream {
   const {
     queryClient,

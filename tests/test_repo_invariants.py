@@ -5,6 +5,7 @@ import ast
 import re
 import subprocess
 import sys
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -23,6 +24,7 @@ FORBIDDEN_TRACKED_FILES = {
     "config/project_map.json",
     "docker/.env",
     "docker/compose.override.yaml",
+    "web/tsconfig.tsbuildinfo",
 }
 
 ASANA_WRITE_ALLOWLIST = {
@@ -36,6 +38,104 @@ WORKTREE_REMOVE_ALLOWLIST = {
     "ticket_pilot/runner.py",
     "ticket_pilot/cleanup.py",
 }
+
+# Existing non-strict files under ticket_pilot/ and scripts/ (TOOTHPASTE-294).
+# Any brand-new Python file in those directories must be added to [tool.pyright].strict instead.
+PYRIGHT_LEGACY_NON_STRICT = frozenset({
+    "ticket_pilot/accounts.py",
+    "ticket_pilot/agent_instructions.py",
+    "ticket_pilot/agents/__init__.py",
+    "ticket_pilot/agents/agy.py",
+    "ticket_pilot/agents/claude.py",
+    "ticket_pilot/agents/codex.py",
+    "ticket_pilot/agents/stream.py",
+    "ticket_pilot/antigravity.py",
+    "ticket_pilot/asana_write.py",
+    "ticket_pilot/automation.py",
+    "ticket_pilot/briefs.py",
+    "ticket_pilot/chat.py",
+    "ticket_pilot/chat_usage.py",
+    "ticket_pilot/checks.py",
+    "ticket_pilot/cleanup.py",
+    "ticket_pilot/cli.py",
+    "ticket_pilot/codex_usage.py",
+    "ticket_pilot/config.py",
+    "ticket_pilot/config_schema.py",
+    "ticket_pilot/config_store.py",
+    "ticket_pilot/config_trials.py",
+    "ticket_pilot/config_validation.py",
+    "ticket_pilot/core.py",
+    "ticket_pilot/deploy.py",
+    "ticket_pilot/dev_package.py",
+    "ticket_pilot/devserver.py",
+    "ticket_pilot/diffs.py",
+    "ticket_pilot/dispatch.py",
+    "ticket_pilot/docker_update.py",
+    "ticket_pilot/docker_update_manager.py",
+    "ticket_pilot/gardener/__init__.py",
+    "ticket_pilot/gardener/common.py",
+    "ticket_pilot/gardener/proposals.py",
+    "ticket_pilot/gardener/prose_audit.py",
+    "ticket_pilot/gardener/recurrence.py",
+    "ticket_pilot/gardener/runs.py",
+    "ticket_pilot/gardener/signals.py",
+    "ticket_pilot/gardener/state.py",
+    "ticket_pilot/http_api/agent_mcp.py",
+    "ticket_pilot/http_api/chat.py",
+    "ticket_pilot/http_api/connections.py",
+    "ticket_pilot/http_api/gardener.py",
+    "ticket_pilot/http_api/operations.py",
+    "ticket_pilot/http_api/routes.py",
+    "ticket_pilot/http_api/routines.py",
+    "ticket_pilot/http_api/settings.py",
+    "ticket_pilot/http_api/skills.py",
+    "ticket_pilot/http_api/stream.py",
+    "ticket_pilot/http_api/tickets.py",
+    "ticket_pilot/lan.py",
+    "ticket_pilot/mcp_config.py",
+    "ticket_pilot/metrics.py",
+    "ticket_pilot/metrics_ci.py",
+    "ticket_pilot/metrics_usage.py",
+    "ticket_pilot/migrate.py",
+    "ticket_pilot/milestone.py",
+    "ticket_pilot/mode.py",
+    "ticket_pilot/notifications.py",
+    "ticket_pilot/notion.py",
+    "ticket_pilot/notion_membership.py",
+    "ticket_pilot/notion_stages.py",
+    "ticket_pilot/notion_tickets.py",
+    "ticket_pilot/notion_write.py",
+    "ticket_pilot/onboard.py",
+    "ticket_pilot/pipeline.py",
+    "ticket_pilot/pr_tracking.py",
+    "ticket_pilot/precheck.py",
+    "ticket_pilot/release.py",
+    "ticket_pilot/release_checks.py",
+    "ticket_pilot/review.py",
+    "ticket_pilot/review_findings.py",
+    "ticket_pilot/routine_builder.py",
+    "ticket_pilot/routine_lifecycle.py",
+    "ticket_pilot/routine_schedule.py",
+    "ticket_pilot/routine_store.py",
+    "ticket_pilot/routines.py",
+    "ticket_pilot/runner.py",
+    "ticket_pilot/server.py",
+    "ticket_pilot/setup.py",
+    "ticket_pilot/skills.py",
+    "ticket_pilot/storage/migrations.py",
+    "ticket_pilot/storage/records.py",
+    "ticket_pilot/sysjobs.py",
+    "ticket_pilot/themes.py",
+    "ticket_pilot/tick.py",
+    "ticket_pilot/ticket_history.py",
+    "ticket_pilot/ticket_sync.py",
+    "ticket_pilot/ticket_write.py",
+    "ticket_pilot/track.py",
+    "ticket_pilot/update.py",
+    "ticket_pilot/usage.py",
+    "ticket_pilot/wake.py",
+    "ticket_pilot/worktree_dev.py",
+})
 
 TOKEN_SINKS = {
     "print",
@@ -75,10 +175,49 @@ PORT_BIND_CALLS = {
 }
 
 _WORKTREE_REMOVE_PROMPT_PATTERNS = (
-    re.compile(r"\bgit\s+worktree\s+remove\b", re.IGNORECASE),
+    re.compile(r"\bgit\s+(?:-C\s+\S+\s+)*worktree\s+remove\b", re.IGNORECASE),
     re.compile(r"\brunner\.remove\b", re.IGNORECASE),
     re.compile(r"\borca\s+worktree\s+rm\b", re.IGNORECASE),
+    re.compile(r"\bgh\s+pr\s+(?:merge|review|create|close)\b", re.IGNORECASE),
+    re.compile(r"\bgit\s+(?:-C\s+\S+\s+)*(?:push|merge(?!-tree\b|-base\b)|rebase|cherry-pick|reset|commit|checkout|switch)\b", re.IGNORECASE),
+    re.compile(r"\bgit\s+(?:-C\s+\S+\s+)*branch\s+-[dD]\b", re.IGNORECASE),
+    re.compile(
+        r"(?:\b(?:bin/)?tp|\{\{TP\}\})\s+"
+        r"(?:deploy|deploy-cancel|deploys|approve|approvals|milestone-done|milestones|release-tick|release-tag|cleanup(?![-\w])|drop|update)\b",
+        re.IGNORECASE,
+    ),
 )
+
+CLI_GUIDE_INTERNAL_SUBCOMMANDS = frozenset({
+    "adopt",
+    "approvals",
+    "attach",
+    "cleanup",
+    "cleanup-queue",
+    "cleanup-verdict",
+    "deploy-cancel",
+    "deploys",
+    "diff-note",
+    "diff-queue",
+    "diff-scan",
+    "dispatch",
+    "list",
+    "map-load",
+    "milestones",
+    "precheck-cleanup",
+    "precheck-diff",
+    "precheck-dispatch",
+    "precheck-review",
+    "release-status",
+    "release-tick",
+    "review-queue",
+    "review-start",
+    "scan",
+    "serve",
+    "sync",
+    "track",
+    "triage-list",
+})
 _WORKTREE_REMOVE_STR_RE = re.compile(r"\bgit\b.*\bworktree\b.*\bremove\b", re.IGNORECASE)
 _WITHOUT_ROWID_CREATE_RE = re.compile(
     r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:\"?([A-Za-z_][A-Za-z0-9_]*)\"?)\s*\([^;]*?\)\s*WITHOUT\s+ROWID\b",
@@ -397,7 +536,7 @@ def check_worktree_remove_prompt(rel_path: str, text: str) -> list[str]:
     for idx, line in enumerate(text.splitlines(), 1):
         for pat in _WORKTREE_REMOVE_PROMPT_PATTERNS:
             if pat.search(line):
-                errors.append(f"{rel_path}:{idx}: forbidden worktree removal command in automation prompt: {line.strip()}")
+                errors.append(f"{rel_path}:{idx}: forbidden command in automation prompt: {line.strip()}")
                 break
     return errors
 
@@ -831,7 +970,7 @@ def check_ci_workflows(test_yml: str, staging_yml: str) -> list[str]:
             if sorted(jq_jobs) != sorted(expanded_required):
                 errors.append(f"test.yml: jq required jobs {jq_jobs} out of sync with needs {expanded_required}")
 
-    # 4. staging-ci.yml: gate needs all platform jobs and checks every one
+    # 4. staging-ci.yml: gate needs all jobs, checks every one, runs oss-check and path-filtered docker/mode
     staging_jobs = _parse_workflow_jobs(staging_yml)
     sgate = staging_jobs.get("staging-ci-passed")
     if not sgate:
@@ -844,6 +983,254 @@ def check_ci_workflows(test_yml: str, staging_yml: str) -> list[str]:
         for jname in sorted(expected_sneeds):
             if f"needs.{jname}.result" not in staging_yml:
                 errors.append(f"staging-ci.yml: staging-ci-passed does not check needs.{jname}.result")
+
+    for req_job in ("changes", "oss-check", "staging-ubuntu", "staging-macos", "staging-docker", "staging-mode"):
+        if req_job not in staging_jobs:
+            errors.append(f"staging-ci.yml: missing required job '{req_job}'")
+    if "scripts/oss-check.sh" not in staging_yml:
+        errors.append("staging-ci.yml: oss-check job must run scripts/oss-check.sh")
+    if "ticket_pilot/mode\\.py" not in staging_yml or "docker/" not in staging_yml:
+        errors.append("staging-ci.yml: changes job must path-filter docker/ and ticket_pilot/mode.py")
+
+    return errors
+
+
+def extract_stage_order(pipeline_src: str) -> list[str]:
+    tree = ast.parse(pipeline_src, "ticket_pilot/pipeline.py")
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "STAGE_ORDER":
+                    if isinstance(node.value, (ast.List, ast.Tuple)):
+                        return [s for elt in node.value.elts if (s := _const_str(elt)) is not None]
+    return []
+
+
+def extract_web_stages(lib_ts: str) -> dict[str, str]:
+    m = re.search(r"export\s+const\s+STAGES\b[^=]*=\s*\{(.*?)\n\};", lib_ts, re.S)
+    if not m:
+        return {}
+    return dict(re.findall(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\[\s*"([^"]+)"', m.group(1), re.M))
+
+
+def check_stage_guide_sync(
+    stage_order: list[str],
+    web_stages: dict[str, str],
+    guide_text: str,
+) -> list[str]:
+    errors: list[str] = []
+    if not stage_order:
+        return ["ticket_pilot/pipeline.py: STAGE_ORDER is empty or missing"]
+    if len(stage_order) != len(set(stage_order)):
+        errors.append("ticket_pilot/pipeline.py: duplicate entries in STAGE_ORDER")
+    order_set = set(stage_order)
+    web_set = set(web_stages)
+    if missing_web := sorted(order_set - web_set):
+        errors.append(f"web/src/lib.ts: STAGES missing pipeline stages {missing_web}")
+    if extra_web := sorted(web_set - order_set):
+        errors.append(f"web/src/lib.ts: STAGES has stages not in STAGE_ORDER {extra_web}")
+    for stage in stage_order:
+        label = web_stages.get(stage)
+        if label and label not in guide_text:
+            errors.append(f"docs/guide.md: missing label {label!r} for stage '{stage}'")
+    return errors
+
+
+def _iter_literal_loop_items(iter_node: ast.AST, n_targets: int) -> list[str]:
+    out: list[str] = []
+    if not isinstance(iter_node, (ast.Tuple, ast.List)):
+        return out
+    for elt in iter_node.elts:
+        if n_targets == 1:
+            if (s := _const_str(elt)) is not None:
+                out.append(s)
+        elif isinstance(elt, (ast.Tuple, ast.List)) and elt.elts:
+            if (s := _const_str(elt.elts[0])) is not None:
+                out.append(s)
+    return out
+
+
+def _collect_subparsers_from_stmts(
+    stmts: list[ast.stmt],
+    sp_name: str,
+    extra_sources: dict[str, str] | None = None,
+) -> set[str]:
+    cmds: set[str] = set()
+    for stmt in stmts:
+        if isinstance(stmt, ast.For) and isinstance(stmt.target, (ast.Name, ast.Tuple, ast.List)):
+            n_targets = 1 if isinstance(stmt.target, ast.Name) else len(stmt.target.elts)
+            first_var = stmt.target.id if isinstance(stmt.target, ast.Name) else (
+                stmt.target.elts[0].id if stmt.target.elts and isinstance(stmt.target.elts[0], ast.Name) else ""
+            )
+            loop_names = _iter_literal_loop_items(stmt.iter, n_targets)
+            if first_var and loop_names:
+                for sub in stmt.body:
+                    for node in ast.walk(sub):
+                        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_parser":
+                            if isinstance(node.func.value, ast.Name) and node.func.value.id == sp_name and node.args:
+                                if isinstance(node.args[0], ast.Name) and node.args[0].id == first_var:
+                                    cmds.update(loop_names)
+            continue
+
+        for node in ast.walk(stmt):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "add_parser":
+                if isinstance(node.func.value, ast.Name) and node.func.value.id == sp_name and node.args:
+                    suppressed = any(kw.arg == "help" and "SUPPRESS" in ast.unparse(kw.value) for kw in node.keywords)
+                    if not suppressed and (cmd := _const_str(node.args[0])) is not None:
+                        cmds.add(cmd)
+            elif (
+                extra_sources
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "register"
+                and isinstance(node.func.value, ast.Name)
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == sp_name
+            ):
+                mod_src = extra_sources.get(node.func.value.id)
+                if mod_src:
+                    mod_tree = ast.parse(mod_src)
+                    for fn in mod_tree.body:
+                        if isinstance(fn, ast.FunctionDef) and fn.name == "register" and fn.args.args:
+                            cmds.update(_collect_subparsers_from_stmts(fn.body, fn.args.args[0].arg, None))
+    return cmds
+
+
+def extract_cli_subcommands(cli_src: str, extra_sources: dict[str, str] | None = None) -> set[str]:
+    tree = ast.parse(cli_src, "ticket_pilot/cli.py")
+    for fn in tree.body:
+        if isinstance(fn, ast.FunctionDef) and fn.name == "main":
+            sp_name = ""
+            for node in ast.walk(fn):
+                if (
+                    isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Attribute)
+                    and node.value.func.attr == "add_subparsers"
+                ):
+                    sp_name = node.targets[0].id
+                    break
+            if sp_name:
+                return _collect_subparsers_from_stmts(fn.body, sp_name, extra_sources)
+    return set()
+
+
+def check_cli_guide_sync(
+    cli_commands: set[str],
+    guide_text: str,
+    internal_allowlist: frozenset[str] = CLI_GUIDE_INTERNAL_SUBCOMMANDS,
+) -> list[str]:
+    errors: list[str] = []
+    if not cli_commands:
+        return ["ticket_pilot/cli.py: no CLI subcommands extracted"]
+    if stale := sorted(internal_allowlist - cli_commands):
+        errors.append(f"tests/test_repo_invariants.py: stale CLI_GUIDE_INTERNAL_SUBCOMMANDS entries {stale}")
+    for cmd in sorted(cli_commands - internal_allowlist):
+        if not re.search(rf"\btp\s+{re.escape(cmd)}\b", guide_text):
+            errors.append(f"docs/guide.md: missing documentation for CLI subcommand 'tp {cmd}'")
+    return errors
+
+
+def extract_nav_routes(nav_ts: str, lib_ts: str) -> list[tuple[str, str]]:
+    consts = dict(re.findall(r'(?:export\s+)?const\s+([A-Z0-9_]+)\s*=\s*"([^"]+)"', nav_ts))
+    roles_m = re.search(r"export\s+const\s+ROLES\s*=\s*\{(.*?)\n\}\s*as\s+const;", lib_ts, re.S)
+    roles: dict[str, str] = {}
+    if roles_m:
+        roles = dict(re.findall(r'(\w+)\s*:\s*\{\s*label\s*:\s*"([^"]+)"', roles_m.group(1), re.S))
+
+    def resolve_expr(expr: str) -> str:
+        expr = expr.strip()
+        if expr.startswith('"') and expr.endswith('"'):
+            return expr[1:-1]
+        if expr in consts:
+            return consts[expr]
+        if expr.startswith("ROLES.") and expr.endswith(".label"):
+            return roles.get(expr.split(".")[1], expr)
+        return expr
+
+    routes: list[tuple[str, str]] = []
+    tabs_m = re.search(r"export\s+const\s+TABS\s*=\s*\{(.*?)\n\}\s*as\s+const;", nav_ts, re.S)
+    if tabs_m:
+        for line in tabs_m.group(1).splitlines():
+            km = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\{\s*label\s*:\s*([^,]+),", line)
+            if km:
+                routes.append((km.group(1), resolve_expr(km.group(2))))
+
+    pal_m = re.search(r"export\s+const\s+PALETTE_TABS\s*=\s*\[(.*?)\n\];", nav_ts, re.S)
+    if pal_m:
+        for km in re.finditer(r'\{\s*key\s*:\s*([^,]+?)\s*,\s*label\s*:\s*([^,]+?)\s*,', pal_m.group(1)):
+            routes.append((resolve_expr(km.group(1)), resolve_expr(km.group(2))))
+
+    return routes
+
+
+def check_nav_guide_sync(nav_routes: list[tuple[str, str]], guide_text: str) -> list[str]:
+    if not nav_routes:
+        return ["web/src/app/navigation.ts: no routes extracted"]
+    errors: list[str] = []
+    for key, label in nav_routes:
+        if label not in guide_text and f"#{key}" not in guide_text:
+            errors.append(f"docs/guide.md: missing navigation route '#{key}' ({label})")
+    return errors
+
+
+def check_pyright_config(
+    pyproject: dict,
+    py_files: list[str],
+    legacy_non_strict: set[str] | frozenset[str],
+) -> list[str]:
+    """Ensure stdlib-only runtime, exact dev tool pins, and strict pyright coverage for new Python files."""
+    errors: list[str] = []
+    deps = pyproject.get("project", {}).get("dependencies")
+    if deps != []:
+        errors.append(f"pyproject.toml: [project].dependencies must be empty (stdlib-only runtime), got {deps!r}")
+
+    dev_deps = pyproject.get("dependency-groups", {}).get("dev")
+    if not isinstance(dev_deps, list):
+        errors.append("pyproject.toml: [dependency-groups].dev must be a list")
+    else:
+        for tool in ("ruff", "pyright"):
+            if not any(isinstance(item, str) and re.fullmatch(rf"{tool}==[0-9][0-9A-Za-z._-]*", item) for item in dev_deps):
+                errors.append(f"pyproject.toml: [dependency-groups].dev must pin {tool}==<version>")
+
+    pyright_cfg = pyproject.get("tool", {}).get("pyright", {})
+    strict_list = pyright_cfg.get("strict", [])
+    ignore_list = pyright_cfg.get("ignore", [])
+    if not isinstance(strict_list, list) or not isinstance(ignore_list, list):
+        errors.append("pyproject.toml: [tool.pyright].strict and ignore must be lists")
+        return errors
+
+    py_file_set = set(py_files)
+    strict_set = set(strict_list)
+    ignore_set = set(ignore_list)
+
+    if len(strict_list) != len(strict_set):
+        errors.append("pyproject.toml: duplicate entries in [tool.pyright].strict")
+    if len(ignore_list) != len(ignore_set):
+        errors.append("pyproject.toml: duplicate entries in [tool.pyright].ignore")
+
+    missing_strict = sorted(strict_set - py_file_set)
+    if missing_strict:
+        errors.append(f"pyproject.toml: nonexistent paths in [tool.pyright].strict: {missing_strict}")
+    missing_ignore = sorted(ignore_set - py_file_set)
+    if missing_ignore:
+        errors.append(f"pyproject.toml: nonexistent paths in [tool.pyright].ignore: {missing_ignore}")
+
+    overlap = sorted(strict_set & ignore_set)
+    if overlap:
+        errors.append(f"pyproject.toml: paths appear in both strict and ignore: {overlap}")
+
+    untracked_new = sorted(py_file_set - strict_set - set(legacy_non_strict))
+    if untracked_new:
+        errors.append(f"pyproject.toml: new Python files must be added to [tool.pyright].strict: {untracked_new}")
+
+    ignored_new = sorted(ignore_set - set(legacy_non_strict))
+    if ignored_new:
+        errors.append(f"pyproject.toml: new/strict files must not be added to [tool.pyright].ignore: {ignored_new}")
 
     return errors
 
@@ -869,8 +1256,7 @@ class RepoInvariantsTest(unittest.TestCase):
         proc = subprocess.run(
             ["git", "ls-files", "-z"],
             cwd=ROOT,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             check=True,
         )
         tracked = [p for p in proc.stdout.decode("utf-8", errors="replace").split("\0") if p]
@@ -885,6 +1271,7 @@ class RepoInvariantsTest(unittest.TestCase):
             "config/project_map.json",
             "docker/.env",
             "docker/compose.override.yaml",
+            "web/tsconfig.tsbuildinfo",
         ]
         self.assertEqual(len(check_forbidden_tracked_paths(bad)), len(bad))
         good = [
@@ -943,8 +1330,23 @@ class RepoInvariantsTest(unittest.TestCase):
         )
         self.assertEqual(len(check_worktree_remove_py("ticket_pilot/other.py", bad_py)), 2)
         self.assertEqual(check_worktree_remove_py("ticket_pilot/cleanup.py", bad_py), [])
-        bad_prompt = "Run `git worktree remove /tmp/wt` or runner.remove()."
-        self.assertEqual(len(check_worktree_remove_prompt("prompts/automation_cleanup.md", bad_prompt)), 1)
+        bad_prompt = "\n".join([
+            "Run `git worktree remove /tmp/wt` or runner.remove().",
+            "Merge it with `gh pr merge 42`.",
+            "Push directly via `git push origin main`.",
+            "Merge staging with `git -C /repo merge origin/staging`.",
+            "Ship it with `tp deploy all`.",
+            "Approve with `{{TP}} approve TP-1`.",
+            "Clean up via `bin/tp cleanup`.",
+        ])
+        self.assertEqual(len(check_worktree_remove_prompt("prompts/automation_cleanup.md", bad_prompt)), 7)
+
+        allowed_readonly_prompt = "\n".join([
+            "Check conflicts via `git -C <repo> merge-tree --write-tree a b` and `git -C <repo> merge-base a b`.",
+            "Read queue with `bin/tp cleanup-queue --json` and save `bin/tp cleanup-verdict`.",
+            "Inspect diff with `gh pr diff 42`.",
+        ])
+        self.assertEqual(check_worktree_remove_prompt("prompts/automation_diff.md", allowed_readonly_prompt), [])
 
     def test_docker_compose_named_data_volume(self):
         compose = (ROOT / "docker" / "compose.yaml").read_text(encoding="utf-8")
@@ -1019,7 +1421,100 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertTrue(check_ci_workflows(test_yml.replace("test PR #{0} at {1}", "other #{0}"), staging_yml))
         self.assertTrue(check_ci_workflows(test_yml.replace("github.run_id", "github.ref"), staging_yml))
         self.assertTrue(check_ci_workflows(test_yml.replace('"mode"', '"extra"'), staging_yml))
-        self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace("needs: [staging-ubuntu, staging-macos]", "needs: [staging-ubuntu]")))
+        self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace(
+            "needs: [changes, oss-check, staging-ubuntu, staging-macos, staging-docker, staging-mode]",
+            "needs: [changes, oss-check, staging-ubuntu, staging-macos]",
+        )))
+        self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace("scripts/oss-check.sh", "true")))
+        self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace("ticket_pilot/mode\\.py", "ticket_pilot/other\\.py")))
+
+    def test_guide_sync_with_stages_cli_and_navigation(self):
+        guide_text = (ROOT / "docs" / "guide.md").read_text(encoding="utf-8")
+        pipeline_src = (TICKET_PILOT_DIR / "pipeline.py").read_text(encoding="utf-8")
+        lib_ts = (ROOT / "web" / "src" / "lib.ts").read_text(encoding="utf-8")
+        cli_src = (TICKET_PILOT_DIR / "cli.py").read_text(encoding="utf-8")
+        nav_ts = (ROOT / "web" / "src" / "app" / "navigation.ts").read_text(encoding="utf-8")
+        extra_cli = {
+            "notion_write": (TICKET_PILOT_DIR / "notion_write.py").read_text(encoding="utf-8"),
+            "ticket_write": (TICKET_PILOT_DIR / "ticket_write.py").read_text(encoding="utf-8"),
+        }
+
+        stage_order = extract_stage_order(pipeline_src)
+        web_stages = extract_web_stages(lib_ts)
+        self.assertEqual(check_stage_guide_sync(stage_order, web_stages, guide_text), [])
+
+        cli_commands = extract_cli_subcommands(cli_src, extra_cli)
+        self.assertEqual(check_cli_guide_sync(cli_commands, guide_text), [])
+
+        nav_routes = extract_nav_routes(nav_ts, lib_ts)
+        self.assertEqual(check_nav_guide_sync(nav_routes, guide_text), [])
+
+    def test_guide_sync_negative_self_tests(self):
+        guide_text = (ROOT / "docs" / "guide.md").read_text(encoding="utf-8")
+        pipeline_src = (TICKET_PILOT_DIR / "pipeline.py").read_text(encoding="utf-8")
+        lib_ts = (ROOT / "web" / "src" / "lib.ts").read_text(encoding="utf-8")
+        cli_src = (TICKET_PILOT_DIR / "cli.py").read_text(encoding="utf-8")
+        nav_ts = (ROOT / "web" / "src" / "app" / "navigation.ts").read_text(encoding="utf-8")
+        extra_cli = {
+            "notion_write": (TICKET_PILOT_DIR / "notion_write.py").read_text(encoding="utf-8"),
+            "ticket_write": (TICKET_PILOT_DIR / "ticket_write.py").read_text(encoding="utf-8"),
+        }
+
+        stage_order = extract_stage_order(pipeline_src) + ["phantom_stage"]
+        web_stages = extract_web_stages(lib_ts)
+        self.assertTrue(check_stage_guide_sync(stage_order, web_stages, guide_text))
+        self.assertTrue(check_stage_guide_sync(stage_order, {**web_stages, "phantom_stage": "존재하지않는단계라벨"}, guide_text))
+
+        cli_commands = extract_cli_subcommands(cli_src, extra_cli) | {"undocumented-cmd"}
+        self.assertTrue(check_cli_guide_sync(cli_commands, guide_text))
+        self.assertTrue(check_cli_guide_sync(extract_cli_subcommands(cli_src, extra_cli), guide_text, CLI_GUIDE_INTERNAL_SUBCOMMANDS | {"stale-cmd"}))
+
+        nav_routes = extract_nav_routes(nav_ts, lib_ts)
+        self.assertTrue(check_nav_guide_sync([*nav_routes, ("secret_tab", "미문서화화면")], guide_text))
+        bad_palette = nav_ts.replace("metrics/chat-compactions", "metrics/undocumented-view").replace("채팅 압축", "미문서화팔레트")
+        self.assertTrue(check_nav_guide_sync(extract_nav_routes(bad_palette, lib_ts), guide_text))
+
+    def test_pyright_config_and_new_file_strictness(self):
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        py_files = [_rel(p) for p in _iter_py_files(TICKET_PILOT_DIR, SCRIPTS_DIR)]
+        self.assertEqual(check_pyright_config(pyproject, py_files, PYRIGHT_LEGACY_NON_STRICT), [])
+
+    def test_pyright_config_negative_self_tests(self):
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        py_files = [_rel(p) for p in _iter_py_files(TICKET_PILOT_DIR, SCRIPTS_DIR)]
+
+        bad_deps = {**pyproject, "project": {**pyproject["project"], "dependencies": ["requests"]}}
+        self.assertTrue(check_pyright_config(bad_deps, py_files, PYRIGHT_LEGACY_NON_STRICT))
+
+        bad_pin = {**pyproject, "dependency-groups": {"dev": ["ruff>=0.17.0", "pyright==1.1.414"]}}
+        self.assertTrue(check_pyright_config(bad_pin, py_files, PYRIGHT_LEGACY_NON_STRICT))
+
+        new_file = [*py_files, "ticket_pilot/new_module.py"]
+        self.assertTrue(check_pyright_config(pyproject, new_file, PYRIGHT_LEGACY_NON_STRICT))
+
+        bad_ignore = {
+            **pyproject,
+            "tool": {
+                **pyproject["tool"],
+                "pyright": {
+                    **pyproject["tool"]["pyright"],
+                    "ignore": [*pyproject["tool"]["pyright"]["ignore"], "ticket_pilot/new_module.py"],
+                },
+            },
+        }
+        self.assertTrue(check_pyright_config(bad_ignore, new_file, PYRIGHT_LEGACY_NON_STRICT))
+
+        overlap = {
+            **pyproject,
+            "tool": {
+                **pyproject["tool"],
+                "pyright": {
+                    **pyproject["tool"]["pyright"],
+                    "ignore": [*pyproject["tool"]["pyright"]["ignore"], pyproject["tool"]["pyright"]["strict"][0]],
+                },
+            },
+        }
+        self.assertTrue(check_pyright_config(overlap, py_files, PYRIGHT_LEGACY_NON_STRICT))
 
 
 if __name__ == "__main__":

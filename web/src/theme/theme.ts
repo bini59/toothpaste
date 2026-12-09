@@ -3,7 +3,7 @@
 import { useSyncExternalStore } from "react";
 import { getJson } from "../api";
 
-export type Theme = { id: string; file: string; name: string; base: "light" | "dark"; builtin: boolean; tokens: Record<string, string>; warnings: string[]; ok: boolean };
+type Theme = { id: string; file: string; name: string; base: "light" | "dark"; builtin: boolean; tokens: Record<string, string>; warnings: string[]; ok: boolean };
 export type ThemeList = { themes: Theme[]; selected: string; user_dir: string };
 
 let list: ThemeList | null = null;
@@ -26,11 +26,11 @@ export function applyTheme(id: string) {
   const want = id === "auto" ? (dark.matches ? "dark" : "light") : id;
   const t = list?.themes.find((x) => x.id === want && x.ok);
   const root = document.documentElement.style;
-  applied.forEach((k) => root.removeProperty(k));
+  for (const k of applied) root.removeProperty(k);
   applied = Object.entries(t?.tokens ?? {}).map(([k, v]) => (root.setProperty(`--${k}`, v), `--${k}`));
   document.documentElement.style.colorScheme = t?.base ?? "light";
   version++;
-  listeners.forEach((f) => f());
+  for (const f of listeners) f();
 }
 dark.addEventListener("change", () => current === "auto" && applyTheme("auto"));
 

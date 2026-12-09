@@ -1,5 +1,5 @@
 import { Button, Card, cn } from "../ui";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchAutomations } from "../api";
 import { CheckBadges } from "../components/CheckBadges";
 import { StageBadge } from "../components/StageBadge";
@@ -132,6 +132,7 @@ export function Office({ s }: { s: State }) {
   const [snap, setSnap] = useState<AutomationsResponse | null>(null);
   // refetch whenever App's poll refreshes state
   useEffect(() => {
+    void s;
     fetchAutomations().then(setSnap).catch((e) => setSnap({ error: String(e) }));
   }, [s]);
   const scene = useMemo(() => buildScene(s, snap), [s, snap]);
@@ -143,17 +144,17 @@ export function Office({ s }: { s: State }) {
     opener.current = document.activeElement as HTMLElement | null;
     setPick(t);
   };
-  const close = () => {
+  const close = useCallback(() => {
     setPick(null);
     opener.current?.focus();
-  };
+  }, []);
   useEffect(() => {
     if (!pick) return;
     panel.current?.focus();
     const esc = (e: KeyboardEvent) => e.key === "Escape" && close();
     addEventListener("keydown", esc);
     return () => removeEventListener("keydown", esc);
-  }, [pick]);
+  }, [pick, close]);
   const todo = flags(s, scene);
   // desktop: a panel over the scene's corner; phone (the to-do buttons): a sheet over the list
   const sheet = pick && (

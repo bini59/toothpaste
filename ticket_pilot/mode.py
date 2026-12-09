@@ -160,7 +160,7 @@ def check(paths=()) -> list[dict]:
     p = _sh(["docker", "compose", "version", "--short"], check=False, timeout=30) if have else None
     m = p and p.returncode == 0 and re.match(r"v?(\d+)", p.stdout.strip())
     item("compose", "docker compose v2", m and int(m.group(1)) >= 2,
-         f"compose {p.stdout.strip()}" if m else "docker compose가 없어요" if p else skip,
+         f"compose {p.stdout.strip()}" if p and m else "docker compose가 없어요" if p else skip,
          "Docker Desktop에 들어 있어요" if MAC else "compose 플러그인 설치: https://docs.docker.com/compose/install/linux/")
     free = shutil.disk_usage(Path.home()).free
     try:
@@ -1013,7 +1013,7 @@ def _switch(to: str, apply: bool, admins: str | None):
         undo = (_undo_docker if to == "docker" else _undo_host)(j) + [f"rm {sp}   # 안 지우면 다음 실행이 끝난 단계를 건너뛰어요"]
         raise SystemExit(f"\n실패: {e}\n끝난 단계: {', '.join(j['done']) or '(없음)'}\n\n"
                          f"고친 뒤 이어서 하려면 (끝난 단계는 건너뛰어요):\n  {core.ROOT}/bin/tp mode {to} --apply\n\n"
-                         "되돌리려면 (순서대로):\n" + "\n".join(f"  {i}. {s}" for i, s in enumerate(undo, 1)))
+                         "되돌리려면 (순서대로):\n" + "\n".join(f"  {i}. {s}" for i, s in enumerate(undo, 1))) from None
     finally:
         if lock:
             lock.close()

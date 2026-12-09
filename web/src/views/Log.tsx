@@ -10,15 +10,16 @@ const kindStatus = (k: string): Status =>
   k === "error" || k === "violation" || k === "agent_timeout" ? "danger" : k === "dispatch" || k === "tagged" || k === "asana_write" ? "info" : k === "stage" ? "success" : "draft";
 const runStatus = (st: string): Status => (/skip/.test(st) ? "warning" : /fail|error/.test(st) ? "danger" : /complete|done|success/.test(st) ? "success" : "info");
 
-export function Log({ s, role, syncing }: { s: State; role?: Role; syncing: boolean }) {
-  const { data, error: eventsError } = useMonitoringData<{ events: EventRow[] }>("/api/events", syncing, role);
+export function Log({ s, jobRole, syncing }: { s: State; jobRole?: Role; syncing: boolean }) {
+  const { data, error: eventsError } = useMonitoringData<{ events: EventRow[] }>("/api/events", syncing, jobRole);
   const [a, setA] = useState<AutomationsResponse | null>(null);
   const [err, setErr] = useState("");
   useEffect(() => {
+    void s;
     fetchAutomations().then(setA).catch((e) => setErr(String(e)));
   }, [s]);
-  const list = (a?.automations || []).filter((x) => /ticket-pilot/i.test(x.name) && (!role || ROLES[role].re.test(x.name)));
-  const events = role ? data?.events.filter((e) => ofRole(role, e)) : data?.events;
+  const list = (a?.automations || []).filter((x) => /ticket-pilot/i.test(x.name) && (!jobRole || ROLES[jobRole].re.test(x.name)));
+  const events = jobRole ? data?.events.filter((e) => ofRole(jobRole, e)) : data?.events;
   const usage = Object.fromEntries((a?.items || []).map((i) => [i.automationId, i.usageSummary || {}]));
   return (
     <>
@@ -42,7 +43,7 @@ export function Log({ s, role, syncing }: { s: State; role?: Role; syncing: bool
             ))}
           </Table>
         ) : (
-          <p className="text-sm text-text-muted">최근 이벤트 중 {role ? ROLES[role].label : ""} 이벤트가 없어요.</p>
+          <p className="text-sm text-text-muted">최근 이벤트 중 {jobRole ? ROLES[jobRole].label : ""} 이벤트가 없어요.</p>
         )}
       </section>
       <section className="mt-8">

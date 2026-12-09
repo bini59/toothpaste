@@ -310,10 +310,10 @@ def unread() -> list[dict]:
                 layout = CH._layout() if layout is None else layout
             if a["kind"] in REVIEW_KINDS:
                 a["pr_url"] = a["href"]
-                if t:
+                if t and layout is not None:
                     pr = con.execute("SELECT repo FROM prs WHERE url=?", (a["href"],)).fetchone()
                     a["href"] = review_href(con, t, pr and pr["repo"], layout) or a["href"]
-            elif t and (project := ticket_history.project_for_ticket(con, t, layout)):
+            elif t and layout is not None and (project := ticket_history.project_for_ticket(con, t, layout)):
                 a["href"] = f"#projects/{quote(project, safe='')}/blocked/{quote(t['gid'], safe='')}"
             else:
                 a["href"] = (t and ticket_milestone_href(t)) or a["ticket_url"] or "#board"
