@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from statistics import mean, median
 
 from . import metrics_ci
+from . import observability
 from .storage.records import meta_get
 from .metrics_usage import TOKEN_RETRY, _review_windows, review_saves, timestamp
 
@@ -664,6 +665,7 @@ def report(con, *, mark_id=None, days=DEFAULT_DAYS, granularity="week", at=None,
         "pending": con.execute("SELECT count(*) FROM metric_agent_runs WHERE finished_at IS NULL").fetchone()[0]
         + len(meta_get(con, TOKEN_RETRY) or []),
         "initialized": bool(meta_get(con, "metrics_history_discovered")),
+        "stage_latency": observability.stage_latency_report(con),
     }
     if granularity == "week":
         out["weeks"] = buckets

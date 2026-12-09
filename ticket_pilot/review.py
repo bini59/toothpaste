@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 
 from . import checks as K
+from . import contracts
 from . import metrics_usage as MU
 from . import milestone_state as M
 from . import notifications as N
@@ -127,6 +128,7 @@ def review_save(pr_url: str, sha: str, verdict: str, file: str, summary: str, po
         raise SystemExit("verdict must be approve|changes|blocked")
     if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):  # a bad sha (e.g. "undefined") hides the approve button
         raise SystemExit(f"--sha must be the full 40-char head sha from review-queue, got {sha!r}")
+    contracts.check_review_save_pre(pr_url, sha, verdict)
     con = db()
     p = con.execute("SELECT p.*, t.key FROM prs p JOIN tickets t ON t.gid=p.ticket_gid WHERE p.url=?", (pr_url,)).fetchone()
     if not p:
@@ -185,9 +187,12 @@ def review_save(pr_url: str, sha: str, verdict: str, file: str, summary: str, po
                        int(manual), review_log))
     saved_info = RF.save_findings(con, cur.lastrowid, parsed_findings, repo=p["repo"] or "", pr_url=pr_url,
                                   head_sha=sha, created_at=ts)
-    event(con, "review", f"{p['key']} PR #{p['number']}: {verdict}", p["ticket_gid"])
+    event(con, "review", f"{p['key']} PR #{p['number']}: {verdict}", p["ticket_gid"],
+          run_id=p["run_id"],
+          data={"pr_number": p["number"], "verdict": verdict, "head_sha": sha, "manual": bool(manual)})
     if manual and verdict == "changes":
-        event(con, "manual_rework", f"{p['key']} PR #{p['number']}: 수정 요청", p["ticket_gid"])
+        event(con, "manual_rework", f"{p['key']} PR #{p['number']}: 수정 요청", p["ticket_gid"],
+              run_id=p["run_id"], data={"pr_number": p["number"], "head_sha": sha})
     t = con.execute("SELECT * FROM tickets WHERE gid=?", (p["ticket_gid"],)).fetchone()
     if not (M.is_ms(t["gid"]) or M.in_milestone(t)):  # milestone work merges / waits on its own (TP-105)
         review_kind, review_priority = {
@@ -257,7 +262,7 @@ def escalate_rework(con, t, cap, dry_run=False, log=print) -> bool:
     )
     block_id = N.blocked(con, t["gid"], q, pr["repo"])
     event(con, "rework_cap", f"{t['key']}: PR #{pr['number']} still needs changes after {cap} rounds -> asked the owner",
-          t["gid"], block_id=block_id)
+          t["gid"], block_id=block_id, run_id=r["id"], data={"pr_number": pr["number"], "cap": cap})
     con.commit()
     log(f"rework cap {t['key']}: asked the owner")
     return True
@@ -313,7 +318,8 @@ def rework(con, t, dry_run=False, log=print) -> bool:
         (WorkspaceStatus.IN_PROGRESS, comment, handle, ts, r["id"]),
     )
     event(con, "rework", f"{t['key']}: PR #{pr['number']} {rv['summary'] if rv['source'] == 'check' else 'changes requested'}"
-                         f" -> agent relaunched in {r['worktree_name']}", t["gid"])
+                         f" -> agent relaunched in {r['worktree_name']}", t["gid"],
+          run_id=r["id"], data={"pr_number": pr["number"], "source": rv["source"] or "review", "repo": r["repo"]})
     con.commit()
     log(f"rework {t['key']} -> {r['repo']}/{r['worktree_name']} terminal={handle}")
     return True
@@ -418,7 +424,8 @@ def unblock(con, t, dry_run=False, log=print) -> bool:
         (WorkspaceStatus.IN_PROGRESS, comment, handle, now(), r["id"]),
     )
     con.execute("UPDATE tickets SET reply=NULL WHERE gid=?", (t["gid"],))
-    event(con, "unblock", f"{t['key']}: the owner answered -> agent relaunched in {r['worktree_name']}", t["gid"], block_id=block_id)
+    event(con, "unblock", f"{t['key']}: the owner answered -> agent relaunched in {r['worktree_name']}", t["gid"],
+          block_id=block_id, run_id=r["id"], data={"repo": r["repo"]})
     restage(con, ticket_gid=t["gid"])
     con.commit()
     log(f"unblock {t['key']} -> {r['repo']}/{r['worktree_name']} terminal={handle}")

@@ -9,7 +9,7 @@ import sys
 from argparse import Namespace
 from pathlib import Path
 
-from . import automation, precheck, review, server, tick, wake, worktree_dev
+from . import automation, doctor, precheck, review, server, tick, wake, worktree_dev
 from . import cleanup as C
 from . import diffs as F
 from . import migrate as M
@@ -78,6 +78,24 @@ def cmd_skills(a: Namespace) -> None:
         print(SK.format_sync_report(report))
     if report["has_errors"]:
         sys.exit(1)
+
+
+def cmd_doctor(a: Namespace) -> None:
+    con = db()
+    report = doctor.check_all(
+        con,
+        check_worktrees=not a.no_worktrees,
+        check_prs=a.github,
+    )
+    if a.notify:
+        doctor.notify_findings(con, report)
+        con.commit()
+    if a.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(doctor.format_report(report))
+    failed = (not report.ok) or (a.strict and bool(report.findings))
+    sys.exit(1 if failed else 0)
 
 
 def register(sp: Subparsers, ap: argparse.ArgumentParser | None = None) -> None:
@@ -195,3 +213,11 @@ def register(sp: Subparsers, ap: argparse.ArgumentParser | None = None) -> None:
 
     sp.add_parser("run", help="dashboard + a tick every minute in one process (the Docker image's command)").set_defaults(
         fn=action(lambda a: tick.run()))
+
+    dr = sp.add_parser("doctor", help="런타임 DB·워크트리·PR 불변식을 점검해요")
+    dr.add_argument("--json", action="store_true", help="JSON 형식으로 출력")
+    dr.add_argument("--no-worktrees", action="store_true", help="git worktree 교차 검사를 건너뛰어요")
+    dr.add_argument("--github", action="store_true", help="열린 PR 상태를 GitHub API와 대조해요")
+    dr.add_argument("--notify", action="store_true", help="오류가 있으면 events와 수신함 알림을 기록해요")
+    dr.add_argument("--strict", action="store_true", help="warning이 있어도 종료 코드 1을 반환해요")
+    dr.set_defaults(fn=action(cmd_doctor))

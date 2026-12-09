@@ -11,6 +11,9 @@ __pycache__/
 web/node_modules/
 web/dist/
 web/tsconfig.tsbuildinfo
+web/test-results/
+web/playwright-report/
+web/blob-report/
 
 # Docker mode settings (docker/.env.example is the template)
 docker/.env

@@ -37,6 +37,7 @@ pythonPlatform = "All"
 typeCheckingMode = "basic"
 strict = [
   "scripts/run_mutation_tests.py",
+  "scripts/run_prompt_evals.py",
   "scripts/run_unit_tests.py",
   "ticket_pilot/__init__.py",
   "ticket_pilot/agent_env.py",
@@ -47,7 +48,9 @@ strict = [
   "ticket_pilot/cli_ops.py",
   "ticket_pilot/cli_pipeline.py",
   "ticket_pilot/config_runtime.py",
+  "ticket_pilot/contracts.py",
   "ticket_pilot/dev_ports.py",
+  "ticket_pilot/doctor.py",
   "ticket_pilot/domain.py",
   "ticket_pilot/effects.py",
   "ticket_pilot/effects_default.py",
@@ -61,6 +64,7 @@ strict = [
   "ticket_pilot/milestone_state.py",
   "ticket_pilot/mode_agents.py",
   "ticket_pilot/mode_env.py",
+  "ticket_pilot/observability.py",
   "ticket_pilot/proc.py",
   "ticket_pilot/project_layout.py",
   "ticket_pilot/release_ops.py",

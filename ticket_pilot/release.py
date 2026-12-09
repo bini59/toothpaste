@@ -21,6 +21,7 @@ import urllib.request
 from datetime import datetime, timedelta
 
 from . import checks as K  # noqa: F401
+from . import contracts
 from . import milestone as M
 from . import notifications as N
 from . import wake
@@ -214,7 +215,9 @@ def request_approval(ticket_gid: str, cancel: bool = False, override: str | None
         if err:
             raise SystemExit(err)
         con.execute("UPDATE tickets SET approve_requested_at=?, approve_error=NULL WHERE gid=?", (now(), t["gid"]))
-        event(con, "approve", f"{t['key']}: staging merge approved on the dashboard", t["gid"])
+        approved_run = latest_run(con, t["gid"])
+        event(con, "approve", f"{t['key']}: staging merge approved on the dashboard", t["gid"],
+              run_id=int(approved_run["id"]) if approved_run else None)
         restage(con)
         if not started:
             con.execute("RELEASE SAVEPOINT req_approval")
@@ -289,7 +292,8 @@ def _process_approvals_impl(log=print) -> int:
                        else f"next release {next_release_at():%m/%d %H:%M}" if pr["repo"] in train_repos()
                        else f"{stg} is production; {rr['prod'].get('workflow') or 'deploy'} ships it" if stg == rr["target"]
                        else "prod via the 배포 page")
-                event(con, "merge", f"{t['key']}: PR #{pr['number']} merged into {stg} ({nxt})", t["gid"])
+                event(con, "merge", f"{t['key']}: PR #{pr['number']} merged into {stg} ({nxt})", t["gid"],
+                      run_id=r["id"], data={"pr_number": pr["number"], "base": stg, "repo": pr["repo"]})
                 merged += 1
                 log(f"approved {t['key']}: PR #{pr['number']} merged into {stg}")
                 con.commit()
@@ -329,11 +333,13 @@ today = _today
 
 def _finish(con, rel, status, reason):
     prev = con.execute("SELECT status FROM releases WHERE id=?", (rel["id"],)).fetchone()
+    contracts.check_release_transition(None, str(status))
     if status in ("done", "failed") and rel["repo"] and not (prev and prev["status"] in ("done", "failed")):
         N.deploy(con, rel, status, reason)  # once per release, even if a later step calls _finish again
     con.execute("UPDATE releases SET status=?, reason=?, finished_at=? WHERE id=?", (status, reason, now(), rel["id"]))
     kind = "release" if status == "done" else "error"
-    event(con, kind, f"release {rel['day']} {rel['repo']}: {status}{' - ' + reason if reason else ''}")
+    event(con, kind, f"release {rel['day']} {rel['repo']}: {status}{' - ' + reason if reason else ''}",
+          data={"release_id": rel["id"], "repo": rel["repo"], "status": str(status)})
     con.commit()
 
 

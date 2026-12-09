@@ -188,6 +188,10 @@ export interface EventRow {
   kind: string;
   message: string;
   actor?: string | null; // TP-152: GitHub login (LAN) or owner_name (127.0.0.1); null = tp itself
+  ticket_gid?: string | null;
+  tick_id?: string | null;
+  run_id?: number | null;
+  data_json?: string | null;
 }
 /** 로컬망 공유 (TP-152) */
 export interface LanMe {

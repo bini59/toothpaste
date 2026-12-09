@@ -14,10 +14,10 @@ import time
 import traceback
 from datetime import datetime, timezone
 
-from . import automation, chat, gardener, metrics_ci, metrics_usage, notion_stages, precheck, routine_builder, routines, runner, server, skills, update, wake
+from . import automation, chat, doctor, gardener, metrics_ci, metrics_usage, notion_stages, observability, precheck, routine_builder, routines, runner, server, skills, update, wake
 from . import runtime
 from .docker_update import maintenance as docker_maintenance
-from .effects import Effects, active_effects, use_effects
+from .effects import Effects, active_clock, active_effects, use_effects
 from .maintenance import (  # noqa: F401
     MAINTENANCE_POLL_S,
     MAINTENANCE_WAIT_S,
@@ -27,7 +27,7 @@ from .maintenance import (  # noqa: F401
 )
 from .runtime import DATA, ROOT, docker
 from .storage.db import db
-from .storage.records import event, meta_get, meta_set
+from .storage.records import correlation_context, event, meta_get, meta_set, new_tick_id
 
 MAX_DRAIN_PASSES = 3
 
@@ -219,6 +219,21 @@ def _finalize_gardener(con) -> None:
             pass
 
 
+def _run_doctor(con) -> None:
+    try:
+        report = doctor.periodic_check(con)
+        if report is not None:
+            con.commit()
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc()
+        try:
+            con.rollback()
+            event(con, "error", f"doctor: {e}")
+            con.commit()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def run_tick(*, only=(), force=False, wake_targets=(), wake_only=False, wake_context=None,
              effects: Effects | None = None):
     """Run one tick with the shared host and Docker maintenance lock held."""
@@ -258,23 +273,49 @@ def _run_tick_impl(*, only=(), force=False, wake_targets=(), wake_only=False, wa
             return
 
         con = db()
-        pending = wake.consume(con=con) if not only else None
-        merged = _merge_targets(requested, pending["targets"] if pending else ())
-        merged_ctx = _merge_wake_context(wake_context, pending)
-        effective_wake_only = wake_only and not only and not force
-        _finalize_gardener(con)
-        _run_automations(con, only=only, force=force, wake_targets=merged,
-                         wake_only=effective_wake_only, wake_context=merged_ctx)
-        _start_notion_worker(con)
-        if not effective_wake_only and not only:
-            _run_routines(con)
-        for _ in range(MAX_DRAIN_PASSES if not only else 0):
-            more = wake.consume(con=con)
-            if not more:
-                break
-            _run_automations(con, only=(), force=False, wake_targets=tuple(more["targets"]),
-                             wake_only=True, wake_context=more)
-            _start_notion_worker(con)
+        tick_id = new_tick_id()
+        timings: dict[str, float] = {}
+        t0 = active_clock().monotonic()
+        with correlation_context(tick_id=tick_id):
+            pending = wake.consume(con=con) if not only else None
+            merged = _merge_targets(requested, pending["targets"] if pending else ())
+            merged_ctx = _merge_wake_context(wake_context, pending)
+            effective_wake_only = wake_only and not only and not force
+            with observability.measure_step("gardener", timings):
+                _finalize_gardener(con)
+            with observability.measure_step("automations", timings):
+                _run_automations(con, only=only, force=force, wake_targets=merged,
+                                 wake_only=effective_wake_only, wake_context=merged_ctx)
+            with observability.measure_step("notion", timings):
+                _start_notion_worker(con)
+            if not effective_wake_only and not only:
+                with observability.measure_step("routines", timings):
+                    _run_routines(con)
+                with observability.measure_step("doctor", timings):
+                    _run_doctor(con)
+            with observability.measure_step("drain", timings):
+                for _ in range(MAX_DRAIN_PASSES if not only else 0):
+                    more = wake.consume(con=con)
+                    if not more:
+                        break
+                    _run_automations(con, only=(), force=False, wake_targets=tuple(more["targets"]),
+                                     wake_only=True, wake_context=more)
+                    _start_notion_worker(con)
+            total_ms = round((active_clock().monotonic() - t0) * 1000.0, 2)
+            try:
+                observability.record_tick_latency(con, tick_id, timings, total_ms=total_ms, wake_only=effective_wake_only)
+                con.commit()
+                if os.environ.get("TP_STRUCTURED_LOG_PATH"):
+                    observability.log_structured(
+                        "tick.completed",
+                        message=f"tick completed in {total_ms}ms",
+                        tick_id=tick_id,
+                        duration_ms=total_ms,
+                        data={"steps_ms": timings, "wake_only": effective_wake_only},
+                    )
+            except Exception as e:  # noqa: BLE001
+                con.rollback()
+                print(f"tick metrics: {e}", file=sys.stderr, flush=True)
 
     eff = active_effects()
     if not wake_only and not (eff is not None and eff.deterministic):
