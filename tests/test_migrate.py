@@ -66,8 +66,10 @@ class MigrateTest(unittest.TestCase):
             "projects": []}})
         core.load_map(con)
         log = self.old / "data" / "agents" / "t-1.log"
+        con.execute("INSERT INTO tickets(gid) VALUES('1')")
         con.execute("INSERT INTO runs(ticket_gid,repo,worktree_path,terminal,state) VALUES('1','repoA',?,?,'finished')",
                     (str(self.wt_a), f"999999 {log}"))
+        con.execute("INSERT INTO prs(url,ticket_gid) VALUES('u','1')")
         con.execute("INSERT INTO checks(pr_url,head_sha,name,log_path) VALUES('u','s','lint',?)",
                     (str(self.old / "data" / "checks" / "a.log"),))
         con.execute("INSERT INTO cleanups(path,status) VALUES(?,'waiting')", (str(self.wt_tp),))
@@ -161,8 +163,10 @@ class MigrateTest(unittest.TestCase):
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         con = core.db()
+        con.execute("INSERT INTO tickets(gid) VALUES('2')")
         con.execute("INSERT INTO runs(ticket_gid,repo,worktree_path,terminal,state) VALUES('2','repoA',?,?,'active')",
                     (str(self.wt_a), f"{p.pid} {self.home}/none.log"))
+        con.execute("INSERT INTO prs(url,ticket_gid) VALUES('u2','2')")
         con.execute("INSERT INTO checks(pr_url,head_sha,name,status,created_at) VALUES('u2','s','lint','running',?)",
                     (core.now(),))
         con.commit()
