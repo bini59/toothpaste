@@ -26,25 +26,31 @@ MAINTENANCE_WAIT_S = 15.0
 MAINTENANCE_POLL_S = 0.2
 PREFLIGHT = """
 import fcntl, sys, time
-from ticket_pilot import migrate, runtime
-from ticket_pilot.storage import connection, db as storage_db
+from ticket_pilot import migrate
+try:
+    from ticket_pilot import runtime
+    from ticket_pilot.storage import connection, db as storage_db
+    _data, _open_db, _close_db = runtime.DATA, storage_db.db, connection.close_db
+except ImportError:
+    from ticket_pilot import core
+    _data, _open_db, _close_db = core.DATA, core.db, core.close_db
 
 wait_s = float(sys.argv[1]) if len(sys.argv) > 1 else 15.0
 poll_s = float(sys.argv[2]) if len(sys.argv) > 2 else 0.2
 
 def _check_busy():
-    con = storage_db.db()
+    con = _open_db()
     try:
         return migrate.busy(con)
     finally:
-        connection.close_db(con)
+        _close_db(con)
 
-with (runtime.DATA / 'tick.lock').open('a') as lock:
+with (_data / 'tick.lock').open('a') as lock:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise SystemExit('자동화가 실행 중이에요. 끝난 뒤 다시 시도하세요')
-    with (runtime.DATA / 'docker-update.lock').open('a') as writes:
+    with (_data / 'docker-update.lock').open('a') as writes:
         try:
             fcntl.flock(writes, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -70,11 +76,16 @@ with (runtime.DATA / 'tick.lock').open('a') as lock:
 PROBE = """
 import json, os, sqlite3, urllib.request
 from contextlib import closing
-from ticket_pilot import runtime, update
+from ticket_pilot import update
+try:
+    from ticket_pilot import runtime
+    db = runtime.DB_PATH
+except ImportError:
+    from ticket_pilot import core
+    db = core.DB_PATH
 with urllib.request.urlopen('http://127.0.0.1:3032/api/update/health', timeout=3) as response:
     if not json.load(response)['ready']:
         raise SystemExit('대시보드가 준비되지 않았어요')
-db = runtime.DB_PATH
 if not os.access(db, os.R_OK | os.W_OK) or not os.access(db.parent, os.W_OK):
     raise SystemExit('기존 데이터 볼륨에 접근할 수 없어요')
 with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=3)) as connection:
