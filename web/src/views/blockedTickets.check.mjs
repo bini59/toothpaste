@@ -50,23 +50,23 @@ test("project blocked tab follows the board and keeps resolved ticket links", as
     assert(list.includes(`href="${setupHref}"`));
     assert.match(render(questionHref), /작업 기록을 불러오는 중/);
 
-    const card = (t, inMilestoneView = false, projects = [demo, other]) =>
-      renderToStaticMarkup(createElement(TicketCard, { t, s, I, projects, inMilestoneView }));
+    const card = (t, projects = [demo, other]) =>
+      renderToStaticMarkup(createElement(TicketCard, { t, s, I, projects }));
     const blockedCard = card(question);
     assert(blockedCard.includes(`href="${questionHref}"`));
     assert.match(blockedCard, /막힘 채팅 열기.*그만두기/s);
-    assert.match(blockedCard, /PR 배포 설정을 확인하세요/);
+    assert.doesNotMatch(blockedCard, /PR 배포 설정을 확인하세요/);
     assert.doesNotMatch(blockedCard, /어느 설정을 사용할까요|<textarea/);
     const pending = { ...question, reply: "대기 중인 답장 본문" };
     assert.doesNotMatch(card(pending), /대기 중인 답장 본문|그만두기|<textarea/);
-    const setupCard = card(setup, true);
+    const setupCard = card(setup);
     assert(setupCard.includes(`href="${setupHref}"`));
     assert.doesNotMatch(setupCard, /staging 머지를 설정하세요|<textarea/);
-    assert(card(hidden, true).includes(`href="${blockedTicketHref(demo.id, hidden.gid)}"`));
+    assert(card(hidden).includes(`href="${blockedTicketHref(demo.id, hidden.gid)}"`));
     for (const projects of [[], null]) {
-      assert.match(card(question, false, projects), /<details[^>]*><summary[^>]*>막힘 확인.*어느 설정을 사용할까요.*답장하고 재실행.*그만두기/s);
-      assert.match(card(pending, false, projects), /막힘 확인.*재실행 대기.*답장 취소/s);
-      const milestoneFallback = card(setup, true, projects);
+      assert.match(card(question, projects), /<details[^>]*><summary[^>]*>막힘 확인.*어느 설정을 사용할까요.*답장하고 재실행.*그만두기/s);
+      assert.match(card(pending, projects), /막힘 확인.*재실행 대기.*답장 취소/s);
+      const milestoneFallback = card(setup, projects);
       assert.match(milestoneFallback, /막힘 확인.*staging 머지를 설정하세요/s);
       assert.doesNotMatch(milestoneFallback, /답장하고 재실행|답장 취소/);
     }
@@ -114,6 +114,251 @@ test("project blocked tab follows the board and keeps resolved ticket links", as
     assert.match(resolvedDetail, /현재 막힘이 해소됐어요.*어느 설정을 사용할까요\?.*기본 설정을 사용하세요/s);
   } finally {
     for (const client of clients) client.clear();
+    await vite.close();
+  }
+});
+
+test("ticket card uses minimal layout, uniform height, and full-width actions", async () => {
+  const vite = await createServer({ appType: "custom", server: { middlewareMode: true, ws: false, watch: null } });
+  try {
+    const { TicketCard } = await vite.ssrLoadModule("/src/components/TicketCard.tsx");
+    const { ConfirmButton } = await vite.ssrLoadModule("/src/components/ConfirmButton.tsx");
+    const { indexState } = await vite.ssrLoadModule("/src/lib.ts");
+
+    const demo = { id: "demo", name: "Demo", repos: [{ name: "shared" }], repo: "shared", path_ok: true };
+    const noop = () => {};
+    const actions = { onAssign: noop, onSkip: noop, onApprove: noop, onOverride: noop, onReply: noop, onDrop: noop };
+    const baseRule = {
+      modes: ["staging", "direct", "promote"],
+      staging: { branch: "staging" },
+      prod: { branch: "main", pipeline: "deploy" },
+      train: true,
+    };
+
+    const tickets = [
+      {
+        gid: "t-queued",
+        key: "TP-1",
+        name: "매우 긴 티켓 제목을 두 줄까지만 표시하고 전체 제목은 툴팁으로 제공합니다",
+        url: "https://example.com/TP-1",
+        stage: "queued",
+        due_on: "2020-01-01",
+        project_gid: "100",
+        project_name: "Demo Project",
+        repo_override: "shared",
+        parent_gid: "ms-1",
+        parent_name: "마일스톤 A",
+        in_milestone: 1,
+        deps_json: JSON.stringify([{ name: "선행 티켓", completed: false }]),
+      },
+      { gid: "t-needs-repo", key: "TP-2", name: "레포 선택", stage: "needs_repo", project_gid: "100" },
+      { gid: "t-skipped", key: "TP-3", name: "건너뜀 티켓", stage: "skipped", project_gid: "100" },
+      {
+        gid: "t-reviewed-ok",
+        key: "TP-4",
+        name: "리뷰 완료 티켓",
+        stage: "reviewed",
+        project_gid: "100",
+        check_override: "긴급 배포 사유",
+        check_override_sha: "abc1234",
+        review_override: "리뷰 무시 사유",
+        review_override_sha: "abc1234",
+      },
+      { gid: "t-reviewed-gate", key: "TP-5", name: "게이트 실패 티켓", stage: "reviewed", project_gid: "100", approve_error: "머지 충돌" },
+      { gid: "t-reviewed-approvable", key: "TP-5A", name: "승인 가능 티켓", stage: "reviewed", project_gid: "100" },
+      { gid: "t-reviewed-changes", key: "TP-6", name: "수정 요청 티켓", stage: "reviewed", project_gid: "100" },
+      { gid: "t-pr-fail", key: "TP-7", name: "검사 실패 티켓", stage: "pr_open", project_gid: "100" },
+      { gid: "t-approving", key: "TP-8", name: "승인 진행 티켓", stage: "approving", project_gid: "100", approve_requested_at: "2026-12-10T00:00:00Z" },
+      { gid: "t-deploying", key: "TP-8A", name: "배포 진행 티켓", stage: "deploying", project_gid: "100" },
+      { gid: "t-staged", key: "TP-9", name: "배포 대기 티켓", stage: "staged", project_gid: "100" },
+      { gid: "t-milestone", key: "TP-10", name: "마일스톤 합침", stage: "milestone", project_gid: "100" },
+      { gid: "t-ms-hold", key: "TP-11", name: "마일스톤 홀드", stage: "ms_hold", project_gid: "100", parent_gid: "ms-1" },
+      { gid: "t-merged", key: "TP-12", name: "머지됨", stage: "merged", project_gid: "100" },
+      { gid: "t-blocked", key: "TP-13", name: "막힘 카드", stage: "blocked", project_gid: "100", milestone_error: "마일스톤 오류" },
+      { gid: "t-blocked-pending", key: "TP-14", name: "막힘 답장 대기", stage: "blocked", project_gid: "100", reply: "답장 완료" },
+    ];
+
+    const s = {
+      tickets,
+      project_map: [{ project_gid: "100", project_id: "demo", repo: "shared" }],
+      runs: [
+        { ticket_gid: "t-queued", repo: "shared", worktree_name: "tp-1", ws_comment: "작업 메모 내용" },
+        { ticket_gid: "t-blocked", repo: "shared", worktree_name: "tp-13", ws_comment: "질문 있음" },
+      ],
+      prs: [
+        {
+          ticket_gid: "t-reviewed-ok",
+          repo: "shared",
+          number: 11,
+          url: "https://github.com/example/shared/pull/11",
+          state: "OPEN",
+          base: "staging",
+          head_sha: "abc1234",
+          is_draft: 1,
+          head_ai_verdict: "approve",
+          mergeable: "CONFLICTING",
+          checks: { state: "pass", gate: null, rows: [{ id: 1, name: "unit", status: "pass", cmd: "npm test" }] },
+        },
+        {
+          ticket_gid: "t-reviewed-gate",
+          repo: "shared",
+          number: 12,
+          state: "OPEN",
+          base: "staging",
+          head_sha: "def5678",
+          head_ai_verdict: "approve",
+          checks: { state: "fail", gate: "lint 실패", rows: [{ id: 2, name: "lint", status: "fail", cmd: "npm run lint" }] },
+        },
+        {
+          ticket_gid: "t-reviewed-approvable",
+          repo: "shared",
+          number: 120,
+          state: "OPEN",
+          base: "staging",
+          head_sha: "eee1111",
+          head_ai_verdict: "approve",
+          checks: { state: "pass", gate: null, rows: [] },
+        },
+        {
+          ticket_gid: "t-reviewed-changes",
+          repo: "shared",
+          number: 13,
+          state: "OPEN",
+          base: "staging",
+          head_sha: "ghi9012",
+          head_ai_verdict: "changes",
+          checks: { state: "pass", gate: null, rows: [] },
+        },
+        {
+          ticket_gid: "t-pr-fail",
+          repo: "shared",
+          number: 14,
+          state: "OPEN",
+          base: "staging",
+          head_sha: "jkl3456",
+          checks: { state: "fail", gate: "test 실패", rows: [] },
+        },
+        { ticket_gid: "t-approving", repo: "shared", number: 15, state: "OPEN", base: "staging" },
+        { ticket_gid: "t-staged", repo: "shared", number: 16, state: "MERGED", base: "staging", merged_at: "2026-12-10T00:00:00Z" },
+        { ticket_gid: "t-milestone", repo: "shared", number: 17, state: "MERGED", base: "milestone/ms-1", merged_at: "2026-12-10T00:00:00Z" },
+        { ticket_gid: "t-merged", repo: "shared", number: 18, state: "MERGED", base: "main", merged_at: "2026-12-10T00:00:00Z" },
+      ],
+      repos: [{ name: "shared" }],
+      releases: [{ id: 99, ticket_gid: "t-deploying", mode: "direct", status: "running", step: "배포 실행 중" }],
+      meta: { rules: { shared: baseRule }, next_release_at: "2026-12-11T01:00:00Z", modes: {} },
+    };
+    const I = indexState(s);
+    const renderCard = (gid, projects = [demo]) =>
+      renderToStaticMarkup(
+        createElement(TicketCard, {
+          t: tickets.find((x) => x.gid === gid),
+          s,
+          I,
+          projects,
+          repoBadge: true,
+          ...actions,
+        }),
+      );
+
+    // 1. Minimal card content (meta row, 2-line clamped title with tooltip, PR badges) & uniform height
+    const queuedHtml = renderCard("t-queued");
+    assert.match(queuedHtml, /ui-card flex min-h-44 flex-col/);
+    assert.match(queuedHtml, /href="https:\/\/example\.com\/TP-1"[^>]*>TP-1<\/a>/);
+    assert.match(queuedHtml, /투입 대기/);
+    assert.match(queuedHtml, /2020-01-01/);
+    assert.match(queuedHtml, /shared/);
+    assert.match(queuedHtml, /<div title="매우 긴 티켓 제목을 두 줄까지만 표시하고 전체 제목은 툴팁으로 제공합니다" class="[^"]*line-clamp-2 min-h-10/);
+    assert.match(queuedHtml, /mt-auto flex flex-col gap-1\.5 pt-2\.5/);
+    assert.match(queuedHtml, /<button[^>]*class="[^"]*w-full[^"]*"[^>]*>.*건너뛰기/s);
+
+    // Removed items across stages
+    const removedPatterns = [
+      /메모:/,
+      /Demo Project/,
+      /tp-1/,
+      /마일스톤:/,
+      /선행:/,
+      /검사 무시:/,
+      /AI 판정 무시:/,
+      /승인할 수 없어요/,
+      /배포 페이지에서 prod/,
+      /5분 안에/,
+      /배포 예정/,
+      /마일스톤 PR과 함께/,
+      /하위작업이 모두 들어왔어요/,
+      /프로덕션 반영 확인 대기/,
+      /충돌해서 승인할 수 없어요/,
+      /머지 실패:/,
+      /#99/,
+      /배포 실행 중/,
+      /평일 배포/,
+    ];
+    for (const gid of ["t-queued", "t-reviewed-ok", "t-reviewed-gate", "t-approving", "t-deploying", "t-staged", "t-milestone", "t-ms-hold", "t-merged"]) {
+      const html = renderCard(gid);
+      assert.match(html, /ui-card flex min-h-44 flex-col/, `${gid} should keep uniform card height`);
+      for (const pat of removedPatterns) {
+        assert.doesNotMatch(html, pat, `${gid} should not render ${pat}`);
+      }
+    }
+
+    // Card without actions still keeps uniform height and omits empty bottom action container
+    const stagedHtml = renderCard("t-staged");
+    assert.match(stagedHtml, /ui-card flex min-h-44 flex-col/);
+    assert.doesNotMatch(stagedHtml, /mt-auto flex flex-col gap-1\.5 pt-2\.5/);
+
+    // PR row badges: PR #N link, state, draft, AI verdict, conflict, CheckBadges
+    const prHtml = renderCard("t-reviewed-ok");
+    assert.match(prHtml, /PR #11<\/a>/);
+    assert.match(prHtml, />open</);
+    assert.match(prHtml, />draft</);
+    assert.match(prHtml, />괜찮음</);
+    assert.match(prHtml, />staging 충돌</);
+    assert.match(prHtml, /검사 unit 통과/);
+
+    // Full-width controls across every action variant
+    const needsRepoHtml = renderCard("t-needs-repo");
+    assert.match(needsRepoHtml, /<select[^>]*class="[^"]*w-full/);
+    assert.match(needsRepoHtml, /<button[^>]*class="[^"]*w-full[^"]*"[^>]*>.*건너뛰기/s);
+
+    const skippedHtml = renderCard("t-skipped");
+    assert.match(skippedHtml, /<button[^>]*class="[^"]*w-full[^"]*"[^>]*>.*다시 대기열로/s);
+
+    const gateHtml = renderCard("t-reviewed-gate");
+    assert.match(gateHtml, /<button[^>]*class="[^"]*w-full[^"]*"[^>]*disabled=""[^>]*>.*staging 머지 승인/s);
+    assert.match(gateHtml, /<button[^>]*class="[^"]*w-full[^"]*"[^>]*>.*사유 적고 예외 승인…/s);
+    assert.match(gateHtml, /<button[^>]*class="[^"]*w-full[^"]*"[^>]*>.*그만두기/s);
+
+    const approvableHtml = renderCard("t-reviewed-approvable");
+    assert.match(approvableHtml, /<button type="button" class="ui-button ui-button-sm ui-button-primary w-full">.*staging 머지 승인/s);
+    assert.doesNotMatch(approvableHtml, /disabled=""[^>]*>.*staging 머지 승인/s);
+    assert.match(approvableHtml, /<button[^>]*class="[^"]*w-full[^"]*"[^>]*>.*그만두기/s);
+
+    const changesHtml = renderCard("t-reviewed-changes");
+    assert.match(changesHtml, /<button[^>]*class="[^"]*w-full[^"]*"[^>]*>.*사유 적고 승인…/s);
+
+    const failHtml = renderCard("t-pr-fail");
+    assert.match(failHtml, /<button[^>]*class="[^"]*w-full[^"]*"[^>]*>.*사유 적고 검사 무시…/s);
+
+    const approvingHtml = renderCard("t-approving");
+    assert.match(approvingHtml, /<button[^>]*class="[^"]*w-full[^"]*"[^>]*>.*취소/s);
+
+    const blockedHtml = renderCard("t-blocked");
+    assert.match(blockedHtml, /<a[^>]*class="ui-button ui-button-sm ui-button-primary w-full"[^>]*>막힘 채팅 열기<\/a>/);
+    assert.match(blockedHtml, /<button[^>]*class="[^"]*w-full[^"]*"[^>]*>.*그만두기/s);
+
+    const fallbackHtml = renderCard("t-blocked", []);
+    assert.match(fallbackHtml, /<details class="w-full text-xs text-text-muted">/);
+    assert.match(fallbackHtml, /<button type="submit"[^>]*class="[^"]*w-full[^"]*"[^>]*>.*답장하고 재실행/s);
+
+    const fallbackPendingHtml = renderCard("t-blocked-pending", []);
+    assert.match(fallbackPendingHtml, /<button[^>]*class="[^"]*w-full[^"]*"[^>]*>.*답장 취소/s);
+
+    // Shared ConfirmButton without fullWidth keeps compact button width for other views
+    const compactConfirmHtml = renderToStaticMarkup(
+      createElement(ConfirmButton, { size: "sm", message: "진행할까요?", onConfirm: noop }, "작업 실행"),
+    );
+    assert.doesNotMatch(compactConfirmHtml, /\bw-full\b/);
+  } finally {
     await vite.close();
   }
 });
