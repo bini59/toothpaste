@@ -98,12 +98,12 @@ export function OverrideForm({
   const [reason, setReason] = useState("");
   if (!asking)
     return (
-      <Button size="sm" variant="secondary" className="mt-1.5 w-full" onClick={() => setAsking(true)}>
+      <Button size="sm" variant="secondary" className="w-full" onClick={() => setAsking(true)}>
         {label}
       </Button>
     );
   return (
-    <div className="mt-1.5 rounded-lg border border-primary-200 bg-primary-50 p-2.5">
+    <div className="w-full rounded-lg border border-primary-200 bg-primary-50 p-2.5">
       <p className="text-xs leading-relaxed text-text-main">
         <b>{gate}</b>. {message} 사유는 티켓과 로그에 남아요.
       </p>
@@ -115,9 +115,10 @@ export function OverrideForm({
         placeholder={placeholder}
         className="mt-2 w-full rounded-md border border-border bg-surface px-2 py-1.5 text-xs text-text-main"
       />
-      <div className="mt-2 flex gap-2">
+      <div className="mt-2 grid grid-cols-2 gap-2">
         <Button
           size="sm"
+          className="w-full"
           disabled={!reason.trim()}
           onClick={() => {
             setAsking(false);
@@ -126,7 +127,7 @@ export function OverrideForm({
         >
           {confirmLabel}
         </Button>
-        <Button size="sm" variant="secondary" onClick={() => setAsking(false)}>
+        <Button size="sm" variant="secondary" className="w-full" onClick={() => setAsking(false)}>
           취소
         </Button>
       </div>

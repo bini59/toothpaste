@@ -154,7 +154,7 @@ export const MILESTONE_COLS: { title: string; stages: readonly Stage[] }[] = [
   { title: "반영 완료", stages: ["milestone", "deploying", "staged", "merged", "done", "closed", "skipped"] },
 ];
 /** milestone tickets (milestone.py): gid ms:<parent gid>:<repo>, one per repo */
-export const isMs = (gid: string) => gid.startsWith("ms:");
+const isMs = (gid: string) => gid.startsWith("ms:");
 export const milestoneRepo = (gid: string) => gid.slice(gid.lastIndexOf(":") + 1);
 /** subtask stages that no longer hold a milestone back (milestone.FINISHED) */
 const MS_FINISHED: readonly Stage[] = ["milestone", "done", "closed", "skipped", "staged", "merged", "deploying"];

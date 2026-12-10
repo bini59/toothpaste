@@ -13,7 +13,7 @@ test.describe("Board approve and drop flows", () => {
     expect((await approveRes).status()).toBe(200);
 
     await expect(demo1Card.getByText("staging 머지 중")).toBeVisible();
-    await expect(demo1Card.getByText("5분 안에 staging 머지")).toBeVisible();
+    await expect(demo1Card.getByRole("button", { name: "취소", exact: true })).toBeVisible();
 
     const demo2Card = page.locator(".ui-card", { hasText: "DEMO-2" });
     await expect(demo2Card).toBeVisible();
@@ -26,7 +26,9 @@ test.describe("Board approve and drop flows", () => {
     await expect(page.locator(".ui-card", { hasText: "DEMO-2" })).toHaveCount(0);
 
     await page.reload();
-    await expect(page.locator(".ui-card", { hasText: "DEMO-1" }).getByText("5분 안에 staging 머지")).toBeVisible();
+    const reloadedDemo1 = page.locator(".ui-card", { hasText: "DEMO-1" });
+    await expect(reloadedDemo1.getByText("staging 머지 중")).toBeVisible();
+    await expect(reloadedDemo1.getByRole("button", { name: "취소", exact: true })).toBeVisible();
     await expect(page.locator(".ui-card", { hasText: "DEMO-2" })).toHaveCount(0);
   });
 });
