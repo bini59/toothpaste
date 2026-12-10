@@ -1,5 +1,7 @@
 """TP-72: chat attachments (validation, storage, agent delivery, file lookup, delete). Run: python3 -m unittest discover tests"""
 import base64
+import io
+import json
 import os
 import sqlite3
 import tempfile
@@ -9,6 +11,7 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 from ticket_pilot import chat as CH, runner
+from ticket_pilot.http_api import chat as http_chat
 from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import migrations
 from ticket_pilot.storage import schema
@@ -242,6 +245,74 @@ class AttachTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "기다리는 중"):
             CH.send(self.id, "second", [{"name": "a.txt", "data": b64(b"x")}])
         self.assertFalse((CH.UPLOADS / self.id).exists())
+
+    def test_html_htm_svg_artifacts_metadata_and_safe_download_headers(self):
+        html = Path(self.tmp.name) / "index.html"
+        htm = Path(self.tmp.name) / "report.htm"
+        svg = Path(self.tmp.name) / "diagram.svg"
+        html.write_text("<html><body><h1>Chart</h1></body></html>", encoding="utf-8")
+        htm.write_text("<html><body><p>Report</p></body></html>", encoding="utf-8")
+        svg.write_text("<svg><text>Diagram</text></svg>", encoding="utf-8")
+
+        turn = CH.send(self.id, "시각화 만들어 줘")
+        with mock.patch.dict(os.environ, {"TP_CHAT_ID": self.id, "TP_CHAT_TURN_ID": str(turn)}):
+            self.assertEqual(CH.attach([html, htm, svg]), 3)
+
+        msg = CH.messages(self.id)["messages"][-1]
+        atts = msg["attachments"]
+        self.assertEqual(
+            [(a["name"], a["type"], a["image"]) for a in atts],
+            [
+                ("index.html", "text/html", False),
+                ("report.htm", "text/html", False),
+                ("diagram.svg", "image/svg+xml", False),
+            ],
+        )
+
+        # Legacy attachment stored as application/octet-stream normalizes on serialize.
+        legacy = [{"name": "legacy.html", "file": "abc-legacy.html", "size": 12, "type": "application/octet-stream"}]
+        self.con.execute(
+            "INSERT INTO chat_messages(conversation_id,role,text,ts,attachments) VALUES(?,?,?,?,?)",
+            (self.id, "assistant", "legacy", CH.now(), json.dumps(legacy)),
+        )
+        self.con.commit()
+        legacy_att = CH.messages(self.id)["messages"][-1]["attachments"][0]
+        self.assertEqual((legacy_att["type"], legacy_att["image"]), ("text/html", False))
+
+        # Direct GET /api/chat/file must continue serving attachment + octet-stream + nosniff.
+        class FakeReq:
+            def __init__(self, ident: str, stored_name: str):
+                self._q = {"id": [ident], "name": [stored_name]}
+                self.status = None
+                self.headers: dict[str, str] = {}
+                self.wfile = io.BytesIO()
+
+            def query(self):
+                return self._q
+
+            def send_response(self, code):
+                self.status = code
+
+            def send_header(self, k, v):
+                self.headers[k] = v
+
+            def end_headers(self):
+                pass
+
+            def _send(self, code, payload):
+                self.status = code
+                self.wfile.write(json.dumps(payload).encode())
+
+        with mock.patch.object(http_chat, "CH", CH):
+            for att, expected_bytes in zip(atts, (html.read_bytes(), htm.read_bytes(), svg.read_bytes())):
+                q = parse_qs(urlsplit(att["url"]).query)
+                req = FakeReq(q["id"][0], q["name"][0])
+                http_chat.get_file(req)
+                self.assertEqual(req.status, 200)
+                self.assertEqual(req.headers["Content-Type"], "application/octet-stream")
+                self.assertTrue(req.headers["Content-Disposition"].startswith("attachment; filename*=UTF-8''"))
+                self.assertEqual(req.headers["X-Content-Type-Options"], "nosniff")
+                self.assertEqual(req.wfile.getvalue(), expected_bytes)
 
     def _claude_history(self, at, context_tokens):
         self.con.execute("UPDATE chat_conversations SET session='old', tool='claude', updated_at=? WHERE id=?",

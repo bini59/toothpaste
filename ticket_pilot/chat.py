@@ -53,7 +53,15 @@ UPLOADS = DATA / "chat-uploads"
 MAX_FILE = 20 * 1024 * 1024
 MAX_FILES = 10
 IMAGES = {"image/png", "image/jpeg", "image/gif", "image/webp"}  # what codex --image and the thumbnails take
+_ARTIFACT_TYPES = {".html": "text/html", ".htm": "text/html", ".svg": "image/svg+xml"}
 _BAD_NAME = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|]')
+
+
+def _mime_type(name: str) -> str:
+    ext = Path(name).suffix.lower()
+    if ext in _ARTIFACT_TYPES:
+        return _ARTIFACT_TYPES[ext]
+    return mimetypes.guess_type(name)[0] or "application/octet-stream"
 
 
 def _layout() -> list[dict]:
@@ -249,7 +257,7 @@ def _save(ident: str, files: list[tuple[str, bytes]], rollback: ExitStack) -> li
             rollback.callback(path.unlink, missing_ok=True)
             dest.write(data)
         out.append({"name": name, "file": stored, "size": len(data),
-                    "type": mimetypes.guess_type(name)[0] or "application/octet-stream"})
+                    "type": _mime_type(name)})
     return out
 
 
@@ -670,9 +678,13 @@ def _serialize_message(ident: str, row: dict) -> dict:
     handle = m.pop("handle", None)
     m["agent"] = R.settings_of(handle).get("agent") if m["role"] == "assistant" else None
     m["failed"] = bool(m["failed"])
-    m["attachments"] = [{"name": a["name"], "size": a["size"], "type": a["type"], "image": a["type"] in IMAGES,
-                         "url": f"/api/chat/file?id={ident}&name={quote(a['file'])}"}
-                        for a in json.loads(m["attachments"] or "[]")]
+    serialized = []
+    for a in json.loads(m["attachments"] or "[]"):
+        raw_type = a.get("type") or ""
+        mime = raw_type if raw_type and raw_type != "application/octet-stream" else _mime_type(a["name"])
+        serialized.append({"name": a["name"], "size": a["size"], "type": mime, "image": mime in IMAGES,
+                           "url": f"/api/chat/file?id={ident}&name={quote(a['file'])}"})
+    m["attachments"] = serialized
     return m
 
 

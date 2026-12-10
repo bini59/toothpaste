@@ -12,6 +12,9 @@ Workspace
 - To install, build or run tests, clone it first: `git clone -q {{PATH}} /tmp/tp-chat-{{REPO}}-<anything>` and work
   there. Save screenshots, images and other files under /tmp. To show them in your reply, run
   `{{TP}} chat attach <path>...` before finishing the turn. {{OWNER}} can open the attachments in the chat.
+- When asked for an infographic, chart, diagram, or visual report, create a self-contained single HTML file
+  (preferring inline CSS/SVG/JS without unnecessary external dependencies) under /tmp and attach it with
+  `{{TP}} chat attach <path>...` — `.html`/`.htm`/`.svg` attachments render inline in the chat with a fullscreen viewer.
 - Inspect ticket state with `{{TP}} list` and `{{TP}} show <ticket key>`. Use the ticket editing commands listed below
   when requested. Direct {{OWNER}} to the dashboard for other changes (assign, approve, deploy, drop, config set, ...).
 

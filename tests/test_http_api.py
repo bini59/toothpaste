@@ -1236,6 +1236,8 @@ class DashboardHTTPTest(unittest.TestCase):
         for filename, content_type, disposition in (
             ("key-note.txt", "text/plain; charset=utf-8", "inline"),
             ("key-그림.svg", "application/octet-stream", "attachment"),
+            ("key-index.html", "application/octet-stream", "attachment"),
+            ("key-report.htm", "application/octet-stream", "attachment"),
         ):
             with self.subTest(filename=filename):
                 (directory / filename).write_bytes(b"attachment bytes")

@@ -327,6 +327,68 @@ def seed() -> None:
     )
 
     staging.restage(con)
+
+    # Seed a conversation with HTML/SVG/oversized/plain attachments for artifact preview E2E tests.
+    artifact_conv_id = "c1111111111111111"
+    artifact_dir = UPLOADS_DIR / artifact_conv_id
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    html_bytes = textwrap.dedent(
+        """\
+        <!DOCTYPE html>
+        <html lang="ko">
+        <head><meta charset="utf-8"><title>인포그래픽</title></head>
+        <body>
+          <h1>인포그래픽 리포트</h1>
+          <p id="script-status">대기 중</p>
+          <p id="isolation-status">확인 중</p>
+          <script>
+            document.getElementById("script-status").textContent = "스크립트 실행 완료";
+            var cookieBlocked = false;
+            var storageBlocked = false;
+            try { void document.cookie; } catch (e) { cookieBlocked = true; }
+            try { void window.localStorage; } catch (e) { storageBlocked = true; }
+            document.getElementById("isolation-status").textContent =
+              cookieBlocked && storageBlocked ? "격리 확인" : "격리 실패";
+          </script>
+        </body>
+        </html>
+        """
+    ).encode("utf-8")
+    svg_bytes = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80" viewBox="0 0 240 80">'
+        '<rect width="240" height="80" fill="#eef2ff" />'
+        '<text x="20" y="45" font-size="16" fill="#1e293b">SVG 다이어그램</text>'
+        "</svg>"
+    ).encode("utf-8")
+    huge_bytes = b"<html><body>huge placeholder</body></html>"
+    notes_bytes = b"plain text attachment\n"
+
+    (artifact_dir / "a1-index.html").write_bytes(html_bytes)
+    (artifact_dir / "a2-diagram.svg").write_bytes(svg_bytes)
+    (artifact_dir / "a3-huge.html").write_bytes(huge_bytes)
+    (artifact_dir / "a4-notes.txt").write_bytes(notes_bytes)
+
+    con.execute(
+        """INSERT INTO chat_conversations(id, project_id, repo, title, tool, created_at, updated_at)
+           VALUES(?, 'demo', 'demo-app', 'HTML 아티팩트 미리보기', 'claude', ?, ?)""",
+        (artifact_conv_id, ts, ts),
+    )
+    con.execute(
+        "INSERT INTO chat_messages(conversation_id, role, text, ts) VALUES(?, 'user', ?, ?)",
+        (artifact_conv_id, "인포그래픽 만들어 줘", ts),
+    )
+    attachments_meta = [
+        {"name": "index.html", "file": "a1-index.html", "size": len(html_bytes), "type": "text/html"},
+        {"name": "diagram.svg", "file": "a2-diagram.svg", "size": len(svg_bytes), "type": "image/svg+xml"},
+        {"name": "huge.html", "file": "a3-huge.html", "size": 6 * 1024 * 1024, "type": "text/html"},
+        {"name": "notes.txt", "file": "a4-notes.txt", "size": len(notes_bytes), "type": "text/plain"},
+    ]
+    con.execute(
+        """INSERT INTO chat_messages(conversation_id, role, text, ts, failed, finished_at, attachments)
+           VALUES(?, 'assistant', ?, ?, 0, ?, ?)""",
+        (artifact_conv_id, "요청하신 인포그래픽입니다.", ts, ts, json.dumps(attachments_meta, ensure_ascii=False)),
+    )
+
     con.commit()
     connection.close_db(con)
 
