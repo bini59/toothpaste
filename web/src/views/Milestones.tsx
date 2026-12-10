@@ -140,7 +140,7 @@ function Detail({ m, ...p }: Props & { m: Milestone }) {
   const branch = "milestone/" + (m.gid.startsWith("gh:") ? m.gid.replace(/[:/#]/g, "-").replaceAll("..", "+") : m.gid.replace(/^notion:/, ""));
   const card = (t: Milestone["subtasks"][number]) => (
     <TicketCard key={t.gid} t={t} s={s} I={I} projects={p.projects} onAssign={p.onAssign} onSkip={p.onSkip} onApprove={p.onApprove}
-      onOverride={p.onOverride} onReply={p.onReply} onDrop={p.onDrop} inMilestoneView />
+      onOverride={p.onOverride} onReply={p.onReply} onDrop={p.onDrop} />
   );
   return (
     <>

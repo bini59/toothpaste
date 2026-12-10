@@ -8,11 +8,12 @@ import { Button, cn, type ButtonProps } from "../ui";
 export function ConfirmButton({
   message,
   confirmLabel = "확인",
+  fullWidth = false,
   onConfirm,
   className,
   children,
   ...props
-}: ButtonProps & { message: React.ReactNode; confirmLabel?: string; onConfirm: () => void }) {
+}: ButtonProps & { message: React.ReactNode; confirmLabel?: string; fullWidth?: boolean; onConfirm: () => void }) {
   const [asking, setAsking] = useState(false);
   useEffect(() => {
     if (!asking) return;
@@ -21,16 +22,17 @@ export function ConfirmButton({
   }, [asking]);
   if (!asking)
     return (
-      <Button {...props} className={className} onClick={() => setAsking(true)}>
+      <Button {...props} className={cn(fullWidth && "w-full", className)} onClick={() => setAsking(true)}>
         {children}
       </Button>
     );
   return (
-    <div className={cn("rounded-lg border border-primary-200 bg-primary-50 p-2.5", className)}>
+    <div className={cn("rounded-lg border border-primary-200 bg-primary-50 p-2.5", fullWidth && "w-full", className)}>
       <p className="text-xs leading-relaxed text-text-main">{message}</p>
-      <div className="mt-2 flex gap-2">
+      <div className={cn("mt-2", fullWidth ? "grid grid-cols-2 gap-2" : "flex gap-2")}>
         <Button
           size="sm"
+          className={cn(fullWidth && "w-full")}
           onClick={() => {
             setAsking(false);
             onConfirm();
@@ -38,7 +40,7 @@ export function ConfirmButton({
         >
           {confirmLabel}
         </Button>
-        <Button size="sm" variant="secondary" onClick={() => setAsking(false)}>
+        <Button size="sm" variant="secondary" className={cn(fullWidth && "w-full")} onClick={() => setAsking(false)}>
           취소
         </Button>
       </div>
