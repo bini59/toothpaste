@@ -8,6 +8,9 @@ import { ago, type Status } from "../../lib";
 import { Badge, Button, cn } from "../../ui";
 import type { Project } from "../../types";
 import { AnnotatedImageViewer } from "./AnnotatedImageViewer";
+import { isHtmlArtifactAttachment, type HtmlArtifactViewMode } from "./htmlArtifact";
+import { HtmlArtifactCard } from "./HtmlArtifactCard";
+import { HtmlArtifactViewer } from "./HtmlArtifactViewer";
 import type { ComposerAttachResult } from "./imageAnnotation";
 import { viewerImagesFromAttachments, type ViewerImage } from "./imageViewerHelpers";
 import type { ChatAttachment, ChatBusy, ChatLiveTurn, ChatMessage, ChatStreamTool, ChatThread, Draft } from "./types";
@@ -23,47 +26,78 @@ export function MessageBody({ text }: { text: string }) {
 }
 
 type OpenImage = (images: ViewerImage[], index: number) => void;
+type OpenArtifact = (attachment: ChatAttachment, state: { source: string | null; mode: HtmlArtifactViewMode }) => void;
 
-function Attachments({ items, onOpenImage }: { items: ChatAttachment[]; onOpenImage?: OpenImage }) {
+function Attachments({
+  items,
+  onOpenImage,
+  onOpenArtifact,
+}: {
+  items: ChatAttachment[];
+  onOpenImage?: OpenImage;
+  onOpenArtifact?: OpenArtifact;
+}) {
   if (!items.length) return null;
   const { images, indexByAttachment } = viewerImagesFromAttachments(items);
+  const nonArtifacts = items
+    .map((attachment, index) => ({ attachment, index }))
+    .filter(({ attachment }) => !isHtmlArtifactAttachment(attachment));
+  const artifacts = items.filter(isHtmlArtifactAttachment);
   return (
-    <div className="mb-1 flex flex-wrap items-start gap-2">
-      {items.map((a, i) => a.image ? (
-        onOpenImage ? (
-          <button
-            key={a.url}
-            type="button"
-            onClick={() => onOpenImage(images, indexByAttachment.get(i) ?? 0)}
-            title={a.name}
-            aria-label={`${a.name} 크게 보기`}
-            className="cursor-zoom-in rounded-md outline-none focus-visible:ring-2 focus-visible:ring-primary-200"
-          >
-            <img src={a.url} alt={a.name} className="block h-24 max-w-48 rounded-md border border-border object-cover transition-opacity hover:opacity-90" />
-          </button>
-        ) : (
-          <a key={a.url} href={a.url} target="_blank" rel="noreferrer" title={a.name}>
-            <img src={a.url} alt={a.name} className="h-24 max-w-48 rounded-md border border-border object-cover" />
-          </a>
-        )
-      ) : (
-        <a key={a.url} href={a.url} target="_blank" rel="noreferrer" className="flex max-w-full items-center gap-1 rounded-md border border-border bg-surface px-2 py-1 text-xs text-primary hover:underline">
-          <FileText className="h-4 w-4 shrink-0" />
-          <span className="wrap-anywhere">{a.name}</span>
-          <span className="shrink-0 text-text-muted">({Math.ceil(a.size / 1024)}KB)</span>
-        </a>
-      ))}
-    </div>
+    <>
+      {nonArtifacts.length > 0 && (
+        <div className="mb-1 flex flex-wrap items-start gap-2">
+          {nonArtifacts.map(({ attachment: a, index: i }) => a.image ? (
+            onOpenImage ? (
+              <button
+                key={a.url}
+                type="button"
+                onClick={() => onOpenImage(images, indexByAttachment.get(i) ?? 0)}
+                title={a.name}
+                aria-label={`${a.name} 크게 보기`}
+                className="cursor-zoom-in rounded-md outline-none focus-visible:ring-2 focus-visible:ring-primary-200"
+              >
+                <img src={a.url} alt={a.name} className="block h-24 max-w-48 rounded-md border border-border object-cover transition-opacity hover:opacity-90" />
+              </button>
+            ) : (
+              <a key={a.url} href={a.url} target="_blank" rel="noreferrer" title={a.name}>
+                <img src={a.url} alt={a.name} className="h-24 max-w-48 rounded-md border border-border object-cover" />
+              </a>
+            )
+          ) : (
+            <a key={a.url} href={a.url} target="_blank" rel="noreferrer" className="flex max-w-full items-center gap-1 rounded-md border border-border bg-surface px-2 py-1 text-xs text-primary hover:underline">
+              <FileText className="h-4 w-4 shrink-0" />
+              <span className="wrap-anywhere">{a.name}</span>
+              <span className="shrink-0 text-text-muted">({Math.ceil(a.size / 1024)}KB)</span>
+            </a>
+          ))}
+        </div>
+      )}
+      {artifacts.length > 0 && (
+        <div className="mb-1 space-y-2">
+          {artifacts.map((a) => (
+            <HtmlArtifactCard key={a.url} attachment={a} onExpand={onOpenArtifact} />
+          ))}
+        </div>
+      )}
+    </>
   );
 }
 
-type BubbleProps = { text: string; attachments?: ChatAttachment[]; onOpenImage?: OpenImage; children?: ReactNode };
+type BubbleProps = {
+  text: string;
+  attachments?: ChatAttachment[];
+  onOpenImage?: OpenImage;
+  onOpenArtifact?: OpenArtifact;
+  children?: ReactNode;
+};
 
-export function UserBubble({ text, attachments = [], onOpenImage, children }: BubbleProps) {
+export function UserBubble({ text, attachments = [], onOpenImage, onOpenArtifact, children }: BubbleProps) {
+  const hasArtifact = attachments.some(isHtmlArtifactAttachment);
   return (
     <div className="flex justify-end">
-      <div className="min-w-0 max-w-[85%] rounded-lg bg-primary-50 px-3 py-2 text-text-main">
-        <Attachments items={attachments} onOpenImage={onOpenImage} />
+      <div className={cn("min-w-0 max-w-[85%] rounded-lg bg-primary-50 px-3 py-2 text-text-main", hasArtifact && "w-full")}>
+        <Attachments items={attachments} onOpenImage={onOpenImage} onOpenArtifact={onOpenArtifact} />
         <MessageBody text={text} />
         {children}
       </div>
@@ -71,10 +105,11 @@ export function UserBubble({ text, attachments = [], onOpenImage, children }: Bu
   );
 }
 
-export function AgentBubble({ text, attachments = [], onOpenImage, children, failed }: BubbleProps & { failed?: boolean }) {
+export function AgentBubble({ text, attachments = [], onOpenImage, onOpenArtifact, children, failed }: BubbleProps & { failed?: boolean }) {
+  const hasArtifact = attachments.some(isHtmlArtifactAttachment);
   return (
-    <div className={cn("max-w-[85%] rounded-lg border bg-surface px-3 py-2 text-text-main", failed ? "border-danger-200" : "border-border")}>
-      <Attachments items={attachments} onOpenImage={onOpenImage} />
+    <div className={cn("max-w-[85%] rounded-lg border bg-surface px-3 py-2 text-text-main", failed ? "border-danger-200" : "border-border", hasArtifact && "w-full")}>
+      <Attachments items={attachments} onOpenImage={onOpenImage} onOpenArtifact={onOpenArtifact} />
       <MessageBody text={text} />
       {children}
     </div>
@@ -116,12 +151,14 @@ function StreamingMessage({
   liveTurn,
   onReconnectStream,
   onOpenImage,
+  onOpenArtifact,
 }: {
   message: ChatMessage;
   busy: ChatBusy | null;
   liveTurn?: ChatLiveTurn | null;
   onReconnectStream?: () => void;
   onOpenImage: OpenImage;
+  onOpenArtifact: OpenArtifact;
 }) {
   const live = liveTurn && (liveTurn.turn === null || liveTurn.turn === m.id) ? liveTurn : null;
   const streamText = live ? live.text : (busy?.text ?? "");
@@ -149,10 +186,11 @@ function StreamingMessage({
   }
 
   const degraded = connection === "reconnecting" || connection === "fallback";
+  const hasArtifact = m.attachments.some(isHtmlArtifactAttachment);
 
   return (
-    <div className="max-w-[85%] rounded-lg border border-border bg-surface px-3 py-2 text-text-muted">
-      <Attachments items={m.attachments} onOpenImage={onOpenImage} />
+    <div className={cn("max-w-[85%] rounded-lg border border-border bg-surface px-3 py-2 text-text-muted", hasArtifact && "w-full")}>
+      <Attachments items={m.attachments} onOpenImage={onOpenImage} onOpenArtifact={onOpenArtifact} />
       <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <Bot className="h-4 w-4 shrink-0 animate-pulse text-primary" />
         {statusLine}
@@ -234,15 +272,17 @@ function Message({
   liveTurn,
   onReconnectStream,
   onOpenImage,
+  onOpenArtifact,
 }: {
   message: ChatMessage;
   busy: ChatBusy | null;
   liveTurn?: ChatLiveTurn | null;
   onReconnectStream?: () => void;
   onOpenImage: OpenImage;
+  onOpenArtifact: OpenArtifact;
 }) {
   return m.role === "user" ? (
-    <UserBubble text={m.text ?? ""} attachments={m.attachments} onOpenImage={onOpenImage} />
+    <UserBubble text={m.text ?? ""} attachments={m.attachments} onOpenImage={onOpenImage} onOpenArtifact={onOpenArtifact} />
   ) : m.role === "compaction" ? (
     <div role="status" className="flex items-center gap-3 py-2 text-xs text-text-muted">
       <span aria-hidden="true" className="flex-1 border-t border-border" />
@@ -256,9 +296,10 @@ function Message({
       liveTurn={liveTurn}
       onReconnectStream={onReconnectStream}
       onOpenImage={onOpenImage}
+      onOpenArtifact={onOpenArtifact}
     />
   ) : (
-    <AgentBubble text={m.text} attachments={m.attachments} onOpenImage={onOpenImage} failed={m.failed}>
+    <AgentBubble text={m.text} attachments={m.attachments} onOpenImage={onOpenImage} onOpenArtifact={onOpenArtifact} failed={m.failed}>
       <p className="mt-1 text-[11px] text-text-muted">{m.agent ?? "agent"} · {ago(m.finished_at ?? m.ts)}{m.failed && <span className="text-danger-700"> · 중단됨</span>}</p>
     </AgentBubble>
   );
@@ -296,6 +337,11 @@ export function Messages({
   const end = useRef<HTMLDivElement>(null);
   const pinnedToBottom = useRef(true);
   const [viewer, setViewer] = useState<{ images: ViewerImage[]; index: number } | null>(null);
+  const [artifactViewer, setArtifactViewer] = useState<{
+    attachment: ChatAttachment;
+    initialSource: string | null;
+    initialMode: HtmlArtifactViewMode;
+  } | null>(null);
 
   const count = thread.messages.length;
   const lastText = thread.messages.at(-1)?.text;
@@ -331,6 +377,8 @@ export function Messages({
   };
 
   const openImage: OpenImage = (images, index) => setViewer({ images, index });
+  const openArtifact: OpenArtifact = (attachment, state) =>
+    setArtifactViewer({ attachment, initialSource: state.source, initialMode: state.mode });
   return (
     <div ref={scroller} onScroll={handleScroll} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3 text-sm">
       {count === 0 && sending === null && <Empty project={project} />}
@@ -342,6 +390,7 @@ export function Messages({
           liveTurn={liveTurn}
           onReconnectStream={onReconnectStream}
           onOpenImage={openImage}
+          onOpenArtifact={openArtifact}
         />
       ))}
       {sending !== null && !thread.busy && <PendingMessage draft={sending} />}
@@ -356,6 +405,13 @@ export function Messages({
         applyDisabled={attachDisabled}
         applyDisabledReason={attachDisabledReason}
         onApply={onAttachImage ? (file) => onAttachImage(file) : undefined}
+      />
+      <HtmlArtifactViewer
+        open={artifactViewer !== null}
+        artifact={artifactViewer?.attachment ?? null}
+        initialSource={artifactViewer?.initialSource ?? null}
+        initialMode={artifactViewer?.initialMode ?? "preview"}
+        onClose={() => setArtifactViewer(null)}
       />
     </div>
   );
