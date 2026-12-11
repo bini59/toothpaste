@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Badge, Button, Card } from "../ui";
 import { blockedTicketHref } from "../app/navigation";
-import { BLOCKED_COLUMN, DROPPABLE, PENDING, VERDICT, inProject, isOverdue, reposFor, ticketRepos, type Index } from "../lib";
+import { BLOCKED_COLUMN, DROPPABLE, PENDING, VERDICT, inProject, isMs, isOverdue, reposFor, ticketRepos, type Index } from "../lib";
 import type { Project, State, Ticket } from "../types";
 import { CheckBadges, OverrideForm } from "./CheckBadges";
 import { ConfirmButton } from "./ConfirmButton";
@@ -19,6 +19,8 @@ interface Props {
   onOverride: (gid: string, reason: string) => void;
   onReply: (gid: string, text: string) => void;
   onDrop: (gid: string) => void;
+  /** shown inside its milestone's detail page: no link back to it */
+  inMilestoneView?: boolean;
   /** 프로젝트 board (TP-91): badges with the ticket's repos */
   repoBadge?: boolean;
 }
@@ -49,7 +51,7 @@ function BlockedCardFallback({ t, reason, onReply }: { t: Ticket; reason?: strin
   );
 }
 
-export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onOverride, onReply, onDrop, repoBadge }: Props) {
+export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onOverride, onReply, onDrop, inMilestoneView, repoBadge }: Props) {
   const blocked = BLOCKED_COLUMN.stages.includes(t.stage);
   // Match the inbox's first eligible project (settings order, with 미분류 last).
   const blockedProject = blocked ? projects?.find((p) => inProject(s, I, t, p)) : undefined;
@@ -116,6 +118,8 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
         ? s.repos.map((r) => ({ v: r.name, l: r.name }))
         : null;
   const showFallback = blocked && !blockedProject;
+  const milestoneOf = t.parent_gid && (t.in_milestone || isMs(t.gid)) ? t.parent_gid : null;
+  const showMilestoneLink = !inMilestoneView && !!milestoneOf;
   const hasActions = Boolean(
     (canOverrideReview && verdictInfo) ||
     (canIgnore && gate) ||
@@ -124,6 +128,7 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
     t.stage === "approving" ||
     showFallback ||
     blockedProject ||
+    showMilestoneLink ||
     canDrop ||
     PENDING.includes(t.stage) ||
     t.stage === "skipped",
@@ -226,6 +231,14 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
           {blockedProject && (
             <a href={blockedTicketHref(blockedProject.id, t.gid)} className="ui-button ui-button-sm ui-button-primary w-full">
               막힘 채팅 열기
+            </a>
+          )}
+          {showMilestoneLink && milestoneOf && (
+            <a
+              href={`#milestones/${encodeURIComponent(milestoneOf)}`}
+              className={`ui-button ui-button-sm ${t.stage === "ms_hold" ? "ui-button-primary" : "ui-button-secondary"} w-full`}
+            >
+              마일스톤 열기
             </a>
           )}
           {canDrop && dropButton}
