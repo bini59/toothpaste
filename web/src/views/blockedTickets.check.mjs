@@ -123,6 +123,7 @@ test("ticket card uses minimal layout, uniform height, and full-width actions", 
   try {
     const { TicketCard } = await vite.ssrLoadModule("/src/components/TicketCard.tsx");
     const { ConfirmButton } = await vite.ssrLoadModule("/src/components/ConfirmButton.tsx");
+    const { Milestones } = await vite.ssrLoadModule("/src/views/Milestones.tsx");
     const { indexState } = await vite.ssrLoadModule("/src/lib.ts");
 
     const demo = { id: "demo", name: "Demo", repos: [{ name: "shared" }], repo: "shared", path_ok: true };
@@ -173,6 +174,8 @@ test("ticket card uses minimal layout, uniform height, and full-width actions", 
       { gid: "t-staged", key: "TP-9", name: "배포 대기 티켓", stage: "staged", project_gid: "100" },
       { gid: "t-milestone", key: "TP-10", name: "마일스톤 합침", stage: "milestone", project_gid: "100" },
       { gid: "t-ms-hold", key: "TP-11", name: "마일스톤 홀드", stage: "ms_hold", project_gid: "100", parent_gid: "ms-1" },
+      { gid: "ms:gh:example/shared#99:shared", key: "MS-1", name: "마일스톤 대기 카드", stage: "ms_hold", project_gid: "100", parent_gid: "gh:example/shared#99", parent_name: "마일스톤 99" },
+      { gid: "ms:ms-1:shared", key: "MS-2", name: "마일스톤 진행 카드", stage: "collecting", project_gid: "100", parent_gid: "ms-1", parent_name: "마일스톤 A" },
       { gid: "t-merged", key: "TP-12", name: "머지됨", stage: "merged", project_gid: "100" },
       { gid: "t-blocked", key: "TP-13", name: "막힘 카드", stage: "blocked", project_gid: "100", milestone_error: "마일스톤 오류" },
       { gid: "t-blocked-pending", key: "TP-14", name: "막힘 답장 대기", stage: "blocked", project_gid: "100", reply: "답장 완료" },
@@ -245,10 +248,10 @@ test("ticket card uses minimal layout, uniform height, and full-width actions", 
       ],
       repos: [{ name: "shared" }],
       releases: [{ id: 99, ticket_gid: "t-deploying", mode: "direct", status: "running", step: "배포 실행 중" }],
-      meta: { rules: { shared: baseRule }, next_release_at: "2026-12-11T01:00:00Z", modes: {} },
+      meta: { rules: { shared: baseRule }, next_release_at: "2026-12-11T01:00:00Z", modes: {}, settings: {} },
     };
     const I = indexState(s);
-    const renderCard = (gid, projects = [demo]) =>
+    const renderCard = (gid, projects = [demo], extra = {}) =>
       renderToStaticMarkup(
         createElement(TicketCard, {
           t: tickets.find((x) => x.gid === gid),
@@ -257,6 +260,7 @@ test("ticket card uses minimal layout, uniform height, and full-width actions", 
           projects,
           repoBadge: true,
           ...actions,
+          ...extra,
         }),
       );
 
@@ -358,6 +362,34 @@ test("ticket card uses minimal layout, uniform height, and full-width actions", 
       createElement(ConfirmButton, { size: "sm", message: "진행할까요?", onConfirm: noop }, "작업 실행"),
     );
     assert.doesNotMatch(compactConfirmHtml, /\bw-full\b/);
+
+    // Milestone navigation button: full-width primary for ms_hold, secondary otherwise, hidden in milestone view
+    const msHoldHtml = renderCard("ms:gh:example/shared#99:shared");
+    assert.match(msHoldHtml, /mt-auto flex flex-col gap-1\.5 pt-2\.5/);
+    assert.match(msHoldHtml, /<a href="#milestones\/gh%3Aexample%2Fshared%2399" class="ui-button ui-button-sm ui-button-primary w-full">마일스톤 열기<\/a>/);
+    const msHoldInViewHtml = renderCard("ms:gh:example/shared#99:shared", [demo], { inMilestoneView: true });
+    assert.doesNotMatch(msHoldInViewHtml, /마일스톤 열기|#milestones\//);
+    assert.doesNotMatch(msHoldInViewHtml, /mt-auto flex flex-col gap-1\.5 pt-2\.5/);
+
+    const msCollectingHtml = renderCard("ms:ms-1:shared");
+    assert.match(msCollectingHtml, /<a href="#milestones\/ms-1" class="ui-button ui-button-sm ui-button-secondary w-full">마일스톤 열기<\/a>/);
+    const msCollectingInViewHtml = renderCard("ms:ms-1:shared", [demo], { inMilestoneView: true });
+    assert.doesNotMatch(msCollectingInViewHtml, /마일스톤 열기|#milestones\//);
+    assert.doesNotMatch(msCollectingInViewHtml, /mt-auto flex flex-col gap-1\.5 pt-2\.5/);
+
+    assert.match(queuedHtml, /<a href="#milestones\/ms-1" class="ui-button ui-button-sm ui-button-secondary w-full">마일스톤 열기<\/a>.*건너뛰기/s);
+    const queuedInViewHtml = renderCard("t-queued", [demo], { inMilestoneView: true });
+    assert.doesNotMatch(queuedInViewHtml, /마일스톤 열기|#milestones\//);
+    assert.match(queuedInViewHtml, /건너뛰기/);
+
+    assert.doesNotMatch(stagedHtml, /마일스톤 열기/);
+    assert.doesNotMatch(renderCard("t-ms-hold"), /마일스톤 열기/);
+
+    const milestoneViewHtml = renderToStaticMarkup(
+      createElement(Milestones, { s, I, projects: [demo], sub: "ms-1", ...actions, onMilestoneDone: noop, onReload: noop }),
+    );
+    assert.match(milestoneViewHtml, /MS-2.*TP-1/s);
+    assert.doesNotMatch(milestoneViewHtml, /마일스톤 열기/);
   } finally {
     await vite.close();
   }
