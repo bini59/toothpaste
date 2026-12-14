@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-labelledby="roles-title roles-desc">
+  <title id="roles-title">Multi-Agent Role &amp; Isolation Map</title>
+  <desc id="roles-desc">Role-based routing across Claude Code, Codex, and Antigravity into 6 specialized agent roles separated by strict write, read-only, and deterministic host boundaries.</desc>
+
+  <!-- Outer Card -->
+  <rect x="8" y="8" width="1184" height="524" rx="20" fill="#0f172a" stroke="#334155" stroke-width="1.5" />
+
+  <!-- Title -->
+  <text x="40" y="48" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Multi-Agent Role &amp; Isolation Map</text>
+  <text x="40" y="70" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" fill="#94a3b8">Route each role to the right CLI and model while enforcing strict workspace and host-action boundaries.</text>
+
+  <!-- Top Router Banner -->
+  <g transform="translate(40, 88)">
+    <rect x="0" y="0" width="1120" height="58" rx="12" fill="#172033" stroke="#4e60c0" stroke-width="1.5" />
+    <text x="20" y="25" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#aabdff">Role-Based CLI Routing</text>
+    <text x="20" y="44" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#cbd5e1">Global default → per-role override (work / review / check) → per-repo override (tool, model, effort)</text>
+
+    <rect x="708" y="13" width="126" height="32" rx="8" fill="#1e293b" stroke="#6076de" stroke-width="1.2" />
+    <text x="771" y="33.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#e2e8f0">claude</text>
+
+    <rect x="846" y="13" width="126" height="32" rx="8" fill="#1e293b" stroke="#58b87e" stroke-width="1.2" />
+    <text x="909" y="33.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#e2e8f0">codex</text>
+
+    <rect x="984" y="13" width="116" height="32" rx="8" fill="#1e293b" stroke="#4aade1" stroke-width="1.2" />
+    <text x="1042" y="33.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#e2e8f0">agy</text>
+  </g>
+
+  <!-- Column 1: Worktree-Only Write Zone (2 roles) -->
+  <g transform="translate(40, 166)">
+    <rect x="0" y="0" width="356" height="342" rx="16" fill="#131c31" stroke="#6076de" stroke-width="1.5" />
+    <rect x="16" y="14" width="212" height="24" rx="6" fill="#312e81" />
+    <text x="122" y="30" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#c7d2fe">WORKTREE-ONLY WRITE ZONE</text>
+
+    <!-- Role 1: Ticket Worker -->
+    <rect x="16" y="52" width="324" height="130" rx="12" fill="#1a2442" stroke="#4e60c0" stroke-width="1.2" />
+    <text x="30" y="76" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#f8fafc">1. Ticket Worker</text>
+    <text x="30" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#93c5fd">In: ticket brief + repo context</text>
+    <text x="30" y="114" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#cbd5e1">Out: branch commits + draft PR + ws-set</text>
+    <text x="30" y="136" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Boundary: dedicated git worktree only;</text>
+    <text x="30" y="153" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">cannot push main/staging or merge PRs.</text>
+
+    <!-- Role 2: Rework / Conflict / Unblock -->
+    <rect x="16" y="196" width="324" height="130" rx="12" fill="#1a2442" stroke="#4e60c0" stroke-width="1.2" />
+    <text x="30" y="220" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#f8fafc">2. Rework / Conflict / Unblock</text>
+    <text x="30" y="240" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#93c5fd">In: findings / base conflict / owner reply</text>
+    <text x="30" y="258" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#cbd5e1">    + deterministic handoff snapshot</text>
+    <text x="30" y="280" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Out: incremental commits on same branch;</text>
+    <text x="30" y="297" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">no force-push, no rebase onto new base.</text>
+  </g>
+
+  <!-- Column 2: Read-Only Analysis & Automation Zone (4 roles) -->
+  <g transform="translate(414, 166)">
+    <rect x="0" y="0" width="440" height="342" rx="16" fill="#131c31" stroke="#4aade1" stroke-width="1.5" />
+    <rect x="16" y="14" width="268" height="24" rx="6" fill="#0c4a6e" />
+    <text x="150" y="30" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#bae6fd">READ-ONLY ANALYSIS &amp; AUTOMATIONS</text>
+
+    <!-- Role 3: AI Reviewer -->
+    <rect x="16" y="52" width="198" height="130" rx="12" fill="#17243b" stroke="#4aade1" stroke-width="1.2" />
+    <text x="28" y="76" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14.5" font-weight="700" fill="#f8fafc">3. AI Reviewer</text>
+    <text x="28" y="98" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#7dd3fc">In: PR diff, checks, UI</text>
+    <text x="28" y="116" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#cbd5e1">Out: verdict, comment,</text>
+    <text x="28" y="133" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#cbd5e1">    structured findings</text>
+    <text x="28" y="156" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#94a3b8">Read-only; never merges</text>
+
+    <!-- Role 4: Project Chat Assistant -->
+    <rect x="226" y="52" width="198" height="130" rx="12" fill="#17243b" stroke="#4aade1" stroke-width="1.2" />
+    <text x="238" y="76" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14.5" font-weight="700" fill="#f8fafc">4. Chat Assistant</text>
+    <text x="238" y="98" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#7dd3fc">In: repo checkout + chat</text>
+    <text x="238" y="116" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#cbd5e1">Out: SSE reply, HTML/SVG</text>
+    <text x="238" y="133" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#cbd5e1">    artifacts, ticket create</text>
+    <text x="238" y="156" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#94a3b8">Sandbox iframe preview</text>
+
+    <!-- Role 5: Routines & Builder -->
+    <rect x="16" y="196" width="198" height="130" rx="12" fill="#17243b" stroke="#4aade1" stroke-width="1.2" />
+    <text x="28" y="220" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14.5" font-weight="700" fill="#f8fafc">5. Routines &amp; Builder</text>
+    <text x="28" y="242" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#7dd3fc">In: cron / interval / chat</text>
+    <text x="28" y="260" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#cbd5e1">Out: routine-draft JSON,</text>
+    <text x="28" y="277" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#cbd5e1">    reports, [NO_ALERT]</text>
+    <text x="28" y="300" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#94a3b8">Read-only checkout</text>
+
+    <!-- Role 6: Codebase Gardener -->
+    <rect x="226" y="196" width="198" height="130" rx="12" fill="#17243b" stroke="#4aade1" stroke-width="1.2" />
+    <text x="238" y="220" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14.5" font-weight="700" fill="#f8fafc">6. Codebase Gardener</text>
+    <text x="238" y="242" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#7dd3fc">In: findings, checks, reverts</text>
+    <text x="238" y="260" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#cbd5e1">Out: /correct proposals</text>
+    <text x="238" y="277" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#cbd5e1">    or auto-tickets</text>
+    <text x="238" y="300" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#94a3b8">No code edits or PRs</text>
+  </g>
+
+  <!-- Column 3: Deterministic Host Zone (No LLM) -->
+  <g transform="translate(872, 166)">
+    <rect x="0" y="0" width="288" height="342" rx="16" fill="#131f2e" stroke="#58b87e" stroke-width="1.5" />
+    <rect x="16" y="14" width="224" height="24" rx="6" fill="#064e3b" />
+    <text x="128" y="30" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#6ee7b7">DETERMINISTIC HOST (NO LLM)</text>
+
+    <g transform="translate(16, 52)">
+      <rect x="0" y="0" width="256" height="46" rx="10" fill="#172836" stroke="#334155" stroke-width="1" />
+      <text x="12" y="20" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#f8fafc">tp check (Isolated)</text>
+      <text x="12" y="37" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#94a3b8">git archive &lt;head&gt; in temp dir</text>
+
+      <rect x="0" y="56" width="256" height="46" rx="10" fill="#172836" stroke="#334155" stroke-width="1" />
+      <text x="12" y="76" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#f8fafc">Merge &amp; Deploy Gate</text>
+      <text x="12" y="93" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#94a3b8">Human approve + release train</text>
+
+      <rect x="0" y="112" width="256" height="46" rx="10" fill="#172836" stroke="#334155" stroke-width="1" />
+      <text x="12" y="132" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#f8fafc">Push / Merge Audit</text>
+      <text x="12" y="149" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#94a3b8">Stops &amp; blocks rule violations</text>
+
+      <rect x="0" y="168" width="256" height="46" rx="10" fill="#172836" stroke="#334155" stroke-width="1" />
+      <text x="12" y="188" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#f8fafc">Prod Verify &amp; Cleanup</text>
+      <text x="12" y="205" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#94a3b8">merge / cherry / patch + rm</text>
+
+      <rect x="0" y="224" width="256" height="46" rx="10" fill="#172836" stroke="#334155" stroke-width="1" />
+      <text x="12" y="244" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#f8fafc">tp doctor Invariants</text>
+      <text x="12" y="261" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#94a3b8">DB, worktree &amp; PR state checks</text>
+    </g>
+  </g>
+</svg>

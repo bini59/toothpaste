@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480" role="img" aria-labelledby="loop-title loop-desc">
+  <title id="loop-title">Self-Healing &amp; Continuous Improvement Loops</title>
+  <desc id="loop-desc">Two complementary feedback loops: the inner deterministic handoff snapshot relaunch loop for rework, conflict, and unblock, and the outer Codebase Gardener loop turning repeated review findings into permanent checks.</desc>
+  <defs>
+    <marker id="loop-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4aade1" />
+    </marker>
+    <marker id="loop-mint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58b87e" />
+    </marker>
+    <marker id="loop-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d69135" />
+    </marker>
+  </defs>
+
+  <!-- Outer Card -->
+  <rect x="8" y="8" width="1184" height="464" rx="20" fill="#0f172a" stroke="#334155" stroke-width="1.5" />
+
+  <!-- Title -->
+  <text x="40" y="48" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Self-Healing &amp; Continuous Improvement Loops</text>
+  <text x="40" y="70" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" fill="#94a3b8">Fast recovery on individual tickets (left) paired with structural prevention across repositories (right).</text>
+
+  <!-- LEFT LOOP: Execution Self-Healing (Handoff Snapshot) -->
+  <g transform="translate(40, 92)">
+    <rect x="0" y="0" width="548" height="352" rx="16" fill="#131c31" stroke="#4aade1" stroke-width="1.5" />
+    <rect x="20" y="16" width="234" height="24" rx="6" fill="#0c4a6e" />
+    <text x="137" y="32" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#bae6fd">INNER LOOP: TICKET SELF-HEALING</text>
+
+    <!-- Step 1: Failure / Interrupt Signal -->
+    <rect x="24" y="56" width="236" height="92" rx="12" fill="#1b2640" stroke="#d69135" stroke-width="1.4" />
+    <text x="38" y="80" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#fcd34d">1. Recovery Trigger</text>
+    <text x="38" y="101" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#e2e8f0">• tp check fail / timeout (80-line log)</text>
+    <text x="38" y="119" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#e2e8f0">• AI review changes · PR CONFLICTING</text>
+    <text x="38" y="137" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#e2e8f0">• Owner answer to BLOCKED question</text>
+
+    <line x1="264" y1="102" x2="294" y2="102" stroke="#4aade1" stroke-width="2" marker-end="url(#loop-blue)" />
+
+    <!-- Step 2: Deterministic Handoff Snapshot -->
+    <rect x="300" y="56" width="224" height="92" rx="12" fill="#16283a" stroke="#58b87e" stroke-width="1.6" />
+    <text x="314" y="80" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#6ee7b7">2. Handoff Snapshot</text>
+    <text x="314" y="101" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#e2e8f0">• Branch, commits, git status</text>
+    <text x="314" y="119" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#e2e8f0">• Diffstat vs base + prev log tail</text>
+    <text x="314" y="137" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#94a3b8">Bounded &amp; secret-redacted</text>
+
+    <line x1="412" y1="152" x2="412" y2="188" stroke="#4aade1" stroke-width="2" marker-end="url(#loop-blue)" />
+
+    <!-- Step 3: Relaunch in Same Worktree -->
+    <rect x="300" y="194" width="224" height="84" rx="12" fill="#1a2442" stroke="#6076de" stroke-width="1.5" />
+    <text x="314" y="218" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#c7d2fe">3. Same-Worktree Relaunch</text>
+    <text x="314" y="239" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#e2e8f0">Conflict &gt; Rework priority</text>
+    <text x="314" y="257" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#94a3b8">Continues with exact state</text>
+
+    <line x1="296" y1="236" x2="266" y2="236" stroke="#4aade1" stroke-width="2" marker-end="url(#loop-blue)" />
+
+    <!-- Step 4: Push & Re-Verify -->
+    <rect x="24" y="194" width="236" height="84" rx="12" fill="#162036" stroke="#4aade1" stroke-width="1.5" />
+    <text x="38" y="218" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#7dd3fc">4. Push &amp; Re-Verify</text>
+    <text x="38" y="239" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#e2e8f0">Commit fixes → tp ws-set in-review</text>
+    <text x="38" y="257" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#94a3b8">Diff-only review from round 2+</text>
+
+    <!-- Loop back arrow -->
+    <line x1="142" y1="190" x2="142" y2="154" stroke="#d69135" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#loop-amber)" />
+
+    <!-- Escalation Footer -->
+    <rect x="24" y="294" width="500" height="40" rx="10" fill="#1c2438" stroke="#334155" stroke-width="1" />
+    <text x="274" y="318.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#fcd34d">Escalation guard: exceeding max_rework_rounds (default 3) hands control to the owner.</text>
+  </g>
+
+  <!-- RIGHT LOOP: Codebase Gardener Structural Improvement -->
+  <g transform="translate(612, 92)">
+    <rect x="0" y="0" width="548" height="352" rx="16" fill="#131c31" stroke="#58b87e" stroke-width="1.5" />
+    <rect x="20" y="16" width="258" height="24" rx="6" fill="#064e3b" />
+    <text x="149" y="32" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#6ee7b7">OUTER LOOP: CODEBASE GARDENER</text>
+
+    <!-- Step 1: Collect Signals -->
+    <rect x="24" y="56" width="236" height="92" rx="12" fill="#162036" stroke="#4aade1" stroke-width="1.4" />
+    <text x="38" y="80" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#7dd3fc">1. Collect Mistake Signals</text>
+    <text x="38" y="101" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#e2e8f0">• Structured review_findings</text>
+    <text x="38" y="119" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#e2e8f0">• Check fail/flaky/cost stats</text>
+    <text x="38" y="137" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#e2e8f0">• Recent git reverts &amp; prose rules</text>
+
+    <line x1="264" y1="102" x2="294" y2="102" stroke="#58b87e" stroke-width="2" marker-end="url(#loop-mint)" />
+
+    <!-- Step 2: Cluster & Rank -->
+    <rect x="300" y="56" width="224" height="92" rx="12" fill="#162036" stroke="#58b87e" stroke-width="1.4" />
+    <text x="314" y="80" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#6ee7b7">2. Cluster Recurrence</text>
+    <text x="314" y="101" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#e2e8f0">• Group by category/path/symbol</text>
+    <text x="314" y="119" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#e2e8f0">• Filter pr_count &gt;= threshold</text>
+    <text x="314" y="137" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#94a3b8">Respects dismissed proposals</text>
+
+    <line x1="412" y1="152" x2="412" y2="188" stroke="#58b87e" stroke-width="2" marker-end="url(#loop-mint)" />
+
+    <!-- Step 3: /correct Proposal -->
+    <rect x="300" y="194" width="224" height="84" rx="12" fill="#1a2442" stroke="#6076de" stroke-width="1.5" />
+    <text x="314" y="218" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#c7d2fe">3. Propose Guardrail</text>
+    <text x="314" y="239" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#e2e8f0">Arch → Type → Lint → Test → Doc</text>
+    <text x="314" y="257" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#94a3b8">Propose gate or auto_ticket</text>
+
+    <line x1="296" y1="236" x2="266" y2="236" stroke="#58b87e" stroke-width="2" marker-end="url(#loop-mint)" />
+
+    <!-- Step 4: Ship & Encode -->
+    <rect x="24" y="194" width="236" height="84" rx="12" fill="#16283a" stroke="#58b87e" stroke-width="1.5" />
+    <text x="38" y="218" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#6ee7b7">4. Ship &amp; Track Drop</text>
+    <text x="38" y="239" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#e2e8f0">Human approves → PR ships check</text>
+    <text x="38" y="257" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#94a3b8">Findings marked encoded; rate drops</text>
+
+    <!-- Loop back arrow -->
+    <line x1="142" y1="190" x2="142" y2="154" stroke="#58b87e" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#loop-mint)" />
+
+    <!-- Footer -->
+    <rect x="24" y="294" width="500" height="40" rx="10" fill="#1c2438" stroke="#334155" stroke-width="1" />
+    <text x="274" y="318.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#86efac">Also supports /no-prose audits to turn prose rules into mechanical checks.</text>
+  </g>
+</svg>

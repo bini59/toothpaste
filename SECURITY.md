@@ -15,7 +15,7 @@ toothpaste runs coding agents on your machine with your credentials. Treat acces
     member of the configured org. Only `127.0.0.1` can change that setting.
   - Docker mode (`docker/`): every request, `127.0.0.1` included, needs a GitHub login from `TP_ADMINS` or `TP_ORG`.
   - Public exposure: use Docker mode with the Cloudflare Tunnel profile **and** a Cloudflare Access application in front
-    of it (see README, "외부 공개"). Never expose a host install directly.
+    of it (see [docs/operations.md](docs/operations.md#3-public-exposure-cloudflare-tunnel)). Never expose a host install directly.
 - **Secrets** never go into the settings DB or logs:
   - macOS: the login keychain (`ticket-pilot-asana` for the Asana PAT, `ticket-pilot-github` for tp's GitHub token); `ASANA_PAT`
     in the environment wins.
