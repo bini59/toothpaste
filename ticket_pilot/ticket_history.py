@@ -13,6 +13,7 @@ from .domain import BLOCKED_STAGES, run_block_reason
 from .metrics_usage import timestamp
 from .project_layout import _in_project, _visible_ticket, project_for_ticket  # noqa: F401
 from .runtime import ROOT
+from .secrets import visible_text
 from .staging import configuration_error
 
 # The general events log also has process errors, command lines and other operational detail.
@@ -26,34 +27,10 @@ EXIT_CAUSES = {"agent_exit", "agent_timeout"}
 # Some records have whole-second timestamps and no shared sequence number.
 TIMELINE_ORDER = {"instruction": -4, "run": -3, "execution": -2, "pr": -1}
 RETAINED_TEXT_LIMIT = 64_000
-EXIT_PATH = re.compile(r"(without marking the PR ready); log [^\n]*", re.IGNORECASE)
 EXIT_REASON = re.compile(
     r"(?m)^\(?(agent (?:stopped after \d+ min \(agent_max_min\)|exited \(code (?:-?\d+|None)\))"
     r" without marking the PR ready)(?:; log [^\n]*)?\)?$"
 )
-PRIVATE_KEY = re.compile(r"-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?(?:-----END [^-\r\n]*PRIVATE KEY-----|\Z)", re.DOTALL)
-QUOTED_VALUE = r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)'''
-SECRET_VALUE = rf"(?:{QUOTED_VALUE}|[\"'`][\s\S]*\Z|[^\s,;\"'`]+)"
-ENV_VARS = re.compile(
-    rf"(?m)^[ \t]*(?:(?:export|declare -x)[ \t]+[\w-]+|[A-Z][A-Z0-9_]*)[ \t]*=[ \t]*(?:{SECRET_VALUE})?[^\r\n]*"
-    rf"|[\"'][A-Z][A-Z0-9_]+[\"'][ \t]*:[ \t]*(?:{QUOTED_VALUE}|[\"'`][\s\S]*\Z|[^\s,;}}\]]+)"
-)
-SECRETS = re.compile(
-    r"(?i)\b(?:authorization\s*[:=]\s*(?:bearer|basic|token)|bearer)\s+[\w./+=-]+"
-    r"|(?P<label>\b[\w-]*(?:token|password|passwd|secret|(?:api|access|account|private)[-_]?key|credential)[\w-]*[\"'`]?[ \t]*[:=][ \t]*)"
-    rf"{SECRET_VALUE}"
-    r"|\b(?:gh[pousr]_|github_pat_|sk-(?:ant-)?|xox[baprs]-)[\w-]+"
-    r"|(?<=://)[^/\s@]+:[^/\s@]+@"
-)
-
-
-def visible_text(text):
-    if not text:
-        return None
-    text = EXIT_PATH.sub(r"\1", text)
-    text = ENV_VARS.sub("[redacted]", PRIVATE_KEY.sub("[redacted]", text))
-    text = SECRETS.sub(lambda m: (m["label"] or "") + "[redacted]", text)
-    return text.strip() or None
 
 
 # ticket-to-project matching moved to .project_layout and re-exported above.

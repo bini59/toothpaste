@@ -20,14 +20,24 @@ from . import notion, notion_tickets
 from . import review_findings as RF
 from . import runner as R
 from . import wake
-from .briefs import find_brief, render_agent_brief, slug, write_brief
+from .briefs import (
+    HANDOFF_MAX_CHARS,
+    collect_worktree_snapshot,
+    find_brief,
+    format_handoff_snapshot,
+    render_agent_brief,
+    row_field,
+    slug,
+    write_brief,
+)
 from .config_runtime import project_map, settings
-from .domain import BlockReason, ReviewVerdict, WorkspaceStatus, review_overridden  # noqa: F401
+from .domain import BlockReason, ReviewVerdict, WorkspaceStatus, review_overridden, run_block_reason  # noqa: F401
 from .effects import active_clock, active_effects
 from .integrations.github import gh_api
 from .proc import run
 from .pr_tracking import latest_run, run_pr
 from .runtime import ROOT
+from .secrets import visible_text
 from .staging import restage
 from .storage.db import db
 from .storage.records import event, now, preserve_pending_reply
@@ -268,23 +278,165 @@ def escalate_rework(con, t, cap, dry_run=False, log=print) -> bool:
     return True
 
 
-def build_rework_brief(t, run, pr, rv, round_no=1) -> str:
+HANDOFF_AGENT_MSG_MAX_CHARS = 800
+BLOCK_REASON_LABEL = {
+    BlockReason.AGENT_TIMEOUT: "agent_timeout",
+    BlockReason.AGENT_EXIT: "agent_exit",
+    BlockReason.REWORK_CAP: "rework_cap",
+    BlockReason.CHECK_FAIL: "check_fail",
+    BlockReason.VIOLATION: "violation",
+    BlockReason.BLOCKED: "ws_set_blocked",
+}
+
+
+def _default_base(t, run) -> str | None:
+    repo = row_field(run, "repo")
+    if not repo:
+        return None
+    try:
+        return M.base_for(t, repo) or R.worktree_base(repo)
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+def _failed_check_names(con, pr, *, rv=None) -> list[str]:
+    if con is not None and pr is not None and row_field(pr, "ticket_gid") and K.overridden(con, pr):
+        return []
+    names: list[str] = []
+    if con is not None and pr is not None:
+        url = row_field(pr, "url")
+        sha = row_field(pr, "head_sha")
+        if url and sha:
+            for row in K.head_rows(con, url, sha):
+                if row.get("status") in K.FAILED and (name := row.get("name")):
+                    label = f"{name} (timeout)" if row.get("status") == "timeout" else str(name)
+                    if clean := visible_text(label):
+                        names.append(clean)
+    if not names and rv is not None and row_field(rv, "source") == "check":
+        summary = (row_field(rv, "summary") or "").strip()
+        prefix = "tp 검사 실패:"
+        raw = summary.removeprefix(prefix).strip() if summary.startswith(prefix) else summary
+        for part in raw.split(","):
+            if clean := visible_text(part.strip()):
+                names.append(clean)
+    return names
+
+
+def _last_agent_message_supplement(run) -> str | None:
+    terminal = row_field(run, "terminal")
+    if not terminal:
+        return None
+    raw = ""
+    for final_only in (False, True):
+        try:
+            raw = R.last_message(terminal, limit=HANDOFF_AGENT_MSG_MAX_CHARS, final_only=final_only) or ""
+        except (OSError, ValueError, RuntimeError):
+            raw = ""
+        if raw.strip():
+            break
+    cleaned = visible_text(raw)
+    if not cleaned:
+        return None
+    ws_comment = row_field(run, "ws_comment") or ""
+    norm_cleaned = " ".join(cleaned.split())
+    norm_tail = norm_cleaned.lstrip("… ")
+    for candidate in (visible_text(ws_comment), visible_text(N.blocked_text(ws_comment))):
+        if candidate:
+            norm_cand = " ".join(candidate.split())
+            if norm_cleaned == norm_cand or norm_cleaned in norm_cand or (norm_tail and norm_tail in norm_cand):
+                return None
+    return cleaned
+
+
+def _build_handoff_snapshot(
+    mode: str,
+    t,
+    run,
+    *,
+    con=None,
+    pr=None,
+    rv=None,
+    round_no: int | None = None,
+    max_rounds: object = None,
+    max_chars: int = HANDOFF_MAX_CHARS,
+) -> str:
+    base_hint = row_field(pr, "base") or _default_base(t, run)
+    wt = collect_worktree_snapshot(row_field(run, "worktree_path"), base_branch=base_hint)
+    metadata: list[str] = []
+    if branch := wt.get("branch"):
+        metadata.append(f"Branch: `{branch}`")
+    num = row_field(pr, "number")
+    sha7 = (row_field(pr, "head_sha") or "")[:7]
+
+    if mode == "rework":
+        if base := (wt.get("base") or visible_text(base_hint)):
+            metadata.append(f"Base: `{base}`")
+        if num and sha7:
+            metadata.append(f"Target PR: #{num} (head `{sha7}`)")
+        elif num:
+            metadata.append(f"Target PR: #{num}")
+        elif sha7:
+            metadata.append(f"Target head: `{sha7}`")
+        if round_no is not None:
+            metadata.append(f"Rework round: {round_no} of {max_rounds}")
+        if failed := _failed_check_names(con, pr, rv=rv):
+            metadata.append(f"Failed tp checks: {', '.join(failed)}")
+    elif mode == "conflict":
+        target_base = wt.get("base") or visible_text(row_field(pr, "base")) or visible_text(base_hint)
+        if num and sha7 and target_base:
+            metadata.append(f"Conflict target: PR #{num} (head `{sha7}`) vs base `{target_base}`")
+        elif num and target_base:
+            metadata.append(f"Conflict target: PR #{num} vs base `{target_base}`")
+        elif target_base:
+            metadata.append(f"Conflict target: base `{target_base}`")
+        elif num:
+            metadata.append(f"Conflict target: PR #{num}")
+    elif mode == "unblock":
+        if base := wt.get("base"):
+            metadata.append(f"Base: `{base}`")
+        if reason := run_block_reason(run):
+            metadata.append(f"Block reason: `{BLOCK_REASON_LABEL[reason]}`")
+        if num and sha7:
+            metadata.append(f"PR: #{num} (head `{sha7}`)")
+        elif num:
+            metadata.append(f"PR: #{num}")
+        if failed := _failed_check_names(con, pr):
+            metadata.append(f"Failed tp checks: {', '.join(failed)}")
+
+    blocks: list[tuple[str, str]] = []
+    if wt.get("commits"):
+        blocks.append((f"Recent commits (`{wt['commits_range']}`)", wt["commits"]))
+    if wt.get("diff_stat"):
+        blocks.append(("Changed files (`git diff --stat`)", wt["diff_stat"]))
+    if wt.get("status"):
+        blocks.append(("Working tree (`git status --short`)", wt["status"]))
+    if mode == "unblock" and (msg := _last_agent_message_supplement(run)):
+        blocks.append(("Last agent message", msg))
+    return format_handoff_snapshot(metadata, blocks, max_chars=max_chars)
+
+
+def build_rework_brief(t, run, pr, rv, round_no=1, *, con=None) -> str:
     tpl = (ROOT / "prompts" / "rework_brief.md").read_text()
-    brief = find_brief(ROOT, t["gid"], t["key"], t["url"])
+    gid = row_field(t, "gid")
+    brief = find_brief(ROOT, gid, row_field(t, "key") or "", row_field(t, "url")) if gid else None
     sha7 = (pr["head_sha"] or "")[:7]
+    max_rounds = max_rework_rounds(row_field(pr, "repo")) or "unlimited"
+    handoff = _build_handoff_snapshot(
+        "rework", t, run, con=con, pr=pr, rv=rv, round_no=round_no, max_rounds=max_rounds
+    )
     vals = {
         "OPENING": (f"ticket-pilot's own repo checks (`tp check`, run by the host on head `{sha7}`) failed on your draft "
                     f"PR {pr['url']} (#{pr['number']})." if rv["source"] == "check" else
                     f"The ticket-pilot AI review of your draft PR {pr['url']} (#{pr['number']}, head `{sha7}`) "
                     "requested changes."),
         "KEY": t["key"], "TITLE": t["name"], "URL": t["url"], "PR_URL": pr["url"], "PR_NUMBER": pr["number"],
-        "HEAD_SHA": (pr["head_sha"] or "")[:7], "BRANCH": run["branch"] or "", "SUMMARY": rv["summary"] or "",
+        "HEAD_SHA": sha7, "BRANCH": run["branch"] or "", "SUMMARY": rv["summary"] or "",
         "REVIEW": (rv["body"] or "").strip(), "BRIEF_FILE": str(brief) if brief else "(not available)",
-        "ROUND": round_no, "MAX_ROUNDS": max_rework_rounds(pr["repo"]) or "unlimited",
+        "ROUND": round_no, "MAX_ROUNDS": max_rounds,
     }
     for k, v in vals.items():
         tpl = tpl.replace("{{" + k + "}}", str(v))
-    return render_agent_brief(tpl, t)
+    return render_agent_brief(tpl, t, handoff=handoff)
 
 
 def rework(con, t, dry_run=False, log=print) -> bool:
@@ -296,7 +448,7 @@ def rework(con, t, dry_run=False, log=print) -> bool:
     if not (r and pr and rv and r["worktree_path"]):
         log(f"rework {t['key']}: missing run/PR/review, skipped")
         return False
-    brief = build_rework_brief(t, r, pr, rv, rework_rounds(con, t, pr) + 1)
+    brief = build_rework_brief(t, r, pr, rv, rework_rounds(con, t, pr) + 1, con=con)
     if dry_run:
         log(f"--- would relaunch {st_agent()} in {r['worktree_path']}\n{brief}")
         return False
@@ -327,13 +479,17 @@ def rework(con, t, dry_run=False, log=print) -> bool:
 
 def build_conflict_brief(t, run, pr) -> str:
     tpl = (ROOT / "prompts" / "conflict_brief.md").read_text()
+    gid = row_field(t, "gid")
+    brief = find_brief(ROOT, gid, row_field(t, "key") or "", row_field(t, "url")) if gid else None
+    handoff = _build_handoff_snapshot("conflict", t, run, pr=pr)
     vals = {
         "KEY": t["key"], "TITLE": t["name"], "URL": t["url"], "PR_URL": pr["url"], "PR_NUMBER": pr["number"],
         "HEAD_SHA": (pr["head_sha"] or "")[:7], "BRANCH": run["branch"] or "", "BASE": pr["base"] or "",
+        "BRIEF_FILE": str(brief) if brief else "(not available)",
     }
     for k, v in vals.items():
         tpl = tpl.replace("{{" + k + "}}", str(v))
-    return render_agent_brief(tpl, t)
+    return render_agent_brief(tpl, t, handoff=handoff)
 
 
 def resolve_conflict(con, t, dry_run=False, log=print) -> bool:
@@ -373,19 +529,27 @@ def resolve_conflict(con, t, dry_run=False, log=print) -> bool:
     return True
 
 
+def build_unblock_brief(t, run, *, con=None, pr=None) -> str:
+    tpl = (ROOT / "prompts" / "unblock_brief.md").read_text()
+    gid = row_field(t, "gid")
+    orig = find_brief(ROOT, gid, row_field(t, "key") or "", row_field(t, "url")) if gid else None
+    if pr is None and con is not None and (run_id := row_field(run, "id")) is not None:
+        pr = run_pr(con, run_id)
+    handoff = _build_handoff_snapshot("unblock", t, run, con=con, pr=pr)
+    for k, v in {"KEY": t["key"], "TITLE": t["name"], "URL": t["url"], "BRANCH": run["branch"] or "",
+                 "BRIEF_FILE": str(orig) if orig else "(not available)",
+                 "QUESTION": run["ws_comment"] or "", "REPLY": row_field(t, "reply") or ""}.items():
+        tpl = tpl.replace("{{" + k + "}}", str(v))
+    return render_agent_brief(tpl, t, handoff=handoff)
+
+
 def unblock(con, t, dry_run=False, log=print) -> bool:
     """BLOCKED + the owner's dashboard reply -> relaunch the agent in the same worktree with their answer."""
     r = latest_run(con, t["gid"])
     if not (r and r["worktree_path"]):
         log(f"unblock {t['key']}: missing run, skipped")
         return False
-    brief = (ROOT / "prompts" / "unblock_brief.md").read_text()
-    orig = find_brief(ROOT, t["gid"], t["key"], t["url"])
-    for k, v in {"KEY": t["key"], "TITLE": t["name"], "URL": t["url"], "BRANCH": r["branch"] or "",
-                 "BRIEF_FILE": str(orig) if orig else "(not available)",
-                 "QUESTION": r["ws_comment"] or "", "REPLY": t["reply"]}.items():
-        brief = brief.replace("{{" + k + "}}", str(v))
-    brief = render_agent_brief(brief, t)
+    brief = build_unblock_brief(t, r, con=con)
     if dry_run:
         log(f"--- would relaunch {st_agent()} in {r['worktree_path']}\n{brief}")
         return False
