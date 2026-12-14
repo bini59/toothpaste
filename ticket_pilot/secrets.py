@@ -18,6 +18,39 @@ KEYCHAIN: bool = sys.platform == "darwin"
 # Docker mode: TP_SECRETS_FILE points into the data volume
 SECRETS_FILE: Path = Path(os.environ.get("TP_SECRETS_FILE") or Path.home() / ".config" / "ticket-pilot" / "secrets.json")
 _SECRET_RE: re.Pattern[str] = re.compile(r"[\w./:+=-]+")  # names and values go into a `security -i` command line on macOS
+EXIT_PATH: re.Pattern[str] = re.compile(r"(without marking the PR ready); log [^\n]*", re.IGNORECASE)
+PRIVATE_KEY: re.Pattern[str] = re.compile(
+    r"-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?(?:-----END [^-\r\n]*PRIVATE KEY-----|\Z)",
+    re.DOTALL,
+)
+QUOTED_VALUE: str = r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)'''
+SECRET_VALUE: str = rf"(?:{QUOTED_VALUE}|[\"'`][\s\S]*\Z|[^\s,;\"'`]+)"
+ENV_VARS: re.Pattern[str] = re.compile(
+    rf"(?m)^[ \t]*(?:(?:export|declare -x)[ \t]+[\w-]+|[A-Z][A-Z0-9_]*)[ \t]*=[ \t]*(?:{SECRET_VALUE})?[^\r\n]*"
+    rf"|[\"'][A-Z][A-Z0-9_]+[\"'][ \t]*:[ \t]*(?:{QUOTED_VALUE}|[\"'`][\s\S]*\Z|[^\s,;}}\]]+)"
+)
+SECRETS: re.Pattern[str] = re.compile(
+    r"(?i)\b(?:authorization\s*[:=]\s*(?:bearer|basic|token)|bearer)\s+[\w./+=-]+"
+    r"|(?P<label>\b[\w-]*(?:token|password|passwd|secret|(?:api|access|account|private)[-_]?key|credential)[\w-]*[\"'`]?[ \t]*[:=][ \t]*)"
+    rf"{SECRET_VALUE}"
+    r"|\b(?:gh[pousr]_|github_pat_|sk-(?:ant-)?|xox[baprs]-)[\w-]+"
+    r"|(?<=://)[^/\s@]+:[^/\s@]+@"
+)
+
+
+def _mask_secret(match: re.Match[str]) -> str:
+    label = match.group("label")
+    return (label if isinstance(label, str) else "") + "[redacted]"
+
+
+def visible_text(text: str | None) -> str | None:
+    """Redact credentials, env assignments, private keys, and runner log paths from text."""
+    if not text:
+        return None
+    text = EXIT_PATH.sub(r"\1", text)
+    text = ENV_VARS.sub("[redacted]", PRIVATE_KEY.sub("[redacted]", text))
+    text = SECRETS.sub(_mask_secret, text)
+    return text.strip() or None
 
 
 @contextmanager

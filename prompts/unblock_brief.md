@@ -8,6 +8,8 @@ Original ticket brief: {{BRIEF_FILE}} (read it again; its rules still apply)
 
 **{{OWNER}}'s answer:** {{REPLY}}
 
+{{HANDOFF}}
+
 ## How to work
 
 Continue the ticket with that answer, following the original brief's "How to work" steps through the PR and
