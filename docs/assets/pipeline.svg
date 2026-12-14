@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 460" width="1200" height="460" role="img" aria-labelledby="pipe-title pipe-desc">
+  <title id="pipe-title">End-to-End Agent Pipeline</title>
+  <desc id="pipe-desc">Two-row flow from ticket sources through tp tick and tp wake, isolated worktree execution, clean archive tp check, AI review, human approval gate, deterministic merge and deploy, and verified cleanup.</desc>
+  <defs>
+    <marker id="arr-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#839af8" />
+    </marker>
+    <marker id="arr-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4aade1" />
+    </marker>
+    <marker id="arr-mint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58b87e" />
+    </marker>
+  </defs>
+
+  <!-- Outer Card -->
+  <rect x="8" y="8" width="1184" height="444" rx="20" fill="#0f172a" stroke="#334155" stroke-width="1.5" />
+
+  <!-- Header & Legend -->
+  <text x="40" y="50" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="22" font-weight="700" fill="#f8fafc">End-to-End Agent Pipeline</text>
+  <text x="40" y="73" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" fill="#94a3b8">LLM agents write inside isolated worktrees; deterministic host code owns state, checks, merges, deploys, and cleanup.</text>
+
+  <!-- Legend -->
+  <g transform="translate(730, 32)">
+    <rect x="0" y="0" width="196" height="28" rx="8" fill="#172033" stroke="#6076de" stroke-width="1.2" />
+    <circle cx="16" cy="14" r="5" fill="#6076de" />
+    <text x="30" y="18.5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">Agent Plane (LLM)</text>
+
+    <rect x="210" y="0" width="222" height="28" rx="8" fill="#172033" stroke="#58b87e" stroke-width="1.2" />
+    <circle cx="226" cy="14" r="5" fill="#58b87e" />
+    <text x="240" y="18.5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#e2e8f0">Deterministic Host Plane</text>
+  </g>
+
+  <!-- ROW 1: Intake -> Dispatch -> Worktree -> Draft PR -->
+  <g transform="translate(40, 108)">
+    <!-- Box 1: Ticket Sources -->
+    <rect x="0" y="0" width="246" height="114" rx="14" fill="#162036" stroke="#58b87e" stroke-width="1.6" />
+    <rect x="14" y="12" width="74" height="20" rx="6" fill="#064e3b" />
+    <text x="51" y="25.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#6ee7b7">SOURCES</text>
+    <text x="14" y="54" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#f8fafc">Ticket Sources</text>
+    <text x="14" y="76" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#cbd5e1">Asana · GitHub Issues · Notion</text>
+    <text x="14" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Tag filter + dependency gate</text>
+
+    <line x1="252" y1="57" x2="286" y2="57" stroke="#58b87e" stroke-width="2.2" marker-end="url(#arr-mint)" />
+
+    <!-- Box 2: tp tick + tp wake -->
+    <rect x="292" y="0" width="254" height="114" rx="14" fill="#162036" stroke="#58b87e" stroke-width="1.6" />
+    <rect x="306" y="12" width="112" height="20" rx="6" fill="#064e3b" />
+    <text x="362" y="25.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#6ee7b7">HOST SCHEDULER</text>
+    <text x="306" y="54" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#f8fafc">tp tick + tp wake</text>
+    <text x="306" y="76" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#cbd5e1">1-2s event wake + 1m safety tick</text>
+    <text x="306" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Slot limit, .env copy, auto_setup</text>
+
+    <line x1="552" y1="57" x2="586" y2="57" stroke="#4aade1" stroke-width="2.2" marker-end="url(#arr-cyan)" />
+
+    <!-- Box 3: Isolated Worktree + Ticket Worker -->
+    <rect x="592" y="0" width="268" height="114" rx="14" fill="#18223d" stroke="#6076de" stroke-width="1.8" />
+    <rect x="606" y="12" width="108" height="20" rx="6" fill="#312e81" />
+    <text x="660" y="25.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#c7d2fe">TICKET WORKER</text>
+    <text x="606" y="54" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#f8fafc">Worktree + Agent</text>
+    <text x="606" y="76" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#cbd5e1">Claude / Codex / Antigravity</text>
+    <text x="606" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Branch tp/&lt;key&gt;, isolated dir</text>
+
+    <line x1="866" y1="57" x2="900" y2="57" stroke="#839af8" stroke-width="2.2" marker-end="url(#arr-indigo)" />
+
+    <!-- Box 4: Draft PR + tp ws-set -->
+    <rect x="906" y="0" width="214" height="114" rx="14" fill="#18223d" stroke="#6076de" stroke-width="1.8" />
+    <rect x="920" y="12" width="78" height="20" rx="6" fill="#312e81" />
+    <text x="959" y="25.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#c7d2fe">SIGNAL</text>
+    <text x="920" y="54" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#f8fafc">Draft PR &amp; Handoff</text>
+    <text x="920" y="76" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#cbd5e1">tp ws-set --status in-review</text>
+    <text x="920" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Or BLOCKED question to owner</text>
+  </g>
+
+  <!-- Connector from Row 1 Box 4 down and left to Row 2 Box 1 -->
+  <path d="M 1053 222 L 1053 248 L 146 248 L 146 270" fill="none" stroke="#4aade1" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#arr-cyan)" />
+  <rect x="515" y="236" width="170" height="22" rx="11" fill="#0f172a" stroke="#334155" stroke-width="1" />
+  <text x="600" y="250.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="600" fill="#7dd3fc">PR head triggers checks</text>
+
+  <!-- ROW 2: tp check -> AI Reviewer -> Human Gate -> Merge & Deploy -> Prod Verify & Cleanup -->
+  <g transform="translate(40, 276)">
+    <!-- Box 5: tp check -->
+    <rect x="0" y="0" width="212" height="128" rx="14" fill="#162036" stroke="#58b87e" stroke-width="1.6" />
+    <rect x="14" y="12" width="110" height="20" rx="6" fill="#064e3b" />
+    <text x="69" y="25.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#6ee7b7">HOST VERIFIER</text>
+    <text x="14" y="54" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#f8fafc">tp check</text>
+    <text x="14" y="76" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#cbd5e1">Clean git archive &lt;head&gt;</text>
+    <text x="14" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Fail → rework brief + logs</text>
+    <text x="14" y="114" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Flaky auto-rerun once</text>
+
+    <line x1="218" y1="64" x2="242" y2="64" stroke="#4aade1" stroke-width="2.2" marker-end="url(#arr-cyan)" />
+
+    <!-- Box 6: AI Reviewer -->
+    <rect x="248" y="0" width="212" height="128" rx="14" fill="#18223d" stroke="#6076de" stroke-width="1.8" />
+    <rect x="262" y="12" width="98" height="20" rx="6" fill="#312e81" />
+    <text x="311" y="25.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#c7d2fe">AI REVIEWER</text>
+    <text x="262" y="54" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#f8fafc">AI Code Review</text>
+    <text x="262" y="76" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#cbd5e1">Read-only PR + UI shots</text>
+    <text x="262" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Verdict + structured findings</text>
+    <text x="262" y="114" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Never approves on GitHub</text>
+
+    <line x1="466" y1="64" x2="490" y2="64" stroke="#58b87e" stroke-width="2.2" marker-end="url(#arr-mint)" />
+
+    <!-- Box 7: Human Approval Gate -->
+    <rect x="496" y="0" width="196" height="128" rx="14" fill="#1c2438" stroke="#d69135" stroke-width="1.8" />
+    <rect x="510" y="12" width="98" height="20" rx="6" fill="#451a03" />
+    <text x="559" y="25.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#fcd34d">HUMAN GATE</text>
+    <text x="510" y="54" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#f8fafc">Owner Approval</text>
+    <text x="510" y="76" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#cbd5e1">Dashboard / tp approve</text>
+    <text x="510" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Check-gated per head SHA</text>
+    <text x="510" y="114" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Written override if needed</text>
+
+    <line x1="698" y1="64" x2="722" y2="64" stroke="#58b87e" stroke-width="2.2" marker-end="url(#arr-mint)" />
+
+    <!-- Box 8: Merge & Deploy -->
+    <rect x="728" y="0" width="192" height="128" rx="14" fill="#162036" stroke="#58b87e" stroke-width="1.6" />
+    <rect x="742" y="12" width="106" height="20" rx="6" fill="#064e3b" />
+    <text x="795" y="25.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#6ee7b7">HOST DEPLOYER</text>
+    <text x="742" y="54" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#f8fafc">Merge &amp; Deploy</text>
+    <text x="742" y="76" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#cbd5e1">Staging · direct · train</text>
+    <text x="742" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Deterministic GitHub merge</text>
+    <text x="742" y="114" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Milestones &amp; CI/smoke wait</text>
+
+    <line x1="926" y1="64" x2="950" y2="64" stroke="#58b87e" stroke-width="2.2" marker-end="url(#arr-mint)" />
+
+    <!-- Box 9: Prod Verify & Cleanup -->
+    <rect x="956" y="0" width="164" height="128" rx="14" fill="#162036" stroke="#58b87e" stroke-width="1.6" />
+    <rect x="970" y="12" width="98" height="20" rx="6" fill="#064e3b" />
+    <text x="1019" y="25.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="700" fill="#6ee7b7">PROD CLEANUP</text>
+    <text x="970" y="54" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15.5" font-weight="700" fill="#f8fafc">Verify &amp; Clean</text>
+    <text x="970" y="76" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#cbd5e1">merge · cherry · patch</text>
+    <text x="970" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Complete source ticket</text>
+    <text x="970" y="114" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Safe worktree remove</text>
+  </g>
+</svg>

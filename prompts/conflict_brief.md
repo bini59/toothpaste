@@ -3,6 +3,9 @@
 Your PR {{PR_URL}} (#{{PR_NUMBER}}, head `{{HEAD_SHA}}`) can no longer be merged: GitHub reports a conflict with its
 base branch `{{BASE}}` (other PRs were merged into `{{BASE}}` after you branched).
 You are back in the same git worktree, on the same branch (`{{BRANCH}}`). The source ticket is {{URL}}.
+Original ticket brief: {{BRIEF_FILE}}
+
+{{HANDOFF}}
 
 ## How to work
 1. Read the repo's AGENTS.md / CLAUDE.md again.

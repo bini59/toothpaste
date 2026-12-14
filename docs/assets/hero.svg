@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" width="1200" height="400" role="img" aria-labelledby="hero-title hero-desc">
+  <title id="hero-title">toothpaste — Autonomous Multi-Agent Ticket-to-Prod Pipeline</title>
+  <desc id="hero-desc">Hero illustration showing a toothpaste tube squeezing a ticket into an isolated git worktree, host checks, AI review, and human-gated production deploy.</desc>
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1222" />
+      <stop offset="55%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#131c36" />
+    </linearGradient>
+    <linearGradient id="paste-ribbon" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#58b87e" />
+      <stop offset="48%" stop-color="#4aade1" />
+      <stop offset="100%" stop-color="#6076de" />
+    </linearGradient>
+    <linearGradient id="tube-body" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6076de" />
+      <stop offset="100%" stop-color="#3f4e9e" />
+    </linearGradient>
+    <pattern id="dot-grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" opacity="0.45" />
+    </pattern>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4aade1" />
+    </marker>
+    <marker id="arrow-mint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58b87e" />
+    </marker>
+    <clipPath id="hero-card-clip">
+      <rect x="8" y="8" width="1184" height="384" rx="22" />
+    </clipPath>
+  </defs>
+
+  <!-- Outer card container for GitHub Light & Dark compatibility -->
+  <rect x="8" y="8" width="1184" height="384" rx="22" fill="url(#bg-grad)" />
+
+  <!-- Clipped background grid and subtle radial highlights -->
+  <g clip-path="url(#hero-card-clip)">
+    <rect x="8" y="8" width="1184" height="384" rx="22" fill="url(#dot-grid)" />
+    <circle cx="210" cy="200" r="150" fill="#4e60c0" opacity="0.12" />
+    <circle cx="960" cy="140" r="170" fill="#58b87e" opacity="0.08" />
+  </g>
+  <rect x="8" y="8" width="1184" height="384" rx="22" fill="none" stroke="#334155" stroke-width="1.5" />
+
+  <!-- Left Brand Emblem: Tilted Toothpaste Tube + Mint/Cyan Ribbon -->
+  <g transform="translate(88, 72)">
+    <!-- Ribbon flowing out of nozzle toward pipeline -->
+    <path d="M 188 184 C 232 184, 240 222, 286 222 L 320 222" fill="none" stroke="url(#paste-ribbon)" stroke-width="14" stroke-linecap="round" opacity="0.95" />
+    <path d="M 188 184 C 232 184, 240 222, 286 222 L 320 222" fill="none" stroke="#f8fafc" stroke-width="3" stroke-linecap="round" opacity="0.45" />
+
+    <!-- Tilted Tube -->
+    <g transform="translate(108, 128) rotate(-32)">
+      <!-- Crimp tail -->
+      <rect x="-82" y="-36" width="18" height="72" rx="4" fill="#313d7b" stroke="#839af8" stroke-width="1.2" />
+      <line x1="-76" y1="-28" x2="-76" y2="28" stroke="#aabdff" stroke-width="1.2" opacity="0.55" />
+      <line x1="-70" y1="-28" x2="-70" y2="28" stroke="#aabdff" stroke-width="1.2" opacity="0.55" />
+      <!-- Tube Body -->
+      <path d="M -64 -34 L 22 -24 Q 44 -20 48 -11 L 48 11 Q 44 20 22 24 L -64 34 Z" fill="url(#tube-body)" stroke="#839af8" stroke-width="1.5" />
+      <!-- Label Stripe -->
+      <rect x="-46" y="-17" width="60" height="34" rx="6" fill="#f8fafe" />
+      <text x="-16" y="5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#313d7b">tp</text>
+      <!-- Neck -->
+      <rect x="48" y="-13" width="14" height="26" rx="3" fill="#3f4e9e" stroke="#839af8" stroke-width="1.2" />
+      <!-- Mint Swirl Cap/Paste Tip -->
+      <path d="M 62 -10 Q 86 -12 88 0 Q 86 12 62 10 Z" fill="#58b87e" />
+    </g>
+
+    <!-- Floating Sparkles -->
+    <circle cx="242" cy="148" r="3.5" fill="#58b87e" opacity="0.9" />
+    <circle cx="268" cy="176" r="2.5" fill="#4aade1" opacity="0.85" />
+    <circle cx="214" cy="242" r="3" fill="#839af8" opacity="0.8" />
+  </g>
+
+  <!-- Main Heading & Tagline -->
+  <g transform="translate(405, 70)">
+    <rect x="0" y="0" width="292" height="28" rx="14" fill="#1e293b" stroke="#4e60c0" stroke-width="1" />
+    <circle cx="16" cy="14" r="4.5" fill="#58b87e" />
+    <text x="30" y="18.5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#cbd5e1">LOCAL-FIRST AGENT ORCHESTRATOR</text>
+
+    <text x="0" y="78" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="54" font-weight="800" letter-spacing="-1" fill="#f8fafc">toothpaste</text>
+    <text x="292" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="22" font-weight="700" fill="#839af8">bin/tp</text>
+
+    <text x="0" y="114" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" font-weight="500" fill="#cbd5e1">Squeeze a ticket, get a verified PR — autonomously.</text>
+
+    <!-- Capability Pills -->
+    <g transform="translate(0, 138)">
+      <rect x="0" y="0" width="218" height="30" rx="8" fill="#172033" stroke="#334155" stroke-width="1" />
+      <text x="109" y="19.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#93c5fd">Asana · GitHub Issues · Notion</text>
+
+      <rect x="230" y="0" width="242" height="30" rx="8" fill="#172033" stroke="#334155" stroke-width="1" />
+      <text x="351" y="19.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#86efac">Claude Code · Codex · Antigravity</text>
+
+      <rect x="484" y="0" width="224" height="30" rx="8" fill="#172033" stroke="#334155" stroke-width="1" />
+      <text x="596" y="19.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#f9a8d4">Deterministic Host Safety</text>
+    </g>
+  </g>
+
+  <!-- Bottom 4-Stage Mini Pipeline Strip -->
+  <g transform="translate(405, 276)">
+    <!-- Node 1 -->
+    <rect x="0" y="0" width="164" height="72" rx="12" fill="#162036" stroke="#4e60c0" stroke-width="1.4" />
+    <text x="14" y="26" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc">1. Ticket Sync</text>
+    <text x="14" y="47" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Asana / GitHub / Notion</text>
+
+    <line x1="168" y1="36" x2="186" y2="36" stroke="#4aade1" stroke-width="2" marker-end="url(#arrow-cyan)" />
+
+    <!-- Node 2 -->
+    <rect x="190" y="0" width="174" height="72" rx="12" fill="#162036" stroke="#6076de" stroke-width="1.4" />
+    <text x="204" y="26" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc">2. Worktree Agent</text>
+    <text x="204" y="47" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Isolated branch + draft PR</text>
+
+    <line x1="368" y1="36" x2="386" y2="36" stroke="#4aade1" stroke-width="2" marker-end="url(#arrow-cyan)" />
+
+    <!-- Node 3 -->
+    <rect x="390" y="0" width="166" height="72" rx="12" fill="#162036" stroke="#58b87e" stroke-width="1.4" />
+    <text x="404" y="26" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc">3. Check &amp; Review</text>
+    <text x="404" y="47" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">tp check + AI findings</text>
+
+    <line x1="560" y1="36" x2="578" y2="36" stroke="#58b87e" stroke-width="2" marker-end="url(#arrow-mint)" />
+
+    <!-- Node 4 -->
+    <rect x="582" y="0" width="170" height="72" rx="12" fill="#162036" stroke="#58b87e" stroke-width="1.4" />
+    <text x="596" y="26" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc">4. Gate → Prod</text>
+    <text x="596" y="47" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Approve · ship · cleanup</text>
+  </g>
+</svg>
