@@ -7,9 +7,10 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import asana_write, cli, cli_pipeline, deploy, pr_tracking, review
+from ticket_pilot import asana_write, cli, cli_pipeline, deploy, notion_stages, pr_tracking, review
 from ticket_pilot import config_runtime
 from ticket_pilot.storage import config_io
 from ticket_pilot.storage import db as storage_db
@@ -721,6 +722,83 @@ class MilestoneTest(unittest.TestCase):
         self.assertEqual(shown["milestone"]["branch"], M.branch(gh_parent))
         self.assertEqual({s["gid"] for s in shown["subtasks"]}, {"gh:o/shop#1", "gh:o/api#2"})
         self.assertEqual([r["repo"] for r in shown["repos"]], ["14_Shop", API])
+
+    def test_second_round_open_pr_stays_active_with_previous_merged_pr(self):
+        self.ticket("A")
+        self.pr("A", "MERGED", "milestone/P1", merged_at="2026-10-30T01")
+        self.ticket(MS, in_ms=0)
+        r1_url = self.pr(MS, "MERGED", "staging", merged_at="2026-10-30T02", prod_at="2026-10-30T03")
+        self.con.execute("UPDATE runs SET state='finished' WHERE ticket_gid=?", (MS,))
+        self.ticket("B")
+        self.pr("B", "MERGED", "milestone/P1", merged_at="2026-10-30T04")
+        self.con.execute("UPDATE tickets SET ms_done_at='2026-10-30T04:30' WHERE gid=?", (MS,))
+        self.con.commit()
+
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        wt_path = tmp / API / P.slug(MS)
+        wt_path.mkdir(parents=True)
+        pr_old = {"number": 100, "url": r1_url, "state": "MERGED", "isDraft": False, "headRefOid": "1" * 40,
+                  "title": "round 1", "createdAt": "2026-10-30T01", "updatedAt": "2026-10-30T02",
+                  "baseRefName": "staging", "mergedAt": "2026-10-30T02", "mergeCommit": {"oid": "2" * 40},
+                  "mergeable": None}
+        pr_new = {"number": 352, "url": "https://github.com/o/api/pull/352", "state": "OPEN", "isDraft": False,
+                  "headRefOid": "3" * 40, "title": "round 2", "createdAt": "2026-10-30T05",
+                  "updatedAt": "2026-10-30T05", "baseRefName": "staging", "mergedAt": None,
+                  "mergeCommit": None, "mergeable": "MERGEABLE"}
+        self.con.execute("UPDATE repos SET path=? WHERE name=?", (str(tmp), API))
+        self.con.commit()
+
+        with mock.patch.object(M, "_ahead", return_value=1), \
+                mock.patch.object(M.R, "root", return_value=tmp), \
+                mock.patch.object(M, "run", return_value=mock.Mock(returncode=0, stdout="")), \
+                mock.patch.object(M, "_gh", side_effect=[mock.Mock(stdout="[]"), mock.Mock(stdout="")]), \
+                mock.patch.object(pr_tracking, "gh_json", return_value=[pr_new, pr_old]):
+            self.assertEqual(M.open_pr(self.con, self.row(MS), log=lambda *_: None), 1)
+
+        latest = M.latest_run(self.con, MS)
+        self.assertEqual(latest["state"], "active")
+        self.assertEqual(M.run_pr(self.con, latest["id"])["state"], "OPEN")
+
+    def test_reparented_subtasks_complete_with_merged_milestone_across_sources(self):
+        cases = [
+            ("P1", "P2", "A1", "staging", "staged"),
+            ("gh:o/api#10", "gh:o/api#20", "gh:o/api#101", "staging", "staged"),
+            ("notion:aaaa0000-0000-0000-0000-000000000001", "notion:bbbb0000-0000-0000-0000-000000000002",
+             "notion:cccc0000-0000-0000-0000-000000000003", "staging", "staged"),
+        ]
+        for p1, p2, child, base_target, expected_staged in cases:
+            with self.subTest(child=child):
+                self.ticket(p1, parent=None, in_ms=0, tags=("tp-milestone",))
+                self.ticket(p2, parent=None, in_ms=0, tags=("tp-milestone",))
+                self.ticket(child, parent=p1)
+                if child.startswith("notion:"):
+                    self.con.execute("UPDATE tickets SET project_gid='notion:p1' WHERE gid IN (?, ?, ?)", (p1, p2, child))
+                with mock.patch.object(milestone_state, "_gh"):
+                    ms_branch = M.ensure(self.con, self.row(child), API)
+                ms1 = M.ms_gid(p1, API)
+                if child.startswith("notion:"):
+                    self.con.execute("UPDATE tickets SET project_gid='notion:p1' WHERE gid=?", (ms1,))
+                self.pr(child, "MERGED", ms_branch, merged_at="2026-11-01T01")
+                # Subtask moves to a different milestone after its PR already merged into p1's branch.
+                self.con.execute("UPDATE tickets SET parent_gid=?, parent_name='Other' WHERE gid=?", (p2, child))
+                ms_pr_url = self.pr(ms1, "MERGED", base_target, merged_at="2026-11-01T02")
+                sub_pr = M.run_pr(self.con, M.latest_run(self.con, child)["id"])
+                carrying = M.carrying_pr(self.con, self.row(child), sub_pr)
+                self.assertIsNotNone(carrying)
+                self.assertEqual(carrying["url"], ms_pr_url)
+                self.assertEqual(self.stage(child), expected_staged)
+
+                with mock.patch.object(asana_write, "asana"), \
+                        mock.patch.object(asana_write, "_gh"), \
+                        mock.patch.object(notion_stages, "enqueue"):
+                    self.assertIsNone(M.complete(self.con, ms1, pr_url=ms_pr_url))
+                self.con.execute("UPDATE prs SET prod_at='2026-11-01T03' WHERE url=?", (ms_pr_url,))
+                self.restage()
+                self.assertEqual(self.row(child)["completed"], 1)
+                self.assertEqual(self.row(child)["stage"], "done")
+                self.assertIsNotNone(
+                    self.con.execute("SELECT prod_at FROM prs WHERE ticket_gid=?", (child,)).fetchone()["prod_at"]
+                )
 
 if __name__ == "__main__":
     unittest.main()

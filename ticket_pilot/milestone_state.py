@@ -28,7 +28,9 @@ FINISHED = {"milestone", "done", "closed", "skipped", "staged", "merged", "deplo
 _MERGED_SUBTASKS = """ FROM prs p JOIN tickets s ON s.gid=p.ticket_gid
     WHERE p.repo=:repo AND p.base=:base AND p.state='MERGED'
       AND (s.parent_gid=:parent OR (:parent LIKE 'notion:%' AND s.gid LIKE 'notion:%')
-                               OR (:parent LIKE 'gh:%' AND s.gid LIKE 'gh:%')) """
+                               OR (:parent LIKE 'gh:%' AND s.gid LIKE 'gh:%')
+                               OR (:parent NOT LIKE 'notion:%' AND :parent NOT LIKE 'gh:%'
+                                   AND s.gid NOT LIKE 'ms:%' AND s.gid NOT LIKE 'notion:%' AND s.gid NOT LIKE 'gh:%')) """
 # The current run's landed PR fixes its release destination even if the editable relation moves.
 LANDED_PRS = """SELECT p.ticket_gid, p.repo, p.base FROM prs p
     JOIN runs r ON r.id=p.run_id
@@ -475,8 +477,7 @@ def carrying_pr(
             None,
         )
     else:
-        parent = t["parent_gid"]
-        ms = ms_gid(str(parent), str(repo)) if parent and branch(str(parent)) == base else None
+        ms = ms_gid(str(base).removeprefix(PREFIX), str(repo))
     if not ms:
         return None
     # Match complete()'s cutoff: a subtask merged at or before a milestone PR's merged_at rides with that round.
