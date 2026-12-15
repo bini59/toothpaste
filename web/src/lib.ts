@@ -105,7 +105,7 @@ export function ago(v?: string | number | null): string {
   return `${Math.round(m / 1440)}일 전`;
 }
 
-export const byDue = (a: Ticket, b: Ticket) => ((a.due_on || "9999") > (b.due_on || "9999") ? 1 : -1);
+export const byDue = (a: { due_on: string | null }, b: { due_on: string | null }) => ((a.due_on || "9999") > (b.due_on || "9999") ? 1 : -1);
 export const openTickets = (s: State) => s.tickets.filter((t) => !t.completed && t.assigned);
 export const reposFor = (s: State, projectGid: string | null) =>
   // Asana and Notion have project keys. A null key must never match an unrelated project's null key.
@@ -156,6 +156,91 @@ export const MILESTONE_COLS: { title: string; stages: readonly Stage[] }[] = [
 /** milestone tickets (milestone.py): gid ms:<parent gid>:<repo>, one per repo */
 export const isMs = (gid: string) => gid.startsWith("ms:");
 export const milestoneRepo = (gid: string) => gid.slice(gid.lastIndexOf(":") + 1);
+export interface BoardMilestoneGroup {
+  parentGid: string;
+  stage: "collecting" | "ms_hold";
+  title: string;
+  key: string;
+  url: string | null;
+  dueOn: string | null;
+  projectName: string | null;
+  repos: string[];
+  tickets: Ticket[];
+}
+export type BoardItem =
+  | { kind: "ticket"; key: string; stage: Stage; due_on: string | null; project_name: string | null; ticket: Ticket }
+  | { kind: "milestone"; key: string; stage: "collecting" | "ms_hold"; due_on: string | null; project_name: string | null; group: BoardMilestoneGroup };
+
+const shortRepo = (repo: string) => repo.split("_").at(-1) || repo;
+
+export function formatRepoBadges(repos: string[]): { repo: string; label: string }[] {
+  const counts = new Map<string, number>();
+  for (const r of repos) {
+    const label = shortRepo(r);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return repos.map((repo) => {
+    const label = shortRepo(repo);
+    return { repo, label: (counts.get(label) ?? 0) > 1 ? repo : label };
+  });
+}
+
+export function groupBoardTickets(s: State, rows: Ticket[]): BoardItem[] {
+  const entries: ({ kind: "ticket"; ticket: Ticket } | { kind: "group"; parentGid: string; stage: "collecting" | "ms_hold"; tickets: Ticket[] })[] = [];
+  const groups = new Map<string, { kind: "group"; parentGid: string; stage: "collecting" | "ms_hold"; tickets: Ticket[] }>();
+
+  for (const t of rows) {
+    if (isMs(t.gid) && t.parent_gid && (t.stage === "collecting" || t.stage === "ms_hold")) {
+      const gk = `${t.parent_gid}\0${t.stage}`;
+      let g = groups.get(gk);
+      if (!g) {
+        g = { kind: "group", parentGid: t.parent_gid, stage: t.stage, tickets: [] };
+        groups.set(gk, g);
+        entries.push(g);
+      }
+      g.tickets.push(t);
+    } else {
+      entries.push({ kind: "ticket", ticket: t });
+    }
+  }
+
+  return entries.map((entry) => {
+    if (entry.kind === "ticket") {
+      const t = entry.ticket;
+      return { kind: "ticket", key: t.gid, stage: t.stage, due_on: t.due_on, project_name: t.project_name, ticket: t };
+    }
+    const { parentGid, stage } = entry;
+    const groupTickets = [...entry.tickets].sort((a, b) => a.gid.localeCompare(b.gid));
+    const repos = [...new Set(groupTickets.map((mt) => mt.repo_override || milestoneRepo(mt.gid)).filter(Boolean))].sort((a, b) =>
+      a.localeCompare(b),
+    );
+    const parent = s.tickets.find((x) => x.gid === parentGid);
+    const title =
+      parent?.name ??
+      groupTickets.find((x) => x.parent_name)?.parent_name ??
+      s.tickets.find((x) => x.parent_gid === parentGid && x.parent_name)?.parent_name ??
+      groupTickets[0]?.name ??
+      parentGid;
+    const url =
+      parent?.url ??
+      groupTickets.find((x) => x.parent_url)?.parent_url ??
+      s.tickets.find((x) => x.parent_gid === parentGid && x.parent_url)?.parent_url ??
+      groupTickets.find((x) => x.url)?.url ??
+      null;
+    const key = parent?.key ?? "마일스톤";
+    const dueCandidates = [parent?.due_on, ...groupTickets.map((x) => x.due_on)].filter((d): d is string => !!d).sort();
+    const dueOn = dueCandidates[0] ?? null;
+    const projectName = groupTickets.find((x) => x.project_name)?.project_name ?? parent?.project_name ?? null;
+    return {
+      kind: "milestone",
+      key: `ms-group:${parentGid}:${stage}`,
+      stage,
+      due_on: dueOn,
+      project_name: projectName,
+      group: { parentGid, stage, title, key, url, dueOn, projectName, repos, tickets: groupTickets },
+    };
+  });
+}
 /** subtask stages that no longer hold a milestone back (milestone.FINISHED) */
 const MS_FINISHED: readonly Stage[] = ["milestone", "done", "closed", "skipped", "staged", "merged", "deploying"];
 /** tagged subtasks still in progress (milestone.unfinished): 마일스톤 작업 완료 waits for them */
