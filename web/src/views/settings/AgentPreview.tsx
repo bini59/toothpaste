@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { apiFetch } from "../../api";
 import type { AgentConf, GlobalConf } from "../../types";
 import { Block, Section } from "./Form";
 
@@ -31,7 +32,7 @@ export function AgentPreview({ draft }: { draft: Draft }) {
     const controller = new AbortController();
     async function load() {
       try {
-        const res = await fetch("/api/config/agent-preview", {
+        const res = await apiFetch("/api/config/agent-preview", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: payload,

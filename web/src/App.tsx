@@ -1,18 +1,29 @@
 import { forwardRef, lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { FolderGit2, type LucideIcon, type LucideProps, LayoutGrid, RefreshCw, Search, Star } from "lucide-react";
+import { FolderGit2, type LucideIcon, type LucideProps, LayoutGrid, RefreshCw, Search, Star, X } from "lucide-react";
 import { Button, Header, Sidebar, cn, type BreadcrumbItem, type SidebarEntry, type SidebarItem } from "./ui";
 import { fetchGardenerOverview, fetchRoutines } from "./api";
+import { evaluateServerCapabilities } from "./app/capabilities";
 import {
   MONITORING, MONITORING_TABS, PALETTE_TABS, SECTIONS, TABS, parseAutomationSub, parseProjectSub,
   projectHref, projectOfRepo, routineHref, type Tab,
 } from "./app/navigation";
+import {
+  profileScopeKey,
+  setActiveProfile,
+  useActiveProfile,
+  useProfiles,
+  type ServerMeta,
+  type ServerProfile,
+} from "./app/profiles";
 import { queryKeys, withTimeout } from "./app/query";
+import { clearRemoteObjectUrls } from "./app/remoteFiles";
 import { summarizeInboxBadge } from "./app/notifications";
 import { useAgentUsage, useDashboardProjects, useDashboardState } from "./app/useDashboardData";
 import { streamPollingInterval, useDashboardStream, useStreamConnected } from "./app/stream";
 import { useCommandPalette, useHashNavigation } from "./app/useNavigation";
 import { CommandPalette } from "./components/CommandPalette";
+import { ProfileSwitcher } from "./components/ProfileSwitcher";
 import { UsageCard } from "./components/UsageCard";
 import { ago, deployable, indexState, milestones } from "./lib";
 import type { DeployRequest, LanMe } from "./types";
@@ -41,8 +52,12 @@ const Metrics = lazy(() => import("./views/Metrics").then(
   () => ({ default: MetricsLoadError }),
 ));
 
-const saveStars = (next: string[]) => {
-  localStorage.setItem("tp.projects.starred", JSON.stringify(next));
+const saveStars = (key: string, next: string[]) => {
+  try {
+    localStorage.setItem(key, JSON.stringify(next));
+  } catch {
+    // Ignore read-only localStorage shims
+  }
   return next;
 };
 
@@ -67,12 +82,48 @@ function Logo() {
   return <img src="/icon.svg" alt="toothpaste (치약)" title="toothpaste (치약)" className="h-8 w-8 shrink-0" />;
 }
 
-export default function App({ me }: { me: LanMe }) {
-  useDashboardStream();
+export default function App({
+  me,
+  serverMeta,
+  metaLegacy = false,
+  onOpenProfileModal,
+  onSelectProfile,
+  onAuthLost,
+}: {
+  me: LanMe;
+  serverMeta?: ServerMeta | null;
+  metaLegacy?: boolean;
+  onOpenProfileModal?: (editing?: ServerProfile | null) => void;
+  onSelectProfile?: (id: string) => void;
+  onAuthLost?: () => void;
+}) {
+  const activeProfile = useActiveProfile();
+  const profiles = useProfiles();
+  const capabilities = evaluateServerCapabilities(serverMeta ?? activeProfile.meta, {
+    isRemote: Boolean(activeProfile.url),
+    metaLegacy,
+  });
+  const [dismissedBannerKey, setDismissedBannerKey] = useState<string | null>(null);
+  const bannerKey = capabilities.warningBanner ? `${activeProfile.id}:${capabilities.warningBanner}` : null;
+  const bannerDismissed = bannerKey !== null && dismissedBannerKey === bannerKey;
+
+  useDashboardStream(capabilities.supportsFetchSse);
   const streamConnected = useStreamConnected();
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("tp.collapsed") === "1");
   const [mobileOpen, setMobileOpen] = useState(false);
   const closeMobile = useCallback(() => setMobileOpen(false), []);
+  const handleSelectProfile = useCallback(
+    (id: string) => {
+      closeMobile();
+      if (onSelectProfile) {
+        onSelectProfile(id);
+      } else {
+        clearRemoteObjectUrls();
+        setActiveProfile(id);
+      }
+    },
+    [closeMobile, onSelectProfile],
+  );
   const { projects, projectsError, nAlerts, notificationSummary, loadProjects } = useDashboardProjects();
   const { tab, sub } = useHashNavigation(projects, closeMobile);
   const proj = parseProjectSub(sub);
@@ -91,19 +142,23 @@ export default function App({ me }: { me: LanMe }) {
     refetchInterval: streamPollingInterval(streamConnected, 30_000),
   });
   const { open: palette, setOpen: setPalette, isMac } = useCommandPalette();
+  const starredKey = profileScopeKey(activeProfile.id, "tp.projects.starred");
   const [starred, setStarred] = useState<string[]>(() => {
-    try { return JSON.parse(localStorage.getItem("tp.projects.starred") || "[]"); } catch { return []; }
+    try { return JSON.parse(localStorage.getItem(starredKey) || "[]"); } catch { return []; }
   });
+  useEffect(() => {
+    try { setStarred(JSON.parse(localStorage.getItem(starredKey) || "[]")); } catch { setStarred([]); }
+  }, [starredKey]);
   useEffect(() => localStorage.setItem("tp.collapsed", collapsed ? "1" : ""), [collapsed]);
-  const onStar = (id: string) => setStarred((cur) => saveStars(cur.includes(id) ? cur.filter((n) => n !== id) : [...cur, id]));
+  const onStar = (id: string) => setStarred((cur) => saveStars(starredKey, cur.includes(id) ? cur.filter((n) => n !== id) : [...cur, id]));
   useEffect(() => {
     // stars held repo names before TP-91: each becomes the project with that repo
     if (!projects) return;
     setStarred((cur) => {
       const next = [...new Set(cur.map((n) => (projects.some((p) => p.id === n) ? n : projectOfRepo(projects, n)?.id ?? n)))];
-      return next.join() === cur.join() ? cur : saveStars(next);
+      return next.join() === cur.join() ? cur : saveStars(starredKey, next);
     });
-  }, [projects]);
+  }, [projects, starredKey]);
 
   const onAssign = (gid: string, repo: string) => act("/api/assign", { ticket: gid, repo });
   const onSkip = (gid: string, skip: boolean) => act("/api/skip", { ticket: gid, skip });
@@ -219,6 +274,16 @@ export default function App({ me }: { me: LanMe }) {
         serviceName="toothpaste"
         version={(s?.meta.version.current ?? "").replace(/^v/, "")}
         logo={<Logo />}
+        topSlot={
+          <ProfileSwitcher
+            profiles={profiles}
+            activeProfile={activeProfile}
+            collapsed={collapsed}
+            onSelect={handleSelectProfile}
+            onAdd={() => onOpenProfileModal?.(null)}
+            onEdit={(p) => onOpenProfileModal?.(p)}
+          />
+        }
         items={items}
         pinnedItems={pinnedItems}
         collapsed={collapsed}
@@ -248,8 +313,8 @@ export default function App({ me }: { me: LanMe }) {
               </button>
               {me.login && (
                 <>
-                  <span className="whitespace-nowrap font-mono text-xs font-semibold text-text-main" title="GitHub 로그인 (로컬망 공유)">{me.login}</span>
-                  <Button size="sm" variant="secondary" onClick={logout}>로그아웃</Button>
+                  <span className="whitespace-nowrap font-mono text-xs font-semibold text-text-main" title="GitHub 로그인">{me.login}</span>
+                  <Button size="sm" variant="secondary" onClick={() => void logout(activeProfile, onAuthLost)}>로그아웃</Button>
                 </>
               )}
               <Button size="sm" variant="secondary" onClick={refresh} disabled={!s} loading={syncing}>
@@ -261,6 +326,25 @@ export default function App({ me }: { me: LanMe }) {
         />
         <main className={cn("min-w-0 flex-1", chatFull ? "flex min-h-0 flex-col" : "p-4 sm:p-6", tab === "office" && "flex min-h-0 flex-col overflow-y-auto",
           tab === "metrics" && "flex min-h-0 flex-col")}>
+          {capabilities.warningBanner && !bannerDismissed && (
+            <div
+              role="status"
+              className={cn(
+                "flex items-start justify-between gap-3 rounded-lg border border-warning-200 bg-warning-50 px-3.5 py-2.5 text-xs text-warning-800",
+                chatFull ? "mx-4 mt-3" : "mb-4",
+              )}
+            >
+              <span>{capabilities.warningBanner}</span>
+              <button
+                type="button"
+                aria-label="안내 배너 닫기"
+                onClick={() => setDismissedBannerKey(bannerKey)}
+                className="shrink-0 cursor-pointer rounded p-0.5 text-warning-700 hover:bg-warning-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
           {tab === "monitoring" ? (
             <Monitoring title={MONITORING} items={MONITORING_TABS} />
           ) : tab === "automations" ? (

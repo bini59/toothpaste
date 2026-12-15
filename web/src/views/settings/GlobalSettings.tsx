@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Bell, Download, Plus, RefreshCw, Trash2, Upload } from "lucide-react";
 import { Button, Input, cn } from "../../ui";
-import { ConfigError, postConfig } from "../../api";
+import { ConfigError, downloadApiFile, postConfig } from "../../api";
 import { NOTIFICATION_PRIORITIES, normalizeNotificationPriority, PRIORITY_META } from "../../app/notifications";
 import { invalidateConfigQueries, queryKeys } from "../../app/query";
 import { Select } from "../../components/Select";
@@ -368,7 +368,7 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
               ))}
               <Row group label="내보내기 · 가져오기" desc={<>설정 전체를 JSON으로 받거나 올려요. 저장할 때마다 자동 백업도 남아요: {c.backups.count}개 · {c.backups.dir}</>}>
                 <div className="flex flex-wrap gap-2">
-                  <Button size="sm" variant="secondary" onClick={() => (location.href = "/api/config/export")}>
+                  <Button size="sm" variant="secondary" onClick={() => void downloadApiFile("/api/config/export", "toothpaste-settings.json").catch((e) => alert((e as Error).message))}>
                     <Download className="h-4 w-4" /> 내보내기 (JSON)
                   </Button>
                   <Button size="sm" variant="secondary" onClick={() => fileRef.current?.click()}>

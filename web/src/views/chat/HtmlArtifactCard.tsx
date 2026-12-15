@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { ChevronDown, ChevronUp, Download, FileCode2, Loader2, Maximize2, RefreshCw } from "lucide-react";
+import { useActiveProfile } from "../../app/profiles";
+import { downloadRemoteFile } from "../../app/remoteFiles";
 import { Badge, Button, cn, SegmentedControl } from "../../ui";
 import {
   ArtifactTooLargeError,
@@ -23,6 +25,13 @@ export interface HtmlArtifactCardProps {
 type LoadStatus = "idle" | "loading" | "ready" | "error" | "oversized";
 
 export function HtmlArtifactCard({ attachment, onExpand }: HtmlArtifactCardProps) {
+  const profile = useActiveProfile();
+  const isRemote = Boolean(profile.url);
+  const handleDownloadClick = (e: ReactMouseEvent<HTMLAnchorElement>) => {
+    if (!isRemote) return;
+    e.preventDefault();
+    void downloadRemoteFile(attachment.url, attachment.name).catch((err) => alert((err as Error).message));
+  };
   const kind = getHtmlArtifactKind(attachment) ?? "html";
   const oversized = isArtifactTooLarge(attachment.size);
 
@@ -72,7 +81,10 @@ export function HtmlArtifactCard({ attachment, onExpand }: HtmlArtifactCardProps
     const controller = new AbortController();
     setStatus("loading");
     setError("");
-    fetchArtifactSource(attachment.url, { signal: controller.signal })
+    fetchArtifactSource(attachment.url, {
+      signal: controller.signal,
+      client: { baseUrl: profile.url, token: profile.token },
+    })
       .then((text) => {
         if (controller.signal.aborted) return;
         setSource(text);
@@ -88,7 +100,7 @@ export function HtmlArtifactCard({ attachment, onExpand }: HtmlArtifactCardProps
         setStatus("error");
       });
     return () => controller.abort();
-  }, [attachment.url, inView, oversized, reloadKey]);
+  }, [attachment.url, inView, oversized, profile.token, profile.url, reloadKey]);
 
   const handleRefresh = () => {
     if (oversized) return;
@@ -172,6 +184,7 @@ export function HtmlArtifactCard({ attachment, onExpand }: HtmlArtifactCardProps
             download={attachment.name}
             aria-label="다운로드"
             title="다운로드"
+            onClick={handleDownloadClick}
             className="ui-button ui-button-sm ui-button-secondary h-7 px-2"
           >
             <Download className="h-3.5 w-3.5" />
@@ -213,6 +226,7 @@ export function HtmlArtifactCard({ attachment, onExpand }: HtmlArtifactCardProps
               <a
                 href={attachment.url}
                 download={attachment.name}
+                onClick={handleDownloadClick}
                 className="ui-button ui-button-sm ui-button-secondary"
               >
                 <Download className="h-3.5 w-3.5" />
@@ -251,6 +265,7 @@ export function HtmlArtifactCard({ attachment, onExpand }: HtmlArtifactCardProps
                 <a
                   href={attachment.url}
                   download={attachment.name}
+                  onClick={handleDownloadClick}
                   className="ui-button ui-button-sm ui-button-secondary"
                 >
                   다운로드

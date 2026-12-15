@@ -18,6 +18,7 @@ from .config_runtime import settings
 from .runtime import DATA, ROOT, docker
 from .storage.records import set_actor
 from .http_api import Forbidden, routes, stream
+from .http_api.connections import manifest_payload
 from .notion import NotionError
 
 # Existing Python entry points used by the CLI, integrations and tests.
@@ -258,6 +259,8 @@ class H(BaseHTTPRequestHandler):
                 return self._send(503, {"error": MAINTENANCE_ERROR})
         if not self._gate():
             return
+        if self.path.split("?", 1)[0] == "/manifest.webmanifest":
+            return self._send(200, manifest_payload(), "application/manifest+json; charset=utf-8")
         if not self.path.startswith("/api/"):
             return self._static()
         try:
