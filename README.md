@@ -235,7 +235,7 @@ A native Rust + GPUI desktop client (`desktop/`) connects to one or more local o
   - Release binaries are not Authenticode-signed yet. If Windows Defender SmartScreen prompts on first run, click **More info** → **Run anyway**.
   - Profiles are stored in `%APPDATA%\toothpaste\profiles.json` and remote server tokens are stored in Windows Credential Manager.
 - **Local build & packaging**:
-  - macOS requires Rust stable (`rustup`), Xcode Command Line Tools, and `librsvg` (`brew install librsvg` for `.icns` icon generation from `web/public/icon.svg`).
+  - macOS requires Rust stable (`rustup`) and Xcode Command Line Tools (`.icns` icons are generated from `web/public/icon-512.png` using built-in `sips` and `iconutil`).
   - Windows requires Rust stable (`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, and WiX Toolset v3 for `.msi` builds (pass `-SkipMsi` to build portable `.zip` only; `build.rs` embeds the `.ico` icon from `web/public/icon.svg` and executable metadata automatically).
 
 ```bash
