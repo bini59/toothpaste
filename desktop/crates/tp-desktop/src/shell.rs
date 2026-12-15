@@ -622,30 +622,14 @@ impl DesktopShell {
         let Some(modal) = self.modal.as_mut() else {
             return;
         };
-        modal.save_error = None;
-        let raw_url = modal.url.clone();
-        let normalized = match normalize_profile_url(&raw_url) {
-            Ok(u) => u,
-            Err(err) => {
-                modal.probe = ProbeState::Error(err.to_string());
-                if save_after {
-                    modal.saving = false;
-                    modal.save_error = Some(err.to_string());
-                }
-                cx.notify();
-                return;
-            }
-        };
-        modal.url = normalized.clone();
-        modal.probe_seq = modal.probe_seq.wrapping_add(1);
         let modal_id = modal.instance_id;
-        let seq = modal.probe_seq;
-        modal.probe = ProbeState::Checking;
-        if save_after {
-            modal.saving = true;
-        }
-        let existing_token =
-            (!modal.token.is_empty() && modal.token_url == normalized).then(|| modal.token.clone());
+        let Ok(probe_start) = modal.begin_probe(save_after) else {
+            cx.notify();
+            return;
+        };
+        let normalized = probe_start.normalized_url;
+        let seq = probe_start.seq;
+        let existing_token = probe_start.existing_token;
         self.url_input.update(cx, |input, cx| {
             input.set_value(normalized.clone(), window, cx)
         });
@@ -659,8 +643,9 @@ impl DesktopShell {
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(result) = rx.await else {
-                return;
+            let result = match rx.await {
+                Ok(res) => res,
+                Err(_) => Err("서버 확인 작업이 중단됐어요.".to_string()),
             };
             let _ = this.update_in(cx, |shell, window, cx| {
                 let Some(modal) = shell.modal.as_mut() else {

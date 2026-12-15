@@ -53,6 +53,13 @@ pub enum DeviceFlowState {
     Error(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModalProbeStart {
+    pub normalized_url: String,
+    pub seq: u64,
+    pub existing_token: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct ProfileModalState {
     pub instance_id: u64,
@@ -175,6 +182,7 @@ impl ProfileModalState {
         }
         self.url = next_url.to_string();
         self.save_error = None;
+        self.saving = false;
         self.probe = ProbeState::Idle;
         self.probe_seq = self.probe_seq.wrapping_add(1);
         self.device_seq = self.device_seq.wrapping_add(1);
@@ -189,6 +197,34 @@ impl ProfileModalState {
             self.login = None;
             self.token_modified = true;
         }
+    }
+
+    pub fn begin_probe(&mut self, save_after: bool) -> Result<ModalProbeStart, String> {
+        self.save_error = None;
+        let normalized = match normalize_profile_url(&self.url) {
+            Ok(u) => u,
+            Err(err) => {
+                let msg = err.to_string();
+                self.probe = ProbeState::Error(msg.clone());
+                self.saving = false;
+                if save_after {
+                    self.save_error = Some(msg.clone());
+                }
+                return Err(msg);
+            }
+        };
+        self.url = normalized.clone();
+        self.probe_seq = self.probe_seq.wrapping_add(1);
+        let seq = self.probe_seq;
+        self.probe = ProbeState::Checking;
+        self.saving = save_after;
+        let existing_token =
+            (!self.token.is_empty() && self.token_url == normalized).then(|| self.token.clone());
+        Ok(ModalProbeStart {
+            normalized_url: normalized,
+            seq,
+            existing_token,
+        })
     }
 
     pub fn on_name_changed(&mut self, next_name: &str) {
@@ -872,5 +908,39 @@ mod tests {
         state.clear_token();
         assert!(state.token_modified);
         assert!(state.token_load_error.is_none());
+    }
+
+    #[test]
+    fn url_change_and_manual_reprobe_reset_in_flight_saving_state() {
+        let mut state = ProfileModalState::new_add(1);
+        state.url = "https://typo.example.com".to_string();
+
+        // Save-triggered probe enters checking + saving state.
+        let save_probe = state.begin_probe(true).expect("valid url");
+        assert!(state.saving);
+        assert_eq!(state.probe, ProbeState::Checking);
+        assert_eq!(save_probe.seq, 1);
+
+        // Editing URL while save probe is in flight cancels saving and bumps probe_seq.
+        state.on_url_changed("https://fixed.example.com");
+        assert!(!state.saving);
+        assert_eq!(state.probe, ProbeState::Idle);
+        assert!(state.probe_seq > save_probe.seq);
+
+        // Starting a manual probe (save_after = false) while saving is true also clears saving.
+        let save_probe2 = state.begin_probe(true).expect("valid url");
+        assert!(state.saving);
+        let manual_probe = state.begin_probe(false).expect("valid url");
+        assert!(!state.saving);
+        assert_eq!(state.probe, ProbeState::Checking);
+        assert!(manual_probe.seq > save_probe2.seq);
+
+        // Manual probe on an invalid URL while saving is true also clears saving.
+        state.saving = true;
+        state.url = "not a url".to_string();
+        assert!(state.begin_probe(false).is_err());
+        assert!(!state.saving);
+        assert!(matches!(state.probe, ProbeState::Error(_)));
+        assert!(state.save_error.is_none());
     }
 }
