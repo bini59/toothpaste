@@ -12,6 +12,7 @@ export interface CapabilityReport {
   supportsBearerAuth: boolean;
   supportsFetchSse: boolean;
   supportsFileToken: boolean;
+  supportsWebPush: boolean;
   legacyServer: boolean;
   missingCapabilities: ServerCapability[];
   warningBanner: string | null;
@@ -31,6 +32,7 @@ export function evaluateServerCapabilities(
       supportsBearerAuth: true,
       supportsFetchSse: true,
       supportsFileToken: true,
+      supportsWebPush: true,
       legacyServer: false,
       missingCapabilities: [],
       warningBanner: null,
@@ -42,6 +44,7 @@ export function evaluateServerCapabilities(
       supportsBearerAuth: false,
       supportsFetchSse: false,
       supportsFileToken: false,
+      supportsWebPush: false,
       legacyServer: true,
       missingCapabilities: [...REMOTE_REQUIRED_CAPABILITIES],
       warningBanner:
@@ -65,6 +68,7 @@ export function evaluateServerCapabilities(
     supportsBearerAuth: hasCapability(meta, "bearer_auth"),
     supportsFetchSse: hasCapability(meta, "fetch_sse"),
     supportsFileToken: hasCapability(meta, "file_token"),
+    supportsWebPush: hasCapability(meta, "web_push"),
     legacyServer,
     missingCapabilities,
     warningBanner,

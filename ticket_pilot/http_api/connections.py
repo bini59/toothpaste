@@ -3,7 +3,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import urllib.error
 import urllib.parse
@@ -19,6 +18,7 @@ from .. import runner
 from .. import setup as SU
 from .. import update as UP
 from .. import usage as U
+from .. import web_push
 from ..config_runtime import settings
 from ..integrations.asana import AsanaError, asana_token
 from ..integrations.github import GITHUB_KEYCHAIN, github_token  # noqa: F401
@@ -171,14 +171,7 @@ def lan_share_set(enabled, org, actor: str) -> dict:
 
 
 def _server_name() -> str:
-    st = settings()
-    name = (st.get("instance_name") or "").strip()
-    if name:
-        return name
-    owner = (st.get("owner_name") or "").strip()
-    if owner and owner != "the user":
-        return owner
-    return socket.gethostname() or "toothpaste"
+    return web_push.instance_name()
 
 
 def get_meta(req):
@@ -187,7 +180,7 @@ def get_meta(req):
         "version": UP.current(),
         "api_version": 1,
         "mode": "docker" if docker() else "host",
-        "capabilities": ["bearer_auth", "fetch_sse", "file_token"],
+        "capabilities": ["bearer_auth", "fetch_sse", "file_token", "web_push"],
     })
 
 

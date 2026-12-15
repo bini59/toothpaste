@@ -77,6 +77,8 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    send = _send
+
     def log_message(self, *a):  # quiet
         pass
 
@@ -319,7 +321,7 @@ class H(BaseHTTPRequestHandler):
             if not self._responded:
                 return self._send(500, {"error": str(e)})
             return None
-        if self.path.split("?", 1)[0] not in ("/api/view", "/api/chat/file-token"):
+        if self.path.split("?", 1)[0] not in ("/api/view", "/api/chat/file-token", "/api/push/subscribe", "/api/push/unsubscribe"):
             stream.notify(self.server)
         return out
 

@@ -24,6 +24,7 @@ import { GitHubConnect } from "./GitHubConnect";
 import { SaveBar } from "./SaveBar";
 import { Sectioned, sectionOf, type SectionDef } from "./Sectioned";
 import { Skills } from "./Skills";
+import { WebPushRow } from "./WebPushRow";
 import { ConfigLoading, useAgentModels, useConfig, useConfigDraft } from "./useConfig";
 import { changed, fmt, num, same, text } from "./values";
 
@@ -131,6 +132,7 @@ function NotificationSection({
           <span className="inline-flex h-9 items-center text-sm text-text-muted">이 브라우저에서는 지원하지 않아요</span>
         )}
       </Row>
+      <WebPushRow />
     </Section>
   );
 }

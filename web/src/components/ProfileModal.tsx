@@ -367,6 +367,7 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
                   <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                   <span>{probe.meta.name}</span>
                   <Badge status="info">{probe.meta.mode}</Badge>
+                  {probe.meta.capabilities.includes("web_push") && <Badge status="success">Web Push</Badge>}
                   {probe.meta.version && <span className="font-mono">{probe.meta.version}</span>}
                 </div>
                 {probe.localNoAuth && (

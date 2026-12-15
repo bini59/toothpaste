@@ -57,6 +57,7 @@ strict = [
   "ticket_pilot/effects_default.py",
   "ticket_pilot/guide.py",
   "ticket_pilot/http_api/__init__.py",
+  "ticket_pilot/http_api/push.py",
   "ticket_pilot/integrations/__init__.py",
   "ticket_pilot/integrations/asana.py",
   "ticket_pilot/integrations/github.py",
@@ -82,6 +83,7 @@ strict = [
   "ticket_pilot/storage/queries.py",
   "ticket_pilot/storage/schema.py",
   "ticket_pilot/storage/settings_backup.py",
+  "ticket_pilot/web_push.py",
   "ticket_pilot/worktrees.py",
 ]
 ignore = [

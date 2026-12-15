@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 
-export type ServerCapability = "bearer_auth" | "fetch_sse" | "file_token" | (string & {});
+export type ServerCapability = "bearer_auth" | "fetch_sse" | "file_token" | "web_push" | (string & {});
 
 export interface ServerMeta {
   name: string;
