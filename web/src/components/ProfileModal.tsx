@@ -34,6 +34,13 @@ type ProbeState =
   | { kind: "legacy"; url: string; localNoAuth: boolean }
   | { kind: "error"; message: string };
 
+function initialProbeState(editing: ServerProfile | null): ProbeState {
+  if (!editing) return { kind: "idle" };
+  if (editing.meta) return { kind: "ok", url: editing.url, meta: editing.meta, localNoAuth: false };
+  if (editing.metaLegacy) return { kind: "legacy", url: editing.url, localNoAuth: false };
+  return { kind: "idle" };
+}
+
 export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: ProfileModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const downOnBackdrop = useRef(false);
@@ -41,13 +48,13 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
   const isOpenRef = useRef(open);
   isOpenRef.current = open;
 
-  const [urlInput, setUrlInput] = useState("");
-  const [nameInput, setNameInput] = useState("");
-  const [color, setColor] = useState<ProfileColor>("info");
-  const [token, setToken] = useState("");
-  const [tokenUrl, setTokenUrl] = useState("");
-  const [login, setLogin] = useState<string | undefined>(undefined);
-  const [probe, setProbe] = useState<ProbeState>({ kind: "idle" });
+  const [urlInput, setUrlInput] = useState(() => editing?.url ?? "");
+  const [nameInput, setNameInput] = useState(() => editing?.name ?? "");
+  const [color, setColor] = useState<ProfileColor>(() => editing?.color ?? "info");
+  const [token, setToken] = useState(() => editing?.token ?? "");
+  const [tokenUrl, setTokenUrl] = useState(() => (editing?.token ? editing.url : ""));
+  const [login, setLogin] = useState<string | undefined>(() => editing?.login);
+  const [probe, setProbe] = useState<ProbeState>(() => initialProbeState(editing));
   const [dev, setDev] = useState<(GitHubDevice & { id: string; baseUrl: string }) | null>(null);
   const [copied, setCopied] = useState(false);
   const [authError, setAuthError] = useState("");
@@ -82,11 +89,7 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
       setToken(editing.token);
       setTokenUrl(editing.token ? editing.url : "");
       setLogin(editing.login);
-      setProbe(
-        editing.meta
-          ? { kind: "ok", url: editing.url, meta: editing.meta, localNoAuth: false }
-          : { kind: "idle" },
-      );
+      setProbe(initialProbeState(editing));
     } else {
       setUrlInput("");
       setNameInput("");
@@ -145,7 +148,7 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
     };
   }, [dev, open]);
 
-  const probeServer = async (): Promise<{ url: string; meta?: ServerMeta; login?: string } | null> => {
+  const probeServer = async (): Promise<{ url: string; meta?: ServerMeta; metaLegacy?: boolean; login?: string } | null> => {
     setSaveError("");
     setAuthError("");
     let normalized: string;
@@ -183,7 +186,7 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
       if (ctrl.signal.aborted) return null;
       if (result.status === "legacy") {
         setProbe({ kind: "legacy", url: normalized, localNoAuth });
-        return { url: normalized, login: probedLogin };
+        return { url: normalized, metaLegacy: true, login: probedLogin };
       }
       setProbe({ kind: "ok", url: normalized, meta: result.meta, localNoAuth });
       if (!nameInput.trim() && result.meta.name) {
@@ -236,6 +239,7 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
     const hasCheckedUrl =
       (probe.kind === "ok" || probe.kind === "legacy") && probe.url === normalized;
     let probedLogin = hasCheckedUrl ? login : undefined;
+    let isLegacy = probe.kind === "legacy" && probe.url === normalized;
     let meta: ServerMeta | undefined =
       probe.kind === "ok" && probe.url === normalized
         ? probe.meta
@@ -246,6 +250,7 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
       const checked = await probeServer();
       if (!checked) return;
       meta = checked.meta;
+      isLegacy = Boolean(checked.metaLegacy);
       probedLogin = checked.login;
     }
 
@@ -259,6 +264,7 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
       token: effectiveToken,
       login: effectiveLogin,
       meta,
+      metaLegacy: isLegacy ? true : undefined,
     });
     clearRemoteObjectUrls();
     setActiveProfile(saved.id);
@@ -286,6 +292,7 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
       : probe.kind === "legacy"
         ? evaluateServerCapabilities(null, { isRemote: true, metaLegacy: true })
         : null;
+  const bearerBlocked = Boolean(capReport && !capReport.supportsBearerAuth);
 
   return (
     <dialog
@@ -375,7 +382,15 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
               </div>
             )}
             {capReport?.warningBanner && (
-              <p role="status" className="mt-2 rounded-lg border border-warning-200 bg-warning-50 px-3 py-2 text-xs text-warning-800">
+              <p
+                role="status"
+                className={cn(
+                  "mt-2 rounded-lg border px-3 py-2 text-xs",
+                  capReport.status === "frontend_outdated"
+                    ? "border-info-200 bg-info-50 text-info-800"
+                    : "border-warning-200 bg-warning-50 text-warning-800",
+                )}
+              >
                 {capReport.warningBanner}
               </p>
             )}
@@ -452,11 +467,25 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
                     토큰 지우기
                   </Button>
                 )}
-                <Button type="button" size="sm" variant="secondary" onClick={() => void startDeviceLogin()}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  disabled={bearerBlocked}
+                  data-capability-control="bearer_auth"
+                  title={bearerBlocked ? "연결된 서버가 원격 Bearer 인증(bearer_auth)을 지원하지 않아 비활성화됐어요." : undefined}
+                  onClick={() => void startDeviceLogin()}
+                >
                   {token ? "다시 로그인" : "GitHub로 로그인"}
                 </Button>
               </div>
             </div>
+
+            {bearerBlocked && (
+              <p role="status" className="mt-2 rounded-lg border border-warning-200 bg-warning-50 px-2.5 py-2 text-xs text-warning-800">
+                이 서버는 원격 Bearer 인증(<code className="font-mono">bearer_auth</code>)을 지원하지 않아 원격 로그인을 사용할 수 없어요. 서버를 최신 버전으로 업데이트하세요.
+              </p>
+            )}
 
             {dev && (
               <div className="mt-3 rounded-lg border border-border bg-surface p-3">
