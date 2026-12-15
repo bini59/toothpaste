@@ -87,7 +87,8 @@ def old_repo_rules(st):
 
 
 # settings added after the pre-TP-49 files (local runner, milestones): an imported file without them reads the code defaults
-RUNNER_KEYS = ("asana_enabled", "worktree_root", "clone_root", "branch_prefix", "agent_max_min", "milestone_tag", "agent_asana_write",
+RUNNER_KEYS = ("asana_enabled", "worktree_root", "clone_root", "branch_prefix", "agent_max_min", "agent_max_tool_calls",
+               "agent_max_tokens", "milestone_tag", "agent_asana_write",
                "owner_name", "instance_name", "cors_origins", "lan_share", "theme", "agents", "agent_instructions", "update", "skills", "garden",
                "notifications")
 
@@ -564,6 +565,22 @@ class ConfigTest(unittest.TestCase):
         for level in ("urgent", "info", "action"):
             G.set_path("global.notifications.push_min_priority", level)
             self.assertEqual(G.get("global.notifications.push_min_priority"), level)
+
+    def test_agent_runaway_guardrail_settings_validation(self):
+        self.assertEqual(G.get("global.agent_max_tool_calls"), 300)
+        self.assertEqual(G.get("global.agent_max_tokens"), 40_000_000)
+
+        for key, valid_vals, bad_vals in (
+            ("global.agent_max_tool_calls", (0, 1, 500, 10_000), (-1, 10_001, True, "300", 1.5)),
+            ("global.agent_max_tokens", (0, 1_000_000, 1_000_000_000), (-1, 1_000_000_001, False, "100", 1.5)),
+        ):
+            for val in valid_vals:
+                G.set_path(key, val)
+                self.assertEqual(G.get(key), val)
+            for bad in bad_vals:
+                with self.assertRaises(G.ConfigError) as ctx:
+                    G.set_path(key, bad)
+                self.assertTrue(any(key in e for e in ctx.exception.errors), ctx.exception.errors)
 
 
 if __name__ == "__main__":

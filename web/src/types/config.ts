@@ -110,6 +110,8 @@ export type GlobalConf = Record<string, unknown> & {
   clone_root: string;
   branch_prefix: string;
   agent_max_min: number;
+  agent_max_tool_calls: number;
+  agent_max_tokens: number;
   agent_asana_write: boolean;
   asana_tag: string;
   owner_name: string;

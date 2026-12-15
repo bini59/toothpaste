@@ -68,7 +68,7 @@ function ThemeSection({ value, onPick }: { value: string; onPick: (id: string) =
 }
 
 const GLOBAL_SECTIONS: SectionDef[] = [
-  ["agents", "에이전트", ["agent", "agents", "agent_instructions", "max_active_runs", "agent_max_min", "agent_asana_write", "review", "check"]],
+  ["agents", "에이전트", ["agent", "agents", "agent_instructions", "max_active_runs", "agent_max_min", "agent_max_tool_calls", "agent_max_tokens", "agent_asana_write", "review", "check"]],
   ["skills", "스킬", []],
   ["mcp", "MCP", []],
   ["git", "Git · GitHub", ["git_user", "branch_prefix", "worktree_root", "clone_root", "github_issues"]],
@@ -153,9 +153,9 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
   const [hide, setHide] = useState("");
   const [imp, setImp] = useState<{ doc: unknown; name: string; changes?: ConfigChange[]; errors?: string[]; done?: string } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
-  const numField = (label: string, get: (g: GlobalConf) => unknown, put: (g: GlobalConf, v: unknown) => void, desc?: React.ReactNode) => (
+  const numField = (label: string, get: (g: GlobalConf) => unknown, put: (g: GlobalConf, v: unknown) => void, desc?: React.ReactNode, cls = numCls) => (
     <Row label={label} desc={desc}>
-      <Input className={numCls} inputMode="numeric" value={text(get(d))} onChange={(e) => set((x) => put(x, num(e.target.value)))} />
+      <Input className={cls} inputMode="numeric" value={text(get(d))} onChange={(e) => set((x) => put(x, num(e.target.value)))} />
     </Row>
   );
   const strField = (label: string, get: (g: GlobalConf) => unknown, put: (g: GlobalConf, v: string) => void, desc?: React.ReactNode, type = "text") => (
@@ -224,6 +224,8 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
             {role("work", "투입", "티켓 작업 에이전트: 새 티켓, 리뷰 수정, 충돌 해결, 답장 뒤 재실행.", <>
               {numField("동시 실행 수", (g) => g.max_active_runs, (g, v) => void (g.max_active_runs = v as number), "1~10")}
               {numField("에이전트 최대 실행 (분)", (g) => g.agent_max_min, (g, v) => void (g.agent_max_min = v as number), "넘기면 멈추고 막힘으로 보내요 · 0 = 제한 없음")}
+              {numField("에이전트 최대 툴콜 수", (g) => g.agent_max_tool_calls, (g, v) => void (g.agent_max_tool_calls = v as number), <>누적 툴콜이 이 값을 넘기면 멈추고 막힘으로 보내요 · 0 = 제한 없음 · <Key k="agent_max_tool_calls" /></>)}
+              {numField("에이전트 최대 토큰 수", (g) => g.agent_max_tokens, (g, v) => void (g.agent_max_tokens = v as number), <>누적 토큰이 이 값을 넘기면 멈추고 막힘으로 보내요 · 0 = 제한 없음 · <Key k="agent_max_tokens" /></>, "h-9 w-40 text-sm")}
               <CheckRow label="에이전트의 Asana 쓰기 허용" desc="채팅·티켓 에이전트가 tp asana로 댓글, 태스크 생성, 상태 변경, 태그를 써요. 끄면 읽기 전용이에요."
                 checked={d.agent_asana_write !== false} onChange={(v) => set((x) => void (x.agent_asana_write = v))} />
             </>)}

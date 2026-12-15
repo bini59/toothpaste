@@ -246,6 +246,26 @@ def _total(counts):
     return None if counts is None else sum(counts)
 
 
+def live_usage(handle: str | None, *, start: float | None = None, end: float | None = None) -> tuple[int | None, int | None]:
+    """Read cumulative (tool_calls, total_tokens) for an active runner handle.
+    Returns (None, None) when metadata or transcript is missing/unreadable so callers can safely ignore it."""
+    log = runner.log_path(handle)
+    if log is None:
+        return None, None
+    meta = _meta(log)
+    if not meta:
+        return None, None
+    started = start if start is not None else _start(meta)
+    if started is None:
+        return None, None
+    until = end if end is not None else _now_time()
+    try:
+        _, tokens, calls, *_ = measure(log, meta, started, until)
+    except (OSError, ValueError, TypeError, OverflowError):
+        return None, None
+    return calls, _total(tokens)
+
+
 def _split(counts):
     return (None,) * 4 if counts is None else counts
 
