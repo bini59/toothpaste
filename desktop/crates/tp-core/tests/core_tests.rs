@@ -330,7 +330,46 @@ fn file_config_and_file_token_store_round_trip() {
     let raw_cfg = std::fs::read_to_string(&cfg_path).expect("read cfg");
     assert!(!raw_cfg.contains("tok-lan-789"));
 
+    // Updating an existing profile must cleanly overwrite profiles.json (atomic replace on Unix & Windows).
+    reopened
+        .upsert(UpsertProfileInput {
+            id: Some("p1".to_string()),
+            name: "LAN Updated".to_string(),
+            url: "http://192.168.10.20:3032".to_string(),
+            color: ProfileColor::Success,
+            token: Some("tok-lan-999".to_string()),
+            login: Some("alice".to_string()),
+            meta: None,
+            meta_legacy: None,
+        })
+        .expect("overwrite existing profile");
+    let reopened2 = ProfileStore::open(
+        Arc::new(FileConfigBackend::new(&cfg_path)),
+        Arc::new(FileTokenStore::new(&tok_path)),
+    )
+    .expect("reopen after overwrite");
+    assert_eq!(reopened2.profiles()[0].name, "LAN Updated");
+    assert_eq!(
+        reopened2.token("p1").expect("tok2").as_deref(),
+        Some("tok-lan-999")
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_config_default_path_uses_toothpaste_profiles_json() {
+    let path = FileConfigBackend::default_path().expect("default config path");
+    assert_eq!(
+        path.file_name().and_then(|s| s.to_str()),
+        Some("profiles.json")
+    );
+    assert_eq!(
+        path.parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str()),
+        Some("toothpaste")
+    );
 }
 
 #[test]

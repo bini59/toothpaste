@@ -312,11 +312,56 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  staging-desktop-windows:
+    name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-desktop-windows' || 'staging-desktop-windows-metadata-edit' }}
+    needs: changes
+    if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.desktop == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop -> target"
+      - name: Run tp-core tests on Windows
+        working-directory: desktop
+        run: cargo test -p tp-core
+      - name: Check desktop workspace on Windows
+        working-directory: desktop
+        run: cargo check --workspace --target x86_64-pc-windows-msvc
+      - name: Package and verify Windows .msi and .zip
+        shell: pwsh
+        run: |
+          desktop/windows/package-windows.ps1 `
+            -Profile dev `
+            -Version 0.0.1 `
+            -Target x86_64-pc-windows-msvc `
+            -OutDir "$env:RUNNER_TEMP\desktop-windows"
+          desktop/windows/verify-package.ps1 `
+            -ZipPath "$env:RUNNER_TEMP\desktop-windows\toothpaste-0.0.1-windows-x64.zip" `
+            -MsiPath "$env:RUNNER_TEMP\desktop-windows\toothpaste-0.0.1-windows-x64.msi" `
+            -ExpectedVersion 0.0.1 `
+            -ExpectedSubsystem console
+      - name: Upload Windows desktop package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-desktop-windows-packages
+          path: |
+            ${{ runner.temp }}/desktop-windows/toothpaste-0.0.1-windows-x64.msi
+            ${{ runner.temp }}/desktop-windows/toothpaste-0.0.1-windows-x64.zip
+          retention-days: 1
+          if-no-files-found: error
+
   staging-ci-passed:
     # A skipped job with the required name could satisfy branch protection.
     name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-ci-passed' || 'staging-ci-metadata-edit' }}
     if: always() && (github.event.action != 'edited' || github.event.changes.base.ref.from)
-    needs: [changes, oss-check, staging-ubuntu, staging-macos, staging-docker, staging-mode, staging-desktop-ubuntu, staging-desktop-macos]
+    needs: [changes, oss-check, staging-ubuntu, staging-macos, staging-docker, staging-mode, staging-desktop-ubuntu, staging-desktop-macos, staging-desktop-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -330,6 +375,7 @@ jobs:
           MODE: ${{ needs.staging-mode.result }}
           DESKTOP_UBUNTU: ${{ needs.staging-desktop-ubuntu.result }}
           DESKTOP_MACOS: ${{ needs.staging-desktop-macos.result }}
+          DESKTOP_WINDOWS: ${{ needs.staging-desktop-windows.result }}
           DOCKER_NEEDED: ${{ needs.changes.outputs.docker }}
           MODE_NEEDED: ${{ needs.changes.outputs.mode }}
           DESKTOP_NEEDED: ${{ needs.changes.outputs.desktop }}
@@ -358,11 +404,11 @@ jobs:
             exit 1
           fi
           if [ "$DESKTOP_NEEDED" = true ]; then
-            if [ "$DESKTOP_UBUNTU" != success ] || [ "$DESKTOP_MACOS" != success ]; then
-              echo "::error::desktop CI was required but results were ubuntu=$DESKTOP_UBUNTU macos=$DESKTOP_MACOS"
+            if [ "$DESKTOP_UBUNTU" != success ] || [ "$DESKTOP_MACOS" != success ] || [ "$DESKTOP_WINDOWS" != success ]; then
+              echo "::error::desktop CI was required but results were ubuntu=$DESKTOP_UBUNTU macos=$DESKTOP_MACOS windows=$DESKTOP_WINDOWS"
               exit 1
             fi
-          elif [ "$DESKTOP_NEEDED" != false ] || [ "$DESKTOP_UBUNTU" != skipped ] || [ "$DESKTOP_MACOS" != skipped ]; then
-            echo "::error::Unexpected desktop CI state (needed=$DESKTOP_NEEDED, ubuntu=$DESKTOP_UBUNTU, macos=$DESKTOP_MACOS)"
+          elif [ "$DESKTOP_NEEDED" != false ] || [ "$DESKTOP_UBUNTU" != skipped ] || [ "$DESKTOP_MACOS" != skipped ] || [ "$DESKTOP_WINDOWS" != skipped ]; then
+            echo "::error::Unexpected desktop CI state (needed=$DESKTOP_NEEDED, ubuntu=$DESKTOP_UBUNTU, macos=$DESKTOP_MACOS, windows=$DESKTOP_WINDOWS)"
             exit 1
           fi

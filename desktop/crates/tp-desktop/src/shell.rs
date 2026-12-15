@@ -338,7 +338,10 @@ impl DesktopShell {
         });
         let chat_composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("메시지를 입력하세요… (Enter / Cmd+Enter 전송, Shift+Enter 줄바꿈)")
+                .placeholder(format!(
+                    "메시지를 입력하세요… (Enter / {} 전송, Shift+Enter 줄바꿈)",
+                    crate::ui::send_shortcut_label()
+                ))
                 .submit_on_enter(true)
         });
 

@@ -1054,6 +1054,7 @@ def check_ci_workflows(test_yml: str, staging_yml: str) -> list[str]:
         "staging-mode",
         "staging-desktop-ubuntu",
         "staging-desktop-macos",
+        "staging-desktop-windows",
     ):
         if req_job not in staging_jobs:
             errors.append(f"staging-ci.yml: missing required job '{req_job}'")
@@ -2120,7 +2121,7 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertTrue(check_ci_workflows(test_yml.replace("github.run_id", "github.ref"), staging_yml))
         self.assertTrue(check_ci_workflows(test_yml.replace('"mode"', '"extra"'), staging_yml))
         self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace(
-            "needs: [changes, oss-check, staging-ubuntu, staging-macos, staging-docker, staging-mode, staging-desktop-ubuntu, staging-desktop-macos]",
+            "needs: [changes, oss-check, staging-ubuntu, staging-macos, staging-docker, staging-mode, staging-desktop-ubuntu, staging-desktop-macos, staging-desktop-windows]",
             "needs: [changes, oss-check, staging-ubuntu, staging-macos]",
         )))
         self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace("scripts/oss-check.sh", "true")))

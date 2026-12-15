@@ -582,7 +582,10 @@ fn render_thread_pane(
                     div()
                         .text_xs()
                         .text_color(palette.text_muted)
-                        .child("Enter 또는 Cmd+Enter로 전송 · Shift+Enter 줄바꿈 · 이미지 주석·HTML 아티팩트는 웹에서 열기"),
+                        .child(format!(
+                            "Enter 또는 {}로 전송 · Shift+Enter 줄바꿈 · 이미지 주석·HTML 아티팩트는 웹에서 열기",
+                            crate::ui::send_shortcut_label()
+                        )),
                 )
                 .child(
                     h_flex()
