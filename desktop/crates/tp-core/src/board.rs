@@ -17,6 +17,35 @@ pub fn encode_hash_segment(segment: &str) -> String {
     out
 }
 
+/// Percent-decode a single path segment from web hash routes (mirrors JS `decodeURIComponent`).
+pub fn decode_hash_segment(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| segment.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub const DONE_KEEP_DAYS: i64 = 7;
 
 pub const PENDING_STAGES: &[&str] = &["queued", "needs_repo", "unmapped", "waiting_dep"];

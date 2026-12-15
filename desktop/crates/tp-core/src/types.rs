@@ -73,6 +73,7 @@ pub struct StateMeta {
     pub rules: HashMap<String, Value>,
     pub modes: HashMap<String, String>,
     pub last_diff_scan: Option<String>,
+    pub repo_versions: HashMap<String, String>,
     pub version: VersionInfo,
 }
 
@@ -263,6 +264,33 @@ pub struct StagingDiff {
     pub note_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VersionBump {
+    #[default]
+    Patch,
+    Minor,
+    Major,
+}
+
+impl VersionBump {
+    pub const ALL: [Self; 3] = [Self::Patch, Self::Minor, Self::Major];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Patch => "patch",
+            Self::Minor => "minor",
+            Self::Major => "major",
+        }
+    }
+}
+
+impl std::fmt::Display for VersionBump {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Release {
@@ -275,6 +303,8 @@ pub struct Release {
     pub ticket_gid: Option<String>,
     pub step: Option<String>,
     pub version: Option<String>,
+    pub bump: Option<VersionBump>,
+    pub state_json: Option<String>,
     pub requested_at: Option<String>,
     pub reason: Option<String>,
     pub prs_json: Option<String>,
@@ -299,6 +329,88 @@ pub struct DevServer {
     pub alive: bool,
     pub listening: bool,
     pub tail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DevProc {
+    pub pid: Option<i64>,
+    pub cmd: String,
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DevConflict {
+    pub port: u16,
+    pub busy: Vec<DevProc>,
+    pub free: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DevEnvCheck {
+    pub files: Vec<String>,
+    pub copied: Vec<String>,
+    pub missing: HashMap<String, Vec<String>>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DevCheck {
+    pub running: Option<DevServer>,
+    pub path: String,
+    pub repo: String,
+    pub notes: Vec<String>,
+    pub env: DevEnvCheck,
+    pub cmd: String,
+    pub how: String,
+    pub port: u16,
+    pub fixed: bool,
+    pub busy: Vec<DevProc>,
+    pub ours: bool,
+    pub free: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevStartRequest {
+    pub gid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    pub kill: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DevStartResponse {
+    pub ok: bool,
+    pub server: DevServer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DiffItem {
+    pub kind: String,
+    pub sha: String,
+    pub date: String,
+    pub author: String,
+    pub number: Option<i64>,
+    pub key: Option<String>,
+    pub title: Option<String>,
+    pub url: Option<String>,
+    pub stage: Option<String>,
+    pub msg: Option<String>,
+    pub live: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ReleasePrSummary {
+    pub url: String,
+    pub number: i64,
+    pub key: String,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -400,6 +512,8 @@ pub struct DeployRequest {
     pub repo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bump: Option<VersionBump>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

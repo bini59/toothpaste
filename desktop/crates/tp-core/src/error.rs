@@ -1,4 +1,4 @@
-use crate::types::ExternalMilestoneSubtask;
+use crate::types::{DevConflict, ExternalMilestoneSubtask};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
@@ -28,6 +28,12 @@ pub enum CoreError {
         message: String,
         count: usize,
         subtasks: Vec<ExternalMilestoneSubtask>,
+    },
+
+    #[error("{message}")]
+    PortConflict {
+        message: String,
+        conflict: DevConflict,
     },
 
     #[error("json error: {0}")]

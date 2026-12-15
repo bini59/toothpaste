@@ -7,7 +7,8 @@ use crate::sse::{ChatStream, DashboardStream, SseStream};
 use crate::types::{
     ApproveRequest, AssignRequest, ChatMessagesResponse, ChatNewResponse, ChatReadAllRequest,
     ChatSendFile, ChatSendResponse, CheckOverrideRequest, ConversationsResponse, DashboardState,
-    DeployRequest, DeviceLoginPollResult, DeviceLoginStart, DropRequest, ExternalMilestoneSubtask,
+    DeployRequest, DevCheck, DevConflict, DevServer, DevStartRequest, DevStartResponse,
+    DeviceLoginPollResult, DeviceLoginStart, DropRequest, ExternalMilestoneSubtask,
     FileTokenResponse, InboxResponse, LanMe, LanMeOutcome, MilestoneDoneRequest,
     NotificationPriority, OkResponse, ProjectsResponse, ReplyRequest, ReviewsResponse, ServerMeta,
     ServerMetaProbe, SkipRequest, TicketHistoryDetail,
@@ -359,6 +360,54 @@ impl TpClient {
 
     pub async fn set_release_hold(&self, hold: bool) -> Result<OkResponse, CoreError> {
         self.post_json("/api/release-hold", &json!({ "hold": hold }))
+            .await
+    }
+
+    pub async fn dev_check(&self, gid: &str) -> Result<DevCheck, CoreError> {
+        self.post_json("/api/dev/check", &json!({ "gid": gid }))
+            .await
+    }
+
+    pub async fn dev_start(
+        &self,
+        gid: &str,
+        port: Option<u16>,
+        kill: bool,
+    ) -> Result<DevServer, CoreError> {
+        let req = DevStartRequest {
+            gid: gid.to_string(),
+            port,
+            kill,
+        };
+        let resp = self
+            .build_request(Method::POST, "/api/dev/start")?
+            .timeout(Duration::from_secs(30))
+            .json(&req)
+            .send()
+            .await?;
+        let status = resp.status();
+        let body_text = resp.text().await.unwrap_or_default();
+        if status.is_success() {
+            let parsed: DevStartResponse = serde_json::from_str(&body_text)?;
+            return Ok(parsed.server);
+        }
+        if status == StatusCode::CONFLICT
+            && let Ok(val) = serde_json::from_str::<Value>(&body_text)
+            && let Some(conflict_val) = val.get("conflict")
+            && let Ok(conflict) = serde_json::from_value::<DevConflict>(conflict_val.clone())
+        {
+            let message = val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("포트가 이미 사용 중이에요.")
+                .to_string();
+            return Err(CoreError::PortConflict { message, conflict });
+        }
+        Err(api_error_from_body(status, &body_text))
+    }
+
+    pub async fn dev_stop(&self, gid: &str) -> Result<OkResponse, CoreError> {
+        self.post_json("/api/dev/stop", &json!({ "gid": gid }))
             .await
     }
 

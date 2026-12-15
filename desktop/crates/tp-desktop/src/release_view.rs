@@ -1,0 +1,2467 @@
+use crate::board_view::tone_to_pill;
+use crate::shell::DesktopShell;
+use crate::theme::{TpPalette, TpTheme};
+use crate::ui::{
+    PillTone, format_relative_time, pill_badge, server_color_badge, text_badge_size,
+    text_secondary_size,
+};
+use chrono::{DateTime, Local};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{
+    Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
+use gpui_kit::{
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, rems,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use tp_core::{
+    DashboardState, DeployRequest, DeployRule, DiffItem, PullRequest, Release, ServerProfile,
+    StagingDiff, Ticket, VersionBump, build_release_candidates, bump_tone, diff_verdict_meta,
+    is_live_release, live_release_of, note_level_meta, parse_deploy_rules, parse_diff_items,
+    parse_release_prs, pending_diff_items, preview_next_version, profile_web_url,
+    release_at_from_state, release_bump, release_status_meta, stage_meta,
+};
+
+const MODE_HELP: &[(&str, &str)] = &[
+    (
+        "staging",
+        "리뷰 끝난 PR을 staging(테스트 서버)에 머지. staging 브랜치가 없고 preview_label이 있는 저장소는 프리뷰 슬롯",
+    ),
+    ("direct", "staging을 건너뛰고 티켓을 바로 프로덕션으로"),
+    (
+        "promote",
+        "이미 staging에 있는 PR 하나를 프로덕션으로 (커밋 cherry-pick)",
+    ),
+    ("all", "staging에 쌓인 것 전체를 프로덕션으로"),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseConfirmAction {
+    All {
+        repo: String,
+        source: &'static str,
+        bump: VersionBump,
+    },
+    TicketStaging {
+        ticket_gid: String,
+        pr_url: String,
+    },
+    TicketDirect {
+        ticket_gid: String,
+        pr_url: String,
+        bump: VersionBump,
+    },
+    TicketPromote {
+        ticket_gid: String,
+        pr_url: String,
+        bump: VersionBump,
+    },
+    CancelDeploy(i64),
+    ToggleHold(bool),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReleaseViewState {
+    pub confirm_action: Option<ReleaseConfirmAction>,
+    pub busy: bool,
+    pub action_error: Option<String>,
+    pub action_notice: Option<String>,
+    pub expanded_diff_notes: HashSet<String>,
+    pub collapsed_diff_notes: HashSet<String>,
+    pub expanded_diff_items: HashSet<String>,
+}
+
+impl ReleaseViewState {
+    pub fn reset_for_profile_switch(&mut self) {
+        self.confirm_action = None;
+        self.busy = false;
+        self.action_error = None;
+        self.action_notice = None;
+        self.expanded_diff_notes.clear();
+        self.collapsed_diff_notes.clear();
+        self.expanded_diff_items.clear();
+    }
+
+    pub fn is_note_expanded(&self, repo: &str, default_open: bool) -> bool {
+        if self.expanded_diff_notes.contains(repo) {
+            true
+        } else if self.collapsed_diff_notes.contains(repo) {
+            false
+        } else {
+            default_open
+        }
+    }
+
+    pub fn toggle_note(&mut self, repo: &str, default_open: bool) {
+        let currently_open = self.is_note_expanded(repo, default_open);
+        if currently_open {
+            self.expanded_diff_notes.remove(repo);
+            self.collapsed_diff_notes.insert(repo.to_string());
+        } else {
+            self.collapsed_diff_notes.remove(repo);
+            self.expanded_diff_notes.insert(repo.to_string());
+        }
+    }
+
+    pub fn toggle_items(&mut self, repo: &str) {
+        if !self.expanded_diff_items.remove(repo) {
+            self.expanded_diff_items.insert(repo.to_string());
+        }
+    }
+}
+
+fn format_next_release_time(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "-".to_string();
+    }
+    let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) else {
+        return trimmed.to_string();
+    };
+    let local = parsed.with_timezone(&Local);
+    let weekday = match local.format("%u").to_string().as_str() {
+        "1" => "월",
+        "2" => "화",
+        "3" => "수",
+        "4" => "목",
+        "5" => "금",
+        "6" => "토",
+        "7" => "일",
+        _ => "",
+    };
+    format!(
+        "{} ({weekday}) {}",
+        local.format("%-m/%-d"),
+        local.format("%H:%M")
+    )
+}
+
+pub fn render_release_view(
+    shell: &DesktopShell,
+    profile: Option<&ServerProfile>,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let theme = TpTheme::global(cx).clone();
+    let palette = theme.palette;
+    let rel_state = &shell.release_state;
+    let web_url = profile.map(|p| profile_web_url(p, Some("#release")));
+
+    let header = h_flex()
+        .w_full()
+        .flex_wrap()
+        .justify_between()
+        .items_center()
+        .gap_3()
+        .child(
+            h_flex()
+                .gap_2p5()
+                .items_center()
+                .child(
+                    div()
+                        .text_xl()
+                        .font_bold()
+                        .text_color(palette.text_main)
+                        .child("배포"),
+                )
+                .when_some(profile, |row, p| {
+                    row.child(server_color_badge(p.display_name(), p.color, &palette))
+                }),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    Button::new("release-refresh")
+                        .secondary()
+                        .icon(IconName::RefreshCw)
+                        .loading(shell.board_state.refreshing)
+                        .disabled(shell.board_state.refreshing)
+                        .label("새로고침")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_board_state(cx);
+                        })),
+                )
+                .when_some(web_url, |row, url| {
+                    row.child(
+                        Button::new("release-open-web")
+                            .primary()
+                            .icon(IconName::ExternalLink)
+                            .label("웹에서 열기")
+                            .on_click(move |_, _, cx| {
+                                cx.open_url(&url);
+                            }),
+                    )
+                }),
+        );
+
+    let Some(dashboard) = shell.dashboard_state.as_ref() else {
+        return render_loading_or_error(shell, header, &palette);
+    };
+
+    let rules = parse_deploy_rules(dashboard);
+    let modes = &dashboard.meta.modes;
+    let release_at = release_at_from_state(dashboard);
+    let hold = dashboard.meta.release_hold;
+    let live: Vec<&Release> = dashboard
+        .releases
+        .iter()
+        .filter(|r| is_live_release(r))
+        .collect();
+    let history: Vec<&Release> = dashboard
+        .releases
+        .iter()
+        .filter(|r| !is_live_release(r))
+        .collect();
+    let train_repos: Vec<String> = rules
+        .iter()
+        .filter(|(_, r)| r.train)
+        .map(|(n, _)| n.clone())
+        .collect();
+    let tickets_by_gid: HashMap<&str, &Ticket> = dashboard
+        .tickets
+        .iter()
+        .map(|t| (t.gid.as_str(), t))
+        .collect();
+    let diffs: Vec<&StagingDiff> = dashboard
+        .staging_diffs
+        .iter()
+        .filter(|d| d.verdict != "none")
+        .collect();
+    let cands = build_release_candidates(dashboard, &rules);
+
+    // Mode help row
+    let mut mode_cards = h_flex().w_full().flex_wrap().items_stretch().gap_2();
+    for (mode_key, help) in MODE_HELP {
+        let label = modes
+            .get(*mode_key)
+            .cloned()
+            .unwrap_or_else(|| (*mode_key).to_string());
+        mode_cards = mode_cards.child(
+            v_flex()
+                .w(rems(16.0))
+                .flex_grow(1.0)
+                .gap_0p5()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .px_3()
+                .py_2()
+                .child(
+                    div()
+                        .text_size(text_badge_size())
+                        .font_semibold()
+                        .text_color(palette.text_main)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(text_badge_size())
+                        .text_color(palette.text_muted)
+                        .child(*help),
+                ),
+        );
+    }
+
+    let intro = v_flex()
+        .w_full()
+        .gap_2p5()
+        .child(
+            div()
+                .text_size(text_secondary_size())
+                .text_color(palette.text_muted)
+                .child("레포별 규칙대로 티켓이나 staging을 프로덕션으로 내보내요. 누르면 요청만 기록되고 호스트가 5분 안에 바로 시작해요. 프로덕션 반영이 확인되면 작업이 완료 처리돼요. 자동 롤백은 없어요."),
+        )
+        .child(mode_cards);
+
+    // Feedback banners
+    let err_banner = rel_state.action_error.clone().map(|msg| {
+        h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette.danger.s200)
+            .bg(palette.danger.s50)
+            .px_3p5()
+            .py_2p5()
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.danger.s800)
+                    .child(msg),
+            )
+            .child(
+                Button::new("release-err-dismiss")
+                    .ghost()
+                    .small()
+                    .label("닫기")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.release_state.action_error = None;
+                        cx.notify();
+                    })),
+            )
+    });
+
+    let notice_banner = rel_state.action_notice.clone().map(|msg| {
+        h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette.success.s200)
+            .bg(palette.success.s50)
+            .px_3p5()
+            .py_2p5()
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.success.s800)
+                    .child(msg),
+            )
+            .child(
+                Button::new("release-notice-dismiss")
+                    .ghost()
+                    .small()
+                    .label("닫기")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.release_state.action_notice = None;
+                        cx.notify();
+                    })),
+            )
+    });
+
+    // 1. Staging diffs section
+    let diffs_section = render_staging_diffs_section(
+        dashboard,
+        &diffs,
+        &rules,
+        &release_at,
+        rel_state,
+        &theme,
+        cx,
+    );
+
+    // 2. Live releases section
+    let live_section = (!live.is_empty()).then(|| {
+        render_live_releases_section(&live, &rules, modes, &tickets_by_gid, rel_state, &palette, cx)
+    });
+
+    // 3. Ticket deploy candidates section
+    let tickets_section =
+        render_ticket_deploys_section(dashboard, &cands, &rules, rel_state, &palette, cx);
+
+    // 4. Repo rules section
+    let rules_section =
+        render_repo_rules_section(dashboard, &rules, modes, &release_at, rel_state, &theme, cx);
+
+    // 5. Weekday train / hold section
+    let train_section = render_train_section(
+        dashboard,
+        &train_repos,
+        &release_at,
+        hold,
+        rel_state,
+        &palette,
+        cx,
+    );
+
+    // 6. Release history section
+    let history_section = render_history_section(&history, &rules, modes, &palette);
+
+    let scroll_body = v_flex()
+        .id("release-view-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scrollbar()
+        .gap_6()
+        .pb_8()
+        .child(intro)
+        .when_some(err_banner, |col, b| col.child(b))
+        .when_some(notice_banner, |col, b| col.child(b))
+        .child(diffs_section)
+        .when_some(live_section, |col, s| col.child(s))
+        .child(tickets_section)
+        .child(rules_section)
+        .child(train_section)
+        .child(history_section);
+
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .p_6()
+        .gap_4()
+        .child(header)
+        .child(scroll_body)
+        .into_any_element()
+}
+
+fn staged_count(dashboard: &DashboardState, repo: &str) -> usize {
+    dashboard
+        .staged_pr_urls
+        .get(repo)
+        .map(Vec::len)
+        .unwrap_or(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_all_deploy_button(
+    ask_id_prefix: &'static str,
+    confirm_id_prefix: &'static str,
+    idx: usize,
+    repo: &str,
+    rule: &DeployRule,
+    dashboard: &DashboardState,
+    rel_state: &ReleaseViewState,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> Option<AnyElement> {
+    if !rule.has_mode("all") {
+        return None;
+    }
+    let stg = rule.staging.as_ref()?;
+    let busy_all = rel_state.busy
+        || dashboard
+            .releases
+            .iter()
+            .any(|x| x.repo == repo && x.mode.as_deref() == Some("all") && is_live_release(x));
+
+    let asking_bump = match &rel_state.confirm_action {
+        Some(ReleaseConfirmAction::All {
+            repo: r,
+            source,
+            bump,
+        }) if r == repo && *source == ask_id_prefix => Some(*bump),
+        _ => None,
+    };
+
+    if let Some(bump) = asking_bump {
+        let via_note = rule
+            .via
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|v| format!(" {v}를 거쳐 {}까지 머지하고 버전 태그를 붙여요.", rule.prod.branch))
+            .unwrap_or_default();
+        let pipe_note = stg
+            .pipeline
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|p| format!(" {p}가 초록일 때만 시작해요."))
+            .unwrap_or_default();
+        let msg = format!(
+            "{} 전체를 {}로 내보낼까요? 추적 중인 PR {}개가 포함되고, toothpaste 밖에서 들어간 커밋도 같이 나가요.{via_note}{pipe_note}",
+            stg.branch,
+            rule.prod.branch,
+            staged_count(dashboard, repo)
+        );
+        let versionable = rule.supports_version_bump();
+        let current_ver = dashboard.meta.repo_versions.get(repo).map(String::as_str);
+        let repo_for_bump = repo.to_string();
+        let repo_for_confirm = repo.to_string();
+
+        return Some(render_deploy_confirm_box(
+            confirm_id_prefix,
+            idx,
+            &msg,
+            "전체 배포",
+            versionable,
+            rule,
+            current_ver,
+            bump,
+            busy_all,
+            palette,
+            move |next_bump, this, cx| {
+                this.release_state.confirm_action = Some(ReleaseConfirmAction::All {
+                    repo: repo_for_bump.clone(),
+                    source: ask_id_prefix,
+                    bump: next_bump,
+                });
+                cx.notify();
+            },
+            move |chosen_bump, this, cx| {
+                this.submit_deploy(
+                    DeployRequest {
+                        mode: "all".to_string(),
+                        ticket: None,
+                        repo: Some(repo_for_confirm.clone()),
+                        pr_url: None,
+                        bump: versionable.then_some(chosen_bump),
+                    },
+                    cx,
+                );
+            },
+            cx,
+        ));
+    }
+
+    let repo_ask = repo.to_string();
+    Some(
+        Button::new((ask_id_prefix, idx))
+            .secondary()
+            .small()
+            .disabled(busy_all)
+            .label("staging 전체 → prod")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.release_state.confirm_action = Some(ReleaseConfirmAction::All {
+                    repo: repo_ask.clone(),
+                    source: ask_id_prefix,
+                    bump: VersionBump::Patch,
+                });
+                cx.notify();
+            }))
+            .into_any_element(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_deploy_confirm_box<FBump, FConfirm>(
+    id_prefix: &'static str,
+    idx: usize,
+    message: &str,
+    confirm_label: &'static str,
+    versionable: bool,
+    rule: &DeployRule,
+    current_version: Option<&str>,
+    bump: VersionBump,
+    disabled: bool,
+    palette: &TpPalette,
+    on_bump: FBump,
+    on_confirm: FConfirm,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement
+where
+    FBump: Fn(VersionBump, &mut DesktopShell, &mut Context<DesktopShell>) + Clone + 'static,
+    FConfirm: Fn(VersionBump, &mut DesktopShell, &mut Context<DesktopShell>) + 'static,
+{
+    let next_ver = if versionable {
+        preview_next_version(current_version, bump)
+    } else {
+        None
+    };
+    let bump_help = if rule.prod.release.unwrap_or(false) {
+        if bump == VersionBump::Patch {
+            "기본값: minor/major 라벨 없이 patch로 릴리즈해요".to_string()
+        } else {
+            format!("배포 PR에 '{bump}' 라벨을 자동으로 붙여요")
+        }
+    } else {
+        "package.json 버전을 선택한 단위로 올려요".to_string()
+    };
+
+    let mut box_el = v_flex()
+        .w_full()
+        .gap_2()
+        .rounded_lg()
+        .border_1()
+        .border_color(palette.primary_scale.s200)
+        .bg(palette.primary_scale.s50)
+        .p_3()
+        .child(
+            div()
+                .text_size(text_badge_size())
+                .text_color(palette.text_main)
+                .child(message.to_string()),
+        );
+
+    if versionable {
+        let mut seg = h_flex().gap_1().items_center();
+        for (b_idx, opt) in VersionBump::ALL.iter().enumerate() {
+            let opt_val = *opt;
+            let active = bump == opt_val;
+            let cb = on_bump.clone();
+            seg = seg.child(
+                div()
+                    .id((id_prefix, idx * 10 + b_idx + 1))
+                    .cursor_pointer()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if active {
+                        palette.primary
+                    } else {
+                        palette.border
+                    })
+                    .bg(if active {
+                        palette.primary
+                    } else {
+                        palette.surface
+                    })
+                    .text_color(if active {
+                        palette.white
+                    } else {
+                        palette.text_main
+                    })
+                    .px_2p5()
+                    .py_1()
+                    .text_size(text_badge_size())
+                    .font_semibold()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cb(opt_val, this, cx);
+                    }))
+                    .child(opt_val.as_str()),
+            );
+        }
+
+        box_el = box_el.child(
+            v_flex()
+                .gap_1p5()
+                .rounded_md()
+                .border_1()
+                .border_color(palette.primary_scale.s200)
+                .bg(palette.surface)
+                .p_2p5()
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(text_badge_size())
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .child("버전 올림"),
+                        )
+                        .when_some(
+                            current_version.zip(next_ver.as_deref()),
+                            |row, (cur, nxt)| {
+                                row.child(
+                                    div()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(palette.primary_scale.s200)
+                                        .bg(palette.primary_scale.s50)
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .text_size(text_badge_size())
+                                        .font_semibold()
+                                        .text_color(palette.primary_scale.s700)
+                                        .child(format!("{cur} → {nxt}")),
+                                )
+                            },
+                        ),
+                )
+                .child(seg)
+                .child(
+                    div()
+                        .text_size(text_badge_size())
+                        .text_color(palette.text_muted)
+                        .child(bump_help),
+                ),
+        );
+    }
+
+    box_el = box_el.child(
+        h_flex()
+            .gap_2()
+            .child(
+                Button::new((id_prefix, idx * 10 + 8))
+                    .primary()
+                    .small()
+                    .disabled(disabled)
+                    .label(confirm_label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        on_confirm(bump, this, cx);
+                    })),
+            )
+            .child(
+                Button::new((id_prefix, idx * 10 + 9))
+                    .secondary()
+                    .small()
+                    .label("취소")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.release_state.confirm_action = None;
+                        cx.notify();
+                    })),
+            ),
+    );
+
+    box_el.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_staging_diffs_section(
+    dashboard: &DashboardState,
+    diffs: &[&StagingDiff],
+    rules: &BTreeMap<String, DeployRule>,
+    release_at: &str,
+    rel_state: &ReleaseViewState,
+    theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = theme.palette;
+    let last_scan = dashboard
+        .meta
+        .last_diff_scan
+        .as_deref()
+        .map(format_relative_time)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".to_string());
+
+    let header = h_flex()
+        .w_full()
+        .flex_wrap()
+        .justify_between()
+        .items_baseline()
+        .gap_2()
+        .child(
+            div()
+                .text_base()
+                .font_bold()
+                .text_color(palette.text_main)
+                .child("staging에 있고 프로덕션에 없는 것"),
+        )
+        .child(
+            div()
+                .text_size(text_badge_size())
+                .text_color(palette.text_muted)
+                .child(format!("마지막 비교 {last_scan} · 10분마다")),
+        );
+
+    if diffs.is_empty() {
+        let empty = if dashboard.meta.last_diff_scan.is_some() {
+            "모든 레포의 staging이 프로덕션과 같아요."
+        } else {
+            "아직 비교 전이에요. 자동화(tp tick)가 10분마다 비교해요."
+        };
+        return v_flex()
+            .w_full()
+            .gap_3()
+            .child(header)
+            .child(
+                div()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .p_5()
+                    .text_center()
+                    .text_sm()
+                    .text_color(palette.text_muted)
+                    .child(empty),
+            )
+            .into_any_element();
+    }
+
+    let mut grid = h_flex().w_full().flex_wrap().items_start().gap_3();
+    for (idx, d) in diffs.iter().enumerate() {
+        let rule = rules.get(&d.repo);
+        let items = parse_diff_items(d.items_json.as_deref());
+        let pending = pending_diff_items(d);
+        let live_n = items.iter().filter(|i| i.live.unwrap_or(false)).count();
+        let ticket_n = pending.iter().filter(|i| i.kind == "ticket").count();
+        let pr_n = pending.iter().filter(|i| i.kind == "pr").count();
+        let commit_n = pending.iter().filter(|i| i.kind == "commit").count();
+        let (vl, vs) = diff_verdict_meta(&d.verdict);
+        let has_work = !pending.is_empty() || d.verdict == "error";
+        let note_fresh = d.note_md.as_deref().is_some_and(|s| !s.is_empty())
+            && d.note_head.is_some()
+            && d.note_head == d.staging_head;
+
+        let mut badges = h_flex().flex_wrap().items_center().gap_1p5();
+        badges = badges
+            .child(
+                div()
+                    .mr_1()
+                    .text_sm()
+                    .font_bold()
+                    .text_color(palette.text_main)
+                    .child(d.repo.clone()),
+            )
+            .child(pill_badge(
+                if has_work { vl } else { "새로 나갈 것 없음" },
+                if has_work {
+                    tone_to_pill(vs)
+                } else {
+                    PillTone::Neutral
+                },
+                &palette,
+                None,
+            ));
+
+        if let Some(level) = d.note_level.as_deref()
+            && note_fresh
+            && let Some((nl, nt)) = note_level_meta(level)
+        {
+            badges = badges.child(pill_badge(nl, tone_to_pill(nt), &palette, None));
+        } else if d.note_md.as_deref().is_some_and(|s| !s.is_empty()) && !note_fresh {
+            badges = badges.child(pill_badge(
+                "AI 메모는 이전 staging 기준",
+                PillTone::Neutral,
+                &palette,
+                None,
+            ));
+        }
+
+        let summary_el: AnyElement = if d.verdict == "error" {
+            div()
+                .text_size(text_badge_size())
+                .font_medium()
+                .text_color(palette.danger.s700)
+                .child(d.error.clone().unwrap_or_else(|| "비교 실패".to_string()))
+                .into_any_element()
+        } else {
+            let compare_url = format!(
+                "https://github.com/{}/compare/{}...{}",
+                d.github, d.prod_branch, d.staging_branch
+            );
+            let mut details = format!(
+                "커밋 {} · 나갈 것 {} (티켓 {} · PR {} · 직접 커밋 {})",
+                d.ahead.unwrap_or(0),
+                pending.len(),
+                ticket_n,
+                pr_n,
+                commit_n
+            );
+            if live_n > 0 {
+                details.push_str(&format!(" · cherry-pick으로 이미 반영 {live_n}"));
+            }
+            if let Some(oldest) = d.oldest_at.as_deref() {
+                let ago = format_relative_time(oldest);
+                if !ago.is_empty() {
+                    details.push_str(&format!(" · 가장 오래된 커밋 {ago}"));
+                }
+            }
+            if let Some(pipe) = d.pipeline.as_deref().filter(|s| !s.is_empty()) {
+                details.push_str(&format!(" · staging 파이프라인 {pipe}"));
+            }
+
+            h_flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .text_size(text_badge_size())
+                .text_color(palette.text_muted)
+                .child(
+                    div()
+                        .id(("diff-compare-link", idx))
+                        .cursor_pointer()
+                        .font_semibold()
+                        .text_color(palette.primary)
+                        .on_click(move |_, _, cx| {
+                            cx.open_url(&compare_url);
+                        })
+                        .child(format!("{}...{}", d.prod_branch, d.staging_branch)),
+                )
+                .child(details)
+                .into_any_element()
+        };
+
+        let mut card = v_flex()
+            .w(rems(28.0))
+            .flex_grow(1.0)
+            .max_w(rems(46.0))
+            .gap_2p5()
+            .rounded_xl()
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.surface)
+            .px_5()
+            .py_4()
+            .child(badges)
+            .child(summary_el);
+
+        if let Some(hotfixes) = d.hotfixes
+            && hotfixes > 0
+        {
+            card = card.child(
+                div()
+                    .text_size(text_badge_size())
+                    .font_medium()
+                    .text_color(palette.warning.s700)
+                    .child(format!(
+                        "{}에만 있는 커밋 {}개 (staging에 없음): 전체 배포 전에 충돌 여부를 확인하세요",
+                        d.prod_branch, hotfixes
+                    )),
+            );
+        }
+
+        if let Some(via_ahead) = d.via_ahead
+            && via_ahead > 0
+        {
+            let via_name = rule
+                .and_then(|r| r.via.as_deref())
+                .unwrap_or("via");
+            card = card.child(
+                div()
+                    .text_size(text_badge_size())
+                    .font_medium()
+                    .text_color(palette.warning.s700)
+                    .child(format!(
+                        "{via_name}에 {} 미반영 커밋 {via_ahead}개",
+                        d.prod_branch
+                    )),
+            );
+        }
+
+        // Collapsible AI memo
+        if let Some(note_md) = d.note_md.as_deref().filter(|s| !s.trim().is_empty()) {
+            let default_open = note_fresh && d.note_level.as_deref() != Some("ok");
+            let expanded = rel_state.is_note_expanded(&d.repo, default_open);
+            let repo_toggle = d.repo.clone();
+            let note_ago = d
+                .note_at
+                .as_deref()
+                .map(format_relative_time)
+                .unwrap_or_default();
+            card = card.child(
+                v_flex()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.grey.s50)
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .id(("diff-note-toggle", idx))
+                            .cursor_pointer()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(text_badge_size())
+                            .font_semibold()
+                            .text_color(palette.text_main)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.release_state.toggle_note(&repo_toggle, default_open);
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(rems(0.85)),
+                            )
+                            .child(format!("AI 메모 ({note_ago})")),
+                    )
+                    .when(expanded, |note_box| {
+                        note_box.child(
+                            div()
+                                .text_size(text_badge_size())
+                                .text_color(palette.text_main)
+                                .child(note_md.to_string()),
+                        )
+                    }),
+            );
+        }
+
+        // Collapsible items list
+        if !items.is_empty() {
+            let expanded = rel_state.expanded_diff_items.contains(&d.repo);
+            let repo_toggle = d.repo.clone();
+            let mut items_box = v_flex().gap_1p5().child(
+                h_flex()
+                    .id(("diff-items-toggle", idx))
+                    .cursor_pointer()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(text_badge_size())
+                    .font_semibold()
+                    .text_color(palette.text_main)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.release_state.toggle_items(&repo_toggle);
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(rems(0.85)),
+                    )
+                    .child(format!("포함 항목 {}", items.len())),
+            );
+            if expanded {
+                let mut list = v_flex().gap_1().pl_2();
+                for (item_idx, item) in items.iter().enumerate() {
+                    list = list.child(render_diff_item_line(
+                        idx * 1_000 + item_idx,
+                        item,
+                        &d.github,
+                        &palette,
+                    ));
+                }
+                items_box = items_box.child(list);
+            }
+            card = card.child(items_box);
+        }
+
+        if !pending.is_empty()
+            && let Some(r) = rule
+        {
+            let train_label = if r.train {
+                format!("평일 {release_at} 자동 배포 대상")
+            } else {
+                "자동 배포 없음".to_string()
+            };
+            let btn = render_all_deploy_button(
+                "diff-all-ask",
+                "diff-all-confirm",
+                idx,
+                &d.repo,
+                r,
+                dashboard,
+                rel_state,
+                &palette,
+                cx,
+            );
+            card = card.child(
+                v_flex()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(text_badge_size())
+                                    .text_color(palette.text_muted)
+                                    .child(train_label),
+                            )
+                            .when_some(btn, |row, b| row.child(b)),
+                    ),
+            );
+        }
+
+        grid = grid.child(card);
+    }
+
+    v_flex().w_full().gap_3().child(header).child(grid).into_any_element()
+}
+
+fn render_diff_item_line(
+    item_id: usize,
+    item: &DiffItem,
+    github: &str,
+    palette: &TpPalette,
+) -> AnyElement {
+    let is_live = item.live.unwrap_or(false);
+    let text_color = if is_live {
+        palette.text_muted
+    } else {
+        palette.text_main
+    };
+
+    let (ref_label, ref_url) = if let Some(num) = item.number {
+        (
+            format!("#{num}"),
+            format!("https://github.com/{github}/pull/{num}"),
+        )
+    } else {
+        let short_sha: String = item.sha.chars().take(7).collect();
+        (
+            short_sha,
+            format!("https://github.com/{github}/commit/{}", item.sha),
+        )
+    };
+
+    let kind_el: AnyElement = if item.kind == "ticket"
+        && let Some(url) = item.url.clone()
+    {
+        let key_text = item.key.clone().unwrap_or_else(|| "티켓".to_string());
+        div()
+            .id(("diff-item-ticket", item_id))
+            .cursor_pointer()
+            .flex_shrink_0()
+            .text_color(palette.primary)
+            .on_click(move |_, _, cx| {
+                cx.open_url(&url);
+            })
+            .child(key_text)
+            .into_any_element()
+    } else {
+        let kind_label = match item.kind.as_str() {
+            "pr" => "PR",
+            "commit" => "직접 커밋",
+            _ => "머지",
+        };
+        div()
+            .flex_shrink_0()
+            .text_color(palette.text_muted)
+            .child(kind_label)
+            .into_any_element()
+    };
+
+    let title_text = item
+        .title
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(item.msg.as_deref())
+        .unwrap_or("")
+        .to_string();
+
+    h_flex()
+        .gap_2()
+        .items_start()
+        .text_size(text_badge_size())
+        .text_color(text_color)
+        .child(
+            div()
+                .id(("diff-item-ref", item_id))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .text_color(palette.primary)
+                .on_click(move |_, _, cx| {
+                    cx.open_url(&ref_url);
+                })
+                .child(ref_label),
+        )
+        .child(kind_el)
+        .child(div().flex_1().min_w_0().child(title_text))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_live_releases_section(
+    live: &[&Release],
+    rules: &BTreeMap<String, DeployRule>,
+    modes: &HashMap<String, String>,
+    tickets_by_gid: &HashMap<&str, &Ticket>,
+    rel_state: &ReleaseViewState,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let mut rows = v_flex()
+        .w_full()
+        .rounded_xl()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .overflow_hidden();
+
+    for (idx, r) in live.iter().enumerate() {
+        let prs = parse_release_prs(r.prs_json.as_deref());
+        let (status_label, status_tone) = release_status_meta(&r.status);
+        let rel_bump = release_bump(r);
+        let show_bump = rel_bump.is_some_and(|b| {
+            b != VersionBump::Patch
+                || rules
+                    .get(&r.repo)
+                    .is_some_and(DeployRule::supports_version_bump)
+                || r.version.as_deref().is_some_and(|s| !s.is_empty())
+        });
+        let mode_label = r
+            .mode
+            .as_deref()
+            .map(|m| modes.get(m).map(String::as_str).unwrap_or(m))
+            .unwrap_or("평일 자동 배포");
+        let version_suffix = r
+            .version
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|v| format!(" v{v}"))
+            .unwrap_or_default();
+        let req_ago = r
+            .requested_at
+            .as_deref()
+            .or(r.started_at.as_deref())
+            .map(format_relative_time)
+            .unwrap_or_else(|| "-".to_string());
+
+        let can_cancel =
+            r.status == "requested" || (r.status == "pending" && r.mode.is_none());
+        let confirming_cancel =
+            rel_state.confirm_action == Some(ReleaseConfirmAction::CancelDeploy(r.id));
+
+        let mut target_row = h_flex().flex_wrap().items_center().gap_2();
+        if let Some(tgid) = r.ticket_gid.as_deref() {
+            if let Some(t) = tickets_by_gid.get(tgid) {
+                let url = t.url.clone();
+                let key = t.key.clone();
+                target_row = target_row.child(
+                    div()
+                        .id(("live-rel-ticket", idx))
+                        .cursor_pointer()
+                        .text_size(text_badge_size())
+                        .font_semibold()
+                        .text_color(palette.primary)
+                        .on_click(move |_, _, cx| {
+                            cx.open_url(&url);
+                        })
+                        .child(key),
+                );
+            } else {
+                target_row = target_row.child(
+                    div()
+                        .text_size(text_badge_size())
+                        .text_color(palette.text_muted)
+                        .child(tgid.to_string()),
+                );
+            }
+        }
+        if r.ticket_gid.is_none() || r.mode.as_deref() == Some("promote") {
+            for (p_idx, p) in prs.iter().enumerate() {
+                let url = p.url.clone();
+                target_row = target_row.child(
+                    div()
+                        .id(("live-rel-pr", idx * 100 + p_idx))
+                        .cursor_pointer()
+                        .text_size(text_badge_size())
+                        .text_color(palette.primary)
+                        .on_click(move |_, _, cx| {
+                            cx.open_url(&url);
+                        })
+                        .child(format!("#{}", p.number)),
+                );
+            }
+        }
+        if let Some(rel_pr) = r.release_pr_url.clone() {
+            let num = rel_pr.rsplit('/').next().unwrap_or("PR").to_string();
+            target_row = target_row.child(
+                div()
+                    .id(("live-rel-pr-url", idx))
+                    .cursor_pointer()
+                    .text_size(text_badge_size())
+                    .text_color(palette.primary)
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(&rel_pr);
+                    })
+                    .child(format!("#{num}")),
+            );
+        }
+
+        let cancel_el = can_cancel.then(|| {
+            let rel_id = r.id;
+            if confirming_cancel {
+                let msg = if r.mode.is_some() {
+                    "이 배포 요청을 취소할까요?"
+                } else {
+                    "이 레포의 오늘 자동 배포를 취소할까요? PR은 staging에 남아 다음 자동 배포에 다시 들어가요."
+                };
+                v_flex()
+                    .gap_1p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.warning.s200)
+                    .bg(palette.warning.s50)
+                    .p_2p5()
+                    .child(
+                        div()
+                            .text_size(text_badge_size())
+                            .text_color(palette.text_main)
+                            .child(msg),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new(("live-cancel-ok", idx))
+                                    .danger()
+                                    .small()
+                                    .disabled(rel_state.busy)
+                                    .label(if r.mode.is_some() {
+                                        "요청 취소"
+                                    } else {
+                                        "배포 취소"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.cancel_deploy_request(rel_id, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("live-cancel-no", idx))
+                                    .secondary()
+                                    .small()
+                                    .label("닫기")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.release_state.confirm_action = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                Button::new(("live-cancel-ask", idx))
+                    .secondary()
+                    .small()
+                    .disabled(rel_state.busy)
+                    .label("취소")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.release_state.confirm_action =
+                            Some(ReleaseConfirmAction::CancelDeploy(rel_id));
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
+        });
+
+        rows = rows.child(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py_3()
+                .when(idx > 0, |row| row.border_t_1().border_color(palette.border))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .text_size(text_badge_size())
+                                .text_color(palette.text_muted)
+                                .child(format!("#{}", r.id)),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .child(format!("{mode_label}{version_suffix}")),
+                        )
+                        .when(show_bump, |row| {
+                            if let Some(b) = rel_bump {
+                                row.child(pill_badge(
+                                    b.as_str(),
+                                    tone_to_pill(bump_tone(b)),
+                                    palette,
+                                    None,
+                                ))
+                            } else {
+                                row
+                            }
+                        })
+                        .child(pill_badge(r.repo.clone(), PillTone::Neutral, palette, None))
+                        .child(target_row)
+                        .child(pill_badge(
+                            status_label,
+                            tone_to_pill(status_tone),
+                            palette,
+                            None,
+                        ))
+                        .when_some(r.step.clone().filter(|s| !s.is_empty()), |row, step| {
+                            row.child(
+                                div()
+                                    .text_size(text_badge_size())
+                                    .text_color(palette.text_muted)
+                                    .child(step),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(text_badge_size())
+                                .text_color(palette.text_muted)
+                                .child(req_ago),
+                        ),
+                )
+                .when_some(cancel_el, |row, el| row.child(el)),
+        );
+    }
+
+    v_flex()
+        .w_full()
+        .gap_3()
+        .child(
+            div()
+                .text_base()
+                .font_bold()
+                .text_color(palette.text_main)
+                .child("진행 중"),
+        )
+        .child(rows)
+        .into_any_element()
+}
+
+fn render_ticket_deploys_section(
+    dashboard: &DashboardState,
+    cands: &[tp_core::ReleaseCandidate],
+    rules: &BTreeMap<String, DeployRule>,
+    rel_state: &ReleaseViewState,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let header = div()
+        .text_base()
+        .font_bold()
+        .text_color(palette.text_main)
+        .child("티켓 배포");
+
+    if cands.is_empty() {
+        return v_flex()
+            .w_full()
+            .gap_3()
+            .child(header)
+            .child(
+                div()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .p_5()
+                    .text_center()
+                    .text_sm()
+                    .text_color(palette.text_muted)
+                    .child("AI 리뷰 \"괜찮음\"을 받았거나 배포를 기다리는 staging PR이 여기에 나와요."),
+            )
+            .into_any_element();
+    }
+
+    let mut list = v_flex()
+        .w_full()
+        .rounded_xl()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .overflow_hidden();
+
+    for (idx, cand) in cands.iter().enumerate() {
+        let t = &cand.ticket;
+        let pr = &cand.pr;
+        let (st_label, st_tone) = stage_meta(&t.stage);
+        let t_url = t.url.clone();
+        let pr_url = pr.url.clone();
+        let base_str = pr.base.as_deref().unwrap_or("-");
+
+        let actions = render_ticket_deploy_actions(
+            idx,
+            t,
+            pr,
+            cand.staged,
+            dashboard,
+            rules,
+            rel_state,
+            palette,
+            cx,
+        );
+
+        list = list.child(
+            v_flex()
+                .w_full()
+                .gap_2p5()
+                .px_4()
+                .py_3p5()
+                .when(idx > 0, |row| row.border_t_1().border_color(palette.border))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .id(("rel-cand-ticket", idx))
+                                        .cursor_pointer()
+                                        .text_size(text_secondary_size())
+                                        .font_semibold()
+                                        .text_color(palette.primary)
+                                        .on_click(move |_, _, cx| {
+                                            cx.open_url(&t_url);
+                                        })
+                                        .child(t.key.clone()),
+                                )
+                                .child(pill_badge(
+                                    st_label,
+                                    tone_to_pill(st_tone),
+                                    palette,
+                                    None,
+                                ))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(palette.text_main)
+                                        .child(t.name.clone()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_shrink_0()
+                                .child(pill_badge(
+                                    pr.repo.clone(),
+                                    PillTone::Neutral,
+                                    palette,
+                                    None,
+                                ))
+                                .child(
+                                    div()
+                                        .id(("rel-cand-pr", idx))
+                                        .cursor_pointer()
+                                        .text_size(text_badge_size())
+                                        .font_semibold()
+                                        .text_color(palette.primary)
+                                        .on_click(move |_, _, cx| {
+                                            cx.open_url(&pr_url);
+                                        })
+                                        .child(format!("#{}", pr.number)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(text_badge_size())
+                                        .text_color(palette.text_muted)
+                                        .child(format!("→ {base_str}")),
+                                ),
+                        ),
+                )
+                .child(actions),
+        );
+    }
+
+    v_flex().w_full().gap_3().child(header).child(list).into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_ticket_deploy_actions(
+    idx: usize,
+    t: &Ticket,
+    pr: &PullRequest,
+    staged: bool,
+    dashboard: &DashboardState,
+    rules: &BTreeMap<String, DeployRule>,
+    rel_state: &ReleaseViewState,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    if !staged
+        && let Some(err) = pr.staging_deploy_error.as_deref()
+    {
+        return div()
+            .text_size(text_badge_size())
+            .text_color(palette.danger.s700)
+            .child(err.to_string())
+            .into_any_element();
+    }
+    let Some(rule) = rules.get(&pr.repo) else {
+        return div()
+            .text_size(text_badge_size())
+            .text_color(palette.text_muted)
+            .child(
+                pr.direct_deploy_error
+                    .clone()
+                    .unwrap_or_else(|| "이 레포 규칙이 없어요".to_string()),
+            )
+            .into_any_element();
+    };
+
+    let busy = rel_state.busy || live_release_of(dashboard, &t.gid).is_some();
+    let versionable = rule.supports_version_bump();
+    let current_ver = dashboard
+        .meta
+        .repo_versions
+        .get(&pr.repo)
+        .map(String::as_str);
+
+    let mut buttons: Vec<AnyElement> = Vec::new();
+
+    if !staged {
+        let can_staging = rule.has_mode("staging")
+            && rule
+                .staging
+                .as_ref()
+                .is_some_and(|s| pr.base.as_deref() == Some(s.branch.as_str()));
+        let can_preview =
+            !can_staging && rule.has_mode("staging") && rule.preview_label.is_some();
+
+        if can_staging || can_preview {
+            let confirming = matches!(
+                &rel_state.confirm_action,
+                Some(ReleaseConfirmAction::TicketStaging { ticket_gid, pr_url })
+                if ticket_gid == &t.gid && pr_url == &pr.url
+            );
+            let stg_branch = rule
+                .staging
+                .as_ref()
+                .map(|s| s.branch.clone())
+                .unwrap_or_default();
+            let preview_label = rule.preview_label.clone().unwrap_or_default();
+            if confirming {
+                let msg = if can_staging {
+                    format!("PR #{}을 {stg_branch}에 머지할까요? (5분 안에 머지)", pr.number)
+                } else {
+                    format!(
+                        "PR #{}에 {preview_label} 라벨을 달까요? 프리뷰 슬롯은 하나라 이전 프리뷰를 대체해요.",
+                        pr.number
+                    )
+                };
+                let tgid = t.gid.clone();
+                buttons.push(render_deploy_confirm_box(
+                    "rel-stg-confirm",
+                    idx,
+                    &msg,
+                    if can_staging { "staging 머지" } else { "프리뷰 배포" },
+                    false,
+                    rule,
+                    None,
+                    VersionBump::Patch,
+                    busy,
+                    palette,
+                    |_, _, _| {},
+                    move |_, this, cx| {
+                        this.submit_deploy(
+                            DeployRequest {
+                                mode: "staging".to_string(),
+                                ticket: Some(tgid.clone()),
+                                repo: None,
+                                pr_url: None,
+                                bump: None,
+                            },
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+            } else {
+                let tgid = t.gid.clone();
+                let pr_url = pr.url.clone();
+                let label = if can_staging {
+                    format!("{stg_branch} 머지")
+                } else {
+                    "프리뷰".to_string()
+                };
+                buttons.push(
+                    Button::new(("rel-stg-ask", idx))
+                        .secondary()
+                        .small()
+                        .disabled(busy)
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.release_state.confirm_action =
+                                Some(ReleaseConfirmAction::TicketStaging {
+                                    ticket_gid: tgid.clone(),
+                                    pr_url: pr_url.clone(),
+                                });
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+
+        if rule.has_mode("direct") && pr.direct_deploy_error.is_none() {
+            let asking_bump = match &rel_state.confirm_action {
+                Some(ReleaseConfirmAction::TicketDirect {
+                    ticket_gid,
+                    pr_url,
+                    bump,
+                }) if ticket_gid == &t.gid && pr_url == &pr.url => Some(*bump),
+                _ => None,
+            };
+            if let Some(bump) = asking_bump {
+                let msg = format!(
+                    "프로덕션({})에 바로 내보낼까요? {}",
+                    rule.prod.branch,
+                    rule.direct_plan(pr, "direct")
+                );
+                let tgid_b = t.gid.clone();
+                let pr_url_b = pr.url.clone();
+                let tgid_c = t.gid.clone();
+                buttons.push(render_deploy_confirm_box(
+                    "rel-dir-confirm",
+                    idx,
+                    &msg,
+                    "prod 배포",
+                    versionable,
+                    rule,
+                    current_ver,
+                    bump,
+                    busy,
+                    palette,
+                    move |next_bump, this, cx| {
+                        this.release_state.confirm_action =
+                            Some(ReleaseConfirmAction::TicketDirect {
+                                ticket_gid: tgid_b.clone(),
+                                pr_url: pr_url_b.clone(),
+                                bump: next_bump,
+                            });
+                        cx.notify();
+                    },
+                    move |chosen, this, cx| {
+                        this.submit_deploy(
+                            DeployRequest {
+                                mode: "direct".to_string(),
+                                ticket: Some(tgid_c.clone()),
+                                repo: None,
+                                pr_url: None,
+                                bump: versionable.then_some(chosen),
+                            },
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+            } else {
+                let tgid = t.gid.clone();
+                let pr_url = pr.url.clone();
+                buttons.push(
+                    Button::new(("rel-dir-ask", idx))
+                        .primary()
+                        .small()
+                        .disabled(busy)
+                        .label("prod 직행")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.release_state.confirm_action =
+                                Some(ReleaseConfirmAction::TicketDirect {
+                                    ticket_gid: tgid.clone(),
+                                    pr_url: pr_url.clone(),
+                                    bump: VersionBump::Patch,
+                                });
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+    }
+
+    if staged && rule.has_mode("promote") {
+        if pr.awaiting_milestone_round.unwrap_or(false) {
+            return div()
+                .text_size(text_badge_size())
+                .text_color(palette.text_muted)
+                .child("다음 마일스톤 PR 머지 대기")
+                .into_any_element();
+        }
+        let asking_bump = match &rel_state.confirm_action {
+            Some(ReleaseConfirmAction::TicketPromote {
+                ticket_gid,
+                pr_url,
+                bump,
+            }) if ticket_gid == &t.gid && pr_url == &pr.url => Some(*bump),
+            _ => None,
+        };
+        if let Some(bump) = asking_bump {
+            let msg = format!(
+                "PR #{}을 프로덕션({})에 내보낼까요? {}",
+                pr.number,
+                rule.prod.branch,
+                rule.direct_plan(pr, "promote")
+            );
+            let tgid_b = t.gid.clone();
+            let pr_url_b = pr.url.clone();
+            let tgid_c = t.gid.clone();
+            let pr_url_c = pr.url.clone();
+            buttons.push(render_deploy_confirm_box(
+                "rel-pro-confirm",
+                idx,
+                &msg,
+                "prod 반영",
+                versionable,
+                rule,
+                current_ver,
+                bump,
+                busy,
+                palette,
+                move |next_bump, this, cx| {
+                    this.release_state.confirm_action =
+                        Some(ReleaseConfirmAction::TicketPromote {
+                            ticket_gid: tgid_b.clone(),
+                            pr_url: pr_url_b.clone(),
+                            bump: next_bump,
+                        });
+                    cx.notify();
+                },
+                move |chosen, this, cx| {
+                    this.submit_deploy(
+                        DeployRequest {
+                            mode: "promote".to_string(),
+                            ticket: Some(tgid_c.clone()),
+                            repo: None,
+                            pr_url: Some(pr_url_c.clone()),
+                            bump: versionable.then_some(chosen),
+                        },
+                        cx,
+                    );
+                },
+                cx,
+            ));
+        } else {
+            let tgid = t.gid.clone();
+            let pr_url = pr.url.clone();
+            buttons.push(
+                Button::new(("rel-pro-ask", idx))
+                    .primary()
+                    .small()
+                    .disabled(busy)
+                    .label("prod 반영")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.release_state.confirm_action =
+                            Some(ReleaseConfirmAction::TicketPromote {
+                                ticket_gid: tgid.clone(),
+                                pr_url: pr_url.clone(),
+                                bump: VersionBump::Patch,
+                            });
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+    }
+
+    if buttons.is_empty() {
+        return div()
+            .text_size(text_badge_size())
+            .text_color(palette.text_muted)
+            .child(
+                pr.direct_deploy_error
+                    .clone()
+                    .unwrap_or_else(|| "이 레포 규칙에 없는 방식".to_string()),
+            )
+            .into_any_element();
+    }
+
+    let mut row = h_flex().flex_wrap().items_start().gap_2();
+    for b in buttons {
+        row = row.child(b);
+    }
+    row.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_repo_rules_section(
+    dashboard: &DashboardState,
+    rules: &BTreeMap<String, DeployRule>,
+    modes: &HashMap<String, String>,
+    release_at: &str,
+    rel_state: &ReleaseViewState,
+    theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = theme.palette;
+    let mut grid = h_flex().w_full().flex_wrap().items_stretch().gap_3();
+
+    for (idx, (name, r)) in rules.iter().enumerate() {
+        let chain = r.branch_flow();
+        let mut header_badges = h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .mr_1()
+                    .text_sm()
+                    .font_bold()
+                    .text_color(palette.text_main)
+                    .child(name.clone()),
+            );
+        if r.train {
+            header_badges = header_badges.child(pill_badge(
+                format!("평일 {release_at} 자동 배포"),
+                PillTone::Info,
+                &palette,
+                None,
+            ));
+        }
+        if r.prod.release.unwrap_or(false) {
+            header_badges =
+                header_badges.child(pill_badge("GitHub Release", PillTone::Primary, &palette, None));
+        }
+        if r.version.as_deref().is_some_and(|s| !s.is_empty()) {
+            header_badges =
+                header_badges.child(pill_badge("버전 태그", PillTone::Primary, &palette, None));
+        }
+        if !r.merge.is_empty() {
+            header_badges = header_badges.child(pill_badge(
+                r.merge.clone(),
+                PillTone::Neutral,
+                &palette,
+                None,
+            ));
+        }
+
+        let mut chain_row = h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .text_size(text_badge_size())
+            .text_color(palette.text_muted);
+        for (b_idx, branch) in chain.iter().enumerate() {
+            if b_idx > 0 {
+                chain_row = chain_row.child("→");
+            }
+            chain_row = chain_row.child(
+                div()
+                    .rounded_md()
+                    .bg(palette.grey.s100)
+                    .px_1p5()
+                    .py_0p5()
+                    .font_family(theme.typography.mono_family.clone())
+                    .font_semibold()
+                    .text_color(palette.text_main)
+                    .child(branch.clone()),
+            );
+            if *branch == r.prod.branch {
+                chain_row = chain_row.child("(prod)");
+            } else if r.staging.as_ref().is_some_and(|s| s.branch == *branch) {
+                chain_row = chain_row.child("(테스트)");
+            }
+        }
+        if r.staging.is_none()
+            && let Some(pl) = r.preview_label.as_deref().filter(|s| !s.is_empty())
+        {
+            chain_row = chain_row.child(format!("· 테스트: PR 라벨 {pl}"));
+        }
+
+        let mut mode_badges = h_flex().flex_wrap().gap_1();
+        for m in &r.modes {
+            let label = modes.get(m).cloned().unwrap_or_else(|| m.clone());
+            mode_badges = mode_badges.child(pill_badge(label, PillTone::Success, &palette, None));
+        }
+
+        let all_btn = render_all_deploy_button(
+            "rule-all-ask",
+            "rule-all-confirm",
+            idx,
+            name,
+            r,
+            dashboard,
+            rel_state,
+            &palette,
+            cx,
+        );
+
+        let mut card = v_flex()
+            .w(rems(22.0))
+            .flex_grow(1.0)
+            .max_w(rems(34.0))
+            .gap_2p5()
+            .rounded_xl()
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.surface)
+            .px_5()
+            .py_4()
+            .child(header_badges)
+            .child(chain_row)
+            .child(
+                div()
+                    .text_size(text_badge_size())
+                    .text_color(palette.text_muted)
+                    .child(format!("반영 확인: {}", r.verify_text())),
+            )
+            .child(mode_badges)
+            .when_some(r.note.clone().filter(|s| !s.is_empty()), |c, note| {
+                c.child(
+                    div()
+                        .text_size(text_badge_size())
+                        .text_color(palette.text_muted)
+                        .child(note),
+                )
+            });
+
+        if let Some(stg) = &r.staging
+            && r.has_mode("all")
+        {
+            card = card.child(
+                h_flex()
+                    .mt_auto()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        div()
+                            .text_size(text_badge_size())
+                            .text_color(palette.text_muted)
+                            .child(format!("{} 대기 PR {}", stg.branch, staged_count(dashboard, name))),
+                    )
+                    .when_some(all_btn, |row, b| row.child(b)),
+            );
+        }
+
+        grid = grid.child(card);
+    }
+
+    v_flex()
+        .w_full()
+        .gap_3()
+        .child(
+            div()
+                .text_base()
+                .font_bold()
+                .text_color(palette.text_main)
+                .child("레포별 규칙"),
+        )
+        .child(grid)
+        .into_any_element()
+}
+
+fn render_train_section(
+    dashboard: &DashboardState,
+    train_repos: &[String],
+    release_at: &str,
+    hold: bool,
+    rel_state: &ReleaseViewState,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let total_train_staged: usize = train_repos
+        .iter()
+        .map(|name| staged_count(dashboard, name))
+        .sum();
+    let approving_count = dashboard
+        .tickets
+        .iter()
+        .filter(|t| t.stage == "approving")
+        .count();
+    let confirming_hold = matches!(
+        rel_state.confirm_action,
+        Some(ReleaseConfirmAction::ToggleHold(_))
+    );
+
+    let hold_control: AnyElement = if confirming_hold {
+        let next_hold = !hold;
+        let msg = if hold {
+            "배포 보류를 해제할까요? 다음 평일 10:00에 배포돼요."
+        } else {
+            "다음 배포를 보류할까요? 해제할 때까지 평일 배포가 멈춰요."
+        };
+        v_flex()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette.primary_scale.s200)
+            .bg(palette.primary_scale.s50)
+            .p_2p5()
+            .child(
+                div()
+                    .text_size(text_badge_size())
+                    .text_color(palette.text_main)
+                    .child(msg),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("release-hold-confirm")
+                            .primary()
+                            .small()
+                            .disabled(rel_state.busy)
+                            .label(if hold { "보류 해제" } else { "보류" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_release_hold(next_hold, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("release-hold-cancel")
+                            .secondary()
+                            .small()
+                            .label("취소")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.release_state.confirm_action = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        let btn = if hold {
+            Button::new("release-hold-ask").primary()
+        } else {
+            Button::new("release-hold-ask").secondary()
+        };
+        btn.small()
+            .disabled(rel_state.busy)
+            .label(if hold { "보류 해제" } else { "배포 보류" })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.release_state.confirm_action = Some(ReleaseConfirmAction::ToggleHold(!hold));
+                cx.notify();
+            }))
+            .into_any_element()
+    };
+
+    let train_desc = if train_repos.is_empty() {
+        format!("평일 {release_at} 자동 배포 대상 레포가 없어요.")
+    } else {
+        format!(
+            "{}: staging에 승인 머지된 PR을 평일 {release_at}에 staging → main으로 내보내요. 승인 안 된 커밋이 섞여 있으면 그날은 중단해요.",
+            train_repos.join(", ")
+        )
+    };
+
+    v_flex()
+        .w_full()
+        .gap_2p5()
+        .child(
+            div()
+                .text_base()
+                .font_bold()
+                .text_color(palette.text_main)
+                .child("평일 자동 배포"),
+        )
+        .child(
+            div()
+                .text_size(text_secondary_size())
+                .text_color(palette.text_muted)
+                .child(train_desc),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_stretch()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .w(rems(18.0))
+                        .flex_grow(1.0)
+                        .gap_1()
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .px_5()
+                        .py_4()
+                        .child(
+                            div()
+                                .text_size(text_badge_size())
+                                .font_medium()
+                                .text_color(palette.text_muted)
+                                .child("다음 배포"),
+                        )
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_bold()
+                                .text_color(if hold {
+                                    palette.text_muted
+                                } else {
+                                    palette.text_main
+                                })
+                                .child(format_next_release_time(&dashboard.meta.next_release_at)),
+                        )
+                        .child(
+                            div()
+                                .text_size(text_badge_size())
+                                .text_color(palette.text_muted)
+                                .child(if hold {
+                                    "보류 중: 해제할 때까지 배포하지 않아요"
+                                } else {
+                                    "10:00~12:00 사이 5분 주기로 시작"
+                                }),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .w(rems(18.0))
+                        .flex_grow(1.0)
+                        .gap_1()
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .px_5()
+                        .py_4()
+                        .child(
+                            div()
+                                .text_size(text_badge_size())
+                                .font_medium()
+                                .text_color(palette.text_muted)
+                                .child("자동 배포 레포의 staging 대기 PR"),
+                        )
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_bold()
+                                .text_color(palette.primary)
+                                .child(total_train_staged.to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_size(text_badge_size())
+                                .text_color(palette.text_muted)
+                                .child(format!("머지 진행 중 {approving_count}")),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .w(rems(18.0))
+                        .flex_grow(1.0)
+                        .justify_between()
+                        .gap_3()
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .px_5()
+                        .py_4()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(text_badge_size())
+                                        .font_medium()
+                                        .text_color(palette.text_muted)
+                                        .child("배포 보류"),
+                                )
+                                .when(hold, |row| {
+                                    row.child(pill_badge(
+                                        "보류 중",
+                                        PillTone::Warning,
+                                        palette,
+                                        None,
+                                    ))
+                                }),
+                        )
+                        .child(hold_control),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_history_section(
+    history: &[&Release],
+    rules: &BTreeMap<String, DeployRule>,
+    modes: &HashMap<String, String>,
+    palette: &TpPalette,
+) -> AnyElement {
+    let header = div()
+        .text_base()
+        .font_bold()
+        .text_color(palette.text_main)
+        .child("배포 이력");
+
+    if history.is_empty() {
+        return v_flex()
+            .w_full()
+            .gap_3()
+            .child(header)
+            .child(
+                div()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .p_5()
+                    .text_center()
+                    .text_sm()
+                    .text_color(palette.text_muted)
+                    .child("아직 배포 이력이 없어요."),
+            )
+            .into_any_element();
+    }
+
+    let mut list = v_flex()
+        .w_full()
+        .rounded_xl()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .overflow_hidden();
+
+    for (idx, r) in history.iter().enumerate() {
+        let prs = parse_release_prs(r.prs_json.as_deref());
+        let (st_label, st_tone) = release_status_meta(&r.status);
+        let rel_bump = release_bump(r);
+        let show_bump = rel_bump.is_some_and(|b| {
+            b != VersionBump::Patch
+                || rules
+                    .get(&r.repo)
+                    .is_some_and(DeployRule::supports_version_bump)
+                || r.version.as_deref().is_some_and(|s| !s.is_empty())
+        });
+        let mode_label = r
+            .mode
+            .as_deref()
+            .map(|m| modes.get(m).map(String::as_str).unwrap_or(m))
+            .unwrap_or("평일 자동");
+        let version_suffix = r
+            .version
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|v| format!(" v{v}"))
+            .unwrap_or_default();
+        let finished_ago = r
+            .finished_at
+            .as_deref()
+            .map(format_relative_time)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".to_string());
+
+        let mut pr_links = h_flex().flex_wrap().items_center().gap_1p5();
+        for (p_idx, p) in prs.iter().enumerate() {
+            let url = p.url.clone();
+            pr_links = pr_links.child(
+                div()
+                    .id(("hist-pr-link", idx * 100 + p_idx))
+                    .cursor_pointer()
+                    .text_size(text_badge_size())
+                    .text_color(palette.primary)
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(&url);
+                    })
+                    .child(format!("#{}", p.number)),
+            );
+        }
+
+        list = list.child(
+            v_flex()
+                .w_full()
+                .gap_1()
+                .px_4()
+                .py_3()
+                .when(idx > 0, |row| row.border_t_1().border_color(palette.border))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(text_badge_size())
+                                        .text_color(palette.text_muted)
+                                        .child(r.day.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(text_secondary_size())
+                                        .font_semibold()
+                                        .text_color(palette.text_main)
+                                        .child(format!("{mode_label}{version_suffix}")),
+                                )
+                                .when(show_bump, |row| {
+                                    if let Some(b) = rel_bump {
+                                        row.child(pill_badge(
+                                            b.as_str(),
+                                            tone_to_pill(bump_tone(b)),
+                                            palette,
+                                            None,
+                                        ))
+                                    } else {
+                                        row
+                                    }
+                                })
+                                .child(pill_badge(
+                                    if r.repo.is_empty() {
+                                        "-".to_string()
+                                    } else {
+                                        r.repo.clone()
+                                    },
+                                    PillTone::Neutral,
+                                    palette,
+                                    None,
+                                ))
+                                .child(pill_badge(
+                                    st_label,
+                                    tone_to_pill(st_tone),
+                                    palette,
+                                    None,
+                                ))
+                                .child(pr_links)
+                                .when_some(r.release_pr_url.clone(), |row, url| {
+                                    let num = url.rsplit('/').next().unwrap_or("PR").to_string();
+                                    row.child(
+                                        div()
+                                            .id(("hist-rel-pr", idx))
+                                            .cursor_pointer()
+                                            .text_size(text_badge_size())
+                                            .text_color(palette.primary)
+                                            .on_click(move |_, _, cx| {
+                                                cx.open_url(&url);
+                                            })
+                                            .child(format!("배포 PR #{num}")),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(text_badge_size())
+                                .text_color(palette.text_muted)
+                                .child(finished_ago),
+                        ),
+                )
+                .when_some(r.reason.clone().filter(|s| !s.trim().is_empty()), |row, reason| {
+                    row.child(
+                        div()
+                            .text_size(text_badge_size())
+                            .text_color(palette.text_muted)
+                            .child(reason),
+                    )
+                }),
+        );
+    }
+
+    v_flex().w_full().gap_3().child(header).child(list).into_any_element()
+}
+
+fn render_loading_or_error(
+    shell: &DesktopShell,
+    header: impl IntoElement,
+    palette: &TpPalette,
+) -> AnyElement {
+    let (title, detail, is_err) = match &shell.active_status_error {
+        Some((tp_core::ProfileConnectionStatus::Unauthorized, msg)) => {
+            ("서버 인증이 필요해요".to_string(), msg.clone(), true)
+        }
+        Some((tp_core::ProfileConnectionStatus::Offline, msg)) => {
+            ("서버에 연결할 수 없어요".to_string(), msg.clone(), true)
+        }
+        _ => (
+            "배포 상태를 불러오는 중이에요…".to_string(),
+            "활성 서버에 연결되면 배포 현황이 표시돼요.".to_string(),
+            false,
+        ),
+    };
+
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .p_6()
+        .gap_4()
+        .child(header)
+        .child(
+            v_flex()
+                .w_full()
+                .max_w(rems(42.))
+                .gap_2p5()
+                .rounded_xl()
+                .border_1()
+                .border_color(if is_err {
+                    palette.danger.s200
+                } else {
+                    palette.border
+                })
+                .bg(palette.surface)
+                .p_6()
+                .child(
+                    div()
+                        .text_base()
+                        .font_semibold()
+                        .text_color(if is_err {
+                            palette.danger.s700
+                        } else {
+                            palette.text_main
+                        })
+                        .child(title),
+                )
+                .child(div().text_sm().text_color(palette.text_muted).child(detail)),
+        )
+        .into_any_element()
+}

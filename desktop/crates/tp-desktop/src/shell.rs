@@ -6,7 +6,12 @@ use crate::compat_banner::{
     render_app_update_banner, render_compatibility_banner, render_compatibility_modal,
 };
 use crate::inbox_view::{InboxViewState, render_inbox_view};
+use crate::milestones_view::{
+    MilestonesViewState, OtherSubtasksConflictModal, render_milestones_view,
+    render_other_subtasks_modal,
+};
 use crate::profile_modal::{DeviceFlowState, ProbeState, ProfileModalState, render_profile_modal};
+use crate::release_view::{ReleaseViewState, render_release_view};
 use crate::settings_view::{AppUpdatePhase, AppUpdateState, render_settings_view};
 use crate::switcher::{render_switcher_dropdown, render_switcher_trigger};
 use crate::theme::{ThemePreference, TpTheme, apply_tp_theme, profile_color_tokens};
@@ -28,19 +33,19 @@ use tokio::sync::mpsc;
 use tp_core::{
     ActiveProfileSession, ActiveProfileStreamEvent, ApiClientConfig, AppUpdater, ApproveRequest,
     CHAT_FALLBACK_POLL_DELAY_MS, ChatLiveTurn, ChatMessagesResponse, ChatStreamConnection,
-    ChatStreamEvent, ChatThreadSyncAction, Conversation, DEFAULT_UI_SCALE_PERCENT, DashboardState,
-    DeviceLoginPollResult, DownloadProgress, DownloadedUpdate, EvaluateCapabilitiesOptions,
-    InboxDestination, InboxPriorityFilter, InboxScope, InboxTarget, LanMeOutcome,
-    MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, MultiInboxHub, MultiInboxProfileInput,
-    MultiInboxSnapshot, ProfileConnectionStatus, ProfileStore, Project, ReplyRequest, ServerMeta,
-    ServerMetaProbe, ServerProfile, TpClient, UpdateCheckResult, UpsertProfileInput,
-    active_turn_role, apply_done_to_thread, apply_downloaded_update,
-    build_compatibility_dismiss_key, encode_hash_segment, evaluate_server_capabilities,
-    latest_readable_assistant_message_id, mark_inbox_target_read, mark_multi_profile_all_read,
-    mark_multi_profile_info_read, merge_scoped_inbox, normalize_profile_url,
-    normalize_ui_scale_percent, plan_chat_thread_sync, plan_open_inbox_item,
-    preflight_update_install, profile_web_url, sort_projects_with_stars, step_ui_scale_down,
-    step_ui_scale_up, summarize_profile_switcher,
+    ChatStreamEvent, ChatThreadSyncAction, Conversation, CoreError, DEFAULT_UI_SCALE_PERCENT,
+    DashboardState, DeployRequest, DevCheck, DeviceLoginPollResult, DownloadProgress,
+    DownloadedUpdate, EvaluateCapabilitiesOptions, InboxDestination, InboxPriorityFilter,
+    InboxScope, InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT,
+    MultiInboxHub, MultiInboxProfileInput, MultiInboxSnapshot, ProfileConnectionStatus,
+    ProfileStore, Project, ReplyRequest, ServerMeta, ServerMetaProbe, ServerProfile, TpClient,
+    UpdateCheckResult, UpsertProfileInput, active_turn_role, apply_done_to_thread,
+    apply_downloaded_update, build_compatibility_dismiss_key, decode_hash_segment,
+    encode_hash_segment, evaluate_server_capabilities, find_milestone, latest_readable_assistant_message_id,
+    mark_inbox_target_read, mark_multi_profile_all_read, mark_multi_profile_info_read,
+    merge_scoped_inbox, normalize_profile_url, normalize_ui_scale_percent, plan_chat_thread_sync,
+    plan_open_inbox_item, preflight_update_install, profile_web_url, sort_projects_with_stars,
+    step_ui_scale_down, step_ui_scale_up, summarize_profile_switcher,
 };
 
 gpui_kit::actions!(tp_desktop, [ZoomIn, ZoomOut, ZoomReset]);
@@ -75,6 +80,7 @@ pub fn display_app_version() -> String {
 pub enum ProjectTab {
     Chat,
     Board,
+    Milestones,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +91,10 @@ pub enum NavRoute {
         ticket_gid: Option<String>,
         project_id: Option<String>,
     },
+    Milestones {
+        milestone_gid: Option<String>,
+    },
+    Release,
     Project {
         project_id: String,
         tab: ProjectTab,
@@ -107,6 +117,13 @@ impl NavRoute {
                 }
                 _ => "#board".to_string(),
             },
+            Self::Milestones { milestone_gid } => match milestone_gid {
+                Some(gid) if !gid.trim().is_empty() => {
+                    format!("#milestones/{}", encode_hash_segment(gid.trim()))
+                }
+                _ => "#milestones".to_string(),
+            },
+            Self::Release => "#release".to_string(),
             Self::Project {
                 project_id,
                 tab,
@@ -124,6 +141,7 @@ impl NavRoute {
                         _ => format!("#projects/{enc_pid}/chat"),
                     },
                     ProjectTab::Board => format!("#projects/{enc_pid}/board"),
+                    ProjectTab::Milestones => format!("#projects/{enc_pid}/milestones"),
                 }
             }
             Self::Settings => "#settings".to_string(),
@@ -138,6 +156,11 @@ impl NavRoute {
                 Some(key) if !key.trim().is_empty() => format!("보드 · {}", key.trim()),
                 _ => "보드".to_string(),
             },
+            Self::Milestones { milestone_gid } => match milestone_gid {
+                Some(gid) if !gid.trim().is_empty() => "마일스톤 상세".to_string(),
+                _ => "마일스톤".to_string(),
+            },
+            Self::Release => "배포".to_string(),
             Self::Project {
                 project_id, tab, ..
             } => {
@@ -150,6 +173,7 @@ impl NavRoute {
                 let tab_label = match tab {
                     ProjectTab::Chat => "채팅",
                     ProjectTab::Board => "보드",
+                    ProjectTab::Milestones => "마일스톤",
                 };
                 if project_name.is_empty() {
                     tab_label.to_string()
@@ -235,6 +259,39 @@ enum ShellAsyncEvent {
     AppUpdateInstallDone {
         result: Result<(), String>,
     },
+    MilestoneDoneFinished {
+        profile_id: String,
+        parent_gid: String,
+        cancel: bool,
+        result: Result<Option<Box<DashboardState>>, CoreError>,
+    },
+    DevCheckDone {
+        profile_id: String,
+        gid: String,
+        result: Result<DevCheck, String>,
+        state: Option<Box<DashboardState>>,
+    },
+    DevStartDone {
+        profile_id: String,
+        gid: String,
+        result: Result<Option<Box<DashboardState>>, CoreError>,
+    },
+    DevStopDone {
+        profile_id: String,
+        gid: String,
+        error: Option<String>,
+        state: Option<Box<DashboardState>>,
+    },
+    DevPollState {
+        profile_id: String,
+        state: Box<DashboardState>,
+    },
+    ReleaseActionDone {
+        profile_id: String,
+        notice: Option<String>,
+        error: Option<String>,
+        state: Option<Box<DashboardState>>,
+    },
 }
 
 struct ProbeOutcome {
@@ -262,6 +319,9 @@ pub struct DesktopShell {
     pub(crate) inbox_state: InboxViewState,
     pub(crate) board_state: BoardViewState,
     pub(crate) chat_state: ChatViewState,
+    pub(crate) milestones_state: MilestonesViewState,
+    pub(crate) release_state: ReleaseViewState,
+    dev_poll_abort: Option<tokio::task::AbortHandle>,
 
     pub(crate) dashboard_state: Option<DashboardState>,
     active_stream_connected: bool,
@@ -284,11 +344,15 @@ pub struct DesktopShell {
     name_input: Entity<InputState>,
     board_reply_input: Entity<TextareaState>,
     chat_composer_input: Entity<TextareaState>,
+    dev_port_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Drop for DesktopShell {
     fn drop(&mut self) {
+        if let Some(handle) = self.dev_poll_abort.take() {
+            handle.abort();
+        }
         let hub = self.inbox_hub.clone();
         let session = self.active_session.clone();
         self.runtime.spawn(async move {
@@ -438,6 +502,7 @@ impl DesktopShell {
                 ))
                 .submit_on_enter(true)
         });
+        let dev_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("포트"));
 
         let mut subscriptions = Vec::new();
         subscriptions.push(
@@ -485,6 +550,24 @@ impl DesktopShell {
                 }
             },
         ));
+        subscriptions.push(cx.subscribe(&dev_port_input, |this, entity, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change)
+                && let Some(gid) = this.milestones_state.active_dev_port_gid.clone()
+            {
+                let digits: String = entity
+                    .read(cx)
+                    .value()
+                    .chars()
+                    .filter(char::is_ascii_digit)
+                    .collect();
+                this.milestones_state
+                    .dev_panels
+                    .entry(gid)
+                    .or_default()
+                    .alt_port_text = digits;
+                cx.notify();
+            }
+        }));
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
             if this.theme_preference == ThemePreference::System {
                 apply_tp_theme(
@@ -515,6 +598,9 @@ impl DesktopShell {
             inbox_state: InboxViewState::default(),
             board_state: BoardViewState::default(),
             chat_state: ChatViewState::default(),
+            milestones_state: MilestonesViewState::default(),
+            release_state: ReleaseViewState::default(),
+            dev_poll_abort: None,
             dashboard_state: None,
             active_stream_connected: false,
             active_status_error: None,
@@ -534,6 +620,7 @@ impl DesktopShell {
             name_input,
             board_reply_input,
             chat_composer_input,
+            dev_port_input,
             _subscriptions: subscriptions,
         };
         if shell.active_profile_id.is_some() {
@@ -607,6 +694,7 @@ impl DesktopShell {
                     ActiveProfileStreamEvent::StateUpdated { state, .. } => {
                         self.dashboard_state = Some(*state);
                         self.active_status_error = None;
+                        self.sync_dev_server_poll();
                     }
                     ActiveProfileStreamEvent::StreamConnected { connected, .. } => {
                         self.active_stream_connected = connected;
@@ -1107,6 +1195,203 @@ impl DesktopShell {
                     cx.notify();
                 }
             },
+            ShellAsyncEvent::MilestoneDoneFinished {
+                profile_id,
+                parent_gid,
+                cancel,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                if self.milestones_state.done_busy_gid.as_deref() == Some(parent_gid.as_str()) {
+                    self.milestones_state.done_busy_gid = None;
+                }
+                self.milestones_state.confirming_done_gid = None;
+                match result {
+                    Ok(next_state) => {
+                        self.milestones_state.other_subtasks_modal = None;
+                        self.milestones_state.action_error = None;
+                        self.milestones_state.action_notice = Some(if cancel {
+                            "마일스톤 작업 완료를 취소했어요.".to_string()
+                        } else {
+                            "마일스톤 작업 완료를 기록했어요. 곧 마일스톤 PR이 열려요.".to_string()
+                        });
+                        if let Some(st) = next_state {
+                            self.dashboard_state = Some(*st);
+                        }
+                    }
+                    Err(CoreError::OtherSubtasksInProgress {
+                        message,
+                        count,
+                        subtasks,
+                    }) => {
+                        let milestone_name = self
+                            .dashboard_state
+                            .as_ref()
+                            .and_then(|d| find_milestone(d, &parent_gid))
+                            .map(|m| m.name)
+                            .unwrap_or_else(|| parent_gid.clone());
+                        self.milestones_state.other_subtasks_modal =
+                            Some(OtherSubtasksConflictModal {
+                                parent_gid,
+                                milestone_name,
+                                message,
+                                count,
+                                subtasks,
+                            });
+                    }
+                    Err(err) => {
+                        self.milestones_state.other_subtasks_modal = None;
+                        self.milestones_state.action_error = Some(err.to_string());
+                        self.milestones_state.action_notice = None;
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::DevCheckDone {
+                profile_id,
+                gid,
+                result,
+                state,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                if let Some(st) = state {
+                    self.dashboard_state = Some(*st);
+                }
+                if self.milestones_state.active_dev_port_gid.as_deref() == Some(gid.as_str()) {
+                    self.milestones_state.active_dev_port_gid = None;
+                }
+                let panel = self
+                    .milestones_state
+                    .dev_panels
+                    .entry(gid.clone())
+                    .or_default();
+                panel.busy = None;
+                match result {
+                    Ok(check) => {
+                        panel.error = None;
+                        panel.confirming_kill = false;
+                        if check.running.is_some() {
+                            panel.check = None;
+                        } else {
+                            let default_free = check
+                                .free
+                                .unwrap_or_else(|| check.port.saturating_add(1));
+                            panel.alt_port_text = default_free.to_string();
+                            panel.check = Some(check);
+                        }
+                    }
+                    Err(err) => {
+                        panel.error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::DevStartDone {
+                profile_id,
+                gid,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                let panel = self
+                    .milestones_state
+                    .dev_panels
+                    .entry(gid.clone())
+                    .or_default();
+                panel.busy = None;
+                panel.confirming_kill = false;
+                match result {
+                    Ok(next_state) => {
+                        panel.error = None;
+                        panel.check = None;
+                        if self.milestones_state.active_dev_port_gid.as_deref()
+                            == Some(gid.as_str())
+                        {
+                            self.milestones_state.active_dev_port_gid = None;
+                        }
+                        if let Some(st) = next_state {
+                            self.dashboard_state = Some(*st);
+                        }
+                        self.sync_dev_server_poll();
+                    }
+                    Err(CoreError::PortConflict { message, conflict }) => {
+                        if self.milestones_state.active_dev_port_gid.as_deref()
+                            == Some(gid.as_str())
+                        {
+                            self.milestones_state.active_dev_port_gid = None;
+                        }
+                        panel.error = Some(message);
+                        panel.alt_port_text = conflict.free.to_string();
+                        if let Some(check) = panel.check.as_mut() {
+                            check.port = conflict.port;
+                            check.busy = conflict.busy;
+                            check.free = Some(conflict.free);
+                            check.ours = false;
+                        }
+                    }
+                    Err(err) => {
+                        panel.error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::DevStopDone {
+                profile_id,
+                gid,
+                error,
+                state,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                if let Some(panel) = self.milestones_state.dev_panels.get_mut(&gid) {
+                    panel.busy = None;
+                    panel.error = error;
+                }
+                if let Some(st) = state {
+                    self.dashboard_state = Some(*st);
+                }
+                self.sync_dev_server_poll();
+                cx.notify();
+            }
+            ShellAsyncEvent::DevPollState { profile_id, state } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.dashboard_state = Some(*state);
+                self.sync_dev_server_poll();
+                cx.notify();
+            }
+            ShellAsyncEvent::ReleaseActionDone {
+                profile_id,
+                notice,
+                error,
+                state,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.release_state.busy = false;
+                self.release_state.confirm_action = None;
+                if let Some(err) = error {
+                    self.release_state.action_error = Some(err);
+                    self.release_state.action_notice = None;
+                } else {
+                    self.release_state.action_error = None;
+                    if notice.is_some() {
+                        self.release_state.action_notice = notice;
+                    }
+                }
+                if let Some(st) = state {
+                    self.dashboard_state = Some(*st);
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -1192,6 +1477,11 @@ impl DesktopShell {
         self.active_status_error = None;
         self.board_state.reset_for_profile_switch();
         self.chat_state.reset_for_profile_switch();
+        self.milestones_state.reset_for_profile_switch();
+        self.release_state.reset_for_profile_switch();
+        if let Some(handle) = self.dev_poll_abort.take() {
+            handle.abort();
+        }
         self.active_session.invalidate();
         let input = profile_id.and_then(|id| {
             self.cached_profile_inputs
@@ -1261,6 +1551,9 @@ impl DesktopShell {
                     *ticket_gid = None;
                     *project_id = None;
                 }
+                NavRoute::Milestones { milestone_gid } => {
+                    *milestone_gid = None;
+                }
                 NavRoute::Project { .. } => {
                     self.route = NavRoute::Inbox;
                 }
@@ -1313,7 +1606,52 @@ impl DesktopShell {
             self.chat_state.clear_pending_navigation();
             self.route = route;
         }
+        self.sync_dev_server_poll();
         cx.notify();
+    }
+
+    fn sync_dev_server_poll(&mut self) {
+        let needs_poll = matches!(
+            self.route,
+            NavRoute::Milestones {
+                milestone_gid: Some(_)
+            }
+        ) && self.dashboard_state.as_ref().is_some_and(|d| {
+            d.dev_servers.iter().any(|s| s.alive && !s.listening)
+        });
+        if !needs_poll {
+            if let Some(handle) = self.dev_poll_abort.take() {
+                handle.abort();
+            }
+            return;
+        }
+        if self.dev_poll_abort.is_some() {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let handle = self.runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let Ok(state) = client.fetch_state().await else {
+                    continue;
+                };
+                let still_starting = state.dev_servers.iter().any(|s| s.alive && !s.listening);
+                if tx
+                    .send(ShellAsyncEvent::DevPollState {
+                        profile_id: profile_id.clone(),
+                        state: Box::new(state),
+                    })
+                    .is_err()
+                    || !still_starting
+                {
+                    break;
+                }
+            }
+        });
+        self.dev_poll_abort = Some(handle.abort_handle());
     }
 
     pub(crate) fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2023,12 +2361,18 @@ impl DesktopShell {
                 };
                 self.ensure_chat_loaded(Some(project_id), conversation_id, cx);
             }
-            InboxDestination::WebRoute { tab, hash, .. } => {
+            InboxDestination::WebRoute { tab, sub, hash } => {
                 self.chat_state.abort_stream();
                 self.chat_state.live_turn = None;
                 self.chat_state.clear_pending_navigation();
                 self.route = if hash == "#settings" {
                     NavRoute::Settings
+                } else if tab == "milestones" || hash == "#milestones" || hash.starts_with("#milestones/") {
+                    let decoded = decode_hash_segment(sub.trim());
+                    let gid = (!decoded.is_empty()).then_some(decoded);
+                    NavRoute::Milestones { milestone_gid: gid }
+                } else if tab == "release" || hash == "#release" {
+                    NavRoute::Release
                 } else {
                     NavRoute::WebRoute { label: tab, hash }
                 };
@@ -2918,6 +3262,305 @@ impl DesktopShell {
         });
         cx.notify();
     }
+
+    // ------------------------------------------------------------ Milestone, Dev Server & Release Actions
+
+    pub(crate) fn submit_milestone_done(
+        &mut self,
+        parent_gid: &str,
+        cancel: bool,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.milestones_state.done_busy_gid.is_some() {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let parent = parent_gid.to_string();
+        self.milestones_state.done_busy_gid = Some(parent.clone());
+        self.milestones_state.action_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = match client.milestone_done(&parent, cancel, force).await {
+                Ok(_) => Ok(client.fetch_state().await.ok().map(Box::new)),
+                Err(err) => Err(err),
+            };
+            let _ = tx.send(ShellAsyncEvent::MilestoneDoneFinished {
+                profile_id,
+                parent_gid: parent,
+                cancel,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn focus_dev_port_input(
+        &mut self,
+        gid: &str,
+        default_port: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial = self
+            .milestones_state
+            .dev_panels
+            .get(gid)
+            .map(|p| p.alt_port_text.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_port.to_string());
+        self.milestones_state.active_dev_port_gid = Some(gid.to_string());
+        self.milestones_state
+            .dev_panels
+            .entry(gid.to_string())
+            .or_default()
+            .alt_port_text = initial.clone();
+        self.dev_port_input
+            .update(cx, |input, cx| input.set_value(initial, window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn dev_server_check(
+        &mut self,
+        gid: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let gid_owned = gid.to_string();
+        let panel = self
+            .milestones_state
+            .dev_panels
+            .entry(gid_owned.clone())
+            .or_default();
+        if panel.busy.is_some() {
+            return;
+        }
+        panel.busy = Some("check".to_string());
+        panel.error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.dev_check(&gid_owned).await;
+            let (result, state) = match res {
+                Ok(check) => {
+                    let st = if check.running.is_some() {
+                        client.fetch_state().await.ok().map(Box::new)
+                    } else {
+                        None
+                    };
+                    (Ok(check), st)
+                }
+                Err(err) => (Err(err.to_string()), None),
+            };
+            let _ = tx.send(ShellAsyncEvent::DevCheckDone {
+                profile_id,
+                gid: gid_owned,
+                result,
+                state,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn dev_server_start(
+        &mut self,
+        gid: &str,
+        port: Option<u16>,
+        kill: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let gid_owned = gid.to_string();
+        let panel = self
+            .milestones_state
+            .dev_panels
+            .entry(gid_owned.clone())
+            .or_default();
+        if panel.busy.is_some() {
+            return;
+        }
+        panel.busy = Some(if kill { "kill" } else { "start" }.to_string());
+        panel.error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = match client.dev_start(&gid_owned, port, kill).await {
+                Ok(_) => Ok(client.fetch_state().await.ok().map(Box::new)),
+                Err(err) => Err(err),
+            };
+            let _ = tx.send(ShellAsyncEvent::DevStartDone {
+                profile_id,
+                gid: gid_owned,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn dev_server_stop(&mut self, gid: &str, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let gid_owned = gid.to_string();
+        let panel = self
+            .milestones_state
+            .dev_panels
+            .entry(gid_owned.clone())
+            .or_default();
+        if panel.busy.is_some() {
+            return;
+        }
+        panel.busy = Some("stop".to_string());
+        panel.error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let (error, state) = match client.dev_stop(&gid_owned).await {
+                Ok(_) => (None, client.fetch_state().await.ok().map(Box::new)),
+                Err(err) => (Some(err.to_string()), None),
+            };
+            let _ = tx.send(ShellAsyncEvent::DevStopDone {
+                profile_id,
+                gid: gid_owned,
+                error,
+                state,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn dev_server_restart(
+        &mut self,
+        gid: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let gid_owned = gid.to_string();
+        let panel = self
+            .milestones_state
+            .dev_panels
+            .entry(gid_owned.clone())
+            .or_default();
+        if panel.busy.is_some() {
+            return;
+        }
+        panel.busy = Some("check".to_string());
+        panel.error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = client.dev_stop(&gid_owned).await;
+            let state = client.fetch_state().await.ok().map(Box::new);
+            let result = client.dev_check(&gid_owned).await.map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::DevCheckDone {
+                profile_id,
+                gid: gid_owned,
+                result,
+                state,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn submit_deploy(&mut self, req: DeployRequest, cx: &mut Context<Self>) {
+        if self.release_state.busy {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.release_state.busy = true;
+        self.release_state.action_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let ev = match client.deploy(&req).await {
+                Ok(_) => ShellAsyncEvent::ReleaseActionDone {
+                    profile_id,
+                    notice: Some("배포 요청을 기록했어요. 호스트가 곧 시작해요.".to_string()),
+                    error: None,
+                    state: client.fetch_state().await.ok().map(Box::new),
+                },
+                Err(err) => ShellAsyncEvent::ReleaseActionDone {
+                    profile_id,
+                    notice: None,
+                    error: Some(err.to_string()),
+                    state: None,
+                },
+            };
+            let _ = tx.send(ev);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_deploy_request(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.release_state.busy {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.release_state.busy = true;
+        self.release_state.action_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let ev = match client.cancel_deploy(id).await {
+                Ok(_) => ShellAsyncEvent::ReleaseActionDone {
+                    profile_id,
+                    notice: Some(format!("배포 #{id} 요청을 취소했어요.")),
+                    error: None,
+                    state: client.fetch_state().await.ok().map(Box::new),
+                },
+                Err(err) => ShellAsyncEvent::ReleaseActionDone {
+                    profile_id,
+                    notice: None,
+                    error: Some(err.to_string()),
+                    state: None,
+                },
+            };
+            let _ = tx.send(ev);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_release_hold(&mut self, hold: bool, cx: &mut Context<Self>) {
+        if self.release_state.busy {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.release_state.busy = true;
+        self.release_state.action_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let ev = match client.set_release_hold(hold).await {
+                Ok(_) => ShellAsyncEvent::ReleaseActionDone {
+                    profile_id,
+                    notice: Some(if hold {
+                        "평일 자동 배포를 보류했어요.".to_string()
+                    } else {
+                        "배포 보류를 해제했어요.".to_string()
+                    }),
+                    error: None,
+                    state: client.fetch_state().await.ok().map(Box::new),
+                },
+                Err(err) => ShellAsyncEvent::ReleaseActionDone {
+                    profile_id,
+                    notice: None,
+                    error: Some(err.to_string()),
+                    state: None,
+                },
+            };
+            let _ = tx.send(ev);
+        });
+        cx.notify();
+    }
 }
 
 impl Render for DesktopShell {
@@ -2984,6 +3627,16 @@ impl Render for DesktopShell {
                     &self.board_reply_input,
                     cx,
                 ),
+                NavRoute::Milestones { milestone_gid } => render_milestones_view(
+                    self,
+                    active_profile.as_ref(),
+                    milestone_gid.as_deref(),
+                    None,
+                    &self.board_reply_input,
+                    &self.dev_port_input,
+                    cx,
+                ),
+                NavRoute::Release => render_release_view(self, active_profile.as_ref(), cx),
                 NavRoute::Project {
                     project_id, tab, ..
                 } => self.render_project_view(
@@ -3065,6 +3718,19 @@ impl Render for DesktopShell {
             None
         };
 
+        let other_subtasks_modal_overlay =
+            self.milestones_state
+                .other_subtasks_modal
+                .as_ref()
+                .map(|modal| {
+                    render_other_subtasks_modal(
+                        modal,
+                        self.milestones_state.done_busy_gid.is_some(),
+                        &palette,
+                        cx,
+                    )
+                });
+
         let rem_size = window.rem_size();
 
         div()
@@ -3110,6 +3776,7 @@ impl Render for DesktopShell {
                                 ))
                             })
                             .when_some(compat_modal_overlay, |body, ov| body.child(ov))
+                            .when_some(other_subtasks_modal_overlay, |body, ov| body.child(ov))
                             .when_some(modal_overlay, |body, ov| body.child(ov)),
                     ),
             )
@@ -3560,17 +4227,27 @@ impl DesktopShell {
                         "nav-milestones",
                         IconName::Network,
                         "마일스톤",
-                        matches!(&self.route, NavRoute::WebRoute { hash, .. } if hash == "#milestones"),
+                        matches!(self.route, NavRoute::Milestones { .. }),
                         None,
                         theme,
                         cx.listener(|this, _, _, cx| {
                             this.set_route(
-                                NavRoute::WebRoute {
-                                    label: "마일스톤".to_string(),
-                                    hash: "#milestones".to_string(),
+                                NavRoute::Milestones {
+                                    milestone_gid: None,
                                 },
                                 cx,
                             );
+                        }),
+                    ))
+                    .child(sidebar_nav_item(
+                        "nav-release",
+                        IconName::ArrowUp,
+                        "배포",
+                        matches!(self.route, NavRoute::Release),
+                        None,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_route(NavRoute::Release, cx);
                         }),
                     ))
                     .child(sidebar_nav_item(
@@ -3720,14 +4397,13 @@ impl DesktopShell {
         let enc_pid = encode_hash_segment(project_id);
         let current_hash = self.route.hash();
         let current_web_url = profile.map(|p| profile_web_url(p, Some(&current_hash)));
-        let milestones_url = profile
-            .map(|p| profile_web_url(p, Some(&format!("#projects/{enc_pid}/milestones"))));
         let settings_url =
             profile.map(|p| profile_web_url(p, Some(&format!("#projects/{enc_pid}/settings"))));
 
         let pid_star = project_id.to_string();
         let pid_chat = project_id.to_string();
         let pid_board = project_id.to_string();
+        let pid_milestones = project_id.to_string();
 
         let header = v_flex()
             .w_full()
@@ -3807,32 +4483,22 @@ impl DesktopShell {
                                     .small()
                                     .icon(IconName::RefreshCw)
                                     .loading(
-                                        tab == ProjectTab::Board && self.board_state.refreshing,
+                                        matches!(tab, ProjectTab::Board | ProjectTab::Milestones)
+                                            && self.board_state.refreshing,
                                     )
                                     .disabled(
-                                        tab == ProjectTab::Board && self.board_state.refreshing,
+                                        matches!(tab, ProjectTab::Board | ProjectTab::Milestones)
+                                            && self.board_state.refreshing,
                                     )
                                     .label("새로고침")
                                     .on_click(cx.listener(move |this, _, _, cx| match tab {
                                         ProjectTab::Chat => this.refresh_chat_view(cx),
-                                        ProjectTab::Board => {
+                                        ProjectTab::Board | ProjectTab::Milestones => {
                                             this.refresh_sidebar_projects(cx);
                                             this.refresh_board_state(cx);
                                         }
                                     })),
                             )
-                            .when_some(milestones_url, |row, url| {
-                                row.child(
-                                    Button::new("project-open-milestones")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::ExternalLink)
-                                        .label("마일스톤")
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_url(&url);
-                                        }),
-                                )
-                            })
                             .when_some(settings_url, |row, url| {
                                 row.child(
                                     Button::new("project-open-settings")
@@ -3893,6 +4559,21 @@ impl DesktopShell {
                                         cx,
                                     );
                                 }),
+                            ))
+                            .child(project_tab_item(
+                                "project-tab-milestones",
+                                IconName::Network,
+                                "마일스톤",
+                                tab == ProjectTab::Milestones,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.open_project(
+                                        pid_milestones.clone(),
+                                        ProjectTab::Milestones,
+                                        None,
+                                        cx,
+                                    );
+                                }),
                             )),
                     )
                     .when_some(repo_summary, |row, repos| {
@@ -3935,6 +4616,35 @@ impl DesktopShell {
                                 .text_sm()
                                 .text_color(palette.text_muted)
                                 .child(msg),
+                        )
+                        .into_any_element()
+                }
+            }
+            ProjectTab::Milestones => {
+                if let Some(proj) = project {
+                    render_milestones_view(
+                        self,
+                        profile,
+                        None,
+                        Some(proj),
+                        &self.board_reply_input,
+                        &self.dev_port_input,
+                        cx,
+                    )
+                } else {
+                    v_flex()
+                        .flex_1()
+                        .p_6()
+                        .child(
+                            div()
+                                .rounded_xl()
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.surface)
+                                .p_5()
+                                .text_sm()
+                                .text_color(palette.text_muted)
+                                .child("선택한 프로젝트 정보를 찾을 수 없어요."),
                         )
                         .into_any_element()
                 }
@@ -4268,6 +4978,30 @@ mod tests {
         );
         assert_eq!(NavRoute::Settings.hash(), "#settings");
         assert_eq!(
+            NavRoute::Milestones {
+                milestone_gid: None
+            }
+            .hash(),
+            "#milestones"
+        );
+        assert_eq!(
+            NavRoute::Milestones {
+                milestone_gid: Some("gh:acme/app#406".to_string())
+            }
+            .hash(),
+            "#milestones/gh%3Aacme%2Fapp%23406"
+        );
+        assert_eq!(NavRoute::Release.hash(), "#release");
+        assert_eq!(
+            NavRoute::Project {
+                project_id: "p1".to_string(),
+                tab: ProjectTab::Milestones,
+                conversation_id: None
+            }
+            .hash(),
+            "#projects/p1/milestones"
+        );
+        assert_eq!(
             NavRoute::WebRoute {
                 label: "마일스톤".to_string(),
                 hash: "#milestones".to_string()
@@ -4332,6 +5066,30 @@ mod tests {
             "unknown · 채팅"
         );
         assert_eq!(NavRoute::Settings.titlebar_label(&projects), "설정");
+        assert_eq!(
+            NavRoute::Milestones {
+                milestone_gid: None
+            }
+            .titlebar_label(&projects),
+            "마일스톤"
+        );
+        assert_eq!(
+            NavRoute::Milestones {
+                milestone_gid: Some("ms-1".to_string())
+            }
+            .titlebar_label(&projects),
+            "마일스톤 상세"
+        );
+        assert_eq!(NavRoute::Release.titlebar_label(&projects), "배포");
+        assert_eq!(
+            NavRoute::Project {
+                project_id: "p1".to_string(),
+                tab: ProjectTab::Milestones,
+                conversation_id: None
+            }
+            .titlebar_label(&projects),
+            "toothpaste · 마일스톤"
+        );
         assert_eq!(
             NavRoute::WebRoute {
                 label: "마일스톤".to_string(),

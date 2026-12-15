@@ -692,6 +692,7 @@ async fn client_meta_device_flow_board_chat_and_sse_streaming() {
             ticket: Some("t1".to_string()),
             repo: None,
             pr_url: None,
+            bump: None,
         })
         .await
         .expect("deploy");
@@ -2297,4 +2298,268 @@ async fn app_updater_checks_releases_streams_download_and_enforces_sha256() {
 
     assert!(!recorded.lock().unwrap().is_empty());
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn dev_server_api_check_start_port_conflict_and_stop() {
+    let (base_url, recorded, handle) = spawn_mock_server(|req| {
+        let body_json: serde_json::Value =
+            serde_json::from_str(&req.body).unwrap_or(serde_json::Value::Null);
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/dev/check") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "path": "/tmp/wt/ms-406",
+                    "repo": "toothpaste",
+                    "notes": ["worktree ready"],
+                    "env": {
+                        "files": [".env"],
+                        "copied": [".env"],
+                        "missing": {},
+                        "warnings": []
+                    },
+                    "cmd": "npm run dev -- --port {port}",
+                    "how": "package.json",
+                    "port": 5173,
+                    "fixed": false,
+                    "busy": [],
+                    "ours": false,
+                    "free": 5174
+                }),
+            ),
+            ("POST", "/api/dev/start") => {
+                let port = body_json.get("port").and_then(|v| v.as_u64()).unwrap_or(5173);
+                let kill = body_json.get("kill").and_then(|v| v.as_bool()).unwrap_or(false);
+                if port == 5173 && !kill {
+                    MockReply::json(
+                        409,
+                        serde_json::json!({
+                            "error": "5173 포트가 이미 열려 있어요",
+                            "conflict": {
+                                "port": 5173,
+                                "busy": [{ "pid": 4242, "cmd": "vite --port 5173", "cwd": "/tmp/other" }],
+                                "free": 5174
+                            }
+                        }),
+                    )
+                } else {
+                    MockReply::json(
+                        200,
+                        serde_json::json!({
+                            "ok": true,
+                            "server": {
+                                "gid": "ms:gh:acme/app#406:app",
+                                "repo": "toothpaste",
+                                "path": "/tmp/wt/ms-406",
+                                "port": port,
+                                "pid": 9001,
+                                "log": "/tmp/dev.log",
+                                "cmd": "npm run dev",
+                                "started": "2026-12-15T12:00:00Z",
+                                "alive": true,
+                                "listening": true,
+                                "tail": "ready"
+                            }
+                        }),
+                    )
+                }
+            }
+            ("POST", "/api/dev/stop") => MockReply::json(200, serde_json::json!({ "ok": true })),
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).unwrap();
+    let gid = "ms:gh:acme/app#406:app";
+
+    let check = client.dev_check(gid).await.expect("dev_check");
+    assert_eq!(check.repo, "toothpaste");
+    assert_eq!(check.port, 5173);
+    assert_eq!(check.free, Some(5174));
+    assert_eq!(check.env.files, vec![".env"]);
+
+    // 409 PortConflict when port 5173 is busy and kill=false
+    let err = client
+        .dev_start(gid, Some(5173), false)
+        .await
+        .expect_err("expected PortConflict");
+    match err {
+        CoreError::PortConflict { message, conflict } => {
+            assert!(message.contains("5173"));
+            assert_eq!(conflict.port, 5173);
+            assert_eq!(conflict.free, 5174);
+            assert_eq!(conflict.busy.len(), 1);
+            assert_eq!(conflict.busy[0].pid, Some(4242));
+        }
+        other => panic!("expected PortConflict, got {other:?}"),
+    }
+
+    // Retry with kill=true succeeds
+    let srv_killed = client
+        .dev_start(gid, Some(5173), true)
+        .await
+        .expect("dev_start kill=true");
+    assert_eq!(srv_killed.port, 5173);
+    assert!(srv_killed.listening);
+
+    // Retry on free port succeeds
+    let srv_alt = client
+        .dev_start(gid, Some(5174), false)
+        .await
+        .expect("dev_start alt port");
+    assert_eq!(srv_alt.port, 5174);
+
+    // Stop succeeds
+    let stopped = client.dev_stop(gid).await.expect("dev_stop");
+    assert!(stopped.ok);
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 5);
+    assert_eq!(reqs[0].path, "/api/dev/check");
+    assert_eq!(reqs[4].path, "/api/dev/stop");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn deploy_bump_serialization_and_milestone_done_conflict_force_cancel() {
+    let (base_url, recorded, handle) = spawn_mock_server(|req| {
+        let body_json: serde_json::Value =
+            serde_json::from_str(&req.body).unwrap_or(serde_json::Value::Null);
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/deploy") => MockReply::json(200, serde_json::json!({ "ok": true })),
+            ("POST", "/api/deploy-cancel") => {
+                MockReply::json(200, serde_json::json!({ "ok": true }))
+            }
+            ("POST", "/api/release-hold") => {
+                MockReply::json(200, serde_json::json!({ "ok": true }))
+            }
+            ("POST", "/api/milestone-done") => {
+                let cancel = body_json.get("cancel").and_then(|v| v.as_bool()).unwrap_or(false);
+                let force = body_json.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !cancel && !force {
+                    MockReply::json(
+                        409,
+                        serde_json::json!({
+                            "error": "다른 담당자 작업 2개 진행 중",
+                            "code": "other_subtasks_in_progress",
+                            "count": 2,
+                            "other_subtasks": [
+                                {
+                                    "gid": "notion:sub-1",
+                                    "key": "SUB-1",
+                                    "title": "결제 화면 연동",
+                                    "url": "https://notion.so/sub-1",
+                                    "status": "In Progress",
+                                    "assignees": ["Alice"]
+                                },
+                                {
+                                    "gid": "notion:sub-2",
+                                    "key": "SUB-2",
+                                    "title": "알림 권한 처리",
+                                    "url": null,
+                                    "status": null,
+                                    "assignees": []
+                                }
+                            ]
+                        }),
+                    )
+                } else {
+                    MockReply::json(200, serde_json::json!({ "ok": true }))
+                }
+            }
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).unwrap();
+
+    // 1. Deploy without bump omits bump field
+    client
+        .deploy(&DeployRequest {
+            mode: "staging".to_string(),
+            ticket: Some("t1".to_string()),
+            repo: None,
+            pr_url: None,
+            bump: None,
+        })
+        .await
+        .expect("deploy staging");
+
+    // 2. Deploy with minor bump serializes "bump":"minor"
+    client
+        .deploy(&DeployRequest {
+            mode: "all".to_string(),
+            ticket: None,
+            repo: Some("toothpaste".to_string()),
+            pr_url: None,
+            bump: Some(tp_core::VersionBump::Minor),
+        })
+        .await
+        .expect("deploy all minor");
+
+    // 3. Deploy promote with major bump
+    client
+        .deploy(&DeployRequest {
+            mode: "promote".to_string(),
+            ticket: Some("t2".to_string()),
+            repo: None,
+            pr_url: Some("https://github.com/org/repo/pull/9".to_string()),
+            bump: Some(tp_core::VersionBump::Major),
+        })
+        .await
+        .expect("deploy promote major");
+
+    client.cancel_deploy(77).await.expect("cancel deploy");
+    client.set_release_hold(true).await.expect("hold true");
+
+    // 4. milestone_done conflict -> force -> cancel
+    let err = client
+        .milestone_done("notion:ms-1", false, false)
+        .await
+        .expect_err("expected OtherSubtasksInProgress");
+    match err {
+        CoreError::OtherSubtasksInProgress {
+            message,
+            count,
+            subtasks,
+        } => {
+            assert!(message.contains("2개"));
+            assert_eq!(count, 2);
+            assert_eq!(subtasks.len(), 2);
+            assert_eq!(subtasks[0].assignees, vec!["Alice"]);
+            assert_eq!(subtasks[1].url, None);
+        }
+        other => panic!("expected OtherSubtasksInProgress, got {other:?}"),
+    }
+
+    client
+        .milestone_done("notion:ms-1", false, true)
+        .await
+        .expect("milestone_done force=true");
+    client
+        .milestone_done("notion:ms-1", true, false)
+        .await
+        .expect("milestone_done cancel=true");
+
+    let reqs = recorded.lock().unwrap();
+    let body0: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert!(body0.get("bump").is_none());
+    let body1: serde_json::Value = serde_json::from_str(&reqs[1].body).unwrap();
+    assert_eq!(body1["mode"], "all");
+    assert_eq!(body1["repo"], "toothpaste");
+    assert_eq!(body1["bump"], "minor");
+    let body2: serde_json::Value = serde_json::from_str(&reqs[2].body).unwrap();
+    assert_eq!(body2["mode"], "promote");
+    assert_eq!(body2["bump"], "major");
+    let body5: serde_json::Value = serde_json::from_str(&reqs[5].body).unwrap();
+    assert!(body5.get("force").is_none());
+    let body6: serde_json::Value = serde_json::from_str(&reqs[6].body).unwrap();
+    assert_eq!(body6["force"], true);
+    let body7: serde_json::Value = serde_json::from_str(&reqs[7].body).unwrap();
+    assert_eq!(body7["cancel"], true);
+
+    handle.abort();
 }
