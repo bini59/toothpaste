@@ -21,11 +21,29 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean \
  && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache \
  && apt-get update \
- && apt-get install -y --no-install-recommends python3 git ca-certificates curl gnupg openssh-client procps zstd \
+ && apt-get install -y --no-install-recommends \
+    python3 git ca-certificates curl gnupg openssh-client procps zstd \
+    build-essential pkg-config libssl-dev \
+    libxkbcommon-dev libxkbcommon-x11-dev \
+    libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+    libx11-dev libx11-xcb-dev \
+    libwayland-dev libvulkan-dev \
+    libfontconfig1-dev libfreetype-dev \
+    libsecret-1-dev libdbus-1-dev \
  && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
  && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
     > /etc/apt/sources.list.d/github-cli.list \
  && apt-get update && apt-get install -y --no-install-recommends gh
+
+# Latest stable Rust toolchain via rustup (Debian bookworm's apt rustc is too old for GPUI).
+# Proxies stay in /usr/local/cargo/bin so mounting an existing tp-home volume at /home/node
+# never hides them; runtime CARGO_HOME=/home/node/.cargo keeps crate caches writable by node.
+RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh \
+ && RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
+    sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain stable --component clippy --component rustfmt \
+ && rm -f /tmp/rustup-init.sh \
+ && chmod -R a+rwX /usr/local/rustup \
+ && chmod -R a+rX /usr/local/cargo
 
 RUN --mount=type=cache,target=/root/.npm \
     corepack enable \
@@ -42,7 +60,7 @@ ARG TP_HOME=/home/node
 ENV HOME=/home/node
 RUN groupmod -o -g "$TP_GID" node && usermod -o -u "$TP_UID" -g "$TP_GID" node \
  && mkdir -p /opt/tp/data /home/node/tp-work/worktrees /home/node/tp-work/repos "$TP_HOME" \
- && for h in /home/node "$TP_HOME"; do (cd "$h" && mkdir -p .claude .codex .agents .gemini/config .gemini/antigravity-cli); done \
+ && for h in /home/node "$TP_HOME"; do (cd "$h" && mkdir -p .claude .codex .agents .gemini/config .gemini/antigravity-cli .cargo); done \
  && chown -R node:node /opt/tp /home/node "$TP_HOME"
 COPY --chown=node:node . /opt/tp
 COPY --from=web-dist --chown=node:node . /opt/tp/web/dist
@@ -57,6 +75,8 @@ ENV TP_RELEASE_VERSION=$TP_RELEASE_VERSION \
     TP_LOG_DIR=/opt/tp/data/logs \
     TP_SECRETS_FILE=/opt/tp/data/secrets/secrets.json \
     PYTHONPATH=/opt/tp \
-    PATH=/opt/tp/bin:/usr/local/bin:/usr/bin:/bin
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/home/node/.cargo \
+    PATH=/opt/tp/bin:/home/node/.cargo/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin
 EXPOSE 3032
 CMD ["python3", "-P", "-m", "ticket_pilot.cli", "run"]

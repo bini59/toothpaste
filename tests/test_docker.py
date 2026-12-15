@@ -350,6 +350,46 @@ class DockerfileContractTest(unittest.TestCase):
         ):
             self.assertIn(required, self.dockerfile)
 
+    def test_rust_toolchain_and_gpui_deps_contract(self):
+        lists_pos = self.dockerfile.index("--mount=type=cache,target=/var/lib/apt/lists,sharing=locked")
+        rustup_pos = self.dockerfile.index("https://sh.rustup.rs")
+        uid_pos = self.dockerfile.index("ARG TP_UID=1000")
+        self.assertLess(lists_pos, rustup_pos)
+        self.assertLess(rustup_pos, uid_pos)
+
+        for required in (
+            "build-essential",
+            "pkg-config",
+            "libssl-dev",
+            "libxkbcommon-dev",
+            "libxkbcommon-x11-dev",
+            "libxcb1-dev",
+            "libxcb-render0-dev",
+            "libxcb-shape0-dev",
+            "libxcb-xfixes0-dev",
+            "libx11-dev",
+            "libx11-xcb-dev",
+            "libwayland-dev",
+            "libvulkan-dev",
+            "libfontconfig1-dev",
+            "libfreetype-dev",
+            "libsecret-1-dev",
+            "libdbus-1-dev",
+            "--default-toolchain stable",
+            "--component clippy",
+            "--component rustfmt",
+            "RUSTUP_HOME=/usr/local/rustup",
+            "CARGO_HOME=/home/node/.cargo",
+            ".cargo",
+            "PATH=/opt/tp/bin:/home/node/.cargo/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin",
+        ):
+            self.assertIn(required, self.dockerfile)
+
+        for wf in ("staging-ci.yml", "test.yml"):
+            text = (ROOT / ".github" / "workflows" / wf).read_text(encoding="utf-8")
+            for cmd in ("rustc --version", "cargo --version", "cargo clippy --version", "rustfmt --version"):
+                self.assertIn(cmd, text, f"{wf} missing {cmd}")
+
     def test_bundled_skills_included_in_docker_build_context(self):
         ignore = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
         self.assertFalse(any(line.strip().rstrip("/") == "skills_bundled" for line in ignore))

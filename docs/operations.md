@@ -61,7 +61,7 @@ For local UI development with hot reload, run `cd web && npm ci && npm run dev` 
 
 ## 2. Docker Mode (`docker/`)
 
-`docker/Dockerfile` (Debian slim, Node LTS, Python 3, `git`, `gh`, `pnpm`/`yarn` via corepack, `claude`, `codex`, built `web/dist`, non-root user `node`) and `docker/compose.yaml` run both the dashboard and the 1-minute tick loop in a single `tp run` process (`stop_grace_period: 5m`).
+`docker/Dockerfile` (Debian slim, Node LTS, Python 3, `git`, `gh`, `pnpm`/`yarn` via corepack, Rust stable via rustup with Linux GPUI/keyring build deps, `claude`, `codex`, built `web/dist`, non-root user `node`) and `docker/compose.yaml` run both the dashboard and the 1-minute tick loop in a single `tp run` process (`stop_grace_period: 5m`).
 
 ### Fresh Docker Install
 ```bash
