@@ -28,7 +28,9 @@ FINISHED = {"milestone", "done", "closed", "skipped", "staged", "merged", "deplo
 _MERGED_SUBTASKS = """ FROM prs p JOIN tickets s ON s.gid=p.ticket_gid
     WHERE p.repo=:repo AND p.base=:base AND p.state='MERGED'
       AND (s.parent_gid=:parent OR (:parent LIKE 'notion:%' AND s.gid LIKE 'notion:%')
-                               OR (:parent LIKE 'gh:%' AND s.gid LIKE 'gh:%')) """
+                               OR (:parent LIKE 'gh:%' AND s.gid LIKE 'gh:%')
+                               OR (:parent NOT LIKE 'notion:%' AND :parent NOT LIKE 'gh:%'
+                                   AND s.gid NOT LIKE 'ms:%' AND s.gid NOT LIKE 'notion:%' AND s.gid NOT LIKE 'gh:%')) """
 # The current run's landed PR fixes its release destination even if the editable relation moves.
 LANDED_PRS = """SELECT p.ticket_gid, p.repo, p.base FROM prs p
     JOIN runs r ON r.id=p.run_id
@@ -214,7 +216,9 @@ def ensure(con: sqlite3.Connection, t: Mapping[str, Any] | sqlite3.Row, repo: st
     if not (fb and gh):
         raise RuntimeError(f"{repo}: a milestone needs a staging branch and a GitHub repo")
     gid = ms_gid(parent, repo)
-    if con.execute("SELECT 1 FROM tickets WHERE gid=?", (gid,)).fetchone():
+    if existing := con.execute("SELECT assigned FROM tickets WHERE gid=?", (gid,)).fetchone():
+        if not existing["assigned"]:
+            con.execute("UPDATE tickets SET assigned=1 WHERE gid=?", (gid,))
         return b
     if _gh(["api", f"repos/{gh}/git/ref/heads/{b}"], check=False).returncode:
         sha = _gh(["api", f"repos/{gh}/commits/{fb}", "--jq", ".sha"]).stdout.strip()
@@ -429,7 +433,7 @@ def unshipped(con: sqlite3.Connection, parent_gid: str) -> bool:
     return bool(
         con.execute(
             """SELECT 1 FROM prs p JOIN tickets ms ON p.repo=ms.repo_override
-               WHERE ms.gid LIKE 'ms:%' AND ms.parent_gid=? AND p.base=? AND p.ticket_gid NOT LIKE 'ms:%'
+               WHERE ms.gid LIKE 'ms:%' AND ms.parent_gid=? AND ms.assigned=1 AND p.base=? AND p.ticket_gid NOT LIKE 'ms:%'
                  AND p.state='MERGED' AND p.prod_at IS NULL LIMIT 1""",
             (parent_gid, branch(parent_gid)),
         ).fetchone()
@@ -475,8 +479,7 @@ def carrying_pr(
             None,
         )
     else:
-        parent = t["parent_gid"]
-        ms = ms_gid(str(parent), str(repo)) if parent and branch(str(parent)) == base else None
+        ms = ms_gid(str(base).removeprefix(PREFIX), str(repo))
     if not ms:
         return None
     # Match complete()'s cutoff: a subtask merged at or before a milestone PR's merged_at rides with that round.
@@ -504,6 +507,27 @@ def stage(
       moves on mechanically: no milestone PR, no AI review, no staging approval (2026-10-30)
     New subtasks after a merged milestone PR start the next round the same way: on staging right away, after it went
     live once tick reopens the ticket."""
+    raw_assigned: Any = (
+        t.get("assigned", 1)
+        if isinstance(t, Mapping)
+        else (t["assigned"] if "assigned" in t.keys() else 1)
+    )
+    if raw_assigned is not None and not raw_assigned:
+        if pr is not None:
+            pr_state: Any = pr.get("state") if isinstance(pr, Mapping) else pr["state"]
+            pr_prod: Any = (
+                pr.get("prod_at")
+                if isinstance(pr, Mapping)
+                else (pr["prod_at"] if "prod_at" in pr.keys() else None)
+            )
+            pr_rel: Any = (
+                pr.get("release_id")
+                if isinstance(pr, Mapping)
+                else (pr["release_id"] if "release_id" in pr.keys() else None)
+            )
+            if pr_state == "OPEN" or (pr_state == "MERGED" and not pr_prod and not pr_rel):
+                return None
+        return "closed"
     busy = unfinished(con, str(t["parent_gid"]))
     done: Any = t.get("ms_done_at") if isinstance(t, Mapping) else (t["ms_done_at"] if "ms_done_at" in t.keys() else None)
     if not pr:
@@ -523,13 +547,18 @@ def awaiting_next_round(con: sqlite3.Connection, gid: str | None) -> bool:
     if not is_ms(gid) or gid is None:
         return False
     t = con.execute("SELECT * FROM tickets WHERE gid=?", (gid,)).fetchone()
+    if not t or not t["assigned"]:
+        return False
     pr = last_pr(con, gid)
-    return bool(t and pr and (pr["state"] != "MERGED" or stage(con, t, pr)))
+    return bool(pr and (pr["state"] != "MERGED" or stage(con, t, pr)))
 
 
 def all_repos_live(con: sqlite3.Connection, parent: str) -> bool:
     return (
-        not con.execute("SELECT 1 FROM tickets WHERE gid LIKE 'ms:%' AND parent_gid=? AND completed=0", (parent,)).fetchone()
+        not con.execute(
+            "SELECT 1 FROM tickets WHERE gid LIKE 'ms:%' AND parent_gid=? AND completed=0 AND assigned=1",
+            (parent,),
+        ).fetchone()
         and not unfinished(con, parent)
         and not (parent.startswith(("notion:", "gh:")) and unshipped(con, parent))
     )

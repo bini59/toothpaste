@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from ticket_pilot import cli_pipeline, milestone_state, pipeline, pr_tracking, review
+from ticket_pilot import cli_pipeline, milestone_state, notion_stages, pipeline, pr_tracking, review, track
 from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import schema
 
@@ -185,8 +185,21 @@ class PullRequestTrackingTest(unittest.TestCase):
         gh.assert_called_once()
         self.assertIn("example/web", gh.call_args.args[0])
 
-        # Idle guard: when no active runs exist, scan makes zero worktree/GitHub/git calls.
+        # Finished run with an OPEN PR is still scanned (without calling R.worktrees when branch is known).
         self.con.execute("UPDATE runs SET state='finished'")
+        self.con.commit()
+        with mock.patch.object(pr_tracking.R, "worktrees") as wts, \
+                mock.patch.object(pr_tracking, "gh_json", return_value=[{
+                    **self.pr, "number": 11, "url": "https://github.com/example/web/pull/11",
+                    "mergeable": "MERGEABLE"}]) as gh, \
+                mock.patch.object(pr_tracking, "run") as git:
+            self.assertEqual(pipeline.scan(log=lambda *_: None), {"active_runs": 0, "prs": 1})
+        wts.assert_not_called()
+        gh.assert_called_once()
+        git.assert_not_called()
+
+        # Idle guard: when no active runs or finished runs with OPEN PRs exist, scan makes zero calls.
+        self.con.execute("UPDATE prs SET state='MERGED'")
         self.con.commit()
         with mock.patch.object(pr_tracking.R, "worktrees") as wts, \
                 mock.patch.object(pr_tracking, "gh_json") as gh, \
@@ -195,6 +208,230 @@ class PullRequestTrackingTest(unittest.TestCase):
         wts.assert_not_called()
         gh.assert_not_called()
         git.assert_not_called()
+
+    def test_refresh_prs_keeps_run_active_when_open_pr_coexists_with_merged_or_closed_pr(self):
+        self.con.execute("UPDATE runs SET branch='tp/app-1' WHERE id=?", (self.rid,))
+        self.con.commit()
+        r = self.con.execute("SELECT r.*, rp.github FROM runs r JOIN repos rp ON rp.name=r.repo WHERE r.id=?",
+                             (self.rid,)).fetchone()
+        old_merged = {**self.pr, "number": 5, "url": "https://github.com/example/app/pull/5",
+                      "state": "MERGED", "mergedAt": "2026-09-20T00:00:00Z", "mergeCommit": {"oid": "c" * 40},
+                      "mergeable": None}
+        old_closed = {**self.pr, "number": 6, "url": "https://github.com/example/app/pull/6",
+                      "state": "CLOSED", "mergedAt": None, "mergeCommit": None, "mergeable": None}
+        open_pr = {**self.pr, "number": 7, "state": "OPEN", "mergeable": "CONFLICTING"}
+
+        with mock.patch.object(pr_tracking, "gh_json", return_value=[old_merged, old_closed, open_pr]):
+            self.assertEqual(pr_tracking.refresh_prs(self.con, r, "tp/app-1"), 3)
+        self.assertEqual(pr_tracking.latest_run(self.con, "A")["state"], "active")
+        self.assertEqual(pr_tracking.run_pr(self.con, self.rid)["state"], "OPEN")
+
+        # An active run with no PR of its own yet is not finished by an earlier run's MERGED PR on the branch.
+        self.con.execute("UPDATE runs SET state='finished' WHERE id=?", (self.rid,))
+        rid2 = self.con.execute(
+            """INSERT INTO runs(ticket_gid,repo,worktree_path,worktree_name,branch,ws_status,state)
+               VALUES ('A','app',?,'app-1-r2','tp/app-1','in-progress','active')""",
+            (self.path,),
+        ).lastrowid
+        self.con.commit()
+        r2 = self.con.execute("SELECT r.*, rp.github FROM runs r JOIN repos rp ON rp.name=r.repo WHERE r.id=?",
+                              (rid2,)).fetchone()
+        with mock.patch.object(pr_tracking, "gh_json", return_value=[old_merged]):
+            self.assertEqual(pr_tracking.refresh_prs(self.con, r2, "tp/app-1"), 1)
+        self.assertEqual(self.con.execute("SELECT state FROM runs WHERE id=?", (rid2,)).fetchone()["state"], "active")
+
+        # Once the run's PR merges and no OPEN PR remains on the branch, the active run finishes and clears mergeable.
+        self.con.execute("UPDATE runs SET state='active' WHERE id=?", (self.rid,))
+        self.con.execute("DELETE FROM runs WHERE id=?", (rid2,))
+        self.con.commit()
+        merged_pr = {**open_pr, "state": "MERGED", "mergedAt": "2026-10-02T00:00:00Z",
+                     "mergeCommit": {"oid": "d" * 40}, "mergeable": None}
+        with mock.patch.object(pr_tracking, "gh_json", return_value=[old_merged, merged_pr]):
+            self.assertEqual(pr_tracking.refresh_prs(self.con, r, "tp/app-1"), 2)
+        self.assertEqual(pr_tracking.latest_run(self.con, "A")["state"], "finished")
+        stored = pr_tracking.run_pr(self.con, self.rid)
+        self.assertEqual((stored["state"], stored["merge_sha"], stored["mergeable"]), ("MERGED", "d" * 40, None))
+
+    def test_scan_refreshes_finished_run_open_pr_without_worktree_and_tracks_deploy(self):
+        parent = "notion:42562c59-0000-0000-0000-000000000001"
+        other_parent = "notion:99999999-0000-0000-0000-000000000099"
+        ms_gid = f"ms:{parent}:29_Example_App"
+        ms_branch = milestone_state.branch(parent)
+        sub_gid = "notion:43262c59-0000-0000-0000-000000000002"
+        self.con.execute("UPDATE runs SET state='finished' WHERE id=?", (self.rid,))
+        self.con.execute("INSERT INTO repos(name,path,github) VALUES ('29_Example_App',?,'example/example_app')",
+                         (self.path,))
+        self.con.execute(
+            """INSERT INTO tickets(gid,key,name,project_gid,parent_gid,in_milestone,has_tag,assigned,repo_override,ms_done_at)
+               VALUES (?,?,?,?,?,0,1,1,'29_Example_App','2026-12-10T00:00:00Z')""",
+            (ms_gid, "NT-42562c59…-29_Example_App", "Example App · ms", "notion:proj", parent),
+        )
+        gone_wt = str((Path(self.path) / "gone-ms-wt").resolve())
+        ms_r1 = self.con.execute(
+            """INSERT INTO runs(ticket_gid,repo,worktree_path,worktree_name,branch,ws_status,state)
+               VALUES (?,'29_Example_App',?,'ms-r1',?,'in-review','finished')""",
+            (ms_gid, gone_wt, ms_branch),
+        ).lastrowid
+        self.con.execute(
+            """INSERT INTO prs(url,run_id,ticket_gid,repo,github,number,title,state,base,head_sha,merged_at,prod_at)
+               VALUES ('https://github.com/example/example_app/pull/300',?,?,'29_Example_App','example/example_app',
+                       300,'round 1','MERGED','staging','1111111111111111111111111111111111111111',
+                       '2026-12-01T00:00:00Z','2026-12-01T01:00:00Z')""",
+            (ms_r1, ms_gid),
+        )
+        ms_r2 = self.con.execute(
+            """INSERT INTO runs(ticket_gid,repo,worktree_path,worktree_name,branch,ws_status,state)
+               VALUES (?,'29_Example_App',?,'ms-r2',?,'in-review','finished')""",
+            (ms_gid, gone_wt, ms_branch),
+        ).lastrowid
+        pr352_url = "https://github.com/example/example_app/pull/352"
+        self.con.execute(
+            """INSERT INTO prs(url,run_id,ticket_gid,repo,github,number,title,state,base,head_sha)
+               VALUES (?,?,?,'29_Example_App','example/example_app',352,'round 2','OPEN','staging',
+                       '2222222222222222222222222222222222222222')""",
+            (pr352_url, ms_r2, ms_gid),
+        )
+        # Reparented subtask whose PR already merged into the milestone branch before parent_gid changed.
+        self.con.execute(
+            """INSERT INTO tickets(gid,key,name,project_gid,parent_gid,in_milestone,has_tag,assigned,repo_override)
+               VALUES (?,?,?,?,?,1,1,1,'29_Example_App')""",
+            (sub_gid, "NT-43262c59…", "subtask", "notion:proj", other_parent),
+        )
+        sub_r = self.con.execute(
+            """INSERT INTO runs(ticket_gid,repo,worktree_path,worktree_name,branch,ws_status,state)
+               VALUES (?,'29_Example_App',?,'sub-1','tp/sub-1','in-review','finished')""",
+            (sub_gid, gone_wt),
+        ).lastrowid
+        self.con.execute(
+            """INSERT INTO prs(url,run_id,ticket_gid,repo,github,number,title,state,base,head_sha,merged_at)
+               VALUES ('https://github.com/example/example_app/pull/350',?,?,'29_Example_App','example/example_app',
+                       350,'subtask','MERGED',?,'3333333333333333333333333333333333333333','2026-12-10T01:00:00Z')""",
+            (sub_r, sub_gid, ms_branch),
+        )
+        # Also cover a finished run whose branch is missing and whose OPEN PR was closed externally (pr view fallback).
+        self.con.execute("INSERT INTO tickets(gid,key,name,has_tag,assigned) VALUES ('EXT','APP-9','closed-ext',1,1)")
+        ext_r = self.con.execute(
+            """INSERT INTO runs(ticket_gid,repo,worktree_path,worktree_name,ws_status,state)
+               VALUES ('EXT','app',?,'ext-wt','in-review','finished')""",
+            (gone_wt,),
+        ).lastrowid
+        pr355_url = "https://github.com/example/app/pull/355"
+        self.con.execute(
+            """INSERT INTO prs(url,run_id,ticket_gid,repo,github,number,title,state,base,head_sha)
+               VALUES (?,?,'EXT','app','example/app',355,'closed ext','OPEN','main',
+                       '4444444444444444444444444444444444444444')""",
+            (pr355_url, ext_r),
+        )
+        self.con.commit()
+
+        pr352_merged = {
+            "number": 352, "url": pr352_url, "state": "MERGED", "isDraft": False,
+            "headRefOid": "2222222222222222222222222222222222222222", "title": "round 2",
+            "createdAt": "2026-12-10T02:00:00Z", "updatedAt": "2026-12-11T00:00:00Z",
+            "baseRefName": "staging", "mergedAt": "2026-12-11T00:00:00Z",
+            "mergeCommit": {"oid": "e" * 40}, "mergeable": None,
+        }
+        pr300_merged = {
+            "number": 300, "url": "https://github.com/example/example_app/pull/300", "state": "MERGED", "isDraft": False,
+            "headRefOid": "1111111111111111111111111111111111111111", "title": "round 1",
+            "createdAt": "2026-12-01T00:00:00Z", "updatedAt": "2026-12-01T01:00:00Z",
+            "baseRefName": "staging", "mergedAt": "2026-12-01T00:00:00Z",
+            "mergeCommit": {"oid": "f" * 40}, "mergeable": None,
+        }
+        pr355_closed = {
+            "number": 355, "url": pr355_url, "state": "CLOSED", "isDraft": False,
+            "headRefOid": "4444444444444444444444444444444444444444", "title": "closed ext",
+            "createdAt": "2026-12-10T00:00:00Z", "updatedAt": "2026-12-11T00:00:00Z",
+            "baseRefName": "main", "mergedAt": None, "mergeCommit": None, "mergeable": None,
+        }
+
+        def fake_gh(args):
+            if args[:2] == ["pr", "view"]:
+                self.assertEqual(args[2], pr355_url)
+                return pr355_closed
+            return [pr300_merged, pr352_merged]
+
+        with mock.patch.object(pr_tracking.R, "worktrees", return_value=[]), \
+                mock.patch.object(pr_tracking, "gh_json", side_effect=fake_gh), \
+                mock.patch.object(pr_tracking, "run", return_value=SimpleNamespace(stdout="")) as git, \
+                mock.patch.object(notion_stages, "enqueue"):
+            res = pipeline.scan(log=lambda *_: None)
+
+        self.assertEqual(res, {"active_runs": 0, "prs": 3})
+        git.assert_not_called()
+        self.assertEqual(self.count_events("abandoned"), 0)
+        self.assertEqual(self.con.execute("SELECT state FROM runs WHERE id=?", (ms_r2,)).fetchone()["state"], "finished")
+        self.assertEqual(self.con.execute("SELECT state FROM runs WHERE id=?", (ext_r,)).fetchone()["state"], "finished")
+        stored352 = self.con.execute("SELECT state, merge_sha, merged_at FROM prs WHERE url=?", (pr352_url,)).fetchone()
+        self.assertEqual((stored352["state"], stored352["merge_sha"], stored352["merged_at"]),
+                         ("MERGED", "e" * 40, "2026-12-11T00:00:00Z"))
+        self.assertEqual(self.con.execute("SELECT state FROM prs WHERE url=?", (pr355_url,)).fetchone()["state"], "CLOSED")
+
+        with mock.patch.object(track, "db", return_value=self.con), \
+                mock.patch.object(track, "track_config",
+                                  return_value={"29_Example_App": {"prod_branch": "main", "release": True}}), \
+                mock.patch.object(track, "deployed_sha", return_value=("e" * 40, "release v2")), \
+                mock.patch.object(track, "_ancestor", return_value=True), \
+                mock.patch.object(notion_stages, "enqueue"):
+            shipped = track.track_deploys(log=lambda *_: None)
+
+        self.assertEqual(shipped, 1)
+        self.assertIsNotNone(self.con.execute("SELECT prod_at FROM prs WHERE url=?", (pr352_url,)).fetchone()["prod_at"])
+        ms_row = self.con.execute("SELECT completed, stage FROM tickets WHERE gid=?", (ms_gid,)).fetchone()
+        self.assertEqual((ms_row["completed"], ms_row["stage"]), (1, "done"))
+        sub_row = self.con.execute("SELECT completed, stage FROM tickets WHERE gid=?", (sub_gid,)).fetchone()
+        self.assertEqual((sub_row["completed"], sub_row["stage"]), (1, "done"))
+        sub_pr = self.con.execute("SELECT prod_at FROM prs WHERE ticket_gid=?", (sub_gid,)).fetchone()
+        self.assertIsNotNone(sub_pr["prod_at"])
+
+    def test_rework_resolve_conflict_and_unblock_reactivate_finished_run_for_ws_set(self):
+        self.con.execute(
+            "INSERT INTO prs(url,run_id,ticket_gid,repo,github,number,title,state,base,head_sha,mergeable) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (self.pr["url"], self.rid, "A", "app", "example/app", 7, "task", "OPEN", "main", "a" * 40, "CONFLICTING"),
+        )
+        self.con.execute("INSERT INTO reviews(pr_url,ticket_gid,head_sha,verdict,summary,body) VALUES (?,?,?,?,?,?)",
+                         (self.pr["url"], "A", "a" * 40, "changes", "fix", "please fix"))
+        self.con.execute("UPDATE runs SET state='finished', ws_status='in-review' WHERE id=?", (self.rid,))
+        self.con.commit()
+
+        def assert_reactivated_and_ws_set(action):
+            with mock.patch.object(review, "relaunch", return_value=self.handle):
+                self.assertTrue(action())
+            r = pr_tracking.latest_run(self.con, "A")
+            self.assertEqual((r["state"], r["ws_status"]), ("active", "in-progress"))
+            with mock.patch.object(pipeline, "db", return_value=self.con), \
+                    mock.patch.object(pr_tracking, "run", return_value=SimpleNamespace(stdout=self.path + "\n")), \
+                    mock.patch.object(pr_tracking, "refresh_prs", return_value=1), \
+                    mock.patch.object(pr_tracking.wake, "notify"), \
+                    mock.patch("builtins.print"):
+                pipeline.ws_set("in-review", "PR #7 ready", path=self.path)
+            r = pr_tracking.latest_run(self.con, "A")
+            self.assertEqual((r["state"], r["ws_status"]), ("active", "in-review"))
+
+        t = self.con.execute("SELECT * FROM tickets WHERE gid='A'").fetchone()
+        assert_reactivated_and_ws_set(lambda: review.resolve_conflict(self.con, t, log=lambda *_: None))
+
+        self.con.execute("UPDATE runs SET state='finished' WHERE id=?", (self.rid,))
+        self.con.commit()
+        assert_reactivated_and_ws_set(lambda: review.rework(self.con, t, log=lambda *_: None))
+
+        self.con.execute(
+            "UPDATE runs SET state='finished', ws_status='todo', ws_comment='BLOCKED: need input', block_reason='blocked' WHERE id=?",
+            (self.rid,),
+        )
+        self.con.execute("UPDATE tickets SET stage='blocked', reply='go ahead' WHERE gid='A'")
+        self.con.commit()
+        t = self.con.execute("SELECT * FROM tickets WHERE gid='A'").fetchone()
+        assert_reactivated_and_ws_set(lambda: review.unblock(self.con, t, log=lambda *_: None))
+
+        # agent_exits sees the reactivated run again when ws_status='in-progress'.
+        self.con.execute("UPDATE runs SET state='active', ws_status='in-progress' WHERE id=?", (self.rid,))
+        self.con.commit()
+        with mock.patch.object(pr_tracking.R, "agent_state", return_value=(False, 0)):
+            pr_tracking.agent_exits(self.con, run_ids=[self.rid])
+        r = pr_tracking.latest_run(self.con, "A")
+        self.assertEqual((r["ws_status"], r["ws_comment"]), ("in-review", "PR #7 ready (agent exited)"))
 
     def test_screenshot_requires_repo_playwright_without_orca_fallback(self):
         tmp_repo = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
