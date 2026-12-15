@@ -1,5 +1,7 @@
 extern crate gpui_kit as gpui;
 
+mod board_view;
+mod chat_view;
 mod compat_banner;
 mod inbox_view;
 mod profile_modal;
