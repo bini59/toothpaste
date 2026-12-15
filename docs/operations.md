@@ -176,7 +176,7 @@ bin/tp config history [SCOPE]             # SCOPE = global | <repo> | project:<i
 ```
 
 Key path namespaces:
-- `global.<key>` (`agent`, `agents.{work,review,check}`, `max_active_runs`, `worktree_root`, `branch_prefix`, `clone_root`, `agent_max_min`, `agent_instructions`, `agent_asana_write`, `theme`, `review.*`, `check.*`, `release.*`, `deploy.deploy_timeout_min`, `update.*`, `garden.*`, `notifications.*`, `lan_share.*`)
+- `global.<key>` (`agent`, `agents.{work,review,check}`, `max_active_runs`, `worktree_root`, `branch_prefix`, `clone_root`, `agent_max_min`, `agent_max_tool_calls`, `agent_max_tokens`, `agent_instructions`, `agent_asana_write`, `theme`, `review.*`, `check.*`, `release.*`, `deploy.deploy_timeout_min`, `update.*`, `garden.*`, `notifications.*`, `lan_share.*`)
 - `repo.<name>.<path|github|description|setup|worktree_base|agent|agent_instructions|auto_setup|dev|depends_on|garden|checks|ci|review|deploy|links>`
 - `project.<id>.<name|source|asana_gid|repos|confidence|note>`
 

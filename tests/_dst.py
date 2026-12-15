@@ -698,13 +698,18 @@ class SimWorld:
                     }
                 )
 
-        # 3) Progress auto-review automation agent if running in snapshot
+        # 3) Progress auto-review automation agent(s) if running in snapshot
         snap = meta_get(con, "automations") or {}
         for item in snap.get("items", []):
             if item.get("automationId") == "review":
-                handle = (item.get("usageSummary") or {}).get("handle")
+                us = item.get("usageSummary") or {}
+                candidates = {
+                    (q["pr_url"], q["head_sha"]): q
+                    for q in sorted(self._review_candidates(con), key=lambda x: x["pr_url"])
+                }
+                handle = us.get("handle")
                 if handle and (ag := self.agents.get(handle)) and ag["alive"]:
-                    for q in sorted(self._review_candidates(con), key=lambda x: x["pr_url"]):
+                    for q in candidates.values():
                         verdict = ReviewVerdict.APPROVE
                         if self.faults.rework_rate > 0 and self.rng.random() < self.faults.rework_rate:
                             verdict = ReviewVerdict.CHANGES
@@ -721,6 +726,29 @@ class SimWorld:
                         )
                     ag["alive"] = False
                     ag["exit_code"] = 0
+                for entry in us.get("handles") or ():
+                    if not isinstance(entry, dict):
+                        continue
+                    eh = entry.get("handle")
+                    if eh and (ag := self.agents.get(eh)) and ag["alive"]:
+                        q = candidates.get((entry.get("pr_url"), entry.get("head_sha")))
+                        if q is not None:
+                            verdict = ReviewVerdict.APPROVE
+                            if self.faults.rework_rate > 0 and self.rng.random() < self.faults.rework_rate:
+                                verdict = ReviewVerdict.CHANGES
+                                self.metrics.reworks_triggered += 1
+                            actions.append(
+                                {
+                                    "kind": "save_review",
+                                    "pr_url": q["pr_url"],
+                                    "ticket_gid": q["ticket_gid"],
+                                    "head_sha": q["head_sha"],
+                                    "verdict": verdict,
+                                    "summary": f"DST review {verdict}",
+                                }
+                            )
+                        ag["alive"] = False
+                        ag["exit_code"] = 0
 
         # 4) Owner replies to blocked tickets (on next round)
         blocked_rows = con.execute(

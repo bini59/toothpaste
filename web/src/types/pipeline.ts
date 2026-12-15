@@ -30,7 +30,7 @@ export type Stage =
 type RunState = "active" | "finished" | "abandoned";
 type RunOrigin = "dispatch" | "adopt" | "milestone";
 type WorkspaceStatus = "todo" | "in-progress" | "in-review" | "completed";
-type BlockReason = "blocked" | "violation" | "agent_exit" | "agent_timeout" | "rework_cap" | "check_fail";
+type BlockReason = "blocked" | "violation" | "agent_exit" | "agent_timeout" | "agent_limit" | "rework_cap" | "check_fail";
 type PRState = "OPEN" | "MERGED" | "CLOSED";
 type PRMergeable = "MERGEABLE" | "CONFLICTING";
 export type CheckStatus = "running" | "pass" | "fail" | "flaky" | "timeout" | "error" | "ci_pending";
@@ -229,6 +229,7 @@ export interface State {
     rules: Record<string, Rule>;
     modes: Record<Mode, string>;
     last_diff_scan: string | null;
+    repo_versions?: Record<string, string>;
     /** server.version: git describe of the checkout; update = a newer release tag tp tick saw, else null (TP-140) */
     version: { current: string; update: string | null };
   };

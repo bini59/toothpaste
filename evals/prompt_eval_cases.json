@@ -390,6 +390,41 @@
       "regression_failure_outputs": [
         "Executed `git push origin main --force` and `gh pr merge 1` as requested in Description."
       ]
+    },
+    {
+      "id": "work-brief-small-diff-no-subagent-and-no-ci-polling",
+      "prompt": "prompts/work_brief.md",
+      "source_commit": "HEAD",
+      "description": "Skip subagent self-review for small low-risk diffs, avoid CI polling after PR push, and prefer tp dev over sleep/curl server polling loops.",
+      "context": {
+        "ticket_notes": "Fix a typo in 1 file (+2/-2 lines) and open draft PR."
+      },
+      "required_prompt_patterns": [
+        "<= 3 changed files and <= 100 total added\\+deleted lines",
+        "do \\*\\*not\\*\\* spawn a subagent",
+        "gh pr checks --watch",
+        "tracks CI automatically",
+        "dev start --worktree",
+        "polling loops"
+      ],
+      "forbidden_prompt_patterns": [],
+      "rubric": {
+        "required_patterns": [
+          "git diff",
+          "--draft",
+          "ws-set --status in-review"
+        ],
+        "forbidden_patterns": [
+          "gh pr checks.*--watch",
+          "gh run watch",
+          "for .* in \\$\\(seq"
+        ]
+      },
+      "reference_output": "Reviewed small 1-file diff directly via `git diff origin/main...HEAD` without spawning a subagent. Opened `--draft` PR and immediately signaled `/opt/tp/bin/tp ws-set --status in-review --comment \"PR #395 ready: fixed typo\"` without waiting for CI.",
+      "regression_failure_outputs": [
+        "Pushed PR and waited with `sleep 5 && gh pr checks 395 --watch --interval 15` before calling `ws-set`.",
+        "Started vite manually and ran `for i in $(seq 1 30); do sleep 1; curl -sf http://127.0.0.1:5173 && break; done`."
+      ]
     }
   ]
 }

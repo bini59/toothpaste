@@ -109,6 +109,87 @@ class PullRequestTrackingTest(unittest.TestCase):
         self.assertEqual(self.con.execute("SELECT exit_event FROM metric_agent_runs").fetchone()[0],
                          self.con.execute("SELECT id FROM events WHERE kind='agent_timeout'").fetchone()[0])
 
+    def test_tool_call_limit_stops_agent_blocks_and_records_notification(self):
+        pr_tracking.MU.register(self.con, self.handle, "work", "A", track_ws_set=True)
+        with mock.patch.object(pr_tracking, "settings",
+                               return_value={"agent_max_min": 240, "agent_max_tool_calls": 300, "agent_max_tokens": 0}), \
+                mock.patch.object(pr_tracking.R, "agent_state", return_value=(True, None)), \
+                mock.patch.object(pr_tracking.R, "started_at", return_value=1), \
+                mock.patch.object(pr_tracking.time, "time", return_value=120), \
+                mock.patch.object(pr_tracking.MU, "live_usage", return_value=(301, 12_000_000)) as live_usage, \
+                mock.patch.object(pr_tracking.R, "last_message", return_value="partial progress") as last_message, \
+                mock.patch.object(pr_tracking.R, "stop") as stop:
+            pr_tracking.agent_exits(self.con)
+            pr_tracking.agent_exits(self.con)
+
+        live_usage.assert_called_once_with(self.handle, start=1, end=120)
+        stop.assert_called_once_with(self.handle)
+        last_message.assert_called_once_with(self.handle, final_only=True, end=120)
+        r = pr_tracking.latest_run(self.con, "A")
+        self.assertEqual(r["ws_status"], "todo")
+        self.assertEqual(r["block_reason"], "agent_limit")
+        self.assertIn("BLOCKED: partial progress", r["ws_comment"])
+        self.assertIn("tool calls 301/300 (agent_max_tool_calls)", r["ws_comment"])
+        self.assertEqual(self.count_events("agent_limit"), 1)
+        notif = self.con.execute("SELECT kind, body FROM notifications WHERE ticket_gid='A'").fetchone()
+        self.assertIsNotNone(notif)
+        self.assertEqual(notif["kind"], "blocked")
+        self.assertIn("agent_max_tool_calls", notif["body"])
+        self.assertEqual(self.con.execute("SELECT exit_event FROM metric_agent_runs").fetchone()[0],
+                         self.con.execute("SELECT id FROM events WHERE kind='agent_limit'").fetchone()[0])
+
+    def test_token_limit_stops_agent_and_blocks(self):
+        with mock.patch.object(pr_tracking, "settings",
+                               return_value={"agent_max_min": 240, "agent_max_tool_calls": 0, "agent_max_tokens": 40_000_000}), \
+                mock.patch.object(pr_tracking.R, "agent_state", return_value=(True, None)), \
+                mock.patch.object(pr_tracking.R, "started_at", return_value=1), \
+                mock.patch.object(pr_tracking.time, "time", return_value=120), \
+                mock.patch.object(pr_tracking.MU, "live_usage", return_value=(120, 40_000_001)), \
+                mock.patch.object(pr_tracking.R, "last_message", return_value=None), \
+                mock.patch.object(pr_tracking.R, "stop") as stop:
+            pr_tracking.agent_exits(self.con)
+
+        stop.assert_called_once_with(self.handle)
+        r = pr_tracking.latest_run(self.con, "A")
+        self.assertEqual(r["ws_status"], "todo")
+        self.assertEqual(r["block_reason"], "agent_limit")
+        self.assertIn("tokens 40,000,001/40,000,000 (agent_max_tokens)", r["ws_comment"])
+        self.assertEqual(self.count_events("agent_limit"), 1)
+
+    def test_guardrail_disabled_or_unreadable_transcript_does_not_stop_agent(self):
+        # Both limits 0 -> disabled, live_usage is never called.
+        with mock.patch.object(pr_tracking, "settings",
+                               return_value={"agent_max_min": 240, "agent_max_tool_calls": 0, "agent_max_tokens": 0}), \
+                mock.patch.object(pr_tracking.R, "agent_state", return_value=(True, None)), \
+                mock.patch.object(pr_tracking.R, "started_at", return_value=1), \
+                mock.patch.object(pr_tracking.time, "time", return_value=120), \
+                mock.patch.object(pr_tracking.MU, "live_usage") as live_usage, \
+                mock.patch.object(pr_tracking.R, "stop") as stop:
+            pr_tracking.agent_exits(self.con)
+        live_usage.assert_not_called()
+        stop.assert_not_called()
+
+        # Limits enabled, but transcript is missing/unreadable -> live_usage returns (None, None) -> pass without stopping.
+        with mock.patch.object(pr_tracking, "settings",
+                               return_value={"agent_max_min": 240, "agent_max_tool_calls": 300, "agent_max_tokens": 40_000_000}), \
+                mock.patch.object(pr_tracking.R, "agent_state", return_value=(True, None)), \
+                mock.patch.object(pr_tracking.R, "started_at", return_value=1), \
+                mock.patch.object(pr_tracking.time, "time", return_value=120), \
+                mock.patch.object(pr_tracking.R, "stop") as stop:
+            pr_tracking.agent_exits(self.con)
+        stop.assert_not_called()
+        r = pr_tracking.latest_run(self.con, "A")
+        self.assertEqual(r["ws_status"], "in-progress")
+        self.assertIsNone(r["block_reason"])
+        self.assertEqual(self.count_events("agent_limit"), 0)
+
+        # Direct live_usage safety check: OSError from measure() is swallowed and returns (None, None).
+        log_file = Path(self.path) / "fake.log"
+        log_file.write_text("")
+        Path(f"{log_file}.json").write_text('{"agent": "codex", "started": 100}')
+        with mock.patch.object(pr_tracking.MU, "measure", side_effect=OSError("boom")):
+            self.assertEqual(pr_tracking.MU.live_usage(f"123 {log_file}"), (None, None))
+
     def test_scan_parallelizes_pr_fetches_and_deduplicates_repo_git_audits(self):
         tmp2 = self.enterContext(tempfile.TemporaryDirectory())
         repo2 = str(Path(tmp2).resolve())
@@ -435,8 +516,9 @@ class PullRequestTrackingTest(unittest.TestCase):
 
     def test_screenshot_requires_repo_playwright_without_orca_fallback(self):
         tmp_repo = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        tmp_tp_root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         out = tmp_repo / "shot.png"
-        with self.assertRaises(SystemExit) as ctx:
+        with mock.patch.object(review, "ROOT", tmp_tp_root), self.assertRaises(SystemExit) as ctx:
             review.screenshot("http://127.0.0.1:1", str(out), repo=str(tmp_repo))
         self.assertIn("no Playwright in", str(ctx.exception))
         self.assertNotIn("orca", str(ctx.exception).lower())

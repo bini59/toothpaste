@@ -17,6 +17,7 @@ from . import metrics_usage as MU
 from . import milestone_state as M
 from . import notifications as N
 from . import notion, notion_tickets
+from . import review_context as RC
 from . import review_findings as RF
 from . import runner as R
 from . import wake
@@ -36,6 +37,7 @@ from .effects import active_clock, active_effects
 from .integrations.github import gh_api
 from .proc import run
 from .pr_tracking import latest_run, run_pr
+from . import runtime
 from .runtime import ROOT
 from .secrets import visible_text
 from .staging import restage
@@ -43,12 +45,12 @@ from .storage.db import db
 from .storage.records import event, now, preserve_pending_reply
 
 
-def review_queue(con=None) -> list[dict]:
+def review_queue(con=None, *, pr_url: str | None = None) -> list[dict]:
     """PRs waiting for an AI review of their head. Repos with tp checks (checks.py) only enter once every check of
     the head passed (or tp could not run it: 'error'); a failed head goes back to the agent instead, unless the owner
     overrode its checks with a reason (check_override)."""
     con = con or db()
-    rows = con.execute("""
+    sql = """
       SELECT p.*, t.key, t.name tname, t.url turl, t.check_override, t.check_override_sha,
              r.worktree_path, r.ws_status, r.branch, rp.path repo_path
       FROM prs p JOIN runs r ON r.id=p.run_id JOIN tickets t ON t.gid=p.ticket_gid LEFT JOIN repos rp ON rp.name=p.repo
@@ -59,7 +61,12 @@ def review_queue(con=None) -> list[dict]:
                         -- a reworked review whose agent marked in-review again without pushing needs a new pass
                         AND NOT (v.rework_at IS NOT NULL
                                  AND v.id=(SELECT max(id) FROM reviews WHERE pr_url=p.url)))
-    """).fetchall()
+    """
+    params: tuple[str, ...] = ()
+    if pr_url:
+        sql += " AND p.url = ?"
+        params = (pr_url,)
+    rows = con.execute(sql, params).fetchall()
     repos = project_map()["repos"]
     out = []
     for p in rows:
@@ -72,9 +79,10 @@ def review_queue(con=None) -> list[dict]:
                            "ORDER BY id DESC LIMIT 1", (p["url"],)).fetchone()
         rounds = con.execute("SELECT count(*) c FROM reviews WHERE pr_url=? AND source IS NULL", (p["url"],)).fetchone()["c"]
         brief = find_brief(ROOT, p["ticket_gid"], p["key"], p["turl"])
-        out.append({
+        item = {
             "pr_url": p["url"], "github": p["github"], "number": p["number"], "title": p["title"],
-            "head_sha": p["head_sha"], "ticket": p["key"], "ticket_title": p["tname"], "asana_url": p["turl"],
+            "head_sha": p["head_sha"], "ticket": p["key"], "ticket_gid": p["ticket_gid"],
+            "ticket_title": p["tname"], "asana_url": p["turl"],
             "worktree_path": p["worktree_path"], "repo_path": p["repo_path"],
             "repo_instructions": (repos.get(p["repo"]) or {}).get("agent_instructions"),
             "brief_file": str(brief) if brief else None,
@@ -84,7 +92,9 @@ def review_queue(con=None) -> list[dict]:
             "checks": [{k: c[k] for k in ("name", "status", "cmd", "log_path")} for c in cs["rows"]],
             # The owner's reason for ignoring the checks of this head (they did not pass); null otherwise
             "check_override": p["check_override"] if over else None,
-        })
+        }
+        item["context_file"] = RC.prepare_review_context(item, data_dir=runtime.DATA)
+        out.append(item)
     return out
 
 
@@ -118,12 +128,86 @@ def upload_shots(github: str, prefix: str, files: list[str]) -> list[tuple[str, 
     return out
 
 
+_PLAYWRIGHT_SUBDIRS = ("web", "frontend", "app")
+_PLAYWRIGHT_SKIP_DIRS = frozenset({"node_modules", "__pycache__", "dist", "build", "target", "venv"})
+
+
+def _iter_subdirs(base: Path) -> list[Path]:
+    try:
+        entries = sorted(base.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    out: list[Path] = []
+    for entry in entries:
+        if entry.name.startswith(".") or entry.name in _PLAYWRIGHT_SKIP_DIRS:
+            continue
+        try:
+            is_dir = entry.is_dir()
+        except OSError:
+            continue
+        if is_dir:
+            out.append(entry)
+    return out
+
+
+def _find_playwright_node_modules(repo: str | Path) -> tuple[Path | None, list[str]]:
+    """Locate a `node_modules` directory containing `playwright`.
+
+    Search order:
+    1. `<repo>/node_modules/playwright`
+    2. `<repo>` common frontend subdirs (`web/`, `frontend/`, `app/`) and other 1-2 level subdirs
+    3. ticket-pilot's own installation (`ROOT/node_modules`, `ROOT/web/node_modules`)
+    """
+    repo_root = Path(repo).resolve()
+    tp_root = ROOT.resolve()
+    searched: list[str] = []
+    seen_dirs: set[Path] = set()
+
+    def _check(mods: Path, *, record: bool = True) -> bool:
+        if mods in seen_dirs:
+            return False
+        seen_dirs.add(mods)
+        if record:
+            searched.append(str(mods))
+        return (mods / "playwright").is_dir()
+
+    root_mods = repo_root / "node_modules"
+    if _check(root_mods):
+        return root_mods, searched
+
+    for sub in _PLAYWRIGHT_SUBDIRS:
+        sub_mods = repo_root / sub / "node_modules"
+        if _check(sub_mods):
+            return sub_mods, searched
+
+    searched.append(str(repo_root / "*" / "node_modules"))
+    searched.append(str(repo_root / "*" / "*" / "node_modules"))
+    level1 = _iter_subdirs(repo_root) if repo_root.is_dir() else []
+    for d1 in level1:
+        d1_mods = d1 / "node_modules"
+        if _check(d1_mods, record=False):
+            return d1_mods, searched
+    for d1 in level1:
+        for d2 in _iter_subdirs(d1):
+            d2_mods = d2 / "node_modules"
+            if _check(d2_mods, record=False):
+                return d2_mods, searched
+
+    for fallback in (tp_root / "node_modules", tp_root / "web" / "node_modules"):
+        if _check(fallback):
+            return fallback, searched
+
+    return None, searched
+
+
 def screenshot(url: str, out: str, wait_ms: int = 3000, device: str | None = None, js: str | None = None,
                repo: str = "."):
     Path(out).parent.mkdir(parents=True, exist_ok=True)
-    mods = Path(repo).resolve() / "node_modules"
-    if not (mods / "playwright").is_dir():
-        raise SystemExit(f"no Playwright in {mods} (pass --repo <worktree with Playwright installed>)")
+    mods, searched = _find_playwright_node_modules(repo)
+    if mods is None:
+        raise SystemExit(
+            f"no Playwright in {', '.join(searched)} (pass --repo <worktree with Playwright installed>)"
+        )
     p = subprocess.run(["node", str(Path(__file__).with_name("shot.cjs")), url, out, device or "Desktop Chrome HiDPI",
                         str(wait_ms), js or ""],
                        env={**os.environ, "NODE_PATH": str(mods)}, capture_output=True, text=True, timeout=180)
@@ -236,6 +320,42 @@ def max_rework_rounds(repo: str | None = None) -> int:
     return int((settings().get("review") or {}).get("max_rework_rounds", 3))
 
 
+def max_parallel_reviews() -> int:
+    """Maximum concurrent per-PR AI review processes (global review.max_parallel, default 2)."""
+    val = (settings().get("review") or {}).get("max_parallel", 2)
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return 2
+    return max(1, n)
+
+
+def render_review_prompt(prompt_text: str, target: dict) -> str:
+    """Append a single-PR assignment block to prompts/automation_review.md for per-PR parallel execution."""
+    pr_url = target.get("pr_url") or ""
+    head_sha = target.get("head_sha") or ""
+    ticket = target.get("ticket") or ""
+    number = target.get("number")
+    context_file = target.get("context_file")
+    lines = [
+        "",
+        "## Assigned PR (review ONLY this PR)",
+        f"- PR URL: `{pr_url}`",
+    ]
+    if head_sha:
+        lines.append(f"- Head SHA: `{head_sha}`")
+    if ticket:
+        label = f"{ticket} (PR #{number})" if number is not None else str(ticket)
+        lines.append(f"- Ticket: {label}")
+    if context_file:
+        lines.append(f"- Context file: `{context_file}`")
+    lines.append(
+        f"- Run `bin/tp review-queue --json --pr {pr_url}` and `bin/tp review-start --pr {pr_url}`. "
+        "Review and save ONLY this PR; do not pick up other PRs in the queue."
+    )
+    return prompt_text.rstrip() + "\n" + "\n".join(lines) + "\n"
+
+
 def rework_rounds(con, t, pr) -> int:
     """Fix rounds already sent back to the agent on this PR since the owner last answered a BLOCKED question."""
     since = con.execute("SELECT max(ts) m FROM events WHERE ticket_gid=? AND kind='unblock'", (t["gid"],)).fetchone()["m"]
@@ -281,6 +401,7 @@ def escalate_rework(con, t, cap, dry_run=False, log=print) -> bool:
 HANDOFF_AGENT_MSG_MAX_CHARS = 800
 BLOCK_REASON_LABEL = {
     BlockReason.AGENT_TIMEOUT: "agent_timeout",
+    BlockReason.AGENT_LIMIT: "agent_limit",
     BlockReason.AGENT_EXIT: "agent_exit",
     BlockReason.REWORK_CAP: "rework_cap",
     BlockReason.CHECK_FAIL: "check_fail",

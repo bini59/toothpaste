@@ -194,6 +194,7 @@ class BlockReason(StrEnum):
     VIOLATION = "violation"
     AGENT_EXIT = "agent_exit"
     AGENT_TIMEOUT = "agent_timeout"
+    AGENT_LIMIT = "agent_limit"
     REWORK_CAP = "rework_cap"
     CHECK_FAIL = "check_fail"
 
@@ -203,6 +204,7 @@ BlockReasonLiteral = Literal[
     "violation",
     "agent_exit",
     "agent_timeout",
+    "agent_limit",
     "rework_cap",
     "check_fail",
 ]
@@ -836,6 +838,8 @@ def infer_block_reason(ws_comment: str | None) -> BlockReason | None:
     if upper.startswith("BLOCKED"):
         if "agent stopped after " in text and "agent_max_min" in text:
             return BlockReason.AGENT_TIMEOUT
+        if "agent stopped after exceeding " in text and ("agent_max_tool_calls" in text or "agent_max_tokens" in text):
+            return BlockReason.AGENT_LIMIT
         if "agent exited (code " in text:
             return BlockReason.AGENT_EXIT
         if "계속 / 방향 변경 / 그만두기?" in text:

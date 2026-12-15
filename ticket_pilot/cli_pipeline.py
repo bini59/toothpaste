@@ -146,7 +146,8 @@ def register(sp: Subparsers) -> None:
 
     rq = sp.add_parser("review-queue")
     rq.add_argument("--json", action="store_true")
-    rq.set_defaults(fn=action(lambda a: print(json.dumps(P.review_queue(), ensure_ascii=False, indent=1))))
+    rq.add_argument("--pr", help="filter the queue to a single PR URL")
+    rq.set_defaults(fn=action(lambda a: print(json.dumps(P.review_queue(pr_url=a.pr), ensure_ascii=False, indent=1))))
 
     ck = sp.add_parser("check", help="tp's own repo checks on PR heads (settings repo.<name>.checks)")
     ck.add_argument("--pr", help="run one PR's head now, in the foreground (default: start what is due, detached)")
@@ -206,7 +207,9 @@ def register(sp: Subparsers) -> None:
     dp.add_argument("--ticket")
     dp.add_argument("--repo")
     dp.add_argument("--pr", metavar="URL", help="PR to promote (defaults to the latest run's PR)")
-    dp.set_defaults(fn=action(lambda a: print(D.request_deploy(a.mode, a.ticket, a.repo, pr_url=a.pr) or "approval requested")))
+    dp.add_argument("--bump", default="patch", choices=list(D.BUMPS),
+                    help="version bump for release PR / npm version: patch | minor | major")
+    dp.set_defaults(fn=action(lambda a: print(D.request_deploy(a.mode, a.ticket, a.repo, pr_url=a.pr, bump=a.bump) or "approval requested")))
 
     dc = sp.add_parser("deploy-cancel")
     dc.add_argument("id", type=int)

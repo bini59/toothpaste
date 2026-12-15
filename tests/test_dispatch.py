@@ -465,3 +465,28 @@ class CheckoutIdentityTest(unittest.TestCase):
         git("worktree", "add", "-qb", "tp/a", checkout)
         self.assertEqual(git("rev-parse", "--absolute-git-dir", cwd=checkout), git_dir)
         self.assertFalse(runner.owns_checkout(checkout, "tp/a", checkout_id))
+
+
+class BriefPromptGuidanceTest(DispatchFixture):
+    def test_work_and_rework_briefs_include_self_review_threshold_and_no_polling_guidance(self):
+        self.ticket("T-388")
+        t = dict(P.find_ticket(self.con, "T-388"))
+        t["notes"] = "Small docs/prompt tweak"
+        repo = {"repo": "app", "role": "app", "description": "demo", "github": "owner/app"}
+        work_brief = D.build_brief(self.con, t, repo)
+        self.assertNotIn("{{", work_brief)
+        self.assertIn("<= 3 changed files and <= 100 total added+deleted lines", work_brief)
+        self.assertIn("do **not** spawn a subagent", work_brief)
+        self.assertIn("gh pr checks --watch", work_brief)
+        self.assertIn("tracks CI automatically", work_brief)
+        self.assertIn("dev start --worktree", work_brief)
+        self.assertIn("polling loops", work_brief)
+
+        run = {"branch": "tp/t-388", "worktree_path": str(self.root / "worktrees" / "t-388"), "log_path": ""}
+        pr = {"url": "https://example.com/pr/99", "number": 99, "head_sha": "abc1234", "base": "dev"}
+        rework_brief = review.build_rework_brief(t, run, pr, {"source": None, "summary": "fix nit", "body": "- nit"})
+        self.assertNotIn("{{", rework_brief)
+        self.assertIn("gh pr checks --watch", rework_brief)
+        self.assertIn("tracks CI automatically", rework_brief)
+        self.assertIn("dev start --worktree", rework_brief)
+        self.assertIn("polling loops", rework_brief)

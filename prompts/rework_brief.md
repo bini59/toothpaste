@@ -25,15 +25,19 @@ to settle the review in this round.
 3. Run the repo's typecheck / lint / tests and rerun the check that proves the ticket works (as in the original brief).
    Fix what you broke. Reread your new diff (`git diff {{HEAD_SHA}}..HEAD`) once before committing.
    Wait for a completion notification or use Monitor for background tasks. Avoid polling their output files with `cat`.
-   For browser screenshots, try this command before writing a Playwright script. Set `--url` to the running page and
-   `--repo` to the worktree directory containing Playwright.
+   If UI verification needs a local server, use `{{TP}} dev start --worktree "$PWD"` (and `{{TP}} dev stop --worktree "$PWD"` when done) first;
+   if you must start a server manually, avoid multi-iteration `sleep`/`curl` polling loops.
+   For browser screenshots, use `{{TP}} screenshot` instead of writing a Playwright script or running `--help`/`find`:
    `{{TP}} screenshot --repo "$PWD" --url http://127.0.0.1:5173 --out "/tmp/{{KEY}}/page.png"`
-   Optional flags include `--device "iPhone 12"`, `--wait-ms 1000`, and `--js "window.scrollTo(0, 500)"`.
+   Supported flags (all): `--url` (required), `--out` (required), `--repo` (default `.`), `--device` (e.g. `"iPhone 12"`), `--wait-ms` (default `3000`), `--js`.
+   It auto-discovers Playwright in `<repo>/node_modules`, `<repo>` subdirs (e.g. `web/`, `frontend/`, `app/`), and ticket-pilot's own installation fallback.
 4. Commit with a message that starts with `[{{KEY}}] review fixes` and push to the same branch.
    Do not open a new PR, do not force-push, do not rebase onto another branch.
 5. Comment on the PR with what you fixed and what you intentionally left (and why):
    `gh pr comment {{PR_URL}} --body-file <file>`
-6. Mark the ticket ready for review again (this triggers the next AI review), then stop:
+6. Do **not** wait for or poll GitHub Actions / CI after pushing (no `gh pr checks --watch`, `gh run watch`, or `sleep`
+   loops) — the ticket-pilot host tracks CI automatically. Mark the ticket ready for review again right away (this
+   triggers the next AI review), then stop:
    `{{TP}} ws-set --status in-review --comment "PR #{{PR_NUMBER}} review fixes pushed: <one line>"`
 
 ## If you get stuck
