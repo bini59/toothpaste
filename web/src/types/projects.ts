@@ -41,6 +41,7 @@ export type NotificationKind =
   | "review_approved"
   | "gardener_proposal"
   | "deploy_done"
+  | "ms_status_skipped"
   | "review_changes"
   | "gardener_ticket"
   | "routine_done"

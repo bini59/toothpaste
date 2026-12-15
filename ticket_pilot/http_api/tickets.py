@@ -60,7 +60,7 @@ def _state(con) -> dict:
                       deps_json,open_deps,completed,assigned,stage,repo_override,skip,first_seen,last_seen,
                       approve_requested_at,approve_error,reply,check_override,check_override_sha,in_milestone,ms_done_at,
                       review_override,review_override_sha,done_at,asana_modified_at
-                      FROM tickets WHERE (completed=0 AND assigned=1) OR gid IN (SELECT ticket_gid FROM runs)
+                      FROM tickets WHERE (completed=0 AND assigned=1) OR gid LIKE 'ms:%' OR gid IN (SELECT ticket_gid FROM runs)
                       OR gid IN ({','.join('?' for _ in staged_gids)})""", *staged_gids)
     landed = MS.landed_parents(con)
     for t in tickets:
@@ -228,7 +228,16 @@ def post_drop(req, body):
 def post_milestone_done(req, body):
     # only records it; the host tick opens the milestone PRs (milestone.py)
     cancel = bool(body.get("cancel"))
-    MS.mark_done(body["parent"], cancel=cancel)
+    force = bool(body.get("force"))
+    try:
+        MS.mark_done(body["parent"], cancel=cancel, force=force)
+    except MS.OtherSubtasksInProgress as e:
+        return req._send(409, {
+            "error": str(e),
+            "code": "other_subtasks_in_progress",
+            "count": e.count,
+            "other_subtasks": e.items,
+        })
     if not cancel:
         wake.notify(("release", "review"), reason="http:milestone-done")
     return req._send(200, {"ok": True})

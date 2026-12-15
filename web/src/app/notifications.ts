@@ -49,6 +49,7 @@ const NOTIFICATION_KIND_ORDER: readonly NotificationKind[] = [
   "review_approved",
   "gardener_proposal",
   "deploy_done",
+  "ms_status_skipped",
   "review_changes",
   "gardener_ticket",
   "routine_done",
@@ -75,6 +76,7 @@ const NOTIFICATION_KIND_META: Record<
   review_approved: { label: "리뷰 승인", defaultPriority: "action" },
   gardener_proposal: { label: "정원사 제안", defaultPriority: "action" },
   deploy_done: { label: "배포 완료", defaultPriority: "info" },
+  ms_status_skipped: { label: "마일스톤 상태 보류", defaultPriority: "info" },
   review_changes: { label: "리뷰 수정", defaultPriority: "info" },
   gardener_ticket: { label: "정원사 티켓", defaultPriority: "info" },
   routine_done: { label: "자동화 완료", defaultPriority: "info" },
@@ -86,7 +88,7 @@ const NOTIFICATION_KIND_META: Record<
 };
 
 const GRANULAR_KIND_PRIORITY = new Map<string, NotificationPriority>(
-  (["blocked", "deploy_failed", "update_failed", "routine_failed", "ms_ready", "review_approved", "gardener_proposal", "deploy_done", "review_changes", "gardener_ticket", "routine_done", "update_skipped"] as const)
+  (["blocked", "deploy_failed", "update_failed", "routine_failed", "ms_ready", "review_approved", "gardener_proposal", "deploy_done", "ms_status_skipped", "review_changes", "gardener_ticket", "routine_done", "update_skipped"] as const)
     .map((kind) => [kind, NOTIFICATION_KIND_META[kind].defaultPriority]),
 );
 

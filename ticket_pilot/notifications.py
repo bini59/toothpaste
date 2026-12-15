@@ -10,6 +10,7 @@
     gardener_proposal codebase gardener registered approval-pending proposals
   info:
     deploy_done      a release row finished done, or a PR merged elsewhere is live (track)
+    ms_status_skipped milestone Notion done status write skipped because another assignee has unfinished subtasks
     review_changes   tp review save requested changes (or blocked) on an ordinary ticket PR
     gardener_ticket  codebase gardener created structural-enforcement tickets
     routine_done     a routine run finished completed according to notify_mode

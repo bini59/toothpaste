@@ -44,6 +44,7 @@ const KIND_ICON: Record<string, LucideIcon> = {
   review_approved: Bot,
   gardener_proposal: Sprout,
   deploy_done: Rocket,
+  ms_status_skipped: Milestone,
   review_changes: Bot,
   gardener_ticket: Sprout,
   routine_done: Timer,

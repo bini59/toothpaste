@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Badge, Button, Card } from "../ui";
 import { blockedTicketHref } from "../app/navigation";
-import { BLOCKED_COLUMN, DROPPABLE, PENDING, VERDICT, inProject, isMs, isOverdue, reposFor, ticketRepos, type Index } from "../lib";
+import { BLOCKED_COLUMN, DROPPABLE, PENDING, VERDICT, formatRepoBadges, inProject, isMs, isOverdue, reposFor, ticketRepos, type BoardMilestoneGroup, type Index } from "../lib";
 import type { Project, State, Ticket } from "../types";
 import { CheckBadges, OverrideForm } from "./CheckBadges";
 import { ConfirmButton } from "./ConfirmButton";
@@ -254,6 +254,45 @@ export function TicketCard({ t, s, I, projects, onAssign, onSkip, onApprove, onO
           )}
         </div>
       )}
+    </Card>
+  );
+}
+
+export function MilestoneCard({ group }: { group: BoardMilestoneGroup }) {
+  const repoBadges = formatRepoBadges(group.repos);
+  return (
+    <Card className="flex min-h-44 flex-col wrap-anywhere p-3.5">
+      <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-text-muted">
+        {group.url ? (
+          <a href={group.url} target="_blank" rel="noreferrer" className="break-all text-primary hover:text-primary-700 hover:underline">
+            {group.key}
+          </a>
+        ) : (
+          <span>{group.key}</span>
+        )}
+        <StageBadge stage={group.stage} />
+        {group.dueOn && <span className={isOverdue(group.dueOn) ? "text-danger-700" : ""}>{group.dueOn}</span>}
+      </div>
+      <div title={group.title} className="mt-1.5 line-clamp-2 min-h-10 text-sm font-semibold leading-5 text-text-main">
+        {group.title}
+      </div>
+      {repoBadges.length > 0 && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          {repoBadges.map(({ repo, label }) => (
+            <Badge key={repo} status="draft" title={repo}>
+              {label}
+            </Badge>
+          ))}
+        </div>
+      )}
+      <div className="mt-auto flex flex-col gap-1.5 pt-2.5">
+        <a
+          href={`#milestones/${encodeURIComponent(group.parentGid)}`}
+          className={`ui-button ui-button-sm ${group.stage === "ms_hold" ? "ui-button-primary" : "ui-button-secondary"} w-full`}
+        >
+          마일스톤 열기
+        </a>
+      </div>
     </Card>
   );
 }

@@ -6,7 +6,7 @@ import sys
 from contextlib import contextmanager
 from time import time
 
-from . import milestone_state as milestone, notion, notion_tickets, notion_write
+from . import milestone_state as milestone, notifications as N, notion, notion_tickets, notion_write
 from . import runtime
 from .effects import active_effects
 from .storage import db as storage_db
@@ -133,14 +133,45 @@ def flush(con):
                     same_role = not tags or any(tagged(page) for tagged in tags.values()) == parent
                     props = (pages.status_change(page, option, by_id=True, milestone_kinds=kinds, milestone=parent)
                              if same_role else {})
+                    other_unfinished = (
+                        notion_tickets.external_unfinished_milestone_subtasks(
+                            con, gid, project_id=row["project_id"], cfg=cfg, client=pages.client
+                        )
+                        if parent and same_role and milestone.all_repos_live(con, gid)
+                        else None
+                    )
                     # A host transition or settings save may have finished during the page/schema reads.
                     if (not con.execute("SELECT 1 FROM notion_status_queue WHERE id=?", (row["id"],)).fetchone()
                             or notion_tickets.project_config(con, row["project_id"]) != cfg
                             or notion_tickets.saved_milestone_kinds(con, source) != kinds):
                         continue
                     if same_role and (not parent or milestone.all_repos_live(con, gid)):
-                        pages.apply_properties(page, props)
-                        records.event(con, "notion_write", f"Notion 상태 반영 · {row['stage']} · {notion_tickets.ticket_key(page_id)}", gid)
+                        if other_unfinished and other_unfinished["count"] > 0:
+                            ms_name = notion.page_title(page) or notion_tickets.ticket_key(page_id)
+                            n_other = other_unfinished["count"]
+                            records.event(
+                                con,
+                                "milestone",
+                                f"{ms_name}: 다른 담당자 작업 {n_other}개 진행 중이라 Notion 마일스톤 상태(운영 배포 확인) 반영을 건너뛰었어요 ({other_unfinished['summary']})",
+                                gid,
+                                data={
+                                    "reason": "other_subtasks_in_progress",
+                                    "count": n_other,
+                                    "other_subtasks": other_unfinished["items"],
+                                },
+                            )
+                            N.add(
+                                con,
+                                "ms_status_skipped",
+                                f"{ms_name}: Notion 마일스톤 상태 반영 건너뜀 (다른 담당자 작업 {n_other}개 진행 중)",
+                                f"내 레포는 모두 운영 반영됐지만 다른 담당자(또는 tp 미추적) 하위 작업 {n_other}개가 완료되지 않아 Notion 마일스톤 상태를 운영 배포 확인으로 바꾸지 않았어요.\n{other_unfinished['detail']}",
+                                N.milestone_href(gid),
+                                gid,
+                                priority="info",
+                            )
+                        else:
+                            pages.apply_properties(page, props)
+                            records.event(con, "notion_write", f"Notion 상태 반영 · {row['stage']} · {notion_tickets.ticket_key(page_id)}", gid)
                 con.execute("DELETE FROM notion_status_queue WHERE id=?", (row["id"],))
             except (notion.NotionError, KeyError, TypeError, ValueError) as e:
                 updated = con.execute("UPDATE notion_status_queue SET last_error=?, next_attempt_at=? WHERE id=?",
