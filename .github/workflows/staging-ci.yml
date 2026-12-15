@@ -21,12 +21,13 @@ jobs:
     outputs:
       docker: ${{ steps.filter.outputs.docker }}
       mode: ${{ steps.filter.outputs.mode }}
+      desktop: ${{ steps.filter.outputs.desktop }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Detect Docker and mode changes
+      - name: Detect Docker, mode, and desktop changes
         id: filter
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -47,6 +48,11 @@ jobs:
             echo "mode=true" >> "$GITHUB_OUTPUT"
           else
             echo "mode=false" >> "$GITHUB_OUTPUT"
+          fi
+          if printf '%s\n' "$changed" | grep -qE '^desktop/|^web/public/icon\.svg$'; then
+            echo "desktop=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "desktop=false" >> "$GITHUB_OUTPUT"
           fi
 
   oss-check:
@@ -228,11 +234,134 @@ jobs:
         working-directory: docker
         run: docker compose logs tp || true; cat ~/tp-work/mode-state.json || true
 
+  staging-desktop-ubuntu:
+    name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-desktop-ubuntu' || 'staging-desktop-ubuntu-metadata-edit' }}
+    needs: changes
+    if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.desktop == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Linux GPUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libx11-dev libx11-xcb-dev \
+            libwayland-dev libvulkan-dev \
+            libfontconfig1-dev libfreetype-dev \
+            libsecret-1-dev libdbus-1-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop -> target"
+      - name: Run tp-core tests
+        working-directory: desktop
+        run: cargo test -p tp-core
+      - name: Run Rust clippy
+        working-directory: desktop
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  staging-desktop-macos:
+    name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-desktop-macos' || 'staging-desktop-macos-metadata-edit' }}
+    needs: changes
+    if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.desktop == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop -> target"
+      - name: Check desktop workspace on macOS
+        working-directory: desktop
+        run: cargo check --workspace --target aarch64-apple-darwin
+      - name: Install SVG rasterizer for macOS app icon
+        run: |
+          if ! command -v rsvg-convert >/dev/null 2>&1; then
+            brew install librsvg
+          fi
+      - name: Package and verify macOS .app and .dmg
+        run: |
+          desktop/macos/package-macos.sh \
+            --profile dev \
+            --version 0.0.0 \
+            --target aarch64-apple-darwin \
+            --out-dir "$RUNNER_TEMP/desktop-macos"
+          desktop/macos/verify-bundle.sh \
+            "$RUNNER_TEMP/desktop-macos/toothpaste.app" \
+            "$RUNNER_TEMP/desktop-macos/toothpaste-0.0.0-macos-arm64.dmg" \
+            --expected-version 0.0.0 \
+            --expected-arch arm64
+      - name: Upload macOS desktop DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-desktop-macos-dmg
+          path: ${{ runner.temp }}/desktop-macos/toothpaste-0.0.0-macos-arm64.dmg
+          retention-days: 1
+          if-no-files-found: error
+
+  staging-desktop-windows:
+    name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-desktop-windows' || 'staging-desktop-windows-metadata-edit' }}
+    needs: changes
+    if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.desktop == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop -> target"
+      - name: Run tp-core tests on Windows
+        working-directory: desktop
+        run: cargo test -p tp-core
+      - name: Check desktop workspace on Windows
+        working-directory: desktop
+        run: cargo check --workspace --target x86_64-pc-windows-msvc
+      - name: Package and verify Windows .msi and .zip
+        shell: pwsh
+        run: |
+          desktop/windows/package-windows.ps1 `
+            -Profile dev `
+            -Version 0.0.1 `
+            -Target x86_64-pc-windows-msvc `
+            -OutDir "$env:RUNNER_TEMP\desktop-windows"
+          desktop/windows/verify-package.ps1 `
+            -ZipPath "$env:RUNNER_TEMP\desktop-windows\toothpaste-0.0.1-windows-x64.zip" `
+            -MsiPath "$env:RUNNER_TEMP\desktop-windows\toothpaste-0.0.1-windows-x64.msi" `
+            -ExpectedVersion 0.0.1 `
+            -ExpectedSubsystem console
+      - name: Upload Windows desktop package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-desktop-windows-packages
+          path: |
+            ${{ runner.temp }}/desktop-windows/toothpaste-0.0.1-windows-x64.msi
+            ${{ runner.temp }}/desktop-windows/toothpaste-0.0.1-windows-x64.zip
+          retention-days: 1
+          if-no-files-found: error
+
   staging-ci-passed:
     # A skipped job with the required name could satisfy branch protection.
     name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-ci-passed' || 'staging-ci-metadata-edit' }}
     if: always() && (github.event.action != 'edited' || github.event.changes.base.ref.from)
-    needs: [changes, oss-check, staging-ubuntu, staging-macos, staging-docker, staging-mode]
+    needs: [changes, oss-check, staging-ubuntu, staging-macos, staging-docker, staging-mode, staging-desktop-ubuntu, staging-desktop-macos, staging-desktop-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -244,8 +373,12 @@ jobs:
           MACOS: ${{ needs.staging-macos.result }}
           DOCKER: ${{ needs.staging-docker.result }}
           MODE: ${{ needs.staging-mode.result }}
+          DESKTOP_UBUNTU: ${{ needs.staging-desktop-ubuntu.result }}
+          DESKTOP_MACOS: ${{ needs.staging-desktop-macos.result }}
+          DESKTOP_WINDOWS: ${{ needs.staging-desktop-windows.result }}
           DOCKER_NEEDED: ${{ needs.changes.outputs.docker }}
           MODE_NEEDED: ${{ needs.changes.outputs.mode }}
+          DESKTOP_NEEDED: ${{ needs.changes.outputs.desktop }}
         shell: bash
         run: |
           if [ "$CHANGES" != success ] || [ "$OSS" != success ] || [ "$UBUNTU" != success ] || [ "$MACOS" != success ]; then
@@ -268,5 +401,14 @@ jobs:
             fi
           elif [ "$MODE_NEEDED" != false ] || [ "$MODE" != skipped ]; then
             echo "::error::Unexpected staging-mode state (needed=$MODE_NEEDED, result=$MODE)"
+            exit 1
+          fi
+          if [ "$DESKTOP_NEEDED" = true ]; then
+            if [ "$DESKTOP_UBUNTU" != success ] || [ "$DESKTOP_MACOS" != success ] || [ "$DESKTOP_WINDOWS" != success ]; then
+              echo "::error::desktop CI was required but results were ubuntu=$DESKTOP_UBUNTU macos=$DESKTOP_MACOS windows=$DESKTOP_WINDOWS"
+              exit 1
+            fi
+          elif [ "$DESKTOP_NEEDED" != false ] || [ "$DESKTOP_UBUNTU" != skipped ] || [ "$DESKTOP_MACOS" != skipped ] || [ "$DESKTOP_WINDOWS" != skipped ]; then
+            echo "::error::Unexpected desktop CI state (needed=$DESKTOP_NEEDED, ubuntu=$DESKTOP_UBUNTU, macos=$DESKTOP_MACOS, windows=$DESKTOP_WINDOWS)"
             exit 1
           fi

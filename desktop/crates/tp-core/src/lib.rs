@@ -1,0 +1,61 @@
+pub mod board;
+pub mod capabilities;
+pub mod chat;
+pub mod client;
+pub mod error;
+pub mod inbox;
+pub mod profile;
+pub mod session;
+pub mod sse;
+pub mod types;
+
+pub const TP_CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub use board::{
+    BLOCKED_STAGES, BOARD_COLUMNS, BoardColumnData, BoardColumnId, BoardColumnSpec, BoardItem,
+    BoardMilestoneGroup, BoardSnapshot, BoardSummary, DONE_KEEP_DAYS, DROPPABLE_STAGES,
+    PENDING_STAGES, RepoBadge, RepoOption, StageTone, TicketCardContext, available_board_projects,
+    build_board_snapshot, compute_ticket_card_context, encode_hash_segment, format_repo_badges,
+    group_board_tickets, is_milestone_ticket, is_overdue, is_stale_done, milestone_repo, on_board,
+    project_label, stage_meta, verdict_meta,
+};
+pub use capabilities::{
+    CapabilityReport, CompatibilityStatus, EXPECTED_API_VERSION, EvaluateCapabilitiesOptions,
+    OPTIONAL_CAPABILITIES, REQUIRED_CAPABILITIES, RestrictedFeature, SemverParts,
+    build_compatibility_dismiss_key, compare_versions, describe_capability,
+    evaluate_server_capabilities, format_version_label, map_missing_capabilities, parse_semver,
+};
+pub use chat::{
+    CHAT_FALLBACK_POLL_DELAY_MS, CHAT_RECONNECT_DELAY_MS, CHAT_STREAM_LOG_LIMIT,
+    CHAT_STREAM_MAX_TOOLS, CHAT_STREAM_TEXT_LIMIT, ChatLiveStatus, ChatLiveTurn,
+    ChatStreamConnection, ChatStreamPhase, ChatStreamTool, ChatThreadSyncAction, ChatToolStatus,
+    MarkdownSegment, active_turn_role, apply_done_to_thread, has_web_only_features,
+    is_html_artifact_code, latest_readable_assistant_message_id, parse_markdown_segments,
+    plan_chat_thread_sync,
+};
+pub use client::TpClient;
+pub use error::CoreError;
+pub use inbox::{
+    InboxDestination, InboxFilter, InboxKindChip, InboxPriorityFilter, InboxScope, InboxTarget,
+    MergedMultiInbox, MultiInboxHub, MultiInboxProfileInput, MultiInboxSnapshot,
+    MultiProfileBatchReadError, MultiProfileBatchReadResult, OpenInboxItemPlan,
+    ProfileConnectionStatus, ProfileInboxBadge, ProfileInboxState, ProfileSwitcherEntry,
+    ProfileSwitcherSummary, UnifiedInboxChatItem, UnifiedInboxNotification,
+    UnifiedProfileStatusSummary, format_profile_badge_tooltip, is_external_http_url,
+    is_profile_subscribable, mark_inbox_target_read, mark_multi_profile_all_read,
+    mark_multi_profile_info_read, merge_multi_profile_inbox, merge_scoped_inbox,
+    notification_kind_label, plan_open_inbox_item, profile_web_url, resolve_inbox_destination,
+    resolve_notification_priority, sanitize_inbox_href, summarize_profile_inbox,
+    summarize_profile_switcher,
+};
+pub use profile::{
+    ApiClientConfig, ConfigBackend, DEFAULT_KEYRING_SERVICE, FileConfigBackend, FileTokenStore,
+    KeyringTokenStore, MemoryConfigBackend, MemoryTokenStore, ProfileColor, ProfileStore,
+    ServerProfile, TokenStore, UpsertProfileInput, format_profile_host, is_loopback_url,
+    normalize_profile_url,
+};
+pub use session::{ActiveProfileSession, ActiveProfileStreamEvent};
+pub use sse::{
+    ChatStream, DashboardStream, SseParser, SseStream, parse_chat_event, parse_dashboard_event,
+};
+pub use types::*;

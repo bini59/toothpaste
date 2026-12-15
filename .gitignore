@@ -21,3 +21,7 @@ docker/.env
 docker/compose.override.yaml
 
 docker/.update/
+
+# desktop (Rust / GPUI)
+desktop/target/
+desktop/dist/
