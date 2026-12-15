@@ -146,7 +146,8 @@ def register(sp: Subparsers) -> None:
 
     rq = sp.add_parser("review-queue")
     rq.add_argument("--json", action="store_true")
-    rq.set_defaults(fn=action(lambda a: print(json.dumps(P.review_queue(), ensure_ascii=False, indent=1))))
+    rq.add_argument("--pr", help="filter the queue to a single PR URL")
+    rq.set_defaults(fn=action(lambda a: print(json.dumps(P.review_queue(pr_url=a.pr), ensure_ascii=False, indent=1))))
 
     ck = sp.add_parser("check", help="tp's own repo checks on PR heads (settings repo.<name>.checks)")
     ck.add_argument("--pr", help="run one PR's head now, in the foreground (default: start what is due, detached)")

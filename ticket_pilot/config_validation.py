@@ -25,6 +25,7 @@ from .config_schema import (
     MODES,
     NOTIFICATION_PRIORITIES,
     PROJECT_ID,
+    REVIEW_MAX_PARALLEL_MAX,
     VERSIONS,
     ConfigError,
     _models_cache,
@@ -141,6 +142,8 @@ def _validate_global(st: dict, pm: dict, err: list[str], *, models_loader=None) 
     rv, ck, rel = st.get("review"), st.get("check"), st.get("release")
     if isinstance(rv, dict):
         need(_int(rv.get("max_rework_rounds"), 0, 20), "global.review.max_rework_rounds", "0~20 사이 정수여야 해요 (0 = 제한 없음)")
+        need(_int(rv.get("max_parallel"), 1, REVIEW_MAX_PARALLEL_MAX), "global.review.max_parallel",
+             f"1~{REVIEW_MAX_PARALLEL_MAX} 사이 정수여야 해요")
     else:
         err.append("global.review: 객체여야 해요")
     if isinstance(ck, dict):

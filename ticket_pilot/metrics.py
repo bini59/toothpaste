@@ -438,7 +438,8 @@ def _active_records(con, agents, first_tool):
         if r["kind"] == "work" and r["ticket_gid"]:
             work[r["ticket_gid"]].append((start, end, r["tool"]))
         elif r["kind"] == "review":
-            boundaries, owners = _review_windows(con, r["log"], start, end, saved, charge_setup=False)
+            boundaries, owners = _review_windows(con, r["log"], start, end, saved, charge_setup=False,
+                                                 ticket_gid=r["ticket_gid"])
             for i, gid in enumerate(owners):
                 share_end = boundaries[i + 1] if i + 1 < len(boundaries) else end
                 if share_end > boundaries[i]:

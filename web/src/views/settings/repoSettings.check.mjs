@@ -87,7 +87,7 @@ test("RepoSettings Garden numeric inputs preserve null, zero, and explicit edits
       clients.push(client);
       const c = {
         config: {
-          global: { garden: { enabled: true }, review: { max_rework_rounds: 3 } },
+          global: { garden: { enabled: true }, review: { max_rework_rounds: 3, max_parallel: 2 } },
           repo: {
             demo: {
               path: "/tmp/demo",

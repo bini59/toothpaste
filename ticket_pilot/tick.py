@@ -14,7 +14,7 @@ import time
 import traceback
 from datetime import datetime, timezone
 
-from . import automation, chat, doctor, gardener, metrics_ci, metrics_usage, notion_stages, observability, precheck, routine_builder, routines, runner, server, skills, update, wake
+from . import automation, chat, doctor, gardener, metrics_ci, metrics_usage, notion_stages, observability, precheck, review, routine_builder, routines, runner, server, skills, update, wake
 from . import runtime
 from .docker_update import maintenance as docker_maintenance
 from .effects import Effects, active_clock, active_effects, use_effects
@@ -71,11 +71,15 @@ def _precheck(con, aid, *, release_state=None, wake_context=None):
     return code
 
 
-def _launch(con, aid, prompt):
-    handle = runner.launch(str(ROOT), (ROOT / "prompts" / prompt).read_text(), f"auto-{aid}",
+def _launch(con, aid, prompt, *, target=None):
+    prompt_text = (ROOT / "prompts" / prompt).read_text()
+    if aid == "review" and target is not None:
+        prompt_text = review.render_review_prompt(prompt_text, target)
+    handle = runner.launch(str(ROOT), prompt_text, f"auto-{aid}",
                            role=runner.AUTOMATION_ROLES[aid], wake_targets=(aid,))
     if aid == "review":
-        metrics_usage.register(con, handle, "review")
+        ticket_gid = target.get("ticket_gid") if isinstance(target, dict) else None
+        metrics_usage.register(con, handle, "review", ticket_gid=ticket_gid)
     return handle
 
 
@@ -151,8 +155,10 @@ def _run_automations(con, *, only, force, wake_targets=(), wake_only=False, wake
         clock=lambda: eff.clock.now_utc() if (eff := active_effects()) is not None else datetime.now(timezone.utc),
         runner=runner,
         precheck=lambda aid: _precheck(con, aid, release_state=release_state, wake_context=step_ctx),
-        launch=lambda aid, prompt: _launch(con, aid, prompt),
+        launch=lambda aid, prompt, target=None: _launch(con, aid, prompt, target=target),
         on_timeout=lambda aid: event(con, "error", f"automation {aid}: AI step ran over {automation.AI_STEP_MAX_MIN} min, stopped"),
+        review_max_parallel=review.max_parallel_reviews(),
+        review_targets=lambda: review.review_queue(con),
     )
     meta_set(con, "automations", snapshot)
     meta_set(con, "automation_runs", history)

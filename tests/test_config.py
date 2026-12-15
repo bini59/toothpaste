@@ -99,7 +99,9 @@ def tp91(pm):
 
 
 def with_runner_defaults(st):
-    return {**{k: config_io.DEFAULT_SETTINGS[k] for k in RUNNER_KEYS}, **st}
+    out = {**{k: config_io.DEFAULT_SETTINGS[k] for k in RUNNER_KEYS}, **st}
+    out["review"] = {**config_io.DEFAULT_SETTINGS["review"], **(st.get("review") or {})}
+    return out
 
 
 class ConfigTest(unittest.TestCase):
@@ -202,6 +204,7 @@ class ConfigTest(unittest.TestCase):
         st = config_runtime.settings()
         self.assertEqual(st["max_active_runs"], 3)
         self.assertEqual(st["review"]["max_rework_rounds"], 3)
+        self.assertEqual(st["review"]["max_parallel"], 2)
         self.assertEqual((st["check"]["timeout_min"], st["check"]["max_parallel"]), (10, 2))
         self.assertEqual(st["dashboard_port"], 43032)
         self.assertEqual(config_runtime.repo_rules(), {})
@@ -246,6 +249,7 @@ class ConfigTest(unittest.TestCase):
         st = config_runtime.settings()
         self.assertEqual((st["max_active_runs"], st["check"]["timeout_min"], st["check"]["max_parallel"]), (5, 3, 2))
         self.assertEqual(st["review"]["max_rework_rounds"], 3)
+        self.assertEqual(st["review"]["max_parallel"], 2)
 
     # ------------------------------------------------------------ validation
     def test_invalid_values_are_not_saved(self):
@@ -262,6 +266,10 @@ class ConfigTest(unittest.TestCase):
                ("repo.shop.checks", [{"name": "a", "cmd": "b", "env": "x"}], "모르는 키"),
                ("repo.shop.ci", True, "같이 쓸 수 없어요"), ("repo.shop.path", str(self.tmp / "gone"), "폴더가 없어요"),
                ("repo.shop.review.max_rework_rounds", 50, "0~20"),
+               ("global.review.max_parallel", 0, "1~8"),
+               ("global.review.max_parallel", 9, "1~8"),
+               ("global.review.max_parallel", True, "1~8"),
+               ("global.review.max_parallel", "2", "1~8"),
                ("repo.site.depends_on", "shop", "목록"), ("repo.site.depends_on", ["ghost"], "레포 목록"),
                ("repo.site.depends_on", ["site"], "자기 자신"), ("repo.site.depends_on", ["shop", "shop"], "두 번"),
                ("global.update.check_min", 9, "10~10080"), ("global.update.auto", "yes", "true 또는 false"),
@@ -293,6 +301,10 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config_runtime.settings()["skills"], {"bundled": []})
         G.set_path("global.skills.bundled", ["pstack"])
         self.assertEqual(config_runtime.settings()["skills"], {"bundled": ["pstack"]})
+        G.set_path("global.review.max_parallel", 3)
+        self.assertEqual(config_runtime.settings()["review"]["max_parallel"], 3)
+        G.set_path("global.review.max_parallel", 1)
+        self.assertEqual(config_runtime.settings()["review"]["max_parallel"], 1)
 
     def test_depends_on_reaches_diff_queue(self):
         from ticket_pilot import diffs as F

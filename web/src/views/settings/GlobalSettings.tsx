@@ -230,6 +230,7 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
                 checked={d.agent_asana_write !== false} onChange={(v) => set((x) => void (x.agent_asana_write = v))} />
             </>)}
             {role("review", "리뷰", "AI PR 리뷰 자동화가 쓰는 에이전트예요.", <>
+              {numField("동시에 리뷰하는 PR 수", (g) => g.review.max_parallel, (g, v) => void (g.review.max_parallel = v as number), <>1~8 · PR당 1개 프로세스로 병렬 실행해요 (1 = 순차) · <Key k="review.max_parallel" /></>)}
               {numField("수정 왕복 한도", (g) => g.review.max_rework_rounds, (g, v) => void (g.review.max_rework_rounds = v as number), <>0 = 제한 없음 · 레포별로 덮어쓸 수 있어요 · <Key k="review.max_rework_rounds" /></>)}
             </>)}
             {role("check", "검사", "판단을 맡는 자동화(배포 diff 요약, worktree 정리 판정, 저장소 고르기, 정원사)의 에이전트와 tp check 설정이에요.", <>
