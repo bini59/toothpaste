@@ -465,8 +465,20 @@ class ReleaseWorkflowTest(unittest.TestCase):
             "desktop/macos/package-macos.sh",
             "desktop/macos/verify-bundle.sh",
             "name: desktop-macos-arm64-dmg",
-            "needs: [verify, prepare, build-image, build-desktop-macos]",
+            "needs: [verify, prepare, build-image, build-desktop-macos, build-desktop-windows]",
             'gh release upload "$VERSION" "$dmg" --repo "$GITHUB_REPOSITORY" --clobber',
+        ):
+            self.assertIn(required, self.workflow)
+
+    def test_builds_and_attaches_windows_x64_desktop_packages(self):
+        for required in (
+            "build-desktop-windows:",
+            "runs-on: windows-latest",
+            "targets: x86_64-pc-windows-msvc",
+            "desktop/windows/package-windows.ps1",
+            "desktop/windows/verify-package.ps1",
+            "name: desktop-windows-x64-packages",
+            'gh release upload "$VERSION" "$msi" "$zip" --repo "$GITHUB_REPOSITORY" --clobber',
         ):
             self.assertIn(required, self.workflow)
 

@@ -221,8 +221,54 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  build-desktop-windows:
+    needs: [verify, prepare]
+    if: needs.verify.outputs.sha != '' && needs.prepare.outputs.tag != ''
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      SHA: ${{ needs.verify.outputs.sha }}
+      VERSION: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop -> target"
+      - name: build and package Windows x64 .msi and .zip
+        shell: pwsh
+        run: |
+          desktop/windows/package-windows.ps1 `
+            -Version "$env:VERSION" `
+            -Target x86_64-pc-windows-msvc `
+            -OutDir "$env:RUNNER_TEMP\desktop-windows"
+      - name: verify Windows .msi and .zip packages
+        shell: pwsh
+        run: |
+          desktop/windows/verify-package.ps1 `
+            -ZipPath "$env:RUNNER_TEMP\desktop-windows\toothpaste-$env:VERSION-windows-x64.zip" `
+            -MsiPath "$env:RUNNER_TEMP\desktop-windows\toothpaste-$env:VERSION-windows-x64.msi" `
+            -ExpectedVersion "$env:VERSION" `
+            -ExpectedSubsystem gui
+      - name: upload Windows desktop package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows-x64-packages
+          path: |
+            ${{ runner.temp }}/desktop-windows/toothpaste-${{ env.VERSION }}-windows-x64.msi
+            ${{ runner.temp }}/desktop-windows/toothpaste-${{ env.VERSION }}-windows-x64.zip
+          retention-days: 1
+          if-no-files-found: error
+
   release:
-    needs: [verify, prepare, build-image, build-desktop-macos]
+    needs: [verify, prepare, build-image, build-desktop-macos, build-desktop-windows]
     if: needs.verify.outputs.sha != '' && needs.prepare.outputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -254,6 +300,11 @@ jobs:
         with:
           name: desktop-macos-arm64-dmg
           path: ${{ runner.temp }}/desktop-macos
+      - name: download Windows desktop package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-windows-x64-packages
+          path: ${{ runner.temp }}/desktop-windows
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -289,3 +340,12 @@ jobs:
           dmg="$RUNNER_TEMP/desktop-macos/toothpaste-${VERSION}-macos-arm64.dmg"
           test -s "$dmg"
           gh release upload "$VERSION" "$dmg" --repo "$GITHUB_REPOSITORY" --clobber
+      - name: attach Windows desktop MSI and ZIP to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          msi="$RUNNER_TEMP/desktop-windows/toothpaste-${VERSION}-windows-x64.msi"
+          zip="$RUNNER_TEMP/desktop-windows/toothpaste-${VERSION}-windows-x64.zip"
+          test -s "$msi"
+          test -s "$zip"
+          gh release upload "$VERSION" "$msi" "$zip" --repo "$GITHUB_REPOSITORY" --clobber

@@ -69,6 +69,14 @@ pub fn server_color_badge(name: &str, color: ProfileColor, palette: &TpPalette) 
         .into_any_element()
 }
 
+pub fn send_shortcut_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd+Enter"
+    } else {
+        "Ctrl+Enter"
+    }
+}
+
 pub fn format_relative_time(raw: &str) -> String {
     format_relative_time_from(raw, Utc::now())
 }
@@ -133,5 +141,14 @@ mod tests {
             format_relative_time_from("2026-10-01T12:00:00Z", now),
             "2026-10-01"
         );
+    }
+
+    #[test]
+    fn send_shortcut_label_matches_platform_modifier() {
+        if cfg!(target_os = "macos") {
+            assert_eq!(send_shortcut_label(), "Cmd+Enter");
+        } else {
+            assert_eq!(send_shortcut_label(), "Ctrl+Enter");
+        }
     }
 }

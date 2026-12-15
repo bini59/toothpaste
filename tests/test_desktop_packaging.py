@@ -1,4 +1,4 @@
-"""Tests for macOS .app/.dmg desktop packaging scripts, Info.plist, and CI wiring (TOOTHPASTE-377)."""
+"""Tests for macOS & Windows desktop packaging scripts, manifests, and CI wiring (TOOTHPASTE-377, TOOTHPASTE-378)."""
 from __future__ import annotations
 
 import os
@@ -8,10 +8,12 @@ import stat
 import subprocess
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MACOS_DIR = ROOT / "desktop" / "macos"
+WINDOWS_DIR = ROOT / "desktop" / "windows"
 
 
 class TestDesktopMacosPackaging(unittest.TestCase):
@@ -106,6 +108,108 @@ class TestDesktopMacosPackaging(unittest.TestCase):
             )
             self.assertNotEqual(bad_exec.returncode, 0)
             self.assertIn("non-executable", bad_exec.stderr)
+
+
+class TestDesktopWindowsPackaging(unittest.TestCase):
+    def test_wxs_manifest_is_valid_xml_with_per_user_msi_metadata(self):
+        wxs_path = WINDOWS_DIR / "toothpaste.wxs"
+        self.assertTrue(wxs_path.is_file(), "desktop/windows/toothpaste.wxs must exist")
+        tree = ET.parse(wxs_path)
+        root = tree.getroot()
+        ns = {"w": "http://schemas.microsoft.com/wix/2006/wi"}
+        self.assertEqual(root.tag, f"{{{ns['w']}}}Wix")
+
+        product = root.find("w:Product", ns)
+        self.assertIsNotNone(product)
+        assert product is not None
+        self.assertEqual(product.attrib["Name"], "toothpaste")
+        self.assertEqual(product.attrib["Manufacturer"], "toothpaste")
+        self.assertEqual(product.attrib["Version"], "$(var.ProductVersion)")
+        self.assertTrue(product.attrib["UpgradeCode"].strip())
+
+        package = product.find("w:Package", ns)
+        self.assertIsNotNone(package)
+        assert package is not None
+        self.assertEqual(package.attrib["InstallScope"], "perUser")
+        self.assertEqual(package.attrib["Compressed"], "yes")
+        self.assertNotIn("Platform", package.attrib)
+
+        self.assertIsNotNone(product.find("w:MajorUpgrade", ns))
+        self.assertIsNotNone(product.find("w:MediaTemplate", ns))
+        icon = product.find("w:Icon", ns)
+        self.assertIsNotNone(icon)
+        assert icon is not None
+        self.assertEqual(icon.attrib["Id"], "AppIcon.ico")
+
+        files = [el.attrib.get("Name") for el in product.findall(".//w:File", ns)]
+        self.assertIn("tp-desktop.exe", files)
+        self.assertIn("LICENSE", files)
+
+        shortcuts = product.findall(".//w:Shortcut", ns)
+        self.assertTrue(any(s.attrib.get("Name") == "toothpaste" for s in shortcuts))
+
+        # Per-user MSI components must use HKCU RegistryValue KeyPath (ICE38) and RemoveFolder (ICE64).
+        reg_keys = product.findall(".//w:RegistryValue[@KeyPath='yes']", ns)
+        self.assertGreaterEqual(len(reg_keys), 2)
+        for reg in reg_keys:
+            self.assertEqual(reg.attrib.get("Root"), "HKCU")
+        self.assertGreaterEqual(len(product.findall(".//w:RemoveFolder[@On='uninstall']", ns)), 3)
+
+    def test_windows_packaging_and_verify_scripts_exist_with_expected_controls(self):
+        pkg = (WINDOWS_DIR / "package-windows.ps1").read_text(encoding="utf-8")
+        verify = (WINDOWS_DIR / "verify-package.ps1").read_text(encoding="utf-8")
+
+        for needle in (
+            "x86_64-pc-windows-msvc",
+            "TP_APP_VERSION",
+            "TP_WRITE_ICON_PATH",
+            "Compress-Archive",
+            "candle.exe",
+            "light.exe",
+            "toothpaste.wxs",
+            "[switch]$SkipMsi",
+            "[switch]$SkipZip",
+        ):
+            self.assertIn(needle, pkg)
+
+        for needle in (
+            "toothpaste/tp-desktop.exe",
+            "toothpaste/LICENSE",
+            "ExpectedSubsystem",
+            "FileVersionInfo",
+            "WindowsInstaller.Installer",
+            "ProductName",
+            "ProductVersion",
+        ):
+            self.assertIn(needle, verify)
+
+    def test_tp_desktop_configures_windows_subsystem_and_build_rs(self):
+        main_rs = (ROOT / "desktop" / "crates" / "tp-desktop" / "src" / "main.rs").read_text(encoding="utf-8")
+        self.assertIn('#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]', main_rs)
+
+        build_rs = (ROOT / "desktop" / "crates" / "tp-desktop" / "build.rs").read_text(encoding="utf-8")
+        for needle in (
+            "web/public/icon.svg",
+            "TP_APP_VERSION",
+            "winresource::WindowsResource",
+            "ProductName",
+            "FileVersion",
+            "ProductVersion",
+        ):
+            self.assertIn(needle, build_rs)
+
+    def test_staging_ci_tests_and_packages_windows_desktop(self):
+        staging_yml = (ROOT / ".github" / "workflows" / "staging-ci.yml").read_text(encoding="utf-8")
+        for needle in (
+            "staging-desktop-windows:",
+            "runs-on: windows-latest",
+            "cargo test -p tp-core",
+            "cargo check --workspace --target x86_64-pc-windows-msvc",
+            "desktop/windows/package-windows.ps1",
+            "desktop/windows/verify-package.ps1",
+            "staging-desktop-windows-packages",
+        ):
+            self.assertIn(needle, staging_yml)
 
 
 if __name__ == "__main__":

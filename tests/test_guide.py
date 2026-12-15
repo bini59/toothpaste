@@ -60,8 +60,16 @@ class GuideCliTest(unittest.TestCase):
     def test_desktop_topic(self):
         p = tp("desktop")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertTrue(p.stdout.startswith("## desktop · macOS 데스크톱 앱\n"))
-        for needle in ("toothpaste.app", "package-macos.sh", "verify-bundle.sh", "웹에서 열기"):
+        self.assertTrue(p.stdout.startswith("## desktop · 데스크톱 앱 (macOS · Windows)\n"))
+        for needle in (
+            "toothpaste.app",
+            "package-macos.sh",
+            "verify-bundle.sh",
+            "package-windows.ps1",
+            "verify-package.ps1",
+            "SmartScreen",
+            "웹에서 열기",
+        ):
             self.assertIn(needle, p.stdout)
         self.assertNotIn("## ", p.stdout[3:])
 

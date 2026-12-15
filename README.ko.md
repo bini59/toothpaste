@@ -231,15 +231,24 @@ Rust + GPUI 기반 네이티브 데스크톱 클라이언트(`desktop/`)로 로�
 
 - **설치 (macOS Apple Silicon `arm64`)**: [GitHub Releases](https://github.com/bini59/toothpaste/releases)에서 `toothpaste-<버전>-macos-arm64.dmg`를 내려받아 `toothpaste.app`을 `Applications`로 드래그합니다.
   - 릴리즈 `.dmg`는 ad-hoc 서명(Apple 미공증) 상태이므로 처음 실행 시 앱을 우클릭 → **열기**하거나 `xattr -dr com.apple.quarantine /Applications/toothpaste.app`을 실행하세요.
-- **로컬 빌드 및 `.app`/`.dmg` 패키징**: Rust stable(`rustup`), Xcode Command Line Tools, `librsvg`(`brew install librsvg`, `web/public/icon.svg` 기반 `.icns` 생성용)가 필요합니다.
+- **설치 (Windows `x64`)**: [GitHub Releases](https://github.com/bini59/toothpaste/releases)에서 `toothpaste-<버전>-windows-x64.msi`(관리자 권한 없이 `%LOCALAPPDATA%\Programs\toothpaste`에 설치 + 시작 메뉴 바로가기 생성) 또는 포터블 `toothpaste-<버전>-windows-x64.zip`을 내려받습니다.
+  - 릴리즈 바이너리는 Authenticode 코드 서명이 아직 적용되지 않았으므로, 처음 실행 시 Windows Defender SmartScreen 경고가 뜨면 **추가 정보** → **실행**을 누르세요.
+  - 프로필 설정은 `%APPDATA%\toothpaste\profiles.json`에, 원격 서버 토큰은 Windows 자격 증명 관리자(Windows Credential Manager)에 저장됩니다.
+- **로컬 빌드 및 패키징**:
+  - macOS: Rust stable(`rustup`), Xcode Command Line Tools, `librsvg`(`brew install librsvg`, `web/public/icon.svg` 기반 `.icns` 생성용) 필요.
+  - Windows: Rust stable(`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, WiX Toolset v3(`.msi` 생성용; 포터블 `.zip`만 만들 때는 `-SkipMsi` 사용) 필요. `.ico` 아이콘과 실행 파일 버전 정보는 `build.rs`가 `web/public/icon.svg`에서 자동 임베드합니다.
 
 ```bash
 # 개발 모드로 바로 실행
 cd desktop && cargo run -p tp-desktop
 
-# toothpaste.app 및 toothpaste-<버전>-macos-arm64.dmg 패키징 + 검증
+# macOS: toothpaste.app 및 toothpaste-<버전>-macos-arm64.dmg 패키징 + 검증
 desktop/macos/package-macos.sh
 desktop/macos/verify-bundle.sh desktop/dist/toothpaste.app desktop/dist/toothpaste-<버전>-macos-arm64.dmg --expected-arch arm64
+
+# Windows (PowerShell): .msi 및 포터블 .zip 패키징 + 검증
+pwsh -File desktop/windows/package-windows.ps1
+pwsh -File desktop/windows/verify-package.ps1 -ZipPath desktop/dist/toothpaste-<버전>-windows-x64.zip -MsiPath desktop/dist/toothpaste-<버전>-windows-x64.msi -ExpectedSubsystem gui
 ```
 
 | 영역 | GPUI 데스크톱 앱 (1차 MVP) | 웹 대시보드 (`web/`) |
