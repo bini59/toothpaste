@@ -37,7 +37,15 @@ from ..domain import (
     sql_check_in,
 )
 from .records import event, infer_notification_priority, meta_get, meta_set, now
-from .schema import GARDENER_TABLES, PROJECT_TABLES, REVIEW_FINDINGS_TABLES, ROUTINE_TABLES, SCHEMA, SCHEMA_VERSION
+from .schema import (
+    GARDENER_TABLES,
+    PROJECT_TABLES,
+    PUSH_SUBSCRIPTION_TABLES,
+    REVIEW_FINDINGS_TABLES,
+    ROUTINE_TABLES,
+    SCHEMA,
+    SCHEMA_VERSION,
+)
 
 UNSORTED = "unsorted"
 TOKEN_COLUMNS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
@@ -203,6 +211,9 @@ _REVIEW_FINDINGS_OBJECTS = frozenset(
 _GARDENER_OBJECTS = frozenset(
     re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", GARDENER_TABLES, re.I)
 )
+_PUSH_SUBSCRIPTION_OBJECTS = frozenset(
+    re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", PUSH_SUBSCRIPTION_TABLES, re.I)
+)
 _EVENTS_INDEXES = frozenset({"events_tick_id", "events_run_id"})
 
 
@@ -229,6 +240,10 @@ def _ensure_review_findings_tables(con):
 
 def _ensure_gardener_tables(con):
     _ensure_tables(con, GARDENER_TABLES, _GARDENER_OBJECTS)
+
+
+def _ensure_push_subscription_tables(con):
+    _ensure_tables(con, PUSH_SUBSCRIPTION_TABLES, _PUSH_SUBSCRIPTION_OBJECTS)
 
 
 def _backfill_block_reason(con):
@@ -559,6 +574,7 @@ def migrate_schema(con, refresh_project_map):
     _ensure_routine_tables(con)
     _ensure_review_findings_tables(con)
     _ensure_gardener_tables(con)
+    _ensure_push_subscription_tables(con)
     if next(_missing_columns(con), None) is not None:
         with _write(con):
             added = set()
@@ -604,13 +620,16 @@ def _backfill(con, added):
 LEGACY_ROOTS = {"worktree_root": "~/ticket-pilot/worktrees", "clone_root": "~/Desktop/07_Project"}
 # TP-184 changed the default tags from orca / orca-milestone; an install from before keeps them (pin_legacy_tags)
 LEGACY_TAGS = {"asana_tag": "orca", "milestone_tag": "orca-milestone"}
+# TOOTHPASTE-356 changed the host default dashboard port from 3032 to 43032; existing installs keep 3032 (pin_legacy_port).
+LEGACY_PORT = {"dashboard_port": 3032}
 
 
 def migrate_settings(con, config_dir, *, write_config, backup_config, clear_cache):
-    """TP-49 settings must be available before TP-121 and TP-184 pin missing defaults."""
+    """TP-49 settings must be available before TP-121, TP-184, and TOOTHPASTE-356 pin missing defaults."""
     import_legacy_json(con, config_dir, write_config, backup_config)
     pin_legacy_roots(con, clear_cache)
     pin_legacy_tags(con, clear_cache)
+    pin_legacy_port(con, clear_cache)
 
 
 def _should_import_settings(con) -> bool:
@@ -652,6 +671,12 @@ def pin_legacy_tags(con, clear_cache) -> bool:
     """TP-184: the same for the Asana tags, so an install that used the orca / orca-milestone defaults keeps them."""
     return _pin_old_defaults(con, "tags_pinned", LEGACY_TAGS,
                              "기본 Asana 태그가 tp로 바뀌어서 지금 쓰던 태그를 설정에 적어 뒀어요 (TP-184)", clear_cache)
+
+
+def pin_legacy_port(con, clear_cache) -> bool:
+    """TOOTHPASTE-356: keep 3032 for existing DBs that never stored dashboard_port explicitly."""
+    return _pin_old_defaults(con, "port_pinned", LEGACY_PORT,
+                             "기본 대시보드 포트가 43032로 바뀌어서 지금 쓰던 포트를 설정에 적어 뒀어요 (TOOTHPASTE-356)", clear_cache)
 
 
 def _pin_old_defaults(con, mark: str, old: dict, note: str, clear_cache) -> bool:

@@ -6,7 +6,7 @@
   "max_active_runs": 3,
   "agent": "codex",
   "git_user": "your-github-login",
-  "dashboard_port": 3032,
+  "dashboard_port": 43032,
   "review": {
     "max_rework_rounds": 3
   },

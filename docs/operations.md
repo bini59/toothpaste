@@ -26,7 +26,7 @@ gh repo clone bini59/toothpaste ~/tp-work/app
 `bin/tp setup` is idempotent:
 1. Runs prechecks for Python, `git`, `gh`, agent CLIs, and Linux `systemd`/`lsof`.
 2. Ensures `web/dist` exists (downloads the release's `web-dist.tar.gz` asset or runs `npm ci && npm run build`).
-3. Chooses `dashboard_port` (defaults to `3032`, or the next free port if occupied).
+3. Chooses `dashboard_port` (defaults to `43032`, or the next free port if occupied).
 4. Installs and starts `launchd/install.sh` (hands over to `systemd/install.sh` on Linux), waiting for `/api/state`.
 5. Opens `http://127.0.0.1:<port>/#start` (or prints the URL on headless servers) for onboarding: Asana (optional), GitHub Device Flow, active agent check, owner name, and first project.
 
@@ -55,7 +55,7 @@ mkdir -p web/dist
 gh release download "$(git describe --tags --abbrev=0)" -p web-dist.tar.gz -O - | tar -xz -C web/dist
 ./launchd/install.sh
 ```
-For local UI development with hot reload, run `cd web && npm ci && npm run dev` (proxies `/api` to `:3032`). On macOS, `launchd/install.sh` also disables any legacy automation pointing at the same `bin/tp` checkout so ticks never double-dispatch. Restart the dashboard after Python edits with `launchctl kickstart -k gui/$(id -u)/com.ticket-pilot.dashboard`.
+For local UI development with hot reload, run `cd web && npm ci && npm run dev` (proxies `/api` to `:43032`). On macOS, `launchd/install.sh` also disables any legacy automation pointing at the same `bin/tp` checkout so ticks never double-dispatch. Restart the dashboard after Python edits with `launchctl kickstart -k gui/$(id -u)/com.ticket-pilot.dashboard`.
 
 ---
 

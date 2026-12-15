@@ -74,7 +74,7 @@ class InstallOldLabelsTest(unittest.TestCase):
                 d = plistlib.loads((la / f"com.ticket-pilot.{job}.plist").read_bytes())
                 self.assertEqual((d["Label"], d["WorkingDirectory"]), (f"com.ticket-pilot.{job}", str(ROOT)))
             self.assertEqual(plistlib.loads((la / "com.ticket-pilot.dashboard.plist").read_bytes())
-                             ["EnvironmentVariables"]["TP_PORT"], "3032")
+                             ["EnvironmentVariables"]["TP_PORT"], "43032")
 
 
 if __name__ == "__main__":

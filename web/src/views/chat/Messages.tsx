@@ -3,6 +3,9 @@ import { Bot, CheckCircle2, FileText, Loader2, RefreshCw, Wrench, XCircle } from
 import Markdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
+import { evaluateServerCapabilities } from "../../app/capabilities";
+import { useActiveProfile } from "../../app/profiles";
+import { openRemoteFile, useResolvedFileUrl } from "../../app/remoteFiles";
 import { md } from "../../components/markdown";
 import { ago, type Status } from "../../lib";
 import { Badge, Button, cn } from "../../ui";
@@ -28,6 +31,25 @@ export function MessageBody({ text }: { text: string }) {
 type OpenImage = (images: ViewerImage[], index: number) => void;
 type OpenArtifact = (attachment: ChatAttachment, state: { source: string | null; mode: HtmlArtifactViewMode }) => void;
 
+function AttachmentImage({ url, name, className }: { url: string; name: string; className: string }) {
+  const { src, loading, error } = useResolvedFileUrl(url);
+  if (loading) {
+    return (
+      <div className="flex h-24 w-32 items-center justify-center rounded-md border border-border bg-grey-50 text-xs text-text-muted">
+        불러오는 중…
+      </div>
+    );
+  }
+  if (error || !src) {
+    return (
+      <div className="flex h-24 w-32 items-center justify-center rounded-md border border-danger-200 bg-danger-50 px-2 text-center text-xs text-danger-700">
+        이미지 불러오기 실패
+      </div>
+    );
+  }
+  return <img src={src} alt={name} className={className} />;
+}
+
 function Attachments({
   items,
   onOpenImage,
@@ -37,6 +59,12 @@ function Attachments({
   onOpenImage?: OpenImage;
   onOpenArtifact?: OpenArtifact;
 }) {
+  const profile = useActiveProfile();
+  const isRemote = Boolean(profile.url);
+  const { supportsFileToken } = evaluateServerCapabilities(profile.meta, {
+    isRemote,
+    metaLegacy: Boolean(profile.metaLegacy) || (isRemote && !profile.meta),
+  });
   if (!items.length) return null;
   const { images, indexByAttachment } = viewerImagesFromAttachments(items);
   const nonArtifacts = items
@@ -57,15 +85,30 @@ function Attachments({
                 aria-label={`${a.name} 크게 보기`}
                 className="cursor-zoom-in rounded-md outline-none focus-visible:ring-2 focus-visible:ring-primary-200"
               >
-                <img src={a.url} alt={a.name} className="block h-24 max-w-48 rounded-md border border-border object-cover transition-opacity hover:opacity-90" />
+                <AttachmentImage url={a.url} name={a.name} className="block h-24 max-w-48 rounded-md border border-border object-cover transition-opacity hover:opacity-90" />
               </button>
             ) : (
-              <a key={a.url} href={a.url} target="_blank" rel="noreferrer" title={a.name}>
-                <img src={a.url} alt={a.name} className="h-24 max-w-48 rounded-md border border-border object-cover" />
+              <a
+                key={a.url}
+                href={a.url}
+                target="_blank"
+                rel="noreferrer"
+                title={isRemote && !supportsFileToken ? `${a.name} (임시 Blob URL로 열기 · file_token 미지원)` : a.name}
+                onClick={isRemote ? (e) => { e.preventDefault(); void openRemoteFile(a.url, supportsFileToken).catch((err) => alert((err as Error).message)); } : undefined}
+              >
+                <AttachmentImage url={a.url} name={a.name} className="h-24 max-w-48 rounded-md border border-border object-cover" />
               </a>
             )
           ) : (
-            <a key={a.url} href={a.url} target="_blank" rel="noreferrer" className="flex max-w-full items-center gap-1 rounded-md border border-border bg-surface px-2 py-1 text-xs text-primary hover:underline">
+            <a
+              key={a.url}
+              href={a.url}
+              target="_blank"
+              rel="noreferrer"
+              title={isRemote && !supportsFileToken ? "임시 Blob URL로 열기 (서버 file_token 미지원)" : undefined}
+              onClick={isRemote ? (e) => { e.preventDefault(); void openRemoteFile(a.url, supportsFileToken).catch((err) => alert((err as Error).message)); } : undefined}
+              className="flex max-w-full items-center gap-1 rounded-md border border-border bg-surface px-2 py-1 text-xs text-primary hover:underline"
+            >
               <FileText className="h-4 w-4 shrink-0" />
               <span className="wrap-anywhere">{a.name}</span>
               <span className="shrink-0 text-text-muted">({Math.ceil(a.size / 1024)}KB)</span>

@@ -254,7 +254,7 @@ def _seed_world_db(con: sqlite3.Connection, sim_root: Path, *, start_iso: str) -
     repo_path = sim_root / "repos" / "app"
     repo_path.mkdir(parents=True, exist_ok=True)
     pinned = json.dumps(start_iso)
-    con.execute("UPDATE meta SET v=? WHERE k IN ('roots_pinned', 'tags_pinned')", (pinned,))
+    con.execute("UPDATE meta SET v=? WHERE k IN ('roots_pinned', 'tags_pinned', 'port_pinned')", (pinned,))
     con.execute(
         "INSERT INTO repos(name, path, github, description) VALUES (?, ?, ?, ?)",
         ("app", str(repo_path), "owner/app", "Simulated app repo"),

@@ -136,7 +136,7 @@ def get_stream(req):
             now = time.monotonic()
             if not req.local and now - last_auth_check >= stream.HEARTBEAT_INTERVAL:
                 try:
-                    if L.session_login(req._cookie(), L.org()) is None:
+                    if L.session_login(req._session_token(), L.org()) is None:
                         break
                 except sqlite3.Error:
                     pass
@@ -262,9 +262,24 @@ def get_file(req):
     req.send_header("Content-Disposition",
                      f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(f.name.split('-', 1)[-1])}")
     req.send_header("X-Content-Type-Options", "nosniff")
-    req.send_header("Cache-Control", "private, max-age=86400")
+    if getattr(req, "_file_token_auth", False):
+        req.send_header("Cache-Control", "private, no-store")
+        req.send_header("Referrer-Policy", "no-referrer")
+    else:
+        req.send_header("Cache-Control", "private, max-age=86400")
     req.end_headers()
     return req.wfile.write(f.read_bytes())
+
+
+def post_file_token(req, body):
+    if not isinstance(body, dict):
+        return req._send(400, {"error": "잘못된 요청이에요"})
+    ident = str(body.get("id") or "")
+    name = str(body.get("name") or "")
+    if not CH.file_path(ident, name):
+        return req._send(404, {"error": "not found"})
+    issued = L.issue_file_token(ident, name, sid=None if req.local else req._session_token())
+    return req._send(200, {**issued, "url": f"/api/chat/file?id={quote(ident, safe='')}&name={quote(name, safe='')}&ft={quote(issued['token'], safe='')}"})
 
 
 def post_new(req, body):

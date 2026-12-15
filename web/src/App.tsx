@@ -4,17 +4,37 @@ import { FolderGit2, type LucideIcon, type LucideProps, LayoutGrid, RefreshCw, S
 import { Button, Header, Sidebar, cn, type BreadcrumbItem, type SidebarEntry, type SidebarItem } from "./ui";
 import { OtherSubtasksConflict, fetchGardenerOverview, fetchRoutines, milestoneDone } from "./api";
 import {
+  buildCompatibilityDismissKey,
+  dismissCompatibilityBanner,
+  evaluateServerCapabilities,
+  isBannerDismissed,
+} from "./app/capabilities";
+import {
   MONITORING, MONITORING_TABS, PALETTE_TABS, SECTIONS, TABS, parseAutomationSub, parseProjectSub,
   projectHref, projectOfRepo, routineHref, type Tab,
 } from "./app/navigation";
+import {
+  profileScopeKey,
+  setActiveProfile,
+  useActiveProfile,
+  useProfiles,
+  type ServerMeta,
+  type ServerProfile,
+} from "./app/profiles";
+import { multiInboxStore, useMultiProfileInbox } from "./app/multiInbox";
 import { queryKeys, withTimeout } from "./app/query";
+import { clearRemoteObjectUrls } from "./app/remoteFiles";
 import { summarizeInboxBadge } from "./app/notifications";
 import { useAgentUsage, useDashboardProjects, useDashboardState } from "./app/useDashboardData";
-import { streamPollingInterval, useDashboardStream, useStreamConnected } from "./app/stream";
+import { streamPollingInterval, useDashboardStream, useStreamConnected, useStreamTopic } from "./app/stream";
 import { useCommandPalette, useHashNavigation } from "./app/useNavigation";
 import { CommandPalette } from "./components/CommandPalette";
+import { CompatibilityBanner } from "./components/CompatibilityBanner";
+import { CompatibilityModal } from "./components/CompatibilityModal";
+import { ProfileSwitcher } from "./components/ProfileSwitcher";
 import { UsageCard } from "./components/UsageCard";
 import { ago, deployable, indexState, milestones } from "./lib";
+import { applyAppUpdate } from "./pwa";
 import type { DeployRequest, LanMe } from "./types";
 import { Automations } from "./views/Automations";
 import { Board } from "./views/Board";
@@ -41,8 +61,12 @@ const Metrics = lazy(() => import("./views/Metrics").then(
   () => ({ default: MetricsLoadError }),
 ));
 
-const saveStars = (next: string[]) => {
-  localStorage.setItem("tp.projects.starred", JSON.stringify(next));
+const saveStars = (key: string, next: string[]) => {
+  try {
+    localStorage.setItem(key, JSON.stringify(next));
+  } catch {
+    // Ignore read-only localStorage shims
+  }
   return next;
 };
 
@@ -67,12 +91,80 @@ function Logo() {
   return <img src="/icon.svg" alt="toothpaste (치약)" title="toothpaste (치약)" className="h-8 w-8 shrink-0" />;
 }
 
-export default function App({ me }: { me: LanMe }) {
-  useDashboardStream();
+export default function App({
+  me,
+  serverMeta,
+  metaLegacy = false,
+  onOpenProfileModal,
+  onSelectProfile,
+  onAuthLost,
+}: {
+  me: LanMe;
+  serverMeta?: ServerMeta | null;
+  metaLegacy?: boolean;
+  onOpenProfileModal?: (editing?: ServerProfile | null) => void;
+  onSelectProfile?: (id: string) => void;
+  onAuthLost?: () => void;
+}) {
+  const activeProfile = useActiveProfile();
+  const profiles = useProfiles();
+  const profileInboxes = useMultiProfileInbox();
+  const capabilities = evaluateServerCapabilities(serverMeta ?? activeProfile.meta, {
+    isRemote: Boolean(activeProfile.url),
+    metaLegacy: metaLegacy || Boolean(activeProfile.metaLegacy),
+  });
+  const bannerKey = buildCompatibilityDismissKey(activeProfile.id, capabilities);
+  const [dismissedBannerKey, setDismissedBannerKey] = useState<string | null>(null);
+  const bannerDismissed =
+    bannerKey !== null && (dismissedBannerKey === bannerKey || isBannerDismissed(bannerKey));
+  const [compatModalOpen, setCompatModalOpen] = useState(false);
+  const [updatingApp, setUpdatingApp] = useState(false);
+
+  const handleDismissBanner = useCallback(() => {
+    if (!bannerKey) return;
+    dismissCompatibilityBanner(bannerKey);
+    setDismissedBannerKey(bannerKey);
+  }, [bannerKey]);
+
+  const handleOpenServerUpdate = useCallback(() => {
+    setCompatModalOpen(false);
+    if (typeof location !== "undefined") {
+      location.hash = "#settings/update";
+    }
+  }, []);
+
+  const handleApplyAppUpdate = useCallback(() => {
+    if (updatingApp) return;
+    setUpdatingApp(true);
+    void applyAppUpdate().finally(() => setUpdatingApp(false));
+  }, [updatingApp]);
+
+  const activeServerName = activeProfile.isDefault
+    ? (serverMeta?.name?.trim() || activeProfile.meta?.name?.trim() || activeProfile.name)
+    : activeProfile.name;
+
+  useDashboardStream(capabilities.supportsFetchSse);
   const streamConnected = useStreamConnected();
+  const refreshActiveMultiInbox = useCallback(() => {
+    multiInboxStore.scheduleRefresh(activeProfile.id);
+  }, [activeProfile.id]);
+  useStreamTopic("chat", refreshActiveMultiInbox);
+  useStreamTopic("projects", refreshActiveMultiInbox);
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("tp.collapsed") === "1");
   const [mobileOpen, setMobileOpen] = useState(false);
   const closeMobile = useCallback(() => setMobileOpen(false), []);
+  const handleSelectProfile = useCallback(
+    (id: string) => {
+      closeMobile();
+      if (onSelectProfile) {
+        onSelectProfile(id);
+      } else {
+        clearRemoteObjectUrls();
+        setActiveProfile(id);
+      }
+    },
+    [closeMobile, onSelectProfile],
+  );
   const { projects, projectsError, nAlerts, notificationSummary, loadProjects } = useDashboardProjects();
   const { tab, sub } = useHashNavigation(projects, closeMobile);
   const proj = parseProjectSub(sub);
@@ -91,19 +183,23 @@ export default function App({ me }: { me: LanMe }) {
     refetchInterval: streamPollingInterval(streamConnected, 30_000),
   });
   const { open: palette, setOpen: setPalette, isMac } = useCommandPalette();
+  const starredKey = profileScopeKey(activeProfile.id, "tp.projects.starred");
   const [starred, setStarred] = useState<string[]>(() => {
-    try { return JSON.parse(localStorage.getItem("tp.projects.starred") || "[]"); } catch { return []; }
+    try { return JSON.parse(localStorage.getItem(starredKey) || "[]"); } catch { return []; }
   });
+  useEffect(() => {
+    try { setStarred(JSON.parse(localStorage.getItem(starredKey) || "[]")); } catch { setStarred([]); }
+  }, [starredKey]);
   useEffect(() => localStorage.setItem("tp.collapsed", collapsed ? "1" : ""), [collapsed]);
-  const onStar = (id: string) => setStarred((cur) => saveStars(cur.includes(id) ? cur.filter((n) => n !== id) : [...cur, id]));
+  const onStar = (id: string) => setStarred((cur) => saveStars(starredKey, cur.includes(id) ? cur.filter((n) => n !== id) : [...cur, id]));
   useEffect(() => {
     // stars held repo names before TP-91: each becomes the project with that repo
     if (!projects) return;
     setStarred((cur) => {
       const next = [...new Set(cur.map((n) => (projects.some((p) => p.id === n) ? n : projectOfRepo(projects, n)?.id ?? n)))];
-      return next.join() === cur.join() ? cur : saveStars(next);
+      return next.join() === cur.join() ? cur : saveStars(starredKey, next);
     });
-  }, [projects]);
+  }, [projects, starredKey]);
 
   const onAssign = (gid: string, repo: string) => act("/api/assign", { ticket: gid, repo });
   const onSkip = (gid: string, skip: boolean) => act("/api/skip", { ticket: gid, skip });
@@ -229,6 +325,19 @@ export default function App({ me }: { me: LanMe }) {
         serviceName="toothpaste"
         version={(s?.meta.version.current ?? "").replace(/^v/, "")}
         logo={<Logo />}
+        topSlot={
+          <ProfileSwitcher
+            profiles={profiles}
+            activeProfile={activeProfile}
+            profileInboxes={profileInboxes}
+            activeServerMeta={serverMeta}
+            activeMetaLegacy={metaLegacy}
+            collapsed={collapsed}
+            onSelect={handleSelectProfile}
+            onAdd={() => onOpenProfileModal?.(null)}
+            onEdit={(p) => onOpenProfileModal?.(p)}
+          />
+        }
         items={items}
         pinnedItems={pinnedItems}
         collapsed={collapsed}
@@ -258,8 +367,8 @@ export default function App({ me }: { me: LanMe }) {
               </button>
               {me.login && (
                 <>
-                  <span className="whitespace-nowrap font-mono text-xs font-semibold text-text-main" title="GitHub 로그인 (로컬망 공유)">{me.login}</span>
-                  <Button size="sm" variant="secondary" onClick={logout}>로그아웃</Button>
+                  <span className="whitespace-nowrap font-mono text-xs font-semibold text-text-main" title="GitHub 로그인">{me.login}</span>
+                  <Button size="sm" variant="secondary" onClick={() => void logout(activeProfile, onAuthLost)}>로그아웃</Button>
                 </>
               )}
               <Button size="sm" variant="secondary" onClick={refresh} disabled={!s} loading={syncing}>
@@ -271,6 +380,26 @@ export default function App({ me }: { me: LanMe }) {
         />
         <main className={cn("min-w-0 flex-1", chatFull ? "flex min-h-0 flex-col" : "p-4 sm:p-6", tab === "office" && "flex min-h-0 flex-col overflow-y-auto",
           tab === "metrics" && "flex min-h-0 flex-col")}>
+          <CompatibilityBanner
+            report={capabilities}
+            serverName={activeServerName}
+            dismissed={bannerDismissed}
+            updatingApp={updatingApp}
+            className={chatFull ? "mx-4 mt-3" : "mb-4"}
+            onOpenDetails={() => setCompatModalOpen(true)}
+            onOpenServerUpdate={handleOpenServerUpdate}
+            onApplyAppUpdate={handleApplyAppUpdate}
+            onDismiss={handleDismissBanner}
+          />
+          <CompatibilityModal
+            open={compatModalOpen}
+            profile={activeProfile}
+            report={capabilities}
+            updatingApp={updatingApp}
+            onClose={() => setCompatModalOpen(false)}
+            onOpenServerUpdate={handleOpenServerUpdate}
+            onApplyAppUpdate={handleApplyAppUpdate}
+          />
           {tab === "monitoring" ? (
             <Monitoring title={MONITORING} items={MONITORING_TABS} />
           ) : tab === "automations" ? (
@@ -285,7 +414,7 @@ export default function App({ me }: { me: LanMe }) {
             error ? <p className="text-sm text-danger-700">데이터를 불러오지 못했어요: {error}</p>
               : <p className="text-sm text-text-muted">불러오는 중…</p>
           ) : tab === "inbox" ? (
-            <Inbox onChanged={loadProjects} />
+            <Inbox onChanged={loadProjects} onSelectProfile={handleSelectProfile} />
           ) : tab === "board" ? (
             <Board s={s} I={I} projects={projects} {...actions} />
           ) : tab === "milestones" ? (

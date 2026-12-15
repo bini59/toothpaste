@@ -1,34 +1,224 @@
+import {
+  getActiveClientConfig,
+  normalizeProfileUrl,
+  type ApiClientConfig,
+  type ServerMeta,
+} from "./app/profiles";
 import type {
   AgentAccounts, AgentModelsState, AutomationsResponse, ConfigChange, ConfigState, DevCheck, DevConflict, DevServer,
   GardenerFindingsResponse, GardenerOverviewResponse, GardenerProposal, GardenerProposalStatus, GardenerRun,
-  GardenerRunLogResponse, GardenerRunStatus, GardenerRunsResponse, HistoryRow, RepoInfo, ReviewFinding,
+  GardenerRunLogResponse, GardenerRunStatus, GardenerRunsResponse, HistoryRow, LanMe, RepoInfo, ReviewFinding,
   ReviewFindingStatus, Routine, RoutineBuilderChat, RoutineBuilderMessagesResponse, RoutineCreatePayload,
   RoutineDetailResponse, RoutineDraft, RoutineRun, RoutineRunDetailResponse, RoutineRunStatus, RoutineRunsResponse,
   RoutinesResponse, RoutineUpdatePayload, State, SystemJobLog, SystemJobsResponse,
 } from "./types";
 
+let remoteUnauthorizedHandler: (() => void) | null = null;
+
+/** Register a callback invoked when a remote profile receives HTTP 401 so Gate returns to login cleanly. */
+export function setRemoteUnauthorizedHandler(handler: (() => void) | null): void {
+  remoteUnauthorizedHandler = handler;
+}
+
+/** Notify the registered remote unauthorized handler (shared by apiFetch and fetch-SSE). */
+export function notifyRemoteUnauthorized(): void {
+  remoteUnauthorizedHandler?.();
+}
+
+/** Resolve an API path against the active or explicit client config. */
+export function resolveApiUrl(path: string, client: ApiClientConfig = getActiveClientConfig()): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const cleanPath = path.startsWith("/") ? path : `/${path}`;
+  const base = client.baseUrl.replace(/\/+$/, "");
+  return base ? `${base}${cleanPath}` : cleanPath;
+}
+
+/** Build RequestInit with CORS credentials and Bearer auth appropriate for local vs remote profiles. */
+function buildApiFetchInit(
+  init: RequestInit = {},
+  client: ApiClientConfig = getActiveClientConfig(),
+): RequestInit {
+  const isRemote = Boolean(client.baseUrl);
+  const headers = new Headers(init.headers ?? {});
+  if (client.token && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${client.token}`);
+  }
+  return {
+    ...init,
+    headers,
+    credentials: init.credentials ?? (isRemote ? "omit" : "same-origin"),
+  };
+}
+
+/** Perform fetch against the active or explicit backend profile. */
+export async function apiFetch(
+  path: string,
+  init: RequestInit = {},
+  client: ApiClientConfig = getActiveClientConfig(),
+  fetchImpl: typeof fetch = fetch,
+  options: { notifyUnauthorized?: boolean } = {},
+): Promise<Response> {
+  const url = resolveApiUrl(path, client);
+  const reqInit = buildApiFetchInit(init, client);
+  const res = await fetchImpl(url, reqInit);
+  const cleanPath = path.split("?", 1)[0] ?? "";
+  if (
+    options.notifyUnauthorized !== false &&
+    res.status === 401 &&
+    client.baseUrl &&
+    client.token &&
+    !cleanPath.startsWith("/api/lan/")
+  ) {
+    remoteUnauthorizedHandler?.();
+  }
+  return res;
+}
+
+export interface ApiClient {
+  resolveUrl: (path: string) => string;
+  fetch: (path: string, init?: RequestInit) => Promise<Response>;
+  getJson: <T>(path: string, signal?: AbortSignal) => Promise<T>;
+  postJson: <T>(path: string, body: unknown, signal?: AbortSignal) => Promise<T>;
+}
+
+/** Create a bound API client for a specific server profile (e.g. probing or logging into a remote URL). */
+export function createApiClient(
+  client: ApiClientConfig,
+  fetchImpl: typeof fetch = fetch,
+  options: { notifyUnauthorized?: boolean } = {},
+): ApiClient {
+  return {
+    resolveUrl: (path) => resolveApiUrl(path, client),
+    fetch: (path, init) => apiFetch(path, init, client, fetchImpl, options),
+    async getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+      const r = await apiFetch(path, { signal }, client, fetchImpl, options);
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error((j as { error?: string }).error || `${path} ${r.status}`);
+      return j as T;
+    },
+    async postJson<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+      const r = await apiFetch(
+        path,
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal },
+        client,
+        fetchImpl,
+        options,
+      );
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error((j as { error?: string }).error || "실패");
+      return j as T;
+    },
+  };
+}
+
+export type ServerMetaProbeResult =
+  | { status: "ok"; meta: ServerMeta }
+  | { status: "legacy" };
+
+/** Probe GET /api/meta on a base URL; returns "legacy" on 404 for pre-TOOTHPASTE-356 servers. */
+export async function fetchServerMeta(
+  baseUrl: string,
+  signal?: AbortSignal,
+  fetchImpl: typeof fetch = fetch,
+): Promise<ServerMetaProbeResult> {
+  const cleanBase = baseUrl ? normalizeProfileUrl(baseUrl) : "";
+  const client: ApiClientConfig = { baseUrl: cleanBase, token: "" };
+  const r = await apiFetch("/api/meta", { signal }, client, fetchImpl);
+  if (r.status === 404) {
+    return { status: "legacy" };
+  }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    throw new Error((j as { error?: string }).error || `서버 메타를 불러오지 못했어요 (HTTP ${r.status})`);
+  }
+  return { status: "ok", meta: j as ServerMeta };
+}
+
+type LanMeProbeOutcome =
+  | { kind: "authenticated"; me: LanMe }
+  | { kind: "unauthenticated" }
+  | { kind: "unknown"; status: number };
+
+function isLanMePayload(value: unknown): value is LanMe {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    ("local" in value || "login" in value)
+  );
+}
+
+/** Classify a /api/lan/me Response so Gate and ProfileModal agree on expired remote sessions. */
+export async function classifyLanMeResponse(res: Response): Promise<LanMeProbeOutcome> {
+  if (res.status === 401) {
+    return { kind: "unauthenticated" };
+  }
+  if (res.ok) {
+    const raw: unknown = await res.json().catch(() => null);
+    if (isLanMePayload(raw)) {
+      if (raw.local || raw.login) {
+        return { kind: "authenticated", me: raw };
+      }
+      return { kind: "unauthenticated" };
+    }
+  }
+  return { kind: "unknown", status: res.status };
+}
+
+/** Trigger a file download that works both on same-origin cookies and remote Bearer profiles. */
+export async function downloadApiFile(path: string, filename: string, client: ApiClientConfig = getActiveClientConfig()): Promise<void> {
+  if (!client.baseUrl) {
+    location.href = path;
+    return;
+  }
+  const r = await apiFetch(path, {}, client);
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    throw new Error((j as { error?: string }).error || `다운로드에 실패했어요 (HTTP ${r.status})`);
+  }
+  const blob = await r.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement("a");
+    a.href = objectUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
+}
+
 export async function fetchState(signal?: AbortSignal): Promise<State> {
-  const r = await fetch("/api/state", { signal });
-  if (r.status === 401 && !signal?.aborted) location.reload(); // 로컬망 공유 session ended (TP-152): back to the login screen
+  const client = getActiveClientConfig();
+  const r = await apiFetch("/api/state", { signal }, client);
+  if (r.status === 401 && !signal?.aborted) {
+    if (!client.baseUrl) {
+      location.reload(); // 로컬망 공유 session ended (TP-152): back to the login screen
+    } else {
+      remoteUnauthorizedHandler?.();
+    }
+  }
   if (!r.ok) throw new Error(`state ${r.status}`);
   return r.json();
 }
 export async function fetchAutomations(): Promise<AutomationsResponse> {
-  return (await fetch("/api/automations")).json();
+  return getJson<AutomationsResponse>("/api/automations");
 }
 export async function fetchSystemJobs(): Promise<SystemJobsResponse> {
-  const r = await fetch("/api/system-automations");
+  const r = await apiFetch("/api/system-automations");
   if (!r.ok) throw new Error(`system-automations ${r.status}`);
   return r.json();
 }
 export async function fetchSystemJobLog(id: string, i: number): Promise<SystemJobLog> {
-  const r = await fetch(`/api/system-automations/log?id=${encodeURIComponent(id)}&i=${i}`);
+  const r = await apiFetch(`/api/system-automations/log?id=${encodeURIComponent(id)}&i=${i}`);
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || `log ${r.status}`);
   return j;
 }
 export async function post(path: string, body: unknown): Promise<void> {
-  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const r = await apiFetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || "실패");
 }
@@ -53,7 +243,7 @@ export class OtherSubtasksConflict extends Error {
 }
 
 export async function milestoneDone(parent: string, cancel: boolean, force = false): Promise<void> {
-  const r = await fetch("/api/milestone-done", {
+  const r = await apiFetch("/api/milestone-done", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ parent, cancel, ...(force ? { force: true } : {}) }),
@@ -76,13 +266,13 @@ export class PortConflict extends Error {
   }
 }
 export async function devCheck(gid: string): Promise<DevCheck> {
-  const r = await fetch("/api/dev/check", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ gid }) });
+  const r = await apiFetch("/api/dev/check", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ gid }) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || "실패");
   return j as DevCheck;
 }
 export async function devStart(gid: string, port: number, kill: boolean): Promise<DevServer> {
-  const r = await fetch("/api/dev/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ gid, port, kill }) });
+  const r = await apiFetch("/api/dev/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ gid, port, kill }) });
   const j = await r.json().catch(() => ({}));
   if (r.status === 409 && j.conflict) throw new PortConflict(j.error, j.conflict);
   if (!r.ok) throw new Error(j.error || "실패");
@@ -95,7 +285,7 @@ export class ConfigError extends Error {
   }
 }
 export async function fetchConfig(signal?: AbortSignal): Promise<ConfigState> {
-  const r = await fetch("/api/config", { signal });
+  const r = await apiFetch("/api/config", { signal });
   if (!r.ok) throw new Error(`config ${r.status}`);
   return r.json();
 }
@@ -116,7 +306,7 @@ export async function fetchConfigHistory(scopes: string[], limit = 500, signal?:
 }
 /** POST to the settings API; invalid values throw ConfigError with one line per problem. */
 export async function postConfig<T = { changes: ConfigChange[] }>(path: string, body: unknown): Promise<T> {
-  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const r = await apiFetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new ConfigError(j.error || "실패", j.errors || [j.error || "실패"]);
   return j as T;
@@ -125,14 +315,14 @@ export async function postConfig<T = { changes: ConfigChange[] }>(path: string, 
 
 /** GET a JSON endpoint; the server's {error} becomes the thrown message */
 export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const r = await fetch(path, { signal });
+  const r = await apiFetch(path, { signal });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || `${path} ${r.status}`);
   return j as T;
 }
 /** POST that returns the response body (post() only reports failure) */
 export async function postJson<T>(path: string, body: unknown): Promise<T> {
-  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const r = await apiFetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || "실패");
   return j as T;

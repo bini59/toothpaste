@@ -6,7 +6,7 @@ export type BreadcrumbItem = { label: string; href?: string };
 /** Sticky page header: mobile menu button, breadcrumb trail (last item is the current page), right-aligned actions. */
 export function Header({ breadcrumbs, onMenuClick, actions }: { breadcrumbs: BreadcrumbItem[]; onMenuClick: () => void; actions?: React.ReactNode }) {
   return (
-    <header className="sticky top-0 z-40 flex h-14 items-center gap-3 border-b border-border bg-surface/80 px-4 backdrop-blur-sm sm:px-6">
+    <header className="safe-top sticky top-0 z-40 flex min-h-14 items-center gap-3 border-b border-border bg-surface/80 px-4 backdrop-blur-sm sm:px-6">
       <button type="button" onClick={onMenuClick} aria-label="Open navigation"
         className="-ml-1 cursor-pointer rounded-lg p-1.5 text-text-muted hover:bg-grey-50 hover:text-text-main lg:hidden">
         <Menu className="h-5 w-5" />

@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { ArrowDown, ArrowUp, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { Badge, Button, Input, cn } from "../../ui";
-import { ConfigError, postConfig, triggerGardenerProseAudit } from "../../api";
+import { apiFetch, ConfigError, postConfig, triggerGardenerProseAudit } from "../../api";
 import { Select } from "../../components/Select";
 import { Table } from "../../components/Table";
 import { ago, type Status } from "../../lib";
@@ -176,7 +176,7 @@ function TrialPanel({ name, c, info, infoLoading, dirty, onReload }: { name: str
     onReload();
   };
   const openLog = async (title: string, q: string) => {
-    const r = await fetch(`/api/config/check-log?${q}`);
+    const r = await apiFetch(`/api/config/check-log?${q}`);
     const j = await r.json().catch(() => ({}));
     setLog({ title, body: j.log || "(로그 없음)" });
   };

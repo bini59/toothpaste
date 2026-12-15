@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { type MouseEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -19,6 +19,22 @@ import {
 } from "lucide-react";
 import { Badge, Button, Card, SegmentedControl, cn } from "../ui";
 import { getJson, postJson } from "../api";
+import {
+  isExternalHttpUrl,
+  markMultiProfileAllRead,
+  markMultiProfileInfoRead,
+  markTargetRead,
+  mergeMultiProfileInbox,
+  multiInboxStore,
+  openUnifiedInboxItem,
+  type ProfileInboxState,
+  sanitizeInboxHref,
+  summarizeProfileInbox,
+  type UnifiedInboxChatItem,
+  type UnifiedInboxNotification,
+  type UnifiedInboxTarget,
+  useMultiProfileInbox,
+} from "../app/multiInbox";
 import { projectHref } from "../app/navigation";
 import {
   type InboxPriorityFilter,
@@ -29,11 +45,23 @@ import {
   partitionInbox,
   PRIORITY_META,
 } from "../app/notifications";
-import { invalidateNotificationQueries, queryErrorMessage, queryKeys } from "../app/query";
+import {
+  PROFILE_COLOR_STYLES,
+  type ProfileColor,
+  profileDisplayName,
+  type ServerProfile,
+  setActiveProfile,
+  useActiveProfile,
+  useProfiles,
+} from "../app/profiles";
+import { invalidateNotificationQueries, profileQueryRegistry, queryErrorMessage, queryKeys } from "../app/query";
+import { clearRemoteObjectUrls } from "../app/remoteFiles";
 import { streamPollingInterval, useStreamConnected } from "../app/stream";
 import { ago } from "../lib";
 import type { InboxItem, InboxResponse } from "../types";
 import { UnreadBadge } from "./chat/ConversationList";
+
+export type InboxScope = "current" | "all";
 
 const KIND_ICON: Record<string, LucideIcon> = {
   blocked: CircleHelp,
@@ -59,10 +87,30 @@ function kindIcon(kind: string): LucideIcon {
   return KIND_ICON[kind] ?? Bell;
 }
 
-/** 수신함 (TP-103, TOOTHPASTE-286): 중요도 구역(지금 봐야 함 / 채팅 답장 / 참고 알림) 분리 및 필터링. */
-export function Inbox({ onChanged }: { onChanged: () => void }) {
+function isPrimaryUnmodifiedClick(e: MouseEvent<HTMLAnchorElement>): boolean {
+  return !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0;
+}
+
+/** 수신함 (TP-103, TOOTHPASTE-286, TOOTHPASTE-358): 현재 서버 / 전체 서버 통합 보기, 중요도 구역 분리 및 원클릭 프로필 점프. */
+export function Inbox({
+  onChanged,
+  onSelectProfile,
+  initialScope = "current",
+  profileInboxesOverride,
+}: {
+  onChanged: () => void;
+  onSelectProfile?: (id: string) => void;
+  initialScope?: InboxScope;
+  profileInboxesOverride?: Readonly<Record<string, ProfileInboxState>>;
+}) {
   const queryClient = useQueryClient();
   const streamConnected = useStreamConnected();
+  const profiles = useProfiles();
+  const activeProfile = useActiveProfile();
+  const storeInboxes = useMultiProfileInbox();
+  const profileInboxes = profileInboxesOverride ?? storeInboxes;
+
+  const [scope, setScope] = useState<InboxScope>(initialScope);
   const [actionError, setActionError] = useState("");
   const [busy, setBusy] = useState(false);
   const [priorityFilter, setPriorityFilter] = useState<InboxPriorityFilter>("all");
@@ -78,11 +126,62 @@ export function Inbox({ onChanged }: { onChanged: () => void }) {
     refetchInterval: streamPollingInterval(streamConnected, 15_000),
   });
 
+  useEffect(() => {
+    if (query.data && !profileInboxesOverride) {
+      multiInboxStore.ingestProfileInbox(activeProfile.id, query.data);
+    }
+  }, [activeProfile.id, profileInboxesOverride, query.data]);
+
+  const selectProfile = useCallback(
+    (id: string) => {
+      if (onSelectProfile) {
+        onSelectProfile(id);
+      } else {
+        clearRemoteObjectUrls();
+        setActiveProfile(id);
+      }
+    },
+    [onSelectProfile],
+  );
+
   const items = query.data?.items ?? null;
   const alerts = query.data?.notifications ?? [];
   const pushMinPriority = normalizeNotificationPriority(query.data?.notifications_push_min_priority, "action");
-  const error = actionError || (query.error ? queryErrorMessage(query.error) : "");
 
+  const effectiveInboxes = useMemo(() => {
+    if (scope !== "all") return profileInboxes;
+    const next: Record<string, ProfileInboxState> = { ...profileInboxes };
+    const activeEntry = next[activeProfile.id];
+    const canFallbackToQuery =
+      !activeEntry || activeEntry.status === "idle" || activeEntry.status === "loading";
+    if (query.data && canFallbackToQuery) {
+      next[activeProfile.id] = {
+        profileId: activeProfile.id,
+        status: "online",
+        data: query.data,
+        badge: summarizeProfileInbox(query.data),
+        error: "",
+        updatedAt: query.dataUpdatedAt || null,
+        streamConnected,
+      };
+    }
+    return next;
+  }, [activeProfile.id, profileInboxes, query.data, query.dataUpdatedAt, scope, streamConnected]);
+
+  const currentPartition = useMemo(
+    () => partitionInbox(items ?? [], alerts, { priority: priorityFilter, kind: kindFilter }),
+    [alerts, items, kindFilter, priorityFilter],
+  );
+
+  const mergedPartition = useMemo(
+    () =>
+      scope === "all"
+        ? mergeMultiProfileInbox(profiles, effectiveInboxes, { priority: priorityFilter, kind: kindFilter })
+        : null,
+    [effectiveInboxes, kindFilter, priorityFilter, profiles, scope],
+  );
+
+  const activePartition = mergedPartition ?? currentPartition;
   const {
     summary,
     chatCount,
@@ -95,7 +194,9 @@ export function Inbox({ onChanged }: { onChanged: () => void }) {
     chatItems,
     infoAlerts,
     autoExpandInfo,
-  } = partitionInbox(items ?? [], alerts, { priority: priorityFilter, kind: kindFilter });
+  } = activePartition;
+
+  const error = actionError || (scope === "current" && query.error ? queryErrorMessage(query.error) : "");
 
   useEffect(() => {
     if (kindFilter !== "all" && !kindChips.some((c) => c.kind === kindFilter)) {
@@ -109,30 +210,106 @@ export function Inbox({ onChanged }: { onChanged: () => void }) {
     }
   }, [confirmReadAll, urgentAlerts.length]);
 
-  const refresh = async () => {
+  const refresh = useCallback(async () => {
     await invalidateNotificationQueries(queryClient);
+    if (scope === "all") {
+      await multiInboxStore.refreshAll();
+    } else {
+      void multiInboxStore.refreshProfile(activeProfile.id);
+    }
     onChanged();
-  };
+  }, [activeProfile.id, onChanged, queryClient, scope]);
+
+  const syncTargetAfterRead = useCallback(
+    async (profileId: string) => {
+      if (!profiles.some((p) => p.id === profileId)) return;
+      const qc = profileQueryRegistry.get(profileId);
+      await invalidateNotificationQueries(qc);
+      if (profileId === activeProfile.id) {
+        await invalidateNotificationQueries(queryClient);
+        onChanged();
+      }
+      if (!profileInboxesOverride) {
+        await multiInboxStore.refreshProfile(profileId);
+      }
+    },
+    [activeProfile.id, onChanged, profileInboxesOverride, profiles, queryClient],
+  );
+
+  const markAndSyncProfile = useCallback(
+    async (target: UnifiedInboxTarget, profile: ServerProfile) => {
+      try {
+        await markTargetRead(target, profile);
+      } catch {
+        // Ignore transient read-mark error during navigation
+      } finally {
+        await syncTargetAfterRead(profile.id);
+      }
+    },
+    [syncTargetAfterRead],
+  );
 
   const readInfoOnly = async () => {
     if (!infoAlertsAll.length) return;
     setBusy(true);
     try {
-      await postJson("/api/notifications/read-all", {
-        upto: Math.max(...infoAlertsAll.map((a) => a.id)),
-        priority: "info",
-      });
-      setActionError("");
+      if (scope === "all") {
+        const result = await markMultiProfileInfoRead(infoAlertsAll as UnifiedInboxNotification[], profiles);
+        for (const id of result.succeededProfileIds) {
+          await syncTargetAfterRead(id);
+        }
+        setActionError(
+          result.errors.length > 0
+            ? result.errors.map((e) => `${e.profileName}: ${e.message}`).join(" · ")
+            : "",
+        );
+      } else {
+        await postJson("/api/notifications/read-all", {
+          upto: Math.max(...infoAlertsAll.map((a) => a.id)),
+          priority: "info",
+        });
+        setActionError("");
+        await refresh();
+      }
       setConfirmReadAll(false);
     } catch (e) {
       setActionError((e as Error).message);
+      if (scope === "current") await refresh();
     } finally {
       setBusy(false);
-      await refresh();
     }
   };
 
   const readAll = async ({ includeUrgent }: { includeUrgent: boolean }) => {
+    if (scope === "all" && mergedPartition) {
+      const targetAlerts = includeUrgent ? [...urgentAlerts, ...nonUrgentAlerts] : nonUrgentAlerts;
+      if (!mergedPartition.allChatItems.length && !targetAlerts.length) {
+        setConfirmReadAll(false);
+        return;
+      }
+      setBusy(true);
+      try {
+        const result = await markMultiProfileAllRead(
+          mergedPartition.allChatItems,
+          targetAlerts as UnifiedInboxNotification[],
+          includeUrgent,
+          profiles,
+        );
+        for (const id of result.succeededProfileIds) {
+          await syncTargetAfterRead(id);
+        }
+        setActionError(
+          result.errors.length > 0
+            ? result.errors.map((e) => `${e.profileName}: ${e.message}`).join(" · ")
+            : "",
+        );
+        setConfirmReadAll(false);
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
     const targetAlerts = includeUrgent ? alerts : nonUrgentAlerts;
     const chatItemsPayload = (items ?? []).map((i) => ({ id: i.id, upto: i.last_id }));
     if (!chatItemsPayload.length && !targetAlerts.length) {
@@ -170,12 +347,63 @@ export function Inbox({ onChanged }: { onChanged: () => void }) {
   };
 
   // the link navigates on its own (a PR in a new tab, a dashboard page here); the read mark goes along
-  const readAlert = (id: number) =>
+  const readCurrentAlert = (id: number) =>
     postJson("/api/notifications/read", { id })
       .catch(() => {})
       .finally(() => {
         void refresh();
       });
+
+  const handleOpenUnifiedAlert = (a: UnifiedInboxNotification, e?: MouseEvent<HTMLAnchorElement>) => {
+    const safeHref = sanitizeInboxHref(a.href);
+    const external = isExternalHttpUrl(safeHref);
+    const target: UnifiedInboxTarget = { kind: "alert", profileId: a.profileId, alertId: a.id, href: safeHref };
+    const profile = profiles.find((p) => p.id === a.profileId);
+    if (external) {
+      if (profile) void markAndSyncProfile(target, profile);
+      return;
+    }
+    if (!e || !isPrimaryUnmodifiedClick(e)) {
+      if (profile) void markAndSyncProfile(target, profile);
+      return;
+    }
+    e.preventDefault();
+    openUnifiedInboxItem(target, {
+      activeProfileId: activeProfile.id,
+      profiles,
+      selectProfile,
+      navigateHash: (hash) => {
+        location.hash = hash;
+      },
+      markRead: markAndSyncProfile,
+    });
+  };
+
+  const handleOpenUnifiedChat = (item: UnifiedInboxChatItem, e?: MouseEvent<HTMLAnchorElement>) => {
+    const href = projectHref(item.project_id, "chat", item.id);
+    const target: UnifiedInboxTarget = {
+      kind: "chat",
+      profileId: item.profileId,
+      conversationId: item.id,
+      lastId: item.last_id,
+      href,
+    };
+    const profile = profiles.find((p) => p.id === item.profileId);
+    if (!e || !isPrimaryUnmodifiedClick(e)) {
+      if (profile) void markAndSyncProfile(target, profile);
+      return;
+    }
+    e.preventDefault();
+    openUnifiedInboxItem(target, {
+      activeProfileId: activeProfile.id,
+      profiles,
+      selectProfile,
+      navigateHash: (hash) => {
+        location.hash = hash;
+      },
+      markRead: markAndSyncProfile,
+    });
+  };
 
   const showInfoBody = infoExpanded ?? autoExpandInfo;
   const attentionUrgentCount = attentionAlerts.filter((a) => a.resolvedPriority === "urgent").length;
@@ -188,18 +416,71 @@ export function Inbox({ onChanged }: { onChanged: () => void }) {
     chatItems.length === 0 &&
     infoAlerts.length > 0;
 
+  const isLoading =
+    scope === "current"
+      ? !items
+      : mergedPartition !== null &&
+        mergedPartition.connectedProfiles.length === 0 &&
+        mergedPartition.loadingProfiles.length > 0;
+
+  const allServersUnavailable =
+    scope === "all" &&
+    mergedPartition !== null &&
+    mergedPartition.connectedProfiles.length === 0 &&
+    mergedPartition.loadingProfiles.length === 0 &&
+    mergedPartition.unavailableProfiles.length > 0;
+
+  const hasAllReadTargets =
+    scope === "all"
+      ? (mergedPartition?.allChatItems.length ?? 0) > 0 || nonUrgentAlerts.length > 0
+      : (items?.length ?? 0) > 0 || nonUrgentAlerts.length > 0;
+
   return (
     <div className="mx-auto max-w-3xl">
       <div className="mb-3 flex flex-wrap items-center gap-2">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
           <h1 className="whitespace-nowrap text-base font-bold text-text-main sm:text-lg">수신함</h1>
-          <a
-            href="#settings/notifications"
-            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-text-muted transition-colors hover:bg-grey-100 hover:text-text-main"
-          >
-            <Settings className="h-3.5 w-3.5 shrink-0" />
-            <span>브라우저 알림: {PRIORITY_META[pushMinPriority].optionLabel}</span>
-          </a>
+          <SegmentedControl<InboxScope>
+            aria-label="수신함 서버 범위"
+            size="xs"
+            value={scope}
+            onChange={(next) => {
+              setScope(next);
+              setPriorityFilter("all");
+              setKindFilter("all");
+              setInfoExpanded(null);
+              setConfirmReadAll(false);
+              setActionError("");
+              if (next === "all" && !profileInboxesOverride) {
+                void multiInboxStore.refreshAll();
+              }
+            }}
+            options={[
+              { value: "current", label: "현재 서버" },
+              { value: "all", label: profiles.length > 1 ? `전체 서버 (${profiles.length})` : "전체 서버" },
+            ]}
+          />
+          {scope === "current" ? (
+            <a
+              href="#settings/notifications"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-text-muted transition-colors hover:bg-grey-100 hover:text-text-main"
+            >
+              <Settings className="h-3.5 w-3.5 shrink-0" />
+              <span>브라우저 알림: {PRIORITY_META[pushMinPriority].optionLabel}</span>
+            </a>
+          ) : mergedPartition && (
+            <span className="inline-flex items-center gap-2 text-xs text-text-muted">
+              <span>연결됨 {mergedPartition.connectedProfiles.length}/{profiles.length}</span>
+              <button
+                type="button"
+                onClick={() => void multiInboxStore.refreshAll()}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-text-muted transition-colors hover:bg-grey-100 hover:text-text-main"
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span>새로고침</span>
+              </button>
+            </span>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {perm === "default" && (
@@ -226,6 +507,49 @@ export function Inbox({ onChanged }: { onChanged: () => void }) {
         </div>
       </div>
 
+      {scope === "all" && mergedPartition && mergedPartition.unavailableProfiles.length > 0 && (
+        <Card className="mb-3 border-border bg-grey-50 p-3" role="region" aria-label="연결되지 않은 서버">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold text-text-main">일부 서버는 제외됐어요:</span>
+            {mergedPartition.unavailableProfiles.map((entry) => {
+              const style = PROFILE_COLOR_STYLES[entry.profile.color] ?? PROFILE_COLOR_STYLES.primary;
+              const name = profileDisplayName(entry.profile);
+              return (
+                <span
+                  key={entry.profile.id}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-2 py-1 text-xs"
+                >
+                  <span aria-hidden="true" className={cn("h-2 w-2 shrink-0 rounded-full", style.dot)} />
+                  <span className="font-medium text-text-main">{name}</span>
+                  <Badge status={entry.status === "unauthorized" ? "warning" : "draft"}>
+                    {entry.status === "unauthorized"
+                      ? (entry.error === "인증 만료" ? "인증 만료" : "로그인 필요")
+                      : "오프라인"}
+                  </Badge>
+                  {entry.status === "unauthorized" ? (
+                    <button
+                      type="button"
+                      onClick={() => selectProfile(entry.profile.id)}
+                      className="cursor-pointer font-semibold text-primary hover:underline"
+                    >
+                      로그인
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void multiInboxStore.refreshProfile(entry.profile.id)}
+                      className="cursor-pointer font-semibold text-primary hover:underline"
+                    >
+                      재시도
+                    </button>
+                  )}
+                </span>
+              );
+            })}
+          </div>
+        </Card>
+      )}
+
       {confirmReadAll && urgentAlerts.length > 0 && (
         <Card className="mb-3 border-warning-200 bg-warning-50 p-3.5" role="region" aria-label="모두 읽음 확인">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -237,7 +561,7 @@ export function Inbox({ onChanged }: { onChanged: () => void }) {
               <Button
                 size="sm"
                 variant="primary"
-                disabled={busy || (nonUrgentAlerts.length === 0 && (items?.length ?? 0) === 0)}
+                disabled={busy || !hasAllReadTargets}
                 onClick={() => void readAll({ includeUrgent: false })}
               >
                 긴급 제외하고 읽음
@@ -264,8 +588,12 @@ export function Inbox({ onChanged }: { onChanged: () => void }) {
         </p>
       )}
 
-      {!items ? (
+      {isLoading ? (
         !error && <p className="text-sm text-text-muted">불러오는 중…</p>
+      ) : allServersUnavailable ? (
+        <Card className="px-4 py-8 text-center text-sm text-text-muted">
+          연결된 서버가 없어요. 위에서 로그인하거나 재시도해 주세요.
+        </Card>
       ) : totalAll === 0 ? (
         <Card className="px-4 py-8 text-center text-sm text-text-muted">안 읽은 답이나 알림이 없어요</Card>
       ) : (
@@ -367,9 +695,18 @@ export function Inbox({ onChanged }: { onChanged: () => void }) {
                   </div>
                   <Card className="overflow-hidden">
                     <ul className="divide-y divide-border">
-                      {attentionAlerts.map((a) => (
-                        <AlertRow key={`n${a.id}`} a={a} onOpen={() => readAlert(a.id)} />
-                      ))}
+                      {scope === "all"
+                        ? (attentionAlerts as UnifiedInboxNotification[]).map((a) => (
+                            <AlertRow
+                              key={a.compositeKey}
+                              a={a}
+                              serverBadge={{ name: a.profileName, color: a.profileColor, host: a.profileHost }}
+                              onOpen={(e) => handleOpenUnifiedAlert(a, e)}
+                            />
+                          ))
+                        : attentionAlerts.map((a) => (
+                            <AlertRow key={`n${a.id}`} a={a} onOpen={() => void readCurrentAlert(a.id)} />
+                          ))}
                     </ul>
                   </Card>
                 </section>
@@ -383,9 +720,16 @@ export function Inbox({ onChanged }: { onChanged: () => void }) {
                   </div>
                   <Card className="overflow-hidden">
                     <ul className="divide-y divide-border">
-                      {chatItems.map((item) => (
-                        <ChatRow key={`c${item.id}`} item={item} />
-                      ))}
+                      {scope === "all"
+                        ? (chatItems as UnifiedInboxChatItem[]).map((item) => (
+                            <ChatRow
+                              key={item.compositeKey}
+                              item={item}
+                              serverBadge={{ name: item.profileName, color: item.profileColor, host: item.profileHost }}
+                              onOpen={(e) => handleOpenUnifiedChat(item, e)}
+                            />
+                          ))
+                        : chatItems.map((item) => <ChatRow key={`c${item.id}`} item={item} />)}
                     </ul>
                   </Card>
                 </section>
@@ -413,9 +757,18 @@ export function Inbox({ onChanged }: { onChanged: () => void }) {
                     </button>
                     {showInfoBody && (
                       <ul className="divide-y divide-border border-t border-border">
-                        {infoAlerts.map((a) => (
-                          <AlertRow key={`n${a.id}`} a={a} onOpen={() => readAlert(a.id)} />
-                        ))}
+                        {scope === "all"
+                          ? (infoAlerts as UnifiedInboxNotification[]).map((a) => (
+                              <AlertRow
+                                key={a.compositeKey}
+                                a={a}
+                                serverBadge={{ name: a.profileName, color: a.profileColor, host: a.profileHost }}
+                                onOpen={(e) => handleOpenUnifiedAlert(a, e)}
+                              />
+                            ))
+                          : infoAlerts.map((a) => (
+                              <AlertRow key={`n${a.id}`} a={a} onOpen={() => void readCurrentAlert(a.id)} />
+                            ))}
                       </ul>
                     )}
                   </Card>
@@ -429,12 +782,49 @@ export function Inbox({ onChanged }: { onChanged: () => void }) {
   );
 }
 
-function ChatRow({ item: i }: { item: InboxItem }) {
+interface ServerBadgeInfo {
+  name: string;
+  color: ProfileColor;
+  host: string;
+}
+
+function ServerProfileBadge({ name, color, host }: ServerBadgeInfo) {
+  const style = PROFILE_COLOR_STYLES[color] ?? PROFILE_COLOR_STYLES.primary;
+  return (
+    <span
+      data-server-badge
+      title={`${name} (${host})`}
+      className={cn(
+        "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold",
+        style.badge,
+      )}
+    >
+      <span aria-hidden="true" className={cn("h-1.5 w-1.5 shrink-0 rounded-full", style.dot)} />
+      <span className="max-w-28 truncate">{name}</span>
+    </span>
+  );
+}
+
+function ChatRow({
+  item: i,
+  serverBadge,
+  onOpen,
+}: {
+  item: InboxItem;
+  serverBadge?: ServerBadgeInfo;
+  onOpen?: (e?: MouseEvent<HTMLAnchorElement>) => void;
+}) {
   return (
     <li>
-      <a href={projectHref(i.project_id, "chat", i.id)} className="block px-4 py-3 transition-colors hover:bg-grey-50">
-        <span className="flex items-center gap-2 text-sm">
+      <a
+        href={projectHref(i.project_id, "chat", i.id)}
+        onClick={onOpen ? (e) => onOpen(e) : undefined}
+        onAuxClick={onOpen ? (e) => { if (e.button === 1) onOpen(e); } : undefined}
+        className="block px-4 py-3 transition-colors hover:bg-grey-50"
+      >
+        <span className="flex flex-wrap items-center gap-2 text-sm">
           <MessageSquare className="h-4 w-4 shrink-0 text-primary" />
+          {serverBadge && <ServerProfileBadge {...serverBadge} />}
           <span className="shrink-0 text-xs font-medium text-text-muted">{i.project}</span>
           <span className="line-clamp-2 min-w-0 flex-1 font-bold break-words text-text-main" title={i.title}>
             {i.title}
@@ -451,7 +841,15 @@ function ChatRow({ item: i }: { item: InboxItem }) {
   );
 }
 
-function AlertRow({ a, onOpen }: { a: ResolvedAlert; onOpen: () => void }) {
+function AlertRow({
+  a,
+  serverBadge,
+  onOpen,
+}: {
+  a: ResolvedAlert;
+  serverBadge?: ServerBadgeInfo;
+  onOpen: (e?: MouseEvent<HTMLAnchorElement>) => void;
+}) {
   const Icon = kindIcon(a.kind);
   const label = notificationKindLabel(a.kind);
   const priority = a.resolvedPriority;
@@ -459,7 +857,10 @@ function AlertRow({ a, onOpen }: { a: ResolvedAlert; onOpen: () => void }) {
   const blocked = a.kind === "blocked";
   // An older alert can outlive the ticket row. Its saved title starts with the ticket key.
   const title = blocked ? a.ticket_key || a.title.match(/^(.+?) 답변 필요:/)?.[1] || "티켓 정보 없음" : a.title;
-  const external = /^https?:/.test(a.href);
+  const safeHref = sanitizeInboxHref(a.href);
+  const external = isExternalHttpUrl(safeHref);
+  const safePrUrl = sanitizeInboxHref(a.pr_url, "");
+  const safeTicketUrl = sanitizeInboxHref(a.ticket_url, "");
   const accentCls =
     priority === "urgent"
       ? "border-l-4 border-l-danger-500"
@@ -472,14 +873,15 @@ function AlertRow({ a, onOpen }: { a: ResolvedAlert; onOpen: () => void }) {
   return (
     <li className={cn("flex items-start gap-2 pr-4 transition-colors hover:bg-grey-50", accentCls)}>
       <a
-        href={a.href}
-        onClick={onOpen}
-        onAuxClick={onOpen}
+        href={safeHref}
+        onClick={(e) => onOpen(e)}
+        onAuxClick={(e) => { if (e.button === 1) onOpen(e); }}
         {...(external ? { target: "_blank", rel: "noreferrer" } : {})}
         className="block min-w-0 flex-1 py-3 pl-4"
       >
         <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
           <Icon className={cn("h-4 w-4 shrink-0", iconCls)} />
+          {serverBadge && <ServerProfileBadge {...serverBadge} />}
           <Badge status={priorityMeta.badgeStatus}>{priorityMeta.label}</Badge>
           <span className="shrink-0 text-xs font-medium text-text-muted">{label}</span>
           <span className="line-clamp-2 min-w-0 flex-1 font-bold break-words text-text-main" title={title}>
@@ -493,9 +895,9 @@ function AlertRow({ a, onOpen }: { a: ResolvedAlert; onOpen: () => void }) {
           </span>
         )}
       </a>
-      {isReviewNotificationKind(a.kind) && a.pr_url && a.pr_url !== a.href && (
+      {isReviewNotificationKind(a.kind) && safePrUrl && safePrUrl !== safeHref && (
         <a
-          href={a.pr_url}
+          href={safePrUrl}
           target="_blank"
           rel="noreferrer"
           className="mt-3 shrink-0 text-[11px] text-text-muted underline hover:text-text-main"
@@ -503,9 +905,9 @@ function AlertRow({ a, onOpen }: { a: ResolvedAlert; onOpen: () => void }) {
           PR
         </a>
       )}
-      {(isReviewNotificationKind(a.kind) || (blocked && a.ticket_url !== a.href)) && a.ticket_url && (
+      {(isReviewNotificationKind(a.kind) || (blocked && safeTicketUrl !== safeHref)) && safeTicketUrl && (
         <a
-          href={a.ticket_url}
+          href={safeTicketUrl}
           target="_blank"
           rel="noreferrer"
           className="mt-3 shrink-0 text-[11px] text-text-muted underline hover:text-text-main"
