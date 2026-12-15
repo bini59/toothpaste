@@ -75,7 +75,7 @@ export function useChatThread(id: string, onChanged: () => void) {
   const profileKey = `${profile.id}|${profile.url}|${profile.token}`;
   const supportsFetchSse = evaluateServerCapabilities(profile.meta, {
     isRemote: Boolean(profile.url),
-    metaLegacy: Boolean(profile.url) && !profile.meta,
+    metaLegacy: Boolean(profile.metaLegacy) || (Boolean(profile.url) && !profile.meta),
   }).supportsFetchSse;
   const sseLiveRef = useRef(false);
   const read = useCallback((signal: AbortSignal) => getThread(id, signal), [id]);

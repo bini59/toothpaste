@@ -79,7 +79,7 @@ export function ImageViewer({
   const isRemote = Boolean(profile.url);
   const { supportsFileToken } = evaluateServerCapabilities(profile.meta, {
     isRemote,
-    metaLegacy: isRemote && !profile.meta,
+    metaLegacy: Boolean(profile.metaLegacy) || (isRemote && !profile.meta),
   });
   const { src: resolvedSrc, loading: imageLoading, error: resolvedError } = useResolvedFileUrl(current?.url);
   const isOpen = Boolean(current);
@@ -469,7 +469,7 @@ export function ImageViewer({
                   target="_blank"
                   rel="noreferrer"
                   aria-label="원본 새 탭에서 열기"
-                  title="원본 새 탭에서 열기"
+                  title={isRemote && !supportsFileToken ? "원본 새 탭에서 열기 (임시 Blob URL 대체 · file_token 미지원)" : "원본 새 탭에서 열기"}
                   onClick={isRemote ? (e) => { e.preventDefault(); void openRemoteFile(current.url, supportsFileToken).catch((err) => alert((err as Error).message)); } : undefined}
                   className="ui-button ui-button-sm ui-button-secondary"
                 >

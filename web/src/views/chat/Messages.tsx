@@ -63,7 +63,7 @@ function Attachments({
   const isRemote = Boolean(profile.url);
   const { supportsFileToken } = evaluateServerCapabilities(profile.meta, {
     isRemote,
-    metaLegacy: isRemote && !profile.meta,
+    metaLegacy: Boolean(profile.metaLegacy) || (isRemote && !profile.meta),
   });
   if (!items.length) return null;
   const { images, indexByAttachment } = viewerImagesFromAttachments(items);
@@ -93,7 +93,7 @@ function Attachments({
                 href={a.url}
                 target="_blank"
                 rel="noreferrer"
-                title={a.name}
+                title={isRemote && !supportsFileToken ? `${a.name} (임시 Blob URL로 열기 · file_token 미지원)` : a.name}
                 onClick={isRemote ? (e) => { e.preventDefault(); void openRemoteFile(a.url, supportsFileToken).catch((err) => alert((err as Error).message)); } : undefined}
               >
                 <AttachmentImage url={a.url} name={a.name} className="h-24 max-w-48 rounded-md border border-border object-cover" />
@@ -105,6 +105,7 @@ function Attachments({
               href={a.url}
               target="_blank"
               rel="noreferrer"
+              title={isRemote && !supportsFileToken ? "임시 Blob URL로 열기 (서버 file_token 미지원)" : undefined}
               onClick={isRemote ? (e) => { e.preventDefault(); void openRemoteFile(a.url, supportsFileToken).catch((err) => alert((err as Error).message)); } : undefined}
               className="flex max-w-full items-center gap-1 rounded-md border border-border bg-surface px-2 py-1 text-xs text-primary hover:underline"
             >

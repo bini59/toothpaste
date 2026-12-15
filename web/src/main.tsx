@@ -18,6 +18,7 @@ import {
   setActiveProfile,
   useActiveProfile,
   useProfiles,
+  type ServerMeta,
   type ServerProfile,
 } from "./app/profiles";
 import { profileQueryRegistry } from "./app/query";
@@ -36,6 +37,8 @@ function OfflineScreen({
   activeProfile,
   profiles,
   profileInboxes,
+  activeServerMeta,
+  activeMetaLegacy,
   error,
   onRetry,
   onSelectProfile,
@@ -45,6 +48,8 @@ function OfflineScreen({
   activeProfile: ServerProfile;
   profiles: ServerProfile[];
   profileInboxes: Readonly<Record<string, ProfileInboxState>>;
+  activeServerMeta?: ServerMeta | null;
+  activeMetaLegacy?: boolean;
   error: string;
   onRetry: () => void;
   onSelectProfile: (id: string) => void;
@@ -60,6 +65,8 @@ function OfflineScreen({
           profiles={profiles}
           activeProfile={activeProfile}
           profileInboxes={profileInboxes}
+          activeServerMeta={activeServerMeta}
+          activeMetaLegacy={activeMetaLegacy}
           onSelect={onSelectProfile}
           onAdd={onAddProfile}
           onEdit={onEditProfile}
@@ -182,6 +189,8 @@ function Gate() {
       profiles={profiles}
       activeProfile={activeProfile}
       profileInboxes={profileInboxes}
+      activeServerMeta={session.meta}
+      activeMetaLegacy={session.metaLegacy}
       onSelect={handleSelectProfile}
       onAdd={openAddModal}
       onEdit={openEditModal}
@@ -195,6 +204,8 @@ function Gate() {
           activeProfile={activeProfile}
           profiles={profiles}
           profileInboxes={profileInboxes}
+          activeServerMeta={session.meta}
+          activeMetaLegacy={session.metaLegacy}
           error={session.error}
           onRetry={session.reload}
           onSelectProfile={handleSelectProfile}
@@ -202,7 +213,13 @@ function Gate() {
           onEditProfile={openEditModal}
         />
       ) : session.status === "login" || !session.me ? (
-        <Login profile={activeProfile} profileSwitcher={switcher} onDone={session.reload} />
+        <Login
+          profile={activeProfile}
+          serverMeta={session.meta}
+          metaLegacy={session.metaLegacy}
+          profileSwitcher={switcher}
+          onDone={session.reload}
+        />
       ) : location.pathname === "/notion/callback" ? (
         <NotionCallback />
       ) : (

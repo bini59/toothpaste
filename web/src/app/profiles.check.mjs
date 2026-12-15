@@ -72,8 +72,26 @@ test("profiles store, API client routing, Query cache isolation, capabilities, a
       });
       profilesMod.setActiveProfile(remote.id);
       assert.equal(profilesMod.getActiveProfile().id, remote.id);
+      assert.equal(profilesMod.getActiveProfile().metaLegacy, undefined);
       assert.equal(profilesMod.getActiveClientConfig().baseUrl, "https://office.example.com");
       assert.equal(profilesMod.getActiveClientConfig().token, "remote-session-token-1");
+
+      // Legacy /api/meta 404 state persists and clears when meta arrives or URL changes
+      profilesMod.updateProfileMeta(remote.id, undefined, { legacy: true });
+      assert.equal(profilesMod.getActiveProfile().meta, undefined);
+      assert.equal(profilesMod.getActiveProfile().metaLegacy, true);
+      const reloadedStorage = storage.getItem(profilesMod.PROFILES_STORAGE_KEY);
+      assert.ok(reloadedStorage && reloadedStorage.includes('"metaLegacy":true'));
+
+      profilesMod.updateProfileMeta(remote.id, {
+        name: "Office",
+        version: "v0.9.0",
+        api_version: 1,
+        mode: "docker",
+        capabilities: ["bearer_auth", "fetch_sse", "file_token"],
+      });
+      assert.equal(profilesMod.getActiveProfile().metaLegacy, undefined);
+      assert.equal(profilesMod.getActiveProfile().meta?.name, "Office");
 
       // Reload from storage verifies localStorage persistence
       const savedProfiles = storage.getItem(profilesMod.PROFILES_STORAGE_KEY);
