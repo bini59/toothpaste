@@ -1,0 +1,21 @@
+[package]
+name = "tp-desktop"
+description = "Native GPUI desktop shell for toothpaste"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+chrono.workspace = true
+gpui-kit.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tp-core.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+resvg = "0.49"
+winresource = "0.1"
+
+[lints]
+workspace = true

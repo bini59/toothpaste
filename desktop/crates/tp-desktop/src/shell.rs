@@ -1,0 +1,3136 @@
+use crate::board_view::{BoardViewState, render_board_view};
+use crate::chat_view::{ChatViewState, render_chat_view};
+use crate::compat_banner::{render_compatibility_banner, render_compatibility_modal};
+use crate::inbox_view::{InboxViewState, render_inbox_view};
+use crate::profile_modal::{DeviceFlowState, ProbeState, ProfileModalState, render_profile_modal};
+use crate::switcher::{render_switcher_dropdown, render_switcher_trigger};
+use crate::theme::{ThemePreference, TpTheme, apply_tp_theme};
+use crate::ui::{PillTone, pill_badge, server_color_badge};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::{
+    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, prelude::FluentBuilder as _, px,
+};
+use std::collections::HashSet;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tp_core::{
+    ActiveProfileSession, ActiveProfileStreamEvent, ApiClientConfig, ApproveRequest,
+    CHAT_FALLBACK_POLL_DELAY_MS, ChatLiveTurn, ChatMessagesResponse, ChatStreamConnection,
+    ChatStreamEvent, ChatThreadSyncAction, Conversation, DashboardState, DeviceLoginPollResult,
+    EvaluateCapabilitiesOptions, InboxDestination, InboxPriorityFilter, InboxScope, InboxTarget,
+    LanMeOutcome, MultiInboxHub, MultiInboxProfileInput, MultiInboxSnapshot,
+    ProfileConnectionStatus, ProfileStore, Project, ReplyRequest, ServerMeta, ServerMetaProbe,
+    ServerProfile, TpClient, UpsertProfileInput, active_turn_role, apply_done_to_thread,
+    build_compatibility_dismiss_key, encode_hash_segment, evaluate_server_capabilities,
+    latest_readable_assistant_message_id, mark_inbox_target_read, mark_multi_profile_all_read,
+    mark_multi_profile_info_read, merge_scoped_inbox, normalize_profile_url, plan_chat_thread_sync,
+    plan_open_inbox_item, profile_web_url, summarize_profile_switcher,
+};
+
+pub const TP_APP_VERSION: &str = match option_env!("TP_APP_VERSION") {
+    Some(v) => v,
+    None => "",
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavRoute {
+    Inbox,
+    Board {
+        ticket_key: Option<String>,
+        ticket_gid: Option<String>,
+        project_id: Option<String>,
+    },
+    Chat {
+        project_id: Option<String>,
+        conversation_id: Option<String>,
+    },
+    WebRoute {
+        label: String,
+        hash: String,
+    },
+}
+
+impl NavRoute {
+    pub fn hash(&self) -> String {
+        match self {
+            Self::Inbox => "#inbox".to_string(),
+            Self::Board { ticket_key, .. } => match ticket_key {
+                Some(key) if !key.trim().is_empty() => {
+                    format!("#board/{}", encode_hash_segment(key.trim()))
+                }
+                _ => "#board".to_string(),
+            },
+            Self::Chat {
+                project_id,
+                conversation_id,
+            } => match (project_id, conversation_id) {
+                (Some(p), Some(c)) if !p.is_empty() && !c.is_empty() => {
+                    format!(
+                        "#projects/{}/chat/{}",
+                        encode_hash_segment(p),
+                        encode_hash_segment(c)
+                    )
+                }
+                (Some(p), _) if !p.is_empty() => {
+                    format!("#projects/{}/chat", encode_hash_segment(p))
+                }
+                _ => "#projects".to_string(),
+            },
+            Self::WebRoute { hash, .. } => hash.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ShellAsyncEvent {
+    InboxSnapshot(MultiInboxSnapshot),
+    ActiveStream(ActiveProfileStreamEvent),
+    InboxBatchReadDone {
+        error: Option<String>,
+    },
+    TargetReadDone {
+        profile_id: String,
+    },
+    DevicePollDone {
+        base_url: String,
+        pending_id: String,
+        result: Result<(String, Option<String>), String>,
+    },
+    BoardActionDone {
+        profile_id: String,
+        ticket_gid: Option<String>,
+        notice: Option<String>,
+        error: Option<String>,
+        state: Option<Box<DashboardState>>,
+    },
+    ChatProjectsLoaded {
+        profile_id: String,
+        req_seq: u64,
+        result: Result<Vec<Project>, String>,
+        target_project_id: Option<String>,
+        target_conversation_id: Option<String>,
+    },
+    ChatConversationsLoaded {
+        profile_id: String,
+        project_id: String,
+        result: Result<Vec<Conversation>, String>,
+        target_conversation_id: Option<String>,
+    },
+    ChatThreadLoaded {
+        profile_id: String,
+        conversation_id: String,
+        result: Result<ChatMessagesResponse, String>,
+    },
+    ChatConversationCreated {
+        profile_id: String,
+        project_id: String,
+        result: Result<String, String>,
+    },
+    ChatSendDone {
+        profile_id: String,
+        conversation_id: String,
+        result: Result<i64, String>,
+    },
+    ChatStopDone {
+        profile_id: String,
+        conversation_id: String,
+        error: Option<String>,
+    },
+    ChatStreamEventReceived {
+        seq: u64,
+        conversation_id: String,
+        event: ChatStreamEvent,
+    },
+    ChatStreamDisconnected {
+        seq: u64,
+        conversation_id: String,
+    },
+}
+
+struct ProbeOutcome {
+    url: String,
+    meta: Option<ServerMeta>,
+    meta_legacy: bool,
+    local_no_auth: bool,
+    probed_login: Option<String>,
+    token_cleared: bool,
+}
+
+pub struct DesktopShell {
+    runtime: Arc<tokio::runtime::Runtime>,
+    http: reqwest::Client,
+    store: Arc<ProfileStore>,
+    inbox_hub: Arc<MultiInboxHub>,
+    active_session: Arc<ActiveProfileSession>,
+    switch_tx: mpsc::UnboundedSender<Option<MultiInboxProfileInput>>,
+    sync_tx: mpsc::UnboundedSender<Vec<MultiInboxProfileInput>>,
+    event_tx: mpsc::UnboundedSender<ShellAsyncEvent>,
+
+    pub(crate) active_profile_id: Option<String>,
+    cached_profile_inputs: Vec<MultiInboxProfileInput>,
+    pub(crate) inbox_snapshot: MultiInboxSnapshot,
+    pub(crate) inbox_state: InboxViewState,
+    pub(crate) board_state: BoardViewState,
+    pub(crate) chat_state: ChatViewState,
+
+    pub(crate) dashboard_state: Option<DashboardState>,
+    active_stream_connected: bool,
+    pub(crate) active_status_error: Option<(ProfileConnectionStatus, String)>,
+
+    route: NavRoute,
+    theme_preference: ThemePreference,
+    switcher_open: bool,
+    compat_modal_open: bool,
+    dismissed_compat_keys: HashSet<String>,
+
+    modal: Option<ProfileModalState>,
+    next_modal_id: u64,
+    url_input: Entity<InputState>,
+    name_input: Entity<InputState>,
+    board_reply_input: Entity<TextareaState>,
+    chat_composer_input: Entity<TextareaState>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Drop for DesktopShell {
+    fn drop(&mut self) {
+        let hub = self.inbox_hub.clone();
+        let session = self.active_session.clone();
+        self.runtime.spawn(async move {
+            hub.shutdown().await;
+            session.shutdown().await;
+        });
+    }
+}
+
+impl DesktopShell {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+        );
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("reqwest client");
+
+        let store =
+            Arc::new(ProfileStore::open_native().unwrap_or_else(|_| ProfileStore::in_memory()));
+        let active_profile = store.active_profile();
+        let active_profile_id = active_profile.as_ref().map(|p| p.id.clone());
+        let inputs = build_profile_inputs(&store);
+
+        let inbox_hub = Arc::new(MultiInboxHub::with_http_client(
+            inputs.clone(),
+            http.clone(),
+        ));
+        let active_session = Arc::new(ActiveProfileSession::with_http_client(http.clone()));
+        let initial_snapshot = runtime.block_on(inbox_hub.snapshot());
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<ShellAsyncEvent>();
+
+        // Forward MultiInboxHub updates to the GPUI shell loop.
+        {
+            let mut rx = inbox_hub.subscribe();
+            let tx = event_tx.clone();
+            runtime.spawn(async move {
+                while rx.changed().await.is_ok() {
+                    let snap = rx.borrow().clone();
+                    if tx.send(ShellAsyncEvent::InboxSnapshot(snap)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+
+        // Forward ActiveProfileSession events to the GPUI shell loop.
+        {
+            let mut rx = active_session.subscribe();
+            let tx = event_tx.clone();
+            runtime.spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            if tx.send(ShellAsyncEvent::ActiveStream(ev)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
+
+        // Serialize active profile switches on a single Tokio worker, coalescing rapid clicks.
+        let (switch_tx, mut switch_rx) =
+            mpsc::unbounded_channel::<Option<MultiInboxProfileInput>>();
+        {
+            let session = active_session.clone();
+            runtime.spawn(async move {
+                while let Some(mut target) = switch_rx.recv().await {
+                    while let Ok(newer) = switch_rx.try_recv() {
+                        target = newer;
+                    }
+                    session.switch_profile(target).await;
+                }
+            });
+        }
+
+        // Serialize MultiInboxHub profile syncs on a single Tokio worker, coalescing rapid updates.
+        let (sync_tx, mut sync_rx) = mpsc::unbounded_channel::<Vec<MultiInboxProfileInput>>();
+        {
+            let hub = inbox_hub.clone();
+            runtime.spawn(async move {
+                while let Some(mut next_inputs) = sync_rx.recv().await {
+                    while let Ok(newer) = sync_rx.try_recv() {
+                        next_inputs = newer;
+                    }
+                    hub.sync_profiles(next_inputs).await;
+                }
+            });
+        }
+
+        // Queue initial active profile switch synchronously before any UI interaction,
+        // and start background multi-inbox SSE streams.
+        {
+            let active_input = active_profile_id
+                .as_deref()
+                .and_then(|id| inputs.iter().find(|i| i.profile.id == id))
+                .cloned();
+            let _ = switch_tx.send(active_input);
+            let hub = inbox_hub.clone();
+            runtime.spawn(async move {
+                hub.start_streams().await;
+            });
+        }
+
+        // Pump async events on GPUI's foreground executor.
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = event_rx.recv().await {
+                let res = this.update(cx, |shell, cx| {
+                    shell.handle_async_event(ev, cx);
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://tp.example.com 또는 http://127.0.0.1:43032")
+        });
+        let name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("예: 회사 서버 / 맥미니"));
+        let board_reply_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("에이전트에게 답장을 입력하세요… (Enter 전송)")
+                .submit_on_enter(true)
+        });
+        let chat_composer_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(format!(
+                    "메시지를 입력하세요… (Enter / {} 전송, Shift+Enter 줄바꿈)",
+                    crate::ui::send_shortcut_label()
+                ))
+                .submit_on_enter(true)
+        });
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(
+            cx.subscribe(&url_input, |this, entity, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let text = entity.read(cx).value().to_string();
+                    if let Some(modal) = this.modal.as_mut() {
+                        modal.on_url_changed(&text);
+                        cx.notify();
+                    }
+                }
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&name_input, |this, entity, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let text = entity.read(cx).value().to_string();
+                    if let Some(modal) = this.modal.as_mut() {
+                        modal.on_name_changed(&text);
+                        cx.notify();
+                    }
+                }
+            }),
+        );
+        subscriptions.push(cx.subscribe_in(
+            &board_reply_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary, shift } = ev
+                    && (*secondary || !*shift)
+                    && let Some(gid) = this.board_state.replying_ticket_gid.clone()
+                {
+                    this.submit_board_reply(&gid, window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &chat_composer_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary, shift } = ev
+                    && (*secondary || !*shift)
+                {
+                    this.submit_chat_composer(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
+            if this.theme_preference == ThemePreference::System {
+                apply_tp_theme(ThemePreference::System, Some(window), cx);
+                cx.notify();
+            }
+        }));
+
+        Self {
+            runtime,
+            http,
+            store,
+            inbox_hub,
+            active_session,
+            switch_tx,
+            sync_tx,
+            event_tx,
+            active_profile_id,
+            cached_profile_inputs: inputs,
+            inbox_snapshot: initial_snapshot,
+            inbox_state: InboxViewState::default(),
+            board_state: BoardViewState::default(),
+            chat_state: ChatViewState::default(),
+            dashboard_state: None,
+            active_stream_connected: false,
+            active_status_error: None,
+            route: NavRoute::Inbox,
+            theme_preference: ThemePreference::System,
+            switcher_open: false,
+            compat_modal_open: false,
+            dismissed_compat_keys: HashSet::new(),
+            modal: None,
+            next_modal_id: 0,
+            url_input,
+            name_input,
+            board_reply_input,
+            chat_composer_input,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub(crate) fn profile_inputs(&self) -> &[MultiInboxProfileInput] {
+        &self.cached_profile_inputs
+    }
+
+    fn refresh_cached_profile_inputs(&mut self) {
+        let prev_tokens: std::collections::HashMap<String, Option<String>> = self
+            .cached_profile_inputs
+            .iter()
+            .map(|i| (i.profile.id.clone(), i.token.clone()))
+            .collect();
+        self.cached_profile_inputs = self
+            .store
+            .profiles()
+            .into_iter()
+            .map(|profile| {
+                let token = match self.store.token(&profile.id) {
+                    Ok(t) => t,
+                    Err(_) => prev_tokens.get(&profile.id).cloned().flatten(),
+                };
+                MultiInboxProfileInput::new(profile, token)
+            })
+            .collect();
+    }
+
+    fn active_profile(&self) -> Option<ServerProfile> {
+        self.active_profile_id
+            .as_deref()
+            .and_then(|id| self.store.get(id))
+            .or_else(|| self.store.active_profile())
+    }
+
+    fn handle_async_event(&mut self, ev: ShellAsyncEvent, cx: &mut Context<Self>) {
+        match ev {
+            ShellAsyncEvent::InboxSnapshot(snap) => {
+                self.inbox_snapshot = snap;
+                cx.notify();
+            }
+            ShellAsyncEvent::ActiveStream(stream_ev) => {
+                if !self
+                    .active_session
+                    .is_current_generation(stream_ev.generation())
+                {
+                    return;
+                }
+                match stream_ev {
+                    ActiveProfileStreamEvent::Switched { .. } => {}
+                    ActiveProfileStreamEvent::MetaUpdated {
+                        profile_id, probe, ..
+                    } => {
+                        let (meta, legacy) = match probe {
+                            ServerMetaProbe::Ok(m) => (Some(m), false),
+                            ServerMetaProbe::Legacy => (None, true),
+                        };
+                        let changed = self.store.get(&profile_id).is_some_and(|existing| {
+                            existing.meta != meta || existing.meta_legacy != legacy
+                        });
+                        if changed && self.store.update_meta(&profile_id, meta, legacy).is_ok() {
+                            self.refresh_cached_profile_inputs();
+                            self.sync_hub_profiles();
+                        }
+                    }
+                    ActiveProfileStreamEvent::StateUpdated { state, .. } => {
+                        self.dashboard_state = Some(*state);
+                        self.active_status_error = None;
+                    }
+                    ActiveProfileStreamEvent::StreamConnected { connected, .. } => {
+                        self.active_stream_connected = connected;
+                    }
+                    ActiveProfileStreamEvent::TopicsUpdated { topics, .. } => {
+                        if matches!(self.route, NavRoute::Chat { .. })
+                            && topics.iter().any(|t| t == "chat" || t == "projects")
+                        {
+                            self.refresh_chat_on_topic_update(cx);
+                        }
+                    }
+                    ActiveProfileStreamEvent::Unauthorized { message, .. } => {
+                        self.active_stream_connected = false;
+                        self.active_status_error =
+                            Some((ProfileConnectionStatus::Unauthorized, message));
+                    }
+                    ActiveProfileStreamEvent::Offline { message, .. } => {
+                        self.active_stream_connected = false;
+                        self.active_status_error =
+                            Some((ProfileConnectionStatus::Offline, message));
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::InboxBatchReadDone { error } => {
+                self.inbox_state.busy = false;
+                self.inbox_state.confirm_read_all = false;
+                self.inbox_state.action_error = error;
+                self.refresh_scoped_inbox(cx);
+                cx.notify();
+            }
+            ShellAsyncEvent::TargetReadDone { profile_id } => {
+                let hub = self.inbox_hub.clone();
+                self.runtime.spawn(async move {
+                    hub.refresh_profile(&profile_id).await;
+                });
+            }
+            ShellAsyncEvent::DevicePollDone {
+                base_url,
+                pending_id,
+                result,
+            } => {
+                if let Some(modal) = self.modal.as_mut()
+                    && let DeviceFlowState::Waiting {
+                        device,
+                        base_url: waiting_url,
+                        ..
+                    } = &modal.device
+                    && device.id == pending_id
+                    && waiting_url == &base_url
+                {
+                    modal.poll_abort = None;
+                    match result {
+                        Ok((login, Some(token))) => {
+                            modal.device = DeviceFlowState::Idle;
+                            modal.token = token;
+                            modal.token_url = base_url;
+                            modal.token_modified = true;
+                            modal.token_load_error = None;
+                            modal.login = Some(login);
+                            modal.save_error = None;
+                        }
+                        Ok((_, None)) => {
+                            modal.device = DeviceFlowState::Error(
+                                "이 서버가 원격 토큰 발급(return_token)을 지원하지 않아요. 서버를 최신 버전으로 업데이트하세요."
+                                    .to_string(),
+                            );
+                        }
+                        Err(msg) => {
+                            modal.device = DeviceFlowState::Error(msg);
+                        }
+                    }
+                    cx.notify();
+                }
+            }
+            ShellAsyncEvent::BoardActionDone {
+                profile_id,
+                ticket_gid,
+                notice,
+                error,
+                state,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                if let Some(gid) = ticket_gid {
+                    if self.board_state.busy_ticket_gid.as_deref() == Some(gid.as_str()) {
+                        self.board_state.busy_ticket_gid = None;
+                    }
+                    if matches!(
+                        &self.board_state.confirm_action,
+                        Some(
+                            crate::board_view::BoardConfirmAction::Approve(g)
+                                | crate::board_view::BoardConfirmAction::Drop(g)
+                        ) if g == &gid
+                    ) {
+                        self.board_state.confirm_action = None;
+                    }
+                    if self.board_state.repo_picker_ticket_gid.as_deref() == Some(gid.as_str()) {
+                        self.board_state.repo_picker_ticket_gid = None;
+                    }
+                    if error.is_none()
+                        && self.board_state.replying_ticket_gid.as_deref() == Some(gid.as_str())
+                    {
+                        self.board_state.replying_ticket_gid = None;
+                    }
+                } else {
+                    self.board_state.refreshing = false;
+                }
+                if let Some(err) = error {
+                    self.board_state.action_error = Some(err);
+                    self.board_state.action_notice = None;
+                } else {
+                    self.board_state.action_error = None;
+                    if notice.is_some() {
+                        self.board_state.action_notice = notice;
+                    }
+                }
+                if let Some(next_state) = state {
+                    self.dashboard_state = Some(*next_state);
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatProjectsLoaded {
+                profile_id,
+                req_seq,
+                result,
+                target_project_id,
+                target_conversation_id,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.chat_state.projects_req_seq != req_seq
+                {
+                    return;
+                }
+                self.chat_state.projects_loading = false;
+                match result {
+                    Ok(projects) => {
+                        self.chat_state.loaded_profile_id = Some(profile_id);
+                        self.chat_state.projects_error = None;
+                        let chosen = target_project_id
+                            .filter(|pid| projects.iter().any(|p| p.id == *pid))
+                            .or_else(|| {
+                                self.chat_state
+                                    .selected_project_id
+                                    .clone()
+                                    .filter(|pid| projects.iter().any(|p| p.id == *pid))
+                            })
+                            .or_else(|| projects.first().map(|p| p.id.clone()));
+                        self.chat_state.projects = projects;
+                        if let Some(pid) = chosen {
+                            self.select_chat_project(pid, target_conversation_id, cx);
+                        } else {
+                            self.chat_state.selected_project_id = None;
+                            self.chat_state.conversations.clear();
+                            self.chat_state.selected_conversation_id = None;
+                            self.chat_state.thread = None;
+                        }
+                    }
+                    Err(err) => {
+                        self.chat_state.projects_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatConversationsLoaded {
+                profile_id,
+                project_id,
+                result,
+                target_conversation_id,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.chat_state.selected_project_id.as_deref() != Some(project_id.as_str())
+                {
+                    return;
+                }
+                self.chat_state.conversations_loading = false;
+                match result {
+                    Ok(convs) => {
+                        self.chat_state.conversations_error = None;
+                        let chosen = target_conversation_id
+                            .filter(|cid| convs.iter().any(|c| c.id == *cid))
+                            .or_else(|| {
+                                self.chat_state
+                                    .selected_conversation_id
+                                    .clone()
+                                    .filter(|cid| convs.iter().any(|c| c.id == *cid))
+                            })
+                            .or_else(|| convs.first().map(|c| c.id.clone()));
+                        self.chat_state.conversations = convs;
+                        if let Some(cid) = chosen {
+                            let needs_load = self.chat_state.selected_conversation_id.as_deref()
+                                != Some(cid.as_str())
+                                || self.chat_state.thread.is_none();
+                            if needs_load {
+                                self.select_chat_conversation(cid, cx);
+                            }
+                        } else {
+                            self.chat_state.abort_stream();
+                            self.chat_state.selected_conversation_id = None;
+                            self.chat_state.thread = None;
+                            self.chat_state.live_turn = None;
+                        }
+                    }
+                    Err(err) => {
+                        self.chat_state.conversations_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatThreadLoaded {
+                profile_id,
+                conversation_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.chat_state.selected_conversation_id.as_deref()
+                        != Some(conversation_id.as_str())
+                {
+                    return;
+                }
+                self.chat_state.thread_loading = false;
+                match result {
+                    Ok(thread) => {
+                        self.chat_state.thread_error = None;
+                        let readable_msg_id = latest_readable_assistant_message_id(&thread);
+                        let turn_role = active_turn_role(&thread);
+                        let busy_turn = thread.busy.as_ref().and_then(|b| b.turn);
+                        let is_busy = thread.busy.is_some();
+                        let was_busy = self.chat_state.live_turn.is_some();
+                        if let Some(live) = self.chat_state.live_turn.as_mut() {
+                            live.apply_busy_snapshot(thread.busy.as_ref(), Some(turn_role));
+                        }
+                        self.chat_state.thread = Some(thread.clone());
+                        if matches!(self.route, NavRoute::Chat { .. })
+                            && let Some(upto) = readable_msg_id
+                        {
+                            self.mark_active_chat_read(&conversation_id, upto);
+                        }
+                        let existing_conn =
+                            self.chat_state.live_turn.as_ref().map(|l| l.connection);
+                        match plan_chat_thread_sync(
+                            is_busy,
+                            self.chat_state.stream_abort.is_some(),
+                            existing_conn,
+                            self.active_profile_supports_fetch_sse(),
+                        ) {
+                            ChatThreadSyncAction::ClearLiveTurn => {
+                                self.chat_state.abort_stream();
+                                self.chat_state.live_turn = None;
+                                if was_busy
+                                    && let Some(pid) = self.chat_state.selected_project_id.clone()
+                                {
+                                    let target = self.chat_state.selected_conversation_id.clone();
+                                    self.load_chat_conversations(pid, target, cx);
+                                }
+                            }
+                            ChatThreadSyncAction::KeepActiveStream => {}
+                            ChatThreadSyncAction::StartStream { delay_ms } => {
+                                let initial =
+                                    self.chat_state.live_turn.clone().unwrap_or_else(|| {
+                                        ChatLiveTurn::from_busy(
+                                            thread.busy.as_ref(),
+                                            Some(turn_role),
+                                        )
+                                    });
+                                self.start_chat_stream(
+                                    conversation_id,
+                                    busy_turn,
+                                    initial,
+                                    delay_ms,
+                                    cx,
+                                );
+                            }
+                            ChatThreadSyncAction::ScheduleFallbackPoll { delay_ms } => {
+                                let live = self.chat_state.live_turn.get_or_insert_with(|| {
+                                    ChatLiveTurn::from_busy(thread.busy.as_ref(), Some(turn_role))
+                                });
+                                live.connection = ChatStreamConnection::Fallback;
+                                self.schedule_chat_fallback_poll(conversation_id, delay_ms);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.chat_state.thread_error = Some(err);
+                        if self.chat_state.stream_abort.is_none()
+                            && self
+                                .chat_state
+                                .live_turn
+                                .as_ref()
+                                .is_some_and(|l| l.connection == ChatStreamConnection::Fallback)
+                        {
+                            self.schedule_chat_fallback_poll(
+                                conversation_id,
+                                CHAT_FALLBACK_POLL_DELAY_MS,
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatConversationCreated {
+                profile_id,
+                project_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.chat_state.creating_conversation = false;
+                if self.chat_state.selected_project_id.as_deref() != Some(project_id.as_str()) {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(new_id) => {
+                        self.chat_state.send_error = None;
+                        self.chat_state.selected_conversation_id = Some(new_id.clone());
+                        self.route = NavRoute::Chat {
+                            project_id: Some(project_id.clone()),
+                            conversation_id: Some(new_id.clone()),
+                        };
+                        self.load_chat_conversations(project_id, Some(new_id.clone()), cx);
+                        self.select_chat_conversation(new_id, cx);
+                    }
+                    Err(err) => {
+                        self.chat_state.send_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatSendDone {
+                profile_id,
+                conversation_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.chat_state.sending = false;
+                match result {
+                    Ok(turn) => {
+                        self.chat_state.send_error = None;
+                        if self.chat_state.selected_conversation_id.as_deref()
+                            == Some(conversation_id.as_str())
+                        {
+                            self.load_chat_thread(conversation_id.clone(), cx);
+                            let mut initial = ChatLiveTurn::from_busy(None, Some("assistant"));
+                            initial.turn = (turn > 0).then_some(turn);
+                            if self.active_profile_supports_fetch_sse() {
+                                self.start_chat_stream(
+                                    conversation_id,
+                                    (turn > 0).then_some(turn),
+                                    initial,
+                                    0,
+                                    cx,
+                                );
+                            } else {
+                                initial.connection = ChatStreamConnection::Fallback;
+                                self.chat_state.abort_stream();
+                                self.chat_state.live_turn = Some(initial);
+                                self.schedule_chat_fallback_poll(
+                                    conversation_id,
+                                    CHAT_FALLBACK_POLL_DELAY_MS,
+                                );
+                            }
+                        }
+                        if let Some(pid) = self.chat_state.selected_project_id.clone() {
+                            let target = self.chat_state.selected_conversation_id.clone();
+                            self.load_chat_conversations(pid, target, cx);
+                        }
+                    }
+                    Err(err) => {
+                        self.chat_state.send_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatStopDone {
+                profile_id,
+                conversation_id,
+                error,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.chat_state.stopping = false;
+                if self.chat_state.selected_conversation_id.as_deref()
+                    != Some(conversation_id.as_str())
+                {
+                    cx.notify();
+                    return;
+                }
+                if let Some(err) = error {
+                    self.chat_state.send_error = Some(err);
+                } else {
+                    self.chat_state.abort_stream();
+                    self.chat_state.live_turn = None;
+                    self.load_chat_thread(conversation_id, cx);
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatStreamEventReceived {
+                seq,
+                conversation_id,
+                event,
+            } => {
+                if self.chat_state.stream_seq != seq
+                    || self.chat_state.selected_conversation_id.as_deref()
+                        != Some(conversation_id.as_str())
+                {
+                    return;
+                }
+                match event {
+                    ChatStreamEvent::Done(done) => {
+                        self.chat_state.abort_stream();
+                        self.chat_state.live_turn = None;
+                        if let Some(thread) = self.chat_state.thread.as_mut() {
+                            apply_done_to_thread(thread, &done);
+                        }
+                        self.load_chat_thread(conversation_id, cx);
+                        if let Some(pid) = self.chat_state.selected_project_id.clone() {
+                            let target = self.chat_state.selected_conversation_id.clone();
+                            self.load_chat_conversations(pid, target, cx);
+                        }
+                    }
+                    other => {
+                        let live = self.chat_state.live_turn.get_or_insert_with(|| {
+                            ChatLiveTurn::from_busy(None, Some("assistant"))
+                        });
+                        live.apply_event(&other);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatStreamDisconnected {
+                seq,
+                conversation_id,
+            } => {
+                if self.chat_state.stream_seq != seq
+                    || self.chat_state.selected_conversation_id.as_deref()
+                        != Some(conversation_id.as_str())
+                {
+                    return;
+                }
+                self.chat_state.stream_abort = None;
+                if let Some(live) = self.chat_state.live_turn.as_mut() {
+                    live.record_disconnect();
+                }
+                self.load_chat_thread(conversation_id, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn sync_hub_profiles(&self) {
+        let _ = self.sync_tx.send(self.cached_profile_inputs.clone());
+    }
+
+    fn switch_active_session_to(&mut self, profile_id: Option<&str>) {
+        self.dashboard_state = None;
+        self.active_stream_connected = false;
+        self.active_status_error = None;
+        self.board_state.reset_for_profile_switch();
+        self.chat_state.reset_for_profile_switch();
+        self.active_session.invalidate();
+        let input = profile_id.and_then(|id| {
+            self.cached_profile_inputs
+                .iter()
+                .find(|i| i.profile.id == id)
+                .cloned()
+        });
+        let _ = self.switch_tx.send(input);
+    }
+
+    fn active_client(&self) -> Result<(String, TpClient), String> {
+        let profile = self
+            .active_profile()
+            .ok_or_else(|| "활성 서버 프로필이 없어요.".to_string())?;
+        let token = self
+            .cached_profile_inputs
+            .iter()
+            .find(|i| i.profile.id == profile.id)
+            .and_then(|i| i.token.clone());
+        let client = TpClient::with_http_client(
+            ApiClientConfig::new(profile.url.clone(), token),
+            self.http.clone(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok((profile.id, client))
+    }
+
+    // ------------------------------------------------------------ Switcher & Navigation
+
+    pub(crate) fn toggle_switcher(&mut self, cx: &mut Context<Self>) {
+        self.switcher_open = !self.switcher_open;
+        cx.notify();
+    }
+
+    pub(crate) fn close_switcher(&mut self, cx: &mut Context<Self>) {
+        if self.switcher_open {
+            self.switcher_open = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_profile(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.switcher_open = false;
+        if self.active_profile_id.as_deref() == Some(id) {
+            cx.notify();
+            return;
+        }
+        if let Ok(profile) = self.store.set_active(id) {
+            self.active_profile_id = Some(profile.id.clone());
+            self.compat_modal_open = false;
+            self.switch_active_session_to(Some(&profile.id));
+            match &mut self.route {
+                NavRoute::Board {
+                    ticket_key,
+                    ticket_gid,
+                    project_id,
+                } => {
+                    *ticket_key = None;
+                    *ticket_gid = None;
+                    *project_id = None;
+                }
+                NavRoute::Chat {
+                    project_id,
+                    conversation_id,
+                } => {
+                    *project_id = None;
+                    *conversation_id = None;
+                    self.ensure_chat_loaded(None, None, cx);
+                }
+                _ => {}
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_route(&mut self, route: NavRoute, cx: &mut Context<Self>) {
+        self.switcher_open = false;
+        if let NavRoute::Chat {
+            project_id,
+            conversation_id,
+        } = route.clone()
+        {
+            self.route = route;
+            self.ensure_chat_loaded(project_id, conversation_id, cx);
+        } else {
+            self.chat_state.abort_stream();
+            self.chat_state.live_turn = None;
+            self.route = route;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_preference = self.theme_preference.next();
+        apply_tp_theme(self.theme_preference, Some(window), cx);
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------ Compatibility Banner & Modal
+
+    pub(crate) fn open_compat_modal(&mut self, cx: &mut Context<Self>) {
+        self.compat_modal_open = true;
+        cx.notify();
+    }
+
+    pub(crate) fn close_compat_modal(&mut self, cx: &mut Context<Self>) {
+        self.compat_modal_open = false;
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_active_compat_banner(&mut self, cx: &mut Context<Self>) {
+        if let Some(profile) = self.active_profile() {
+            let report = evaluate_server_capabilities(
+                profile.meta.as_ref(),
+                &EvaluateCapabilitiesOptions {
+                    is_remote: !profile.is_loopback(),
+                    meta_legacy: profile.meta_legacy,
+                    app_version: TP_APP_VERSION.to_string(),
+                    ..EvaluateCapabilitiesOptions::default()
+                },
+            );
+            if let Some(key) = build_compatibility_dismiss_key(&profile.id, &report) {
+                self.dismissed_compat_keys.insert(key);
+                cx.notify();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ Profile Modal
+
+    pub(crate) fn open_add_profile_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.switcher_open = false;
+        self.next_modal_id = self.next_modal_id.wrapping_add(1);
+        let state = ProfileModalState::new_add(self.next_modal_id);
+        self.url_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.name_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.modal = Some(state);
+        cx.notify();
+    }
+
+    pub(crate) fn open_edit_profile_modal(
+        &mut self,
+        profile: ServerProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switcher_open = false;
+        self.next_modal_id = self.next_modal_id.wrapping_add(1);
+        let token_res = self.store.token(&profile.id).map_err(|e| e.to_string());
+        let state = ProfileModalState::new_edit(self.next_modal_id, profile.clone(), token_res);
+        self.url_input.update(cx, |input, cx| {
+            input.set_value(profile.url.clone(), window, cx)
+        });
+        self.name_input.update(cx, |input, cx| {
+            input.set_value(profile.name.clone(), window, cx)
+        });
+        self.modal = Some(state);
+        cx.notify();
+    }
+
+    pub(crate) fn close_profile_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut modal) = self.modal.take() {
+            modal.abort_polling();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_modal_color(&mut self, color: tp_core::ProfileColor, cx: &mut Context<Self>) {
+        if let Some(modal) = self.modal.as_mut() {
+            modal.color = color;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_modal_token(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.modal.as_mut() {
+            modal.clear_token();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn mark_device_code_copied(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.modal.as_mut()
+            && let DeviceFlowState::Waiting { copied, .. } = &mut modal.device
+        {
+            *copied = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn probe_modal_server(
+        &mut self,
+        save_after: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.modal.as_mut() else {
+            return;
+        };
+        let modal_id = modal.instance_id;
+        let Ok(probe_start) = modal.begin_probe(save_after) else {
+            cx.notify();
+            return;
+        };
+        let normalized = probe_start.normalized_url;
+        let seq = probe_start.seq;
+        let existing_token = probe_start.existing_token;
+        self.url_input.update(cx, |input, cx| {
+            input.set_value(normalized.clone(), window, cx)
+        });
+        cx.notify();
+
+        let http = self.http.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<ProbeOutcome, String>>();
+        self.runtime.spawn(async move {
+            let res = probe_server_async(http, normalized, existing_token).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match rx.await {
+                Ok(res) => res,
+                Err(_) => Err("서버 확인 작업이 중단됐어요.".to_string()),
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                let Some(modal) = shell.modal.as_mut() else {
+                    return;
+                };
+                if modal.instance_id != modal_id || modal.probe_seq != seq {
+                    return;
+                }
+                match result {
+                    Ok(outcome) => {
+                        if outcome.token_cleared {
+                            modal.clear_token();
+                            modal.device = DeviceFlowState::Error(
+                                "저장된 토큰이 만료됐어요. 다시 로그인해 주세요.".to_string(),
+                            );
+                        } else if let Some(login) = outcome.probed_login.clone() {
+                            modal.login = Some(login);
+                        }
+                        if let Some(meta) = outcome.meta {
+                            if modal.name.trim().is_empty() && !meta.name.trim().is_empty() {
+                                let auto_name = meta.name.trim().to_string();
+                                modal.name = auto_name.clone();
+                                shell
+                                    .name_input
+                                    .update(cx, |input, cx| input.set_value(auto_name, window, cx));
+                            }
+                            modal.probe = ProbeState::Ok {
+                                url: outcome.url.clone(),
+                                meta,
+                                local_no_auth: outcome.local_no_auth,
+                            };
+                        } else {
+                            let _ = outcome.meta_legacy;
+                            modal.probe = ProbeState::Legacy {
+                                url: outcome.url.clone(),
+                                local_no_auth: outcome.local_no_auth,
+                            };
+                        }
+                        if save_after {
+                            if outcome.token_cleared {
+                                modal.saving = false;
+                            } else {
+                                shell.finish_save_modal_profile(&outcome.url, cx);
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        modal.probe = ProbeState::Error(msg.clone());
+                        modal.saving = false;
+                        if save_after {
+                            modal.save_error = Some(msg);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_modal_device_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = self.modal.as_mut() else {
+            return;
+        };
+        modal.save_error = None;
+        let normalized = match normalize_profile_url(&modal.url) {
+            Ok(u) => u,
+            Err(err) => {
+                modal.device = DeviceFlowState::Error(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        modal.url = normalized.clone();
+        modal.abort_polling();
+        modal.device_seq = modal.device_seq.wrapping_add(1);
+        let modal_id = modal.instance_id;
+        let device_seq = modal.device_seq;
+        modal.device = DeviceFlowState::Starting;
+        self.url_input.update(cx, |input, cx| {
+            input.set_value(normalized.clone(), window, cx)
+        });
+        cx.notify();
+
+        let http = self.http.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<tp_core::DeviceLoginStart, String>>();
+        self.runtime.spawn(async move {
+            let res = async {
+                let client =
+                    TpClient::with_http_client(ApiClientConfig::new(normalized, None), http)
+                        .map_err(|e| e.to_string())?;
+                client.login_start().await.map_err(|e| e.to_string())
+            }
+            .await;
+            let _ = tx.send(res);
+        });
+
+        let base_url_for_poll = self
+            .modal
+            .as_ref()
+            .map(|m| m.url.clone())
+            .unwrap_or_default();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, _, cx| {
+                let Some(modal) = shell.modal.as_mut() else {
+                    return;
+                };
+                if modal.instance_id != modal_id
+                    || modal.device_seq != device_seq
+                    || modal.url != base_url_for_poll
+                {
+                    return;
+                }
+                match res {
+                    Ok(device) => {
+                        let pending_id = device.id.clone();
+                        let mut interval_sec = device.interval.max(1);
+                        let poll_base = base_url_for_poll.clone();
+                        let http = shell.http.clone();
+                        let event_tx = shell.event_tx.clone();
+                        let handle = shell.runtime.spawn(async move {
+                            let Ok(client) = TpClient::with_http_client(
+                                ApiClientConfig::new(poll_base.clone(), None),
+                                http,
+                            ) else {
+                                return;
+                            };
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_secs(interval_sec))
+                                    .await;
+                                match client.login_poll(&pending_id).await {
+                                    Ok(DeviceLoginPollResult::Pending { interval }) => {
+                                        interval_sec = interval.max(1);
+                                    }
+                                    Ok(DeviceLoginPollResult::Authenticated { login, token }) => {
+                                        let _ = event_tx.send(ShellAsyncEvent::DevicePollDone {
+                                            base_url: poll_base,
+                                            pending_id,
+                                            result: Ok((login, token)),
+                                        });
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        let _ = event_tx.send(ShellAsyncEvent::DevicePollDone {
+                                            base_url: poll_base,
+                                            pending_id,
+                                            result: Err(err.to_string()),
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                        modal.poll_abort = Some(handle.abort_handle());
+                        modal.device = DeviceFlowState::Waiting {
+                            device,
+                            base_url: base_url_for_poll,
+                            copied: false,
+                        };
+                    }
+                    Err(msg) => {
+                        modal.device = DeviceFlowState::Error(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn save_modal_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = self.modal.as_mut() else {
+            return;
+        };
+        modal.save_error = None;
+        let normalized = match normalize_profile_url(&modal.url) {
+            Ok(u) => u,
+            Err(err) => {
+                modal.save_error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        if !modal.has_checked_url(&normalized) {
+            self.probe_modal_server(true, window, cx);
+            return;
+        }
+        self.finish_save_modal_profile(&normalized, cx);
+    }
+
+    fn finish_save_modal_profile(&mut self, normalized_url: &str, cx: &mut Context<Self>) {
+        let Some(mut modal) = self.modal.take() else {
+            return;
+        };
+        modal.abort_polling();
+        let (meta, meta_legacy) = match &modal.probe {
+            ProbeState::Ok { url, meta, .. } if url == normalized_url => {
+                (Some(meta.clone()), false)
+            }
+            ProbeState::Legacy { url, .. } if url == normalized_url => (None, true),
+            _ => match modal.editing_profile() {
+                Some(p) if p.url == normalized_url => (p.meta.clone(), p.meta_legacy),
+                _ => (None, false),
+            },
+        };
+        let (effective_token, effective_login) = modal.effective_auth_for_save(normalized_url);
+        let token_for_upsert = if modal.token_modified {
+            Some(effective_token.unwrap_or_default())
+        } else {
+            effective_token
+        };
+        let input = UpsertProfileInput {
+            id: modal.editing_profile().map(|p| p.id.clone()),
+            name: modal.name.trim().to_string(),
+            url: normalized_url.to_string(),
+            color: modal.color,
+            token: token_for_upsert,
+            login: effective_login,
+            meta,
+            meta_legacy: Some(meta_legacy),
+        };
+
+        match self.store.upsert(input) {
+            Ok(saved) => {
+                let _ = self.store.set_active(&saved.id);
+                self.active_profile_id = Some(saved.id.clone());
+                self.compat_modal_open = false;
+                self.refresh_cached_profile_inputs();
+                self.sync_hub_profiles();
+                self.switch_active_session_to(Some(&saved.id));
+            }
+            Err(err) => {
+                modal.saving = false;
+                modal.save_error = Some(err.to_string());
+                self.modal = Some(modal);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn delete_modal_profile(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.modal.as_mut() else {
+            return;
+        };
+        let Some(editing_id) = modal.editing_profile().map(|p| p.id.clone()) else {
+            return;
+        };
+        if !modal.confirm_delete {
+            modal.confirm_delete = true;
+            cx.notify();
+            return;
+        }
+        if let Some(mut taken) = self.modal.take() {
+            taken.abort_polling();
+        }
+        let prev_active = self.active_profile_id.clone();
+        let _ = self.store.delete(&editing_id);
+        let next_active = self.store.active_profile().map(|p| p.id);
+        self.active_profile_id = next_active.clone();
+        self.refresh_cached_profile_inputs();
+        self.sync_hub_profiles();
+        if prev_active != next_active {
+            self.compat_modal_open = false;
+            self.switch_active_session_to(next_active.as_deref());
+        }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------ Unified Inbox Actions
+
+    pub(crate) fn set_inbox_scope(&mut self, scope: InboxScope, cx: &mut Context<Self>) {
+        if self.inbox_state.scope == scope {
+            return;
+        }
+        self.inbox_state.scope = scope;
+        self.inbox_state.filter.priority = InboxPriorityFilter::All;
+        self.inbox_state.filter.kind = "all".to_string();
+        self.inbox_state.info_expanded = None;
+        self.inbox_state.confirm_read_all = false;
+        self.inbox_state.action_error = None;
+        if scope == InboxScope::All {
+            self.refresh_scoped_inbox(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_inbox_priority_filter(
+        &mut self,
+        priority: InboxPriorityFilter,
+        cx: &mut Context<Self>,
+    ) {
+        self.inbox_state.filter.priority = priority;
+        self.inbox_state.filter.kind = "all".to_string();
+        self.inbox_state.info_expanded = None;
+        cx.notify();
+    }
+
+    pub(crate) fn set_inbox_kind_filter(&mut self, kind: String, cx: &mut Context<Self>) {
+        self.inbox_state.filter.kind = kind;
+        self.inbox_state.info_expanded = None;
+        cx.notify();
+    }
+
+    pub(crate) fn reset_inbox_filters(&mut self, cx: &mut Context<Self>) {
+        self.inbox_state.filter.priority = InboxPriorityFilter::All;
+        self.inbox_state.filter.kind = "all".to_string();
+        self.inbox_state.info_expanded = None;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_inbox_info_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        self.inbox_state.info_expanded = Some(expanded);
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_scoped_inbox(&self, cx: &mut Context<Self>) {
+        let hub = self.inbox_hub.clone();
+        let scope = self.inbox_state.scope;
+        let active_id = self.active_profile_id.clone();
+        self.runtime.spawn(async move {
+            match scope {
+                InboxScope::All => hub.refresh_all().await,
+                InboxScope::Current => {
+                    if let Some(id) = active_id {
+                        hub.refresh_profile(&id).await;
+                    } else {
+                        hub.refresh_all().await;
+                    }
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_single_profile(&self, profile_id: &str, cx: &mut Context<Self>) {
+        let hub = self.inbox_hub.clone();
+        let id = profile_id.to_string();
+        self.runtime.spawn(async move {
+            hub.refresh_profile(&id).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn mark_inbox_info_read(&mut self, cx: &mut Context<Self>) {
+        let profiles = self.cached_profile_inputs.clone();
+        let merged = merge_scoped_inbox(
+            self.inbox_state.scope,
+            self.active_profile_id.as_deref(),
+            &profiles,
+            &self.inbox_snapshot.states,
+            &self.inbox_state.filter,
+        );
+        if merged.info_alerts_all.is_empty() {
+            return;
+        }
+        self.inbox_state.busy = true;
+        self.inbox_state.action_error = None;
+        let alerts = merged.info_alerts_all;
+        let http = self.http.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = mark_multi_profile_info_read(&http, &alerts, &profiles).await;
+            let error = if res.errors.is_empty() {
+                None
+            } else {
+                Some(
+                    res.errors
+                        .into_iter()
+                        .map(|e| format!("{}: {}", e.profile_name, e.message))
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                )
+            };
+            let _ = tx.send(ShellAsyncEvent::InboxBatchReadDone { error });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_inbox_read_all(&mut self, cx: &mut Context<Self>) {
+        let merged = merge_scoped_inbox(
+            self.inbox_state.scope,
+            self.active_profile_id.as_deref(),
+            self.profile_inputs(),
+            &self.inbox_snapshot.states,
+            &self.inbox_state.filter,
+        );
+        if merged.total_all == 0 {
+            return;
+        }
+        if !merged.urgent_alerts.is_empty() {
+            self.inbox_state.confirm_read_all = true;
+            cx.notify();
+            return;
+        }
+        self.confirm_inbox_read_all(false, cx);
+    }
+
+    pub(crate) fn cancel_inbox_read_all(&mut self, cx: &mut Context<Self>) {
+        self.inbox_state.confirm_read_all = false;
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_inbox_read_all(&mut self, include_urgent: bool, cx: &mut Context<Self>) {
+        let profiles = self.cached_profile_inputs.clone();
+        let merged = merge_scoped_inbox(
+            self.inbox_state.scope,
+            self.active_profile_id.as_deref(),
+            &profiles,
+            &self.inbox_snapshot.states,
+            &self.inbox_state.filter,
+        );
+        let mut target_alerts = merged.non_urgent_alerts;
+        if include_urgent {
+            target_alerts.extend(merged.urgent_alerts);
+        }
+        if merged.all_chat_items.is_empty() && target_alerts.is_empty() {
+            self.inbox_state.confirm_read_all = false;
+            cx.notify();
+            return;
+        }
+        self.inbox_state.busy = true;
+        self.inbox_state.action_error = None;
+        let chats = merged.all_chat_items;
+        let http = self.http.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = mark_multi_profile_all_read(
+                &http,
+                &chats,
+                &target_alerts,
+                include_urgent,
+                &profiles,
+            )
+            .await;
+            let error = if res.errors.is_empty() {
+                None
+            } else {
+                Some(
+                    res.errors
+                        .into_iter()
+                        .map(|e| format!("{}: {}", e.profile_name, e.message))
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                )
+            };
+            let _ = tx.send(ShellAsyncEvent::InboxBatchReadDone { error });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_inbox_item(&mut self, target: InboxTarget, cx: &mut Context<Self>) {
+        let profiles = self.store.profiles();
+        let plan = plan_open_inbox_item(&target, self.active_profile_id.as_deref(), &profiles);
+
+        if plan.switched_profile {
+            // Avoid triggering a stale intermediate chat load for the old route before setting the target route.
+            if !matches!(plan.destination, InboxDestination::Chat { .. }) {
+                self.route = NavRoute::Inbox;
+            }
+            self.select_profile(&plan.target_profile_id, cx);
+        }
+
+        match plan.destination {
+            InboxDestination::ExternalUrl(url) => {
+                cx.open_url(&url);
+            }
+            InboxDestination::BoardTicket {
+                ticket_key,
+                ticket_gid,
+                project_id,
+                ..
+            } => {
+                self.chat_state.abort_stream();
+                self.chat_state.live_turn = None;
+                self.board_state.project_filter = None;
+                self.route = NavRoute::Board {
+                    ticket_key,
+                    ticket_gid,
+                    project_id,
+                };
+            }
+            InboxDestination::Chat {
+                project_id,
+                conversation_id,
+                ..
+            } => {
+                self.route = NavRoute::Chat {
+                    project_id: Some(project_id.clone()),
+                    conversation_id: conversation_id.clone(),
+                };
+                self.ensure_chat_loaded(Some(project_id), conversation_id, cx);
+            }
+            InboxDestination::WebRoute { tab, hash, .. } => {
+                self.chat_state.abort_stream();
+                self.chat_state.live_turn = None;
+                self.route = NavRoute::WebRoute { label: tab, hash };
+            }
+        }
+
+        if let Ok(cfg) = self.store.client_config(target.profile_id()) {
+            let http = self.http.clone();
+            let tx = self.event_tx.clone();
+            let profile_id = target.profile_id().to_string();
+            self.runtime.spawn(async move {
+                let _ = mark_inbox_target_read(&http, &target, cfg).await;
+                let _ = tx.send(ShellAsyncEvent::TargetReadDone { profile_id });
+            });
+        }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------ Board Actions
+
+    pub(crate) fn set_board_project_filter(
+        &mut self,
+        project: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.board_state.project_filter = project;
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_board_state(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.board_state.refreshing = true;
+        self.board_state.action_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = client.refresh().await;
+            let res = client.fetch_state().await;
+            let ev = match res {
+                Ok(state) => ShellAsyncEvent::BoardActionDone {
+                    profile_id,
+                    ticket_gid: None,
+                    notice: None,
+                    error: None,
+                    state: Some(Box::new(state)),
+                },
+                Err(err) => ShellAsyncEvent::BoardActionDone {
+                    profile_id,
+                    ticket_gid: None,
+                    notice: None,
+                    error: Some(err.to_string()),
+                    state: None,
+                },
+            };
+            let _ = tx.send(ev);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_board_repo_picker(&mut self, ticket_gid: &str, cx: &mut Context<Self>) {
+        if self.board_state.repo_picker_ticket_gid.as_deref() == Some(ticket_gid) {
+            self.board_state.repo_picker_ticket_gid = None;
+        } else {
+            self.board_state.repo_picker_ticket_gid = Some(ticket_gid.to_string());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn assign_board_ticket_repo(
+        &mut self,
+        ticket_gid: &str,
+        repo: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.board_state.busy_ticket_gid.as_deref() == Some(ticket_gid) {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.board_state.busy_ticket_gid = Some(ticket_gid.to_string());
+        self.board_state.action_error = None;
+        let gid = ticket_gid.to_string();
+        let repo_owned = repo.to_string();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.assign_repo(&gid, Some(&repo_owned)).await;
+            let ev = match res {
+                Ok(_) => {
+                    let state = client.fetch_state().await.ok().map(Box::new);
+                    ShellAsyncEvent::BoardActionDone {
+                        profile_id,
+                        ticket_gid: Some(gid),
+                        notice: Some(format!("레포를 {repo_owned}로 지정했어요.")),
+                        error: None,
+                        state,
+                    }
+                }
+                Err(err) => ShellAsyncEvent::BoardActionDone {
+                    profile_id,
+                    ticket_gid: Some(gid),
+                    notice: None,
+                    error: Some(err.to_string()),
+                    state: None,
+                },
+            };
+            let _ = tx.send(ev);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn approve_board_ticket(
+        &mut self,
+        ticket_gid: &str,
+        cancel: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.board_state.busy_ticket_gid.as_deref() == Some(ticket_gid) {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.board_state.busy_ticket_gid = Some(ticket_gid.to_string());
+        self.board_state.action_error = None;
+        let gid = ticket_gid.to_string();
+        let req = ApproveRequest {
+            ticket: gid.clone(),
+            cancel,
+            override_checks: None,
+            override_review: None,
+        };
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.approve_ticket(&req).await;
+            let ev = match res {
+                Ok(_) => {
+                    let state = client.fetch_state().await.ok().map(Box::new);
+                    let notice = if cancel {
+                        "staging 머지 승인을 취소했어요."
+                    } else {
+                        "staging 머지 승인을 요청했어요."
+                    };
+                    ShellAsyncEvent::BoardActionDone {
+                        profile_id,
+                        ticket_gid: Some(gid),
+                        notice: Some(notice.to_string()),
+                        error: None,
+                        state,
+                    }
+                }
+                Err(err) => ShellAsyncEvent::BoardActionDone {
+                    profile_id,
+                    ticket_gid: Some(gid),
+                    notice: None,
+                    error: Some(err.to_string()),
+                    state: None,
+                },
+            };
+            let _ = tx.send(ev);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_board_reply(
+        &mut self,
+        ticket_gid: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.board_state.replying_ticket_gid = Some(ticket_gid.to_string());
+        self.board_state.action_error = None;
+        self.board_reply_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn submit_board_reply(
+        &mut self,
+        ticket_gid: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.board_state.busy_ticket_gid.as_deref() == Some(ticket_gid) {
+            return;
+        }
+        let text = self.board_reply_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            self.board_state.action_error = Some("답장 내용을 입력하세요.".to_string());
+            cx.notify();
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let gid = ticket_gid.to_string();
+        self.board_state.busy_ticket_gid = Some(gid.clone());
+        self.board_state.action_error = None;
+        let req = ReplyRequest {
+            ticket: gid.clone(),
+            text,
+            project: None,
+            record_id: None,
+        };
+        let (done_tx, done_rx) =
+            tokio::sync::oneshot::channel::<Result<Option<DashboardState>, String>>();
+        self.runtime.spawn(async move {
+            let res = match client.reply_ticket(&req).await {
+                Ok(_) => Ok(client.fetch_state().await.ok()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = done_tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = done_rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if shell.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                if shell.board_state.busy_ticket_gid.as_deref() == Some(gid.as_str()) {
+                    shell.board_state.busy_ticket_gid = None;
+                }
+                match res {
+                    Ok(next_state) => {
+                        shell.board_state.action_error = None;
+                        shell.board_state.action_notice =
+                            Some("막힘 답장을 보냈어요. 에이전트가 곧 재실행돼요.".to_string());
+                        if shell.board_state.replying_ticket_gid.as_deref() == Some(gid.as_str()) {
+                            shell.board_state.replying_ticket_gid = None;
+                            shell
+                                .board_reply_input
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                        }
+                        if let Some(st) = next_state {
+                            shell.dashboard_state = Some(st);
+                        }
+                    }
+                    Err(err) => {
+                        shell.board_state.action_error = Some(err);
+                        shell.board_state.action_notice = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_board_reply(&mut self, ticket_gid: &str, cx: &mut Context<Self>) {
+        if self.board_state.busy_ticket_gid.as_deref() == Some(ticket_gid) {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let gid = ticket_gid.to_string();
+        self.board_state.busy_ticket_gid = Some(gid.clone());
+        self.board_state.action_error = None;
+        let req = ReplyRequest {
+            ticket: gid.clone(),
+            text: String::new(),
+            project: None,
+            record_id: None,
+        };
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.reply_ticket(&req).await;
+            let ev = match res {
+                Ok(_) => {
+                    let state = client.fetch_state().await.ok().map(Box::new);
+                    ShellAsyncEvent::BoardActionDone {
+                        profile_id,
+                        ticket_gid: Some(gid),
+                        notice: Some("보낸 답장을 취소했어요.".to_string()),
+                        error: None,
+                        state,
+                    }
+                }
+                Err(err) => ShellAsyncEvent::BoardActionDone {
+                    profile_id,
+                    ticket_gid: Some(gid),
+                    notice: None,
+                    error: Some(err.to_string()),
+                    state: None,
+                },
+            };
+            let _ = tx.send(ev);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn skip_board_ticket(
+        &mut self,
+        ticket_gid: &str,
+        skip: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.board_state.busy_ticket_gid.as_deref() == Some(ticket_gid) {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.board_state.busy_ticket_gid = Some(ticket_gid.to_string());
+        self.board_state.action_error = None;
+        let gid = ticket_gid.to_string();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.skip_ticket(&gid, skip).await;
+            let ev = match res {
+                Ok(_) => {
+                    let state = client.fetch_state().await.ok().map(Box::new);
+                    let notice = if skip {
+                        "티켓을 건너뜀으로 옮겼어요."
+                    } else {
+                        "티켓을 다시 대기열로 옮겼어요."
+                    };
+                    ShellAsyncEvent::BoardActionDone {
+                        profile_id,
+                        ticket_gid: Some(gid),
+                        notice: Some(notice.to_string()),
+                        error: None,
+                        state,
+                    }
+                }
+                Err(err) => ShellAsyncEvent::BoardActionDone {
+                    profile_id,
+                    ticket_gid: Some(gid),
+                    notice: None,
+                    error: Some(err.to_string()),
+                    state: None,
+                },
+            };
+            let _ = tx.send(ev);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn drop_board_ticket(&mut self, ticket_gid: &str, cx: &mut Context<Self>) {
+        if self.board_state.busy_ticket_gid.as_deref() == Some(ticket_gid) {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.board_state.busy_ticket_gid = Some(ticket_gid.to_string());
+        self.board_state.action_error = None;
+        let gid = ticket_gid.to_string();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.drop_ticket(&gid).await;
+            let ev = match res {
+                Ok(_) => {
+                    let state = client.fetch_state().await.ok().map(Box::new);
+                    ShellAsyncEvent::BoardActionDone {
+                        profile_id,
+                        ticket_gid: Some(gid),
+                        notice: Some("작업을 그만두고 건너뜀으로 옮겼어요.".to_string()),
+                        error: None,
+                        state,
+                    }
+                }
+                Err(err) => ShellAsyncEvent::BoardActionDone {
+                    profile_id,
+                    ticket_gid: Some(gid),
+                    notice: None,
+                    error: Some(err.to_string()),
+                    state: None,
+                },
+            };
+            let _ = tx.send(ev);
+        });
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------ Project Chat Actions
+
+    pub(crate) fn ensure_chat_loaded(
+        &mut self,
+        target_project_id: Option<String>,
+        target_conversation_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active_id) = self.active_profile_id.clone() else {
+            return;
+        };
+        let same_profile = self.chat_state.loaded_profile_id.as_deref() == Some(active_id.as_str());
+        if same_profile && !self.chat_state.projects.is_empty() {
+            if let Some(pid) = target_project_id {
+                self.select_chat_project(pid, target_conversation_id, cx);
+            } else if let Some(cid) = target_conversation_id {
+                self.select_chat_conversation(cid, cx);
+            } else if let Some(cid) = self.chat_state.selected_conversation_id.clone() {
+                self.route = NavRoute::Chat {
+                    project_id: self.chat_state.selected_project_id.clone(),
+                    conversation_id: Some(cid.clone()),
+                };
+                self.load_chat_thread(cid, cx);
+            } else if let Some(pid) = self.chat_state.selected_project_id.clone() {
+                self.route = NavRoute::Chat {
+                    project_id: Some(pid.clone()),
+                    conversation_id: None,
+                };
+                self.load_chat_conversations(pid, None, cx);
+            } else if let Some(first_pid) = self.chat_state.projects.first().map(|p| p.id.clone()) {
+                self.select_chat_project(first_pid, None, cx);
+            }
+            return;
+        }
+        self.load_chat_projects(target_project_id, target_conversation_id, cx);
+    }
+
+    pub(crate) fn refresh_chat_view(&mut self, cx: &mut Context<Self>) {
+        let pid = self.chat_state.selected_project_id.clone();
+        let cid = self.chat_state.selected_conversation_id.clone();
+        self.load_chat_projects(pid, cid, cx);
+    }
+
+    fn refresh_chat_on_topic_update(&mut self, cx: &mut Context<Self>) {
+        if let Some(pid) = self.chat_state.selected_project_id.clone() {
+            let cid = self.chat_state.selected_conversation_id.clone();
+            self.load_chat_conversations(pid, cid.clone(), cx);
+            if let Some(cid) = cid
+                && self.chat_state.stream_abort.is_none()
+            {
+                self.load_chat_thread(cid, cx);
+            }
+        }
+    }
+
+    fn load_chat_projects(
+        &mut self,
+        target_project_id: Option<String>,
+        target_conversation_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.chat_state.projects_req_seq = self.chat_state.projects_req_seq.wrapping_add(1);
+        let req_seq = self.chat_state.projects_req_seq;
+        self.chat_state.projects_loading = true;
+        self.chat_state.projects_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_projects()
+                .await
+                .map(|r| r.projects)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ChatProjectsLoaded {
+                profile_id,
+                req_seq,
+                result,
+                target_project_id,
+                target_conversation_id,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn select_chat_project(
+        &mut self,
+        project_id: String,
+        target_conversation_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.chat_state.selected_project_id.as_deref() != Some(project_id.as_str());
+        if changed {
+            self.chat_state.abort_stream();
+            self.chat_state.selected_project_id = Some(project_id.clone());
+            self.chat_state.conversations.clear();
+            self.chat_state.selected_conversation_id = None;
+            self.chat_state.thread = None;
+            self.chat_state.live_turn = None;
+            self.chat_state.send_error = None;
+        }
+        self.route = NavRoute::Chat {
+            project_id: Some(project_id.clone()),
+            conversation_id: target_conversation_id
+                .clone()
+                .or_else(|| self.chat_state.selected_conversation_id.clone()),
+        };
+        self.load_chat_conversations(project_id, target_conversation_id, cx);
+    }
+
+    fn load_chat_conversations(
+        &mut self,
+        project_id: String,
+        target_conversation_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.chat_state.conversations_loading = true;
+        self.chat_state.conversations_error = None;
+        let tx = self.event_tx.clone();
+        let pid = project_id.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_conversations(&pid)
+                .await
+                .map(|r| r.conversations)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ChatConversationsLoaded {
+                profile_id,
+                project_id: pid,
+                result,
+                target_conversation_id,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn select_chat_conversation(
+        &mut self,
+        conversation_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let changed =
+            self.chat_state.selected_conversation_id.as_deref() != Some(conversation_id.as_str());
+        if changed {
+            self.chat_state.abort_stream();
+            self.chat_state.selected_conversation_id = Some(conversation_id.clone());
+            self.chat_state.thread = None;
+            self.chat_state.live_turn = None;
+            self.chat_state.send_error = None;
+        }
+        self.route = NavRoute::Chat {
+            project_id: self.chat_state.selected_project_id.clone(),
+            conversation_id: Some(conversation_id.clone()),
+        };
+        self.load_chat_thread(conversation_id, cx);
+    }
+
+    fn load_chat_thread(&mut self, conversation_id: String, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.chat_state.thread_loading = true;
+        self.chat_state.thread_error = None;
+        let tx = self.event_tx.clone();
+        let cid = conversation_id.clone();
+        self.runtime.spawn(async move {
+            let result = client.fetch_messages(&cid).await.map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ChatThreadLoaded {
+                profile_id,
+                conversation_id: cid,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    fn mark_active_chat_read(&self, conversation_id: &str, upto: i64) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let cid = conversation_id.to_string();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            if client.mark_chat_read(&cid, Some(upto)).await.is_ok() {
+                let _ = tx.send(ShellAsyncEvent::TargetReadDone { profile_id });
+            }
+        });
+    }
+
+    pub(crate) fn create_new_chat_conversation(&mut self, cx: &mut Context<Self>) {
+        if self.chat_state.creating_conversation {
+            return;
+        }
+        let Some(project_id) = self.chat_state.selected_project_id.clone() else {
+            return;
+        };
+        self.spawn_create_conversation(project_id, cx);
+    }
+
+    fn spawn_create_conversation(&mut self, project_id: String, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.chat_state.creating_conversation = true;
+        self.chat_state.send_error = None;
+        let tx = self.event_tx.clone();
+        let pid = project_id.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .create_conversation(&pid, None)
+                .await
+                .map(|r| r.id)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ChatConversationCreated {
+                profile_id,
+                project_id: pid,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn submit_chat_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_state.sending
+            || self.chat_state.creating_conversation
+            || self.chat_state.live_turn.is_some()
+        {
+            return;
+        }
+        let text = self.chat_composer_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let Some(project_id) = self.chat_state.selected_project_id.clone() else {
+            self.chat_state.send_error = Some("먼저 프로젝트를 선택하세요.".to_string());
+            cx.notify();
+            return;
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.chat_state.sending = true;
+        self.chat_state.send_error = None;
+
+        if let Some(cid) = self.chat_state.selected_conversation_id.clone() {
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<i64, String>>();
+            let cid_req = cid.clone();
+            self.runtime.spawn(async move {
+                let res = client
+                    .send_chat_message(&cid_req, &text, &[])
+                    .await
+                    .map(|r| r.turn)
+                    .map_err(|e| e.to_string());
+                let _ = done_tx.send(res);
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(res) = done_rx.await else {
+                    return;
+                };
+                let _ = this.update_in(cx, |shell, window, cx| {
+                    if res.is_ok()
+                        && shell.active_profile_id.as_deref() == Some(profile_id.as_str())
+                    {
+                        shell
+                            .chat_composer_input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                    }
+                    shell.handle_async_event(
+                        ShellAsyncEvent::ChatSendDone {
+                            profile_id,
+                            conversation_id: cid,
+                            result: res,
+                        },
+                        cx,
+                    );
+                });
+            })
+            .detach();
+            cx.notify();
+        } else {
+            self.chat_state.creating_conversation = true;
+            let (done_tx, done_rx) =
+                tokio::sync::oneshot::channel::<Result<(String, Result<i64, String>), String>>();
+            let pid_req = project_id.clone();
+            self.runtime.spawn(async move {
+                let outcome = match client.create_conversation(&pid_req, None).await {
+                    Ok(created) => {
+                        let send_res = client
+                            .send_chat_message(&created.id, &text, &[])
+                            .await
+                            .map(|r| r.turn)
+                            .map_err(|e| e.to_string());
+                        Ok((created.id, send_res))
+                    }
+                    Err(err) => Err(err.to_string()),
+                };
+                let _ = done_tx.send(outcome);
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(outcome) = done_rx.await else {
+                    return;
+                };
+                let _ = this.update_in(cx, |shell, window, cx| {
+                    if shell.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                        return;
+                    }
+                    shell.chat_state.creating_conversation = false;
+                    match outcome {
+                        Ok((new_id, send_res)) => {
+                            if send_res.is_ok() {
+                                shell
+                                    .chat_composer_input
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                            }
+                            if shell.chat_state.selected_project_id.as_deref()
+                                == Some(project_id.as_str())
+                            {
+                                shell.chat_state.selected_conversation_id = Some(new_id.clone());
+                                shell.route = NavRoute::Chat {
+                                    project_id: Some(project_id.clone()),
+                                    conversation_id: Some(new_id.clone()),
+                                };
+                                shell.load_chat_conversations(project_id, Some(new_id.clone()), cx);
+                            }
+                            shell.handle_async_event(
+                                ShellAsyncEvent::ChatSendDone {
+                                    profile_id,
+                                    conversation_id: new_id,
+                                    result: send_res,
+                                },
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            shell.chat_state.sending = false;
+                            shell.chat_state.send_error = Some(err);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+            cx.notify();
+        }
+    }
+
+    fn active_profile_supports_fetch_sse(&self) -> bool {
+        let Some(profile) = self.active_profile() else {
+            return true;
+        };
+        evaluate_server_capabilities(
+            profile.meta.as_ref(),
+            &EvaluateCapabilitiesOptions {
+                is_remote: !profile.is_loopback(),
+                meta_legacy: profile.meta_legacy,
+                app_version: TP_APP_VERSION.to_string(),
+                ..EvaluateCapabilitiesOptions::default()
+            },
+        )
+        .supports_fetch_sse
+    }
+
+    fn schedule_chat_fallback_poll(&mut self, conversation_id: String, delay_ms: u64) {
+        self.chat_state.abort_fallback_poll();
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let handle = self.runtime.spawn(async move {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            let result = client
+                .fetch_messages(&conversation_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ChatThreadLoaded {
+                profile_id,
+                conversation_id,
+                result,
+            });
+        });
+        self.chat_state.fallback_poll_abort = Some(handle.abort_handle());
+    }
+
+    fn start_chat_stream(
+        &mut self,
+        conversation_id: String,
+        turn: Option<i64>,
+        initial: ChatLiveTurn,
+        delay_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((_, client)) = self.active_client() else {
+            return;
+        };
+        self.chat_state.abort_stream();
+        let seq = self.chat_state.stream_seq;
+        self.chat_state.live_turn = Some(initial);
+        let tx = self.event_tx.clone();
+        let cid = conversation_id.clone();
+        let handle = self.runtime.spawn(async move {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            match client.connect_chat_stream(&cid, turn).await {
+                Ok(mut stream) => {
+                    while let Some(item) = stream.next_event().await {
+                        match item {
+                            Ok(event) => {
+                                let is_done = matches!(event, ChatStreamEvent::Done(_));
+                                if tx
+                                    .send(ShellAsyncEvent::ChatStreamEventReceived {
+                                        seq,
+                                        conversation_id: cid.clone(),
+                                        event,
+                                    })
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                if is_done {
+                                    return;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = tx.send(ShellAsyncEvent::ChatStreamDisconnected {
+                        seq,
+                        conversation_id: cid,
+                    });
+                }
+                Err(_) => {
+                    let _ = tx.send(ShellAsyncEvent::ChatStreamDisconnected {
+                        seq,
+                        conversation_id: cid,
+                    });
+                }
+            }
+        });
+        self.chat_state.stream_abort = Some(handle.abort_handle());
+        cx.notify();
+    }
+
+    pub(crate) fn stop_active_chat_turn(&mut self, cx: &mut Context<Self>) {
+        if self.chat_state.stopping {
+            return;
+        }
+        let Some(cid) = self.chat_state.selected_conversation_id.clone() else {
+            return;
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.chat_state.stopping = true;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let error = client.stop_chat(&cid).await.err().map(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ChatStopDone {
+                profile_id,
+                conversation_id: cid,
+                error,
+            });
+        });
+        cx.notify();
+    }
+}
+
+impl Render for DesktopShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = TpTheme::global(cx).clone();
+        let palette = theme.palette;
+
+        let inputs = self.profile_inputs();
+        let switcher_summary = summarize_profile_switcher(
+            inputs,
+            self.active_profile_id.as_deref(),
+            &self.inbox_snapshot.states,
+            TP_APP_VERSION,
+        );
+        let active_profile = self.active_profile();
+        let active_report = switcher_summary.active_report.clone();
+        let route_hash = self.route.hash();
+
+        let total_inbox_badge: i64 = self
+            .inbox_snapshot
+            .states
+            .values()
+            .filter(|s| s.status == ProfileConnectionStatus::Online)
+            .map(|s| s.badge.total_badge_count)
+            .sum();
+
+        let show_compat_banner = match (&active_profile, &active_report) {
+            (Some(p), Some(r)) if r.has_warning => {
+                let key = build_compatibility_dismiss_key(&p.id, r);
+                key.is_none_or(|k| !self.dismissed_compat_keys.contains(&k))
+            }
+            _ => false,
+        };
+
+        let sidebar = self.render_sidebar(
+            &switcher_summary,
+            active_profile.as_ref(),
+            total_inbox_badge,
+            switcher_summary.any_urgent,
+            &theme,
+            cx,
+        );
+
+        let main_body: AnyElement = if active_profile.is_none() {
+            self.render_onboarding(&theme, cx)
+        } else {
+            match &self.route {
+                NavRoute::Inbox => render_inbox_view(self, cx),
+                NavRoute::Board {
+                    ticket_key,
+                    ticket_gid,
+                    ..
+                } => render_board_view(
+                    self,
+                    active_profile.as_ref(),
+                    ticket_key.as_deref(),
+                    ticket_gid.as_deref(),
+                    &self.board_reply_input,
+                    cx,
+                ),
+                NavRoute::Chat { .. } => {
+                    render_chat_view(self, active_profile.as_ref(), &self.chat_composer_input, cx)
+                }
+                NavRoute::WebRoute { label, hash } => {
+                    self.render_web_route_view(active_profile.as_ref(), label, hash, &theme)
+                }
+            }
+        };
+
+        let main_area = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(palette.background)
+            .when(show_compat_banner, |col| {
+                if let (Some(profile), Some(report)) = (&active_profile, &active_report) {
+                    col.child(div().px_5().pt_3().child(render_compatibility_banner(
+                        profile,
+                        report,
+                        Some(&route_hash),
+                        cx,
+                    )))
+                } else {
+                    col
+                }
+            })
+            .child(main_body);
+
+        let modal_overlay = self.modal.as_ref().map(|modal| {
+            render_profile_modal(
+                modal,
+                &self.url_input,
+                &self.name_input,
+                TP_APP_VERSION,
+                window,
+                cx,
+            )
+        });
+
+        let compat_modal_overlay = if self.compat_modal_open {
+            match (&active_profile, &active_report) {
+                (Some(profile), Some(report)) => Some(render_compatibility_modal(
+                    profile,
+                    report,
+                    Some(&route_hash),
+                    cx,
+                )),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        div()
+            .relative()
+            .size_full()
+            .bg(palette.background)
+            .text_color(palette.text_main)
+            .font_family(theme.typography.sans_family.clone())
+            .child(h_flex().size_full().child(sidebar).child(main_area))
+            .when(self.switcher_open, |root| {
+                root.child(render_switcher_dropdown(&switcher_summary, cx))
+            })
+            .when_some(compat_modal_overlay, |root, ov| root.child(ov))
+            .when_some(modal_overlay, |root, ov| root.child(ov))
+    }
+}
+
+impl DesktopShell {
+    fn render_sidebar(
+        &self,
+        switcher_summary: &tp_core::ProfileSwitcherSummary,
+        active_profile: Option<&ServerProfile>,
+        total_inbox_badge: i64,
+        any_urgent: bool,
+        theme: &TpTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = theme.palette;
+        let current_hash = self.route.hash();
+
+        let status_label = match &self.active_status_error {
+            Some((ProfileConnectionStatus::Unauthorized, msg)) => {
+                (msg.clone(), palette.warning.s500)
+            }
+            Some((ProfileConnectionStatus::Offline, _)) => {
+                ("오프라인".to_string(), palette.danger.s500)
+            }
+            _ if active_profile.is_none() => ("미연결".to_string(), palette.grey.s400),
+            _ if self.active_stream_connected => {
+                ("실시간 SSE 연결됨".to_string(), palette.success.s500)
+            }
+            _ if self.dashboard_state.is_none() => ("연결 중…".to_string(), palette.info.s500),
+            _ => ("폴링 연결됨".to_string(), palette.info.s500),
+        };
+
+        let theme_icon = if palette.is_dark {
+            IconName::Moon
+        } else {
+            IconName::Sun
+        };
+
+        v_flex()
+            .w(px(256.))
+            .flex_shrink_0()
+            .h_full()
+            .bg(palette.surface)
+            .border_r_1()
+            .border_color(palette.border)
+            .child(render_switcher_trigger(
+                switcher_summary,
+                self.switcher_open,
+                cx,
+            ))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .p_2()
+                    .gap_1()
+                    .child(sidebar_nav_item(
+                        "nav-inbox",
+                        IconName::Inbox,
+                        "수신함",
+                        matches!(self.route, NavRoute::Inbox),
+                        (total_inbox_badge > 0).then(|| {
+                            pill_badge(
+                                total_inbox_badge.to_string(),
+                                if any_urgent {
+                                    PillTone::Danger
+                                } else {
+                                    PillTone::Primary
+                                },
+                                &palette,
+                                None,
+                            )
+                        }),
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_route(NavRoute::Inbox, cx);
+                        }),
+                    ))
+                    .child(sidebar_nav_item(
+                        "nav-board",
+                        IconName::LayoutDashboard,
+                        "보드",
+                        matches!(self.route, NavRoute::Board { .. }),
+                        None,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_route(
+                                NavRoute::Board {
+                                    ticket_key: None,
+                                    ticket_gid: None,
+                                    project_id: None,
+                                },
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(sidebar_nav_item(
+                        "nav-chat",
+                        IconName::Bot,
+                        "프로젝트 채팅",
+                        matches!(self.route, NavRoute::Chat { .. }),
+                        None,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_route(
+                                NavRoute::Chat {
+                                    project_id: None,
+                                    conversation_id: None,
+                                },
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .pt_3()
+                            .pb_1()
+                            .px_2p5()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(palette.text_muted)
+                            .child("바로가기"),
+                    )
+                    .child(sidebar_nav_item(
+                        "nav-milestones",
+                        IconName::Network,
+                        "마일스톤",
+                        matches!(&self.route, NavRoute::WebRoute { hash, .. } if hash == "#milestones"),
+                        None,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_route(
+                                NavRoute::WebRoute {
+                                    label: "마일스톤".to_string(),
+                                    hash: "#milestones".to_string(),
+                                },
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(sidebar_nav_item(
+                        "nav-settings",
+                        IconName::Settings,
+                        "설정",
+                        matches!(&self.route, NavRoute::WebRoute { hash, .. } if hash == "#settings"),
+                        None,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_route(
+                                NavRoute::WebRoute {
+                                    label: "설정".to_string(),
+                                    hash: "#settings".to_string(),
+                                },
+                                cx,
+                            );
+                        }),
+                    )),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .p_3()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().size(px(8.)).rounded_full().bg(status_label.1))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .truncate()
+                                    .child(status_label.0),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                Button::new("sidebar-theme-toggle")
+                                    .secondary()
+                                    .xsmall()
+                                    .icon(theme_icon)
+                                    .label(self.theme_preference.label())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cycle_theme(window, cx);
+                                    })),
+                            )
+                            .when_some(active_profile, |row, profile| {
+                                let url = profile_web_url(profile, Some(&current_hash));
+                                row.child(
+                                    Button::new("sidebar-open-web")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::ExternalLink)
+                                        .label("웹")
+                                        .on_click(move |_, _, cx| {
+                                            cx.open_url(&url);
+                                        }),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_onboarding(&self, theme: &TpTheme, cx: &mut Context<Self>) -> AnyElement {
+        let palette = theme.palette;
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                v_flex()
+                    .w(px(460.))
+                    .max_w_full()
+                    .gap_3()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .p_6()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_bold()
+                            .text_color(palette.text_main)
+                            .child("toothpaste 데스크톱 시작하기"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.text_muted)
+                            .child("연결할 ticket-pilot 서버 프로필을 추가하면 여러 서버의 알림·채팅을 통합 수신함에서 한눈에 볼 수 있어요."),
+                    )
+                    .child(
+                        h_flex()
+                            .pt_1()
+                            .child(
+                                Button::new("onboarding-add-profile")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label("서버 프로필 추가")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_add_profile_modal(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_web_route_view(
+        &self,
+        profile: Option<&ServerProfile>,
+        label: &str,
+        hash: &str,
+        theme: &TpTheme,
+    ) -> AnyElement {
+        let palette = theme.palette;
+        let web_url = profile.map(|p| profile_web_url(p, Some(hash)));
+
+        v_flex()
+            .flex_1()
+            .p_5()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(680.))
+                    .mx_auto()
+                    .gap_3()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .p_5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_bold()
+                                    .text_color(palette.text_main)
+                                    .child(label.to_string()),
+                            )
+                            .when_some(profile, |row, p| {
+                                row.child(server_color_badge(p.display_name(), p.color, &palette))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme.typography.mono_family.clone())
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child(hash.to_string()),
+                    )
+                    .when_some(web_url, |col, url| {
+                        col.child(
+                            h_flex().pt_1().child(
+                                Button::new("web-route-open")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .label("웹에서 열기")
+                                    .on_click(move |_, _, cx| {
+                                        cx.open_url(&url);
+                                    }),
+                            ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
+fn sidebar_nav_item(
+    id: impl Into<gpui_kit::ElementId>,
+    icon: IconName,
+    label: &str,
+    active: bool,
+    trailing: Option<AnyElement>,
+    theme: &TpTheme,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> AnyElement {
+    let palette = theme.palette;
+    h_flex()
+        .id(id.into())
+        .cursor_pointer()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .rounded_lg()
+        .px_2p5()
+        .py_2()
+        .bg(if active {
+            palette.primary_scale.s50
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .text_color(if active {
+            palette.primary
+        } else {
+            palette.text_main
+        })
+        .hover(|s| if active { s } else { s.bg(palette.grey.s50) })
+        .on_click(on_click)
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(icon)
+                .child(div().text_sm().font_medium().child(label.to_string())),
+        )
+        .when_some(trailing, |row, el| row.child(el))
+        .into_any_element()
+}
+
+fn build_profile_inputs(store: &ProfileStore) -> Vec<MultiInboxProfileInput> {
+    store
+        .profiles()
+        .into_iter()
+        .map(|profile| {
+            let token = store.token(&profile.id).ok().flatten();
+            MultiInboxProfileInput::new(profile, token)
+        })
+        .collect()
+}
+
+async fn probe_server_async(
+    http: reqwest::Client,
+    normalized_url: String,
+    existing_token: Option<String>,
+) -> Result<ProbeOutcome, String> {
+    let probe_client = TpClient::with_http_client(
+        ApiClientConfig::new(normalized_url.clone(), existing_token.clone()),
+        http,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let meta_probe = probe_client.fetch_meta().await.map_err(|e| e.to_string())?;
+
+    let mut local_no_auth = false;
+    let mut probed_login = None;
+    let mut token_cleared = false;
+    if let Ok(outcome) = probe_client.lan_me().await {
+        match outcome {
+            LanMeOutcome::Authenticated(me) => {
+                local_no_auth = me.local;
+                probed_login = me.login;
+            }
+            LanMeOutcome::Unauthenticated => {
+                if existing_token.is_some() {
+                    token_cleared = true;
+                }
+            }
+        }
+    }
+
+    match meta_probe {
+        ServerMetaProbe::Ok(meta) => Ok(ProbeOutcome {
+            url: normalized_url,
+            meta: Some(meta),
+            meta_legacy: false,
+            local_no_auth,
+            probed_login,
+            token_cleared,
+        }),
+        ServerMetaProbe::Legacy => Ok(ProbeOutcome {
+            url: normalized_url,
+            meta: None,
+            meta_legacy: true,
+            local_no_auth,
+            probed_login,
+            token_cleared,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nav_route_hash_matches_web_routes() {
+        assert_eq!(NavRoute::Inbox.hash(), "#inbox");
+        assert_eq!(
+            NavRoute::Board {
+                ticket_key: None,
+                ticket_gid: None,
+                project_id: None
+            }
+            .hash(),
+            "#board"
+        );
+        assert_eq!(
+            NavRoute::Board {
+                ticket_key: Some("TOOTHPASTE-375".to_string()),
+                ticket_gid: Some("375".to_string()),
+                project_id: None
+            }
+            .hash(),
+            "#board/TOOTHPASTE-375"
+        );
+        assert_eq!(
+            NavRoute::Chat {
+                project_id: Some("p1".to_string()),
+                conversation_id: Some("c9".to_string())
+            }
+            .hash(),
+            "#projects/p1/chat/c9"
+        );
+        assert_eq!(
+            NavRoute::Chat {
+                project_id: None,
+                conversation_id: None
+            }
+            .hash(),
+            "#projects"
+        );
+        assert_eq!(
+            NavRoute::WebRoute {
+                label: "마일스톤".to_string(),
+                hash: "#milestones".to_string()
+            }
+            .hash(),
+            "#milestones"
+        );
+    }
+}

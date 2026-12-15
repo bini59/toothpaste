@@ -707,3 +707,36 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
 - **프롬프트 회귀 Eval (`scripts/run_prompt_evals.py`)**:
   - `evals/prompt_eval_cases.json`에 `prompts/automation_review.md`, `prompts/automation_gardener.md`, `prompts/work_brief.md`의 과거 diff·실패 회귀 사례를 담아 가드레일 유지 여부와 출력 루브릭(정답 통과·오답 실패 탐지)을 검증해요.
   - 실행: `python3 scripts/run_prompt_evals.py --smoke [--json]` (실제 에이전트 CLI 평가 시 `--mode live --agent-cmd "<명령>"`).
+
+## desktop · 데스크톱 앱 (macOS · Windows)
+Rust + GPUI 네이티브 macOS·Windows 앱(`desktop/`)의 설치, 로컬 빌드, 웹 대시보드 대비 지원·제한 기능 안내.
+
+- **설치 (macOS Apple Silicon `arm64`)**:
+  1. GitHub Releases(`https://github.com/bini59/toothpaste/releases`)에서 `toothpaste-<버전>-macos-arm64.dmg`를 내려받아요.
+  2. `.dmg`를 열고 `toothpaste.app`을 `Applications` 폴더로 드래그해 설치해요.
+  3. 릴리즈 `.dmg`는 ad-hoc 서명만 되어 있고 Apple 공증(notarization)은 아직 적용되지 않았어요. 처음 실행할 때 Gatekeeper 경고가 뜨면 앱을 우클릭 → **열기**하거나 **시스템 설정 → 개인정보 보호 및 보안 → 확인 없이 열기**를 누르세요(터미널에서는 `xattr -dr com.apple.quarantine /Applications/toothpaste.app`).
+  4. 앱을 실행한 뒤 왼쪽 상단 **서버 프로필 추가**에서 로컬 서버(`http://127.0.0.1:43032`)나 원격 HTTPS 서버를 연결해요.
+- **설치 (Windows `x64`)**:
+  1. GitHub Releases(`https://github.com/bini59/toothpaste/releases`)에서 설치 파일 `toothpaste-<버전>-windows-x64.msi` 또는 포터블 압축 파일 `toothpaste-<버전>-windows-x64.zip`을 내려받아요.
+  2. `.msi`는 관리자 권한 없이 현재 사용자(`%LOCALAPPDATA%\Programs\toothpaste`)에 설치되며 시작 메뉴 바로가기를 함께 만들어요. 포터블 `.zip`은 원하는 폴더에 압축을 푼 뒤 `toothpaste\tp-desktop.exe`를 바로 실행하면 됩니다.
+  3. 릴리즈 바이너리·인스톨러는 Authenticode 코드 서명이 아직 적용되지 않았어요. 처음 실행할 때 Windows Defender SmartScreen("Windows의 PC 보호") 경고가 뜨면 **추가 정보(More info)** → **실행(Run anyway)**을 눌러 실행하세요.
+  4. 설정 파일은 `%APPDATA%\toothpaste\profiles.json`에 저장되고, 원격 서버 Bearer 토큰은 Windows 자격 증명 관리자(Windows Credential Manager)에 안전하게 저장됩니다.
+- **로컬 빌드 및 패키징**:
+  - 개발 실행(공통): `cd desktop && cargo run -p tp-desktop`
+  - **macOS (`.app` / `.dmg`)**: Rust stable(`rustup`), macOS Xcode Command Line Tools, `librsvg`(`brew install librsvg`, `web/public/icon.svg` 기반 `.icns` 생성용) 필요.
+    - 패키징: `desktop/macos/package-macos.sh` (기본 출력: `desktop/dist/toothpaste.app`, `desktop/dist/toothpaste-<버전>-macos-arm64.dmg`; `--version vX.Y.Z`, `--profile dev|release`, `--skip-dmg` 옵션 지원).
+    - 번들 구조 검증: `desktop/macos/verify-bundle.sh desktop/dist/toothpaste.app desktop/dist/toothpaste-<버전>-macos-arm64.dmg --expected-arch arm64`
+  - **Windows (`.msi` / `.zip`)**: Rust stable(`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, WiX Toolset v3(`.msi` 생성 시; 포터블 `.zip`만 만들 때는 `-SkipMsi` 사용) 필요. `.ico` 아이콘과 실행 파일 버전 정보는 `build.rs`가 `web/public/icon.svg`에서 자동 생성·임베드합니다.
+    - 패키징: `pwsh -File desktop/windows/package-windows.ps1` (기본 출력: `desktop/dist/toothpaste-<버전>-windows-x64.msi`, `desktop/dist/toothpaste-<버전>-windows-x64.zip`; `-Version vX.Y.Z`, `-Profile dev|release`, `-SkipMsi`, `-SkipZip` 옵션 지원).
+    - 패키지 검증: `pwsh -File desktop/windows/verify-package.ps1 -ZipPath desktop/dist/toothpaste-<버전>-windows-x64.zip -MsiPath desktop/dist/toothpaste-<버전>-windows-x64.msi -ExpectedSubsystem gui`
+- **웹 대시보드 대비 지원 기능 (1차 MVP)**:
+  - **멀티 서버 프로필 및 인증**: 로컬·원격 HTTPS 서버 추가/편집/삭제/전환, `/api/meta` 버전·기능 호환성 배너, 원격 GitHub Device Flow 로그인(Bearer 토큰은 OS 키체인 `toothpaste.desktop.profile-token` — macOS Keychain / Windows Credential Manager에 저장).
+  - **통합 수신함**: 현재 서버 / 전체 서버 전환, 중요도 필터(`긴급` / `조치 필요` / `참고`), 개별·참고·모두 읽음 처리, 백그라운드 SSE·폴링 구독 및 오프라인/401 서버 격리 표시.
+  - **보드**: 단계별 열, 티켓 상세, 레포 선택, staging 머지 승인, 막힘 답장, 마일스톤 요약 카드.
+  - **프로젝트 채팅**: 프로젝트·대화 선택, 새 대화 시작, 실시간 SSE 응답 스트리밍(연결 끊김 시 폴링 자동 폴백), 진행 중인 턴 중지, 읽음 커서 동기화, 단축키 전송(macOS `Cmd+Enter` / Windows `Ctrl+Enter`, `Shift+Enter` 줄바꿈).
+  - **테마**: 시스템 / 라이트 / 다크 테마 전환.
+- **웹 대시보드 대비 제한 사항 (웹에서 열기)**:
+  - **보조 화면**: 마일스톤 상세, 작업실, 배포, 자동화(루틴), 정원사, 모니터링/지표, 설정, 도움말은 데스크톱 네이티브 화면 대신 **웹에서 열기** 버튼으로 기본 브라우저에서 열려요.
+  - **채팅 리치 첨부**: 이미지 주석 편집기(펜·화살표·텍스트)와 인라인 HTML/SVG 아티팩트 미리보기는 웹 대시보드 전용이며, 데스크톱에서는 **웹에서 열기**로 연결돼요.
+  - **백그라운드 푸시**: 앱이 닫혀 있을 때 받는 Web Push 알림은 웹/PWA 전용이에요(데스크톱은 앱이 켜져 있는 동안 SSE·폴링으로 알림을 갱신해요).
+  - **지원 플랫폼**: 공식 릴리즈 패키지는 macOS Apple Silicon(`arm64`, `.dmg`)과 Windows 64비트(`x64`, `.msi`/`.zip`)를 제공해요.

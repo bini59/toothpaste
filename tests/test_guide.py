@@ -18,7 +18,7 @@ from ticket_pilot import server as S
 ROOT = Path(__file__).resolve().parent.parent
 TP = str(ROOT / "bin" / "tp")
 LINE = f"`{TP} guide`로 주제를 보고 `{TP} guide <주제>`로 읽으세요."
-TOPICS = ["start", "metrics", "ticket", "milestone", "review", "blocked", "deploy", "automations", "gardener", "agent", "update", "lan", "theme", "doctor"]
+TOPICS = ["start", "metrics", "ticket", "milestone", "review", "blocked", "deploy", "automations", "gardener", "agent", "update", "lan", "theme", "doctor", "desktop"]
 
 
 def tp(*args):
@@ -54,6 +54,22 @@ class GuideCliTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(p.stdout.startswith("## doctor · 런타임 점검·관측성·카나리\n"))
         for needle in ("tp doctor", "tick_id", "tp config canary", "run_prompt_evals.py"):
+            self.assertIn(needle, p.stdout)
+        self.assertNotIn("## ", p.stdout[3:])
+
+    def test_desktop_topic(self):
+        p = tp("desktop")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(p.stdout.startswith("## desktop · 데스크톱 앱 (macOS · Windows)\n"))
+        for needle in (
+            "toothpaste.app",
+            "package-macos.sh",
+            "verify-bundle.sh",
+            "package-windows.ps1",
+            "verify-package.ps1",
+            "SmartScreen",
+            "웹에서 열기",
+        ):
             self.assertIn(needle, p.stdout)
         self.assertNotIn("## ", p.stdout[3:])
 

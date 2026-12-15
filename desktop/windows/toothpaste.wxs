@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+      Id="*"
+      Name="toothpaste"
+      Language="1033"
+      Version="$(var.ProductVersion)"
+      Manufacturer="toothpaste"
+      UpgradeCode="8E4F3D2A-7B1C-4E9A-9D6B-2F5A1C8E3B4D">
+
+    <Package
+        InstallerVersion="500"
+        Compressed="yes"
+        InstallScope="perUser"
+        Description="toothpaste Desktop Installer" />
+
+    <MajorUpgrade
+        DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/bini59/toothpaste" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsFolder" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="toothpaste" />
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="toothpaste" />
+      </Directory>
+    </Directory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="3A9C6E1F-4D2B-4A8C-B7E1-9F3D5C2A8E61">
+        <RegistryValue
+            Root="HKCU"
+            Key="Software\toothpaste\Desktop"
+            Name="installed"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+        <File Id="TpDesktopExe" Source="$(var.BinaryPath)" Name="tp-desktop.exe" />
+        <File Id="LicenseFile" Source="$(var.LicensePath)" Name="LICENSE" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <DirectoryRef Id="ApplicationProgramsFolder">
+      <Component Id="ApplicationShortcut" Guid="6F2B8D4E-1C9A-4F7B-8E3D-5A1C7B9E2F43">
+        <Shortcut
+            Id="StartMenuShortcut"
+            Name="toothpaste"
+            Description="toothpaste Desktop"
+            Target="[INSTALLFOLDER]tp-desktop.exe"
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="AppIcon.ico" />
+        <RemoveFolder Id="RemoveApplicationProgramsFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue
+            Root="HKCU"
+            Key="Software\toothpaste\Desktop"
+            Name="start_menu_shortcut"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="ProductFeature" Title="toothpaste" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentRef Id="ApplicationShortcut" />
+    </Feature>
+  </Product>
+</Wix>
