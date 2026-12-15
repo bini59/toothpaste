@@ -20,7 +20,7 @@ use crate::compat_banner::{
     render_app_update_banner, render_compatibility_banner, render_compatibility_modal,
 };
 use crate::gardener_view::{
-    GardenerTab, GardenerViewState, RepoErrorState, create_gardener_dismiss_input,
+    FindingFilter, GardenerTab, GardenerViewState, RepoErrorState, create_gardener_dismiss_input,
     render_gardener_view,
 };
 use crate::inbox_view::{InboxViewState, render_inbox_view};
@@ -60,12 +60,14 @@ use tp_core::{
     DeviceLoginPollResult, DownloadProgress, DownloadedUpdate, DraftAttachment,
     EvaluateCapabilitiesOptions, GardenMode, GardenerFindingsResponse, GardenerOverviewResponse,
     GardenerProposalApproveResponse, GardenerProposalDismissResponse, GardenerProseAuditResponse,
-    GardenerRunLogResponse, GardenerRunTriggerResponse, GardenerRunsResponse,
+    GardenerRun, GardenerRunLogResponse, GardenerRunStatus, GardenerRunTriggerResponse,
+    GardenerRunsResponse,
     HTML_ARTIFACT_MAX_BYTES, HtmlArtifactKind, InboxDestination, InboxPriorityFilter, InboxScope,
     InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, MultiInboxHub,
     MultiInboxProfileInput, MultiInboxSnapshot, PaletteTarget, ProfileConnectionStatus,
     ProfileStore, Project, ReplyRequest, Review, ReviewFindingStatus, Routine,
-    RoutineBuilderApplyResponse, RoutineBuilderCreateResponse, RoutineBuilderMessagesResponse,
+    RoutineBuilderApplyResponse, RoutineBuilderCreateResponse, RoutineBuilderMessage,
+    RoutineBuilderMessagesResponse,
     RoutineCreatePayload, RoutineDetailResponse, RoutineDraft, RoutineRunDetailResponse,
     RoutineRunNowResponse, RoutineRunStopResponse, RoutineRunsResponse, RoutineUpdatePayload,
     RoutinesResponse, ServerMeta, ServerMetaProbe, ServerProfile, TicketHistoryDetail, TpClient,
@@ -485,6 +487,8 @@ enum ShellAsyncEvent {
     },
     GardenerRunsLoaded {
         profile_id: String,
+        repo: String,
+        status: Option<GardenerRunStatus>,
         result: Result<GardenerRunsResponse, String>,
     },
     GardenerRunLogLoaded {
@@ -494,6 +498,9 @@ enum ShellAsyncEvent {
     },
     GardenerFindingsLoaded {
         profile_id: String,
+        repo: String,
+        status: FindingFilter,
+        category: String,
         result: Result<GardenerFindingsResponse, String>,
     },
     GardenerGlobalToggleDone {
@@ -2238,8 +2245,9 @@ impl DesktopShell {
                         self.automations_state.builder_chat = Some(resp.chat);
                         self.automations_state.builder_error = None;
                         if let Some(draft) = resp.draft {
-                            self.automations_state.last_applied_draft = Some(draft.clone());
-                            self.automations_state.pending_hydrate_draft = Some(draft);
+                            // Record the server's initial snapshot as the baseline without clobbering
+                            // unsaved form edits; only apply drafts produced by an assistant reply.
+                            self.automations_state.last_applied_draft = Some(draft);
                         }
                         if let Some(text) = pending_text {
                             self.dispatch_routine_builder_send(cid, text, cx);
@@ -2280,13 +2288,17 @@ impl DesktopShell {
                         if !still_busy {
                             self.automations_state.builder_sending = false;
                         }
-                        if let Some(draft) = resp.draft {
-                            if self.automations_state.last_applied_draft.as_ref() != Some(&draft) {
-                                self.automations_state.last_applied_draft = Some(draft.clone());
-                                self.automations_state.pending_hydrate_draft = Some(draft);
-                                self.automations_state.builder_notice =
-                                    Some("AI가 제안한 설정 초안을 폼에 반영했어요.".to_string());
-                            }
+                        if let Some(draft) = resp.draft
+                            && should_hydrate_builder_draft(
+                                &self.automations_state.builder_messages,
+                                self.automations_state.last_applied_draft.as_ref(),
+                                &draft,
+                            )
+                        {
+                            self.automations_state.last_applied_draft = Some(draft.clone());
+                            self.automations_state.pending_hydrate_draft = Some(draft);
+                            self.automations_state.builder_notice =
+                                Some("AI가 제안한 설정 초안을 폼에 반영했어요.".to_string());
                         }
                         if still_busy {
                             self.schedule_routine_builder_poll(chat_id, cx);
@@ -2383,8 +2395,16 @@ impl DesktopShell {
                 }
                 cx.notify();
             }
-            ShellAsyncEvent::GardenerRunsLoaded { profile_id, result } => {
-                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+            ShellAsyncEvent::GardenerRunsLoaded {
+                profile_id,
+                repo,
+                status,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.gardener_state.selected_repo != repo
+                    || self.gardener_state.runs_status_filter != status
+                {
                     return;
                 }
                 self.gardener_state.runs_loading = false;
@@ -2422,8 +2442,18 @@ impl DesktopShell {
                 }
                 cx.notify();
             }
-            ShellAsyncEvent::GardenerFindingsLoaded { profile_id, result } => {
-                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+            ShellAsyncEvent::GardenerFindingsLoaded {
+                profile_id,
+                repo,
+                status,
+                category,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.gardener_state.selected_repo != repo
+                    || self.gardener_state.finding_status_filter != status
+                    || self.gardener_state.finding_category_filter != category
+                {
                     return;
                 }
                 self.gardener_state.findings_loading = false;
@@ -3709,6 +3739,9 @@ impl DesktopShell {
                     match segs.as_slice() {
                         [first] if first == "runs" => {
                             self.automations_state.sub_view = AutomationsSubView::Runs;
+                            if !self.automations_state.routines_loaded {
+                                self.fetch_routines_list(cx);
+                            }
                             self.fetch_routine_runs_list(cx);
                         }
                         [rid, second, run_str] if second == "runs" => {
@@ -3718,30 +3751,55 @@ impl DesktopShell {
                                     run_id,
                                 };
                                 self.automations_state.run_detail = None;
+                                self.automations_state.run_detail_error = None;
+                                self.automations_state.run_log_open = false;
                                 self.fetch_routine_run_detail_data(run_id, cx);
                             } else {
+                                let same = self
+                                    .automations_state
+                                    .detail_routine
+                                    .as_ref()
+                                    .is_some_and(|r| r.id == *rid);
+                                if !same {
+                                    self.automations_state.detail_routine = None;
+                                    self.automations_state.detail_runs.clear();
+                                }
                                 self.automations_state.sub_view = AutomationsSubView::Detail {
                                     routine_id: rid.clone(),
                                 };
+                                self.automations_state.confirm_delete_id = None;
+                                self.automations_state.detail_error = None;
                                 self.fetch_routine_detail_data(rid.clone(), cx);
                             }
                         }
                         [rid] if rid != "new" && rid != "system" => {
+                            let same = self
+                                .automations_state
+                                .detail_routine
+                                .as_ref()
+                                .is_some_and(|r| r.id == *rid);
+                            if !same {
+                                self.automations_state.detail_routine = None;
+                                self.automations_state.detail_runs.clear();
+                            }
                             self.automations_state.sub_view = AutomationsSubView::Detail {
                                 routine_id: rid.clone(),
                             };
+                            self.automations_state.confirm_delete_id = None;
+                            self.automations_state.detail_error = None;
                             self.fetch_routine_detail_data(rid.clone(), cx);
                         }
                         _ => {
                             self.automations_state.sub_view = AutomationsSubView::List;
+                            self.automations_state.confirm_delete_id = None;
                             self.fetch_routines_list(cx);
                         }
                     }
                     NavRoute::Automations
                 } else if tab == "gardener" || hash == "#gardener" || hash.starts_with("#gardener/") {
                     let repo = decode_hash_segment(sub.trim());
-                    self.gardener_state.selected_repo = repo;
-                    self.fetch_gardener_overview_data(cx);
+                    apply_gardener_repo_selection(&mut self.gardener_state, repo);
+                    self.refresh_gardener_all(cx);
                     NavRoute::Gardener
                 } else {
                     NavRoute::WebRoute { label: tab, hash }
@@ -6493,7 +6551,9 @@ impl DesktopShell {
     }
 
     pub(crate) fn set_gardener_repo_filter(&mut self, repo: String, cx: &mut Context<Self>) {
-        self.gardener_state.selected_repo = repo;
+        if self.gardener_state.selected_repo != repo {
+            apply_gardener_repo_selection(&mut self.gardener_state, repo);
+        }
         self.fetch_gardener_runs_list(cx);
         if self.gardener_state.tab == GardenerTab::Findings {
             self.fetch_gardener_findings_list(cx);
@@ -6522,19 +6582,22 @@ impl DesktopShell {
             return;
         };
         self.gardener_state.runs_loading = true;
-        let repo = (!self.gardener_state.selected_repo.is_empty())
-            .then(|| self.gardener_state.selected_repo.clone());
-        let status = self
-            .gardener_state
-            .runs_status_filter
-            .map(|s| s.as_str().to_string());
+        let selected_repo = self.gardener_state.selected_repo.clone();
+        let repo = (!selected_repo.is_empty()).then(|| selected_repo.clone());
+        let status_filter = self.gardener_state.runs_status_filter;
+        let status = status_filter.map(|s| s.as_str().to_string());
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
             let result = client
                 .fetch_gardener_runs(repo.as_deref(), status.as_deref(), Some(50), Some(0))
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(ShellAsyncEvent::GardenerRunsLoaded { profile_id, result });
+            let _ = tx.send(ShellAsyncEvent::GardenerRunsLoaded {
+                profile_id,
+                repo: selected_repo,
+                status: status_filter,
+                result,
+            });
         });
         cx.notify();
     }
@@ -6569,11 +6632,12 @@ impl DesktopShell {
             return;
         };
         self.gardener_state.findings_loading = true;
-        let repo = (!self.gardener_state.selected_repo.is_empty())
-            .then(|| self.gardener_state.selected_repo.clone());
-        let status = self.gardener_state.finding_status_filter.as_query_str();
-        let category = (!self.gardener_state.finding_category_filter.is_empty())
-            .then(|| self.gardener_state.finding_category_filter.clone());
+        let selected_repo = self.gardener_state.selected_repo.clone();
+        let repo = (!selected_repo.is_empty()).then(|| selected_repo.clone());
+        let status_filter = self.gardener_state.finding_status_filter;
+        let status = status_filter.as_query_str();
+        let category_filter = self.gardener_state.finding_category_filter.clone();
+        let category = (!category_filter.is_empty()).then(|| category_filter.clone());
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
             let result = client
@@ -6585,7 +6649,13 @@ impl DesktopShell {
                 )
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(ShellAsyncEvent::GardenerFindingsLoaded { profile_id, result });
+            let _ = tx.send(ShellAsyncEvent::GardenerFindingsLoaded {
+                profile_id,
+                repo: selected_repo,
+                status: status_filter,
+                category: category_filter,
+                result,
+            });
         });
         cx.notify();
     }
@@ -8430,6 +8500,24 @@ async fn probe_server_async(
     }
 }
 
+fn apply_gardener_repo_selection(state: &mut GardenerViewState, repo: String) {
+    state.selected_repo = repo;
+    state.runs.clear();
+    state.runs_total = 0;
+    state.findings_data = None;
+}
+
+fn should_hydrate_builder_draft(
+    messages: &[RoutineBuilderMessage],
+    last_applied: Option<&RoutineDraft>,
+    incoming: &RoutineDraft,
+) -> bool {
+    let has_assistant_success = messages
+        .iter()
+        .any(|m| m.role == "assistant" && m.text.is_some() && !m.failed);
+    has_assistant_success && last_applied != Some(incoming)
+}
+
 fn blocked_scope_of_route(route: &NavRoute) -> Option<Option<&str>> {
     match route {
         NavRoute::Blocked { .. } => Some(None),
@@ -8667,5 +8755,90 @@ mod tests {
         );
         assert_eq!(blocked_scope_of_route(&proj_a_board), None);
         assert_eq!(blocked_scope_of_route(&NavRoute::Inbox), None);
+    }
+
+    #[test]
+    fn nav_route_automations_and_gardener_hash_and_labels() {
+        let projects = Vec::new();
+        assert_eq!(NavRoute::Automations.hash(), "#automations");
+        assert_eq!(NavRoute::Gardener.hash(), "#gardener");
+        assert_eq!(NavRoute::Automations.titlebar_label(&projects), "자동화");
+        assert_eq!(NavRoute::Gardener.titlebar_label(&projects), "정원사");
+    }
+
+    #[test]
+    fn apply_gardener_repo_selection_clears_stale_runs_and_findings() {
+        let mut state = GardenerViewState {
+            selected_repo: "repo-a".to_string(),
+            runs: vec![GardenerRun {
+                id: 1,
+                repo: "repo-a".to_string(),
+                ..Default::default()
+            }],
+            runs_total: 1,
+            findings_data: Some(GardenerFindingsResponse::default()),
+            ..Default::default()
+        };
+
+        apply_gardener_repo_selection(&mut state, "repo-b".to_string());
+
+        assert_eq!(state.selected_repo, "repo-b");
+        assert!(state.runs.is_empty());
+        assert_eq!(state.runs_total, 0);
+        assert!(state.findings_data.is_none());
+    }
+
+    #[test]
+    fn should_hydrate_builder_draft_requires_assistant_reply_and_change() {
+        let initial = RoutineDraft {
+            name: "아침 리포트".to_string(),
+            prompt: "요약해줘".to_string(),
+            ..Default::default()
+        };
+        let updated = RoutineDraft {
+            name: "저녁 리포트".to_string(),
+            prompt: "요약해줘".to_string(),
+            ..Default::default()
+        };
+        let user_only = vec![RoutineBuilderMessage {
+            id: 1,
+            chat_id: "c1".to_string(),
+            role: "user".to_string(),
+            text: Some("저녁으로 바꿔줘".to_string()),
+            ts: String::new(),
+            failed: false,
+            finished_at: None,
+            agent: None,
+        }];
+        let failed_assistant = vec![RoutineBuilderMessage {
+            id: 2,
+            chat_id: "c1".to_string(),
+            role: "assistant".to_string(),
+            text: Some("error".to_string()),
+            ts: String::new(),
+            failed: true,
+            finished_at: None,
+            agent: None,
+        }];
+        let ok_assistant = vec![RoutineBuilderMessage {
+            id: 3,
+            chat_id: "c1".to_string(),
+            role: "assistant".to_string(),
+            text: Some("변경했어요.".to_string()),
+            ts: String::new(),
+            failed: false,
+            finished_at: None,
+            agent: None,
+        }];
+
+        // No assistant reply yet -> never clobber form (even if draft differs from baseline).
+        assert!(!should_hydrate_builder_draft(&[], Some(&initial), &updated));
+        assert!(!should_hydrate_builder_draft(&user_only, Some(&initial), &updated));
+        assert!(!should_hydrate_builder_draft(&failed_assistant, Some(&initial), &updated));
+        // Assistant succeeded, but draft unchanged -> no-op.
+        assert!(!should_hydrate_builder_draft(&ok_assistant, Some(&initial), &initial));
+        // Assistant succeeded with a new draft -> hydrate.
+        assert!(should_hydrate_builder_draft(&ok_assistant, Some(&initial), &updated));
+        assert!(should_hydrate_builder_draft(&ok_assistant, None, &updated));
     }
 }
