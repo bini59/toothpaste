@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { projectHref } from "../app/navigation";
+import { getActiveProfile, profileScopeKey } from "../app/profiles";
 import { Button, Card } from "../ui";
 import { Select } from "../components/Select";
 import { TicketCard, MilestoneCard } from "../components/TicketCard";
@@ -27,10 +28,11 @@ const first = (t: { stage: Stage }) => (t.stage === "conflict" ? 2 : t.stage ===
 const projOf = (t: { project_name: string | null }) => t.project_name || "(없음)";
 
 export function Board({ s, I, project, projects, ...actions }: Props) {
-  const [proj, setProj] = useState(() => (typeof localStorage !== "undefined" ? localStorage.getItem("tp.board.proj") || "" : ""));
-  const splitKey = project ? "tp.repoboard.split" : "tp.board.split"; // the project boards keep #board's toggle untouched
+  const projStorageKey = profileScopeKey(getActiveProfile().id, "tp.board.proj");
+  const [proj, setProj] = useState(() => (typeof localStorage !== "undefined" ? localStorage.getItem(projStorageKey) || "" : ""));
+  const splitKey = profileScopeKey(getActiveProfile().id, project ? "tp.repoboard.split" : "tp.board.split"); // the project boards keep #board's toggle untouched
   const [split, setSplit] = useState(() => (typeof localStorage !== "undefined" ? localStorage.getItem(splitKey) === "1" : false));
-  useEffect(() => { if (!project && typeof localStorage !== "undefined") localStorage.setItem("tp.board.proj", proj); }, [proj, project]);
+  useEffect(() => { if (!project && typeof localStorage !== "undefined") localStorage.setItem(projStorageKey, proj); }, [proj, projStorageKey, project]);
   useEffect(() => { if (typeof localStorage !== "undefined") localStorage.setItem(splitKey, split ? "1" : ""); }, [split, splitKey]);
   const projs = [...new Set([...openTickets(s), ...s.tickets.filter((t) => t.stage !== "open")].map(projOf))].sort();
   const sel = proj && projs.includes(proj) ? proj : ""; // a saved project that no longer has tickets falls back to 전체

@@ -18,6 +18,7 @@ from .config_runtime import settings
 from .runtime import DATA, ROOT, docker
 from .storage.records import set_actor
 from .http_api import Forbidden, routes, stream
+from .http_api.connections import manifest_payload
 from .notion import NotionError
 
 # Existing Python entry points used by the CLI, integrations and tests.
@@ -47,10 +48,24 @@ class H(BaseHTTPRequestHandler):
     login = None
     actor = None
     _responded = False
+    _cors_origin: str | None = None
+    _cors_headers_sent = False
+    _file_token_auth = False
 
     def send_response(self, code, message=None):
         self._responded = True
         super().send_response(code, message)
+
+    def end_headers(self):
+        if self._cors_origin and not self._cors_headers_sent:
+            self._cors_headers_sent = True
+            self.send_header("Access-Control-Allow-Origin", self._cors_origin)
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Access-Control-Expose-Headers", "Content-Disposition")
+            self.send_header("Vary", "Origin")
+        super().end_headers()
 
     def _send(self, code, body, ctype="application/json; charset=utf-8", headers=()):
         b = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False, default=str).encode()
@@ -61,6 +76,8 @@ class H(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(b)
+
+    send = _send
 
     def log_message(self, *a):  # quiet
         pass
@@ -108,15 +125,30 @@ class H(BaseHTTPRequestHandler):
                 return value.strip() or None
         return None
 
+    def _bearer(self) -> str | None:
+        return L.bearer_token(self.headers.get("Authorization"))
+
+    def _session_token(self) -> str | None:
+        if L.has_bearer_header(self.headers.get("Authorization")):
+            return self._bearer()
+        return self._cookie()
+
     @staticmethod
     def _cookie_attrs() -> str:
         return "HttpOnly; SameSite=Strict; Path=/" + ("; Secure" if L.public_url() else "")  # TP-166: served over https
 
+    def _set_cors_if_allowed(self) -> None:
+        kind = L.classify(self.client_address[0])
+        if kind is None:
+            return
+        try:
+            if kind == "local" or docker() or settings()["lan_share"]["enabled"]:
+                self._cors_origin = L.cors_allowed_origin(self.headers.get("Origin"))
+        except sqlite3.Error:
+            pass
+
     def _gate(self) -> bool:
-        """TP-152, before anything else: who is asking (self.local, self.login, self.actor and core's actor for
-        events) and may they. 127.0.0.1 passes as before; a private-network address needs lan_share on and a session
-        (and Origin == Host on a POST); anything else gets 403. Docker mode (TP-164): 127.0.0.1 is no exception and
-        lan_share does not matter: every visitor needs a session, admins are the TP_ADMINS logins."""
+        """TP-152 / TOOTHPASTE-356: authenticate local, LAN, or Docker visitors (Cookie or Bearer)."""
         try:
             kind = L.classify(self.client_address[0])
             dock = docker()
@@ -124,18 +156,45 @@ class H(BaseHTTPRequestHandler):
             self.admin = self.local
             self.actor = settings()["owner_name"] if self.local else None
             set_actor(self.actor)
+            origin = self.headers.get("Origin")
             if self.local:
+                self._cors_origin = L.cors_allowed_origin(origin)
                 return True
             if kind is None or not (dock or settings()["lan_share"]["enabled"]):
                 return self._deny(403, "forbidden")
-            if self.command == "POST" and not L.origin_ok(self.headers.get("Origin"), self.headers.get("Host")):
-                return self._deny(403, "forbidden")
-            self.login = self.actor = L.session_login(self._cookie(), L.org())
+            host = self.headers.get("Host")
+            cors_origin = L.cors_allowed_origin(origin)
+            same_origin = L.origin_ok(origin, host)
+            self._cors_origin = cors_origin
+            path = self.path.split("?", 1)[0]
+            auth_header = self.headers.get("Authorization")
+            via_bearer = L.has_bearer_header(auth_header)
+            if self.command == "POST":
+                if via_bearer:
+                    if origin and not (same_origin or cors_origin):
+                        return self._deny(403, "forbidden")
+                elif path in routes.PUBLIC_POST_PATHS:
+                    if not (same_origin or cors_origin):
+                        return self._deny(403, "forbidden")
+                elif not same_origin:
+                    return self._deny(403, "forbidden")
+            sid = self._bearer() if via_bearer else self._cookie()
+            self.login = self.actor = L.session_login(sid, L.org())
             self.admin = L.is_admin(self.login)
             set_actor(self.actor)
-            path = self.path.split("?", 1)[0]
             if self.login or path in routes.PUBLIC_PATHS or not path.startswith("/api/"):
                 return True
+            if self.command == "GET" and path == "/api/chat/file":
+                q = self.query()
+                ft = (q.get("ft") or [""])[0]
+                if ft:
+                    login = L.check_file_token(ft, (q.get("id") or [""])[0], (q.get("name") or [""])[0], L.org())
+                    if login is not None:
+                        self.login = self.actor = login
+                        self.admin = L.is_admin(login)
+                        self._file_token_auth = True
+                        set_actor(self.actor)
+                        return True
             return self._deny(401, "로그인이 필요해요")
         except sqlite3.Error as e:
             if _is_db_lock(e):
@@ -144,6 +203,9 @@ class H(BaseHTTPRequestHandler):
 
     def handle_one_request(self):
         self._responded = False
+        self._cors_origin = None
+        self._cors_headers_sent = False
+        self._file_token_auth = False
         try:
             super().handle_one_request()
         finally:
@@ -165,6 +227,29 @@ class H(BaseHTTPRequestHandler):
                 return self._send(403, {"error": error})
         return route.handler(self, *args)
 
+    def do_OPTIONS(self):
+        try:
+            kind = L.classify(self.client_address[0])
+            dock = docker()
+            if kind is None or (kind != "local" and not (dock or settings()["lan_share"]["enabled"])):
+                return self._deny(403, "forbidden")
+            origin = self.headers.get("Origin")
+            allowed = L.cors_allowed_origin(origin)
+            pub = L.public_url()
+            if not allowed and origin and pub and L.normalize_origin(origin) == pub:
+                allowed = pub
+            if not allowed:
+                return self._deny(403, "forbidden")
+            self._cors_origin = allowed
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.send_header("Access-Control-Max-Age", "600")
+            self.end_headers()
+        except sqlite3.Error as e:
+            if _is_db_lock(e):
+                return self._deny(503, DB_BUSY_ERROR)
+            return self._deny(500, str(e))
+
     def do_GET(self):
         if docker():
             if self.client_address[0] == "127.0.0.1":
@@ -172,9 +257,12 @@ class H(BaseHTTPRequestHandler):
                 if probe is not None and probe.docker_probe:
                     return probe.handler(self)
             if DU.maintenance():
+                self._set_cors_if_allowed()
                 return self._send(503, {"error": MAINTENANCE_ERROR})
         if not self._gate():
             return
+        if self.path.split("?", 1)[0] == "/manifest.webmanifest":
+            return self._send(200, manifest_payload(), "application/manifest+json; charset=utf-8")
         if not self.path.startswith("/api/"):
             return self._static()
         try:
@@ -187,14 +275,15 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if docker() and DU.maintenance():
+            self._set_cors_if_allowed()
             self._deny(503, MAINTENANCE_ERROR)
             return
         if not self._gate():
             return
-        # same-origin guard on 127.0.0.1 (as before TP-152; LAN requests passed the stricter check in _gate)
+        # same-origin / allowed-CORS guard on 127.0.0.1 (LAN/Docker requests passed _gate)
         origin = self.headers.get("Origin") or ""
         n = int(self.headers.get("Content-Length") or 0)
-        if self.local and origin and not (origin.startswith("http://") and urlsplit(origin).hostname in ("127.0.0.1", "localhost")):
+        if self.local and origin and not L.cors_allowed_origin(origin):
             self.rfile.read(min(n, MAX_BODY))  # drain first: closing with unread data resets the socket before the 403 arrives
             return self._send(403, {"error": "forbidden"})
         if n > MAX_BODY:
@@ -232,7 +321,7 @@ class H(BaseHTTPRequestHandler):
             if not self._responded:
                 return self._send(500, {"error": str(e)})
             return None
-        if self.path.split("?", 1)[0] != "/api/view":
+        if self.path.split("?", 1)[0] not in ("/api/view", "/api/chat/file-token", "/api/push/subscribe", "/api/push/unsubscribe"):
             stream.notify(self.server)
         return out
 

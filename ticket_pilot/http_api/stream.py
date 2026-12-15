@@ -438,7 +438,7 @@ def get_stream(req) -> None:
             now = time.monotonic()
             if not req.local and now - last_auth_check >= HEARTBEAT_INTERVAL:
                 try:
-                    if L.session_login(req._cookie(), L.org()) is None:
+                    if L.session_login(req._session_token(), L.org()) is None:
                         break
                 except sqlite3.Error:
                     pass

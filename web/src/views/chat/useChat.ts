@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { evaluateServerCapabilities } from "../../app/capabilities";
+import { useActiveProfile } from "../../app/profiles";
 import { useStreamTopic } from "../../app/stream";
 import {
   chatStreamUrl,
@@ -69,6 +71,12 @@ function useReadReceipt(id: string, thread: ChatThread | null, onChanged: () => 
 }
 
 export function useChatThread(id: string, onChanged: () => void) {
+  const profile = useActiveProfile();
+  const profileKey = `${profile.id}|${profile.url}|${profile.token}`;
+  const supportsFetchSse = evaluateServerCapabilities(profile.meta, {
+    isRemote: Boolean(profile.url),
+    metaLegacy: Boolean(profile.metaLegacy) || (Boolean(profile.url) && !profile.meta),
+  }).supportsFetchSse;
   const sseLiveRef = useRef(false);
   const read = useCallback((signal: AbortSignal) => getThread(id, signal), [id]);
   const threadDelay = useCallback(
@@ -121,7 +129,8 @@ export function useChatThread(id: string, onChanged: () => void) {
   }, [cancelPendingRaf]);
 
   useEffect(() => {
-    if (!busy) {
+    void profileKey;
+    if (!busy || !supportsFetchSse) {
       cancelPendingRaf();
       streamRef.current?.close();
       streamRef.current = null;
@@ -187,7 +196,7 @@ export function useChatThread(id: string, onChanged: () => void) {
       }
       sseLiveRef.current = false;
     };
-  }, [activeTurnId, busy, cancelPendingRaf, commitLiveTurn, id, reload, reschedule, setThread]);
+  }, [activeTurnId, busy, cancelPendingRaf, commitLiveTurn, id, profileKey, reload, reschedule, setThread, supportsFetchSse]);
 
   useEffect(() => {
     if (!thread?.busy) return;

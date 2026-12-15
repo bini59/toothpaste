@@ -1,5 +1,6 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
   "entry": ["src/main.tsx", "src/**/*.check.{ts,mjs}"],
+  "ignore": ["public/sw.js", "pwaShellPlugin.d.mts"],
   "tags": ["-testonly"]
 }

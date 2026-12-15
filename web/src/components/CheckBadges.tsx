@@ -1,5 +1,6 @@
 import { Badge, Button } from "../ui";
 import { useState } from "react";
+import { apiFetch } from "../api";
 import type { CheckRow, PrChecks } from "../types";
 import type { Status } from "../lib";
 
@@ -26,7 +27,7 @@ export function CheckBadges({ checks }: { checks: PrChecks | undefined }) {
     setOpen(c.id);
     setLog("불러오는 중…");
     try {
-      const r = await fetch(`/api/check-log?id=${c.id}`);
+      const r = await apiFetch(`/api/check-log?id=${c.id}`);
       const j = await r.json();
       setLog(j.log || "(로그 없음)");
     } catch {

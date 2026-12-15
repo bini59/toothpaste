@@ -177,10 +177,10 @@ class SharedInstallTest(InstallScript):
                 hint = f"{self.logs}/dashboard.log"
                 if not darwin:
                     hint += " (journalctl --user -u ticket-pilot-dashboard)"
-                self.assertEqual(p.stderr, f"dashboard did not answer http://127.0.0.1:3032/api/state; see {hint}\n")
+                self.assertEqual(p.stderr, f"dashboard did not answer http://127.0.0.1:43032/api/state; see {hint}\n")
                 self.assertNotIn("dashboard up", p.stdout)
                 calls = (tmp / "calls").read_text().splitlines()
-                self.assertEqual(calls.count("curl -fs -o /dev/null --max-time 5 http://127.0.0.1:3032/api/state"), 30)
+                self.assertEqual(calls.count("curl -fs -o /dev/null --max-time 5 http://127.0.0.1:43032/api/state"), 30)
                 self.assertEqual(calls.count("sleep 1"), 30)
 
 

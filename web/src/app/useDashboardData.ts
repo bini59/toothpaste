@@ -12,6 +12,7 @@ import type {
 } from "../types";
 import type { Tab } from "./navigation";
 import { normalizeNotificationPriority, selectBrowserPushAlerts } from "./notifications";
+import { getActiveProfile, profileScopeKey } from "./profiles";
 import {
   invalidateDashboardQueries,
   invalidateNotificationQueries,
@@ -171,10 +172,11 @@ function notifyNew(
   minPriority: NotificationPriority,
   onRead: () => void,
 ) {
-  const seen = Number(localStorage.getItem("tp.notified") || 0);
+  const scopeKey = profileScopeKey(getActiveProfile().id, "tp.notified");
+  const seen = Number(localStorage.getItem(scopeKey) || 0);
   const { nextSeenId, toPush } = selectBrowserPushAlerts(notifications, seen, minPriority);
   if (nextSeenId !== null) {
-    localStorage.setItem("tp.notified", String(nextSeenId));
+    localStorage.setItem(scopeKey, String(nextSeenId));
   }
   if (baseline || typeof Notification === "undefined" || Notification.permission !== "granted" || !toPush.length) return;
   for (const a of toPush) {

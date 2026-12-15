@@ -85,9 +85,9 @@ class SetupTest(unittest.TestCase):
         return ((config_io.read_config(self.con) or {}).get("settings") or {}).get("dashboard_port")
 
     def test_port_skips_busy_and_keeps_stored(self):
-        self.assertEqual(S.pick_port(free=lambda p: p != 3032, is_installed=lambda: False), (3033, True))
-        self.assertEqual(self.stored(), 3033)
-        self.assertEqual(S.pick_port(free=lambda p: True, is_installed=lambda: False), (3033, False))
+        self.assertEqual(S.pick_port(free=lambda p: p != 43032, is_installed=lambda: False), (43033, True))
+        self.assertEqual(self.stored(), 43033)
+        self.assertEqual(S.pick_port(free=lambda p: True, is_installed=lambda: False), (43033, False))
 
     def test_existing_install_keeps_3032(self):
         # The owner's Mac: installed before the setting, 3032 is busy with its own dashboard
@@ -112,14 +112,14 @@ class SetupTest(unittest.TestCase):
                     mock.patch.object(S, "installed", return_value=False):
                 self.assertEqual(S.setup(root=self.tmp, say=out.append, install=["install.sh"], check=lambda: ([], []), opener=opener), 0)
             self.assertEqual(fd.call_args[0][1], "v1.2.3")
-            self.assertEqual(calls, [["install.sh"], ["open", "http://127.0.0.1:3032/#start"]])
+            self.assertEqual(calls, [["install.sh"], ["open", "http://127.0.0.1:43032/#start"]])
             calls.clear()
             out.clear()
             with mock.patch.object(S.U, "_fetch_dist") as fd, mock.patch.object(S, "installed", return_value=True), \
                     mock.patch.object(S, "up", return_value=True):
                 self.assertEqual(S.setup(root=self.tmp, say=out.append, install=["install.sh"], check=lambda: ([], []), opener=opener), 0)
             fd.assert_not_called()
-        self.assertEqual(calls, [["open", "http://127.0.0.1:3032/#start"]])
+        self.assertEqual(calls, [["open", "http://127.0.0.1:43032/#start"]])
         self.assertIn("화면 파일: 있음, 건너뜀", out)
 
     def test_fresh_clone_without_data_dir(self):

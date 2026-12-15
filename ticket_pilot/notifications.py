@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 from urllib.parse import quote
 
+from . import web_push
 from .config_runtime import settings
 from .domain import in_milestone, is_milestone_gid, parse_milestone_gid, run_block_reason
 from .project_layout import project_for_ticket, project_layout
@@ -40,6 +41,24 @@ infer_priority = infer_notification_priority
 resolve_priority = resolve_notification_priority
 
 
+def _resolve_push_href(con, kind: str, href: str, ticket_gid: str | None) -> str:
+    try:
+        if (kind in REVIEW_KINDS or kind == "blocked") and ticket_gid:
+            t = con.execute("SELECT * FROM tickets WHERE gid=?", (ticket_gid,)).fetchone()
+            if t:
+                layout = project_layout()
+                if kind in REVIEW_KINDS:
+                    pr = con.execute("SELECT repo FROM prs WHERE url=?", (href,)).fetchone()
+                    return review_href(con, t, pr and pr["repo"], layout) or href or "#inbox"
+                project = project_for_ticket(con, t, layout)
+                if project:
+                    return f"#projects/{quote(project, safe='')}/blocked/{quote(t['gid'], safe='')}"
+                return ticket_milestone_href(t) or t["url"] or href or "#board"
+    except Exception:  # noqa: BLE001  href resolution must never block notification creation
+        pass
+    return href or "#inbox"
+
+
 def add(
     con,
     kind: str,
@@ -50,14 +69,31 @@ def add(
     *,
     ts=None,
     priority: str | None = None,
+    push: bool = True,
 ) -> int:
     if priority is not None and priority not in PRIORITY_SET:
         raise ValueError(f"invalid notification priority: {priority!r}")
     resolved = resolve_priority(kind, title, priority)
-    return con.execute(
+    cur = con.execute(
         "INSERT INTO notifications(ts,kind,priority,ticket_gid,title,body,href) VALUES(?,?,?,?,?,?,?)",
         (ts or now(), kind, resolved, ticket_gid, title, body, href),
-    ).lastrowid
+    )
+    if cur.lastrowid is None:
+        raise RuntimeError("failed to insert notification")
+    nid = int(cur.lastrowid)
+    if push and meets_priority(resolved):
+        try:
+            web_push.dispatch_notification(
+                con,
+                notification_id=nid,
+                title=title,
+                body=body,
+                href=_resolve_push_href(con, kind, href, ticket_gid),
+                priority=resolved,
+            )
+        except Exception:  # noqa: BLE001  push failures must never prevent storing the inbox notification
+            pass
+    return nid
 
 
 def gardener(
@@ -193,7 +229,8 @@ def blocked(con, ticket_gid: str, question: str, repo: str | None, *, ts=None, h
         href = review_href(con, t, repo, project_layout()) or "#board"
     except Exception:  # noqa: BLE001  (a bad project setting must not keep the BLOCKED status from being saved)
         href = "#board"
-    ident = add(con, "blocked", f"{t['key']} 답변 필요: {head}", q, href, ticket_gid, ts=ts, priority="urgent")
+    ident = add(con, "blocked", f"{t['key']} 답변 필요: {head}", q, href, ticket_gid, ts=ts, priority="urgent",
+                push=not history_id)
     if history_id:
         con.execute("UPDATE notifications SET history_id=? WHERE id=?", (history_id, ident))
     return ident

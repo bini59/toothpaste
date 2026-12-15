@@ -33,7 +33,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "agent_asana_write": True,  # chat / ticket agents may write to Asana through `tp asana` (asana_write.py, TP-97)
     "git_user": "",
     "owner_name": "the user",  # who the agent prompts address ({{OWNER}}, runner.launch)
-    "dashboard_port": 3032,
+    "instance_name": "",  # optional server display name for remote PWA clients (/api/meta)
+    "dashboard_port": 43032,
+    "cors_origins": [],  # extra allowed browser Origins for remote PWA / CORS requests
     "theme": "light",  # dashboard theme id (themes.py): a built-in, a ~/tp-work/themes file stem, or auto
     "review": {"max_rework_rounds": 3},
     "check": {"timeout_min": 10, "max_parallel": 2},

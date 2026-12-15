@@ -42,10 +42,13 @@ COOKIE = "tp_session"
 TUNNEL_READY = "http://cloudflared:2000/ready"  # docker/compose.yaml: cloudflared --metrics 0.0.0.0:2000
 MAX_DAYS, IDLE_DAYS, RECHECK = 14, 7, timedelta(days=1)
 LOGINS_PER_MIN, POLLS_PER_MIN = 5, 30  # per IP
+FILE_TOKEN_TTL = 120
+_MAX_FILE_TOKENS = 512
 
 _lock = threading.Lock()
 _pending: dict[str, dict] = {}  # pending login id -> {cid, code, interval, exp, ip}; a dashboard restart drops them
 _hits: dict[tuple, list[float]] = {}
+_file_tokens: dict[str, dict] = {}  # short-lived file token -> {ident, name, sid_hash, exp}
 
 
 class LoginError(RuntimeError):
@@ -95,6 +98,76 @@ def origin_ok(origin: str | None, host: str | None) -> bool:
     if origin and origin == pub:
         return True
     return bool(origin) and origin == f"http://{host}" and (not pub or urlsplit(origin).hostname == "127.0.0.1")
+
+
+def normalize_origin(raw: str | None) -> str | None:
+    """Normalize an http(s) origin (scheme://host[:port]), or None if invalid/wildcard/non-origin."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip().rstrip("/")
+    if not s:
+        return None
+    try:
+        p = urlsplit(s)
+        port = p.port
+    except ValueError:
+        return None
+    if p.scheme not in ("http", "https") or not p.hostname or "@" in p.netloc or p.path or p.query or p.fragment:
+        return None
+    hostname = p.hostname.lower()
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    default_port = 80 if p.scheme == "http" else 443
+    suffix = "" if port in (None, default_port) else f":{port}"
+    return f"{p.scheme}://{host}{suffix}"
+
+
+def cors_origins() -> frozenset[str]:
+    """Configured extra CORS origins from TP_CORS_ORIGINS and global.cors_origins."""
+    out: set[str] = set()
+    for item in os.environ.get("TP_CORS_ORIGINS", "").split(","):
+        if norm := normalize_origin(item):
+            out.add(norm)
+    try:
+        cfg = settings().get("cors_origins") or []
+    except sqlite3.Error:
+        cfg = []
+    if isinstance(cfg, list):
+        for item in cfg:
+            if isinstance(item, str) and (norm := normalize_origin(item)):
+                out.add(norm)
+    return frozenset(out)
+
+
+def cors_allowed_origin(origin: str | None) -> str | None:
+    """Return normalized origin if allowed by CORS (local http://127.0.0.1:* / http://localhost:* or configured)."""
+    norm = normalize_origin(origin)
+    if not norm:
+        return None
+    p = urlsplit(norm)
+    if p.scheme == "http" and p.hostname in ("127.0.0.1", "localhost"):
+        return norm
+    return norm if norm in cors_origins() else None
+
+
+def has_bearer_header(header: str | None) -> bool:
+    """True when Authorization carries a Bearer scheme (valid or malformed)."""
+    if not isinstance(header, str):
+        return False
+    parts = header.strip().split(None, 1)
+    return bool(parts) and parts[0].lower() == "bearer"
+
+
+def bearer_token(header: str | None) -> str | None:
+    """Extract the opaque token from `Authorization: Bearer <token>`, or None."""
+    if not isinstance(header, str):
+        return None
+    scheme, sep, rest = header.strip().partition(" ")
+    if not sep or scheme.lower() != "bearer":
+        return None
+    tok = rest.strip()
+    if not tok or any(ch.isspace() for ch in tok):
+        return None
+    return tok
 
 
 def seen_ip(peer: str, cf: str | None) -> str:
@@ -188,11 +261,8 @@ def _still_member(login: str, org: str) -> bool:
         return False
 
 
-def session_login(sid: str | None, org: str) -> str | None:
-    """The GitHub login of a live session, else None. Expired, other-org and no-longer-member sessions are deleted."""
-    if not sid:
-        return None
-    h = _hash(sid)
+def _session_login_by_hash(h: str, org: str) -> str | None:
+    """The GitHub login of a live session by id_hash, else None. Expired, other-org and no-longer-member sessions are deleted."""
     con, close = _con()
     try:
         r = con.execute("SELECT * FROM sessions WHERE id_hash=?", (h,)).fetchone()
@@ -233,6 +303,50 @@ def session_login(sid: str | None, org: str) -> str | None:
             con.close()
 
 
+def session_login(sid: str | None, org: str) -> str | None:
+    """The GitHub login of a live session, else None. Expired, other-org and no-longer-member sessions are deleted."""
+    if not sid:
+        return None
+    return _session_login_by_hash(_hash(sid), org)
+
+
+def issue_file_token(ident: str, name: str, *, sid: str | None) -> dict:
+    """Issue a short-lived scoped token for GET /api/chat/file."""
+    now_ts = time.time()
+    sid_hash = _hash(sid) if sid else None
+    with _lock:
+        for k in [k for k, d in _file_tokens.items() if d["exp"] <= now_ts]:
+            del _file_tokens[k]
+        while len(_file_tokens) >= _MAX_FILE_TOKENS:
+            del _file_tokens[next(iter(_file_tokens))]
+        tok = secrets.token_urlsafe(24)
+        _file_tokens[tok] = {
+            "ident": ident,
+            "name": name,
+            "sid_hash": sid_hash,
+            "exp": now_ts + FILE_TOKEN_TTL,
+        }
+    return {"token": tok, "expires_in": FILE_TOKEN_TTL}
+
+
+def check_file_token(tok: str | None, ident: str, name: str, org: str) -> str | None:
+    """Validate a short-lived file token against exact file (ident, name) and its backing live session."""
+    if not tok:
+        return None
+    now_ts = time.time()
+    with _lock:
+        d = _file_tokens.get(tok)
+        if d is None:
+            return None
+        if d["exp"] <= now_ts:
+            del _file_tokens[tok]
+            return None
+        d = dict(d)
+    if d["ident"] != ident or d["name"] != name or not d["sid_hash"]:
+        return None
+    return _session_login_by_hash(d["sid_hash"], org)
+
+
 def new_session(login: str, org: str, ip: str) -> str:
     sid = secrets.token_urlsafe(32)
     t = now()
@@ -250,11 +364,15 @@ def new_session(login: str, org: str, ip: str) -> str:
 
 
 def end_session(sid: str | None = None, rowid: int | None = None):
-    """Log out (own cookie) or, from 127.0.0.1, force out a listed session (its rowid)."""
+    """Log out (own cookie/Bearer token) or, from 127.0.0.1, force out a listed session (its rowid)."""
     con, close = _con()
     try:
         if sid:
-            con.execute("DELETE FROM sessions WHERE id_hash=?", (_hash(sid),))
+            h = _hash(sid)
+            con.execute("DELETE FROM sessions WHERE id_hash=?", (h,))
+            with _lock:
+                for k in [k for k, d in _file_tokens.items() if d.get("sid_hash") == h]:
+                    del _file_tokens[k]
         elif rowid is not None:
             con.execute("DELETE FROM sessions WHERE rowid=?", (int(rowid),))
         con.commit()

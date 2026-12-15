@@ -5,7 +5,7 @@ from enum import Enum, auto
 from functools import partial
 from urllib.parse import urlsplit
 
-from . import agent_mcp, chat, connections, gardener, operations, routines, settings, skills, stream, tickets
+from . import agent_mcp, chat, connections, gardener, operations, push, routines, settings, skills, stream, tickets
 
 
 class Query(Enum):
@@ -36,6 +36,8 @@ SKILLS_ADMIN_403 = "스킬 관리는 이 컴퓨터(127.0.0.1) 또는 Docker 관�
 # Public paths still pass the network and Origin checks. The Docker probe runs before those checks.
 ROUTES = {
     "GET": {
+        "/api/meta": Route(connections.get_meta, public=True),
+        "/api/push/vapid-key": Route(push.get_vapid_key, Query.OPTIONAL),
         "/api/lan/me": Route(connections.get_me, public=True),
         "/api/lan/status": Route(connections.get_lan_status),
         "/api/lan/tunnel": Route(connections.get_tunnel, docker_admin_error="TP_ADMINS의 사람만 볼 수 있어요"),
@@ -129,6 +131,7 @@ ROUTES = {
         "/api/notion/rows": Route(settings.post_notion_rows),
         "/api/chat/new": Route(chat.post_new),
         "/api/chat/send": Route(chat.post_send),
+        "/api/chat/file-token": Route(chat.post_file_token),
         "/api/chat/rename": Route(chat.post_rename),
         "/api/chat/stop": Route(chat.post_stop),
         "/api/chat/read": Route(chat.post_read),
@@ -136,6 +139,8 @@ ROUTES = {
         "/api/chat/delete": Route(chat.post_delete),
         "/api/notifications/read": Route(chat.post_notifications_read),
         "/api/notifications/read-all": Route(chat.post_notifications_read_all),
+        "/api/push/subscribe": Route(push.post_subscribe),
+        "/api/push/unsubscribe": Route(push.post_unsubscribe),
         "/api/assign": Route(tickets.post_assign),
         "/api/skip": Route(tickets.post_skip),
         "/api/reply": Route(tickets.post_reply),
@@ -177,6 +182,7 @@ ROUTES = {
 
 # Authentication historically examines the path before method or query matching.
 PUBLIC_PATHS = frozenset(path for routes in ROUTES.values() for path, route in routes.items() if route.public)
+PUBLIC_POST_PATHS = frozenset(path for path, route in ROUTES["POST"].items() if route.public)
 
 
 def match(method: str, target: str) -> Route | None:

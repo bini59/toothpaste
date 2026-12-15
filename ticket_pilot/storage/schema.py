@@ -431,4 +431,18 @@ CREATE INDEX IF NOT EXISTS gardener_proposals_repo_status ON gardener_proposals(
 CREATE INDEX IF NOT EXISTS gardener_proposals_status_id ON gardener_proposals(status, id DESC);
 """
 
-SCHEMA = _CORE_SCHEMA + ROUTINE_TABLES + REVIEW_FINDINGS_TABLES + GARDENER_TABLES
+PUSH_SUBSCRIPTION_TABLES = """
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  endpoint TEXT PRIMARY KEY,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  login TEXT,
+  actor TEXT,
+  server_url TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS push_subscriptions_updated ON push_subscriptions(updated_at DESC);
+"""
+
+SCHEMA = _CORE_SCHEMA + ROUTINE_TABLES + REVIEW_FINDINGS_TABLES + GARDENER_TABLES + PUSH_SUBSCRIPTION_TABLES
