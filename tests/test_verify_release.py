@@ -5,6 +5,7 @@ import re
 import subprocess
 from subprocess import CompletedProcess, TimeoutExpired
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import Mock, patch
 
@@ -604,6 +605,54 @@ class ReleaseWorkflowTest(unittest.TestCase):
             git(repo, "commit", "-m", "update desktop")
             sha4 = git(repo, "rev-parse", "HEAD")
             self.assertEqual(run_step(repo, sha4), "build_desktop=true")
+
+    def test_desktop_jobs_use_sccache_shared_rust_cache_and_windows_defender_exclusion(self):
+        self.assertEqual(self.workflow.count("uses: mozilla-actions/sccache-action@v0.0.11"), 2)
+        self.assertEqual(self.workflow.count("RUSTC_WRAPPER: sccache"), 2)
+        self.assertEqual(self.workflow.count('SCCACHE_GHA_ENABLED: "true"'), 2)
+        self.assertEqual(self.workflow.count('CARGO_INCREMENTAL: "0"'), 2)
+        self.assertEqual(self.workflow.count("cache-on-failure: true"), 2)
+        self.assertEqual(self.workflow.count("run: sccache --show-stats"), 2)
+        for required in (
+            'shared-key: "desktop-macos"',
+            'shared-key: "desktop-windows"',
+            "Add-MpPreference -ExclusionPath",
+            "$env:CARGO_HOME",
+            "$env:GITHUB_WORKSPACE",
+            "$env:RUNNER_TEMP",
+            "try {",
+            "} catch {",
+        ):
+            self.assertIn(required, self.workflow)
+
+
+class DesktopBuildConfigTest(unittest.TestCase):
+    def test_staging_desktop_jobs_use_sccache_shared_cache_and_defender_exclusion(self):
+        staging = (ROOT / ".github" / "workflows" / "staging-ci.yml").read_text(encoding="utf-8")
+        self.assertEqual(staging.count("uses: mozilla-actions/sccache-action@v0.0.11"), 3)
+        self.assertEqual(staging.count("RUSTC_WRAPPER: sccache"), 3)
+        self.assertEqual(staging.count('SCCACHE_GHA_ENABLED: "true"'), 3)
+        self.assertEqual(staging.count('CARGO_INCREMENTAL: "0"'), 3)
+        self.assertEqual(staging.count("cache-on-failure: true"), 3)
+        self.assertEqual(staging.count("run: sccache --show-stats"), 3)
+        for required in (
+            'shared-key: "desktop-ubuntu"',
+            'shared-key: "desktop-macos"',
+            'shared-key: "desktop-windows"',
+            "Add-MpPreference -ExclusionPath",
+            "$env:CARGO_HOME",
+            "$env:GITHUB_WORKSPACE",
+            "$env:RUNNER_TEMP",
+            "try {",
+            "} catch {",
+        ):
+            self.assertIn(required, staging)
+
+    def test_desktop_cargo_release_profile_has_thin_lto_and_strip(self):
+        cargo_toml = tomllib.loads((ROOT / "desktop" / "Cargo.toml").read_text(encoding="utf-8"))
+        release_profile = cargo_toml.get("profile", {}).get("release", {})
+        self.assertEqual(release_profile.get("lto"), "thin")
+        self.assertIs(release_profile.get("strip"), True)
 
 
 class TestWorkflowTest(unittest.TestCase):

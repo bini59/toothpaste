@@ -215,6 +215,9 @@ jobs:
     env:
       SHA: ${{ needs.verify.outputs.sha }}
       VERSION: ${{ needs.prepare.outputs.tag }}
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -223,9 +226,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
+      - name: Set up sccache
+        id: sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "desktop -> target"
+          shared-key: "desktop-macos"
+          cache-on-failure: true
       - name: build and package macOS arm64 .app and .dmg
         run: |
           desktop/macos/package-macos.sh \
@@ -246,6 +254,9 @@ jobs:
           path: ${{ runner.temp }}/desktop-macos/toothpaste-${{ env.VERSION }}-macos-arm64.dmg
           retention-days: 1
           if-no-files-found: error
+      - name: Show sccache stats
+        if: always() && steps.sccache.outcome == 'success'
+        run: sccache --show-stats
 
   build-desktop-windows:
     needs: [verify, prepare]
@@ -257,7 +268,23 @@ jobs:
     env:
       SHA: ${{ needs.verify.outputs.sha }}
       VERSION: ${{ needs.prepare.outputs.tag }}
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_INCREMENTAL: "0"
     steps:
+      - name: Exclude Cargo and workspace paths from Windows Defender
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $paths = @($cargoHome, $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP) | Where-Object { $_ } | Select-Object -Unique
+          foreach ($p in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Excluded from Windows Defender: $p"
+            } catch {
+              Write-Warning "Failed to add Windows Defender exclusion for '$p': $_"
+            }
+          }
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SHA }}
@@ -265,9 +292,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+      - name: Set up sccache
+        id: sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "desktop -> target"
+          shared-key: "desktop-windows"
+          cache-on-failure: true
       - name: build and package Windows x64 .msi and .zip
         shell: pwsh
         run: |
@@ -292,6 +324,9 @@ jobs:
             ${{ runner.temp }}/desktop-windows/toothpaste-${{ env.VERSION }}-windows-x64.zip
           retention-days: 1
           if-no-files-found: error
+      - name: Show sccache stats
+        if: always() && steps.sccache.outcome == 'success'
+        run: sccache --show-stats
 
   release:
     needs: [verify, prepare, build-image, build-desktop-macos, build-desktop-windows]
