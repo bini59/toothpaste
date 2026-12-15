@@ -1,7 +1,10 @@
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 from subprocess import CompletedProcess, TimeoutExpired
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -458,6 +461,8 @@ class ReleaseWorkflowTest(unittest.TestCase):
             self.assertIn(required, self.workflow)
 
     def test_builds_and_attaches_macos_arm64_desktop_dmg(self):
+        self.assertNotIn("librsvg", self.workflow)
+        self.assertNotIn("rsvg-convert", self.workflow)
         for required in (
             "build-desktop-macos:",
             "runs-on: macos-latest",
@@ -481,6 +486,124 @@ class ReleaseWorkflowTest(unittest.TestCase):
             'gh release upload "$VERSION" "$msi" "$zip" --repo "$GITHUB_REPOSITORY" --clobber',
         ):
             self.assertIn(required, self.workflow)
+
+    def test_skips_desktop_builds_when_unchanged_and_allows_release_with_skipped_desktop(self):
+        for required in (
+            "build_desktop:",
+            "type: boolean",
+            "build_desktop: ${{ steps.desktop_changes.outputs.build_desktop }}",
+            "fetch-depth: 0",
+            "FORCE_BUILD_DESKTOP: ${{ inputs.build_desktop }}",
+            "needs.verify.outputs.sha != '' && needs.prepare.outputs.tag != '' && needs.prepare.outputs.build_desktop == 'true'",
+            "!cancelled() &&",
+            "needs.verify.result == 'success' &&",
+            "needs.prepare.result == 'success' &&",
+            "needs.build-image.result == 'success' &&",
+            "(needs.build-desktop-macos.result == 'success' || needs.build-desktop-macos.result == 'skipped') &&",
+            "(needs.build-desktop-windows.result == 'success' || needs.build-desktop-windows.result == 'skipped') &&",
+            "if: needs.build-desktop-macos.result == 'success'",
+            "if: needs.build-desktop-windows.result == 'success'",
+        ):
+            self.assertIn(required, self.workflow)
+        self.assertEqual(
+            self.workflow.count("needs.prepare.outputs.build_desktop == 'true'"),
+            2,
+        )
+        self.assertEqual(
+            self.workflow.count("if: needs.build-desktop-macos.result == 'success'"),
+            2,
+        )
+        self.assertEqual(
+            self.workflow.count("if: needs.build-desktop-windows.result == 'success'"),
+            2,
+        )
+
+    def test_desktop_change_detection_script_behavior(self):
+        m = re.search(
+            r"- name: detect desktop changes since previous release tag\n"
+            r"        id: desktop_changes\n"
+            r"        env:\n"
+            r"          FORCE_BUILD_DESKTOP: \$\{\{ inputs\.build_desktop \}\}\n"
+            r"        run: \|\n((?:          .*\n)+)",
+            self.workflow,
+        )
+        self.assertIsNotNone(m, "detect desktop changes step not found in release.yml")
+        assert m is not None
+        script = "\n".join(line[10:] for line in m.group(1).splitlines()) + "\n"
+
+        def run_step(repo: Path, sha: str, force: str = "") -> str:
+            out_file = repo / ".github_output"
+            out_file.write_text("", encoding="utf-8")
+            env = {
+                **os.environ,
+                "SHA": sha,
+                "FORCE_BUILD_DESKTOP": force,
+                "GITHUB_OUTPUT": str(out_file),
+            }
+            res = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", script],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, f"script failed: {res.stdout}\n{res.stderr}")
+            return out_file.read_text(encoding="utf-8").strip()
+
+        def git(repo: Path, *args: str) -> str:
+            res = subprocess.run(
+                ["git", *args],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+            return res.stdout.strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            git(repo, "init", "-b", "main")
+            git(repo, "config", "user.email", "ci@example.com")
+            git(repo, "config", "user.name", "CI")
+
+            # 1. No previous v* tag -> build_desktop=true
+            (repo / "README.md").write_text("init\n", encoding="utf-8")
+            git(repo, "add", "README.md")
+            git(repo, "commit", "-m", "init")
+            sha1 = git(repo, "rev-parse", "HEAD")
+            self.assertEqual(run_step(repo, sha1), "build_desktop=true")
+
+            git(repo, "tag", "v0.1.0", sha1)
+
+            # 2. Non-desktop change since v0.1.0 -> build_desktop=false
+            (repo / "README.md").write_text("v2\n", encoding="utf-8")
+            git(repo, "add", "README.md")
+            git(repo, "commit", "-m", "docs change")
+            sha2 = git(repo, "rev-parse", "HEAD")
+            self.assertEqual(run_step(repo, sha2), "build_desktop=false")
+
+            # 3. Forced via workflow_dispatch build_desktop=true -> build_desktop=true
+            self.assertEqual(run_step(repo, sha2, force="true"), "build_desktop=true")
+
+            # 4. web/public/icon-512.png change -> build_desktop=true
+            (repo / "web" / "public").mkdir(parents=True)
+            (repo / "web" / "public" / "icon-512.png").write_bytes(b"png")
+            git(repo, "add", "web/public/icon-512.png")
+            git(repo, "commit", "-m", "update png icon")
+            sha3 = git(repo, "rev-parse", "HEAD")
+            self.assertEqual(run_step(repo, sha3), "build_desktop=true")
+
+            git(repo, "tag", "v0.2.0", sha3)
+
+            # 5. desktop/ change since v0.2.0 -> build_desktop=true
+            (repo / "desktop").mkdir()
+            (repo / "desktop" / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+            git(repo, "add", "desktop/Cargo.toml")
+            git(repo, "commit", "-m", "update desktop")
+            sha4 = git(repo, "rev-parse", "HEAD")
+            self.assertEqual(run_step(repo, sha4), "build_desktop=true")
 
 
 class TestWorkflowTest(unittest.TestCase):

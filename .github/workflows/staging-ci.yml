@@ -49,7 +49,7 @@ jobs:
           else
             echo "mode=false" >> "$GITHUB_OUTPUT"
           fi
-          if printf '%s\n' "$changed" | grep -qE '^desktop/|^web/public/icon\.svg$'; then
+          if printf '%s\n' "$changed" | grep -qE '^desktop/|^web/public/icon(-[0-9]+)?\.(svg|png)$'; then
             echo "desktop=true" >> "$GITHUB_OUTPUT"
           else
             echo "desktop=false" >> "$GITHUB_OUTPUT"
@@ -287,11 +287,6 @@ jobs:
       - name: Check desktop workspace on macOS
         working-directory: desktop
         run: cargo check --workspace --target aarch64-apple-darwin
-      - name: Install SVG rasterizer for macOS app icon
-        run: |
-          if ! command -v rsvg-convert >/dev/null 2>&1; then
-            brew install librsvg
-          fi
       - name: Package and verify macOS .app and .dmg
         run: |
           desktop/macos/package-macos.sh \
