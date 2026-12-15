@@ -1,15 +1,20 @@
-import { Check, ChevronsUpDown, Pencil, Plus, Server } from "lucide-react";
+import { AlertTriangle, ArrowUpCircle, Check, ChevronsUpDown, Pencil, Plus, Server } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { evaluateServerCapabilities, type CapabilityReport } from "../app/capabilities";
 import {
   formatProfileHost,
   PROFILE_COLOR_STYLES,
+  type ServerMeta,
   type ServerProfile,
 } from "../app/profiles";
-import { cn } from "../ui";
+import { Badge, cn } from "../ui";
 
 export interface ProfileSwitcherProps {
   profiles: ServerProfile[];
   activeProfile: ServerProfile;
+  activeServerMeta?: ServerMeta | null;
+  activeMetaLegacy?: boolean;
+  appVersion?: string;
   collapsed?: boolean;
   compact?: boolean;
   onSelect: (id: string) => void;
@@ -24,10 +29,32 @@ function profileDisplayName(profile: ServerProfile): string {
   return profile.name;
 }
 
+function getProfileReport(
+  profile: ServerProfile,
+  activeProfileId: string,
+  activeServerMeta: ServerMeta | null | undefined,
+  activeMetaLegacy: boolean | undefined,
+  appVersion: string | undefined,
+): CapabilityReport {
+  const isActive = profile.id === activeProfileId;
+  const meta = isActive ? (activeServerMeta ?? profile.meta) : profile.meta;
+  const metaLegacy = isActive
+    ? Boolean(activeMetaLegacy || profile.metaLegacy)
+    : Boolean(profile.metaLegacy);
+  return evaluateServerCapabilities(meta, {
+    isRemote: Boolean(profile.url),
+    metaLegacy,
+    appVersion,
+  });
+}
+
 /** Workspace-style backend server switcher rendered at the top of the sidebar (or in Login/Offline gates). */
 export function ProfileSwitcher({
   profiles,
   activeProfile,
+  activeServerMeta,
+  activeMetaLegacy = false,
+  appVersion,
   collapsed = false,
   compact = false,
   onSelect,
@@ -58,6 +85,19 @@ export function ProfileSwitcher({
   const activeStyle = PROFILE_COLOR_STYLES[activeProfile.color] ?? PROFILE_COLOR_STYLES.primary;
   const activeTitle = profileDisplayName(activeProfile);
   const activeHost = formatProfileHost(activeProfile.url);
+  const activeReport = getProfileReport(
+    activeProfile,
+    activeProfile.id,
+    activeServerMeta,
+    activeMetaLegacy,
+    appVersion,
+  );
+  const activeIsFrontendOutdated = activeReport.status === "frontend_outdated";
+  const collapsedTitle = collapsed
+    ? activeReport.tooltip
+      ? `${activeTitle} (${activeHost}) · ${activeReport.tooltip}`
+      : `${activeTitle} (${activeHost})`
+    : activeReport.tooltip ?? undefined;
 
   return (
     <div
@@ -73,7 +113,7 @@ export function ProfileSwitcher({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={`서버 프로필 전환 (${activeTitle})`}
-        title={collapsed ? `${activeTitle} (${activeHost})` : undefined}
+        title={collapsedTitle}
         onClick={() => setOpen((cur) => !cur)}
         className={cn(
           "flex cursor-pointer items-center gap-2.5 rounded-lg border border-border bg-grey-50 px-2.5 py-2 text-left transition-colors hover:bg-grey-100 outline-none focus-visible:ring-2 focus-visible:ring-primary-200",
@@ -83,16 +123,42 @@ export function ProfileSwitcher({
       >
         <span
           aria-hidden="true"
-          className={cn("flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-xs font-bold text-white", activeStyle.dot)}
+          className={cn("relative flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-xs font-bold text-white", activeStyle.dot)}
         >
           {activeProfile.isDefault ? (
             <Server className="h-3.5 w-3.5" />
           ) : (
             activeTitle.slice(0, 1).toUpperCase()
           )}
+          {activeReport.hasWarning && (
+            <span
+              className={cn(
+                "absolute -top-1 -right-1 hidden h-2.5 w-2.5 rounded-full border border-surface",
+                activeIsFrontendOutdated ? "bg-info-500" : "bg-warning-500",
+                collapsed && "lg:block",
+              )}
+            />
+          )}
         </span>
         <span className={cn("min-w-0 flex-1", collapsed && "lg:hidden")}>
-          <span className="block truncate text-xs font-semibold text-text-main">{activeTitle}</span>
+          <span className="flex items-center gap-1.5">
+            <span className="truncate text-xs font-semibold text-text-main">{activeTitle}</span>
+            {activeReport.hasWarning && activeReport.shortBadgeLabel && (
+              <Badge
+                status={activeIsFrontendOutdated ? "info" : "warning"}
+                title={activeReport.tooltip ?? undefined}
+                data-profile-compat-trigger={activeReport.status}
+                className="shrink-0 px-1.5 py-0 text-[10px]"
+              >
+                {activeIsFrontendOutdated ? (
+                  <ArrowUpCircle className="h-2.5 w-2.5 shrink-0" />
+                ) : (
+                  <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                )}
+                <span>{activeReport.shortBadgeLabel}</span>
+              </Badge>
+            )}
+          </span>
           <span className="block truncate font-mono text-[11px] text-text-muted">{activeHost}</span>
         </span>
         <ChevronsUpDown className={cn("h-4 w-4 shrink-0 text-text-muted", collapsed && "lg:hidden")} />
@@ -116,6 +182,14 @@ export function ProfileSwitcher({
               const selected = profile.id === activeProfile.id;
               const title = profileDisplayName(profile);
               const host = formatProfileHost(profile.url);
+              const report = getProfileReport(
+                profile,
+                activeProfile.id,
+                activeServerMeta,
+                activeMetaLegacy,
+                appVersion,
+              );
+              const isFrontendOutdated = report.status === "frontend_outdated";
               return (
                 <div
                   key={profile.id}
@@ -128,6 +202,7 @@ export function ProfileSwitcher({
                     type="button"
                     role="menuitemradio"
                     aria-checked={selected}
+                    title={report.tooltip ?? undefined}
                     onClick={() => {
                       setOpen(false);
                       onSelect(profile.id);
@@ -139,10 +214,27 @@ export function ProfileSwitcher({
                       className={cn("h-2.5 w-2.5 shrink-0 rounded-full", style.dot)}
                     />
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-xs font-semibold text-text-main">
-                        {title}
-                        {profile.isDefault && (
-                          <span className="ml-1.5 font-normal text-text-muted">(기본)</span>
+                      <span className="flex items-center gap-1.5">
+                        <span className="truncate text-xs font-semibold text-text-main">
+                          {title}
+                          {profile.isDefault && (
+                            <span className="ml-1 font-normal text-text-muted">(기본)</span>
+                          )}
+                        </span>
+                        {report.hasWarning && report.shortBadgeLabel && (
+                          <Badge
+                            status={isFrontendOutdated ? "info" : "warning"}
+                            title={report.tooltip ?? undefined}
+                            data-profile-compat={report.status}
+                            className="shrink-0 px-1.5 py-0 text-[10px]"
+                          >
+                            {isFrontendOutdated ? (
+                              <ArrowUpCircle className="h-2.5 w-2.5 shrink-0" />
+                            ) : (
+                              <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                            )}
+                            <span>{report.shortBadgeLabel}</span>
+                          </Badge>
                         )}
                       </span>
                       <span className="block truncate font-mono text-[11px] text-text-muted">

@@ -1,6 +1,20 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
+
+export function resolveAppVersion() {
+  const envVersion = process.env.TP_RELEASE_VERSION?.trim();
+  if (envVersion) return envVersion;
+  try {
+    return execFileSync("git", ["describe", "--tags", "--match", "v*", "--always"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return "";
+  }
+}
 
 function collectDistFiles(dir, out = []) {
   if (!existsSync(dir)) return out;
