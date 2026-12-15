@@ -804,6 +804,7 @@ pub fn setting_row(
         .child(div().flex_1().min_w_0().child(control))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_save_bar(
     id_prefix: &'static str,
     dirty: bool,
@@ -2384,6 +2385,7 @@ pub fn render_app_update_card(
 // Global Settings View
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn render_role_agent_picker(
     role: &'static str,
     title: &'static str,
@@ -2742,6 +2744,111 @@ pub fn render_settings_view(
                                     let btn = if server_theme == id { btn.primary() } else { btn.secondary() };
                                     btn.on_click(cx.listener(move |this, _, _, cx| {
                                         this.global_settings_state.draft.theme = val.clone();
+                                        cx.notify();
+                                    }))
+                                }))
+                                .into_any_element(),
+                            palette,
+                        )),
+                    )
+                })
+                .into_any_element()
+        }
+        (_, GlobalSettingsSection::Notifications) => {
+            let tray_on = shell.minimize_to_tray;
+            let native_notif_on = shell.native_notifications_enabled;
+            let cur = st
+                .draft
+                .notifications
+                .as_ref()
+                .and_then(|n| n.push_min_priority)
+                .unwrap_or(NotificationPriority::Action);
+            let tray_label = if cfg!(target_os = "macos") {
+                "창 닫기 시 메뉴바에 상주"
+            } else {
+                "창 닫기 시 시스템 트레이에 상주"
+            };
+            let tray_desc = if cfg!(target_os = "macos") {
+                "창을 닫아도 앱을 종료하지 않고 상단 메뉴바에서 백그라운드 알림을 계속 받아요. (기본 켜짐)"
+            } else {
+                "창을 닫아도 앱을 종료하지 않고 시스템 트레이에서 백그라운드 알림을 계속 받아요. (기본 켜짐)"
+            };
+            v_flex()
+                .gap_4()
+                .child(
+                    section_card(
+                        "데스크톱 앱 알림 · 트레이 상주",
+                        Some("이 기기의 데스크톱 앱에만 즉시 적용되는 설정이에요.".to_string()),
+                        None,
+                        palette,
+                    )
+                    .child(setting_row(
+                        "OS 네이티브 알림",
+                        Some(
+                            "연결된 모든 서버에서 최소 중요도(push_min_priority) 이상인 새 알림과 미읽음 채팅이 오면 OS 알림을 띄우고, 클릭 시 해당 서버·화면으로 바로 이동해요."
+                                .to_string(),
+                        ),
+                        {
+                            let btn = Button::new("desktop-native-notifications")
+                                .small()
+                                .label(if native_notif_on { "켜짐" } else { "꺼짐" });
+                            let btn = if native_notif_on {
+                                btn.primary()
+                            } else {
+                                btn.secondary()
+                            };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_native_notifications_enabled(!native_notif_on, cx);
+                            }))
+                            .into_any_element()
+                        },
+                        palette,
+                    ))
+                    .child(setting_row(
+                        tray_label,
+                        Some(tray_desc.to_string()),
+                        {
+                            let btn = Button::new("desktop-minimize-to-tray")
+                                .small()
+                                .label(if tray_on { "켜짐" } else { "꺼짐" });
+                            let btn = if tray_on {
+                                btn.primary()
+                            } else {
+                                btn.secondary()
+                            };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_minimize_to_tray(!tray_on, cx);
+                            }))
+                            .into_any_element()
+                        },
+                        palette,
+                    )),
+                )
+                .when(st.config.is_some(), |col| {
+                    col.child(
+                        section_card(
+                            "서버 알림 기준",
+                            Some("활성 서버에서 알림을 띄울 최소 중요도를 정해요. 수신함 목록과 배지 기준은 바뀌지 않아요.".to_string()),
+                            None,
+                            palette,
+                        )
+                        .child(setting_row(
+                            "최소 중요도",
+                            Some("기본값은 조치 필요 이상이에요.".to_string()),
+                            h_flex()
+                                .gap_2()
+                                .children([
+                                    (NotificationPriority::Info, "모든 알림 (정보 이상)"),
+                                    (NotificationPriority::Action, "조치 필요 이상"),
+                                    (NotificationPriority::Urgent, "긴급만"),
+                                ].into_iter().map(|(p, label)| {
+                                    let btn = Button::new(format!("notif-prio-{label}")).small().label(label);
+                                    let btn = if cur == p { btn.primary() } else { btn.secondary() };
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.global_settings_state.draft.notifications =
+                                            Some(tp_core::NotificationsGlobalConf {
+                                                push_min_priority: Some(p),
+                                            });
                                         cx.notify();
                                     }))
                                 }))
@@ -3601,44 +3708,6 @@ pub fn render_settings_view(
                     }))
                     .into_any_element()
                 },
-                palette,
-            ))
-            .into_any_element()
-        }
-        (Some(_), GlobalSettingsSection::Notifications) => {
-            let cur = st
-                .draft
-                .notifications
-                .as_ref()
-                .and_then(|n| n.push_min_priority)
-                .unwrap_or(NotificationPriority::Action);
-            section_card(
-                "알림",
-                Some("알림을 띄울 최소 중요도를 정해요. 수신함 목록과 배지 기준은 바뀌지 않아요.".to_string()),
-                None,
-                palette,
-            )
-            .child(setting_row(
-                "최소 중요도",
-                Some("기본값은 조치 필요 이상이에요.".to_string()),
-                h_flex()
-                    .gap_2()
-                    .children([
-                        (NotificationPriority::Info, "모든 알림 (정보 이상)"),
-                        (NotificationPriority::Action, "조치 필요 이상"),
-                        (NotificationPriority::Urgent, "긴급만"),
-                    ].into_iter().map(|(p, label)| {
-                        let btn = Button::new(format!("notif-prio-{label}")).small().label(label);
-                        let btn = if cur == p { btn.primary() } else { btn.secondary() };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                            this.global_settings_state.draft.notifications =
-                                Some(tp_core::NotificationsGlobalConf {
-                                    push_min_priority: Some(p),
-                                });
-                            cx.notify();
-                        }))
-                    }))
-                    .into_any_element(),
                 palette,
             ))
             .into_any_element()

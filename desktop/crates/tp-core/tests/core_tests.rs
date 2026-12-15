@@ -4311,3 +4311,411 @@ async fn check_log_and_instruction_file_match_backend_contract() {
     let reqs = recorded.lock().unwrap();
     assert_eq!(reqs.len(), 5);
 }
+
+#[test]
+fn native_notification_tracker_deduplicates_filters_priority_and_resolves_deeplinks() {
+    use tp_core::{
+        InboxDestination, InboxItem, InboxNotification, InboxResponse, InboxTarget,
+        MultiInboxProfileInput, MultiInboxSnapshot, NativeNotificationTracker,
+        NotificationPriority, ProfileColor, ProfileConnectionStatus, ProfileInboxState,
+        ServerProfile, resolve_notification_deeplink, summarize_profile_inbox,
+    };
+
+    let prod = ServerProfile {
+        id: "prod".into(),
+        name: "운영 서버".into(),
+        url: "https://prod.example.com".into(),
+        color: ProfileColor::Primary,
+        login: Some("dev".into()),
+        meta: None,
+        meta_legacy: false,
+    };
+    let local = ServerProfile {
+        id: "local".into(),
+        name: "로컬 서버".into(),
+        url: "http://127.0.0.1:43032".into(),
+        color: ProfileColor::Success,
+        login: None,
+        meta: None,
+        meta_legacy: false,
+    };
+    let inputs = vec![
+        MultiInboxProfileInput::new(prod.clone(), Some("tok".into())),
+        MultiInboxProfileInput::new(local.clone(), None),
+    ];
+
+    let make_alert =
+        |id: i64, kind: &str, title: &str, body: &str, href: &str, prio: Option<NotificationPriority>| {
+            InboxNotification {
+                id,
+                kind: kind.into(),
+                priority: prio,
+                title: title.into(),
+                body: body.into(),
+                href: href.into(),
+                ticket_gid: Some(format!("gid-{id}")),
+                ticket_key: Some(format!("TP-{id}")),
+                ts: "2026-12-15T10:00:00Z".into(),
+                ..Default::default()
+            }
+        };
+    let make_chat = |id: &str, project_id: &str, project: &str, title: &str, unread: i64, last_id: i64| {
+        InboxItem {
+            id: id.into(),
+            project_id: project_id.into(),
+            project: project.into(),
+            title: title.into(),
+            unread,
+            last_id,
+            preview: format!("메시지 #{last_id}"),
+            failed: false,
+            at: "2026-12-15T10:00:00Z".into(),
+        }
+    };
+    let make_online_state = |profile_id: &str, resp: InboxResponse| {
+        let badge = summarize_profile_inbox(Some(&resp));
+        ProfileInboxState {
+            profile_id: profile_id.into(),
+            status: ProfileConnectionStatus::Online,
+            data: Some(resp),
+            badge,
+            error: String::new(),
+            updated_at_ms: Some(1),
+            stream_connected: true,
+        }
+    };
+
+    let mut tracker = NativeNotificationTracker::new();
+
+    // 1. Initial baseline snapshot seeds existing alerts & chats without firing OS notifications.
+    let mut states = HashMap::new();
+    states.insert(
+        "prod".into(),
+        make_online_state(
+            "prod",
+            InboxResponse {
+                items: vec![make_chat("conv-1", "app", "앱", "질문", 1, 10)],
+                notifications: vec![make_alert(
+                    1,
+                    "blocked",
+                    "기존 막힘",
+                    "답변 필요",
+                    "#projects/app/blocked/gid-1",
+                    Some(NotificationPriority::Urgent),
+                )],
+                notifications_push_min_priority: Some(NotificationPriority::Action),
+                ..Default::default()
+            },
+        ),
+    );
+    states.insert(
+        "local".into(),
+        make_online_state(
+            "local",
+            InboxResponse {
+                items: vec![],
+                notifications: vec![],
+                notifications_push_min_priority: Some(NotificationPriority::Urgent),
+                ..Default::default()
+            },
+        ),
+    );
+    let snap1 = MultiInboxSnapshot {
+        profiles: inputs.clone(),
+        states: states.clone(),
+    };
+    assert!(tracker.ingest_snapshot(&snap1, true).is_empty());
+
+    // 2. Subsequent snapshot with mixed priorities across both profiles:
+    //    - prod (min=Action): Urgent blocked + Action routine_failed/ms_ready + Info deploy_done (filtered out) + new unread chat
+    //    - local (min=Urgent): Action review_approved (filtered out) + Urgent routine_failed + unread chat (filtered out because min=Urgent)
+    states.insert(
+        "prod".into(),
+        make_online_state(
+            "prod",
+            InboxResponse {
+                items: vec![make_chat("conv-1", "app", "앱", "질문", 2, 11)],
+                notifications: vec![
+                    make_alert(
+                        1,
+                        "blocked",
+                        "기존 막힘",
+                        "답변 필요",
+                        "#projects/app/blocked/gid-1",
+                        Some(NotificationPriority::Urgent),
+                    ),
+                    make_alert(
+                        2,
+                        "blocked",
+                        "TP-2 답변 필요",
+                        "DB 스키마 확인",
+                        "#projects/app/blocked/gid-2",
+                        Some(NotificationPriority::Urgent),
+                    ),
+                    make_alert(
+                        3,
+                        "ms_ready",
+                        "마일스톤 완료 대기",
+                        "모든 하위 티켓 완료",
+                        "#milestones/ms-42",
+                        Some(NotificationPriority::Action),
+                    ),
+                    make_alert(
+                        4,
+                        "deploy_done",
+                        "배포 완료",
+                        "staging 배포 완료",
+                        "#release",
+                        Some(NotificationPriority::Info),
+                    ),
+                ],
+                notifications_push_min_priority: Some(NotificationPriority::Action),
+                ..Default::default()
+            },
+        ),
+    );
+    states.insert(
+        "local".into(),
+        make_online_state(
+            "local",
+            InboxResponse {
+                items: vec![make_chat("conv-2", "core", "코어", "채팅", 1, 5)],
+                notifications: vec![
+                    make_alert(
+                        10,
+                        "review_approved",
+                        "리뷰 승인",
+                        "PR #10 승인",
+                        "#board/TP-10",
+                        Some(NotificationPriority::Action),
+                    ),
+                    make_alert(
+                        11,
+                        "routine_failed",
+                        "자동화 실패",
+                        "야간 점검 실패",
+                        "#automations/rt-1/runs/99",
+                        Some(NotificationPriority::Urgent),
+                    ),
+                ],
+                notifications_push_min_priority: Some(NotificationPriority::Urgent),
+                ..Default::default()
+            },
+        ),
+    );
+    let snap2 = MultiInboxSnapshot {
+        profiles: inputs.clone(),
+        states: states.clone(),
+    };
+    let emitted = tracker.ingest_snapshot(&snap2, true);
+    assert_eq!(emitted.len(), 4);
+
+    // Urgent items come first, titles include server profile name.
+    assert_eq!(emitted[0].priority, NotificationPriority::Urgent);
+    assert_eq!(emitted[1].priority, NotificationPriority::Urgent);
+    assert!(emitted.iter().any(|n| n.title == "[운영 서버] TP-2 답변 필요"));
+    assert!(emitted.iter().any(|n| n.title == "[로컬 서버] 자동화 실패"));
+    assert!(emitted.iter().any(|n| n.title == "[운영 서버] 마일스톤 완료 대기"));
+    assert!(emitted.iter().any(|n| n.title == "[운영 서버] 앱 · 질문"));
+    // Info alert on prod, Action alert & chat on local (min=Urgent) must be filtered out.
+    assert!(!emitted.iter().any(|n| n.tag == "tp:alert:prod:4"));
+    assert!(!emitted.iter().any(|n| n.tag == "tp:alert:local:10"));
+    assert!(!emitted.iter().any(|n| n.tag.starts_with("tp:chat:local:")));
+
+    // 3. Re-ingesting the same snapshot emits nothing (deduplication).
+    assert!(tracker.ingest_snapshot(&snap2, true).is_empty());
+
+    // 4. Temporary offline -> online reconnect does not re-emit previously seen notifications.
+    let mut offline_states = states.clone();
+    offline_states.insert(
+        "prod".into(),
+        ProfileInboxState::empty("prod", ProfileConnectionStatus::Offline, "timeout"),
+    );
+    let snap_offline = MultiInboxSnapshot {
+        profiles: inputs.clone(),
+        states: offline_states,
+    };
+    assert!(tracker.ingest_snapshot(&snap_offline, true).is_empty());
+    assert!(tracker.ingest_snapshot(&snap2, true).is_empty());
+
+    // 5. Deep-link resolution from clicked notification tags.
+    let profiles = vec![prod.clone(), local.clone()];
+    let blocked_target = tracker
+        .resolve_click_target("tp:alert:prod:2")
+        .expect("blocked target");
+    let blocked_plan = resolve_notification_deeplink(&blocked_target, Some("local"), &profiles);
+    assert!(blocked_plan.switched_profile);
+    assert_eq!(blocked_plan.target_profile_id, "prod");
+    assert_eq!(
+        blocked_plan.destination,
+        InboxDestination::BoardTicket {
+            ticket_gid: Some("gid-2".into()),
+            ticket_key: Some("TP-2".into()),
+            project_id: Some("app".into()),
+            hash: "#projects/app/blocked/gid-2".into(),
+        }
+    );
+
+    let auto_target = tracker
+        .resolve_click_target("tp:alert:local:11")
+        .expect("automation target");
+    let auto_plan = resolve_notification_deeplink(&auto_target, Some("prod"), &profiles);
+    assert!(auto_plan.switched_profile);
+    assert_eq!(auto_plan.target_profile_id, "local");
+    assert_eq!(
+        auto_plan.destination,
+        InboxDestination::WebRoute {
+            tab: "automations".into(),
+            sub: "rt-1/runs/99".into(),
+            hash: "#automations/rt-1/runs/99".into(),
+        }
+    );
+
+    let chat_target = tracker
+        .resolve_click_target("tp:chat:prod:conv-1:11")
+        .expect("chat target");
+    assert!(matches!(chat_target, InboxTarget::Chat { last_id: 11, .. }));
+    let chat_plan = resolve_notification_deeplink(&chat_target, Some("prod"), &profiles);
+    assert!(!chat_plan.switched_profile);
+    assert_eq!(
+        chat_plan.destination,
+        InboxDestination::Chat {
+            project_id: "app".into(),
+            conversation_id: Some("conv-1".into()),
+            hash: "#projects/app/chat/conv-1".into(),
+        }
+    );
+
+    // 6. Disabling notifications suppresses emission while advancing cursors so re-enabling won't replay.
+    states.insert(
+        "prod".into(),
+        make_online_state(
+            "prod",
+            InboxResponse {
+                items: vec![],
+                notifications: vec![make_alert(
+                    5,
+                    "blocked",
+                    "무음 중 막힘",
+                    "body",
+                    "#board/TP-5",
+                    Some(NotificationPriority::Urgent),
+                )],
+                notifications_push_min_priority: Some(NotificationPriority::Action),
+                ..Default::default()
+            },
+        ),
+    );
+    let snap3 = MultiInboxSnapshot {
+        profiles: inputs,
+        states,
+    };
+    assert!(tracker.ingest_snapshot(&snap3, false).is_empty());
+    assert!(tracker.ingest_snapshot(&snap3, true).is_empty());
+}
+
+#[test]
+fn tray_badge_summary_and_profile_store_tray_notification_preferences() {
+    use tp_core::{
+        MemoryConfigBackend, MemoryTokenStore, MultiInboxProfileInput, MultiInboxSnapshot,
+        ProfileColor, ProfileConnectionStatus, ProfileInboxBadge, ProfileInboxState, ProfileStore,
+        ServerProfile, summarize_tray_badge,
+    };
+
+    let p1 = ServerProfile {
+        id: "p1".into(),
+        name: "A".into(),
+        url: "https://a.example.com".into(),
+        color: ProfileColor::Primary,
+        login: None,
+        meta: None,
+        meta_legacy: false,
+    };
+    let p2 = ServerProfile {
+        id: "p2".into(),
+        name: "B".into(),
+        url: "https://b.example.com".into(),
+        color: ProfileColor::Info,
+        login: None,
+        meta: None,
+        meta_legacy: false,
+    };
+    let mut states = HashMap::new();
+    states.insert(
+        "p1".into(),
+        ProfileInboxState {
+            profile_id: "p1".into(),
+            status: ProfileConnectionStatus::Online,
+            data: None,
+            badge: ProfileInboxBadge {
+                urgent: 2,
+                action: 1,
+                info: 5,
+                actionable: 3,
+                chat_unread: 4,
+                chat_threads: 1,
+                total_badge_count: 7,
+            },
+            error: String::new(),
+            updated_at_ms: Some(1),
+            stream_connected: true,
+        },
+    );
+    states.insert(
+        "p2".into(),
+        ProfileInboxState {
+            profile_id: "p2".into(),
+            status: ProfileConnectionStatus::Offline,
+            data: None,
+            badge: ProfileInboxBadge {
+                urgent: 9,
+                action: 9,
+                info: 0,
+                actionable: 18,
+                chat_unread: 9,
+                chat_threads: 1,
+                total_badge_count: 27,
+            },
+            error: "down".into(),
+            updated_at_ms: None,
+            stream_connected: false,
+        },
+    );
+    let snap = MultiInboxSnapshot {
+        profiles: vec![
+            MultiInboxProfileInput::new(p1, Some("t1".into())),
+            MultiInboxProfileInput::new(p2, Some("t2".into())),
+        ],
+        states,
+    };
+    let summary = summarize_tray_badge(&snap);
+    assert_eq!(summary.urgent, 2);
+    assert_eq!(summary.action, 1);
+    assert_eq!(summary.chat_unread, 4);
+    assert_eq!(summary.total_attention, 7);
+    assert_eq!(summary.badge_text.as_deref(), Some("7"));
+    assert_eq!(summary.tooltip, "toothpaste — 긴급 2 · 조치 1 · 채팅 4");
+
+    // ProfileStore persistence for minimize_to_tray & native_notifications_enabled (defaults true)
+    let cfg = Arc::new(MemoryConfigBackend::new());
+    let toks = Arc::new(MemoryTokenStore::new());
+    let store = ProfileStore::open(cfg.clone(), toks.clone()).expect("open");
+    assert!(store.minimize_to_tray());
+    assert!(store.native_notifications_enabled());
+    assert!(!store.set_minimize_to_tray(false).expect("set tray"));
+    assert!(
+        !store
+            .set_native_notifications_enabled(false)
+            .expect("set notif")
+    );
+
+    let reloaded = ProfileStore::open(cfg, toks).expect("reload");
+    assert!(!reloaded.minimize_to_tray());
+    assert!(!reloaded.native_notifications_enabled());
+    assert!(reloaded.set_minimize_to_tray(true).expect("restore tray"));
+    assert!(
+        reloaded
+            .set_native_notifications_enabled(true)
+            .expect("restore notif")
+    );
+}

@@ -24,6 +24,7 @@ mod start_update_view;
 mod switcher;
 mod theme;
 mod tickets_view;
+mod tray;
 mod ui;
 mod usage_card;
 
@@ -88,28 +89,36 @@ fn command_palette_key_bindings() -> Vec<KeyBinding> {
 }
 
 fn main() {
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            cx.bind_keys(zoom_key_bindings());
-            cx.bind_keys(command_palette_key_bindings());
-            apply_tp_theme(ThemePreference::System, DEFAULT_UI_SCALE_PERCENT, None, cx);
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    app.on_reopen(|cx| {
+        cx.activate(true);
+        if let Some(window) = cx.windows().first().copied() {
+            let _ = window.update(cx, |_, window, _| {
+                window.activate_window();
+            });
+        }
+    });
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        cx.set_app_identity("dev.toothpaste.desktop", "toothpaste");
+        cx.bind_keys(zoom_key_bindings());
+        cx.bind_keys(command_palette_key_bindings());
+        apply_tp_theme(ThemePreference::System, DEFAULT_UI_SCALE_PERCENT, None, cx);
 
-            let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
-            let options = main_window_options(bounds);
+        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        let options = main_window_options(bounds);
 
-            gpui_kit::open_window(options, cx, |window, cx| {
-                apply_tp_theme(
-                    ThemePreference::System,
-                    DEFAULT_UI_SCALE_PERCENT,
-                    Some(window),
-                    cx,
-                );
-                cx.new(|cx| DesktopShell::new(window, cx))
-            })
-            .detach_and_log_err(cx);
-        });
+        gpui_kit::open_window(options, cx, |window, cx| {
+            apply_tp_theme(
+                ThemePreference::System,
+                DEFAULT_UI_SCALE_PERCENT,
+                Some(window),
+                cx,
+            );
+            cx.new(|cx| DesktopShell::new(window, cx))
+        })
+        .detach_and_log_err(cx);
+    });
 }
 
 #[cfg(test)]

@@ -579,9 +579,9 @@ pub fn format_routine_schedule(
     match kind {
         RoutineScheduleKind::Interval => {
             let mins = spec.every_min.unwrap_or(0);
-            if mins > 0 && mins % 1440 == 0 {
+            if mins > 0 && mins.is_multiple_of(1440) {
                 format!("{}일마다{tz_suffix}", mins / 1440)
-            } else if mins > 0 && mins % 60 == 0 {
+            } else if mins > 0 && mins.is_multiple_of(60) {
                 format!("{}시간마다{tz_suffix}", mins / 60)
             } else {
                 format!("{mins}분마다{tz_suffix}")
