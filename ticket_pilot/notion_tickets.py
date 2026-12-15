@@ -308,6 +308,169 @@ def _milestone_parent(client, page, column, source, cache):
         return cache[page_id]
 
 
+def _page_status(page, status_col):
+    if not status_col:
+        return None, None
+    status_prop = (page.get("properties") or {}).get(status_col["name"], {})
+    status_val = status_prop.get(status_col["type"]) if status_prop.get("type") == status_col["type"] else None
+    if isinstance(status_val, dict):
+        return status_val.get("id"), status_val.get("name")
+    return None, None
+
+
+def _milestone_project_config(con, parent_gid, *, project_id=None):
+    if project_id:
+        return project_id, project_config(con, project_id)
+    row = con.execute(
+        """SELECT project_gid FROM tickets
+           WHERE parent_gid=? AND project_gid LIKE 'notion:%'
+           ORDER BY (gid LIKE 'ms:notion:%') DESC, (completed=0 AND assigned=1) DESC, gid LIMIT 1""",
+        (parent_gid,),
+    ).fetchone()
+    if row and row["project_gid"]:
+        pid = row["project_gid"].removeprefix("notion:")
+        return pid, project_config(con, pid)
+    for pid, ms_map in (meta_get(con, SYNC_STATE, {}).get("milestones") or {}).items():
+        if isinstance(ms_map, dict) and parent_gid in ms_map:
+            return pid, project_config(con, pid)
+    return None, None
+
+
+def _format_external_subtask_item(item):
+    who = ", ".join(item["assignees"]) if item["assignees"] else "담당자 없음"
+    meta = f"{who} · {item['status']}" if item.get("status") else who
+    return f"{item['title']} ({meta})"
+
+
+def _format_external_subtasks_summary(items):
+    if not items:
+        return "", "", ""
+    labels = [_format_external_subtask_item(item) for item in items]
+    summary = ", ".join(labels[:3]) + (f" 외 {len(labels) - 3}개" if len(labels) > 3 else "")
+    detail_lines = [f"- {label}" for label in labels[:10]]
+    if len(labels) > 10:
+        detail_lines.append(f"- 외 {len(labels) - 10}개")
+    detail = "\n".join(detail_lines)
+    warning = f"다른 담당자 작업 {len(items)}개 진행 중\n{detail}"
+    return summary, detail, warning
+
+
+def _resolve_assignees(client, entries, people_cache):
+    if any(pid and not pname for pid, pname in entries) and people_cache is None:
+        try:
+            people_cache = {p["id"]: p["name"] for p in client.people() if p.get("id") and p.get("name")}
+        except notion.NotionError:
+            people_cache = {}
+    names = []
+    for pid, pname in entries:
+        name = pname or (people_cache.get(pid) if pid and people_cache is not None else None) or (pid[:8] if pid else None)
+        if name and name not in names:
+            names.append(name)
+    return names, people_cache
+
+
+def _fetch_milestone_subtasks(con, parent_gid, *, project_id=None, cfg=None, client=None):
+    """Fetch all active Notion subtask pages linked to `parent_gid`, ignoring assignee/tag/status filters."""
+    if not parent_gid or not parent_gid.startswith("notion:"):
+        return [], None
+    page_id = parent_gid.removeprefix("notion:")
+    if not notion.valid_id(page_id):
+        return [], None
+    if cfg is None:
+        _, cfg = _milestone_project_config(con, parent_gid, project_id=project_id)
+    if not cfg or not (
+        cfg.get("data_source_id")
+        and cfg.get("milestone_data_source_id")
+        and notion_membership.milestone_property(cfg)
+    ):
+        return [], None
+    if client is None:
+        if not cfg.get("connection_id"):
+            return [], None
+        client = notion.Client(con, cfg["connection_id"])
+    schema = {col["id"]: col for col in client.properties(cfg["data_source_id"])}
+    milestone_col = notion_membership.relation_column(schema, cfg, "milestone")
+    if not milestone_col:
+        return [], client
+    kinds = saved_milestone_kinds(con, cfg["data_source_id"]) | milestone_kinds([cfg], cfg["data_source_id"])
+    tag_filters = milestone_tag_filters(schema, kinds) if kinds else {}
+    status_col = column(schema, cfg, "status")
+    done_option = (cfg.get("stage_statuses") or {}).get("done")
+    people_col = column(schema, cfg, "people")
+    body = {
+        "result_type": "page",
+        "filter": {"property": milestone_col["name"], "relation": {"contains": page_id}},
+    }
+    items = []
+    for page in client.items(f"/data_sources/{cfg['data_source_id']}/query", body):
+        if not notion.active_page(page):
+            continue
+        cid = page.get("id")
+        if not notion.valid_id(cid) or cid == page_id:
+            continue
+        if tag_filters and any(tagged(page) for tagged in tag_filters.values()):
+            continue
+        props = page.get("properties") or {}
+        status_id, status_name = _page_status(page, status_col)
+        completed = bool(done_option and status_id == done_option)
+        entries = []
+        if people_col:
+            people_prop = props.get(people_col["name"], {})
+            if people_prop.get("type") == "people":
+                for person in people_prop.get("people") or ():
+                    if isinstance(person, dict):
+                        pid = person.get("id")
+                        pname = person.get("name")
+                        entries.append((
+                            pid if isinstance(pid, str) else None,
+                            pname.strip() if isinstance(pname, str) and pname.strip() else None,
+                        ))
+        items.append({
+            "gid": f"notion:{cid}",
+            "key": ticket_key(cid),
+            "title": notion.page_title(page) or "제목 없음",
+            "url": page.get("url") or f"https://www.notion.so/{cid.replace('-', '')}",
+            "status": status_name,
+            "status_id": status_id,
+            "completed": completed,
+            "assignee_ids": [pid for pid, _ in entries if pid],
+            "assignees": [pname for _, pname in entries if pname],
+            "_assignee_entries": entries,
+        })
+    return items, client
+
+
+def milestone_subtasks(con, parent_gid, *, project_id=None, cfg=None, client=None):
+    """Return all active Notion subtasks linked to `parent_gid` without assignee/tag/status filters."""
+    items, _ = _fetch_milestone_subtasks(con, parent_gid, project_id=project_id, cfg=cfg, client=client)
+    return [{k: v for k, v in item.items() if k != "_assignee_entries"} for item in items]
+
+
+def external_unfinished_milestone_subtasks(con, parent_gid, *, project_id=None, cfg=None, client=None):
+    """Return summary and detail for active, unfinished Notion subtasks not tracked by ticket-pilot."""
+    items, client = _fetch_milestone_subtasks(con, parent_gid, project_id=project_id, cfg=cfg, client=client)
+    if not items:
+        return {"count": 0, "items": [], "summary": "", "detail": "", "warning": ""}
+    tracked_gids = {str(s["gid"]) for s in milestone.subtasks(con, parent_gid)}
+    kept = [item for item in items if not item["completed"] and item["gid"] not in tracked_gids]
+    if not kept:
+        return {"count": 0, "items": [], "summary": "", "detail": "", "warning": ""}
+    people_cache = None
+    out = []
+    for item in kept:
+        assignees, people_cache = _resolve_assignees(client, item["_assignee_entries"], people_cache)
+        out.append({
+            "gid": item["gid"],
+            "key": item["key"],
+            "title": item["title"],
+            "url": item["url"],
+            "status": item["status"],
+            "assignees": assignees,
+        })
+    summary, detail, warning = _format_external_subtasks_summary(out)
+    return {"count": len(out), "items": out, "summary": summary, "detail": detail, "warning": warning}
+
+
 def _blocked_by_deps(client, page, col, cfg, schema, cache):
     prop = page["properties"].get(col["name"], {})
     if prop.get("type") != "relation" or not isinstance(prop.get("relation"), list):
@@ -333,10 +496,9 @@ def _blocked_by_deps(client, page, col, cfg, schema, cache):
             cache[dep_id] = dep_page
         dep_page = cache[dep_id]
         completed = not notion.active_page(dep_page)
-        if not completed and status_col:
-            status_prop = dep_page["properties"].get(status_col["name"], {})
-            status_val = status_prop.get(status_col["type"]) if status_prop.get("type") == status_col["type"] else None
-            if isinstance(status_val, dict) and status_val.get("id") == done_option:
+        if not completed and done_option:
+            status_id, _ = _page_status(dep_page, status_col)
+            if status_id == done_option:
                 completed = True
         deps.append({"gid": f"notion:{dep_id}", "name": notion.page_title(dep_page) or "제목 없음", "completed": completed})
     return deps

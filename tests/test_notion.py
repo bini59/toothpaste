@@ -195,6 +195,19 @@ class NotionFixture:
                     rows = [r for r in rows if f["title"]["contains"] in notion.plain(r["properties"][column]["title"])]
                 elif "multi_select" in f:
                     rows = [r for r in rows if f["multi_select"]["contains"] in [v["name"] for v in r["properties"][column]["multi_select"]]]
+                elif "relation" in f:
+                    target_id = f["relation"]["contains"]
+                    schema = self.props_by_source.get(source, self.props)
+                    col_id = schema[column]["id"]
+
+                    def _has_rel(row):
+                        prop = row["properties"].get(column, {})
+                        rel_path = f"/pages/{row['id']}/properties/{col_id}"
+                        if prop.get("has_more") and rel_path in self.relation_items:
+                            return target_id in self.relation_items[rel_path]
+                        return target_id in [v["id"] for v in prop.get("relation", [])]
+
+                    rows = [r for r in rows if _has_rel(r)]
                 else:
                     kind = "status" if "status" in f else "select"
                     rows = [r for r in rows if f[kind]["equals"] == (r["properties"][column][kind] or {}).get("name")]

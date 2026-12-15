@@ -131,6 +131,77 @@ test("Milestones List filters empty teammate milestones and collapses completed/
     const closedDetailHtml = renderToStaticMarkup(createElement(Milestones, { s, I, projects: null, sub: "notion:ms-closed", ...actions }));
     assert.match(closedDetailHtml, /닫힌 항목 B/);
     assert.doesNotMatch(closedDetailHtml, /<button[^>]*>마일스톤 작업 완료<\/button>|dev 서버/);
+
+    // Other-assignee unfinished subtasks warning renders count, items, assignees, status, and confirmation actions
+    const { OtherSubtasksWarning } = await vite.ssrLoadModule("/src/views/Milestones.tsx");
+    const warningHtml = renderToStaticMarkup(
+      createElement(OtherSubtasksWarning, {
+        count: 2,
+        subtasks: [
+          {
+            gid: "notion:ext-1",
+            key: "NT-EXT1",
+            title: "타 담당자 API 구현",
+            url: "https://notion.so/ext1",
+            status: "진행 중",
+            assignees: ["서준"],
+          },
+          {
+            gid: "notion:ext-2",
+            key: "NT-EXT2",
+            title: "미배정 검토",
+            url: null,
+            status: null,
+            assignees: [],
+          },
+        ],
+        onConfirm: noop,
+        onCancel: noop,
+      }),
+    );
+    assert.match(warningHtml, /다른 담당자 작업 2개 진행 중/);
+    assert.match(warningHtml, /타 담당자 API 구현/);
+    assert.match(warningHtml, /https:\/\/notion\.so\/ext1/);
+    assert.match(warningHtml, /서준 · 진행 중/);
+    assert.match(warningHtml, /미배정 검토/);
+    assert.match(warningHtml, /담당자 없음/);
+    assert.match(warningHtml, /그래도 작업 완료/);
+    assert.match(warningHtml, /취소/);
+
+    // milestoneDone API helper throws OtherSubtasksConflict on 409 and sends force:true on confirmation
+    const { OtherSubtasksConflict, milestoneDone } = await vite.ssrLoadModule("/src/api.ts");
+    const origFetch = globalThis.fetch;
+    const calls = [];
+    try {
+      globalThis.fetch = async (url, init) => {
+        calls.push({ url, body: JSON.parse(init.body) });
+        if (!calls.at(-1).body.force) {
+          return new Response(
+            JSON.stringify({
+              error: "다른 담당자 작업 1개 진행 중",
+              code: "other_subtasks_in_progress",
+              count: 1,
+              other_subtasks: [
+                { gid: "notion:ext-1", key: "NT-EXT1", title: "타 담당자 작업", url: null, status: "진행 중", assignees: ["서준"] },
+              ],
+            }),
+            { status: 409, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      };
+      await assert.rejects(
+        () => milestoneDone("notion:ms-active", false),
+        (err) => err instanceof OtherSubtasksConflict && err.count === 1 && err.subtasks[0].title === "타 담당자 작업",
+      );
+      await milestoneDone("notion:ms-active", false, true);
+      assert.deepEqual(calls, [
+        { url: "/api/milestone-done", body: { parent: "notion:ms-active", cancel: false } },
+        { url: "/api/milestone-done", body: { parent: "notion:ms-active", cancel: false, force: true } },
+      ]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   } finally {
     await vite.close();
   }

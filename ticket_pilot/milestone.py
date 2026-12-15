@@ -23,7 +23,7 @@ import json
 
 from . import asana_write
 from . import notifications as N
-from . import notion_stages, wake
+from . import notion_stages, notion_tickets, wake
 from . import runner as R
 from .briefs import slug, write_brief
 from .domain import RunOrigin, WorkspaceStatus
@@ -79,7 +79,16 @@ from .storage.records import event, meta_get, meta_set, now
 from .worktrees import insert_run
 
 
-def mark_done(parent_gid: str, cancel: bool = False) -> None:
+class OtherSubtasksInProgress(RuntimeError):
+    """Raised when Notion has unfinished subtasks for other assignees (or untracked by tp)."""
+
+    def __init__(self, items: list[dict[str, object]], message: str):
+        super().__init__(message)
+        self.items = list(items)
+        self.count = len(self.items)
+
+
+def mark_done(parent_gid: str, cancel: bool = False, *, force: bool = False) -> None:
     """Dashboard 마일스톤 작업 완료 (or its 취소): only records it; tick opens the milestone PRs. Refused while a
     subtask is still in progress, and cleared by tick as soon as one comes in again (reset_done)."""
     con = db()
@@ -89,12 +98,17 @@ def mark_done(parent_gid: str, cancel: bool = False) -> None:
     busy = unfinished(con, parent_gid)
     if busy and not cancel:
         raise SystemExit(f"하위작업 {len(busy)}개가 아직 진행 중이에요: " + ", ".join(s["key"] for s in busy[:3]))
+    if not cancel and not force and parent_gid.startswith("notion:"):
+        other = notion_tickets.external_unfinished_milestone_subtasks(con, parent_gid)
+        if other["count"] > 0:
+            raise OtherSubtasksInProgress(other["items"], other["warning"])
     con.execute("UPDATE tickets SET ms_done_at=? WHERE gid LIKE 'ms:%' AND parent_gid=? AND completed=0 AND assigned=1",
                 (None if cancel else now(), parent_gid))
     if not cancel:
         N.read_ms_ready(con, parent_gid)
     name = rows[0]["parent_name"] or parent_gid
-    event(con, "milestone", f"{name}: 마일스톤 작업 {'완료 취소' if cancel else '완료'} (dashboard)", rows[0]["gid"])
+    note = "완료 (타 담당자 작업 확인 후 진행)" if force and not cancel else ("완료 취소" if cancel else "완료")
+    event(con, "milestone", f"{name}: 마일스톤 작업 {note} (dashboard)", rows[0]["gid"])
     restage(con)
     con.commit()
     if not cancel:

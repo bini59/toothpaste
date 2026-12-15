@@ -310,6 +310,7 @@ class NotionMilestones(NotionDashboard):
         self.assertIn("마일스톤 태그", result["error"])
 
         self.save_project("peer", {k: v for k, v in peer.items() if not k.startswith("milestone_")})
+        self.child["properties"]["상태"]["status"] = {"id": "done-id", "name": "완료"}
         ticket = {"gid": milestone.ms_gid(self.parent_gid, "app"), "parent_gid": self.parent_gid, "project_gid": "notion:example"}
         notion_stages.enqueue(self.con, ticket, notion_stages.MILESTONE_DONE)
         self.con.commit()
@@ -1712,3 +1713,149 @@ class NotionMilestones(NotionDashboard):
         cli.main(["sync"])
         self.assertEqual((self.ticket(ms_gid)["assigned"], self.ticket(ms_gid)["stage"]), (0, "closed"))
         self.assertEqual(self.con.execute("SELECT state FROM runs WHERE id=?", (rid,)).fetchone()["state"], "abandoned")
+
+    def test_milestone_all_subtasks_filters_and_same_db_exclusions(self):
+        from test_notion import page as notion_page
+
+        # Separate DB: include teammate's untagged / in-progress subtask, unassigned subtask,
+        # exclude done (stage_statuses.done) and archived subtasks, and do not flag tp-tracked child.
+        teammate_active = self.fixture.pages[TEAM_DB][1]  # 사용 설명: people=[MEMBER], tags=[문서], status=할 일
+        teammate_active["properties"]["출시"] = relation(self.parent["id"])
+        teammate_active["properties"]["상태"]["status"] = {"id": "doing-id", "name": "진행 중"}
+        teammate_done = self.fixture.pages[TEAM_DB][2]  # 배포 완료: people=[MEMBER], tags=[tp], status=완료
+        teammate_done["properties"]["출시"] = relation(self.parent["id"])
+        unassigned_active = notion_page(190, "미배정 작업", [], [], "할 일")
+        unassigned_active["properties"]["출시"] = relation(self.parent["id"])
+        archived_active = notion_page(191, "아카이브 작업", [MEMBER], ["문서"], "할 일")
+        archived_active["properties"]["출시"] = relation(self.parent["id"])
+        archived_active["archived"] = True
+        self.fixture.pages[TEAM_DB].extend([unassigned_active, archived_active])
+
+        cli.main(["sync"])
+        all_subs = notion_tickets.milestone_subtasks(self.con, self.parent_gid, project_id="example")
+        self.assertEqual(
+            {s["gid"] for s in all_subs},
+            {self.gid, f"notion:{teammate_active['id']}", f"notion:{teammate_done['id']}", f"notion:{unassigned_active['id']}"},
+        )
+        ext = notion_tickets.external_unfinished_milestone_subtasks(self.con, self.parent_gid, project_id="example")
+        self.assertEqual(ext["count"], 2)
+        by_gid = {item["gid"]: item for item in ext["items"]}
+        self.assertNotIn(self.gid, by_gid)
+        self.assertNotIn(f"notion:{teammate_done['id']}", by_gid)
+        self.assertNotIn(f"notion:{archived_active['id']}", by_gid)
+        self.assertEqual(by_gid[f"notion:{teammate_active['id']}"]["assignees"], ["서준"])
+        self.assertEqual(by_gid[f"notion:{teammate_active['id']}"]["status"], "진행 중")
+        self.assertEqual(by_gid[f"notion:{unassigned_active['id']}"]["assignees"], [])
+        self.assertIn("다른 담당자 작업 2개 진행 중", ext["warning"])
+        self.assertIn("사용 설명 (서준 · 진행 중)", ext["warning"])
+        self.assertIn("미배정 작업 (담당자 없음 · 할 일)", ext["warning"])
+
+        # Same DB: exclude milestone-tagged rows even if they link to another milestone row.
+        self.use_task_db()
+        other_ms_row = notion_page(192, "동일 DB 하위 마일스톤 행", [MEMBER], ["문서"], "할 일")
+        other_ms_row["properties"]["유형"] = {"type": "select", "select": {"id": "milestone-id", "name": "마일스톤"}}
+        other_ms_row["properties"]["출시"] = relation(self.parent["id"])
+        self.fixture.pages[TEAM_DB].append(other_ms_row)
+        teammate_active["properties"]["출시"] = relation(self.parent["id"])
+        unassigned_active["properties"]["출시"] = relation(self.parent["id"])
+        same_db_subs = notion_tickets.milestone_subtasks(self.con, self.parent_gid, project_id="example")
+        self.assertNotIn(f"notion:{other_ms_row['id']}", {s["gid"] for s in same_db_subs})
+        self.assertIn(f"notion:{teammate_active['id']}", {s["gid"] for s in same_db_subs})
+
+    def test_milestone_done_warns_and_confirms_for_other_subtasks(self):
+        teammate = self.fixture.pages[TEAM_DB][1]  # 사용 설명: MEMBER, tag 문서, status 할 일
+        teammate["properties"]["출시"] = relation(self.parent["id"])
+        teammate["properties"]["상태"]["status"] = {"id": "doing-id", "name": "진행 중"}
+
+        cli.main(["sync"])
+        with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
+            branch = milestone.ensure(self.con, self.ticket(self.gid), "app")
+        self.merged_pr(self.gid, "app", branch)
+        pipeline.restage(self.con)
+        self.con.commit()
+        ms_gid = milestone.ms_gid(self.parent_gid, "app")
+
+        # 1. Dashboard API warns (409) without force, then succeeds with force=True.
+        status, body, _ = self.call("/api/milestone-done", {"parent": self.parent_gid})
+        self.assertEqual(status, 409)
+        self.assertEqual(body["code"], "other_subtasks_in_progress")
+        self.assertEqual(body["count"], 1)
+        self.assertIn("다른 담당자 작업 1개 진행 중", body["error"])
+        self.assertEqual(body["other_subtasks"][0]["title"], "사용 설명")
+        self.assertEqual(body["other_subtasks"][0]["assignees"], ["서준"])
+        self.assertEqual(body["other_subtasks"][0]["status"], "진행 중")
+        self.assertIsNone(self.ticket(ms_gid)["ms_done_at"])
+
+        self.post("/api/milestone-done", {"parent": self.parent_gid, "force": True})
+        self.assertIsNotNone(self.ticket(ms_gid)["ms_done_at"])
+
+        # 2. CLI warns without --force, then succeeds with --force.
+        cli.main(["milestone-done", self.parent_gid, "--cancel"])
+        self.assertIsNone(self.ticket(ms_gid)["ms_done_at"])
+
+        with self.assertRaises(SystemExit) as ctx:
+            cli.main(["milestone-done", self.parent_gid])
+        msg = str(ctx.exception)
+        self.assertIn("다른 담당자 작업 1개 진행 중", msg)
+        self.assertIn("사용 설명", msg)
+        self.assertIn("서준", msg)
+        self.assertIn("--force", msg)
+        self.assertIsNone(self.ticket(ms_gid)["ms_done_at"])
+
+        cli.main(["milestone-done", self.parent_gid, "--force"])
+        self.assertIsNotNone(self.ticket(ms_gid)["ms_done_at"])
+
+        # 3. Once teammate's subtask is done, both API and CLI succeed without force/warning.
+        cli.main(["milestone-done", self.parent_gid, "--cancel"])
+        teammate["properties"]["상태"]["status"] = {"id": "done-id", "name": "완료"}
+
+        self.post("/api/milestone-done", {"parent": self.parent_gid})
+        self.assertIsNotNone(self.ticket(ms_gid)["ms_done_at"])
+
+        cli.main(["milestone-done", self.parent_gid, "--cancel"])
+        cli.main(["milestone-done", self.parent_gid])
+        self.assertIsNotNone(self.ticket(ms_gid)["ms_done_at"])
+
+    def test_notion_stages_flush_protects_milestone_done_when_other_subtasks_unfinished(self):
+        teammate = self.fixture.pages[TEAM_DB][1]  # 사용 설명: MEMBER, tag 문서
+        teammate["properties"]["출시"] = relation(self.parent["id"])
+        teammate["properties"]["상태"]["status"] = {"id": "doing-id", "name": "진행 중"}
+
+        cli.main(["sync"])
+        with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
+            branch = milestone.ensure(self.con, self.ticket(self.gid), "app")
+        self.merged_pr(self.gid, "app", branch)
+        pipeline.restage(self.con)
+        self.con.commit()
+        ms_gid = milestone.ms_gid(self.parent_gid, "app")
+        self.post("/api/milestone-done", {"parent": self.parent_gid, "force": True})
+
+        # Ship my repo while teammate's subtask is still in progress: Notion milestone status stays untouched.
+        self.ship(ms_gid, "app", self.merged_pr(ms_gid, "app", "staging"))
+        self.assertEqual(self.parent["properties"]["상태"]["status"]["id"], "todo-id")
+        self.assertIsNone(self.con.execute("SELECT 1 FROM notion_status_queue WHERE ticket_gid=?", (self.parent_gid,)).fetchone())
+        skip_events = self.con.execute(
+            "SELECT message FROM events WHERE kind='milestone' AND ticket_gid=? ORDER BY id DESC",
+            (self.parent_gid,),
+        ).fetchall()
+        self.assertTrue(any("다른 담당자 작업 1개 진행 중" in r["message"] and "건너뛰었어요" in r["message"] for r in skip_events))
+        skip_alerts = self.con.execute(
+            "SELECT kind, priority, title, body, href FROM notifications WHERE kind='ms_status_skipped' AND ticket_gid=?",
+            (self.parent_gid,),
+        ).fetchall()
+        self.assertEqual(len(skip_alerts), 1)
+        self.assertEqual(skip_alerts[0]["priority"], "info")
+        self.assertIn("다른 담당자 작업 1개 진행 중", skip_alerts[0]["title"])
+        self.assertIn("사용 설명 (서준 · 진행 중)", skip_alerts[0]["body"])
+        self.assertEqual(skip_alerts[0]["href"], f"#milestones/{self.parent_gid}")
+
+        # Once teammate's subtask is done, MILESTONE_DONE flush updates the Notion milestone status normally.
+        teammate["properties"]["상태"]["status"] = {"id": "done-id", "name": "완료"}
+        notion_stages.enqueue(self.con, self.ticket(ms_gid), notion_stages.MILESTONE_DONE)
+        self.con.commit()
+        notion_stages.flush(self.con)
+        self.assertEqual(self.parent["properties"]["상태"]["status"]["id"], "done-id")
+        self.assertEqual(
+            self.con.execute("SELECT COUNT(*) FROM notifications WHERE kind='ms_status_skipped'").fetchone()[0],
+            1,
+        )
