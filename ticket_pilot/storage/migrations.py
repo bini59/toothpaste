@@ -604,13 +604,16 @@ def _backfill(con, added):
 LEGACY_ROOTS = {"worktree_root": "~/ticket-pilot/worktrees", "clone_root": "~/Desktop/07_Project"}
 # TP-184 changed the default tags from orca / orca-milestone; an install from before keeps them (pin_legacy_tags)
 LEGACY_TAGS = {"asana_tag": "orca", "milestone_tag": "orca-milestone"}
+# TOOTHPASTE-356 changed the host default dashboard port from 3032 to 43032; existing installs keep 3032 (pin_legacy_port).
+LEGACY_PORT = {"dashboard_port": 3032}
 
 
 def migrate_settings(con, config_dir, *, write_config, backup_config, clear_cache):
-    """TP-49 settings must be available before TP-121 and TP-184 pin missing defaults."""
+    """TP-49 settings must be available before TP-121, TP-184, and TOOTHPASTE-356 pin missing defaults."""
     import_legacy_json(con, config_dir, write_config, backup_config)
     pin_legacy_roots(con, clear_cache)
     pin_legacy_tags(con, clear_cache)
+    pin_legacy_port(con, clear_cache)
 
 
 def _should_import_settings(con) -> bool:
@@ -652,6 +655,12 @@ def pin_legacy_tags(con, clear_cache) -> bool:
     """TP-184: the same for the Asana tags, so an install that used the orca / orca-milestone defaults keeps them."""
     return _pin_old_defaults(con, "tags_pinned", LEGACY_TAGS,
                              "기본 Asana 태그가 tp로 바뀌어서 지금 쓰던 태그를 설정에 적어 뒀어요 (TP-184)", clear_cache)
+
+
+def pin_legacy_port(con, clear_cache) -> bool:
+    """TOOTHPASTE-356: keep 3032 for existing DBs that never stored dashboard_port explicitly."""
+    return _pin_old_defaults(con, "port_pinned", LEGACY_PORT,
+                             "기본 대시보드 포트가 43032로 바뀌어서 지금 쓰던 포트를 설정에 적어 뒀어요 (TOOTHPASTE-356)", clear_cache)
 
 
 def _pin_old_defaults(con, mark: str, old: dict, note: str, clear_cache) -> bool:

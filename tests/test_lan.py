@@ -183,7 +183,7 @@ class LanTest(unittest.TestCase):
         sid = self.session("cli")  # a GitHub login can be any name
         code, out, _ = self.call("POST", "/api/config", {"scope": "global", "value": {"dashboard_port": 4000}}, cookie=sid)
         self.assertEqual(code, 400, out)
-        self.assertEqual(config_runtime.settings()["dashboard_port"], 3032)
+        self.assertEqual(config_runtime.settings()["dashboard_port"], 43032)
 
     def test_localhost_turns_sharing_off_and_actor_is_owner(self):
         code, out, _ = self.call("POST", "/api/lan/share", {"enabled": True, "org": "other-org"}, ip="127.0.0.1")

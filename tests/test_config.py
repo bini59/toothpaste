@@ -88,7 +88,7 @@ def old_repo_rules(st):
 
 # settings added after the pre-TP-49 files (local runner, milestones): an imported file without them reads the code defaults
 RUNNER_KEYS = ("asana_enabled", "worktree_root", "clone_root", "branch_prefix", "agent_max_min", "milestone_tag", "agent_asana_write",
-               "owner_name", "lan_share", "theme", "agents", "agent_instructions", "update", "skills", "garden",
+               "owner_name", "instance_name", "cors_origins", "lan_share", "theme", "agents", "agent_instructions", "update", "skills", "garden",
                "notifications")
 
 
@@ -146,6 +146,38 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual((G.get("global.asana_tag"), G.get("global.milestone_tag")), ("mine", "orca-milestone"))
         self.assertFalse(migrations.pin_legacy_tags(self.con, config_io.config_cache_clear))
 
+    # TOOTHPASTE-356: new installs use 43032; existing DBs without a stored dashboard_port keep 3032
+    def test_default_port_and_legacy_pin(self):
+        self.assertFalse(migrations.pin_legacy_port(self.con, config_io.config_cache_clear))  # new DB
+        self.assertEqual(G.get("global.dashboard_port"), 43032)
+        # existing DB in use without a stored dashboard_port keeps 3032
+        con2 = mem_db()
+        con2.execute("INSERT INTO config_global(ns,k,v,pos) VALUES('settings','agent','\"codex\"',0)")
+        with mock.patch.object(config_runtime, "_config_con", lambda: con2), mock.patch.object(G, "db", lambda: con2):
+            config_io.config_cache_clear()
+            self.assertTrue(migrations.pin_legacy_port(con2, config_io.config_cache_clear))
+            self.assertEqual(G.get("global.dashboard_port"), 3032)
+            self.assertFalse(migrations.pin_legacy_port(con2, config_io.config_cache_clear))
+        # existing DB that already stored a custom port keeps its stored value
+        con3 = mem_db()
+        con3.execute("INSERT INTO config_global(ns,k,v,pos) VALUES('settings','dashboard_port','4500',0)")
+        with mock.patch.object(config_runtime, "_config_con", lambda: con3), mock.patch.object(G, "db", lambda: con3):
+            config_io.config_cache_clear()
+            self.assertFalse(migrations.pin_legacy_port(con3, config_io.config_cache_clear))
+            self.assertEqual(G.get("global.dashboard_port"), 4500)
+
+    def test_cors_origins_and_instance_name_validation(self):
+        self.imported()
+        G.set_path("global.instance_name", "My Mac Mini")
+        G.set_path("global.cors_origins", ["https://app.example.com/", "https://other.example.com:8443"])
+        self.assertEqual(G.get("global.instance_name"), "My Mac Mini")
+        self.assertEqual(G.get("global.cors_origins"), ["https://app.example.com/", "https://other.example.com:8443"])
+        for bad in (["*"], ["https://app.example.com/path"], ["ftp://app.example.com"], ["https://a.example", "https://a.example/"]):
+            with self.assertRaises(G.ConfigError):
+                G.set_path("global.cors_origins", bad)
+        with self.assertRaises(G.ConfigError):
+            G.set_path("global.instance_name", "x" * 81)
+
     def test_existing_db_keeps_stored_roots(self):
         for i, (k, v) in enumerate({"worktree_root": "~/ticket-pilot/worktrees", "clone_root": "~/somewhere"}.items()):
             self.con.execute("INSERT INTO config_global(ns,k,v,pos) VALUES('settings',?,?,?)", (k, json.dumps(v), i))
@@ -170,7 +202,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(st["max_active_runs"], 3)
         self.assertEqual(st["review"]["max_rework_rounds"], 3)
         self.assertEqual((st["check"]["timeout_min"], st["check"]["max_parallel"]), (10, 2))
-        self.assertEqual(st["dashboard_port"], 3032)
+        self.assertEqual(st["dashboard_port"], 43032)
         self.assertEqual(config_runtime.repo_rules(), {})
         self.assertEqual(config_runtime.project_map(), {"repos": {}, "projects": [], "hidden_projects": {}})
         self.assertIsNone(K.repo_checks("shop"))

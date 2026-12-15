@@ -117,11 +117,17 @@ def get_export(req):
 
 
 def _change_config(req, fn, body, **kwargs):
-    """Dry-run member changes first so any change to lan_share, including removal by import, is refused."""
+    """Dry-run member changes first so any change to lan_share or cors_origins, including removal by import, is refused."""
     dry = bool(body.get("dry_run"))
-    if not req.admin and any(c["scope"] == "global" and c["key"].split(".")[0] == "lan_share"
-                             for c in fn(actor=req.actor, dry_run=True, **kwargs)):
-        raise Forbidden("로컬망 공유 설정은 이 맥(127.0.0.1)에서만 바꿀 수 있어요")
+    if not req.admin:
+        for c in fn(actor=req.actor, dry_run=True, **kwargs):
+            if c["scope"] != "global":
+                continue
+            top = c["key"].split(".")[0]
+            if top == "lan_share":
+                raise Forbidden("로컬망 공유 설정은 이 맥(127.0.0.1)에서만 바꿀 수 있어요")
+            if top == "cors_origins":
+                raise Forbidden("CORS 허용 Origin 설정은 이 컴퓨터(127.0.0.1) 또는 Docker 관리자만 바꿀 수 있어요")
     changes = fn(actor=req.actor, dry_run=dry, **kwargs)
     return req._send(200, {"ok": True, "changes": changes})
 

@@ -222,7 +222,7 @@ tp ticket create --project app --title "후속 연동" --depends-on APP-12
 **Notion OAuth 앱 등록 (운영자, 최초 배포)**
 
 1. Notion 개발자 포털에서 ticket-pilot용 OAuth 앱을 만드세요. 앱을 만들 때 설치 범위가 정해지므로 사용할 회사·개인 워크스페이스를 모두 고르세요. 어느 워크스페이스에서나 로그인하도록 운영하려면 **Any workspace**를 선택하세요. 콘텐츠 읽기와 사용자 정보 읽기(이메일 제외) 권한을 켭니다. [Notion OAuth 앱 만들기](https://developers.notion.com/guides/authorization/overview#how-to-make-an-oauth-integration)
-2. 로그인에 쓸 대시보드 주소 뒤에 `/notion/callback`을 붙여 앱에 리디렉션 주소로 등록하세요. 기본 로컬 주소는 `http://127.0.0.1:3032/notion/callback`이고, 공개 도메인으로 접속하면 해당 HTTPS 주소를 사용해요.
+2. 로그인에 쓸 대시보드 주소 뒤에 `/notion/callback`을 붙여 앱에 리디렉션 주소로 등록하세요. 기본 로컬 호스트 주소는 `http://127.0.0.1:43032/notion/callback`(Docker 기본 `http://127.0.0.1:3032/notion/callback`)이고, 공개 도메인으로 접속하면 해당 HTTPS 주소를 사용해요.
 3. 대시보드를 실행하는 사용자로 서버에서 `bin/tp notion-app --client-id CLIENT_ID`를 실행하고 발급받은 시크릿을 숨김 프롬프트에 입력하세요. Docker 설치라면 저장소 루트에서 `docker compose -f docker/compose.yaml exec tp tp notion-app --client-id CLIENT_ID`를 실행합니다. 배포 스크립트에서는 같은 명령의 표준 입력에 시크릿 파일을 연결하세요(Docker에서는 `exec -T`). 앱 정보는 macOS 키체인 또는 Linux·Docker의 권한 600 비밀 파일에 저장됩니다.
 
 이전 버전에서 OAuth 앱을 등록했다면 이 단계를 건너뛰세요. 업데이트 후에도 저장된 앱과 계정 연결을 사용하고 기존 프로젝트는 같은 DB와 필터로 동기화해요.

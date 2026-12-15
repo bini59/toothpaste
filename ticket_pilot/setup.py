@@ -19,16 +19,16 @@ from pathlib import Path
 from . import config as G
 from . import skills as SK
 from . import update as U
-from .config_runtime import settings
 from .runtime import ROOT
-from .storage.config_io import read_config
+from .storage.config_io import effective_config, read_config, write_config
 from .storage.db import db
 from .agent_env import agent_path
 
 PY_ORG = "/Library/Frameworks/Python.framework/Versions/Current/bin/python3"  # launchd/install.sh prefers it
 PLIST = Path.home() / "Library" / "LaunchAgents" / "com.ticket-pilot.dashboard.plist"
 UNIT = Path.home() / ".config" / "systemd" / "user" / "ticket-pilot-dashboard.service"  # systemd/install.sh
-PORT_FROM, PORT_TRIES = 3032, 100
+PORT_FROM, PORT_TRIES = 43032, 100
+LEGACY_PORT = 3032
 
 
 def _run_out(run, cmd: list[str]) -> subprocess.CompletedProcess:
@@ -99,17 +99,24 @@ def installed(plist=None, unit=None, mac=sys.platform == "darwin") -> bool:
 
 def pick_port(free=None, is_installed=None) -> tuple[int, bool]:
     """(port, newly chosen). A stored dashboard_port is kept; an install from before the setting keeps the default it
-    runs on (3032 on the owner's Mac); otherwise the first free port from 3032, saved to dashboard_port."""
+    ran on (3032 on existing hosts); otherwise the first free port from 43032, saved to dashboard_port."""
     free, is_installed = free or _free, is_installed or installed
     con = db()
     stored = ((read_config(con) or {}).get("settings") or {}).get("dashboard_port")
     if stored:
         return stored, False
-    port = settings()["dashboard_port"] if is_installed() else \
+    port = LEGACY_PORT if is_installed() else \
         next((p for p in range(PORT_FROM, PORT_FROM + PORT_TRIES) if free(p)), None)
     if port is None:
         raise SystemExit(f"{PORT_FROM}~{PORT_FROM + PORT_TRIES - 1}에 빈 포트가 없어요: tp config set global.dashboard_port <포트>")
     G.set_path("global.dashboard_port", port, actor="cli")
+    if ((read_config(con) or {}).get("settings") or {}).get("dashboard_port") is None:
+        # Persist the chosen port even when it equals DEFAULT_SETTINGS["dashboard_port"],
+        # so a later `tp setup` run (with installed() == True) keeps it rather than falling back to LEGACY_PORT.
+        doc = effective_config(read_config(con))
+        doc["settings"]["dashboard_port"] = port
+        with con:
+            write_config(con, doc)
     return port, True
 
 
