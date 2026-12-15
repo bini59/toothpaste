@@ -624,6 +624,115 @@ test("multi-profile inbox subscription, offline/401 isolation, merging, one-clic
         } finally {
           slowCtrl.dispose();
         }
+
+        // SSE onUnauthorized racing with an in-flight poll must stay unauthorized and schedule no retry timers
+        const raceStreamHub = makeFakeStreamHub();
+        let officeFetchCount = 0;
+        let raceTimersScheduled = 0;
+        const raceCtrl = multiMod.createMultiInboxController({
+          fetchImpl: (url, init) => {
+            if (url === "/api/chat/inbox") {
+              return Promise.resolve(new Response(JSON.stringify({ items: [], notifications: [] }), { status: 200 }));
+            }
+            if (url === "https://office.example.com/api/chat/inbox") {
+              officeFetchCount += 1;
+              if (officeFetchCount === 1) {
+                return Promise.resolve(new Response(JSON.stringify({ items: [], notifications: [] }), { status: 200 }));
+              }
+              return new Promise((_, reject) => {
+                init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), {
+                  once: true,
+                });
+              });
+            }
+            return Promise.reject(new Error(`Unexpected URL: ${url}`));
+          },
+          createEventSource: raceStreamHub.createEventSource,
+          setTimer: (fn, ms) => {
+            raceTimersScheduled += 1;
+            return setTimeout(fn, ms);
+          },
+          clearTimer: (id) => clearTimeout(id),
+          pollIntervalMs: 60_000,
+          offlineRetryMs: 60_000,
+        });
+        try {
+          raceCtrl.syncProfiles([pDefault, pOffice], pDefault.id);
+          await new Promise((r) => setTimeout(r, 15));
+          assert.equal(raceCtrl.getSnapshot()[pOffice.id].status, "online");
+          assert.equal(raceStreamHub.created.length, 1);
+
+          void raceCtrl.refreshProfile(pOffice.id);
+          raceTimersScheduled = 0;
+          raceStreamHub.created[0].opts.onUnauthorized();
+          await new Promise((r) => setTimeout(r, 15));
+
+          assert.equal(raceCtrl.getSnapshot()[pOffice.id].status, "unauthorized");
+          assert.equal(raceCtrl.getSnapshot()[pOffice.id].error, "인증 만료");
+          assert.equal(raceTimersScheduled, 0);
+        } finally {
+          raceCtrl.dispose();
+        }
+
+        // syncProfiles token removal (markUnauthorized) racing with an in-flight poll
+        let tokenRaceTimersScheduled = 0;
+        const tokenRaceCtrl = multiMod.createMultiInboxController({
+          fetchImpl: (_url, init) =>
+            new Promise((_, reject) => {
+              init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), {
+                once: true,
+              });
+            }),
+          setTimer: (fn, ms) => {
+            tokenRaceTimersScheduled += 1;
+            return setTimeout(fn, ms);
+          },
+          clearTimer: (id) => clearTimeout(id),
+          pollIntervalMs: 60_000,
+          offlineRetryMs: 60_000,
+        });
+        try {
+          tokenRaceCtrl.syncProfiles([pDefault, pOffice], pDefault.id);
+          tokenRaceTimersScheduled = 0;
+          tokenRaceCtrl.syncProfiles([pDefault, { ...pOffice, token: "" }], pDefault.id);
+          await new Promise((r) => setTimeout(r, 15));
+
+          assert.equal(tokenRaceCtrl.getSnapshot()[pOffice.id].status, "unauthorized");
+          assert.equal(tokenRaceCtrl.getSnapshot()[pOffice.id].error, "로그인 필요");
+          assert.equal(tokenRaceTimersScheduled, 0);
+        } finally {
+          tokenRaceCtrl.dispose();
+        }
+
+        // scheduleRefresh coalesces synchronous back-to-back topic triggers into a single request without aborting
+        let coalesceFetchCount = 0;
+        let coalesceAbortedCount = 0;
+        const coalesceCtrl = multiMod.createMultiInboxController({
+          fetchImpl: (_url, init) => {
+            coalesceFetchCount += 1;
+            init?.signal?.addEventListener("abort", () => {
+              coalesceAbortedCount += 1;
+            });
+            return Promise.resolve(new Response(JSON.stringify({ items: [], notifications: [] }), { status: 200 }));
+          },
+          debounceMs: 10,
+          pollIntervalMs: 60_000,
+        });
+        try {
+          coalesceCtrl.syncProfiles([pDefault], pDefault.id);
+          await new Promise((r) => setTimeout(r, 20));
+          coalesceFetchCount = 0;
+          coalesceAbortedCount = 0;
+
+          coalesceCtrl.scheduleRefresh(pDefault.id);
+          coalesceCtrl.scheduleRefresh(pDefault.id);
+          await new Promise((r) => setTimeout(r, 30));
+
+          assert.equal(coalesceFetchCount, 1);
+          assert.equal(coalesceAbortedCount, 0);
+        } finally {
+          coalesceCtrl.dispose();
+        }
       } finally {
         apiMod.setRemoteUnauthorizedHandler(null);
         ctrl.dispose();

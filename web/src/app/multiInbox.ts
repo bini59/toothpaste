@@ -476,6 +476,7 @@ export interface MultiInboxController {
   syncProfiles: (profiles: readonly ServerProfile[], activeProfileId: string) => void;
   ingestProfileInbox: (profileId: string, data: InboxResponse) => void;
   refreshProfile: (profileId: string) => Promise<void>;
+  scheduleRefresh: (profileId: string) => void;
   refreshAll: () => Promise<void>;
   handleVisible: () => void;
   getSnapshot: () => Readonly<Record<string, ProfileInboxState>>;
@@ -565,16 +566,19 @@ export function createMultiInboxController(options: MultiInboxControllerOptions 
   };
 
   const abortInFlight = (worker: ProfileWorker) => {
+    worker.fetchSeq += 1;
     if (worker.inFlight) {
-      worker.inFlight.abort();
+      const ctrl = worker.inFlight;
       worker.inFlight = null;
+      ctrl.abort();
     }
   };
 
   const closeSse = (worker: ProfileWorker) => {
     if (worker.sse) {
-      worker.sse.close();
+      const sse = worker.sse;
       worker.sse = null;
+      sse.close();
     }
   };
 
@@ -630,8 +634,12 @@ export function createMultiInboxController(options: MultiInboxControllerOptions 
     if (typeof EventSource === "undefined" && !fetchImpl) return;
 
     const clientCfg: ApiClientConfig = { baseUrl: worker.profile.url, token: worker.profile.token };
-    const es = createEventSource("/api/stream", clientCfg, {
-      onUnauthorized: () => markUnauthorized(worker, "인증 만료"),
+    let es: StreamSource | null = null;
+    es = createEventSource("/api/stream", clientCfg, {
+      onUnauthorized: () => {
+        if (worker.disposed || (es !== null && worker.sse !== es)) return;
+        markUnauthorized(worker, "인증 만료");
+      },
     });
     worker.sse = es;
 
@@ -681,6 +689,7 @@ export function createMultiInboxController(options: MultiInboxControllerOptions 
     if (!fetchImpl) return;
 
     clearPollTimer(worker);
+    clearDebounceTimer(worker);
     abortInFlight(worker);
     const seq = ++worker.fetchSeq;
     const ctrl = new AbortController();
@@ -831,7 +840,7 @@ export function createMultiInboxController(options: MultiInboxControllerOptions 
     ingestProfileInbox(profileId, data) {
       const worker = workers.get(profileId);
       if (!worker || worker.disposed) return;
-      worker.fetchSeq += 1;
+      clearDebounceTimer(worker);
       abortInFlight(worker);
       worker.offlineAttempt = 0;
       const badge = summarizeProfileInbox(data);
@@ -844,6 +853,8 @@ export function createMultiInboxController(options: MultiInboxControllerOptions 
         updatedAt: now(),
         streamConnected: Boolean(worker.sse && worker.state.streamConnected),
       });
+      const nextDelay = worker.sse && worker.state.streamConnected ? safetyNetMs : pollIntervalMs;
+      schedulePoll(worker, nextDelay);
     },
 
     async refreshProfile(profileId) {
@@ -851,6 +862,13 @@ export function createMultiInboxController(options: MultiInboxControllerOptions 
       if (!worker || worker.disposed) return;
       worker.offlineAttempt = 0;
       await fetchWorker(worker);
+    },
+
+    scheduleRefresh(profileId) {
+      const worker = workers.get(profileId);
+      if (!worker || worker.disposed) return;
+      if (!isProfileSubscribable(worker.profile)) return;
+      scheduleDebouncedFetch(worker);
     },
 
     async refreshAll() {

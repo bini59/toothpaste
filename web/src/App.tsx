@@ -112,7 +112,7 @@ export default function App({
   useDashboardStream(capabilities.supportsFetchSse);
   const streamConnected = useStreamConnected();
   const refreshActiveMultiInbox = useCallback(() => {
-    void multiInboxStore.refreshProfile(activeProfile.id);
+    multiInboxStore.scheduleRefresh(activeProfile.id);
   }, [activeProfile.id]);
   useStreamTopic("chat", refreshActiveMultiInbox);
   useStreamTopic("projects", refreshActiveMultiInbox);
