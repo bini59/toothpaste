@@ -2,17 +2,22 @@
 # Verify a packaged macOS toothpaste.app bundle (and optional .dmg).
 # Usage:
 #   desktop/macos/verify-bundle.sh <path/to/toothpaste.app> [path/to/toothpaste.dmg] \
-#     [--expected-version <ver>] [--expected-arch <arch>]
+#     [--tarball <path/to/toothpaste.app.tar.gz>] [--expected-version <ver>] [--expected-arch <arch>]
 set -euo pipefail
 
 APP_DIR=""
 DMG_PATH=""
+TARBALL_PATH=""
 EXPECTED_VERSION=""
 EXPECTED_ARCH=""
 STRUCTURE_ONLY=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --tarball)
+      TARBALL_PATH="${2:?--tarball requires a value}"
+      shift 2
+      ;;
     --expected-version)
       EXPECTED_VERSION="${2:?--expected-version requires a value}"
       shift 2
@@ -162,4 +167,21 @@ if [ -n "$DMG_PATH" ]; then
   fi
 fi
 
-echo "Verified macOS bundle: $APP_DIR${DMG_PATH:+ and $DMG_PATH}"
+if [ -n "$TARBALL_PATH" ]; then
+  if [ ! -s "$TARBALL_PATH" ]; then
+    echo "App tarball missing or empty: $TARBALL_PATH" >&2
+    exit 1
+  fi
+  TAR_LIST="$(tar -tzf "$TARBALL_PATH")"
+  for expected_entry in \
+    "toothpaste.app/Contents/MacOS/tp-desktop" \
+    "toothpaste.app/Contents/Info.plist" \
+    "toothpaste.app/Contents/Resources/AppIcon.icns"; do
+    if ! printf '%s\n' "$TAR_LIST" | grep -qx "$expected_entry"; then
+      echo "App tarball missing expected entry '$expected_entry': $TARBALL_PATH" >&2
+      exit 1
+    fi
+  done
+fi
+
+echo "Verified macOS bundle: $APP_DIR${DMG_PATH:+ and $DMG_PATH}${TARBALL_PATH:+ and $TARBALL_PATH}"

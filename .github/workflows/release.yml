@@ -184,6 +184,7 @@ jobs:
     env:
       SHA: ${{ needs.verify.outputs.sha }}
       VERSION: ${{ needs.prepare.outputs.tag }}
+      TP_RELEASE_VERSION: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -200,24 +201,27 @@ jobs:
           if ! command -v rsvg-convert >/dev/null 2>&1; then
             brew install librsvg
           fi
-      - name: build and package macOS arm64 .app and .dmg
+      - name: build and package macOS arm64 .app, .app.tar.gz, and .dmg
         run: |
           desktop/macos/package-macos.sh \
             --version "$VERSION" \
             --target aarch64-apple-darwin \
             --out-dir "$RUNNER_TEMP/desktop-macos"
-      - name: verify macOS bundle and DMG structure
+      - name: verify macOS bundle, tarball, and DMG structure
         run: |
           desktop/macos/verify-bundle.sh \
             "$RUNNER_TEMP/desktop-macos/toothpaste.app" \
             "$RUNNER_TEMP/desktop-macos/toothpaste-${VERSION}-macos-arm64.dmg" \
+            --tarball "$RUNNER_TEMP/desktop-macos/toothpaste-${VERSION}-macos-arm64.app.tar.gz" \
             --expected-version "$VERSION" \
             --expected-arch arm64
-      - name: upload macOS desktop DMG artifact
+      - name: upload macOS desktop DMG and tarball artifacts
         uses: actions/upload-artifact@v4
         with:
           name: desktop-macos-arm64-dmg
-          path: ${{ runner.temp }}/desktop-macos/toothpaste-${{ env.VERSION }}-macos-arm64.dmg
+          path: |
+            ${{ runner.temp }}/desktop-macos/toothpaste-${{ env.VERSION }}-macos-arm64.dmg
+            ${{ runner.temp }}/desktop-macos/toothpaste-${{ env.VERSION }}-macos-arm64.app.tar.gz
           retention-days: 1
           if-no-files-found: error
 
@@ -231,6 +235,7 @@ jobs:
     env:
       SHA: ${{ needs.verify.outputs.sha }}
       VERSION: ${{ needs.prepare.outputs.tag }}
+      TP_RELEASE_VERSION: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -333,13 +338,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bin/tp release-tag --sha "$SHA" --repo "$GITHUB_REPOSITORY" --version "$VERSION"
-      - name: attach macOS desktop DMG to release
+      - name: attach macOS desktop DMG and tarball to release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           dmg="$RUNNER_TEMP/desktop-macos/toothpaste-${VERSION}-macos-arm64.dmg"
+          tarball="$RUNNER_TEMP/desktop-macos/toothpaste-${VERSION}-macos-arm64.app.tar.gz"
           test -s "$dmg"
+          test -s "$tarball"
           gh release upload "$VERSION" "$dmg" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$VERSION" "$tarball" --repo "$GITHUB_REPOSITORY" --clobber
       - name: attach Windows desktop MSI and ZIP to release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -349,3 +357,28 @@ jobs:
           test -s "$msi"
           test -s "$zip"
           gh release upload "$VERSION" "$msi" "$zip" --repo "$GITHUB_REPOSITORY" --clobber
+      - name: generate and attach desktop SHA-256 checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sums_dir="$RUNNER_TEMP/desktop-sums"
+          rm -rf "$sums_dir"
+          mkdir -p "$sums_dir"
+          for src in \
+            "$RUNNER_TEMP/desktop-macos/toothpaste-${VERSION}-macos-arm64.dmg" \
+            "$RUNNER_TEMP/desktop-macos/toothpaste-${VERSION}-macos-arm64.app.tar.gz" \
+            "$RUNNER_TEMP/desktop-windows/toothpaste-${VERSION}-windows-x64.msi" \
+            "$RUNNER_TEMP/desktop-windows/toothpaste-${VERSION}-windows-x64.zip"; do
+            if [ -s "$src" ]; then
+              ln -sf "$src" "$sums_dir/$(basename "$src")"
+            fi
+          done
+          files=()
+          while IFS= read -r f; do
+            files+=("$f")
+          done < <(find "$sums_dir" -maxdepth 1 \( -type f -o -type l \) -printf '%f\n' | LC_ALL=C sort)
+          if [ "${#files[@]}" -gt 0 ]; then
+            (cd "$sums_dir" && sha256sum "${files[@]}" > desktop-SHA256SUMS.txt)
+            test -s "$sums_dir/desktop-SHA256SUMS.txt"
+            gh release upload "$VERSION" "$sums_dir/desktop-SHA256SUMS.txt" --repo "$GITHUB_REPOSITORY" --clobber
+          fi

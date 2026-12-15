@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=../../../web/public/icon.svg");
+    println!("cargo:rerun-if-env-changed=TP_RELEASE_VERSION");
     println!("cargo:rerun-if-env-changed=TP_APP_VERSION");
     println!("cargo:rerun-if-env-changed=TP_WRITE_ICON_PATH");
 
@@ -46,9 +47,14 @@ mod windows_resources {
             }
         }
 
-        let raw_version = env::var("TP_APP_VERSION")
+        let raw_version = env::var("TP_RELEASE_VERSION")
             .ok()
             .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                env::var("TP_APP_VERSION")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
             .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".into()));
         let clean_version = raw_version.trim().trim_start_matches('v').to_string();
         let packed_version = pack_windows_version(&clean_version);

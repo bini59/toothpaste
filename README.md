@@ -234,6 +234,7 @@ A native Rust + GPUI desktop client (`desktop/`) connects to one or more local o
 - **Install (Windows `x64`)**: Download `toothpaste-<version>-windows-x64.msi` (per-user installer, installs to `%LOCALAPPDATA%\Programs\toothpaste` with a Start Menu shortcut) or the portable `toothpaste-<version>-windows-x64.zip` from [GitHub Releases](https://github.com/bini59/toothpaste/releases).
   - Release binaries are not Authenticode-signed yet. If Windows Defender SmartScreen prompts on first run, click **More info** → **Run anyway**.
   - Profiles are stored in `%APPDATA%\toothpaste\profiles.json` and remote server tokens are stored in Windows Credential Manager.
+- **In-app auto-updates**: On startup (and manually from **Settings → App Updates**), the desktop app checks GitHub Releases for the latest release containing an asset for the current OS/architecture, displays an update banner and sidebar badge when a newer version is available, streams the download with progress, verifies the SHA-256 digest against `desktop-SHA256SUMS.txt`, and performs an OS-specific replacement and relaunch (atomic `.app` swap via `.app.tar.gz` on macOS, `msiexec /i ... /passive` for Windows MSI installs, or PowerShell helper replacement for Windows portable ZIP).
 - **Local build & packaging**:
   - macOS requires Rust stable (`rustup`), Xcode Command Line Tools, and `librsvg` (`brew install librsvg` for `.icns` icon generation from `web/public/icon.svg`).
   - Windows requires Rust stable (`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, and WiX Toolset v3 for `.msi` builds (pass `-SkipMsi` to build portable `.zip` only; `build.rs` embeds the `.ico` icon from `web/public/icon.svg` and executable metadata automatically).
@@ -242,9 +243,9 @@ A native Rust + GPUI desktop client (`desktop/`) connects to one or more local o
 # Run directly in development
 cd desktop && cargo run -p tp-desktop
 
-# macOS: build and package toothpaste.app + toothpaste-<version>-macos-arm64.dmg
+# macOS: build and package toothpaste.app + .app.tar.gz + .dmg
 desktop/macos/package-macos.sh
-desktop/macos/verify-bundle.sh desktop/dist/toothpaste.app desktop/dist/toothpaste-<version>-macos-arm64.dmg --expected-arch arm64
+desktop/macos/verify-bundle.sh desktop/dist/toothpaste.app desktop/dist/toothpaste-<version>-macos-arm64.dmg --tarball desktop/dist/toothpaste-<version>-macos-arm64.app.tar.gz --expected-arch arm64
 
 # Windows (PowerShell): build and package .msi + portable .zip
 pwsh -File desktop/windows/package-windows.ps1
@@ -257,7 +258,8 @@ pwsh -File desktop/windows/verify-package.ps1 -ZipPath desktop/dist/toothpaste-<
 | **Unified Inbox** | All-servers / active-server feed, priority filters, read sync, background SSE + polling | Same + Web Push background notifications |
 | **Kanban Board** | Stage columns, repo assignment, staging approval, blocked-ticket reply | Full board + milestone/deploy/check controls |
 | **Project Chat** | Live SSE streaming with polling fallback, stop turn, read cursor sync | Same + image annotation editor & inline HTML/SVG artifacts |
-| **Milestones, Deploy, Routines, Gardener, Monitoring, Settings** | Opens in browser via **Open in Web** | Full native views |
+| **App Updates & Settings** | Native **Settings → App Updates** card (check, SHA-256 verified download, auto-replace) + **Open in Web** for server settings | Server update & full settings views |
+| **Milestones, Deploy, Routines, Gardener, Monitoring** | Opens in browser via **Open in Web** | Full native views |
 
 ### Useful Diagnostics
 

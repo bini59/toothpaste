@@ -8,6 +8,7 @@ pub mod profile;
 pub mod session;
 pub mod sse;
 pub mod types;
+pub mod updater;
 
 pub const TP_CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -62,3 +63,14 @@ pub use sse::{
     ChatStream, DashboardStream, SseParser, SseStream, parse_chat_event, parse_dashboard_event,
 };
 pub use types::*;
+pub use updater::{
+    AppUpdater, DEFAULT_GITHUB_API_BASE, DEFAULT_RELEASES_PER_PAGE, DEFAULT_RELEASES_REPO,
+    DESKTOP_CHECKSUM_ASSET_NAMES, DesktopPlatform, DesktopUpdateRelease, DownloadProgress,
+    DownloadedUpdate, GitHubRelease, GitHubReleaseAsset, ReleaseAssetInfo, UpdateCheckResult,
+    UpdateInstallPlan, apply_downloaded_update, build_macos_replace_script,
+    build_windows_portable_replace_script, check_dir_writable, compute_file_sha256,
+    expected_sha256_for_asset, is_newer_version, is_windows_msi_install_path,
+    locate_macos_app_bundle, parse_sha256_sums, plan_macos_app_replace, plan_windows_msi_install,
+    plan_windows_portable_replace, preflight_update_install, select_latest_desktop_release,
+    summarize_release_notes, verify_file_sha256,
+};

@@ -302,6 +302,7 @@ jobs:
           desktop/macos/verify-bundle.sh \
             "$RUNNER_TEMP/desktop-macos/toothpaste.app" \
             "$RUNNER_TEMP/desktop-macos/toothpaste-0.0.0-macos-arm64.dmg" \
+            --tarball "$RUNNER_TEMP/desktop-macos/toothpaste-0.0.0-macos-arm64.app.tar.gz" \
             --expected-version 0.0.0 \
             --expected-arch arm64
       - name: Upload macOS desktop DMG artifact

@@ -2,9 +2,12 @@ use crate::board_view::{BoardViewState, render_board_view, render_project_board_
 use crate::chat_view::{
     ChatViewState, ConversationsLoadedAction, ProjectsLoadedAction, render_chat_view,
 };
-use crate::compat_banner::{render_compatibility_banner, render_compatibility_modal};
+use crate::compat_banner::{
+    render_app_update_banner, render_compatibility_banner, render_compatibility_modal,
+};
 use crate::inbox_view::{InboxViewState, render_inbox_view};
 use crate::profile_modal::{DeviceFlowState, ProbeState, ProfileModalState, render_profile_modal};
+use crate::settings_view::{AppUpdatePhase, AppUpdateState, render_settings_view};
 use crate::switcher::{render_switcher_dropdown, render_switcher_trigger};
 use crate::theme::{ThemePreference, TpTheme, apply_tp_theme};
 use crate::ui::{PillTone, pill_badge, server_color_badge, text_secondary_size};
@@ -23,27 +26,48 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tp_core::{
-    ActiveProfileSession, ActiveProfileStreamEvent, ApiClientConfig, ApproveRequest,
+    ActiveProfileSession, ActiveProfileStreamEvent, ApiClientConfig, AppUpdater, ApproveRequest,
     CHAT_FALLBACK_POLL_DELAY_MS, ChatLiveTurn, ChatMessagesResponse, ChatStreamConnection,
     ChatStreamEvent, ChatThreadSyncAction, Conversation, DEFAULT_UI_SCALE_PERCENT, DashboardState,
-    DeviceLoginPollResult, EvaluateCapabilitiesOptions, InboxDestination, InboxPriorityFilter,
-    InboxScope, InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT,
-    MultiInboxHub, MultiInboxProfileInput, MultiInboxSnapshot, ProfileConnectionStatus,
-    ProfileStore, Project, ReplyRequest, ServerMeta, ServerMetaProbe, ServerProfile, TpClient,
-    UpsertProfileInput, active_turn_role, apply_done_to_thread, build_compatibility_dismiss_key,
-    encode_hash_segment, evaluate_server_capabilities, latest_readable_assistant_message_id,
-    mark_inbox_target_read, mark_multi_profile_all_read, mark_multi_profile_info_read,
-    merge_scoped_inbox, normalize_profile_url, normalize_ui_scale_percent, plan_chat_thread_sync,
-    plan_open_inbox_item, profile_web_url, sort_projects_with_stars, step_ui_scale_down,
+    DeviceLoginPollResult, DownloadProgress, DownloadedUpdate, EvaluateCapabilitiesOptions,
+    InboxDestination, InboxPriorityFilter, InboxScope, InboxTarget, LanMeOutcome,
+    MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, MultiInboxHub, MultiInboxProfileInput,
+    MultiInboxSnapshot, ProfileConnectionStatus, ProfileStore, Project, ReplyRequest, ServerMeta,
+    ServerMetaProbe, ServerProfile, TpClient, UpdateCheckResult, UpsertProfileInput,
+    active_turn_role, apply_done_to_thread, apply_downloaded_update,
+    build_compatibility_dismiss_key, encode_hash_segment, evaluate_server_capabilities,
+    latest_readable_assistant_message_id, mark_inbox_target_read, mark_multi_profile_all_read,
+    mark_multi_profile_info_read, merge_scoped_inbox, normalize_profile_url,
+    normalize_ui_scale_percent, plan_chat_thread_sync, plan_open_inbox_item,
+    preflight_update_install, profile_web_url, sort_projects_with_stars, step_ui_scale_down,
     step_ui_scale_up, summarize_profile_switcher,
 };
 
 gpui_kit::actions!(tp_desktop, [ZoomIn, ZoomOut, ZoomReset]);
 
-pub const TP_APP_VERSION: &str = match option_env!("TP_APP_VERSION") {
-    Some(v) => v,
-    None => "",
+pub const TP_APP_VERSION: &str = match option_env!("TP_RELEASE_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => match option_env!("TP_APP_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => "",
+    },
 };
+
+pub fn update_check_current_version() -> &'static str {
+    if TP_APP_VERSION.is_empty() {
+        env!("CARGO_PKG_VERSION")
+    } else {
+        TP_APP_VERSION
+    }
+}
+
+pub fn display_app_version() -> String {
+    if TP_APP_VERSION.is_empty() {
+        format!("개발 빌드 (v{})", env!("CARGO_PKG_VERSION"))
+    } else {
+        TP_APP_VERSION.to_string()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectTab {
@@ -64,6 +88,7 @@ pub enum NavRoute {
         tab: ProjectTab,
         conversation_id: Option<String>,
     },
+    Settings,
     WebRoute {
         label: String,
         hash: String,
@@ -99,6 +124,7 @@ impl NavRoute {
                     ProjectTab::Board => format!("#projects/{enc_pid}/board"),
                 }
             }
+            Self::Settings => "#settings".to_string(),
             Self::WebRoute { hash, .. } => hash.clone(),
         }
     }
@@ -166,6 +192,16 @@ enum ShellAsyncEvent {
         seq: u64,
         conversation_id: String,
     },
+    AppUpdateCheckDone {
+        result: Result<UpdateCheckResult, String>,
+    },
+    AppUpdateDownloadProgress(DownloadProgress),
+    AppUpdateReadyToInstall {
+        result: Result<DownloadedUpdate, String>,
+    },
+    AppUpdateInstallDone {
+        result: Result<(), String>,
+    },
 }
 
 struct ProbeOutcome {
@@ -205,6 +241,8 @@ pub struct DesktopShell {
     switcher_open: bool,
     compat_modal_open: bool,
     dismissed_compat_keys: HashSet<String>,
+    pub(crate) update_state: AppUpdateState,
+    dismissed_update_tag: Option<String>,
 
     modal: Option<ProfileModalState>,
     next_modal_id: u64,
@@ -453,6 +491,8 @@ impl DesktopShell {
             switcher_open: false,
             compat_modal_open: false,
             dismissed_compat_keys: HashSet::new(),
+            update_state: AppUpdateState::new(),
+            dismissed_update_tag: None,
             modal: None,
             next_modal_id: 0,
             url_input,
@@ -464,6 +504,7 @@ impl DesktopShell {
         if shell.active_profile_id.is_some() {
             shell.load_projects(None, None, false, cx);
         }
+        shell.check_for_app_update(cx);
         shell
     }
 
@@ -976,7 +1017,134 @@ impl DesktopShell {
                 self.load_chat_thread(conversation_id, cx);
                 cx.notify();
             }
+            ShellAsyncEvent::AppUpdateCheckDone { result } => {
+                self.update_state.phase = AppUpdatePhase::Idle;
+                self.update_state.last_checked_at = Some(chrono::Utc::now().to_rfc3339());
+                match result {
+                    Ok(check) => {
+                        self.update_state.error = None;
+                        self.update_state.update_available = check.update_available;
+                        self.update_state.latest = check.latest;
+                    }
+                    Err(err) => {
+                        self.update_state.error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::AppUpdateDownloadProgress(progress) => {
+                if self.update_state.phase == AppUpdatePhase::Downloading {
+                    self.update_state.progress = Some(progress);
+                    cx.notify();
+                }
+            }
+            ShellAsyncEvent::AppUpdateReadyToInstall { result } => match result {
+                Ok(downloaded) => {
+                    self.update_state.phase = AppUpdatePhase::Installing;
+                    cx.notify();
+                    let platform = self.update_state.platform;
+                    let tx = self.event_tx.clone();
+                    self.runtime.spawn_blocking(move || {
+                        let res = apply_downloaded_update(platform, &downloaded)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(ShellAsyncEvent::AppUpdateInstallDone { result: res });
+                    });
+                }
+                Err(err) => {
+                    self.update_state.phase = AppUpdatePhase::Idle;
+                    self.update_state.progress = None;
+                    self.update_state.error = Some(err);
+                    cx.notify();
+                }
+            },
+            ShellAsyncEvent::AppUpdateInstallDone { result } => match result {
+                Ok(()) => {
+                    self.update_state.phase = AppUpdatePhase::Restarting;
+                    self.update_state.error = None;
+                    cx.notify();
+                    cx.quit();
+                }
+                Err(err) => {
+                    self.update_state.phase = AppUpdatePhase::Idle;
+                    self.update_state.progress = None;
+                    self.update_state.error = Some(err);
+                    cx.notify();
+                }
+            },
         }
+    }
+
+    pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.set_route(NavRoute::Settings, cx);
+    }
+
+    pub(crate) fn dismiss_update_banner(&mut self, cx: &mut Context<Self>) {
+        if let Some(rel) = &self.update_state.latest {
+            self.dismissed_update_tag = Some(rel.tag_name.clone());
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn check_for_app_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_state.phase.is_busy() {
+            return;
+        }
+        self.update_state.phase = AppUpdatePhase::Checking;
+        self.update_state.error = None;
+        let http = self.http.clone();
+        let tx = self.event_tx.clone();
+        let platform = self.update_state.platform;
+        let current_ver = update_check_current_version().to_string();
+        self.runtime.spawn(async move {
+            let updater = AppUpdater::new(http);
+            let result = updater
+                .check_for_update(&current_ver, platform)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::AppUpdateCheckDone { result });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn start_app_update_download(&mut self, cx: &mut Context<Self>) {
+        if self.update_state.phase.is_busy() {
+            return;
+        }
+        let Some(release) = self.update_state.latest.clone() else {
+            return;
+        };
+        if let Err(err) = preflight_update_install(self.update_state.platform) {
+            self.update_state.error = Some(err.to_string());
+            cx.notify();
+            return;
+        }
+        self.update_state.phase = AppUpdatePhase::Downloading;
+        self.update_state.progress = Some(DownloadProgress {
+            downloaded_bytes: 0,
+            total_bytes: (release.asset.size > 0).then_some(release.asset.size),
+        });
+        self.update_state.error = None;
+        let http = self.http.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let updater = AppUpdater::new(http);
+            let progress_tx = tx.clone();
+            let mut last_percent: Option<u8> = None;
+            let result = updater
+                .download_and_verify(&release, |progress| {
+                    let pct = progress.percent();
+                    if pct != last_percent || pct.is_none() {
+                        last_percent = pct;
+                        let _ = progress_tx
+                            .send(ShellAsyncEvent::AppUpdateDownloadProgress(progress));
+                    }
+                })
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::AppUpdateReadyToInstall { result });
+        });
+        cx.notify();
     }
 
     fn sync_hub_profiles(&self) {
@@ -1816,7 +1984,11 @@ impl DesktopShell {
                 self.chat_state.abort_stream();
                 self.chat_state.live_turn = None;
                 self.chat_state.clear_pending_navigation();
-                self.route = NavRoute::WebRoute { label: tab, hash };
+                self.route = if hash == "#settings" {
+                    NavRoute::Settings
+                } else {
+                    NavRoute::WebRoute { label: tab, hash }
+                };
             }
         }
 
@@ -2746,7 +2918,9 @@ impl Render for DesktopShell {
             cx,
         );
 
-        let main_body: AnyElement = if active_profile.is_none() {
+        let main_body: AnyElement = if matches!(self.route, NavRoute::Settings) {
+            render_settings_view(self, active_profile.as_ref(), &theme, cx)
+        } else if active_profile.is_none() {
             self.render_onboarding(&theme, cx)
         } else {
             match &self.route {
@@ -2772,17 +2946,38 @@ impl Render for DesktopShell {
                     &theme,
                     cx,
                 ),
+                NavRoute::Settings => {
+                    render_settings_view(self, active_profile.as_ref(), &theme, cx)
+                }
                 NavRoute::WebRoute { label, hash } => {
                     self.render_web_route_view(active_profile.as_ref(), label, hash, &theme)
                 }
             }
         };
 
+        let show_app_update_banner = self.update_state.update_available
+            && !matches!(self.route, NavRoute::Settings)
+            && self.update_state.latest.as_ref().is_some_and(|rel| {
+                self.dismissed_update_tag.as_deref() != Some(rel.tag_name.as_str())
+            });
+
         let main_area = v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .bg(palette.background)
+            .when(show_app_update_banner, |col| {
+                if let Some(rel) = &self.update_state.latest {
+                    let cur_label = display_app_version();
+                    col.child(div().px_5().pt_3().child(render_app_update_banner(
+                        &cur_label,
+                        rel,
+                        cx,
+                    )))
+                } else {
+                    col
+                }
+            })
             .when(show_compat_banner, |col| {
                 if let (Some(profile), Some(report)) = (&active_profile, &active_report) {
                     col.child(div().px_5().pt_3().child(render_compatibility_banner(
@@ -3179,17 +3374,13 @@ impl DesktopShell {
                         "nav-settings",
                         IconName::Settings,
                         "설정",
-                        matches!(&self.route, NavRoute::WebRoute { hash, .. } if hash == "#settings"),
-                        None,
+                        matches!(self.route, NavRoute::Settings),
+                        self.update_state
+                            .update_available
+                            .then(|| pill_badge("업데이트", PillTone::Info, &palette, None)),
                         theme,
                         cx.listener(|this, _, _, cx| {
-                            this.set_route(
-                                NavRoute::WebRoute {
-                                    label: "설정".to_string(),
-                                    hash: "#settings".to_string(),
-                                },
-                                cx,
-                            );
+                            this.open_settings(cx);
                         }),
                     )),
             )
@@ -3872,6 +4063,7 @@ mod tests {
             .hash(),
             "#projects"
         );
+        assert_eq!(NavRoute::Settings.hash(), "#settings");
         assert_eq!(
             NavRoute::WebRoute {
                 label: "마일스톤".to_string(),

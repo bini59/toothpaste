@@ -68,7 +68,7 @@ try {
     $GeneratedIcon = Join-Path $StageRoot "AppIcon.ico"
 
     if ([string]::IsNullOrWhiteSpace($Binary)) {
-        Write-Host "Building tp-desktop ($Profile, target=$Target, TP_APP_VERSION=$Version)..."
+        Write-Host "Building tp-desktop ($Profile, target=$Target, TP_RELEASE_VERSION=$Version)..."
         $CargoArgs = @(
             "build",
             "--manifest-path", (Join-Path $Root "desktop\Cargo.toml"),
@@ -79,9 +79,11 @@ try {
             $CargoArgs += "--release"
         }
 
+        $prevReleaseVer = $env:TP_RELEASE_VERSION
         $prevAppVer = $env:TP_APP_VERSION
         $prevIconOut = $env:TP_WRITE_ICON_PATH
         try {
+            $env:TP_RELEASE_VERSION = $Version
             $env:TP_APP_VERSION = $Version
             $env:TP_WRITE_ICON_PATH = $GeneratedIcon
             & cargo @CargoArgs
@@ -89,6 +91,7 @@ try {
                 throw "cargo build failed with exit code $LASTEXITCODE"
             }
         } finally {
+            $env:TP_RELEASE_VERSION = $prevReleaseVer
             $env:TP_APP_VERSION = $prevAppVer
             $env:TP_WRITE_ICON_PATH = $prevIconOut
         }
