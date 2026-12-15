@@ -1824,3 +1824,85 @@ async fn active_profile_session_isolates_streams_across_switches() {
     assert_eq!(state_b.tickets[0].key, "TP-2");
     session.shutdown().await;
 }
+
+#[tokio::test]
+async fn tp_client_sends_origin_header_on_login_requests() {
+    let (base_url, recorded, _handle) = spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/api/lan/login") | ("POST", "/prefix/api/lan/login") => MockReply::json(
+            200,
+            serde_json::json!({
+                "id": "p-origin",
+                "user_code": "WXYZ-1234",
+                "verification_uri": "https://github.com/login/device",
+                "interval": 5,
+                "expires_in": 900
+            }),
+        ),
+        ("POST", "/api/lan/login/poll") | ("POST", "/prefix/api/lan/login/poll") => {
+            MockReply::json(200, serde_json::json!({"pending": true, "interval": 5}))
+        }
+        ("POST", "/api/refresh") => MockReply::json(200, serde_json::json!({"ok": true})),
+        ("GET", "/api/lan/me") => {
+            MockReply::json(200, serde_json::json!({"local": false, "login": null}))
+        }
+        _ => MockReply::json(404, serde_json::json!({"error": "not found"})),
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(&base_url, None)).expect("client");
+    let start = client.login_start().await.expect("login_start");
+    let poll = client.login_poll(&start.id).await.expect("login_poll");
+    assert_eq!(poll, DeviceLoginPollResult::Pending { interval: 5 });
+    let _ = client.lan_me().await.expect("lan_me");
+    let _ = client
+        .with_token(Some("tok-123".to_string()))
+        .refresh()
+        .await
+        .expect("refresh");
+
+    let prefixed_client =
+        TpClient::new(ApiClientConfig::new(format!("{base_url}/prefix"), None)).expect("prefixed");
+    let prefixed_start = prefixed_client
+        .login_start()
+        .await
+        .expect("prefixed login_start");
+    let _ = prefixed_client
+        .login_poll(&prefixed_start.id)
+        .await
+        .expect("prefixed login_poll");
+
+    let reqs = recorded.lock().unwrap();
+    let find = |method: &str, path: &str| {
+        reqs.iter()
+            .find(|r| r.method == method && r.path == path)
+            .unwrap_or_else(|| panic!("missing recorded request {method} {path}"))
+    };
+
+    assert_eq!(
+        find("POST", "/api/lan/login").headers.get("origin").map(String::as_str),
+        Some(base_url.as_str())
+    );
+    assert_eq!(
+        find("POST", "/api/lan/login/poll")
+            .headers
+            .get("origin")
+            .map(String::as_str),
+        Some(base_url.as_str())
+    );
+    assert_eq!(find("GET", "/api/lan/me").headers.get("origin"), None);
+    assert_eq!(find("POST", "/api/refresh").headers.get("origin"), None);
+    assert_eq!(
+        find("POST", "/prefix/api/lan/login")
+            .headers
+            .get("origin")
+            .map(String::as_str),
+        Some(base_url.as_str())
+    );
+    assert_eq!(
+        find("POST", "/prefix/api/lan/login/poll")
+            .headers
+            .get("origin")
+            .map(String::as_str),
+        Some(base_url.as_str())
+    );
+}

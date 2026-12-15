@@ -174,7 +174,7 @@ class H(BaseHTTPRequestHandler):
                     if origin and not (same_origin or cors_origin):
                         return self._deny(403, "forbidden")
                 elif path in routes.PUBLIC_POST_PATHS:
-                    if not (same_origin or cors_origin):
+                    if origin is not None and not (same_origin or cors_origin):
                         return self._deny(403, "forbidden")
                 elif not same_origin:
                     return self._deny(403, "forbidden")

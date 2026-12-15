@@ -12,7 +12,7 @@ use crate::types::{
     NotificationPriority, OkResponse, ProjectsResponse, ReplyRequest, ReviewsResponse, ServerMeta,
     ServerMetaProbe, SkipRequest, TicketHistoryDetail,
 };
-use reqwest::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, HeaderMap, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, HeaderMap, HeaderValue, ORIGIN};
 use reqwest::{Method, Response, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -116,6 +116,20 @@ impl TpClient {
         self.send_json(req).await
     }
 
+    async fn post_json_with_origin<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, CoreError> {
+        let mut req = self.build_request(Method::POST, path)?;
+        if let Some(origin) = extract_origin(&self.resolve_url(path))
+            && let Ok(value) = HeaderValue::from_str(&origin)
+        {
+            req = req.header(ORIGIN, value);
+        }
+        self.send_json(req.json(body)).await
+    }
+
     // ------------------------------------------------------------ Meta & Auth
 
     /// Probe `GET /api/meta`; returns `ServerMetaProbe::Legacy` when the server returns HTTP 404.
@@ -176,12 +190,12 @@ impl TpClient {
     }
 
     pub async fn login_start(&self) -> Result<DeviceLoginStart, CoreError> {
-        self.post_json("/api/lan/login", &json!({})).await
+        self.post_json_with_origin("/api/lan/login", &json!({})).await
     }
 
     pub async fn login_poll(&self, pending_id: &str) -> Result<DeviceLoginPollResult, CoreError> {
         let value: Value = self
-            .post_json(
+            .post_json_with_origin(
                 "/api/lan/login/poll",
                 &json!({ "id": pending_id, "return_token": true }),
             )
@@ -535,6 +549,16 @@ impl TpClient {
         let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let path = format_query_path("/api/chat/stream", &pairs)?;
         Ok(ChatStream::new(self.open_sse(&path).await?))
+    }
+}
+
+fn extract_origin(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url).ok()?;
+    let origin = parsed.origin();
+    if origin.is_tuple() {
+        Some(origin.ascii_serialization())
+    } else {
+        None
     }
 }
 
