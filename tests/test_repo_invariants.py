@@ -1045,13 +1045,22 @@ def check_ci_workflows(test_yml: str, staging_yml: str) -> list[str]:
             if f"needs.{jname}.result" not in staging_yml:
                 errors.append(f"staging-ci.yml: staging-ci-passed does not check needs.{jname}.result")
 
-    for req_job in ("changes", "oss-check", "staging-ubuntu", "staging-macos", "staging-docker", "staging-mode"):
+    for req_job in (
+        "changes",
+        "oss-check",
+        "staging-ubuntu",
+        "staging-macos",
+        "staging-docker",
+        "staging-mode",
+        "staging-desktop-ubuntu",
+        "staging-desktop-macos",
+    ):
         if req_job not in staging_jobs:
             errors.append(f"staging-ci.yml: missing required job '{req_job}'")
     if "scripts/oss-check.sh" not in staging_yml:
         errors.append("staging-ci.yml: oss-check job must run scripts/oss-check.sh")
-    if "ticket_pilot/mode\\.py" not in staging_yml or "docker/" not in staging_yml:
-        errors.append("staging-ci.yml: changes job must path-filter docker/ and ticket_pilot/mode.py")
+    if "ticket_pilot/mode\\.py" not in staging_yml or "docker/" not in staging_yml or "^desktop/" not in staging_yml:
+        errors.append("staging-ci.yml: changes job must path-filter docker/, ticket_pilot/mode.py, and ^desktop/")
 
     return errors
 
@@ -2111,11 +2120,12 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertTrue(check_ci_workflows(test_yml.replace("github.run_id", "github.ref"), staging_yml))
         self.assertTrue(check_ci_workflows(test_yml.replace('"mode"', '"extra"'), staging_yml))
         self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace(
-            "needs: [changes, oss-check, staging-ubuntu, staging-macos, staging-docker, staging-mode]",
+            "needs: [changes, oss-check, staging-ubuntu, staging-macos, staging-docker, staging-mode, staging-desktop-ubuntu, staging-desktop-macos]",
             "needs: [changes, oss-check, staging-ubuntu, staging-macos]",
         )))
         self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace("scripts/oss-check.sh", "true")))
         self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace("ticket_pilot/mode\\.py", "ticket_pilot/other\\.py")))
+        self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace("^desktop/", "^other/")))
 
     def test_guide_sync_with_stages_cli_and_navigation(self):
         guide_text = (ROOT / "docs" / "guide.md").read_text(encoding="utf-8")
