@@ -7173,6 +7173,7 @@ dependencies = [
  "gpui-kit",
  "reqwest 0.13.5",
  "resvg",
+ "serde_json",
  "tokio",
  "tp-core",
  "winresource",

@@ -1,0 +1,1078 @@
+use crate::automations::AgentConf;
+use crate::gardener::{GardenGlobalConf, RepoGardenConf};
+use crate::types::NotificationPriority;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+
+// ---------------------------------------------------------------------------
+// Config state & scopes (/api/config*)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CheckCmd {
+    pub name: String,
+    pub cmd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RepoDevConf {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cmd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RepoReviewConf {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_rework_rounds: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RepoDeployStaging {
+    pub branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pipeline: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RepoDeployEcs {
+    pub cluster: String,
+    pub service: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RepoDeployProd {
+    pub branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pipeline: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ecs: Option<RepoDeployEcs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smoke: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RepoDeployRule {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub train: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staging: Option<RepoDeployStaging>,
+    pub prod: RepoDeployProd,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_into_staging: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub _note: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RepoConf {
+    pub path: Option<String>,
+    pub github: Option<String>,
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_base: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_setup: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dev: Option<RepoDevConf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentConf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_instructions: Option<String>,
+    pub checks: Vec<CheckCmd>,
+    pub ci: bool,
+    pub review: RepoReviewConf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub garden: Option<RepoGardenConf>,
+    pub deploy: Option<RepoDeployRule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub links: Option<Vec<Value>>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GlobalReviewConf {
+    pub max_rework_rounds: u32,
+    pub max_parallel: u32,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GlobalCheckConf {
+    pub timeout_min: u32,
+    pub max_parallel: u32,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GlobalReleaseConf {
+    pub weekdays: Vec<u8>,
+    pub at: String,
+    pub window_min: u32,
+    pub timezone: String,
+    pub staging_branch: String,
+    pub main_branch: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GlobalDeployConf {
+    pub deploy_timeout_min: u32,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GlobalUpdateConf {
+    pub auto: bool,
+    pub check_min: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NotificationsGlobalConf {
+    pub push_min_priority: Option<NotificationPriority>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GlobalConf {
+    pub max_active_runs: u32,
+    pub agent: String,
+    pub agents: HashMap<String, AgentConf>,
+    pub agent_instructions: String,
+    pub git_user: String,
+    pub worktree_root: String,
+    pub clone_root: String,
+    pub branch_prefix: String,
+    pub agent_max_min: u32,
+    pub agent_max_tool_calls: u32,
+    pub agent_max_tokens: u64,
+    pub agent_asana_write: bool,
+    pub asana_tag: String,
+    pub milestone_tag: String,
+    pub owner_name: String,
+    pub theme: String,
+    pub review: GlobalReviewConf,
+    pub check: GlobalCheckConf,
+    pub release: GlobalReleaseConf,
+    pub deploy: GlobalDeployConf,
+    pub update: GlobalUpdateConf,
+    pub garden: GardenGlobalConf,
+    pub notifications: Option<NotificationsGlobalConf>,
+    pub github_issues: HashMap<String, String>,
+    pub hidden_projects: HashMap<String, String>,
+    pub cors_origins: Vec<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ProjectRepoEntry {
+    pub repo: String,
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NotionFilters {
+    pub connection_id: String,
+    pub data_source_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_property: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_by_property: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone_data_source_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone_property: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone_kind_property: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone_kind_option: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contains_property: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contains_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_data_source_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_page_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_property: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub people_property: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub date_property: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_property: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_option: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_property: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_option: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_statuses: Option<HashMap<String, String>>,
+}
+
+impl NotionFilters {
+    pub fn empty() -> Self {
+        Self {
+            assignee: Some("me".to_string()),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ProjectConf {
+    pub name: String,
+    pub source: String,
+    pub asana_gid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notion: Option<NotionFilters>,
+    pub repos: Vec<ProjectRepoEntry>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ConfigBundle {
+    pub global: GlobalConf,
+    pub repo: HashMap<String, RepoConf>,
+    pub project: HashMap<String, ProjectConf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BackupInfo {
+    pub dir: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TrialResult {
+    pub name: String,
+    pub cmd: String,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub duration_s: f64,
+    pub log: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TrialRun {
+    pub id: i64,
+    pub repo: String,
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    pub sha: Option<String>,
+    pub status: String,
+    pub results: Vec<TrialResult>,
+    pub error: Option<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ConfigState {
+    pub config: ConfigBundle,
+    pub read_only: Vec<String>,
+    pub modes: Vec<String>,
+    pub merges: Vec<String>,
+    pub versions: Vec<String>,
+    pub agents: Vec<String>,
+    pub agent_efforts: HashMap<String, Vec<String>>,
+    pub notification_priorities: Option<Vec<NotificationPriority>>,
+    pub check_runs: HashMap<String, TrialRun>,
+    pub projects: HashMap<String, String>,
+    pub imported_at: Option<String>,
+    pub backups: BackupInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ConfigChange {
+    pub scope: String,
+    pub key: String,
+    pub old: Value,
+    pub new: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ConfigSaveResponse {
+    pub changes: Vec<ConfigChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ConfigRepoInfo {
+    pub repo: String,
+    pub path_ok: bool,
+    pub review_md: bool,
+    pub base_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentModel {
+    pub id: String,
+    pub name: String,
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentModelsState {
+    pub agent_models: HashMap<String, Vec<AgentModel>>,
+    pub agy_neon_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentAccount {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub logged_in: bool,
+    pub account: Vec<String>,
+    pub method: Option<String>,
+    pub saved: Option<String>,
+    pub models: Option<Vec<AgentModel>>,
+    pub neon_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentAccounts {
+    pub docker: bool,
+    pub admin: bool,
+    pub tools: HashMap<String, AgentAccount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentLoginState {
+    pub state: String,
+    pub url: Option<String>,
+    pub code: Option<String>,
+    pub expires_in: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentInstructionFileResponse {
+    pub path: String,
+    pub exists: bool,
+    pub content: String,
+    pub revision: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Skills & MCP (/api/agents/skills, /api/agents/mcp)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SkillLocation {
+    pub id: String,
+    pub path: String,
+    pub shared: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SkillEntry {
+    pub location: String,
+    pub name: String,
+    pub enabled: bool,
+    pub linked: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SkillsInventory {
+    pub locations: Vec<SkillLocation>,
+    pub skills: Vec<SkillEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SkillDetail {
+    pub content: Option<String>,
+    pub content_revision: String,
+    pub revision: Option<String>,
+    pub path: String,
+    pub linked: bool,
+    pub content_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillActionRequest {
+    pub agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    pub action: String,
+    pub location: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct McpServer {
+    pub name: String,
+    pub transport: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct McpServerList {
+    pub path: String,
+    pub revision: String,
+    pub servers: Vec<McpServer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpMutationRequest {
+    pub tool: String,
+    pub repo: String,
+    pub claude_local: bool,
+    pub name: String,
+    pub action: String,
+    pub patch: Value,
+    pub revision: String,
+}
+
+// ---------------------------------------------------------------------------
+// GitHub / Asana / Notion integrations
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GitHubStatus {
+    pub connected: bool,
+    pub login: Option<String>,
+    pub scopes: Option<Vec<String>>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GitHubDevice {
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GitHubDevicePollResult {
+    pub pending: Option<bool>,
+    pub interval: Option<u64>,
+    pub connected: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AsanaWorkspace {
+    pub gid: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AsanaStatus {
+    pub enabled: Option<bool>,
+    pub connected: bool,
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub env: Option<bool>,
+    pub error: Option<String>,
+    pub workspaces: Option<Vec<AsanaWorkspace>>,
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NotionConnection {
+    pub id: String,
+    pub workspace_name: String,
+    pub user_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NotionAccounts {
+    pub configured: bool,
+    pub admin: bool,
+    pub connections: Vec<NotionConnection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NotionConnectResponse {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NotionChoice {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NotionProperty {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub prop_type: String,
+    pub options: Vec<NotionChoice>,
+    pub data_source_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NotionPreviewTicket {
+    pub gid: String,
+    pub title: String,
+    pub auto_start: bool,
+    pub stage: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NotionPreview {
+    pub count: usize,
+    pub tickets: Vec<NotionPreviewTicket>,
+}
+
+// ---------------------------------------------------------------------------
+// Server Update (/api/update*), LAN (/api/lan/*), Mode (/api/mode*)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DockerUpdateState {
+    pub id: Option<String>,
+    pub tag: Option<String>,
+    pub state: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct UpdateReleaseNote {
+    pub tag: String,
+    pub items: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ServerUpdateInfo {
+    pub current: String,
+    pub latest: Option<String>,
+    pub checked_at: Option<String>,
+    pub blocked: Option<String>,
+    pub available: bool,
+    pub command: Option<String>,
+    pub docker_update: Option<DockerUpdateState>,
+    pub notes: Vec<UpdateReleaseNote>,
+    pub log: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ServerUpdateJobRef {
+    pub id: String,
+    pub tag: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ServerUpdateStartResponse {
+    pub since: Option<u64>,
+    pub job: Option<ServerUpdateJobRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LanSession {
+    pub id: i64,
+    pub login: String,
+    pub ip: String,
+    pub created_at: String,
+    pub last_seen: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LanStatus {
+    pub enabled: bool,
+    pub docker: bool,
+    pub local: bool,
+    pub org: String,
+    pub address: Option<String>,
+    pub sessions: Vec<LanSession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LanShareResponse {
+    pub restart: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TunnelStatus {
+    pub docker: Option<bool>,
+    pub running: bool,
+    pub connections: u32,
+    pub public_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ModeState {
+    pub to: String,
+    pub done: Vec<String>,
+    pub started: String,
+    pub finished: Option<String>,
+    pub port: Option<u16>,
+    pub admins: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ModeCheck {
+    pub id: String,
+    pub title: String,
+    pub ok: bool,
+    pub detail: String,
+    pub fix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ModeInfo {
+    pub current: String,
+    pub state: Option<ModeState>,
+    pub command: Option<String>,
+    pub checks: Option<Vec<ModeCheck>>,
+    pub log: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ModePreviewResponse {
+    pub ok: bool,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ModeStartResponse {
+    pub since: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers & validation
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_OWNER_NAME: &str = "the user";
+
+/// Extract per-line validation errors from a `/api/config*` 400 response body.
+pub fn extract_config_validation_errors(body: &str) -> (String, Vec<String>) {
+    if let Ok(value) = serde_json::from_str::<Value>(body) {
+        let top_msg = value
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let list: Vec<String> = value
+            .get("errors")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !list.is_empty() {
+            let msg = top_msg.unwrap_or_else(|| list.join("; "));
+            return (msg, list);
+        }
+        if let Some(msg) = top_msg {
+            return (msg.clone(), vec![msg]);
+        }
+    }
+    let fallback = if body.trim().is_empty() {
+        "설정 값이 올바르지 않아요".to_string()
+    } else {
+        body.trim().to_string()
+    };
+    (fallback.clone(), vec![fallback])
+}
+
+/// Compute top-level changed keys between `draft` and `orig` JSON objects for `POST /api/config` global scope.
+pub fn diff_json_object(draft: &Value, orig: &Value) -> Value {
+    let mut out = Map::new();
+    let (Some(d_map), Some(o_map)) = (draft.as_object(), orig.as_object()) else {
+        return Value::Object(out);
+    };
+    for (k, v) in d_map {
+        if o_map.get(k) != Some(v) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// Serialize a `RepoConf` draft for `POST /api/config` (`scope: repo.<name>`), stripping `links` owned by projects.
+pub fn serialize_repo_draft(repo: &RepoConf) -> Value {
+    let mut val = serde_json::to_value(repo).unwrap_or_else(|_| Value::Object(Map::new()));
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("links");
+    }
+    val
+}
+
+/// Validate Notion source filters identically to web `NotionSource.tsx::notionError`.
+pub fn validate_notion_filters(value: &NotionFilters) -> Option<&'static str> {
+    if value.connection_id.trim().is_empty() {
+        return Some("프로젝트에 사용할 Notion 계정이 필요해요");
+    }
+    if value.data_source_id.trim().is_empty() {
+        return Some("데이터베이스를 골라 주세요");
+    }
+    let assignee = value.assignee.as_deref().unwrap_or("me");
+    let people_prop = value
+        .people_property
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if assignee != "all" && people_prop.is_none() {
+        return Some("담당자 열을 고르거나 담당자를 전체로 바꿔 주세요");
+    }
+    let has_contains_prop = value
+        .contains_property
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_contains_text = value
+        .contains_text
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_contains_prop != has_contains_text {
+        return Some("문자열을 검사할 열과 포함할 문자열을 함께 입력하세요");
+    }
+    let has_proj_ds = value
+        .project_data_source_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_proj_page = value
+        .project_page_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_proj_ds && !has_proj_page {
+        return Some("선택한 DB에서 프로젝트 행을 골라 주세요");
+    }
+    let milestone_ds = value
+        .milestone_data_source_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+    let parent_prop = value
+        .parent_property
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+    let milestone_prop = value
+        .milestone_property
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+    let same_milestone_db = milestone_ds.is_some_and(|ds| ds == value.data_source_id);
+    if same_milestone_db {
+        if parent_prop.is_none() && milestone_prop.is_none() {
+            return Some("작업 DB를 마일스톤 DB로 쓰려면 상위 항목 관계 열을 함께 골라 주세요");
+        }
+        if let (Some(p), Some(m)) = (parent_prop, milestone_prop)
+            && p != m
+        {
+            return Some(
+                "같은 작업 DB에서는 상위 항목 관계 열을 다시 골라 마일스톤 관계 열과 통일해 주세요",
+            );
+        }
+        let kind_prop = value
+            .milestone_kind_property
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
+        let kind_opt = value
+            .milestone_kind_option
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
+        if kind_prop.is_none() || kind_opt.is_none() {
+            return Some("작업 DB를 쓰려면 마일스톤 판별 열과 마일스톤 태그를 함께 골라 주세요");
+        }
+        if kind_prop == value.status_property.as_deref().filter(|s| !s.is_empty())
+            && let Some(stages) = &value.stage_statuses
+        {
+            let has_done = stages.get("done").is_some_and(|s| !s.is_empty());
+            let collides = kind_opt.is_some_and(|opt| stages.values().any(|v| v == opt));
+            if has_done || collides {
+                return Some(
+                    "단계별 상태를 쓰면 마일스톤 태그가 바뀌어요. 상태 열과 마일스톤 판별 열을 따로 골라 주세요",
+                );
+            }
+        }
+    } else if milestone_ds.is_some() != milestone_prop.is_some() {
+        return Some("마일스톤 DB와 작업 DB의 마일스톤 관계 열을 함께 골라 주세요");
+    }
+    if let Some(blocked_by) = value
+        .blocked_by_property
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let project_prop = value
+            .project_property
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
+        if [parent_prop, project_prop, milestone_prop]
+            .into_iter()
+            .flatten()
+            .any(|p| p == blocked_by)
+        {
+            return Some(
+                "선행 작업 관계 열은 상위 항목, 프로젝트, 마일스톤 관계 열과 따로 골라 주세요",
+            );
+        }
+    }
+    None
+}
+
+/// Detect terminal status in `update.log` lines (`"<ts> 완료: ..."`, `"<ts> 최신이에요 ..."`, `"<ts> 실패: ..."`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateLogEnd {
+    Ok,
+    Fail,
+}
+
+pub fn parse_update_log_end(lines: &[String]) -> Option<UpdateLogEnd> {
+    let mut last = None;
+    for line in lines {
+        let mut parts = line.split_whitespace();
+        let _ts = parts.next()?;
+        if let Some(token) = parts.next() {
+            if token.starts_with("완료") || token.starts_with("최신이에요") {
+                last = Some(UpdateLogEnd::Ok);
+            } else if token.starts_with("실패") {
+                last = Some(UpdateLogEnd::Fail);
+            }
+        }
+    }
+    last
+}
+
+/// Detect terminal status in `mode.log` lines (`"끝났어요 ..."`, `"실패: ..."`, `"바꿀 수 없어요 ..."`).
+pub fn parse_mode_log_end(lines: &[String]) -> Option<UpdateLogEnd> {
+    let mut last = None;
+    for line in lines {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("끝났어요") {
+            last = Some(UpdateLogEnd::Ok);
+        } else if trimmed.starts_with("실패:") || trimmed.starts_with("바꿀 수 없어요") {
+            last = Some(UpdateLogEnd::Fail);
+        }
+    }
+    last
+}
+
+/// Check if a CORS origin string looks like a valid `http(s)://host[:port]` origin.
+pub fn normalize_cors_origin_input(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Origin을 입력하세요 (예: https://app.example.com)".to_string());
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| format!("올바른 http/https Origin 형식이 아니에요: {trimmed}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("http 또는 https Origin만 허용해요: {trimmed}"));
+    }
+    if parsed.host_str().is_none() {
+        return Err(format!("호스트가 없는 Origin이에요: {trimmed}"));
+    }
+    if parsed.path() != "/" && !parsed.path().is_empty()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(format!(
+            "Origin에는 경로·쿼리·해시를 넣지 마세요: {trimmed}"
+        ));
+    }
+    let host = parsed.host_str().unwrap_or_default().to_lowercase();
+    let origin = match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    };
+    Ok(origin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extract_config_validation_errors_parses_400_payloads() {
+        let (msg, list) = extract_config_validation_errors(
+            r#"{"error":"잘못된 설정","errors":["global.max_active_runs: 1~10","global.cors_origins: 중복"]}"#,
+        );
+        assert_eq!(msg, "잘못된 설정");
+        assert_eq!(
+            list,
+            vec![
+                "global.max_active_runs: 1~10".to_string(),
+                "global.cors_origins: 중복".to_string()
+            ]
+        );
+
+        let (msg2, list2) = extract_config_validation_errors(r#"{"error":"단일 오류"}"#);
+        assert_eq!(msg2, "단일 오류");
+        assert_eq!(list2, vec!["단일 오류".to_string()]);
+    }
+
+    #[test]
+    fn diff_json_object_returns_only_changed_top_level_keys() {
+        let orig = json!({"agent": "codex", "max_active_runs": 2, "owner_name": "the user"});
+        let draft = json!({"agent": "claude", "max_active_runs": 2, "owner_name": "Alice"});
+        let diff = diff_json_object(&draft, &orig);
+        assert_eq!(diff, json!({"agent": "claude", "owner_name": "Alice"}));
+    }
+
+    #[test]
+    fn validate_notion_filters_enforces_required_fields_and_milestone_rules() {
+        let mut f = NotionFilters::empty();
+        assert!(validate_notion_filters(&f).is_some());
+
+        f.connection_id = "conn-1".into();
+        f.data_source_id = "ds-1".into();
+        assert!(validate_notion_filters(&f).is_some()); // assignee=me needs people_property
+
+        f.people_property = Some("prop-people".into());
+        assert_eq!(validate_notion_filters(&f), None);
+
+        // Same DB as milestone DB requires parent_property + milestone_kind_property/option
+        f.milestone_data_source_id = Some("ds-1".into());
+        assert!(validate_notion_filters(&f).is_some());
+        f.parent_property = Some("prop-parent".into());
+        assert!(validate_notion_filters(&f).is_some());
+        f.milestone_kind_property = Some("prop-kind".into());
+        f.milestone_kind_option = Some("milestone".into());
+        assert_eq!(validate_notion_filters(&f), None);
+
+        // Colliding blocked_by_property is rejected
+        f.blocked_by_property = Some("prop-parent".into());
+        assert!(validate_notion_filters(&f).is_some());
+    }
+
+    #[test]
+    fn parse_update_and_mode_log_end_markers() {
+        let ok_lines = vec![
+            "2026-12-15T10:00:00Z fetching...".to_string(),
+            "2026-12-15T10:01:00Z 완료: v1.0.0 -> v1.1.0".to_string(),
+        ];
+        assert_eq!(parse_update_log_end(&ok_lines), Some(UpdateLogEnd::Ok));
+
+        let fail_lines = vec!["2026-12-15T10:01:00Z 실패: dirty tree".to_string()];
+        assert_eq!(parse_update_log_end(&fail_lines), Some(UpdateLogEnd::Fail));
+
+        let mode_ok = vec!["step 1".to_string(), "끝났어요 (docker)".to_string()];
+        assert_eq!(parse_mode_log_end(&mode_ok), Some(UpdateLogEnd::Ok));
+        let mode_fail = vec!["바꿀 수 없어요 (docker not running)".to_string()];
+        assert_eq!(parse_mode_log_end(&mode_fail), Some(UpdateLogEnd::Fail));
+    }
+
+    #[test]
+    fn normalize_cors_origin_input_validates_and_normalizes() {
+        assert_eq!(
+            normalize_cors_origin_input("https://TP.Example.com/").unwrap(),
+            "https://tp.example.com"
+        );
+        assert_eq!(
+            normalize_cors_origin_input("http://localhost:5173").unwrap(),
+            "http://localhost:5173"
+        );
+        assert!(normalize_cors_origin_input("https://example.com/path").is_err());
+        assert!(normalize_cors_origin_input("ftp://example.com").is_err());
+    }
+}
