@@ -7,6 +7,7 @@ mod chat_view;
 mod compat_banner;
 mod inbox_view;
 mod profile_modal;
+mod settings_view;
 mod shell;
 mod switcher;
 mod theme;

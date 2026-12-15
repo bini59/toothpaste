@@ -2151,3 +2151,150 @@ fn project_board_snapshot_filters_by_project_map_and_repos() {
     assert!(snap_b.has_any_tracked_tickets);
     assert_eq!(snap_b.summary.tracked_total, 1);
 }
+
+#[tokio::test]
+async fn app_updater_checks_releases_streams_download_and_enforces_sha256() {
+    let payload: Vec<u8> = b"toothpaste-desktop-binary-payload-for-sha256-test".repeat(64);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "tp-core-test-sha-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let probe_file = tmp_dir.join("probe.bin");
+    std::fs::write(&probe_file, &payload).expect("write probe");
+    let valid_sha = tp_core::compute_file_sha256(&probe_file).expect("compute sha256");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let payload_for_server = payload.clone();
+    let valid_sums = format!("{valid_sha}  toothpaste-v0.6.2-macos-arm64.app.tar.gz\n");
+    let bad_sums = format!(
+        "{}  toothpaste-v0.6.2-macos-arm64.app.tar.gz\n",
+        "f".repeat(64)
+    );
+
+    let base_url_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_url_for_handler = base_url_slot.clone();
+    let (base_url, recorded, server_handle) = spawn_mock_server(move |req| {
+        let base = base_url_for_handler.lock().unwrap().clone();
+        match req.path.as_str() {
+            "/repos/bini59/toothpaste/releases?per_page=20" => MockReply::json(
+                200,
+                serde_json::json!([
+                    {
+                        "tag_name": "v0.6.3",
+                        "name": "Server only v0.6.3",
+                        "body": "Backend change only",
+                        "html_url": "https://github.com/bini59/toothpaste/releases/tag/v0.6.3",
+                        "draft": false,
+                        "prerelease": false,
+                        "assets": [
+                            {
+                                "name": "web-dist.tar.gz",
+                                "browser_download_url": format!("{base}/dl/web-dist.tar.gz"),
+                                "size": 100
+                            }
+                        ]
+                    },
+                    {
+                        "tag_name": "v0.6.2",
+                        "name": "Desktop v0.6.2",
+                        "body": "## Desktop\n- In-app updater",
+                        "html_url": "https://github.com/bini59/toothpaste/releases/tag/v0.6.2",
+                        "published_at": "2026-12-15T00:00:00Z",
+                        "draft": false,
+                        "prerelease": false,
+                        "assets": [
+                            {
+                                "name": "toothpaste-v0.6.2-macos-arm64.app.tar.gz",
+                                "browser_download_url": format!("{base}/dl/app.tar.gz"),
+                                "size": payload_for_server.len()
+                            },
+                            {
+                                "name": "desktop-SHA256SUMS.txt",
+                                "browser_download_url": format!("{base}/dl/desktop-SHA256SUMS.txt"),
+                                "size": valid_sums.len()
+                            }
+                        ]
+                    }
+                ]),
+            ),
+            "/dl/desktop-SHA256SUMS.txt" => MockReply::Raw {
+                status: 200,
+                content_type: "text/plain".to_string(),
+                chunks: vec![valid_sums.as_bytes().to_vec()],
+            },
+            "/dl/bad-SHA256SUMS.txt" => MockReply::Raw {
+                status: 200,
+                content_type: "text/plain".to_string(),
+                chunks: vec![bad_sums.as_bytes().to_vec()],
+            },
+            "/dl/app.tar.gz" => {
+                let mid = payload_for_server.len() / 2;
+                MockReply::Raw {
+                    status: 200,
+                    content_type: "application/octet-stream".to_string(),
+                    chunks: vec![
+                        payload_for_server[..mid].to_vec(),
+                        payload_for_server[mid..].to_vec(),
+                    ],
+                }
+            }
+            _ => MockReply::json(404, serde_json::json!({"message": "not found"})),
+        }
+    })
+    .await;
+    *base_url_slot.lock().unwrap() = base_url.clone();
+
+    let updater = tp_core::AppUpdater::with_endpoint(
+        reqwest::Client::new(),
+        base_url.clone(),
+        "bini59/toothpaste",
+    );
+
+    let check = updater
+        .check_for_update("v0.6.1", tp_core::DesktopPlatform::MacosArm64)
+        .await
+        .expect("check_for_update");
+    assert!(check.update_available);
+    let release = check.latest.expect("latest desktop release");
+    assert_eq!(release.tag_name, "v0.6.2");
+
+    // Same version -> not available
+    let same = updater
+        .check_for_update("v0.6.2", tp_core::DesktopPlatform::MacosArm64)
+        .await
+        .expect("same version check");
+    assert!(!same.update_available);
+
+    // Valid checksum streaming download
+    let mut progress_points = Vec::new();
+    let downloaded = updater
+        .download_and_verify(&release, |p| progress_points.push(p))
+        .await
+        .expect("valid download");
+    assert!(downloaded.verified);
+    assert_eq!(downloaded.sha256, valid_sha);
+    assert!(downloaded.archive_path.is_file());
+    assert!(progress_points.len() >= 2);
+    assert_eq!(
+        progress_points.last().map(|p| p.downloaded_bytes),
+        Some(payload.len() as u64)
+    );
+    let _ = std::fs::remove_dir_all(&downloaded.temp_dir);
+
+    // Mismatched checksum must fail and clean up
+    let mut tampered_release = release.clone();
+    tampered_release.checksum_asset = Some(tp_core::ReleaseAssetInfo {
+        name: "desktop-SHA256SUMS.txt".to_string(),
+        download_url: format!("{base_url}/dl/bad-SHA256SUMS.txt"),
+        size: 128,
+    });
+    let err = updater
+        .download_and_verify(&tampered_release, |_| {})
+        .await
+        .expect_err("checksum mismatch must fail");
+    assert!(err.to_string().contains("무결성 검증"));
+
+    assert!(!recorded.lock().unwrap().is_empty());
+    server_handle.abort();
+}

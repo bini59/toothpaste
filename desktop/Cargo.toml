@@ -22,6 +22,8 @@ bytes = "1"
 futures-util = "0.3"
 dirs = "7"
 keyring = "4.2"
+sha2 = "0.11"
+hex = "0.4"
 
 [workspace.lints.clippy]
 all = "warn"

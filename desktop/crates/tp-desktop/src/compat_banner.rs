@@ -10,7 +10,8 @@ use gpui_kit::{
     px, rems,
 };
 use tp_core::{
-    CapabilityReport, CompatibilityStatus, ServerProfile, format_version_label, profile_web_url,
+    CapabilityReport, CompatibilityStatus, DesktopUpdateRelease, ServerProfile,
+    format_version_label, profile_web_url,
 };
 
 pub fn render_compatibility_banner(
@@ -134,6 +135,18 @@ pub fn render_compatibility_banner(
                                 .items_center()
                                 .gap_2()
                                 .pt_1()
+                                .when(is_frontend, |row| {
+                                    row.child(
+                                        Button::new("compat-open-app-update")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Settings)
+                                            .label("앱 업데이트")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_settings(cx);
+                                            })),
+                                    )
+                                })
                                 .child(
                                     Button::new("compat-open-details")
                                         .secondary()
@@ -165,6 +178,77 @@ pub fn render_compatibility_banner(
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.dismiss_active_compat_banner(cx);
                 })),
+        )
+        .into_any_element()
+}
+
+pub fn render_app_update_banner(
+    current_version_label: &str,
+    release: &DesktopUpdateRelease,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let theme = TpTheme::global(cx).clone();
+    let palette = theme.palette;
+    let version_line = format!("{current_version_label} → {}", release.tag_name);
+
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(palette.info.s200)
+        .bg(palette.info.s50)
+        .text_color(palette.info.s900)
+        .px_3p5()
+        .py_2p5()
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(pill_badge("새 버전", PillTone::Info, &palette, None))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .child(format!("toothpaste {} 업데이트가 있어요", release.tag_name)),
+                )
+                .child(
+                    div()
+                        .font_family(theme.typography.mono_family.clone())
+                        .text_size(text_secondary_size())
+                        .text_color(palette.info.s800)
+                        .child(version_line),
+                ),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("app-update-banner-open")
+                        .primary()
+                        .small()
+                        .icon(IconName::Settings)
+                        .label("설정 → 앱 업데이트")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_settings(cx);
+                        })),
+                )
+                .child(
+                    Button::new("app-update-banner-dismiss")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Close)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dismiss_update_banner(cx);
+                        })),
+                ),
         )
         .into_any_element()
 }

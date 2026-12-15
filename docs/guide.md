@@ -723,20 +723,27 @@ Rust + GPUI 네이티브 macOS·Windows 앱(`desktop/`)의 설치, 로컬 빌드
   4. 설정 파일은 `%APPDATA%\toothpaste\profiles.json`에 저장되고, 원격 서버 Bearer 토큰은 Windows 자격 증명 관리자(Windows Credential Manager)에 안전하게 저장됩니다.
 - **로컬 빌드 및 패키징**:
   - 개발 실행(공통): `cd desktop && cargo run -p tp-desktop`
-  - **macOS (`.app` / `.dmg`)**: Rust stable(`rustup`), macOS Xcode Command Line Tools, `librsvg`(`brew install librsvg`, `web/public/icon.svg` 기반 `.icns` 생성용) 필요.
-    - 패키징: `desktop/macos/package-macos.sh` (기본 출력: `desktop/dist/toothpaste.app`, `desktop/dist/toothpaste-<버전>-macos-arm64.dmg`; `--version vX.Y.Z`, `--profile dev|release`, `--skip-dmg` 옵션 지원).
-    - 번들 구조 검증: `desktop/macos/verify-bundle.sh desktop/dist/toothpaste.app desktop/dist/toothpaste-<버전>-macos-arm64.dmg --expected-arch arm64`
+  - **macOS (`.app` / `.app.tar.gz` / `.dmg`)**: Rust stable(`rustup`), macOS Xcode Command Line Tools, `librsvg`(`brew install librsvg`, `web/public/icon.svg` 기반 `.icns` 생성용) 필요.
+    - 패키징: `desktop/macos/package-macos.sh` (기본 출력: `desktop/dist/toothpaste.app`, `desktop/dist/toothpaste-<버전>-macos-arm64.app.tar.gz`, `desktop/dist/toothpaste-<버전>-macos-arm64.dmg`; `--version vX.Y.Z`, `--profile dev|release`, `--skip-dmg`, `--skip-tar` 옵션 지원).
+    - 번들 구조 검증: `desktop/macos/verify-bundle.sh desktop/dist/toothpaste.app desktop/dist/toothpaste-<버전>-macos-arm64.dmg --tarball desktop/dist/toothpaste-<버전>-macos-arm64.app.tar.gz --expected-arch arm64`
   - **Windows (`.msi` / `.zip`)**: Rust stable(`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, WiX Toolset v3(`.msi` 생성 시; 포터블 `.zip`만 만들 때는 `-SkipMsi` 사용) 필요. `.ico` 아이콘과 실행 파일 버전 정보는 `build.rs`가 `web/public/icon.svg`에서 자동 생성·임베드합니다.
     - 패키징: `pwsh -File desktop/windows/package-windows.ps1` (기본 출력: `desktop/dist/toothpaste-<버전>-windows-x64.msi`, `desktop/dist/toothpaste-<버전>-windows-x64.zip`; `-Version vX.Y.Z`, `-Profile dev|release`, `-SkipMsi`, `-SkipZip` 옵션 지원).
     - 패키지 검증: `pwsh -File desktop/windows/verify-package.ps1 -ZipPath desktop/dist/toothpaste-<버전>-windows-x64.zip -MsiPath desktop/dist/toothpaste-<버전>-windows-x64.msi -ExpectedSubsystem gui`
+- **인앱 업데이트 (설정 → 앱 업데이트)**:
+  - 앱 시작 시 GitHub Releases에서 현재 OS·아키텍처용 데스크톱 에셋이 포함된 최신 릴리즈를 백그라운드로 자동 확인해요(`desktop/` 변경이 없는 서버 전용 릴리즈는 건너뛰고 최신 데스크톱 빌드를 찾습니다).
+  - 새 버전이 있으면 상단 업데이트 배너와 사이드바 **설정** 메뉴에 알림 배지가 표시되며, **설정 → 앱 업데이트** 카드에서 현재/최신 버전과 릴리즈 노트 요약을 확인하고 **업데이트 확인** 또는 **다운로드 및 업데이트**를 실행할 수 있어요.
+  - 다운로드 시 릴리즈의 `desktop-SHA256SUMS.txt`로 SHA-256 무결성을 검증하며, 해시가 일치하지 않으면 설치를 즉시 중단해요.
+  - **macOS**: `toothpaste-<버전>-macos-arm64.app.tar.gz`를 임시 폴더에 압축 해제한 뒤, 분리 헬퍼가 앱 종료를 기다려 기존 `.app`을 백업 후 원자적으로 교체(실패 시 롤백)하고 자동 재실행해요(앱 내부 다운로드라 `com.apple.quarantine`이 붙지 않아요). 설치 폴더에 쓰기 권한이 없으면 안내와 함께 수동 다운로드 링크를 표시해요.
+  - **Windows**: MSI 설치판(`%LOCALAPPDATA%\Programs\toothpaste`)은 새 `.msi`를 검증한 뒤 `msiexec /i <경로> /passive`를 실행하고 앱을 종료해 `<MajorUpgrade>`로 교체하며, 포터블 ZIP 실행 시에는 임시 폴더에 압축 해제한 뒤 분리 PowerShell 헬퍼가 `tp-desktop.exe`를 교체하고 자동 재실행해요.
 - **웹 대시보드 대비 지원 기능 (1차 MVP)**:
   - **멀티 서버 프로필 및 인증**: 로컬·원격 HTTPS 서버 추가/편집/삭제/전환, `/api/meta` 버전·기능 호환성 배너, 원격 GitHub Device Flow 로그인(Bearer 토큰은 OS 키체인 `toothpaste.desktop.profile-token` — macOS Keychain / Windows Credential Manager에 저장).
   - **통합 수신함**: 현재 서버 / 전체 서버 전환, 중요도 필터(`긴급` / `조치 필요` / `참고`), 개별·참고·모두 읽음 처리, 백그라운드 SSE·폴링 구독 및 오프라인/401 서버 격리 표시.
   - **보드**: 단계별 열, 티켓 상세, 레포 선택, staging 머지 승인, 막힘 답장, 마일스톤 요약 카드.
   - **프로젝트 채팅**: 프로젝트·대화 선택, 새 대화 시작, 실시간 SSE 응답 스트리밍(연결 끊김 시 폴링 자동 폴백), 진행 중인 턴 중지, 읽음 커서 동기화, 단축키 전송(macOS `Cmd+Enter` / Windows `Ctrl+Enter`, `Shift+Enter` 줄바꿈).
+  - **앱 설정 & 인앱 업데이트**: 네이티브 **설정** 화면의 **앱 업데이트** 카드(버전 확인·스트리밍 다운로드·SHA-256 검증·자동 교체) 및 서버 설정 웹 바로가기.
   - **테마**: 시스템 / 라이트 / 다크 테마 전환.
 - **웹 대시보드 대비 제한 사항 (웹에서 열기)**:
-  - **보조 화면**: 마일스톤 상세, 작업실, 배포, 자동화(루틴), 정원사, 모니터링/지표, 설정, 도움말은 데스크톱 네이티브 화면 대신 **웹에서 열기** 버튼으로 기본 브라우저에서 열려요.
+  - **보조 화면**: 마일스톤 상세, 작업실, 배포, 자동화(루틴), 정원사, 모니터링/지표, 서버 설정(`#settings`), 도움말은 데스크톱 네이티브 화면 대신 **웹에서 열기** 버튼으로 기본 브라우저에서 열려요.
   - **채팅 리치 첨부**: 이미지 주석 편집기(펜·화살표·텍스트)와 인라인 HTML/SVG 아티팩트 미리보기는 웹 대시보드 전용이며, 데스크톱에서는 **웹에서 열기**로 연결돼요.
   - **백그라운드 푸시**: 앱이 닫혀 있을 때 받는 Web Push 알림은 웹/PWA 전용이에요(데스크톱은 앱이 켜져 있는 동안 SSE·폴링으로 알림을 갱신해요).
   - **지원 플랫폼**: 공식 릴리즈 패키지는 macOS Apple Silicon(`arm64`, `.dmg`)과 Windows 64비트(`x64`, `.msi`/`.zip`)를 제공해요.

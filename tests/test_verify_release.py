@@ -462,11 +462,15 @@ class ReleaseWorkflowTest(unittest.TestCase):
             "build-desktop-macos:",
             "runs-on: macos-latest",
             "targets: aarch64-apple-darwin",
+            "TP_RELEASE_VERSION: ${{ needs.prepare.outputs.tag }}",
             "desktop/macos/package-macos.sh",
             "desktop/macos/verify-bundle.sh",
             "name: desktop-macos-arm64-dmg",
+            "toothpaste-${{ env.VERSION }}-macos-arm64.app.tar.gz",
             "needs: [verify, prepare, build-image, build-desktop-macos, build-desktop-windows]",
             'gh release upload "$VERSION" "$dmg" --repo "$GITHUB_REPOSITORY" --clobber',
+            'gh release upload "$VERSION" "$tarball" --repo "$GITHUB_REPOSITORY" --clobber',
+            "desktop-SHA256SUMS.txt",
         ):
             self.assertIn(required, self.workflow)
 
