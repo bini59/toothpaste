@@ -44,7 +44,7 @@ class DomainTypesTest(unittest.TestCase):
         self.assertEqual({s.value for s in TicketSource}, {"asana", "github", "notion", "none"})
         self.assertEqual(
             {b.value for b in BlockReason},
-            {"blocked", "violation", "agent_exit", "agent_timeout", "rework_cap", "check_fail"},
+            {"blocked", "violation", "agent_exit", "agent_timeout", "agent_limit", "rework_cap", "check_fail"},
         )
 
     def test_ticket_source_and_milestone_helpers(self):
@@ -75,6 +75,18 @@ class DomainTypesTest(unittest.TestCase):
         self.assertEqual(
             infer_block_reason("BLOCKED: agent stopped after 60 min (agent_max_min) without marking the PR ready"),
             BlockReason.AGENT_TIMEOUT,
+        )
+        self.assertEqual(
+            infer_block_reason(
+                "BLOCKED: agent stopped after exceeding tool calls 301/300 (agent_max_tool_calls) without marking the PR ready"
+            ),
+            BlockReason.AGENT_LIMIT,
+        )
+        self.assertEqual(
+            infer_block_reason(
+                "BLOCKED: agent stopped after exceeding tokens 40,000,001/40,000,000 (agent_max_tokens) without marking the PR ready"
+            ),
+            BlockReason.AGENT_LIMIT,
         )
         self.assertEqual(
             infer_block_reason("BLOCKED: AI 리뷰가 3번 고친 뒤에도 수정 요청 (PR #1). 계속 / 방향 변경 / 그만두기?"),

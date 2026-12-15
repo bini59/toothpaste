@@ -70,6 +70,7 @@ strict = [
   "ticket_pilot/proc.py",
   "ticket_pilot/project_layout.py",
   "ticket_pilot/release_ops.py",
+  "ticket_pilot/review_context.py",
   "ticket_pilot/runtime.py",
   "ticket_pilot/secrets.py",
   "ticket_pilot/skills_store.py",

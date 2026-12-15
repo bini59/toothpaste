@@ -110,11 +110,13 @@ export type GlobalConf = Record<string, unknown> & {
   clone_root: string;
   branch_prefix: string;
   agent_max_min: number;
+  agent_max_tool_calls: number;
+  agent_max_tokens: number;
   agent_asana_write: boolean;
   asana_tag: string;
   owner_name: string;
   theme: string;
-  review: { max_rework_rounds: number; [k: string]: unknown };
+  review: { max_rework_rounds: number; max_parallel: number; [k: string]: unknown };
   check: { timeout_min: number; max_parallel: number; [k: string]: unknown };
   release: {
     weekdays: number[];

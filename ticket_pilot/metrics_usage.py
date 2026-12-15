@@ -92,7 +92,11 @@ def _discover_history(con):
                     worktrees[os.path.realpath(row["worktree_path"]), name].add(row["ticket_gid"])
     for item in (meta_get(con, "automations") or {}).get("items", []):
         if item.get("automationId") == "review":
-            handles.append(((item.get("usageSummary") or {}).get("handle"), "review", None))
+            us = item.get("usageSummary") or {}
+            handles.append((us.get("handle"), "review", None))
+            for entry in us.get("handles") or ():
+                if isinstance(entry, dict):
+                    handles.append((entry.get("handle"), "review", None))
     for item in meta_get(con, "automation_runs", []):
         if item.get("automationId") == "review":
             handles.append((item.get("handle"), "review", None))
@@ -133,7 +137,7 @@ def review_saves(con):
     return by_log, legacy, [row["second"] for row in legacy]
 
 
-def _review_windows(con, log, start, end, saved=None, charge_setup=True):
+def _review_windows(con, log, start, end, saved=None, charge_setup=True, ticket_gid=None):
     """Return boundaries and owners. Charge shared setup/teardown to the first/last review.
 
     With charge_setup=False (review time), a recorded first review start is kept, so the setup before it belongs
@@ -145,6 +149,8 @@ def _review_windows(con, log, start, end, saved=None, charge_setup=True):
     else:
         saves = saved[0].get(str(log), [])
     if not (starts or saves):
+        if ticket_gid:
+            return (start,), (ticket_gid,)
         # Older automations saved reviews in order. The saved second (inclusive) ends that PR's share.
         if saved is None:
             saves = con.execute(f"{LEGACY_SAVES} AND second BETWEEN ? AND ? ORDER BY second,id",
@@ -244,6 +250,26 @@ def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owne
 
 def _total(counts):
     return None if counts is None else sum(counts)
+
+
+def live_usage(handle: str | None, *, start: float | None = None, end: float | None = None) -> tuple[int | None, int | None]:
+    """Read cumulative (tool_calls, total_tokens) for an active runner handle.
+    Returns (None, None) when metadata or transcript is missing/unreadable so callers can safely ignore it."""
+    log = runner.log_path(handle)
+    if log is None:
+        return None, None
+    meta = _meta(log)
+    if not meta:
+        return None, None
+    started = start if start is not None else _start(meta)
+    if started is None:
+        return None, None
+    until = end if end is not None else _now_time()
+    try:
+        _, tokens, calls, *_ = measure(log, meta, started, until)
+    except (OSError, ValueError, TypeError, OverflowError):
+        return None, None
+    return calls, _total(tokens)
 
 
 def _split(counts):
@@ -404,7 +430,10 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
         start = _start(meta)
         if row["log"] in retry:
             start, end = row["started_at"], row["finished_at"]
-            boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
+            boundaries, owners = (
+                _review_windows(con, log, start, end, ticket_gid=row["ticket_gid"])
+                if row["kind"] == "review" else ((), ())
+            )
             try:
                 tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = measure(
                     log, meta, start, end, boundaries, owners, not decoder_down)
@@ -435,7 +464,10 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
                     _set_subagent_retry(con, subagent_retry)
         elif row["finished_at"] is not None:
             start, end = row["started_at"], row["finished_at"]
-            boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
+            boundaries, owners = (
+                _review_windows(con, log, start, end, ticket_gid=row["ticket_gid"])
+                if row["kind"] == "review" else ((), ())
+            )
             try:
                 tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = measure(
                     log, meta, start, end, boundaries, owners, not decoder_down)
@@ -471,7 +503,10 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
             con.execute("UPDATE metric_agent_runs SET finished_at=0 WHERE log=?", (str(log),))
             con.commit()
         elif (end := _end(row, log, start)) is not None:
-            boundaries, owners = _review_windows(con, log, start, end) if row["kind"] == "review" else ((), ())
+            boundaries, owners = (
+                _review_windows(con, log, start, end, ticket_gid=row["ticket_gid"])
+                if row["kind"] == "review" else ((), ())
+            )
             try:
                 tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = measure(
                     log, meta, start, end, boundaries, owners)

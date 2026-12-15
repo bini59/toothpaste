@@ -188,6 +188,7 @@ class HandoffSnapshotTest(unittest.TestCase):
 
         cases = [
             ("agent_timeout", "BLOCKED: agent stopped after 60 min (agent_max_min) without marking the PR ready"),
+            ("agent_limit", "BLOCKED: agent stopped after exceeding tool calls 301/300 (agent_max_tool_calls) without marking the PR ready"),
             ("agent_exit", "BLOCKED: agent exited (code 1) without marking the PR ready"),
             ("rework_cap", "BLOCKED: AI 리뷰가 3번 고친 뒤에도 수정 요청 (PR #42). 계속 / 방향 변경 / 그만두기?"),
             ("check_fail", "BLOCKED: tp 검사가 계속 실패해요 (PR #42, 새 커밋 없음)."),
@@ -196,6 +197,7 @@ class HandoffSnapshotTest(unittest.TestCase):
         ]
         expected_labels = {
             "agent_timeout": "agent_timeout",
+            "agent_limit": "agent_limit",
             "agent_exit": "agent_exit",
             "rework_cap": "rework_cap",
             "check_fail": "check_fail",

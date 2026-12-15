@@ -101,7 +101,10 @@ def busy(con, fix=lambda s: s) -> list[str]:
         if running(r["terminal"]):
             out.append(f"티켓 에이전트 {r['key'] or ''} ({r['worktree_path']})")
     for i in (records.meta_get(con, "automations") or {}).get("items", []):
-        if running((i.get("usageSummary") or {}).get("handle")):
+        us = i.get("usageSummary") or {}
+        if running(us.get("handle")) or any(
+            running(h.get("handle")) for h in (us.get("handles") or ()) if isinstance(h, dict)
+        ):
             out.append(f"자동화 {i.get('automationId')}의 AI 단계")
     for r in con.execute("SELECT conversation_id, handle FROM chat_messages WHERE text IS NULL AND handle IS NOT NULL"):
         if running(r["handle"]):

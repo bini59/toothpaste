@@ -320,8 +320,12 @@ def refresh_prs(con, r, branch, *, prefetched=None) -> int:
 def agent_exits(con, *, run_ids=None) -> None:
     """An agent whose process ended while its run is still in-progress never ran `tp ws-set`: exit 0 with an open
     PR counts as in-review, anything else as BLOCKED (with the agent's last message) so the owner sees it on the dashboard.
-    An agent still running after settings agent_max_min is stopped and counts as BLOCKED too."""
-    limit = int(settings().get("agent_max_min") or 0)
+    An agent still running after settings agent_max_min, agent_max_tool_calls, or agent_max_tokens is stopped and
+    counts as BLOCKED too."""
+    cfg = settings()
+    limit = int(cfg.get("agent_max_min") or 0)
+    max_tool_calls = int(cfg.get("agent_max_tool_calls") or 0)
+    max_tokens = int(cfg.get("agent_max_tokens") or 0)
     where_ids = f" AND id IN ({','.join('?' * len(run_ids))})" if run_ids else ""
     params = tuple(int(x) for x in run_ids) if run_ids else ()
     for r in con.execute("SELECT * FROM runs WHERE state='active' AND (ws_status='in-progress' OR ws_status IS NULL) "
@@ -330,33 +334,56 @@ def agent_exits(con, *, run_ids=None) -> None:
             continue  # ignore non-runner terminal handles
         alive, code = R.agent_state(r["terminal"])
         stopped_at = None
+        timed_out = False
+        exceeded: list[str] = []
+        usage_calls: int | None = None
+        usage_tokens: int | None = None
         if alive:
             started = R.started_at(r["terminal"])
             now_ts = _now_time()
-            if not (limit and started and now_ts - started > limit * 60):
+            if limit and started and now_ts - started > limit * 60:
+                timed_out = True
+            elif max_tool_calls or max_tokens:
+                usage_calls, usage_tokens = MU.live_usage(r["terminal"], start=started, end=now_ts)
+                if max_tool_calls and usage_calls is not None and usage_calls > max_tool_calls:
+                    exceeded.append(f"tool calls {usage_calls:,}/{max_tool_calls:,} (agent_max_tool_calls)")
+                if max_tokens and usage_tokens is not None and usage_tokens > max_tokens:
+                    exceeded.append(f"tokens {usage_tokens:,}/{max_tokens:,} (agent_max_tokens)")
+            if not (timed_out or exceeded):
                 continue
             R.stop(r["terminal"])
             stopped_at, code = _now_time(), None
-        timed_out = stopped_at is not None
+        limit_exceeded = bool(exceeded)
         pr = run_pr(con, r["id"])
         log_path = r["terminal"].split(" ", 1)[-1]
-        if code == 0 and pr and pr["state"] == PRState.OPEN and not timed_out:
+        if code == 0 and pr and pr["state"] == PRState.OPEN and not timed_out and not limit_exceeded:
             st, msg, reason = WorkspaceStatus.IN_REVIEW, f"PR #{pr['number']} ready (agent exited)", None
         else:
             said = R.last_message(r["terminal"], final_only=True, end=stopped_at)
-            how = (f"agent stopped after {limit} min (agent_max_min) without marking the PR ready; log {log_path}"
-                   if timed_out else f"agent exited (code {code}) without marking the PR ready; log {log_path}")
+            if timed_out:
+                how = f"agent stopped after {limit} min (agent_max_min) without marking the PR ready; log {log_path}"
+                reason = BlockReason.AGENT_TIMEOUT
+            elif limit_exceeded:
+                how = f"agent stopped after exceeding {', '.join(exceeded)} without marking the PR ready; log {log_path}"
+                reason = BlockReason.AGENT_LIMIT
+            else:
+                how = f"agent exited (code {code}) without marking the PR ready; log {log_path}"
+                reason = BlockReason.AGENT_EXIT
             st = WorkspaceStatus.TODO
             msg = f"BLOCKED: {said}" + "\n" + f"({how})" if said else f"BLOCKED: {how}"
-            reason = BlockReason.AGENT_TIMEOUT if timed_out else BlockReason.AGENT_EXIT
         con.execute(
             "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=?, updated_at=? WHERE id=?",
             (st, msg, reason, now(), r["id"]),
         )
         block_id = N.blocked(con, r["ticket_gid"], msg, r["repo"]) if st == WorkspaceStatus.TODO else None
-        event(con, "agent_timeout" if timed_out else "agent_exit", f"{r['worktree_name']}: {msg[:300]}", r["ticket_gid"],
-              block_id=block_id, run_id=r["id"],
-              data={"repo": r["repo"], "ws_status": st, "block_reason": reason, "exit_code": code, "timed_out": timed_out})
+        ev_kind = "agent_timeout" if timed_out else "agent_limit" if limit_exceeded else "agent_exit"
+        ev_data = {"repo": r["repo"], "ws_status": st, "block_reason": reason, "exit_code": code,
+                   "timed_out": timed_out}
+        if limit_exceeded:
+            ev_data.update(limit_exceeded=True, tool_calls=usage_calls, tokens=usage_tokens,
+                           max_tool_calls=max_tool_calls, max_tokens=max_tokens)
+        event(con, ev_kind, f"{r['worktree_name']}: {msg[:300]}", r["ticket_gid"],
+              block_id=block_id, run_id=r["id"], data=ev_data)
         MU.workspace_signal(con, r["terminal"], exit_event=True)
 
 
