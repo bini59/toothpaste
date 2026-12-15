@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from . import milestone_state as milestone, notion, notion_membership
-from .domain import notion_ticket_key
+from .domain import ACTIVE_RELEASE_STATUSES, notion_ticket_key
 from .effects import active_effects
 from .runtime import ROOT
 from .storage.config_io import effective_config, read_config
@@ -211,6 +211,8 @@ class Listing:
     error: str | None = None
     parents: dict[str, dict] = field(default_factory=dict)
     milestones: set[str] = field(default_factory=set)
+    milestone_pages: dict[str, dict] = field(default_factory=dict)
+    closed_milestones: dict[str, tuple[str, str]] = field(default_factory=dict)
 
 
 def _milestone_tag_filter(schema, prop, option):
@@ -236,6 +238,51 @@ def _milestone_tag_filter(schema, prop, option):
 def milestone_tag_filters(schema, kinds):
     """Resolve every discriminator on the task DB, independent of the projects' import filters."""
     return {kind: _milestone_tag_filter(schema, *kind) for kind in sorted(kinds)}
+
+
+def _milestone_kind_query_filter(schema, prop_id, option_id):
+    col = schema[prop_id]
+    name = next(o["name"] for o in col["options"] if o["id"] == option_id)
+    condition = {"contains" if col["type"] == "multi_select" else "equals": name}
+    return {"property": col["name"], col["type"]: condition}
+
+
+def _milestone_status_name(page, cfg, schema, *, same_db):
+    props = page["properties"]
+    if same_db:
+        col = column(schema, cfg, "status")
+        prop = props.get(col["name"], {}) if col else {}
+    else:
+        prop = next((p for p in props.values() if p.get("type") == "status"), {})
+    return next(iter(_options(prop)), None)
+
+
+def _milestone_page_record(page, project, cfg, schema, *, same_db, direct=False):
+    page_id = page["id"]
+    return {
+        "gid": f"notion:{page_id}",
+        "key": ticket_key(page_id),
+        "name": notion.page_title(page) or "제목 없음",
+        "url": page.get("url") or f"https://www.notion.so/{page_id.replace('-', '')}",
+        "section": _milestone_status_name(page, cfg, schema, same_db=same_db),
+        "last_edited_time": page.get("last_edited_time"),
+        "project_gid": f"notion:{project['id']}",
+        "project_name": project["name"],
+        "direct": direct,
+    }
+
+
+def _query_milestones(client, cfg, schema):
+    milestone_source = cfg.get("milestone_data_source_id")
+    if not milestone_source:
+        return [], False
+    same_db = milestone_source == cfg["data_source_id"]
+    body: dict[str, object] = {"result_type": "page"}
+    if same_db:
+        body["filter"] = _milestone_kind_query_filter(
+            schema, cfg["milestone_kind_property"], cfg["milestone_kind_option"]
+        )
+    return list(client.items(f"/data_sources/{milestone_source}/query", body)), same_db
 
 
 def _parent_fields(parent=None, error=None):
@@ -295,7 +342,7 @@ def _blocked_by_deps(client, page, col, cfg, schema, cache):
     return deps
 
 
-def matches(con, project, work_tag, rules, *, track_runs=False, account=notion._UNSET, running_rows=None):
+def matches(con, project, work_tag, rules, *, track_runs=False, account=notion._UNSET, running_rows=None, ms_parent_gids=None):
     cfg = project["notion"]
     validate(cfg)
     client = notion.Client(con, cfg["connection_id"], account=account)
@@ -370,6 +417,89 @@ def matches(con, project, work_tag, rules, *, track_runs=False, account=notion._
                              "ancestors": dependencies, "owners": owners,
                              "deps_json": json.dumps(deps, ensure_ascii=False), "open_deps": open_deps}
     if track_runs:
+        if cfg.get("milestone_data_source_id"):
+            ms_pages, same_db = _query_milestones(client, cfg, schema)
+            for page in ms_pages:
+                if not notion.active_page(page):
+                    continue
+                page_id = page.get("id")
+                if not notion.valid_id(page_id):
+                    raise notion.NotionError("Notion 페이지 ID를 확인할 수 없어요")
+                gid = f"notion:{page_id}"
+                if same_db:
+                    if tagged_milestone and not tagged_milestone(page):
+                        continue
+                    listing.milestones.add(gid)
+                    try:
+                        owners, _ = membership.resolve(page)
+                    except notion.PageNotFound:
+                        continue
+                    except notion.APIError as e:
+                        if e.status == 404:
+                            continue
+                        raise
+                    if owners is notion_membership.UNRESOLVED:
+                        continue
+                    if owners is None:
+                        if cfg.get("project_page_id") or cfg.get("contains_property"):
+                            continue
+                    elif project["id"] not in owners:
+                        continue
+                parent_cache[page_id] = page
+                listing.milestone_pages[gid] = _milestone_page_record(
+                    page, project, cfg, schema, same_db=same_db, direct=False
+                )
+        if ms_parent_gids is not None:
+            tracked_ms_parents = list(ms_parent_gids)
+        else:
+            tracked_ms_parents = [
+                parent_gid
+                for parent_gid, in con.execute(
+                    """SELECT DISTINCT parent_gid FROM tickets
+                       WHERE project_gid=? AND gid LIKE 'ms:notion:%'
+                         AND completed=0 AND assigned=1 AND parent_gid IS NOT NULL""",
+                    ("notion:" + project["id"],),
+                ).fetchall()
+            ]
+        for parent_gid in tracked_ms_parents:
+            if parent_gid in listing.milestone_pages or parent_gid in listing.closed_milestones:
+                continue
+            page_id = parent_gid.removeprefix("notion:")
+            if not notion.valid_id(page_id):
+                continue
+            if page_id in parent_cache:
+                page = parent_cache[page_id]
+            else:
+                try:
+                    page = client.read(f"/pages/{page_id}")
+                except notion.APIError as e:
+                    if e.status == 404:
+                        listing.closed_milestones[parent_gid] = (
+                            "deleted",
+                            "Notion 마일스톤 페이지가 삭제되었거나 접근할 수 없어요 (404)",
+                        )
+                    continue
+                except notion.NotionError:
+                    continue
+            if page.get("id") != page_id or not isinstance(page.get("properties"), dict):
+                continue
+            if not notion.active_page(page):
+                listing.closed_milestones[parent_gid] = (
+                    "archived",
+                    "Notion 마일스톤 페이지가 아카이브/휴지통 상태예요",
+                )
+                continue
+            parent_cache[page_id] = page
+            in_task_db = (page.get("parent") or {}).get("data_source_id") == cfg["data_source_id"]
+            if in_task_db and tagged_milestone:
+                try:
+                    if tagged_milestone(page):
+                        listing.milestones.add(parent_gid)
+                except notion.NotionError:
+                    pass
+            listing.milestone_pages[parent_gid] = _milestone_page_record(
+                page, project, cfg, schema, same_db=in_task_db, direct=True
+            )
         # A stage write may exclude a running page from the import query. Its owner still needs current routing.
         has_ms_rule = bool(milestone_col or tag_filters)
         if running_rows is not None:
@@ -442,6 +572,12 @@ def prepare_fetch(con, projects, *, track_runs: bool = True) -> tuple[dict[str, 
         ).fetchall()
         for row in rows:
             running_by_project.setdefault(row["project_gid"], []).append((row["gid"], bool(row["needs_check"])))
+        ms_rows = con.execute(
+            """SELECT DISTINCT project_gid, parent_gid FROM tickets
+               WHERE gid LIKE 'ms:notion:%' AND completed=0 AND assigned=1 AND parent_gid IS NOT NULL"""
+        ).fetchall()
+        for row in ms_rows:
+            running_by_project.setdefault(f"ms:{row['project_gid']}", []).append((row["parent_gid"], True))
     return accounts, running_by_project
 
 
@@ -450,8 +586,15 @@ def fetch_project(project, projects, work_tag, accounts, running_by_project, *, 
     key = (project["id"], _version(project, work_tag, rules))
     account = accounts.get((project.get("notion") or {}).get("connection_id"))
     running_rows = running_by_project.get("notion:" + project["id"], ())
+    ms_parent_gids = (
+        [gid for gid, _ in running_by_project.get("ms:notion:" + project["id"], ())]
+        if track_runs else None
+    )
     try:
-        listing = matches(None, project, work_tag, rules, track_runs=track_runs, account=account, running_rows=running_rows)
+        listing = matches(
+            None, project, work_tag, rules,
+            track_runs=track_runs, account=account, running_rows=running_rows, ms_parent_gids=ms_parent_gids,
+        )
     except (RuntimeError, OSError, ValueError, KeyError, TypeError) as e:
         listing = Listing(error=str(e))
     return key, listing
@@ -620,6 +763,79 @@ def _repo_override(old, project_gid, repos):
     return None
 
 
+def _has_protected_milestone_pr(con, ms_gid):
+    status_placeholders = ",".join("?" for _ in ACTIVE_RELEASE_STATUSES)
+    active_statuses = tuple(s.value for s in ACTIVE_RELEASE_STATUSES)
+    has_pr = con.execute(
+        f"""SELECT 1 FROM prs p
+            WHERE p.ticket_gid=?
+              AND (p.state='OPEN'
+                   OR (p.state='MERGED' AND p.prod_at IS NULL
+                       AND (p.release_id IS NULL
+                            OR EXISTS (SELECT 1 FROM releases rel WHERE rel.id=p.release_id AND rel.status IN ({status_placeholders})))))
+            LIMIT 1""",
+        (ms_gid, *active_statuses),
+    ).fetchone()
+    if has_pr:
+        return True
+    return bool(
+        con.execute(
+            f"""SELECT 1 FROM releases
+                WHERE status IN ({status_placeholders})
+                  AND (ticket_gid=? OR prs_json LIKE ?)
+                LIMIT 1""",
+            (*active_statuses, ms_gid, f'%"ticket_gid": "{ms_gid}"%'),
+        ).fetchone()
+    )
+
+
+def _close_deleted_milestones(con, project_gid, closed_milestones, ts):
+    for parent_gid, (close_code, reason) in closed_milestones.items():
+        ms_rows = con.execute(
+            """SELECT * FROM tickets
+               WHERE gid LIKE 'ms:notion:%' AND project_gid=? AND parent_gid=? AND completed=0 AND assigned=1""",
+            (project_gid, parent_gid),
+        ).fetchall()
+        for ms_row in ms_rows:
+            if _has_protected_milestone_pr(con, ms_row["gid"]):
+                continue
+            con.execute(
+                "UPDATE tickets SET assigned=0, ms_done_at=NULL, approve_requested_at=NULL WHERE gid=?",
+                (ms_row["gid"],),
+            )
+            active_runs = con.execute(
+                "SELECT id, repo, worktree_name FROM runs WHERE ticket_gid=? AND state='active'",
+                (ms_row["gid"],),
+            ).fetchall()
+            for r in active_runs:
+                con.execute(
+                    "UPDATE runs SET state='abandoned', updated_at=? WHERE id=?",
+                    (ts, r["id"]),
+                )
+                event(
+                    con,
+                    "abandoned",
+                    f"{ms_row['key']}: {reason} (run {r['id']} abandoned)",
+                    ms_row["gid"],
+                    run_id=r["id"],
+                    data={"reason": close_code, "parent_gid": parent_gid, "repo": r["repo"], "worktree": r["worktree_name"]},
+                )
+            event(
+                con,
+                "milestone",
+                f"{ms_row['key']}: {reason}; 닫힘으로 정리했어요",
+                ms_row["gid"],
+                data={"reason": close_code, "parent_gid": parent_gid},
+            )
+            con.execute("DELETE FROM notion_status_queue WHERE ticket_gid=?", (ms_row["gid"],))
+        still_open = con.execute(
+            "SELECT 1 FROM tickets WHERE gid LIKE 'ms:notion:%' AND parent_gid=? AND completed=0 AND assigned=1 LIMIT 1",
+            (parent_gid,),
+        ).fetchone()
+        if not still_open:
+            con.execute("DELETE FROM notion_status_queue WHERE ticket_gid=?", (parent_gid,))
+
+
 def sync(con, generation, listings, ts, new_tagged):
     if generation is None:
         return {}
@@ -631,6 +847,7 @@ def sync(con, generation, listings, ts, new_tagged):
         return {}  # a more recent dashboard refresh or tick already applied its results
     edited = {gid: gen for gid, gen in snapshot.get("edited", {}).items() if gen >= generation}
     ancestors = snapshot.get("ancestors", {})
+    tracked_milestones = dict(snapshot.get("milestones", {}))
     previous = con.execute("SELECT gid FROM tickets WHERE gid LIKE 'notion:%' AND assigned=1").fetchall()
     doc = effective_config(read_config(con))
     projects = [p for p in doc["project_map"]["projects"] if p["source"] == "notion"]
@@ -645,6 +862,25 @@ def sync(con, generation, listings, ts, new_tagged):
             errors[p["id"]] = listing.error
             event(con, "error", f"Notion 동기화 ({p['name']}): {listing.error}")
             # A peer can still have confirmed the role of this project's active run.
+        else:
+            tracked_milestones[p["id"]] = {
+                gid: {**info, "last_seen": ts} for gid, info in listing.milestone_pages.items()
+            }
+            for parent_gid, info in listing.milestone_pages.items():
+                milestone.refresh_parent(con, parent_gid, info["name"], info["url"])
+                con.execute(
+                    """UPDATE tickets SET last_seen=?
+                       WHERE parent_gid=? AND gid LIKE 'ms:notion:%' AND completed=0 AND assigned=1""",
+                    (ts, parent_gid),
+                )
+                con.execute(
+                    """UPDATE tickets SET parent_name=?, parent_url=?
+                       WHERE parent_gid=? AND in_milestone=1 AND gid LIKE 'notion:%'
+                         AND (parent_name IS NOT ? OR parent_url IS NOT ?)""",
+                    (info["name"], info["url"], parent_gid, info["name"], info["url"]),
+                )
+            if listing.closed_milestones:
+                _close_deleted_milestones(con, "notion:" + p["id"], listing.closed_milestones, ts)
         for gid, row in listing.rows.items():
             if gid not in owned:
                 continue
@@ -690,8 +926,10 @@ def sync(con, generation, listings, ts, new_tagged):
                                in_milestone=:in_milestone,milestone_error=:milestone_error WHERE gid=:gid""", {**parent, "gid": gid})
                 if parent["parent_gid"] and not parent["milestone_error"]:
                     milestone.refresh_parent(con, parent["parent_gid"], parent["parent_name"], parent["parent_url"])
+    current_pids = {p["id"] for p in projects}
     meta_set(con, SYNC_STATE, {"generation": generation, "projects": state, "edited": edited,
-                               "ancestors": {gid: parents for gid, parents in ancestors.items() if gid in seen}})
+                               "ancestors": {gid: parents for gid, parents in ancestors.items() if gid in seen},
+                               "milestones": {pid: ms for pid, ms in tracked_milestones.items() if pid in current_pids}})
     con.executemany("UPDATE tickets SET assigned=0 WHERE gid=?", [(r[0],) for r in previous if r[0] not in seen])
     return errors
 

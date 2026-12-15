@@ -12,6 +12,7 @@ from ticket_pilot import (
     cli,
     dispatch,
     deploy,
+    doctor,
     milestone,
     milestone_state,
     notion,
@@ -1543,3 +1544,171 @@ class NotionMilestones(NotionDashboard):
         # Unknown Notion key still fails with ticket not found.
         with self.assertRaisesRegex(SystemExit, "ticket not found"):
             self._show("NT-00000000000000000000000000000999")
+
+    def test_milestone_discovery_ignores_assignee_and_status_filters(self):
+        self.use_task_db()
+        # Same-DB project with project scope (contains_property) + separate-DB peer.
+        self.fixture.props["코드"] = {"id": "code-id", "type": "rich_text", "rich_text": {}}
+        for row in self.fixture.pages[TEAM_DB]:
+            row["properties"]["코드"] = {"type": "rich_text", "rich_text": [{"plain_text": "TP-1"}]}
+        self.cfg.update(contains_property="code-id", contains_text="TP-")
+        self.save_project()
+
+        # Change milestone assignee to MEMBER and status to 진행 중, then 완료 -> still discovered!
+        self.parent["properties"]["개발 담당"]["people"] = [{"id": MEMBER}]
+        self.parent["properties"]["상태"]["status"] = {"id": "doing-id", "name": "진행 중"}
+        with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
+            cli.main(["sync"])
+            milestone.ensure(self.con, self.ticket(self.gid), "app")
+        ms_gid = milestone.ms_gid(self.parent_gid, "app")
+
+        for status_id, status_name, title in (("doing-id", "진행 중", "진행 마일스톤"), ("done-id", "완료", "완료 마일스톤")):
+            self.parent["properties"]["상태"]["status"] = {"id": status_id, "name": status_name}
+            self.parent["properties"]["제목"]["title"] = [{"plain_text": title}]
+            cli.main(["sync"])
+            snap = records.meta_get(self.con, notion_tickets.SYNC_STATE, {})
+            tracked = snap["milestones"]["example"][self.parent_gid]
+            self.assertEqual((tracked["name"], tracked["section"], tracked["direct"]), (title, status_name, False))
+            self.assertEqual(self.ticket(ms_gid)["parent_name"], title)
+            self.assertEqual(self.ticket(self.gid)["parent_name"], title)
+            self.assertIsNone(self.ticket(self.parent_gid))
+
+        # Out-of-scope same-DB milestone (or one whose parent is unshared 404) is skipped without failing sync.
+        self.fixture.props["상위 항목"] = {"id": "parent-rel", "type": "relation", "relation": {"data_source_id": TEAM_DB}}
+        saved_ms_prop = self.cfg.pop("milestone_property")
+        self.cfg["parent_property"] = "parent-rel"
+        self.save_project()
+        self.parent["properties"]["상위 항목"] = relation(uid(9999))  # missing/unshared parent -> 404
+        self.parent["properties"]["코드"] = {"type": "rich_text", "rich_text": [{"plain_text": "OTHER-1"}]}
+        self.child["properties"]["출시"] = relation()
+        self.con.execute("UPDATE tickets SET completed=1 WHERE gid=?", (ms_gid,))
+        self.con.commit()
+        cli.main(["sync"])
+        snap = records.meta_get(self.con, notion_tickets.SYNC_STATE, {})
+        self.assertNotIn(self.parent_gid, snap["milestones"]["example"])
+        self.assertIsNone(self.ticket(self.parent_gid))
+        self.parent["properties"].pop("상위 항목", None)
+        self.cfg.pop("parent_property", None)
+        self.cfg["milestone_property"] = saved_ms_prop
+
+        # Separate milestone DB (DOCS_DB) discovers milestones without a discriminator tag.
+        self.fixture.props["출시"]["relation"]["data_source_id"] = DOCS_DB
+        sep_cfg = {
+            "connection_id": self.cfg["connection_id"],
+            "data_source_id": TEAM_DB,
+            "people_property": "people-id",
+            "tag_property": "tag-id",
+            "status_property": "status-id",
+            "status_option": "todo-id",
+            "milestone_data_source_id": DOCS_DB,
+            "milestone_property": "ms-rel",
+        }
+        self.save_project("sep", sep_cfg)
+        cli.main(["sync"])
+        snap = records.meta_get(self.con, notion_tickets.SYNC_STATE, {})
+        self.assertIn("notion:" + uid(301), snap["milestones"]["sep"])
+        self.assertIn("notion:" + uid(302), snap["milestones"]["sep"])
+
+    def test_direct_reread_and_deleted_or_archived_milestone_cleanup(self):
+        self.use_task_db()
+        cli.main(["sync"])
+        with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
+            milestone.ensure(self.con, self.ticket(self.gid), "app")
+        ms_gid = milestone.ms_gid(self.parent_gid, "app")
+        # Remove milestone tag so discovery query omits self.parent, while ms:notion:* ticket remains -> direct re-read!
+        self.parent["properties"]["유형"]["select"] = None
+        self.parent["properties"]["제목"]["title"] = [{"plain_text": "직접 재조회 마일스톤"}]
+        self.child["properties"]["출시"] = relation()
+        cli.main(["sync"])
+        snap = records.meta_get(self.con, notion_tickets.SYNC_STATE, {})
+        self.assertTrue(snap["milestones"]["example"][self.parent_gid]["direct"])
+        self.assertEqual(self.ticket(ms_gid)["parent_name"], "직접 재조회 마일스톤")
+        self.assertEqual(self.ticket(ms_gid)["assigned"], 1)
+
+        # Transient HTTP 503 on direct re-read must NOT close the ms: ticket.
+        orig_respond = self.fixture.respond
+
+        def transient_503(method, path, headers, body):
+            if method == "GET" and path == f"/pages/{self.parent['id']}":
+                return 503, {}
+            return orig_respond(method, path, headers, body)
+
+        with mock.patch.object(self.fixture, "respond", side_effect=transient_503):
+            cli.main(["sync"])
+        self.assertEqual(self.ticket(ms_gid)["assigned"], 1)
+
+        # Model an orphan ms:notion:* ticket with an active run and stage='in_progress' when its parent is deleted (404).
+        run_id = self.con.execute(
+            "INSERT INTO runs(ticket_gid,repo,worktree_name,state,ws_status) VALUES (?,'app','ms-wt','active','in-progress')",
+            (ms_gid,),
+        ).lastrowid
+        self.con.execute("UPDATE tickets SET stage='in_progress' WHERE gid=?", (ms_gid,))
+        self.con.commit()
+        self.fixture.pages[TEAM_DB].remove(self.parent)
+        cli.main(["sync"])
+        self.assertEqual(milestone.reopen(self.con, log=lambda *_: None), 0)
+        with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
+            milestone.tick(log=lambda *_: None)
+
+        row = self.ticket(ms_gid)
+        self.assertEqual((row["assigned"], row["completed"], row["stage"]), (0, 0, "closed"))
+        self.assertIsNotNone(row["done_at"])
+        self.assertEqual(self.con.execute("SELECT state FROM runs WHERE id=?", (run_id,)).fetchone()["state"], "abandoned")
+        kinds = {r["kind"] for r in self.con.execute("SELECT kind FROM events WHERE ticket_gid=?", (ms_gid,)).fetchall()}
+        self.assertTrue({"abandoned", "milestone", "stage"} <= kinds)
+        report = doctor.check_all(self.con, check_worktrees=False)
+        self.assertFalse([f for f in report.findings if f.ticket_gid == ms_gid])
+
+        # Also verify archived / in_trash cleanup on a second milestone.
+        other_ms_page = self.fixture.pages[DOCS_DB][0]
+        other_parent_gid = "notion:" + other_ms_page["id"]
+        self.fixture.props["출시"]["relation"]["data_source_id"] = DOCS_DB
+        self.cfg.update(milestone_data_source_id=DOCS_DB)
+        self.cfg.pop("milestone_kind_property", None)
+        self.cfg.pop("milestone_kind_option", None)
+        self.save_project()
+        self.child["properties"]["출시"] = relation(other_ms_page["id"])
+        cli.main(["sync"])
+        with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
+            milestone.ensure(self.con, self.ticket(self.gid), "app")
+        other_ms_gid = milestone.ms_gid(other_parent_gid, "app")
+        other_ms_page["archived"] = True
+        self.child["properties"]["출시"] = relation()
+        cli.main(["sync"])
+        self.assertEqual((self.ticket(other_ms_gid)["assigned"], self.ticket(other_ms_gid)["stage"]), (0, "closed"))
+
+    def test_deleted_milestone_protected_while_open_or_untracked_merged_pr_exists(self):
+        cli.main(["sync"])
+        with mock.patch.object(milestone_state, "_gh", return_value=mock.Mock(returncode=0)):
+            milestone.ensure(self.con, self.ticket(self.gid), "app")
+        ms_gid = milestone.ms_gid(self.parent_gid, "app")
+        rid = self.con.execute(
+            "INSERT INTO runs(ticket_gid,repo,state,ws_status) VALUES (?,'app','active','in-review')", (ms_gid,)
+        ).lastrowid
+        pr_url = "https://github.com/example/app/pull/888"
+        self.con.execute("UPDATE tickets SET ms_done_at='2026-12-01' WHERE gid=?", (ms_gid,))
+        self.con.execute(
+            "INSERT INTO prs(url,number,run_id,ticket_gid,repo,state,base,merged_at) VALUES (?,?,?,?,?,'OPEN','staging',NULL)",
+            (pr_url, 888, rid, ms_gid, "app"),
+        )
+        self.con.commit()
+
+        # Delete parent page while PR is OPEN -> ms: ticket stays assigned=1, active run kept.
+        self.fixture.pages[DOCS_DB].remove(self.parent)
+        self.child["properties"]["출시"] = relation()
+        cli.main(["sync"])
+        self.assertEqual((self.ticket(ms_gid)["assigned"], self.ticket(ms_gid)["stage"]), (1, "pr_open"))
+        self.assertEqual(self.con.execute("SELECT state FROM runs WHERE id=?", (rid,)).fetchone()["state"], "active")
+
+        # Merged PR without prod_at/release_id still protects it.
+        self.con.execute("UPDATE prs SET state='MERGED', merged_at='2026-12-01' WHERE url=?", (pr_url,))
+        self.con.commit()
+        cli.main(["sync"])
+        self.assertEqual((self.ticket(ms_gid)["assigned"], self.ticket(ms_gid)["stage"]), (1, "staged"))
+
+        # Once closed without merge, next sync closes the ms: ticket and abandons the active run.
+        self.con.execute("UPDATE prs SET state='CLOSED', merged_at=NULL WHERE url=?", (pr_url,))
+        self.con.commit()
+        cli.main(["sync"])
+        self.assertEqual((self.ticket(ms_gid)["assigned"], self.ticket(ms_gid)["stage"]), (0, "closed"))
+        self.assertEqual(self.con.execute("SELECT state FROM runs WHERE id=?", (rid,)).fetchone()["state"], "abandoned")

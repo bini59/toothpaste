@@ -800,5 +800,39 @@ class MilestoneTest(unittest.TestCase):
                     self.con.execute("SELECT prod_at FROM prs WHERE ticket_gid=?", (child,)).fetchone()["prod_at"]
                 )
 
+    def test_closed_milestone_ticket_stage_and_reopen_protection(self):
+        parent = "notion:aaaa0000-0000-0000-0000-000000000099"
+        ms = M.ms_gid(parent, API)
+        self.ticket("A", parent=parent)
+        self.ticket(ms, parent=parent, in_ms=1)
+        self.con.execute("UPDATE tickets SET assigned=0, completed=0 WHERE gid=?", (ms,))
+        self.restage()
+        self.assertEqual(self.row(ms)["stage"], "closed")
+        self.assertIsNotNone(self.row(ms)["done_at"])
+        self.assertFalse(M.awaiting_next_round(self.con, ms))
+
+        # Even with unfinished subtasks and a finished run + CLOSED PR, stage stays closed and reopen does not touch it.
+        url = self.pr(ms, "CLOSED", "staging")
+        self.con.execute("UPDATE runs SET state='finished' WHERE ticket_gid=?", (ms,))
+        self.con.commit()
+        self.assertEqual(milestone_state.stage(self.con, self.row(ms), self.con.execute("SELECT * FROM prs WHERE url=?", (url,)).fetchone()), "closed")
+        self.assertEqual(self.stage(ms), "closed")
+        self.assertEqual(M.reopen(self.con, log=lambda *_: None), 0)
+        self.assertEqual(M.notify_ready(self.con), 0)
+        self.assertEqual((self.row(ms)["assigned"], self.row(ms)["completed"], self.row(ms)["stage"]), (0, 0, "closed"))
+
+        # With a prior finished run whose PR is already prod_at, stage stays closed.
+        self.con.execute("UPDATE prs SET state='MERGED', prod_at='2026-12-01T00:00:00Z' WHERE url=?", (url,))
+        self.con.commit()
+        self.assertEqual(self.stage(ms), "closed")
+
+        # While an untracked merged PR (no prod_at, no release_id) or OPEN PR exists, PR flow wins over closed.
+        self.con.execute("UPDATE prs SET prod_at=NULL WHERE url=?", (url,))
+        self.con.commit()
+        self.assertEqual(self.stage(ms), "staged")
+        self.con.execute("UPDATE prs SET state='OPEN', merged_at=NULL WHERE url=?", (url,))
+        self.con.commit()
+        self.assertEqual(self.stage(ms), "pr_open")
+
 if __name__ == "__main__":
     unittest.main()

@@ -60,7 +60,7 @@ def _state(con) -> dict:
                       deps_json,open_deps,completed,assigned,stage,repo_override,skip,first_seen,last_seen,
                       approve_requested_at,approve_error,reply,check_override,check_override_sha,in_milestone,ms_done_at,
                       review_override,review_override_sha,done_at,asana_modified_at
-                      FROM tickets WHERE (completed=0 AND assigned=1) OR gid IN (SELECT ticket_gid FROM runs)
+                      FROM tickets WHERE (completed=0 AND assigned=1) OR gid LIKE 'ms:%' OR gid IN (SELECT ticket_gid FROM runs)
                       OR gid IN ({','.join('?' for _ in staged_gids)})""", *staged_gids)
     landed = MS.landed_parents(con)
     for t in tickets:
