@@ -15,9 +15,10 @@ pub use board::{
     BLOCKED_STAGES, BOARD_COLUMNS, BoardColumnData, BoardColumnId, BoardColumnSpec, BoardItem,
     BoardMilestoneGroup, BoardSnapshot, BoardSummary, DONE_KEEP_DAYS, DROPPABLE_STAGES,
     PENDING_STAGES, RepoBadge, RepoOption, StageTone, TicketCardContext, available_board_projects,
-    build_board_snapshot, compute_ticket_card_context, encode_hash_segment, format_repo_badges,
-    group_board_tickets, is_milestone_ticket, is_overdue, is_stale_done, milestone_repo, on_board,
-    project_label, stage_meta, verdict_meta,
+    build_board_snapshot, build_project_board_snapshot, compute_ticket_card_context,
+    encode_hash_segment, format_repo_badges, group_board_tickets, is_milestone_ticket, is_overdue,
+    is_stale_done, milestone_repo, on_board, project_label, stage_meta, ticket_in_project,
+    verdict_meta,
 };
 pub use capabilities::{
     CapabilityReport, CompatibilityStatus, EXPECTED_API_VERSION, EvaluateCapabilitiesOptions,
@@ -53,8 +54,8 @@ pub use profile::{
     FileConfigBackend, FileTokenStore, KeyringTokenStore, MAX_UI_SCALE_PERCENT,
     MIN_UI_SCALE_PERCENT, MemoryConfigBackend, MemoryTokenStore, ProfileColor, ProfileStore,
     ServerProfile, TokenStore, UI_SCALE_STEP_PERCENT, UpsertProfileInput, format_profile_host,
-    is_loopback_url, normalize_profile_url, normalize_ui_scale_percent, step_ui_scale_down,
-    step_ui_scale_up,
+    is_loopback_url, normalize_profile_url, normalize_ui_scale_percent, sort_projects_with_stars,
+    step_ui_scale_down, step_ui_scale_up,
 };
 pub use session::{ActiveProfileSession, ActiveProfileStreamEvent};
 pub use sse::{

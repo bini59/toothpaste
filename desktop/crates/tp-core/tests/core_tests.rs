@@ -1955,3 +1955,199 @@ async fn tp_client_sends_origin_header_on_login_requests() {
         Some(base_url.as_str())
     );
 }
+
+#[test]
+fn starred_projects_save_load_toggle_and_profile_isolation() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("tp-core-starred-{nanos}"));
+    let config_path = dir.join("profiles.json");
+    let config = Arc::new(FileConfigBackend::new(&config_path));
+    let tokens = Arc::new(MemoryTokenStore::new());
+    let store = ProfileStore::open(config.clone(), tokens.clone()).expect("open store");
+
+    let prof_a = store
+        .upsert(UpsertProfileInput {
+            id: Some("srv-a".to_string()),
+            name: "Server A".to_string(),
+            url: "https://a.example.com".to_string(),
+            color: ProfileColor::Primary,
+            token: None,
+            login: None,
+            meta: None,
+            meta_legacy: None,
+        })
+        .expect("upsert a");
+    let prof_b = store
+        .upsert(UpsertProfileInput {
+            id: Some("srv-b".to_string()),
+            name: "Server B".to_string(),
+            url: "https://b.example.com".to_string(),
+            color: ProfileColor::Info,
+            token: None,
+            login: None,
+            meta: None,
+            meta_legacy: None,
+        })
+        .expect("upsert b");
+
+    assert!(store.starred_projects(&prof_a.id).is_empty());
+    assert!(!store.is_project_starred(&prof_a.id, "proj-1"));
+
+    // Toggle on
+    assert!(store.toggle_starred_project(&prof_a.id, "proj-1").expect("star 1"));
+    assert!(store.toggle_starred_project(&prof_a.id, "proj-2").expect("star 2"));
+    assert!(store.is_project_starred(&prof_a.id, "proj-1"));
+    assert_eq!(
+        store.starred_projects(&prof_a.id),
+        vec!["proj-1".to_string(), "proj-2".to_string()]
+    );
+    // Profile B is isolated
+    assert!(store.starred_projects(&prof_b.id).is_empty());
+    assert!(!store.is_project_starred(&prof_b.id, "proj-1"));
+
+    // Star a different project in profile B
+    assert!(store.toggle_starred_project(&prof_b.id, "proj-b").expect("star b"));
+    assert_eq!(store.starred_projects(&prof_b.id), vec!["proj-b".to_string()]);
+
+    // Toggle off
+    assert!(!store.toggle_starred_project(&prof_a.id, "proj-1").expect("unstar 1"));
+    assert!(!store.is_project_starred(&prof_a.id, "proj-1"));
+    assert_eq!(store.starred_projects(&prof_a.id), vec!["proj-2".to_string()]);
+
+    // Persistence round-trip via FileConfigBackend
+    let reopened = ProfileStore::open(config.clone(), tokens.clone()).expect("reopen store");
+    assert_eq!(reopened.starred_projects(&prof_a.id), vec!["proj-2".to_string()]);
+    assert_eq!(reopened.starred_projects(&prof_b.id), vec!["proj-b".to_string()]);
+
+    // Normalization on set_starred_projects (trim, dedup, skip empties)
+    let normalized = reopened
+        .set_starred_projects(
+            &prof_a.id,
+            vec![
+                "  ".to_string(),
+                " proj-3 ".to_string(),
+                "proj-2".to_string(),
+                "proj-3".to_string(),
+            ],
+        )
+        .expect("set starred");
+    assert_eq!(normalized, vec!["proj-3".to_string(), "proj-2".to_string()]);
+
+    // Unknown profile returns ProfileNotFound
+    assert!(matches!(
+        reopened.toggle_starred_project("missing", "proj-1"),
+        Err(CoreError::ProfileNotFound(_))
+    ));
+
+    // Deleting a profile removes its starred projects from persistence
+    assert!(reopened.delete(&prof_a.id).expect("delete a"));
+    assert!(reopened.starred_projects(&prof_a.id).is_empty());
+    let after_delete = ProfileStore::open(config, tokens).expect("reopen after delete");
+    assert!(after_delete.starred_projects(&prof_a.id).is_empty());
+    assert_eq!(
+        after_delete.starred_projects(&prof_b.id),
+        vec!["proj-b".to_string()]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sort_projects_with_stars_prioritizes_starred_and_recent_activity() {
+    let make_proj = |id: &str, name: &str, last_at: Option<&str>| tp_core::Project {
+        id: id.to_string(),
+        name: name.to_string(),
+        last_at: last_at.map(str::to_string),
+        ..tp_core::Project::default()
+    };
+    let projects = vec![
+        make_proj("p1", "Alpha", Some("2026-12-10T10:00:00Z")),
+        make_proj("p2", "Beta", Some("2026-12-14T10:00:00Z")),
+        make_proj("p3", "Gamma", None),
+        make_proj("p4", "Delta", Some("2026-12-12T10:00:00Z")),
+    ];
+
+    let sorted = tp_core::sort_projects_with_stars(&projects, &["p3".to_string(), "p1".to_string()]);
+    let ids: Vec<&str> = sorted.iter().map(|p| p.id.as_str()).collect();
+    // Starred first (p1 has newer last_at than p3), then unstarred (p2 newer than p4)
+    assert_eq!(ids, vec!["p1", "p3", "p2", "p4"]);
+}
+
+#[test]
+fn project_board_snapshot_filters_by_project_map_and_repos() {
+    let now = chrono::Utc::now();
+    let project_a = tp_core::Project {
+        id: "proj-a".to_string(),
+        name: "Project A".to_string(),
+        repos: vec![tp_core::ProjectRepo {
+            name: "repo-a".to_string(),
+            ..tp_core::ProjectRepo::default()
+        }],
+        ..tp_core::Project::default()
+    };
+    let project_b = tp_core::Project {
+        id: "proj-b".to_string(),
+        name: "Project B".to_string(),
+        repos: vec![tp_core::ProjectRepo {
+            name: "repo-b".to_string(),
+            ..tp_core::ProjectRepo::default()
+        }],
+        ..tp_core::Project::default()
+    };
+
+    let state = tp_core::DashboardState {
+        project_map: vec![tp_core::ProjectMapRow {
+            project_id: "proj-a".to_string(),
+            project_gid: Some("asana-a".to_string()),
+            project_name: "Asana A".to_string(),
+            repo: Some("repo-a".to_string()),
+            ..tp_core::ProjectMapRow::default()
+        }],
+        tickets: vec![
+            // Mapped to proj-a via project_gid
+            tp_core::Ticket {
+                gid: "t1".to_string(),
+                key: "TP-1".to_string(),
+                name: "Mapped A".to_string(),
+                project_gid: Some("asana-a".to_string()),
+                stage: "in_progress".to_string(),
+                ..tp_core::Ticket::default()
+            },
+            // Unmapped GitHub ticket belonging to repo-a via repo_override
+            tp_core::Ticket {
+                gid: "t2".to_string(),
+                key: "TP-2".to_string(),
+                name: "Repo Override A".to_string(),
+                repo_override: Some("repo-a".to_string()),
+                stage: "queued".to_string(),
+                ..tp_core::Ticket::default()
+            },
+            // Belongs to repo-b via run
+            tp_core::Ticket {
+                gid: "t3".to_string(),
+                key: "TP-3".to_string(),
+                name: "Run B".to_string(),
+                stage: "pr_open".to_string(),
+                ..tp_core::Ticket::default()
+            },
+        ],
+        runs: vec![tp_core::Run {
+            id: 1,
+            ticket_gid: "t3".to_string(),
+            repo: "repo-b".to_string(),
+            ..tp_core::Run::default()
+        }],
+        ..tp_core::DashboardState::default()
+    };
+
+    let snap_a = tp_core::build_project_board_snapshot(&state, &project_a, now);
+    assert!(snap_a.has_any_tracked_tickets);
+    assert_eq!(snap_a.summary.tracked_total, 2);
+
+    let snap_b = tp_core::build_project_board_snapshot(&state, &project_b, now);
+    assert!(snap_b.has_any_tracked_tickets);
+    assert_eq!(snap_b.summary.tracked_total, 1);
+}

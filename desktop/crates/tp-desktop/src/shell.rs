@@ -1,5 +1,7 @@
-use crate::board_view::{BoardViewState, render_board_view};
-use crate::chat_view::{ChatViewState, render_chat_view};
+use crate::board_view::{BoardViewState, render_board_view, render_project_board_view};
+use crate::chat_view::{
+    ChatViewState, ConversationsLoadedAction, ProjectsLoadedAction, render_chat_view,
+};
 use crate::compat_banner::{render_compatibility_banner, render_compatibility_modal};
 use crate::inbox_view::{InboxViewState, render_inbox_view};
 use crate::profile_modal::{DeviceFlowState, ProbeState, ProfileModalState, render_profile_modal};
@@ -32,8 +34,8 @@ use tp_core::{
     encode_hash_segment, evaluate_server_capabilities, latest_readable_assistant_message_id,
     mark_inbox_target_read, mark_multi_profile_all_read, mark_multi_profile_info_read,
     merge_scoped_inbox, normalize_profile_url, normalize_ui_scale_percent, plan_chat_thread_sync,
-    plan_open_inbox_item, profile_web_url, step_ui_scale_down, step_ui_scale_up,
-    summarize_profile_switcher,
+    plan_open_inbox_item, profile_web_url, sort_projects_with_stars, step_ui_scale_down,
+    step_ui_scale_up, summarize_profile_switcher,
 };
 
 gpui_kit::actions!(tp_desktop, [ZoomIn, ZoomOut, ZoomReset]);
@@ -43,6 +45,12 @@ pub const TP_APP_VERSION: &str = match option_env!("TP_APP_VERSION") {
     None => "",
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectTab {
+    Chat,
+    Board,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavRoute {
     Inbox,
@@ -51,8 +59,9 @@ pub enum NavRoute {
         ticket_gid: Option<String>,
         project_id: Option<String>,
     },
-    Chat {
-        project_id: Option<String>,
+    Project {
+        project_id: String,
+        tab: ProjectTab,
         conversation_id: Option<String>,
     },
     WebRoute {
@@ -71,22 +80,25 @@ impl NavRoute {
                 }
                 _ => "#board".to_string(),
             },
-            Self::Chat {
+            Self::Project {
                 project_id,
+                tab,
                 conversation_id,
-            } => match (project_id, conversation_id) {
-                (Some(p), Some(c)) if !p.is_empty() && !c.is_empty() => {
-                    format!(
-                        "#projects/{}/chat/{}",
-                        encode_hash_segment(p),
-                        encode_hash_segment(c)
-                    )
+            } => {
+                if project_id.is_empty() {
+                    return "#projects".to_string();
                 }
-                (Some(p), _) if !p.is_empty() => {
-                    format!("#projects/{}/chat", encode_hash_segment(p))
+                let enc_pid = encode_hash_segment(project_id);
+                match tab {
+                    ProjectTab::Chat => match conversation_id {
+                        Some(c) if !c.is_empty() => {
+                            format!("#projects/{enc_pid}/chat/{}", encode_hash_segment(c))
+                        }
+                        _ => format!("#projects/{enc_pid}/chat"),
+                    },
+                    ProjectTab::Board => format!("#projects/{enc_pid}/board"),
                 }
-                _ => "#projects".to_string(),
-            },
+            }
             Self::WebRoute { hash, .. } => hash.clone(),
         }
     }
@@ -118,14 +130,12 @@ enum ShellAsyncEvent {
         profile_id: String,
         req_seq: u64,
         result: Result<Vec<Project>, String>,
-        target_project_id: Option<String>,
-        target_conversation_id: Option<String>,
     },
     ChatConversationsLoaded {
         profile_id: String,
         project_id: String,
+        req_seq: u64,
         result: Result<Vec<Conversation>, String>,
-        target_conversation_id: Option<String>,
     },
     ChatThreadLoaded {
         profile_id: String,
@@ -418,7 +428,7 @@ impl DesktopShell {
             window.focus(&this.focus_handle, cx);
         }));
 
-        Self {
+        let mut shell = Self {
             runtime,
             http,
             store,
@@ -450,7 +460,11 @@ impl DesktopShell {
             board_reply_input,
             chat_composer_input,
             _subscriptions: subscriptions,
+        };
+        if shell.active_profile_id.is_some() {
+            shell.load_projects(None, None, false, cx);
         }
+        shell
     }
 
     pub(crate) fn profile_inputs(&self) -> &[MultiInboxProfileInput] {
@@ -522,10 +536,17 @@ impl DesktopShell {
                         self.active_stream_connected = connected;
                     }
                     ActiveProfileStreamEvent::TopicsUpdated { topics, .. } => {
-                        if matches!(self.route, NavRoute::Chat { .. })
-                            && topics.iter().any(|t| t == "chat" || t == "projects")
-                        {
-                            self.refresh_chat_on_topic_update(cx);
+                        if topics.iter().any(|t| t == "chat" || t == "projects") {
+                            self.load_projects(None, None, false, cx);
+                            if matches!(
+                                self.route,
+                                NavRoute::Project {
+                                    tab: ProjectTab::Chat,
+                                    ..
+                                }
+                            ) {
+                                self.refresh_chat_on_topic_update(cx);
+                            }
                         }
                     }
                     ActiveProfileStreamEvent::Unauthorized { message, .. } => {
@@ -546,9 +567,15 @@ impl DesktopShell {
                 self.inbox_state.confirm_read_all = false;
                 self.inbox_state.action_error = error;
                 self.refresh_scoped_inbox(cx);
+                if self.active_profile_id.is_some() {
+                    self.load_projects(None, None, false, cx);
+                }
                 cx.notify();
             }
             ShellAsyncEvent::TargetReadDone { profile_id } => {
+                if self.active_profile_id.as_deref() == Some(profile_id.as_str()) {
+                    self.load_projects(None, None, false, cx);
+                }
                 let hub = self.inbox_hub.clone();
                 self.runtime.spawn(async move {
                     hub.refresh_profile(&profile_id).await;
@@ -644,40 +671,30 @@ impl DesktopShell {
                 profile_id,
                 req_seq,
                 result,
-                target_project_id,
-                target_conversation_id,
             } => {
-                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
-                    || self.chat_state.projects_req_seq != req_seq
-                {
-                    return;
-                }
-                self.chat_state.projects_loading = false;
-                match result {
-                    Ok(projects) => {
-                        self.chat_state.loaded_profile_id = Some(profile_id);
-                        self.chat_state.projects_error = None;
-                        let chosen = target_project_id
-                            .filter(|pid| projects.iter().any(|p| p.id == *pid))
-                            .or_else(|| {
-                                self.chat_state
-                                    .selected_project_id
-                                    .clone()
-                                    .filter(|pid| projects.iter().any(|p| p.id == *pid))
-                            })
-                            .or_else(|| projects.first().map(|p| p.id.clone()));
-                        self.chat_state.projects = projects;
-                        if let Some(pid) = chosen {
-                            self.select_chat_project(pid, target_conversation_id, cx);
-                        } else {
-                            self.chat_state.selected_project_id = None;
-                            self.chat_state.conversations.clear();
-                            self.chat_state.selected_conversation_id = None;
-                            self.chat_state.thread = None;
-                        }
-                    }
-                    Err(err) => {
-                        self.chat_state.projects_error = Some(err);
+                let route_chat_target = match &self.route {
+                    NavRoute::Project {
+                        project_id,
+                        tab: ProjectTab::Chat,
+                        conversation_id,
+                    } => Some((project_id.as_str(), conversation_id.as_deref())),
+                    _ => None,
+                };
+                let action = self.chat_state.resolve_projects_loaded(
+                    self.active_profile_id.as_deref(),
+                    &profile_id,
+                    req_seq,
+                    route_chat_target,
+                    result,
+                );
+                match action {
+                    ProjectsLoadedAction::Ignore => return,
+                    ProjectsLoadedAction::None | ProjectsLoadedAction::ClearSelection => {}
+                    ProjectsLoadedAction::SelectProject {
+                        project_id,
+                        target_conversation_id,
+                    } => {
+                        self.select_chat_project(project_id, target_conversation_id, cx);
                     }
                 }
                 cx.notify();
@@ -685,44 +702,31 @@ impl DesktopShell {
             ShellAsyncEvent::ChatConversationsLoaded {
                 profile_id,
                 project_id,
+                req_seq,
                 result,
-                target_conversation_id,
             } => {
-                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
-                    || self.chat_state.selected_project_id.as_deref() != Some(project_id.as_str())
-                {
-                    return;
-                }
-                self.chat_state.conversations_loading = false;
-                match result {
-                    Ok(convs) => {
-                        self.chat_state.conversations_error = None;
-                        let chosen = target_conversation_id
-                            .filter(|cid| convs.iter().any(|c| c.id == *cid))
-                            .or_else(|| {
-                                self.chat_state
-                                    .selected_conversation_id
-                                    .clone()
-                                    .filter(|cid| convs.iter().any(|c| c.id == *cid))
-                            })
-                            .or_else(|| convs.first().map(|c| c.id.clone()));
-                        self.chat_state.conversations = convs;
-                        if let Some(cid) = chosen {
-                            let needs_load = self.chat_state.selected_conversation_id.as_deref()
-                                != Some(cid.as_str())
-                                || self.chat_state.thread.is_none();
-                            if needs_load {
-                                self.select_chat_conversation(cid, cx);
-                            }
-                        } else {
-                            self.chat_state.abort_stream();
-                            self.chat_state.selected_conversation_id = None;
-                            self.chat_state.thread = None;
-                            self.chat_state.live_turn = None;
-                        }
-                    }
-                    Err(err) => {
-                        self.chat_state.conversations_error = Some(err);
+                let on_project_chat = matches!(
+                    &self.route,
+                    NavRoute::Project {
+                        project_id: pid,
+                        tab: ProjectTab::Chat,
+                        ..
+                    } if pid == &project_id
+                );
+                let action = self.chat_state.resolve_conversations_loaded(
+                    self.active_profile_id.as_deref(),
+                    &profile_id,
+                    &project_id,
+                    req_seq,
+                    on_project_chat,
+                    result,
+                );
+                match action {
+                    ConversationsLoadedAction::Ignore => return,
+                    ConversationsLoadedAction::None
+                    | ConversationsLoadedAction::ClearConversation => {}
+                    ConversationsLoadedAction::SelectConversation(cid) => {
+                        self.select_chat_conversation(cid, cx);
                     }
                 }
                 cx.notify();
@@ -751,8 +755,13 @@ impl DesktopShell {
                             live.apply_busy_snapshot(thread.busy.as_ref(), Some(turn_role));
                         }
                         self.chat_state.thread = Some(thread.clone());
-                        if matches!(self.route, NavRoute::Chat { .. })
-                            && let Some(upto) = readable_msg_id
+                        if matches!(
+                            self.route,
+                            NavRoute::Project {
+                                tab: ProjectTab::Chat,
+                                ..
+                            }
+                        ) && let Some(upto) = readable_msg_id
                         {
                             self.mark_active_chat_read(&conversation_id, upto);
                         }
@@ -770,8 +779,7 @@ impl DesktopShell {
                                 if was_busy
                                     && let Some(pid) = self.chat_state.selected_project_id.clone()
                                 {
-                                    let target = self.chat_state.selected_conversation_id.clone();
-                                    self.load_chat_conversations(pid, target, cx);
+                                    self.load_chat_conversations(pid, None, cx);
                                 }
                             }
                             ChatThreadSyncAction::KeepActiveStream => {}
@@ -835,8 +843,9 @@ impl DesktopShell {
                     Ok(new_id) => {
                         self.chat_state.send_error = None;
                         self.chat_state.selected_conversation_id = Some(new_id.clone());
-                        self.route = NavRoute::Chat {
-                            project_id: Some(project_id.clone()),
+                        self.route = NavRoute::Project {
+                            project_id: project_id.clone(),
+                            tab: ProjectTab::Chat,
                             conversation_id: Some(new_id.clone()),
                         };
                         self.load_chat_conversations(project_id, Some(new_id.clone()), cx);
@@ -885,8 +894,7 @@ impl DesktopShell {
                             }
                         }
                         if let Some(pid) = self.chat_state.selected_project_id.clone() {
-                            let target = self.chat_state.selected_conversation_id.clone();
-                            self.load_chat_conversations(pid, target, cx);
+                            self.load_chat_conversations(pid, None, cx);
                         }
                     }
                     Err(err) => {
@@ -939,8 +947,7 @@ impl DesktopShell {
                         }
                         self.load_chat_thread(conversation_id, cx);
                         if let Some(pid) = self.chat_state.selected_project_id.clone() {
-                            let target = self.chat_state.selected_conversation_id.clone();
-                            self.load_chat_conversations(pid, target, cx);
+                            self.load_chat_conversations(pid, None, cx);
                         }
                     }
                     other => {
@@ -1043,32 +1050,56 @@ impl DesktopShell {
                     *ticket_gid = None;
                     *project_id = None;
                 }
-                NavRoute::Chat {
-                    project_id,
-                    conversation_id,
-                } => {
-                    *project_id = None;
-                    *conversation_id = None;
-                    self.ensure_chat_loaded(None, None, cx);
+                NavRoute::Project { .. } => {
+                    self.route = NavRoute::Inbox;
                 }
                 _ => {}
             }
+            self.load_projects(None, None, false, cx);
             cx.notify();
         }
     }
 
+    pub(crate) fn toggle_project_star(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        let Some(profile_id) = self.active_profile_id.clone() else {
+            return;
+        };
+        if self.store.toggle_starred_project(&profile_id, project_id).is_ok() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_project(
+        &mut self,
+        project_id: String,
+        tab: ProjectTab,
+        conversation_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_route(
+            NavRoute::Project {
+                project_id,
+                tab,
+                conversation_id,
+            },
+            cx,
+        );
+    }
+
     pub(crate) fn set_route(&mut self, route: NavRoute, cx: &mut Context<Self>) {
         self.switcher_open = false;
-        if let NavRoute::Chat {
+        if let NavRoute::Project {
             project_id,
+            tab: ProjectTab::Chat,
             conversation_id,
         } = route.clone()
         {
             self.route = route;
-            self.ensure_chat_loaded(project_id, conversation_id, cx);
+            self.ensure_chat_loaded(Some(project_id), conversation_id, cx);
         } else {
             self.chat_state.abort_stream();
             self.chat_state.live_turn = None;
+            self.chat_state.clear_pending_navigation();
             self.route = route;
         }
         cx.notify();
@@ -1481,6 +1512,9 @@ impl DesktopShell {
         } else {
             effective_token
         };
+        let url_changed = modal
+            .editing_profile()
+            .is_some_and(|p| p.url != normalized_url);
         let input = UpsertProfileInput {
             id: modal.editing_profile().map(|p| p.id.clone()),
             name: modal.name.trim().to_string(),
@@ -1495,11 +1529,17 @@ impl DesktopShell {
         match self.store.upsert(input) {
             Ok(saved) => {
                 let _ = self.store.set_active(&saved.id);
+                let changed_profile = self.active_profile_id.as_deref() != Some(saved.id.as_str());
                 self.active_profile_id = Some(saved.id.clone());
                 self.compat_modal_open = false;
                 self.refresh_cached_profile_inputs();
                 self.sync_hub_profiles();
                 self.switch_active_session_to(Some(&saved.id));
+                if (changed_profile || url_changed) && matches!(self.route, NavRoute::Project { .. })
+                {
+                    self.route = NavRoute::Inbox;
+                }
+                self.load_projects(None, None, false, cx);
                 window.focus(&self.focus_handle, cx);
             }
             Err(err) => {
@@ -1536,6 +1576,12 @@ impl DesktopShell {
         if prev_active != next_active {
             self.compat_modal_open = false;
             self.switch_active_session_to(next_active.as_deref());
+            if matches!(self.route, NavRoute::Project { .. }) {
+                self.route = NavRoute::Inbox;
+            }
+            if next_active.is_some() {
+                self.load_projects(None, None, false, cx);
+            }
         }
         cx.notify();
     }
@@ -1746,6 +1792,7 @@ impl DesktopShell {
             } => {
                 self.chat_state.abort_stream();
                 self.chat_state.live_turn = None;
+                self.chat_state.clear_pending_navigation();
                 self.board_state.project_filter = None;
                 self.route = NavRoute::Board {
                     ticket_key,
@@ -1758,8 +1805,9 @@ impl DesktopShell {
                 conversation_id,
                 ..
             } => {
-                self.route = NavRoute::Chat {
-                    project_id: Some(project_id.clone()),
+                self.route = NavRoute::Project {
+                    project_id: project_id.clone(),
+                    tab: ProjectTab::Chat,
                     conversation_id: conversation_id.clone(),
                 };
                 self.ensure_chat_loaded(Some(project_id), conversation_id, cx);
@@ -1767,6 +1815,7 @@ impl DesktopShell {
             InboxDestination::WebRoute { tab, hash, .. } => {
                 self.chat_state.abort_stream();
                 self.chat_state.live_turn = None;
+                self.chat_state.clear_pending_navigation();
                 self.route = NavRoute::WebRoute { label: tab, hash };
             }
         }
@@ -2162,14 +2211,18 @@ impl DesktopShell {
             } else if let Some(cid) = target_conversation_id {
                 self.select_chat_conversation(cid, cx);
             } else if let Some(cid) = self.chat_state.selected_conversation_id.clone() {
-                self.route = NavRoute::Chat {
-                    project_id: self.chat_state.selected_project_id.clone(),
-                    conversation_id: Some(cid.clone()),
-                };
+                if let Some(pid) = self.chat_state.selected_project_id.clone() {
+                    self.route = NavRoute::Project {
+                        project_id: pid,
+                        tab: ProjectTab::Chat,
+                        conversation_id: Some(cid.clone()),
+                    };
+                }
                 self.load_chat_thread(cid, cx);
             } else if let Some(pid) = self.chat_state.selected_project_id.clone() {
-                self.route = NavRoute::Chat {
-                    project_id: Some(pid.clone()),
+                self.route = NavRoute::Project {
+                    project_id: pid.clone(),
+                    tab: ProjectTab::Chat,
                     conversation_id: None,
                 };
                 self.load_chat_conversations(pid, None, cx);
@@ -2178,20 +2231,36 @@ impl DesktopShell {
             }
             return;
         }
-        self.load_chat_projects(target_project_id, target_conversation_id, cx);
+        self.load_projects(target_project_id, target_conversation_id, true, cx);
     }
 
     pub(crate) fn refresh_chat_view(&mut self, cx: &mut Context<Self>) {
-        let pid = self.chat_state.selected_project_id.clone();
-        let cid = self.chat_state.selected_conversation_id.clone();
-        self.load_chat_projects(pid, cid, cx);
+        let (route_pid, route_cid) = match &self.route {
+            NavRoute::Project {
+                project_id,
+                tab: ProjectTab::Chat,
+                conversation_id,
+            } => (Some(project_id.clone()), conversation_id.clone()),
+            _ => (None, None),
+        };
+        let pid = self.chat_state.selected_project_id.clone().or(route_pid);
+        let cid = self
+            .chat_state
+            .selected_conversation_id
+            .clone()
+            .or(route_cid);
+        self.load_projects(pid, cid, true, cx);
+    }
+
+    pub(crate) fn refresh_sidebar_projects(&mut self, cx: &mut Context<Self>) {
+        self.load_projects(None, None, false, cx);
     }
 
     fn refresh_chat_on_topic_update(&mut self, cx: &mut Context<Self>) {
         if let Some(pid) = self.chat_state.selected_project_id.clone() {
-            let cid = self.chat_state.selected_conversation_id.clone();
-            self.load_chat_conversations(pid, cid.clone(), cx);
-            if let Some(cid) = cid
+            self.load_chat_conversations(pid, None, cx);
+            if self.chat_state.pending_conversation_target.is_none()
+                && let Some(cid) = self.chat_state.selected_conversation_id.clone()
                 && self.chat_state.stream_abort.is_none()
             {
                 self.load_chat_thread(cid, cx);
@@ -2199,19 +2268,21 @@ impl DesktopShell {
         }
     }
 
-    fn load_chat_projects(
+    fn load_projects(
         &mut self,
         target_project_id: Option<String>,
         target_conversation_id: Option<String>,
+        select_for_chat: bool,
         cx: &mut Context<Self>,
     ) {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        self.chat_state.projects_req_seq = self.chat_state.projects_req_seq.wrapping_add(1);
-        let req_seq = self.chat_state.projects_req_seq;
-        self.chat_state.projects_loading = true;
-        self.chat_state.projects_error = None;
+        let req_seq = self.chat_state.begin_projects_load(
+            target_project_id,
+            target_conversation_id,
+            select_for_chat,
+        );
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
             let result = client
@@ -2223,8 +2294,6 @@ impl DesktopShell {
                 profile_id,
                 req_seq,
                 result,
-                target_project_id,
-                target_conversation_id,
             });
         });
         cx.notify();
@@ -2236,6 +2305,8 @@ impl DesktopShell {
         target_conversation_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.chat_state.pending_projects_target = None;
+        self.chat_state.pending_conversation_target = target_conversation_id.clone();
         let changed = self.chat_state.selected_project_id.as_deref() != Some(project_id.as_str());
         if changed {
             self.chat_state.abort_stream();
@@ -2246,13 +2317,24 @@ impl DesktopShell {
             self.chat_state.live_turn = None;
             self.chat_state.send_error = None;
         }
-        self.route = NavRoute::Chat {
-            project_id: Some(project_id.clone()),
+        self.route = NavRoute::Project {
+            project_id: project_id.clone(),
+            tab: ProjectTab::Chat,
             conversation_id: target_conversation_id
                 .clone()
                 .or_else(|| self.chat_state.selected_conversation_id.clone()),
         };
+        let resume_cid = if !changed && target_conversation_id.is_none() {
+            self.chat_state.selected_conversation_id.clone()
+        } else {
+            None
+        };
         self.load_chat_conversations(project_id, target_conversation_id, cx);
+        if let Some(cid) = resume_cid
+            && self.chat_state.stream_abort.is_none()
+        {
+            self.load_chat_thread(cid, cx);
+        }
     }
 
     fn load_chat_conversations(
@@ -2264,8 +2346,9 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        self.chat_state.conversations_loading = true;
-        self.chat_state.conversations_error = None;
+        let req_seq = self
+            .chat_state
+            .begin_conversations_load(target_conversation_id);
         let tx = self.event_tx.clone();
         let pid = project_id.clone();
         self.runtime.spawn(async move {
@@ -2277,8 +2360,8 @@ impl DesktopShell {
             let _ = tx.send(ShellAsyncEvent::ChatConversationsLoaded {
                 profile_id,
                 project_id: pid,
+                req_seq,
                 result,
-                target_conversation_id,
             });
         });
         cx.notify();
@@ -2289,6 +2372,7 @@ impl DesktopShell {
         conversation_id: String,
         cx: &mut Context<Self>,
     ) {
+        self.chat_state.pending_conversation_target = None;
         let changed =
             self.chat_state.selected_conversation_id.as_deref() != Some(conversation_id.as_str());
         if changed {
@@ -2298,10 +2382,13 @@ impl DesktopShell {
             self.chat_state.live_turn = None;
             self.chat_state.send_error = None;
         }
-        self.route = NavRoute::Chat {
-            project_id: self.chat_state.selected_project_id.clone(),
-            conversation_id: Some(conversation_id.clone()),
-        };
+        if let Some(pid) = self.chat_state.selected_project_id.clone() {
+            self.route = NavRoute::Project {
+                project_id: pid,
+                tab: ProjectTab::Chat,
+                conversation_id: Some(conversation_id.clone()),
+            };
+        }
         self.load_chat_thread(conversation_id, cx);
     }
 
@@ -2466,8 +2553,9 @@ impl DesktopShell {
                                 == Some(project_id.as_str())
                             {
                                 shell.chat_state.selected_conversation_id = Some(new_id.clone());
-                                shell.route = NavRoute::Chat {
-                                    project_id: Some(project_id.clone()),
+                                shell.route = NavRoute::Project {
+                                    project_id: project_id.clone(),
+                                    tab: ProjectTab::Chat,
                                     conversation_id: Some(new_id.clone()),
                                 };
                                 shell.load_chat_conversations(project_id, Some(new_id.clone()), cx);
@@ -2675,9 +2763,15 @@ impl Render for DesktopShell {
                     &self.board_reply_input,
                     cx,
                 ),
-                NavRoute::Chat { .. } => {
-                    render_chat_view(self, active_profile.as_ref(), &self.chat_composer_input, cx)
-                }
+                NavRoute::Project {
+                    project_id, tab, ..
+                } => self.render_project_view(
+                    active_profile.as_ref(),
+                    project_id,
+                    *tab,
+                    &theme,
+                    cx,
+                ),
                 NavRoute::WebRoute { label, hash } => {
                     self.render_web_route_view(active_profile.as_ref(), label, hash, &theme)
                 }
@@ -2797,6 +2891,203 @@ impl DesktopShell {
         let can_zoom_out = scale_percent > MIN_UI_SCALE_PERCENT;
         let can_zoom_in = scale_percent < MAX_UI_SCALE_PERCENT;
 
+        let starred_ids: Vec<String> = active_profile
+            .map(|p| self.store.starred_projects(&p.id))
+            .unwrap_or_default();
+        let starred_set: HashSet<&str> = starred_ids.iter().map(String::as_str).collect();
+        let sorted_projects = sort_projects_with_stars(&self.chat_state.projects, &starred_ids);
+
+        let mut projects_section = v_flex().gap_1();
+        if active_profile.is_some() {
+            projects_section = projects_section.child(
+                h_flex()
+                    .pt_4()
+                    .pb_1()
+                    .px_3()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(text_secondary_size())
+                            .font_semibold()
+                            .text_color(palette.text_muted)
+                            .child("프로젝트"),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-projects-refresh")
+                            .cursor_pointer()
+                            .rounded_md()
+                            .p_1()
+                            .text_color(palette.text_muted)
+                            .hover(|s| s.bg(palette.grey.s100).text_color(palette.text_main))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_sidebar_projects(cx);
+                            }))
+                            .child(Icon::new(IconName::RefreshCw).size(rems(0.85))),
+                    ),
+            );
+
+            if self.chat_state.projects_loading && sorted_projects.is_empty() {
+                projects_section = projects_section.child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .text_size(text_secondary_size())
+                        .text_color(palette.text_muted)
+                        .child("프로젝트 불러오는 중…"),
+                );
+            } else if let Some(err) = self
+                .chat_state
+                .projects_error
+                .as_ref()
+                .filter(|_| sorted_projects.is_empty())
+            {
+                projects_section = projects_section.child(
+                    v_flex()
+                        .px_3()
+                        .py_1p5()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .text_color(palette.danger.s700)
+                                .truncate()
+                                .child(err.clone()),
+                        ),
+                );
+            } else if sorted_projects.is_empty() {
+                projects_section = projects_section.child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .text_size(text_secondary_size())
+                        .text_color(palette.text_muted)
+                        .child("등록된 프로젝트가 없어요."),
+                );
+            } else {
+                for (idx, proj) in sorted_projects.iter().enumerate() {
+                    let pid = proj.id.clone();
+                    let pid_star = proj.id.clone();
+                    let active = matches!(
+                        &self.route,
+                        NavRoute::Project { project_id, .. } if project_id == &proj.id
+                    );
+                    let is_starred = starred_set.contains(proj.id.as_str());
+                    let is_running = proj.running > 0;
+                    let unread = proj.unread;
+
+                    projects_section = projects_section.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_1()
+                            .rounded_lg()
+                            .px_2()
+                            .py_1p5()
+                            .bg(if active {
+                                palette.primary_scale.s50
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .hover(|s| if active { s } else { s.bg(palette.grey.s50) })
+                            .child(
+                                h_flex()
+                                    .id(("sidebar-project", idx))
+                                    .cursor_pointer()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_1()
+                                    .py_0p5()
+                                    .text_color(if active {
+                                        palette.primary
+                                    } else {
+                                        palette.text_main
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let target_tab = match &this.route {
+                                            NavRoute::Project {
+                                                project_id, tab, ..
+                                            } if project_id == &pid => *tab,
+                                            _ => ProjectTab::Chat,
+                                        };
+                                        this.open_project(pid.clone(), target_tab, None, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex_shrink_0()
+                                            .child(Icon::new(IconName::Folder).size(rems(1.05)))
+                                            .when(is_running, |icon_box| {
+                                                icon_box.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(rems(-0.15))
+                                                        .right(rems(-0.15))
+                                                        .size(rems(0.48))
+                                                        .rounded_full()
+                                                        .bg(palette.primary)
+                                                        .border_1()
+                                                        .border_color(palette.surface),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_medium()
+                                            .child(proj.name.clone()),
+                                    )
+                                    .when(unread > 0, |row| {
+                                        row.child(pill_badge(
+                                            unread.to_string(),
+                                            PillTone::Primary,
+                                            &palette,
+                                            None,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(("sidebar-project-star", idx))
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .rounded_md()
+                                    .p_1()
+                                    .text_color(if is_starred {
+                                        palette.warning.s500
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .hover(|s| {
+                                        s.bg(palette.grey.s100).text_color(if is_starred {
+                                            palette.warning.s500
+                                        } else {
+                                            palette.text_main
+                                        })
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_project_star(&pid_star, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(if is_starred {
+                                            IconName::StarFill
+                                        } else {
+                                            IconName::Star
+                                        })
+                                        .size(rems(0.92)),
+                                    ),
+                            ),
+                    );
+                }
+            }
+        }
+
         v_flex()
             .w(rems(17.0))
             .flex_shrink_0()
@@ -2856,23 +3147,7 @@ impl DesktopShell {
                             );
                         }),
                     ))
-                    .child(sidebar_nav_item(
-                        "nav-chat",
-                        IconName::Bot,
-                        "프로젝트 채팅",
-                        matches!(self.route, NavRoute::Chat { .. }),
-                        None,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.set_route(
-                                NavRoute::Chat {
-                                    project_id: None,
-                                    conversation_id: None,
-                                },
-                                cx,
-                            );
-                        }),
-                    ))
+                    .child(projects_section)
                     .child(
                         div()
                             .pt_4()
@@ -3017,6 +3292,270 @@ impl DesktopShell {
             .into_any_element()
     }
 
+    fn render_project_view(
+        &self,
+        profile: Option<&ServerProfile>,
+        project_id: &str,
+        tab: ProjectTab,
+        theme: &TpTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = theme.palette;
+        let project = self
+            .chat_state
+            .projects
+            .iter()
+            .find(|p| p.id == project_id);
+        let project_name = project
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| project_id.to_string());
+        let is_starred = profile
+            .map(|p| self.store.is_project_starred(&p.id, project_id))
+            .unwrap_or(false);
+        let is_running = project.is_some_and(|p| p.running > 0);
+        let repo_summary: Option<String> = project
+            .filter(|p| !p.repos.is_empty())
+            .map(|p| {
+                p.repos
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            });
+
+        let enc_pid = encode_hash_segment(project_id);
+        let current_hash = self.route.hash();
+        let current_web_url = profile.map(|p| profile_web_url(p, Some(&current_hash)));
+        let milestones_url = profile
+            .map(|p| profile_web_url(p, Some(&format!("#projects/{enc_pid}/milestones"))));
+        let settings_url =
+            profile.map(|p| profile_web_url(p, Some(&format!("#projects/{enc_pid}/settings"))));
+
+        let pid_star = project_id.to_string();
+        let pid_chat = project_id.to_string();
+        let pid_board = project_id.to_string();
+
+        let header = v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(palette.border)
+            .bg(palette.surface)
+            .px_6()
+            .pt_3p5()
+            .gap_2p5()
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_bold()
+                                    .text_color(palette.text_main)
+                                    .truncate()
+                                    .child(project_name),
+                            )
+                            .child(
+                                div()
+                                    .id("project-header-star")
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .rounded_md()
+                                    .p_1()
+                                    .text_color(if is_starred {
+                                        palette.warning.s500
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .hover(|s| {
+                                        s.bg(palette.grey.s100).text_color(if is_starred {
+                                            palette.warning.s500
+                                        } else {
+                                            palette.text_main
+                                        })
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_project_star(&pid_star, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(if is_starred {
+                                            IconName::StarFill
+                                        } else {
+                                            IconName::Star
+                                        })
+                                        .size(rems(1.1)),
+                                    ),
+                            )
+                            .when_some(profile, |row, p| {
+                                row.child(server_color_badge(p.display_name(), p.color, &palette))
+                            })
+                            .when(is_running, |row| {
+                                row.child(pill_badge("답 쓰는 중", PillTone::Info, &palette, None))
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                Button::new("project-refresh")
+                                    .secondary()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .loading(
+                                        tab == ProjectTab::Board && self.board_state.refreshing,
+                                    )
+                                    .disabled(
+                                        tab == ProjectTab::Board && self.board_state.refreshing,
+                                    )
+                                    .label("새로고침")
+                                    .on_click(cx.listener(move |this, _, _, cx| match tab {
+                                        ProjectTab::Chat => this.refresh_chat_view(cx),
+                                        ProjectTab::Board => {
+                                            this.refresh_sidebar_projects(cx);
+                                            this.refresh_board_state(cx);
+                                        }
+                                    })),
+                            )
+                            .when_some(milestones_url, |row, url| {
+                                row.child(
+                                    Button::new("project-open-milestones")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::ExternalLink)
+                                        .label("마일스톤")
+                                        .on_click(move |_, _, cx| {
+                                            cx.open_url(&url);
+                                        }),
+                                )
+                            })
+                            .when_some(settings_url, |row, url| {
+                                row.child(
+                                    Button::new("project-open-settings")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::ExternalLink)
+                                        .label("설정")
+                                        .on_click(move |_, _, cx| {
+                                            cx.open_url(&url);
+                                        }),
+                                )
+                            })
+                            .when_some(current_web_url, |row, url| {
+                                row.child(
+                                    Button::new("project-open-web")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::ExternalLink)
+                                        .label("웹에서 열기")
+                                        .on_click(move |_, _, cx| {
+                                            cx.open_url(&url);
+                                        }),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(project_tab_item(
+                                "project-tab-chat",
+                                IconName::Bot,
+                                "채팅",
+                                tab == ProjectTab::Chat,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.open_project(pid_chat.clone(), ProjectTab::Chat, None, cx);
+                                }),
+                            ))
+                            .child(project_tab_item(
+                                "project-tab-board",
+                                IconName::LayoutDashboard,
+                                "보드",
+                                tab == ProjectTab::Board,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.open_project(
+                                        pid_board.clone(),
+                                        ProjectTab::Board,
+                                        None,
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    )
+                    .when_some(repo_summary, |row, repos| {
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .pb_2()
+                                .font_family(theme.typography.mono_family.clone())
+                                .text_size(text_secondary_size())
+                                .text_color(palette.text_muted)
+                                .child(repos),
+                        )
+                    }),
+            );
+
+        let body: AnyElement = match tab {
+            ProjectTab::Chat => {
+                render_chat_view(self, profile, &self.chat_composer_input, cx)
+            }
+            ProjectTab::Board => {
+                if let Some(proj) = project {
+                    render_project_board_view(self, profile, proj, &self.board_reply_input, cx)
+                } else {
+                    let msg = if self.chat_state.projects_loading {
+                        "프로젝트 정보를 불러오는 중이에요…"
+                    } else {
+                        "선택한 프로젝트 정보를 찾을 수 없어요."
+                    };
+                    v_flex()
+                        .flex_1()
+                        .p_6()
+                        .child(
+                            div()
+                                .rounded_xl()
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.surface)
+                                .p_5()
+                                .text_sm()
+                                .text_color(palette.text_muted)
+                                .child(msg),
+                        )
+                        .into_any_element()
+                }
+            }
+        };
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
     fn render_onboarding(&self, theme: &TpTheme, cx: &mut Context<Self>) -> AnyElement {
         let palette = theme.palette;
         v_flex()
@@ -3126,6 +3665,46 @@ impl DesktopShell {
             )
             .into_any_element()
     }
+}
+
+fn project_tab_item(
+    id: impl Into<gpui_kit::ElementId>,
+    icon: IconName,
+    label: &str,
+    active: bool,
+    theme: &TpTheme,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> AnyElement {
+    let palette = theme.palette;
+    h_flex()
+        .id(id.into())
+        .cursor_pointer()
+        .items_center()
+        .gap_1p5()
+        .px_3()
+        .pb_2p5()
+        .pt_1()
+        .border_b_2()
+        .border_color(if active {
+            palette.primary
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .text_color(if active {
+            palette.primary
+        } else {
+            palette.text_muted
+        })
+        .hover(|s| if active { s } else { s.text_color(palette.text_main) })
+        .on_click(on_click)
+        .child(Icon::new(icon).size(rems(1.0)))
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .child(label.to_string()),
+        )
+        .into_any_element()
 }
 
 fn sidebar_nav_item(
@@ -3258,16 +3837,36 @@ mod tests {
             "#board/TOOTHPASTE-375"
         );
         assert_eq!(
-            NavRoute::Chat {
-                project_id: Some("p1".to_string()),
+            NavRoute::Project {
+                project_id: "p1".to_string(),
+                tab: ProjectTab::Chat,
                 conversation_id: Some("c9".to_string())
             }
             .hash(),
             "#projects/p1/chat/c9"
         );
         assert_eq!(
-            NavRoute::Chat {
-                project_id: None,
+            NavRoute::Project {
+                project_id: "p1".to_string(),
+                tab: ProjectTab::Chat,
+                conversation_id: None
+            }
+            .hash(),
+            "#projects/p1/chat"
+        );
+        assert_eq!(
+            NavRoute::Project {
+                project_id: "p1".to_string(),
+                tab: ProjectTab::Board,
+                conversation_id: None
+            }
+            .hash(),
+            "#projects/p1/board"
+        );
+        assert_eq!(
+            NavRoute::Project {
+                project_id: String::new(),
+                tab: ProjectTab::Chat,
                 conversation_id: None
             }
             .hash(),

@@ -1,8 +1,6 @@
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
-use crate::ui::{
-    PillTone, format_relative_time, pill_badge, server_color_badge, text_secondary_size,
-};
+use crate::ui::{PillTone, format_relative_time, pill_badge, text_secondary_size};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -21,15 +19,44 @@ use tp_core::{
     has_web_only_features, parse_markdown_segments, profile_web_url,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingProjectsTarget {
+    pub project_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub select_for_chat: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectsLoadedAction {
+    Ignore,
+    None,
+    SelectProject {
+        project_id: String,
+        target_conversation_id: Option<String>,
+    },
+    ClearSelection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConversationsLoadedAction {
+    Ignore,
+    None,
+    SelectConversation(String),
+    ClearConversation,
+}
+
 #[derive(Debug, Default)]
 pub struct ChatViewState {
     pub loaded_profile_id: Option<String>,
     pub projects_req_seq: u64,
+    pub pending_projects_target: Option<PendingProjectsTarget>,
     pub projects: Vec<Project>,
     pub projects_loading: bool,
     pub projects_error: Option<String>,
     pub selected_project_id: Option<String>,
 
+    pub conversations_req_seq: u64,
+    pub pending_conversation_target: Option<String>,
     pub conversations: Vec<Conversation>,
     pub conversations_loading: bool,
     pub conversations_error: Option<String>,
@@ -78,14 +105,194 @@ impl ChatViewState {
             && self.live_turn.is_none()
     }
 
+    pub fn clear_pending_navigation(&mut self) {
+        self.pending_projects_target = None;
+        self.pending_conversation_target = None;
+    }
+
+    pub fn begin_projects_load(
+        &mut self,
+        target_project_id: Option<String>,
+        target_conversation_id: Option<String>,
+        select_for_chat: bool,
+    ) -> u64 {
+        if select_for_chat || target_project_id.is_some() || target_conversation_id.is_some() {
+            self.pending_projects_target = Some(PendingProjectsTarget {
+                project_id: target_project_id,
+                conversation_id: target_conversation_id,
+                select_for_chat,
+            });
+        }
+        self.projects_req_seq = self.projects_req_seq.wrapping_add(1);
+        self.projects_loading = true;
+        self.projects_error = None;
+        self.projects_req_seq
+    }
+
+    pub fn resolve_projects_loaded(
+        &mut self,
+        active_profile_id: Option<&str>,
+        event_profile_id: &str,
+        req_seq: u64,
+        route_chat_target: Option<(&str, Option<&str>)>,
+        result: Result<Vec<Project>, String>,
+    ) -> ProjectsLoadedAction {
+        if active_profile_id != Some(event_profile_id) || self.projects_req_seq != req_seq {
+            return ProjectsLoadedAction::Ignore;
+        }
+        self.projects_loading = false;
+        match result {
+            Ok(projects) => {
+                self.loaded_profile_id = Some(event_profile_id.to_string());
+                self.projects_error = None;
+                let pending = self.pending_projects_target.take();
+                let select_for_chat = pending.as_ref().is_some_and(|p| p.select_for_chat);
+                let pending_pid = pending.as_ref().and_then(|p| p.project_id.clone());
+                let pending_cid = pending.and_then(|p| p.conversation_id);
+                let active_chat_route_pid = route_chat_target.map(|(pid, _)| pid.to_string());
+                let active_chat_route_cid =
+                    route_chat_target.and_then(|(_, cid)| cid.map(str::to_string));
+                let should_select = select_for_chat || active_chat_route_pid.is_some();
+                let chosen = pending_pid
+                    .clone()
+                    .filter(|pid| projects.iter().any(|p| p.id == *pid))
+                    .or_else(|| {
+                        active_chat_route_pid
+                            .clone()
+                            .filter(|pid| projects.iter().any(|p| p.id == *pid))
+                    })
+                    .or_else(|| {
+                        self.selected_project_id
+                            .clone()
+                            .filter(|pid| projects.iter().any(|p| p.id == *pid))
+                    });
+                self.projects = projects;
+                if !should_select {
+                    return ProjectsLoadedAction::None;
+                }
+                if let Some(pid) = chosen {
+                    let pending_cid_for_chosen =
+                        if pending_pid.is_none() || pending_pid.as_deref() == Some(pid.as_str()) {
+                            pending_cid
+                        } else {
+                            None
+                        };
+                    let target_conversation_id = pending_cid_for_chosen.or_else(|| {
+                        if active_chat_route_pid.as_deref() == Some(pid.as_str()) {
+                            active_chat_route_cid
+                        } else {
+                            None
+                        }
+                    });
+                    let target_already_active_or_loading = match target_conversation_id.as_deref() {
+                        None => true,
+                        Some(cid) => {
+                            self.selected_conversation_id.as_deref() == Some(cid)
+                                || self.pending_conversation_target.as_deref() == Some(cid)
+                        }
+                    };
+                    let already_loaded_same = self.selected_project_id.as_deref()
+                        == Some(pid.as_str())
+                        && target_already_active_or_loading
+                        && !select_for_chat;
+                    if already_loaded_same {
+                        ProjectsLoadedAction::None
+                    } else {
+                        ProjectsLoadedAction::SelectProject {
+                            project_id: pid,
+                            target_conversation_id,
+                        }
+                    }
+                } else {
+                    self.selected_project_id = None;
+                    self.conversations.clear();
+                    self.selected_conversation_id = None;
+                    self.pending_conversation_target = None;
+                    self.thread = None;
+                    ProjectsLoadedAction::ClearSelection
+                }
+            }
+            Err(err) => {
+                self.projects_error = Some(err);
+                ProjectsLoadedAction::None
+            }
+        }
+    }
+
+    pub fn begin_conversations_load(&mut self, target_conversation_id: Option<String>) -> u64 {
+        if target_conversation_id.is_some() {
+            self.pending_conversation_target = target_conversation_id;
+        }
+        self.conversations_req_seq = self.conversations_req_seq.wrapping_add(1);
+        self.conversations_loading = true;
+        self.conversations_error = None;
+        self.conversations_req_seq
+    }
+
+    pub fn resolve_conversations_loaded(
+        &mut self,
+        active_profile_id: Option<&str>,
+        event_profile_id: &str,
+        project_id: &str,
+        req_seq: u64,
+        on_project_chat: bool,
+        result: Result<Vec<Conversation>, String>,
+    ) -> ConversationsLoadedAction {
+        if active_profile_id != Some(event_profile_id)
+            || self.selected_project_id.as_deref() != Some(project_id)
+            || self.conversations_req_seq != req_seq
+        {
+            return ConversationsLoadedAction::Ignore;
+        }
+        self.conversations_loading = false;
+        match result {
+            Ok(convs) => {
+                self.conversations_error = None;
+                let target_conversation_id = self.pending_conversation_target.take();
+                let chosen = target_conversation_id
+                    .filter(|cid| convs.iter().any(|c| c.id == *cid))
+                    .or_else(|| {
+                        self.selected_conversation_id
+                            .clone()
+                            .filter(|cid| convs.iter().any(|c| c.id == *cid))
+                    })
+                    .or_else(|| convs.first().map(|c| c.id.clone()));
+                self.conversations = convs;
+                if let Some(cid) = chosen {
+                    let needs_load = self.selected_conversation_id.as_deref()
+                        != Some(cid.as_str())
+                        || self.thread.is_none();
+                    if needs_load && on_project_chat {
+                        ConversationsLoadedAction::SelectConversation(cid)
+                    } else {
+                        ConversationsLoadedAction::None
+                    }
+                } else {
+                    self.abort_stream();
+                    self.selected_conversation_id = None;
+                    self.thread = None;
+                    self.live_turn = None;
+                    ConversationsLoadedAction::ClearConversation
+                }
+            }
+            Err(err) => {
+                self.conversations_error = Some(err);
+                ConversationsLoadedAction::None
+            }
+        }
+    }
+
     pub fn reset_for_profile_switch(&mut self) {
         self.abort_stream();
         self.loaded_profile_id = None;
         self.projects_req_seq = self.projects_req_seq.wrapping_add(1);
+        self.pending_projects_target = None;
         self.projects.clear();
         self.projects_loading = false;
         self.projects_error = None;
         self.selected_project_id = None;
+        self.conversations_req_seq = self.conversations_req_seq.wrapping_add(1);
+        self.pending_conversation_target = None;
         self.conversations.clear();
         self.conversations_loading = false;
         self.conversations_error = None;
@@ -131,77 +338,18 @@ pub fn render_chat_view(
     let web_hash = state.current_web_hash();
     let web_url = profile.map(|p| profile_web_url(p, Some(&web_hash)));
 
-    let header = h_flex()
-        .w_full()
-        .flex_wrap()
-        .justify_between()
-        .items_center()
-        .gap_3()
-        .px_6()
-        .py_3p5()
-        .border_b_1()
-        .border_color(palette.border)
-        .bg(palette.surface)
-        .child(
-            h_flex()
-                .gap_2p5()
-                .items_center()
-                .child(
-                    div()
-                        .text_xl()
-                        .font_bold()
-                        .text_color(palette.text_main)
-                        .child("프로젝트 채팅"),
-                )
-                .when_some(profile, |row, p| {
-                    row.child(server_color_badge(p.display_name(), p.color, &palette))
-                }),
-        )
-        .child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    Button::new("chat-refresh")
-                        .secondary()
-                        .icon(IconName::RefreshCw)
-                        .label("새로고침")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_chat_view(cx);
-                        })),
-                )
-                .when_some(web_url.clone(), |row, url| {
-                    row.child(
-                        Button::new("chat-open-web")
-                            .primary()
-                            .icon(IconName::ExternalLink)
-                            .label("웹에서 열기")
-                            .on_click(move |_, _, cx| {
-                                cx.open_url(&url);
-                            }),
-                    )
-                }),
-        );
-
-    // Left pane: project selector + conversation list
+    // Left pane: conversation list for the active project
     let left_pane = render_left_pane(state, &palette, cx);
 
     // Right pane: message timeline + streaming bubble + composer
     let right_pane = render_thread_pane(state, web_url, composer_input, &theme, cx);
 
-    v_flex()
+    h_flex()
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .child(header)
-        .child(
-            h_flex()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .child(left_pane)
-                .child(right_pane),
-        )
+        .child(left_pane)
+        .child(right_pane)
         .into_any_element()
 }
 
@@ -210,47 +358,6 @@ fn render_left_pane(
     palette: &TpPalette,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
-    let mut project_chips = h_flex().flex_wrap().gap_1p5();
-    for (idx, proj) in state.projects.iter().enumerate() {
-        let pid = proj.id.clone();
-        let active = state.selected_project_id.as_deref() == Some(proj.id.as_str());
-        let label = if proj.unread > 0 {
-            format!("{} ({})", proj.name, proj.unread)
-        } else {
-            proj.name.clone()
-        };
-        project_chips = project_chips.child(
-            div()
-                .id(("chat-proj-chip", idx))
-                .cursor_pointer()
-                .rounded_full()
-                .border_1()
-                .border_color(if active {
-                    palette.primary
-                } else {
-                    palette.border
-                })
-                .bg(if active {
-                    palette.primary_scale.s100
-                } else {
-                    palette.surface
-                })
-                .text_color(if active {
-                    palette.primary_scale.s800
-                } else {
-                    palette.text_muted
-                })
-                .px_3()
-                .py_1p5()
-                .text_size(text_secondary_size())
-                .font_semibold()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_chat_project(pid.clone(), None, cx);
-                }))
-                .child(label),
-        );
-    }
-
     let mut conv_list = v_flex()
         .id("chat-conv-list-scroll")
         .flex_1()
@@ -267,7 +374,11 @@ fn render_left_pane(
                 .text_color(palette.text_muted)
                 .child("프로젝트를 불러오는 중…"),
         );
-    } else if let Some(err) = &state.projects_error {
+    } else if let Some(err) = state
+        .projects_error
+        .as_ref()
+        .filter(|_| state.projects.is_empty())
+    {
         conv_list = conv_list.child(
             div()
                 .p_3()
@@ -410,39 +521,34 @@ fn render_left_pane(
         .border_color(palette.border)
         .bg(palette.surface)
         .child(
-            v_flex()
-                .gap_2p5()
+            h_flex()
+                .justify_between()
+                .items_center()
                 .p_3p5()
                 .border_b_1()
                 .border_color(palette.border)
                 .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(text_secondary_size())
-                                .font_semibold()
-                                .text_color(palette.text_muted)
-                                .child("프로젝트"),
-                        )
-                        .child(
-                            Button::new("chat-new-conv")
-                                .secondary()
-                                .small()
-                                .icon(IconName::Plus)
-                                .loading(state.creating_conversation)
-                                .disabled(
-                                    state.creating_conversation
-                                        || state.selected_project_id.is_none(),
-                                )
-                                .label("새 대화")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.create_new_chat_conversation(cx);
-                                })),
-                        ),
+                    div()
+                        .text_size(text_secondary_size())
+                        .font_semibold()
+                        .text_color(palette.text_muted)
+                        .child("대화 목록"),
                 )
-                .child(project_chips),
+                .child(
+                    Button::new("chat-new-conv")
+                        .secondary()
+                        .small()
+                        .icon(IconName::Plus)
+                        .loading(state.creating_conversation)
+                        .disabled(
+                            state.creating_conversation
+                                || state.selected_project_id.is_none(),
+                        )
+                        .label("새 대화")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.create_new_chat_conversation(cx);
+                        })),
+                ),
         )
         .child(conv_list)
         .into_any_element()
@@ -1104,5 +1210,173 @@ mod tests {
         state.sending = false;
         state.creating_conversation = true;
         assert!(!state.can_send());
+    }
+
+    fn make_project(id: &str) -> Project {
+        Project {
+            id: id.to_string(),
+            name: id.to_string(),
+            ..Project::default()
+        }
+    }
+
+    fn make_conversation(id: &str, project_id: &str) -> Conversation {
+        Conversation {
+            id: id.to_string(),
+            project_id: Some(project_id.to_string()),
+            ..Conversation::default()
+        }
+    }
+
+    #[test]
+    fn background_projects_refresh_preserves_pending_target_conversation() {
+        let mut state = ChatViewState::default();
+        // 1. User opens inbox chat item (proj-a, conv-2) while projects list is empty.
+        let req1 = state.begin_projects_load(
+            Some("proj-a".to_string()),
+            Some("conv-2".to_string()),
+            true,
+        );
+        // 2. TargetReadDone / TopicsUpdated / InboxBatchReadDone triggers background refresh.
+        let req2 = state.begin_projects_load(None, None, false);
+
+        // 3. Stale first response is ignored without losing pending target.
+        let stale = state.resolve_projects_loaded(
+            Some("prof-1"),
+            "prof-1",
+            req1,
+            Some(("proj-a", Some("conv-2"))),
+            Ok(vec![make_project("proj-a")]),
+        );
+        assert_eq!(stale, ProjectsLoadedAction::Ignore);
+        assert!(state.pending_projects_target.is_some());
+
+        // 4. Background response arrives and still selects the pending target conversation.
+        let action = state.resolve_projects_loaded(
+            Some("prof-1"),
+            "prof-1",
+            req2,
+            Some(("proj-a", Some("conv-2"))),
+            Ok(vec![make_project("proj-a"), make_project("proj-b")]),
+        );
+        assert_eq!(
+            action,
+            ProjectsLoadedAction::SelectProject {
+                project_id: "proj-a".to_string(),
+                target_conversation_id: Some("conv-2".to_string()),
+            }
+        );
+        assert!(state.pending_projects_target.is_none());
+    }
+
+    #[test]
+    fn background_projects_refresh_does_not_skip_when_same_project_has_new_target_conversation() {
+        let mut state = ChatViewState::default();
+        state.selected_project_id = Some("proj-a".to_string());
+        state.selected_conversation_id = Some("conv-1".to_string());
+
+        let _req1 = state.begin_projects_load(
+            Some("proj-a".to_string()),
+            Some("conv-2".to_string()),
+            true,
+        );
+        let req2 = state.begin_projects_load(None, None, false);
+
+        let action = state.resolve_projects_loaded(
+            Some("prof-1"),
+            "prof-1",
+            req2,
+            Some(("proj-a", Some("conv-2"))),
+            Ok(vec![make_project("proj-a")]),
+        );
+        assert_eq!(
+            action,
+            ProjectsLoadedAction::SelectProject {
+                project_id: "proj-a".to_string(),
+                target_conversation_id: Some("conv-2".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn background_projects_refresh_is_noop_when_same_project_and_conversation_already_loaded() {
+        let mut state = ChatViewState::default();
+        state.selected_project_id = Some("proj-a".to_string());
+        state.selected_conversation_id = Some("conv-1".to_string());
+
+        let req = state.begin_projects_load(None, None, false);
+        let action = state.resolve_projects_loaded(
+            Some("prof-1"),
+            "prof-1",
+            req,
+            Some(("proj-a", Some("conv-1"))),
+            Ok(vec![make_project("proj-a")]),
+        );
+        assert_eq!(action, ProjectsLoadedAction::None);
+    }
+
+    #[test]
+    fn leaving_chat_clears_pending_navigation_so_projects_load_does_not_reselect() {
+        let mut state = ChatViewState::default();
+        let req = state.begin_projects_load(
+            Some("proj-a".to_string()),
+            Some("conv-2".to_string()),
+            true,
+        );
+        state.clear_pending_navigation();
+
+        let action = state.resolve_projects_loaded(
+            Some("prof-1"),
+            "prof-1",
+            req,
+            None,
+            Ok(vec![make_project("proj-a")]),
+        );
+        assert_eq!(action, ProjectsLoadedAction::None);
+        assert_eq!(state.projects.len(), 1);
+    }
+
+    #[test]
+    fn background_conversations_refresh_preserves_pending_conversation_target() {
+        let mut state = ChatViewState::default();
+        state.selected_project_id = Some("proj-a".to_string());
+        state.selected_conversation_id = Some("conv-1".to_string());
+
+        // 1. Navigating to conv-2 within proj-a.
+        let req1 = state.begin_conversations_load(Some("conv-2".to_string()));
+        // 2. TopicsUpdated triggers background conversations refresh without target.
+        let req2 = state.begin_conversations_load(None);
+
+        // 3. Stale first response is ignored.
+        let stale = state.resolve_conversations_loaded(
+            Some("prof-1"),
+            "prof-1",
+            "proj-a",
+            req1,
+            true,
+            Ok(vec![
+                make_conversation("conv-1", "proj-a"),
+                make_conversation("conv-2", "proj-a"),
+            ]),
+        );
+        assert_eq!(stale, ConversationsLoadedAction::Ignore);
+
+        // 4. Latest response still selects conv-2 instead of falling back to conv-1.
+        let action = state.resolve_conversations_loaded(
+            Some("prof-1"),
+            "prof-1",
+            "proj-a",
+            req2,
+            true,
+            Ok(vec![
+                make_conversation("conv-1", "proj-a"),
+                make_conversation("conv-2", "proj-a"),
+            ]),
+        );
+        assert_eq!(
+            action,
+            ConversationsLoadedAction::SelectConversation("conv-2".to_string())
+        );
+        assert!(state.pending_conversation_target.is_none());
     }
 }
