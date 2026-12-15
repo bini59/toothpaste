@@ -551,9 +551,8 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
 - **안 됨**: PR 머지, main/master/staging/production 같은 base 브랜치에 push, force-push, 배포, 프로덕션 데이터나 secret 변경.
   base 브랜치 push와 실행 중 머지는 매 스캔에서 검사되고 규칙 위반으로 막힙니다.
 - **상태 변경은 대시보드에서**: 승인, 배포, 마일스톤 작업 완료, 그만두기, 건너뛰기는 사람이 대시보드에서 합니다. 에이전트가 대신 누르지 않아요.
-- **티켓 에이전트**: 자기 worktree에서만 작업하고, draft PR을 연 뒤 `tp ws-set --status in-review --comment "PR #<n> ready: ..."`로
-  끝을 알립니다. 사람의 결정이 필요하면 `tp ws-set --status todo --comment "BLOCKED: <질문>"`을 남기고 멈춥니다.
-- 티켓 화면을 확인할 때는 worktree에서 `tp dev start --worktree .`을 실행해요. 레포 설정이나 package.json에서 명령과 포트를 찾고,
+- **티켓 에이전트**: 자기 worktree에서만 작업하고, PR을 열기 전 셀프 리뷰는 소형·저위험 변경(변경 파일 3개 이하·총 100줄 이하, 인증/결제/마이그레이션/CI·배포 설정 제외)에서는 서브에이전트를 띄우지 않고 직접 diff만 확인하며 중·대형 또는 고위험 변경에서만 서브에이전트 셀프 리뷰를 수행합니다. draft PR을 열고 push한 뒤에는 GitHub CI 완료를 직접 기다리지 않고(`gh pr checks --watch` 등 생략, 호스트 `tp check`가 자동 추적) 바로 `tp ws-set --status in-review --comment "PR #<n> ready: ..."`로 끝을 알립니다. 사람의 결정이 필요하면 `tp ws-set --status todo --comment "BLOCKED: <질문>"`을 남기고 멈춥니다.
+- 티켓 화면을 확인할 때는 직접 서버를 띄워 `sleep` 폴링 루프를 돌리지 말고 먼저 worktree에서 `tp dev start --worktree .`을 실행해요. 레포 설정이나 package.json에서 명령과 포트를 찾고,
   같은 worktree에서 tp가 띄운 서버가 있으면 재사용해요. `--port N`으로 원하는 포트를 지정할 수 있고, 다른 프로세스가 사용 중이면 빈 포트를 골라요.
   포트가 열리면 URL, 포트, `data/dev/` 아래의 로그 경로를 출력해요. 60초 안에 열리지 않으면 로그 경로와 함께 실패를 알려요.
   worktree에 `.nvmrc`가 있으면 nvm에 설치된 버전 중 조건에 맞는 최신 버전을 사용해요. nvm에 없어도 현재 Node 버전이 맞으면 그대로 써요.
