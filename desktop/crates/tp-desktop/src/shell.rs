@@ -9,18 +9,18 @@ use crate::inbox_view::{InboxViewState, render_inbox_view};
 use crate::profile_modal::{DeviceFlowState, ProbeState, ProfileModalState, render_profile_modal};
 use crate::settings_view::{AppUpdatePhase, AppUpdateState, render_settings_view};
 use crate::switcher::{render_switcher_dropdown, render_switcher_trigger};
-use crate::theme::{ThemePreference, TpTheme, apply_tp_theme};
+use crate::theme::{ThemePreference, TpTheme, apply_tp_theme, profile_color_tokens};
 use crate::ui::{PillTone, pill_badge, server_color_badge, text_secondary_size};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
-    Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+    Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, Render, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, rems,
+    IntoElement, MouseButton, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -44,6 +44,8 @@ use tp_core::{
 };
 
 gpui_kit::actions!(tp_desktop, [ZoomIn, ZoomOut, ZoomReset]);
+
+const TITLE_BAR_HEIGHT: Pixels = px(36.);
 
 pub const TP_APP_VERSION: &str = match option_env!("TP_RELEASE_VERSION") {
     Some(v) if !v.is_empty() => v,
@@ -126,6 +128,37 @@ impl NavRoute {
             }
             Self::Settings => "#settings".to_string(),
             Self::WebRoute { hash, .. } => hash.clone(),
+        }
+    }
+
+    pub fn titlebar_label(&self, projects: &[Project]) -> String {
+        match self {
+            Self::Inbox => "수신함".to_string(),
+            Self::Board { ticket_key, .. } => match ticket_key {
+                Some(key) if !key.trim().is_empty() => format!("보드 · {}", key.trim()),
+                _ => "보드".to_string(),
+            },
+            Self::Project {
+                project_id, tab, ..
+            } => {
+                let project_name = projects
+                    .iter()
+                    .find(|p| p.id == *project_id)
+                    .map(|p| p.name.as_str())
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or(project_id.as_str());
+                let tab_label = match tab {
+                    ProjectTab::Chat => "채팅",
+                    ProjectTab::Board => "보드",
+                };
+                if project_name.is_empty() {
+                    tab_label.to_string()
+                } else {
+                    format!("{project_name} · {tab_label}")
+                }
+            }
+            Self::Settings => "설정".to_string(),
+            Self::WebRoute { label, .. } => label.clone(),
         }
     }
 }
@@ -238,6 +271,7 @@ pub struct DesktopShell {
     theme_preference: ThemePreference,
     ui_scale_percent: u16,
     focus_handle: FocusHandle,
+    sidebar_collapsed: bool,
     switcher_open: bool,
     compat_modal_open: bool,
     dismissed_compat_keys: HashSet<String>,
@@ -488,6 +522,7 @@ impl DesktopShell {
             theme_preference: ThemePreference::System,
             ui_scale_percent,
             focus_handle,
+            sidebar_collapsed: false,
             switcher_open: false,
             compat_modal_open: false,
             dismissed_compat_keys: HashSet::new(),
@@ -1185,6 +1220,14 @@ impl DesktopShell {
     }
 
     // ------------------------------------------------------------ Switcher & Navigation
+
+    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        if self.sidebar_collapsed {
+            self.switcher_open = false;
+        }
+        cx.notify();
+    }
 
     pub(crate) fn toggle_switcher(&mut self, cx: &mut Context<Self>) {
         self.switcher_open = !self.switcher_open;
@@ -2909,14 +2952,18 @@ impl Render for DesktopShell {
             _ => false,
         };
 
-        let sidebar = self.render_sidebar(
-            &switcher_summary,
-            active_profile.as_ref(),
-            total_inbox_badge,
-            switcher_summary.any_urgent,
-            &theme,
-            cx,
-        );
+        let title_bar = self.render_title_bar(active_profile.as_ref(), &theme, cx);
+
+        let sidebar = (!self.sidebar_collapsed).then(|| {
+            self.render_sidebar(
+                &switcher_summary,
+                active_profile.as_ref(),
+                total_inbox_badge,
+                switcher_summary.any_urgent,
+                &theme,
+                cx,
+            )
+        });
 
         let main_body: AnyElement = if matches!(self.route, NavRoute::Settings) {
             render_settings_view(self, active_profile.as_ref(), &theme, cx)
@@ -3039,16 +3086,172 @@ impl Render for DesktopShell {
             .bg(palette.background)
             .text_color(palette.text_main)
             .font_family(theme.typography.sans_family.clone())
-            .child(h_flex().size_full().child(sidebar).child(main_area))
-            .when(self.switcher_open, |root| {
-                root.child(render_switcher_dropdown(&switcher_summary, rem_size, cx))
-            })
-            .when_some(compat_modal_overlay, |root, ov| root.child(ov))
-            .when_some(modal_overlay, |root, ov| root.child(ov))
+            .child(
+                v_flex()
+                    .size_full()
+                    .child(title_bar)
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(
+                                h_flex()
+                                    .size_full()
+                                    .when_some(sidebar, |row, sb| row.child(sb))
+                                    .child(main_area),
+                            )
+                            .when(self.switcher_open && !self.sidebar_collapsed, |body| {
+                                body.child(render_switcher_dropdown(
+                                    &switcher_summary,
+                                    rem_size,
+                                    cx,
+                                ))
+                            })
+                            .when_some(compat_modal_overlay, |body, ov| body.child(ov))
+                            .when_some(modal_overlay, |body, ov| body.child(ov)),
+                    ),
+            )
     }
 }
 
 impl DesktopShell {
+    fn render_title_bar(
+        &self,
+        active_profile: Option<&ServerProfile>,
+        theme: &TpTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = theme.palette;
+        let is_macos = cfg!(target_os = "macos");
+        let route_label = self.route.titlebar_label(&self.chat_state.projects);
+        let sidebar_icon = if self.sidebar_collapsed {
+            IconName::PanelLeftOpen
+        } else {
+            IconName::PanelLeftClose
+        };
+        let sidebar_tooltip = if self.sidebar_collapsed {
+            "사이드바 펼치기"
+        } else {
+            "사이드바 접기"
+        };
+
+        let left = h_flex()
+            .items_center()
+            .gap_1p5()
+            .flex_shrink_0()
+            .when(!is_macos, |row| {
+                row.child(
+                    div()
+                        .size(px(18.))
+                        .flex_shrink_0()
+                        .rounded(px(5.))
+                        .bg(palette.primary)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.))
+                        .font_bold()
+                        .text_color(palette.white)
+                        .child("tp"),
+                )
+            })
+            .child(
+                Button::new("titlebar-sidebar-toggle")
+                    .occlude()
+                    .ghost()
+                    .xsmall()
+                    .icon(sidebar_icon)
+                    .tooltip(sidebar_tooltip)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_sidebar(cx);
+                    })),
+            );
+
+        let center = if let Some(profile) = active_profile {
+            let tokens = profile_color_tokens(&palette, profile.color);
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .px_3()
+                .gap_1p5()
+                .child(
+                    div()
+                        .size(px(7.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(tokens.dot),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(palette.text_main)
+                        .truncate()
+                        .child(profile.display_name().to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .flex_shrink_0()
+                        .text_color(palette.text_muted)
+                        .child("·"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .truncate()
+                        .child(route_label),
+                )
+        } else {
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .px_3()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(palette.text_main)
+                        .child("toothpaste"),
+                )
+                .when(matches!(self.route, NavRoute::Settings), |row| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .flex_shrink_0()
+                            .text_color(palette.text_muted)
+                            .child("·"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child(route_label),
+                    )
+                })
+        };
+
+        TitleBar::new()
+            .h(TITLE_BAR_HEIGHT)
+            .bg(palette.surface)
+            .border_color(palette.border)
+            .text_color(palette.text_main)
+            .child(left)
+            .child(center)
+            .when(is_macos, |bar| bar.child(div().w(px(104.)).flex_shrink_0()))
+            .into_any_element()
+    }
+
     fn render_sidebar(
         &self,
         switcher_summary: &tp_core::ProfileSwitcherSummary,
@@ -4071,6 +4274,71 @@ mod tests {
             }
             .hash(),
             "#milestones"
+        );
+    }
+
+    #[test]
+    fn nav_route_titlebar_label_summarizes_active_view() {
+        let projects = vec![Project {
+            id: "p1".to_string(),
+            name: "toothpaste".to_string(),
+            ..Default::default()
+        }];
+
+        assert_eq!(NavRoute::Inbox.titlebar_label(&projects), "수신함");
+        assert_eq!(
+            NavRoute::Board {
+                ticket_key: None,
+                ticket_gid: None,
+                project_id: None
+            }
+            .titlebar_label(&projects),
+            "보드"
+        );
+        assert_eq!(
+            NavRoute::Board {
+                ticket_key: Some("TOOTHPASTE-412".to_string()),
+                ticket_gid: Some("412".to_string()),
+                project_id: None
+            }
+            .titlebar_label(&projects),
+            "보드 · TOOTHPASTE-412"
+        );
+        assert_eq!(
+            NavRoute::Project {
+                project_id: "p1".to_string(),
+                tab: ProjectTab::Chat,
+                conversation_id: None
+            }
+            .titlebar_label(&projects),
+            "toothpaste · 채팅"
+        );
+        assert_eq!(
+            NavRoute::Project {
+                project_id: "p1".to_string(),
+                tab: ProjectTab::Board,
+                conversation_id: None
+            }
+            .titlebar_label(&projects),
+            "toothpaste · 보드"
+        );
+        assert_eq!(
+            NavRoute::Project {
+                project_id: "unknown".to_string(),
+                tab: ProjectTab::Chat,
+                conversation_id: None
+            }
+            .titlebar_label(&projects),
+            "unknown · 채팅"
+        );
+        assert_eq!(NavRoute::Settings.titlebar_label(&projects), "설정");
+        assert_eq!(
+            NavRoute::WebRoute {
+                label: "마일스톤".to_string(),
+                hash: "#milestones".to_string()
+            }
+            .titlebar_label(&projects),
+            "마일스톤"
         );
     }
 }

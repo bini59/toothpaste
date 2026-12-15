@@ -12,13 +12,9 @@ use tp_core::{
     CompatibilityStatus, ProfileConnectionStatus, ProfileSwitcherEntry, ProfileSwitcherSummary,
 };
 
-/// Top clearance above the sidebar switcher header so macOS titlebar/traffic lights never crowd it.
+/// Compact top padding for the sidebar switcher header directly below the custom titlebar.
 fn sidebar_header_top_padding() -> Pixels {
-    if cfg!(target_os = "macos") {
-        px(36.)
-    } else {
-        px(16.)
-    }
+    px(12.)
 }
 
 fn switcher_dropdown_top_offset(rem_size: Pixels) -> Pixels {
@@ -426,4 +422,15 @@ fn render_switcher_row(
                 })),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switcher_dropdown_clears_trigger_below_titlebar() {
+        let offset = switcher_dropdown_top_offset(px(16.));
+        assert_eq!(offset, px(12.) + px(76.));
+    }
 }
