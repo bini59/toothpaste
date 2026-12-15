@@ -2,7 +2,7 @@ import { forwardRef, lazy, Suspense, useCallback, useEffect, useMemo, useState }
 import { useQuery } from "@tanstack/react-query";
 import { FolderGit2, type LucideIcon, type LucideProps, LayoutGrid, RefreshCw, Search, Star } from "lucide-react";
 import { Button, Header, Sidebar, cn, type BreadcrumbItem, type SidebarEntry, type SidebarItem } from "./ui";
-import { fetchGardenerOverview, fetchRoutines } from "./api";
+import { OtherSubtasksConflict, fetchGardenerOverview, fetchRoutines, milestoneDone } from "./api";
 import {
   buildCompatibilityDismissKey,
   dismissCompatibilityBanner,
@@ -170,7 +170,7 @@ export default function App({
   const proj = parseProjectSub(sub);
   const auto = tab === "automations" ? parseAutomationSub(sub) : null;
   const blockedView = tab === "projects" && proj.section === "blocked";
-  const { s, error, syncing, load, act, refresh } = useDashboardState(tab, blockedView);
+  const { s, error, syncing, load, act, invalidateAll, refresh } = useDashboardState(tab, blockedView);
   const { usage, loadUsage } = useAgentUsage();
   const routinesQuery = useQuery({
     queryKey: queryKeys.routines(),
@@ -209,7 +209,17 @@ export default function App({
   const onReply = (gid: string, text: string) => act("/api/reply", { ticket: gid, text });
   const onDrop = (gid: string) => act("/api/drop", { ticket: gid });
   const actions = { onAssign, onSkip, onApprove, onOverride, onReply, onDrop };
-  const onMilestoneDone = (parent: string, cancel: boolean) => act("/api/milestone-done", { parent, cancel });
+  const onMilestoneDone = async (parent: string, cancel: boolean, force = false): Promise<OtherSubtasksConflict | null> => {
+    try {
+      await milestoneDone(parent, cancel, force);
+      await invalidateAll();
+      return null;
+    } catch (e) {
+      if (e instanceof OtherSubtasksConflict) return e;
+      alert((e as Error).message);
+      return null;
+    }
+  };
   const onHold = (hold: boolean) => act("/api/release-hold", { hold });
   const onDeploy = (request: DeployRequest) => act("/api/deploy", request);
   const onCancelDeploy = (id: number) => act("/api/deploy-cancel", { id });

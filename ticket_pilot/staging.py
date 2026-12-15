@@ -239,7 +239,7 @@ def compute_stage(
     gid = str(t["gid"])
     r = latest_run(con, gid)
     if is_milestone_gid(gid):
-        # milestone ticket: collecting while its subtasks still go into the milestone branch (milestone_state.stage)
+        # milestone ticket: collecting/ms_hold while active, or closed when its parent was removed/archived
         live = r if r and r["state"] != RunState.ABANDONED else None
         own = M.stage(con, t, run_pr(con, int(live["id"])) if live else None)
         if own:

@@ -14,7 +14,7 @@ from . import chat as CH
 from . import checks as K
 from . import config as G
 from . import deploy as D
-from . import dispatch, notion_write, runner, ticket_sync
+from . import dispatch, notion, notion_write, runner, ticket_sync
 from . import metrics_usage as MU
 from . import milestone as MS
 from . import pipeline as P
@@ -82,6 +82,19 @@ def cmd_asana(a: Namespace) -> None:
     if a.op == "create" and os.environ.get("TP_AGENT"):
         raise SystemExit("에이전트는 `tp asana create`로 티켓을 만들 수 없어요. `tp ticket create` 또는 `tp milestone create`를 사용하세요.")
     a.call(a)
+
+
+def cmd_milestone_done(a: Namespace) -> None:
+    con = db()
+    parent = milestone_parent_gid(con, a.parent) or a.parent
+    try:
+        MS.mark_done(parent, cancel=a.cancel, force=a.force)
+    except MS.OtherSubtasksInProgress as e:
+        raise SystemExit(
+            f"경고: {e}\n그래도 마일스톤 작업 완료를 진행하려면 --force 플래그를 붙여 다시 실행하세요."
+        ) from None
+    except notion.NotionError as e:
+        raise SystemExit(str(e)) from None
 
 
 def register(sp: Subparsers) -> None:
@@ -176,7 +189,8 @@ def register(sp: Subparsers) -> None:
     md = sp.add_parser("milestone-done", help="마일스톤 작업 완료 (same as the 마일스톤 page button): open its milestone PRs")
     md.add_argument("parent", help="Milestone parent gid (Asana gid, notion:<page id>, gh:<owner/repo>#<number>)")
     md.add_argument("--cancel", action="store_true")
-    md.set_defaults(fn=action(lambda a: MS.mark_done(a.parent, cancel=a.cancel)))
+    md.add_argument("--force", action="store_true", help="다른 담당자 미완료 하위 작업이 있어도 강제로 마일스톤 작업 완료 처리")
+    md.set_defaults(fn=action(cmd_milestone_done))
 
     co = sp.add_parser("check-override", help="ignore the tp checks of a ticket's open PR head (sends it to the AI review)")
     co.add_argument("ticket")

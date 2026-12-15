@@ -23,7 +23,7 @@ import json
 
 from . import asana_write
 from . import notifications as N
-from . import notion_stages, wake
+from . import notion_stages, notion_tickets, wake
 from . import runner as R
 from .briefs import slug, write_brief
 from .domain import RunOrigin, WorkspaceStatus
@@ -79,22 +79,36 @@ from .storage.records import event, meta_get, meta_set, now
 from .worktrees import insert_run
 
 
-def mark_done(parent_gid: str, cancel: bool = False) -> None:
+class OtherSubtasksInProgress(RuntimeError):
+    """Raised when Notion has unfinished subtasks for other assignees (or untracked by tp)."""
+
+    def __init__(self, items: list[dict[str, object]], message: str):
+        super().__init__(message)
+        self.items = list(items)
+        self.count = len(self.items)
+
+
+def mark_done(parent_gid: str, cancel: bool = False, *, force: bool = False) -> None:
     """Dashboard 마일스톤 작업 완료 (or its 취소): only records it; tick opens the milestone PRs. Refused while a
     subtask is still in progress, and cleared by tick as soon as one comes in again (reset_done)."""
     con = db()
-    rows = con.execute("SELECT * FROM tickets WHERE gid LIKE 'ms:%' AND parent_gid=? AND completed=0", (parent_gid,)).fetchall()
+    rows = con.execute("SELECT * FROM tickets WHERE gid LIKE 'ms:%' AND parent_gid=? AND completed=0 AND assigned=1", (parent_gid,)).fetchall()
     if not rows:
         raise SystemExit("진행할 마일스톤 티켓이 없어요 (아직 투입된 하위작업이 없거나 이미 배포됐어요)")
     busy = unfinished(con, parent_gid)
     if busy and not cancel:
         raise SystemExit(f"하위작업 {len(busy)}개가 아직 진행 중이에요: " + ", ".join(s["key"] for s in busy[:3]))
-    con.execute("UPDATE tickets SET ms_done_at=? WHERE gid LIKE 'ms:%' AND parent_gid=? AND completed=0",
+    if not cancel and not force and parent_gid.startswith("notion:"):
+        other = notion_tickets.external_unfinished_milestone_subtasks(con, parent_gid)
+        if other["count"] > 0:
+            raise OtherSubtasksInProgress(other["items"], other["warning"])
+    con.execute("UPDATE tickets SET ms_done_at=? WHERE gid LIKE 'ms:%' AND parent_gid=? AND completed=0 AND assigned=1",
                 (None if cancel else now(), parent_gid))
     if not cancel:
         N.read_ms_ready(con, parent_gid)
     name = rows[0]["parent_name"] or parent_gid
-    event(con, "milestone", f"{name}: 마일스톤 작업 {'완료 취소' if cancel else '완료'} (dashboard)", rows[0]["gid"])
+    note = "완료 (타 담당자 작업 확인 후 진행)" if force and not cancel else ("완료 취소" if cancel else "완료")
+    event(con, "milestone", f"{name}: 마일스톤 작업 {note} (dashboard)", rows[0]["gid"])
     restage(con)
     con.commit()
     if not cancel:
@@ -106,7 +120,7 @@ def reset_done(con, log=print) -> int:
     waits in 대기 for the owner's next press instead of shipping without it."""
     n = 0
     for p in con.execute("SELECT parent_gid, parent_name, min(gid) gid FROM tickets WHERE gid LIKE 'ms:%' AND completed=0 "
-                         "AND ms_done_at IS NOT NULL GROUP BY parent_gid").fetchall():
+                         "AND assigned=1 AND ms_done_at IS NOT NULL GROUP BY parent_gid").fetchall():
         busy = unfinished(con, p["parent_gid"])
         if not busy:
             continue
@@ -125,7 +139,8 @@ def notify_ready(con) -> int:
     notified = set(meta_get(con, "ms_notified", []))
     n = 0
     for p in con.execute("""SELECT parent_gid, max(parent_name) name, min(gid) gid,
-                                   max(completed=0 AND skip=0) open, max(completed=0 AND skip=0 AND ms_done_at IS NULL) waiting
+                                   max(completed=0 AND assigned=1 AND skip=0) open,
+                                   max(completed=0 AND assigned=1 AND skip=0 AND ms_done_at IS NULL) waiting
                             FROM tickets WHERE gid LIKE 'ms:%' GROUP BY parent_gid""").fetchall():
         pg = p["parent_gid"]
         if not p["open"] or unfinished(con, pg):
@@ -159,7 +174,7 @@ def _repo_has_work(con, parent, repo, gid):
 def reopen(con, log=print) -> int:
     """Reopen milestones with new work. A Notion relation can also move all work out of a repo."""
     n = 0
-    for t in con.execute("""SELECT * FROM tickets WHERE gid LIKE 'ms:%'
+    for t in con.execute("""SELECT * FROM tickets WHERE gid LIKE 'ms:%' AND assigned=1
                             AND (completed=1 OR gid LIKE 'ms:notion:%' OR gid LIKE 'ms:gh:%')""").fetchall():
         if t["gid"].startswith(("ms:notion:", "ms:gh:")):
             parent, repo = parse(t["gid"])

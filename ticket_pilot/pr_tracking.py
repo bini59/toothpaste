@@ -61,7 +61,9 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
     runs = con.execute(
         f"SELECT r.*, rp.github, rp.path repo_path, t.key ticket_key "
         f"FROM runs r LEFT JOIN repos rp ON rp.name=r.repo LEFT JOIN tickets t ON t.gid=r.ticket_gid "
-        f"WHERE r.state='active'{where_scope}",
+        f"WHERE (r.state='active' OR (r.state='finished' AND EXISTS ("
+        f"SELECT 1 FROM prs p WHERE p.run_id=r.id AND p.state='OPEN'"
+        f"))){where_scope}",
         params,
     ).fetchall()
     if not runs:
@@ -74,13 +76,22 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
         log(f"scan: {res}")
         return res
 
-    active_repos = {r["repo"] for r in runs if r["repo"]}
-    wt_repos = [(name, path) for name, path in repo_paths(con) if name in active_repos]
+    wt_need_repos = {
+        r["repo"] for r in runs
+        if r["repo"] and (r["state"] == RunState.ACTIVE or (r["worktree_path"] and not r["branch"]))
+    }
+    wt_repos = [(name, path) for name, path in repo_paths(con) if name in wt_need_repos]
     by_path = {w["path"]: w for w in R.worktrees(wt_repos)} if wt_repos else {}
     live_runs = []
     for r in runs:
         path = os.path.realpath(r["worktree_path"]) if r["worktree_path"] else None
-        w = by_path.get(path)
+        w = by_path.get(path) if path else None
+        if r["state"] == RunState.FINISHED:
+            branch = (w["branch"] if w else None) or r["branch"]
+            if branch and branch != r["branch"]:
+                con.execute("UPDATE runs SET branch=?, updated_at=? WHERE id=?", (branch, now(), r["id"]))
+            live_runs.append((r, branch))
+            continue
         if not w:
             con.execute("UPDATE runs SET state=?, updated_at=? WHERE id=?", (RunState.ABANDONED, now(), r["id"]))
             event(con, "abandoned", f"run {r['id']} worktree gone ({r['worktree_name']})", r["ticket_gid"],
@@ -92,22 +103,34 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
     con.commit()
 
     # Phase 1: parallel GitHub PR queries (no SQLite access in worker threads)
-    pr_tasks = [(r["id"], r["github"], branch) for r, branch in live_runs if r["github"] and branch]
+    pr_tasks: list[tuple[int, str, str | None, tuple[str, ...]]] = []
+    for r, branch in live_runs:
+        if not r["github"]:
+            continue
+        if branch:
+            pr_tasks.append((r["id"], r["github"], branch, ()))
+        elif r["state"] == RunState.FINISHED:
+            open_urls = tuple(
+                row["url"]
+                for row in con.execute("SELECT url FROM prs WHERE run_id=? AND state='OPEN'", (r["id"],)).fetchall()
+            )
+            if open_urls:
+                pr_tasks.append((r["id"], r["github"], None, open_urls))
     fetched_prs: dict[int, object] = {}
     eff = active_effects()
     if len(pr_tasks) == 1 or (len(pr_tasks) > 1 and eff is not None and eff.deterministic):
-        for rid, gh, br in pr_tasks:
+        for rid, gh, br, urls in pr_tasks:
             try:
-                fetched_prs[rid] = _fetch_prs(gh, br)
+                fetched_prs[rid] = _fetch_run_prs(gh, br, urls)
             except Exception as exc:  # noqa: BLE001
                 fetched_prs[rid] = exc
     elif len(pr_tasks) > 1:
         parent_ctx = contextvars.copy_context()
 
         def fetch_one_pr(spec):
-            rid, gh, br = spec
+            rid, gh, br, urls = spec
             try:
-                return rid, parent_ctx.copy().run(_fetch_prs, gh, br)
+                return rid, parent_ctx.copy().run(_fetch_run_prs, gh, br, urls)
             except Exception as exc:  # noqa: BLE001
                 return rid, exc
 
@@ -118,13 +141,15 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
     # Phase 2: single-thread DB updates & retargeting
     found_prs = 0
     for r, branch in live_runs:
-        if r["github"] and branch:
+        if r["id"] in fetched_prs:
             found_prs += refresh_prs(con, r, branch, prefetched=fetched_prs.get(r["id"]))
     con.commit()
 
     # Phase 3: deduplicate git ls-remote/fetch per repo checkout and run across repos in parallel
     audit_groups: dict[str, dict] = {}
     for r, branch in live_runs:
+        if r["state"] != RunState.ACTIVE:
+            continue
         pr = run_pr(con, r["id"])
         if pr and pr["state"] == "MERGED":
             continue
@@ -171,12 +196,14 @@ def scan(log=print, *, restage, ticket_gids=None, run_ids=None, ticket_keys=None
     con.commit()
 
     # Phase 4: single-thread agent exits, restage, and commit
-    agent_exits(con, run_ids=[r["id"] for r in runs] if scoped else None)
+    active_run_ids = [r["id"] for r in runs if r["state"] == RunState.ACTIVE]
+    if not scoped or active_run_ids:
+        agent_exits(con, run_ids=active_run_ids if scoped else None)
     restage(con)
     if not scoped:
         meta_set(con, "last_scan", now())
     con.commit()
-    res = {"active_runs": len(runs), "prs": found_prs}
+    res = {"active_runs": len(active_run_ids), "prs": found_prs}
     log(f"scan: {res}")
     return res
 
@@ -215,14 +242,23 @@ def _retarget_pr(con, r, t, pr) -> None:
           run_id=r["id"], data={"pr_number": pr["number"], "old_base": old_base, "new_base": target})
 
 
+_PR_JSON_FIELDS = "number,url,state,isDraft,headRefOid,title,createdAt,updatedAt,baseRefName,mergedAt,mergeCommit,mergeable"
+
+
 def _fetch_prs(github: str, branch: str):
     return gh_json(["pr", "list", "--repo", github, "--head", branch, "--state", "all",
-                    "--json", "number,url,state,isDraft,headRefOid,title,createdAt,updatedAt,baseRefName,mergedAt,mergeCommit,mergeable"])
+                    "--json", _PR_JSON_FIELDS])
+
+
+def _fetch_run_prs(github: str, branch: str | None, urls: tuple[str, ...]):
+    if branch:
+        return _fetch_prs(github, branch)
+    return [gh_json(["pr", "view", url, "--json", _PR_JSON_FIELDS]) for url in urls]
 
 
 def refresh_prs(con, r, branch, *, prefetched=None) -> int:
     """Refresh the run's PRs from GitHub, retargeting open PRs as their ticket's base changes."""
-    if not r["github"] or not branch:
+    if not r["github"] or (not branch and prefetched is None):
         return 0
     found_prs = 0
     if isinstance(prefetched, Exception):
@@ -254,7 +290,8 @@ def refresh_prs(con, r, branch, *, prefetched=None) -> int:
                        base=excluded.base,merged_at=excluded.merged_at,merge_sha=excluded.merge_sha,
                        -- GitHub computes mergeability lazily: UNKNOWN now (the query itself starts the computation),
                        -- a real answer next scan. Keep the last known value for the same head and base.
-                       mergeable=CASE WHEN excluded.mergeable IS NULL AND prs.head_sha=excluded.head_sha AND prs.base IS excluded.base
+                       mergeable=CASE WHEN excluded.state='OPEN' AND excluded.mergeable IS NULL
+                                           AND prs.head_sha=excluded.head_sha AND prs.base IS excluded.base
                                       THEN prs.mergeable ELSE excluded.mergeable END,
                        head_sha=excluded.head_sha""",
                     (p["url"], r["id"], r["ticket_gid"], r["repo"], r["github"], p["number"], p["title"], p["state"],
@@ -268,8 +305,14 @@ def refresh_prs(con, r, branch, *, prefetched=None) -> int:
                 event(con, "conflict", f"{t['key']}: PR #{p['number']} ({p['headRefOid'][:7]}) conflicts with "
                                        f"{p.get('baseRefName')}; resolve it, re-review, then approve again", r["ticket_gid"],
                       run_id=r["id"], data={"pr_number": p["number"], "head_sha": p["headRefOid"], "base": p.get("baseRefName")})
-        if p["state"] in (PRState.MERGED, PRState.CLOSED):
-            con.execute("UPDATE runs SET state=?, updated_at=? WHERE id=?", (RunState.FINISHED, now(), r["id"]))
+        con.commit()
+    has_open = any(p["state"] == PRState.OPEN for p in prs or ())
+    latest_pr = run_pr(con, r["id"])
+    if not has_open and latest_pr is not None and latest_pr["state"] in (PRState.MERGED, PRState.CLOSED):
+        con.execute(
+            "UPDATE runs SET state=?, updated_at=? WHERE id=? AND state=?",
+            (RunState.FINISHED, now(), r["id"], RunState.ACTIVE),
+        )
         con.commit()
     return found_prs
 

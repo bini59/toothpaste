@@ -46,10 +46,15 @@ export function useDashboardState(tab: Tab, blockedView: boolean) {
     await queryClient.invalidateQueries({ queryKey: queryKeys.state() });
   }, [queryClient]);
 
+  const invalidateAll = useCallback(
+    () => invalidateDashboardQueries(queryClient, { projects: true, inbox: true }),
+    [queryClient],
+  );
+
   const act = useCallback(async (path: string, body: unknown) => {
     try { await post(path, body); } catch (e) { alert((e as Error).message); }
-    await invalidateDashboardQueries(queryClient, { projects: true, inbox: true });
-  }, [queryClient]);
+    await invalidateAll();
+  }, [invalidateAll]);
 
   const refresh = useCallback(async () => {
     setSyncing(true);
@@ -66,6 +71,7 @@ export function useDashboardState(tab: Tab, blockedView: boolean) {
     syncing,
     load,
     act,
+    invalidateAll,
     refresh,
   };
 }
