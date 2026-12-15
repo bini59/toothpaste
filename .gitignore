@@ -24,3 +24,4 @@ docker/.update/
 
 # desktop (Rust / GPUI)
 desktop/target/
+desktop/dist/

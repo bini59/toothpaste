@@ -174,8 +174,55 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  build-desktop-macos:
+    needs: [verify, prepare]
+    if: needs.verify.outputs.sha != '' && needs.prepare.outputs.tag != ''
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      SHA: ${{ needs.verify.outputs.sha }}
+      VERSION: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop -> target"
+      - name: install SVG rasterizer for macOS app icon
+        run: |
+          if ! command -v rsvg-convert >/dev/null 2>&1; then
+            brew install librsvg
+          fi
+      - name: build and package macOS arm64 .app and .dmg
+        run: |
+          desktop/macos/package-macos.sh \
+            --version "$VERSION" \
+            --target aarch64-apple-darwin \
+            --out-dir "$RUNNER_TEMP/desktop-macos"
+      - name: verify macOS bundle and DMG structure
+        run: |
+          desktop/macos/verify-bundle.sh \
+            "$RUNNER_TEMP/desktop-macos/toothpaste.app" \
+            "$RUNNER_TEMP/desktop-macos/toothpaste-${VERSION}-macos-arm64.dmg" \
+            --expected-version "$VERSION" \
+            --expected-arch arm64
+      - name: upload macOS desktop DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos-arm64-dmg
+          path: ${{ runner.temp }}/desktop-macos/toothpaste-${{ env.VERSION }}-macos-arm64.dmg
+          retention-days: 1
+          if-no-files-found: error
+
   release:
-    needs: [verify, prepare, build-image]
+    needs: [verify, prepare, build-image, build-desktop-macos]
     if: needs.verify.outputs.sha != '' && needs.prepare.outputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -202,6 +249,11 @@ jobs:
           pattern: digests-*
           path: ${{ runner.temp }}/digests
           merge-multiple: true
+      - name: download macOS desktop DMG artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-macos-arm64-dmg
+          path: ${{ runner.temp }}/desktop-macos
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -230,3 +282,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bin/tp release-tag --sha "$SHA" --repo "$GITHUB_REPOSITORY" --version "$VERSION"
+      - name: attach macOS desktop DMG to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dmg="$RUNNER_TEMP/desktop-macos/toothpaste-${VERSION}-macos-arm64.dmg"
+          test -s "$dmg"
+          gh release upload "$VERSION" "$dmg" --repo "$GITHUB_REPOSITORY" --clobber

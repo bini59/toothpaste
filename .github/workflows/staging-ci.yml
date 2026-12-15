@@ -49,7 +49,7 @@ jobs:
           else
             echo "mode=false" >> "$GITHUB_OUTPUT"
           fi
-          if printf '%s\n' "$changed" | grep -qE '^desktop/'; then
+          if printf '%s\n' "$changed" | grep -qE '^desktop/|^web/public/icon\.svg$'; then
             echo "desktop=true" >> "$GITHUB_OUTPUT"
           else
             echo "desktop=false" >> "$GITHUB_OUTPUT"
@@ -279,12 +279,38 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "desktop -> target"
       - name: Check desktop workspace on macOS
         working-directory: desktop
-        run: cargo check --workspace
+        run: cargo check --workspace --target aarch64-apple-darwin
+      - name: Install SVG rasterizer for macOS app icon
+        run: |
+          if ! command -v rsvg-convert >/dev/null 2>&1; then
+            brew install librsvg
+          fi
+      - name: Package and verify macOS .app and .dmg
+        run: |
+          desktop/macos/package-macos.sh \
+            --profile dev \
+            --version 0.0.0 \
+            --target aarch64-apple-darwin \
+            --out-dir "$RUNNER_TEMP/desktop-macos"
+          desktop/macos/verify-bundle.sh \
+            "$RUNNER_TEMP/desktop-macos/toothpaste.app" \
+            "$RUNNER_TEMP/desktop-macos/toothpaste-0.0.0-macos-arm64.dmg" \
+            --expected-version 0.0.0 \
+            --expected-arch arm64
+      - name: Upload macOS desktop DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-desktop-macos-dmg
+          path: ${{ runner.temp }}/desktop-macos/toothpaste-0.0.0-macos-arm64.dmg
+          retention-days: 1
+          if-no-files-found: error
 
   staging-ci-passed:
     # A skipped job with the required name could satisfy branch protection.
