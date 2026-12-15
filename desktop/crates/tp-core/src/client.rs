@@ -1,7 +1,19 @@
+use crate::automations::{
+    RoutineBuilderApplyResponse, RoutineBuilderCreateResponse, RoutineBuilderMessagesResponse,
+    RoutineBuilderSendResponse, RoutineBuilderStopResponse, RoutineCreatePayload,
+    RoutineCreateResponse, RoutineDeleteResponse, RoutineDetailResponse, RoutineDraft,
+    RoutineMutationResponse, RoutineRunDetailResponse, RoutineRunNowResponse,
+    RoutineRunStopResponse, RoutineRunsResponse, RoutineUpdatePayload, RoutinesResponse,
+};
 use crate::capabilities::{
     CapabilityReport, EvaluateCapabilitiesOptions, evaluate_server_capabilities,
 };
 use crate::error::CoreError;
+use crate::gardener::{
+    GardenerFindingsResponse, GardenerFindingsUpdateResponse, GardenerOverviewResponse,
+    GardenerProposalApproveResponse, GardenerProposalDismissResponse, GardenerProseAuditResponse,
+    GardenerRunLogResponse, GardenerRunTriggerResponse, GardenerRunsResponse, ReviewFindingStatus,
+};
 use crate::profile::{ApiClientConfig, is_loopback_url, normalize_profile_url};
 use crate::sse::{ChatStream, DashboardStream, SseStream};
 use crate::types::{
@@ -601,6 +613,336 @@ impl TpClient {
             &json!({ "id": conversation_id, "name": name }),
         )
         .await
+    }
+
+    // ------------------------------------------------------------ Config (/api/config)
+
+    pub async fn fetch_config(&self) -> Result<Value, CoreError> {
+        self.get_json("/api/config").await
+    }
+
+    pub async fn post_config(&self, scope: &str, value: Value) -> Result<Value, CoreError> {
+        self.post_json("/api/config", &json!({ "scope": scope, "value": value }))
+            .await
+    }
+
+    pub async fn set_gardener_global_enabled(&self, enabled: bool) -> Result<Value, CoreError> {
+        self.post_config("global", json!({ "garden": { "enabled": enabled } }))
+            .await
+    }
+
+    // ------------------------------------------------------------ Automations / Routines
+
+    pub async fn fetch_routines(
+        &self,
+        enabled: Option<bool>,
+        project_id: Option<&str>,
+    ) -> Result<RoutinesResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(en) = enabled {
+            params.push(("enabled", en.to_string()));
+        }
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("project_id", pid.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/routines", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_routine_detail(
+        &self,
+        id: &str,
+        limit: Option<u32>,
+    ) -> Result<RoutineDetailResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = vec![("id", id.to_string())];
+        if let Some(lim) = limit {
+            params.push(("limit", lim.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/routines/detail", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn create_routine(
+        &self,
+        payload: &RoutineCreatePayload,
+    ) -> Result<RoutineCreateResponse, CoreError> {
+        self.post_json("/api/routines", payload).await
+    }
+
+    pub async fn update_routine(
+        &self,
+        payload: &RoutineUpdatePayload,
+    ) -> Result<RoutineMutationResponse, CoreError> {
+        self.post_json("/api/routines/update", payload).await
+    }
+
+    pub async fn toggle_routine(
+        &self,
+        id: &str,
+        enabled: Option<bool>,
+    ) -> Result<RoutineMutationResponse, CoreError> {
+        let body = match enabled {
+            Some(en) => json!({ "id": id, "enabled": en }),
+            None => json!({ "id": id }),
+        };
+        self.post_json("/api/routines/toggle", &body).await
+    }
+
+    pub async fn delete_routine(&self, id: &str) -> Result<RoutineDeleteResponse, CoreError> {
+        self.post_json("/api/routines/delete", &json!({ "id": id }))
+            .await
+    }
+
+    pub async fn run_routine_now(&self, id: &str) -> Result<RoutineRunNowResponse, CoreError> {
+        self.post_json("/api/routines/run", &json!({ "id": id }))
+            .await
+    }
+
+    pub async fn fetch_routine_runs(
+        &self,
+        routine_id: Option<&str>,
+        status: Option<&str>,
+        limit: Option<u32>,
+        offset: Option<u32>,
+    ) -> Result<RoutineRunsResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(rid) = routine_id.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("routine_id", rid.to_string()));
+        }
+        if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("status", st.to_string()));
+        }
+        if let Some(lim) = limit {
+            params.push(("limit", lim.to_string()));
+        }
+        if let Some(off) = offset {
+            params.push(("offset", off.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/routines/runs", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_routine_run_detail(
+        &self,
+        id: i64,
+        tail_bytes: Option<u64>,
+    ) -> Result<RoutineRunDetailResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = vec![("id", id.to_string())];
+        if let Some(tb) = tail_bytes {
+            params.push(("tail_bytes", tb.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/routines/run-detail", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn stop_routine_run(&self, id: i64) -> Result<RoutineRunStopResponse, CoreError> {
+        self.post_json("/api/routines/run-stop", &json!({ "id": id }))
+            .await
+    }
+
+    pub async fn create_routine_builder(
+        &self,
+        routine_id: Option<&str>,
+    ) -> Result<RoutineBuilderCreateResponse, CoreError> {
+        let body = match routine_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(rid) => json!({ "routine_id": rid }),
+            None => json!({}),
+        };
+        self.post_json("/api/routines/builder/create", &body).await
+    }
+
+    pub async fn fetch_routine_builder_messages(
+        &self,
+        id: &str,
+    ) -> Result<RoutineBuilderMessagesResponse, CoreError> {
+        let path = format_query_path("/api/routines/builder/messages", &[("id", id)])?;
+        self.get_json(&path).await
+    }
+
+    pub async fn send_routine_builder_message(
+        &self,
+        id: &str,
+        text: &str,
+    ) -> Result<RoutineBuilderSendResponse, CoreError> {
+        self.post_json("/api/routines/builder/send", &json!({ "id": id, "text": text }))
+            .await
+    }
+
+    pub async fn stop_routine_builder(
+        &self,
+        id: &str,
+    ) -> Result<RoutineBuilderStopResponse, CoreError> {
+        self.post_json("/api/routines/builder/stop", &json!({ "id": id }))
+            .await
+    }
+
+    pub async fn apply_routine_builder(
+        &self,
+        id: &str,
+        overrides: Option<&RoutineDraft>,
+        run_now: bool,
+    ) -> Result<RoutineBuilderApplyResponse, CoreError> {
+        let mut body = serde_json::Map::new();
+        body.insert("id".to_string(), json!(id));
+        body.insert("run_now".to_string(), json!(run_now));
+        if let Some(ov) = overrides {
+            body.insert("overrides".to_string(), serde_json::to_value(ov)?);
+        }
+        self.post_json("/api/routines/builder/apply", &Value::Object(body))
+            .await
+    }
+
+    // ------------------------------------------------------------ Codebase Gardener
+
+    pub async fn fetch_gardener_overview(
+        &self,
+        repo: Option<&str>,
+        status: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<GardenerOverviewResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(r) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("repo", r.to_string()));
+        }
+        if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("status", st.to_string()));
+        }
+        if let Some(lim) = limit {
+            params.push(("limit", lim.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/gardener", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_gardener_runs(
+        &self,
+        repo: Option<&str>,
+        status: Option<&str>,
+        limit: Option<u32>,
+        offset: Option<u32>,
+    ) -> Result<GardenerRunsResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(r) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("repo", r.to_string()));
+        }
+        if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("status", st.to_string()));
+        }
+        if let Some(lim) = limit {
+            params.push(("limit", lim.to_string()));
+        }
+        if let Some(off) = offset {
+            params.push(("offset", off.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/gardener/runs", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_gardener_run_log(
+        &self,
+        id: i64,
+        tail_bytes: Option<u64>,
+    ) -> Result<GardenerRunLogResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = vec![("id", id.to_string())];
+        if let Some(tb) = tail_bytes {
+            params.push(("tail_bytes", tb.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/gardener/run-log", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_gardener_findings(
+        &self,
+        repo: Option<&str>,
+        status: Option<&str>,
+        category: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<GardenerFindingsResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(r) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("repo", r.to_string()));
+        }
+        if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("status", st.to_string()));
+        }
+        if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("category", cat.to_string()));
+        }
+        if let Some(lim) = limit {
+            params.push(("limit", lim.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/gardener/findings", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn update_gardener_findings(
+        &self,
+        ids: &[i64],
+        status: ReviewFindingStatus,
+        encoded_by: Option<&str>,
+    ) -> Result<GardenerFindingsUpdateResponse, CoreError> {
+        let mut body = serde_json::Map::new();
+        body.insert("ids".to_string(), json!(ids));
+        body.insert("status".to_string(), json!(status.as_str()));
+        if let Some(enc) = encoded_by {
+            body.insert("encoded_by".to_string(), json!(enc));
+        }
+        self.post_json("/api/gardener/findings/update", &Value::Object(body))
+            .await
+    }
+
+    pub async fn trigger_gardener_run(
+        &self,
+        repo: &str,
+        force: bool,
+    ) -> Result<GardenerRunTriggerResponse, CoreError> {
+        self.post_json("/api/gardener/run", &json!({ "repo": repo, "force": force }))
+            .await
+    }
+
+    pub async fn trigger_gardener_prose_audit(
+        &self,
+        repo: &str,
+        force: bool,
+    ) -> Result<GardenerProseAuditResponse, CoreError> {
+        let body = if force {
+            json!({ "repo": repo, "force": true })
+        } else {
+            json!({ "repo": repo })
+        };
+        self.post_json("/api/gardener/prose-audit", &body).await
+    }
+
+    pub async fn approve_gardener_proposal(
+        &self,
+        id: i64,
+    ) -> Result<GardenerProposalApproveResponse, CoreError> {
+        self.post_json("/api/gardener/proposals/approve", &json!({ "id": id }))
+            .await
+    }
+
+    pub async fn dismiss_gardener_proposal(
+        &self,
+        id: i64,
+        reason: &str,
+        mark_findings_wontfix: bool,
+    ) -> Result<GardenerProposalDismissResponse, CoreError> {
+        let mut body = serde_json::Map::new();
+        body.insert("id".to_string(), json!(id));
+        body.insert("reason".to_string(), json!(reason));
+        if mark_findings_wontfix {
+            body.insert("mark_findings_wontfix".to_string(), json!(true));
+        }
+        self.post_json("/api/gardener/proposals/dismiss", &Value::Object(body))
+            .await
     }
 
     // ------------------------------------------------------------ SSE Streams

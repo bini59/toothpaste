@@ -63,6 +63,8 @@ fn palette_item_icon(item: &PaletteItem) -> IconName {
             "screen:blocked" => IconName::TriangleAlert,
             "screen:milestones" => IconName::Network,
             "screen:release" => IconName::ArrowUp,
+            "screen:automations" => IconName::Bot,
+            "screen:gardener" => IconName::CircleCheck,
             "screen:settings" => IconName::Settings,
             _ => IconName::LayoutDashboard,
         },

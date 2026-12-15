@@ -67,6 +67,8 @@ const DEFAULT_SCREENS: &[(&str, &str, &str)] = &[
     ("blocked", "막힘 티켓", "막힘 이력 타임라인 · 답장"),
     ("milestones", "마일스톤", "하위작업 · dev 서버 · 완료"),
     ("release", "배포", "staging · 프로덕션 릴리스"),
+    ("automations", "자동화", "루틴 · AI 빌더 · 실행 모니터링"),
+    ("gardener", "정원사", "반복 실수 분석 · 제안 승인 · 리뷰 지적"),
     ("settings", "설정", "프로필 · 화면 배율 · 앱 업데이트"),
 ];
 

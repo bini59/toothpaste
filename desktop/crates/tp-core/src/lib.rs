@@ -1,8 +1,10 @@
+pub mod automations;
 pub mod board;
 pub mod capabilities;
 pub mod chat;
 pub mod client;
 pub mod error;
+pub mod gardener;
 pub mod inbox;
 pub mod milestone;
 pub mod palette;
@@ -17,6 +19,21 @@ pub mod usage;
 
 pub const TP_CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub use automations::{
+    AgentConf, BUILDER_CREATE_EXAMPLES, BUILDER_EDIT_EXAMPLES, DEFAULT_ROUTINE_TIMEOUT_MIN,
+    DEFAULT_ROUTINE_TIMEZONE, MAX_ROUTINE_DESC_LEN, MAX_ROUTINE_INTERVAL_MIN, MAX_ROUTINE_NAME_LEN,
+    MAX_ROUTINE_PROMPT_LEN, Routine, RoutineBuilderApplyResponse, RoutineBuilderBusy,
+    RoutineBuilderChat, RoutineBuilderCreateResponse, RoutineBuilderMessage,
+    RoutineBuilderMessagesResponse, RoutineBuilderSendResponse, RoutineBuilderStopResponse,
+    RoutineCreatePayload, RoutineCreateResponse, RoutineDeleteResponse, RoutineDetailResponse,
+    RoutineDraft, RoutineMutationResponse, RoutineNotifyMode, RoutineRun, RoutineRunDetailResponse,
+    RoutineRunLogTail, RoutineRunNowResponse, RoutineRunStatus, RoutineRunStopResponse,
+    RoutineRunTokens, RoutineRunTrigger, RoutineRunsResponse, RoutineScheduleKind,
+    RoutineScheduleSpec, RoutineStats, RoutineUpdatePayload, RoutinesResponse, WEEKDAY_LABELS,
+    describe_cron_korean, format_duration_korean, format_routine_schedule,
+    format_routine_schedule_preview, parse_hhmm, routine_target_label, strip_routine_draft_fences,
+    validate_cron_expr, validate_routine_draft,
+};
 pub use board::{
     BLOCKED_STAGES, BOARD_COLUMNS, BoardColumnData, BoardColumnId, BoardColumnSpec, BoardItem,
     BoardMilestoneGroup, BoardProjectLane, BoardSnapshot, BoardSummary, DONE_KEEP_DAYS,
@@ -46,6 +63,19 @@ pub use chat::{
 };
 pub use client::TpClient;
 pub use error::CoreError;
+pub use gardener::{
+    FINDING_CATEGORIES, GardenGlobalConf, GardenInterval, GardenMode, GardenerFindingsCounts,
+    GardenerFindingsResponse, GardenerFindingsUpdateResponse, GardenerOpenPr, GardenerOpenTicket,
+    GardenerOverviewResponse, GardenerProposal, GardenerProposalApproveResponse,
+    GardenerProposalDismissResponse, GardenerProposalStatus, GardenerProseAuditResponse,
+    GardenerRecurrenceCategory, GardenerRecurrenceMetrics, GardenerRecurrenceStatus,
+    GardenerRecurrenceSummary, GardenerRecurrenceTicket, GardenerRepoStatus, GardenerRun,
+    GardenerRunLogResponse, GardenerRunLogTail, GardenerRunStatus, GardenerRunTrigger,
+    GardenerRunTriggerResponse, GardenerRunsResponse, GardenerTicketRef, RepoGardenConf,
+    ReviewFinding, ReviewFindingStatus, ReviewFindingSummary, build_repo_garden_patch,
+    finding_category_label, format_gardener_target, format_pr_label, format_recurrence_change,
+    format_recurrence_rate, summarize_recurrence,
+};
 pub use inbox::{
     InboxDestination, InboxFilter, InboxKindChip, InboxPriorityFilter, InboxScope, InboxTarget,
     MergedMultiInbox, MultiInboxHub, MultiInboxProfileInput, MultiInboxSnapshot,

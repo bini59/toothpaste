@@ -2,11 +2,13 @@
 
 extern crate gpui_kit as gpui;
 
+mod automations_view;
 mod blocked_view;
 mod board_view;
 mod chat_view;
 mod command_palette;
 mod compat_banner;
+mod gardener_view;
 mod inbox_view;
 mod milestones_view;
 mod profile_modal;
