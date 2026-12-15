@@ -427,7 +427,7 @@ BLOCKED의 뜻, 답장, 그만두기.
 레포마다 배포 규칙(설정 → 프로젝트 → 레포 → 배포, `repo.<이름>.deploy`)이 브랜치(staging → prod)와 쓸 수 있는 방식을 정합니다.
 staging 열차 레포와 `pr_into_staging` 레포는 티켓 브랜치를 staging에서 만들고 PR도 staging으로 엽니다.
 
-**방식**(배포 화면 버튼, `tp deploy <방식> [--ticket 키] [--repo 레포]`)
+**방식**(배포 화면 버튼, `tp deploy <방식> [--ticket 키] [--repo 레포] [--bump patch|minor|major]`)
 1. **staging**(티켓 → staging): AI가 승인한 PR을 staging 브랜치에 머지합니다(리뷰 완료 카드의 머지 승인).
 2. **direct**(티켓 → prod, staging 건너뜀): PR base가 이미 prod면 그대로 머지, 아니면 prod에서 `release/<키>-<시각>` 브랜치를 만들어
    PR의 커밋을 cherry-pick해 머지하고, 원래 PR도 자기 base에 머지합니다.
@@ -439,6 +439,10 @@ staging 열차 레포와 `pr_into_staging` 레포는 티켓 브랜치를 staging
 버튼은 요청만 기록하고, 다음 tick이 머지 → 프로덕션 파이프라인 확인까지 진행합니다. 레포마다 한 번에 하나씩 순서대로 돌고, 자동 롤백은 없습니다.
 배포 화면의 "staging에 있고 프로덕션에 없는 것"은 나갈 커밋과 AI 메모(배포 추천 / 확인 필요 / 보류)를 보여 줄 뿐, 배포는 버튼으로만 합니다.
 배포 화면의 대기 PR 수와 배포 열차는 레포의 staging 브랜치에 머지되었고, 배포 기록이나 프로덕션 반영 기록이 아직 없는 PR을 기준으로 집계합니다.
+
+**버전 올림(`patch` / `minor` / `major`)**: 반영 확인이 **최신 GitHub Release에 포함**(`prod.release: true`)이거나 버전 범프(`version: npm-patch`)가 켜진 레포를 프로덕션으로 배포(`direct` · `promote` · `all`)할 때는 배포 확인 단계에서 **patch**(기본) · **minor** · **major** 중 하나를 고를 수 있어요. 현재 최신 태그나 `package.json` 버전을 알 수 있으면 `v0.5.49 → v0.6.0`처럼 예상 다음 버전이 함께 표시됩니다. CLI에서는 `tp deploy <방식> ... --bump minor`(또는 `major`, `patch`), HTTP API `POST /api/deploy`에서는 `bump` 필드로 지정하며 선택한 값은 배포 기록의 진행 중·이력 표에 배지로 남아요.
+- `prod.release: true` 레포의 `staging → main` 배포 PR을 열거나 기존 열린 PR을 재사용할 때 `minor` 또는 `major`를 선택하면 해당 GitHub 라벨을 자동으로 붙입니다(레포에 라벨이 없으면 자동 생성하고, 반대 라벨이 있으면 제거하며, `patch`로 요청하면 `minor`/`major` 라벨을 정리해요).
+- `version: npm-patch` 레포는 릴리즈 브랜치의 `package.json` 버전을 선택한 `patch`/`minor`/`major` 단위로 올립니다.
 
 **배포 열차**: 열차 레포(`deploy.repos.*.train`)는 설정 `release`의 평일 시간대(기본 월-금 10:00부터 120분, Asia/Seoul)에
 자동으로 `staging -> main`을 머지하고 프로덕션 파이프라인을 기다립니다. staging에 승인된 PR이 아닌 커밋이 있거나 staging 파이프라인이

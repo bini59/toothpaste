@@ -1,12 +1,14 @@
+import { useEffect, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Badge, Card } from "../ui";
+import { Badge, Button, Card, SegmentedControl, cn, type ButtonProps } from "../ui";
 import { ConfirmButton } from "../components/ConfirmButton";
 import { StageBadge } from "../components/StageBadge";
 import { Table } from "../components/Table";
 import { LIVE_RELEASE, ago, latestPr, liveReleaseOf, pendingItems, type Status } from "../lib";
 import { md } from "../components/markdown";
-import type { DeployRequest, DiffItem, Mode, PR, Release as Rel, Rule, StagingDiff, State, Ticket } from "../types";
+import { BUMP_OPTIONS, previewNextVersion, releaseBump, supportsVersionBump } from "./releaseHelpers";
+import type { DeployRequest, DiffItem, Mode, PR, Release as Rel, Rule, StagingDiff, State, Ticket, VersionBump } from "../types";
 
 const REL_STATUS: Record<Rel["status"], [string, Status]> = {
   requested: ["요청됨", "info"],
@@ -37,12 +39,120 @@ const NOTE_LEVEL: Record<"ok" | "check" | "hold", [string, Status]> = {
   check: ["AI: 확인 필요", "warning"],
   hold: ["AI: 보류", "danger"],
 };
+const BUMP_STATUS: Record<VersionBump, Status> = {
+  patch: "draft",
+  minor: "info",
+  major: "warning",
+};
 const fmt = (v: string) =>
   new Date(v).toLocaleString("ko-KR", { month: "numeric", day: "numeric", weekday: "short", hour: "2-digit", minute: "2-digit" });
 const link = "text-primary hover:text-primary-700 hover:underline";
 const Code = ({ children }: { children: React.ReactNode }) => (
   <code className="rounded bg-grey-100 px-1.5 py-0.5 text-xs font-semibold text-text-main">{children}</code>
 );
+
+function DeployConfirmButton({
+  rule,
+  currentVersion,
+  renderMessage,
+  confirmLabel = "확인",
+  onConfirm,
+  className,
+  children,
+  ...props
+}: ButtonProps & {
+  rule?: Rule;
+  currentVersion?: string | null;
+  renderMessage: (bump: VersionBump) => React.ReactNode;
+  confirmLabel?: string;
+  onConfirm: (bump: VersionBump) => void;
+}) {
+  const [asking, setAsking] = useState(false);
+  const [bump, setBump] = useState<VersionBump>("patch");
+  const versionable = supportsVersionBump(rule);
+
+  useEffect(() => {
+    if (!asking) return;
+    const id = setTimeout(() => {
+      setAsking(false);
+      setBump("patch");
+    }, 30000);
+    return () => clearTimeout(id);
+  }, [asking]);
+
+  if (!asking) {
+    return (
+      <Button
+        {...props}
+        className={className}
+        onClick={() => {
+          setBump("patch");
+          setAsking(true);
+        }}
+      >
+        {children}
+      </Button>
+    );
+  }
+
+  const nextVersion = versionable ? previewNextVersion(currentVersion, bump) : null;
+  const bumpHelp = rule?.prod.release
+    ? bump === "patch"
+      ? "기본값: minor/major 라벨 없이 patch로 릴리즈해요"
+      : `배포 PR에 '${bump}' 라벨을 자동으로 붙여요`
+    : "package.json 버전을 선택한 단위로 올려요";
+
+  return (
+    <div className={cn("rounded-lg border border-primary-200 bg-primary-50 p-2.5", className)}>
+      <p className="text-xs leading-relaxed text-text-main">{renderMessage(bump)}</p>
+      {versionable && (
+        <div className="mt-2 rounded-md border border-primary-200 bg-surface p-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-text-main">버전 올림</span>
+            {currentVersion && nextVersion && (
+              <code className="rounded border border-primary-200 bg-primary-50 px-1.5 py-0.5 text-xs font-semibold text-primary-700">
+                {currentVersion} → {nextVersion}
+              </code>
+            )}
+          </div>
+          <SegmentedControl
+            aria-label="버전 올림"
+            size="xs"
+            className="mt-1.5"
+            options={BUMP_OPTIONS}
+            value={bump}
+            onChange={setBump}
+          />
+          <p className="mt-1 text-xs text-text-muted">{bumpHelp}</p>
+        </div>
+      )}
+      <div className="mt-2 flex gap-2">
+        <Button
+          size="sm"
+          disabled={props.disabled}
+          onClick={() => {
+            const chosen = bump;
+            setAsking(false);
+            setBump("patch");
+            onConfirm(chosen);
+          }}
+        >
+          {confirmLabel}
+        </Button>
+        <Button
+          size="sm"
+          variant="secondary"
+          onClick={() => {
+            setAsking(false);
+            setBump("patch");
+          }}
+        >
+          취소
+        </Button>
+      </div>
+    </div>
+  );
+}
 
 interface Props {
   s: State;
@@ -56,7 +166,7 @@ function flow(r: Rule) {
 }
 function verifyText(r: Rule) {
   const p = r.prod;
-  const parts = [p.pipeline ? `CodePipeline ${p.pipeline}` : p.workflow ? `GitHub Actions ${p.workflow}` : "확인 방법 없음"];
+  const parts = [p.pipeline ? `CodePipeline ${p.pipeline}` : p.workflow ? `GitHub Actions ${p.workflow}` : p.release ? "GitHub Release" : "확인 방법 없음"];
   if (p.ecs) parts.push("ECS 롤아웃");
   if (p.smoke?.length) parts.push(`스모크 ${p.smoke.length}개`);
   return parts.join(" + ");
@@ -105,19 +215,42 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
   const tickets = new Map(s.tickets.map((t) => [t.gid, t]));
   const prsByUrl = new Map(s.prs.map((pr) => [pr.url, pr]));
   const diffs = (s.staging_diffs ?? []).filter((d) => d.verdict !== "none");
+  const repoVersions = s.meta.repo_versions ?? {};
   const allButton = (name: string, r: Rule, label = "staging 전체 → prod") => {
     if (!r.modes.includes("all") || !r.staging) return null;
     const busyAll = s.releases.some((x) => x.repo === name && x.mode === "all" && LIVE_RELEASE.includes(x.status));
+    const msg = (
+      <>
+        <b>{r.staging.branch}</b> 전체를 <b>{r.prod.branch}</b>로 내보낼까요? 추적 중인 PR {stagedCount(name)}개가 포함되고, toothpaste 밖에서
+        들어간 커밋도 같이 나가요.{r.via ? ` ${r.via}를 거쳐 ${r.prod.branch}까지 머지하고 버전 태그를 붙여요.` : ""}{" "}
+        {r.staging.pipeline ? `${r.staging.pipeline}가 초록일 때만 시작해요.` : ""}
+      </>
+    );
+    if (supportsVersionBump(r)) {
+      return (
+        <DeployConfirmButton
+          size="sm"
+          variant="secondary"
+          disabled={busyAll}
+          rule={r}
+          currentVersion={repoVersions[name]}
+          renderMessage={() => msg}
+          confirmLabel="전체 배포"
+          onConfirm={(bump) => onDeploy({ mode: "all", repo: name, bump })}
+        >
+          {label}
+        </DeployConfirmButton>
+      );
+    }
     return (
-      <ConfirmButton size="sm" variant="secondary" disabled={busyAll}
-        message={
-          <>
-            <b>{r.staging.branch}</b> 전체를 <b>{r.prod.branch}</b>로 내보낼까요? 추적 중인 PR {stagedCount(name)}개가 포함되고, toothpaste 밖에서
-            들어간 커밋도 같이 나가요.{r.via ? ` ${r.via}를 거쳐 ${r.prod.branch}까지 머지하고 버전 태그를 붙여요.` : ""}{" "}
-            {r.staging.pipeline ? `${r.staging.pipeline}가 초록일 때만 시작해요.` : ""}
-          </>
-        }
-        confirmLabel="전체 배포" onConfirm={() => onDeploy({ mode: "all", repo: name })}>
+      <ConfirmButton
+        size="sm"
+        variant="secondary"
+        disabled={busyAll}
+        message={msg}
+        confirmLabel="전체 배포"
+        onConfirm={() => onDeploy({ mode: "all", repo: name })}
+      >
         {label}
       </ConfirmButton>
     );
@@ -162,25 +295,68 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
             프리뷰
           </ConfirmButton>,
         );
-      if (r.modes.includes("direct") && !pr.direct_deploy_error)
-        out.push(
-          <ConfirmButton key="dir" size="sm" disabled={busy}
-            message={<><b>프로덕션({r.prod.branch})</b>에 바로 내보낼까요? {directPlan(r, pr, "direct")}</>}
-            confirmLabel="prod 배포" onConfirm={() => onDeploy({ mode: "direct", ticket: t.gid })}>
-            prod 직행
-          </ConfirmButton>,
-        );
+      if (r.modes.includes("direct") && !pr.direct_deploy_error) {
+        if (supportsVersionBump(r)) {
+          out.push(
+            <DeployConfirmButton
+              key="dir"
+              size="sm"
+              disabled={busy}
+              rule={r}
+              currentVersion={repoVersions[pr.repo]}
+              renderMessage={() => (
+                <>
+                  <b>프로덕션({r.prod.branch})</b>에 바로 내보낼까요? {directPlan(r, pr, "direct")}
+                </>
+              )}
+              confirmLabel="prod 배포"
+              onConfirm={(bump) => onDeploy({ mode: "direct", ticket: t.gid, bump })}
+            >
+              prod 직행
+            </DeployConfirmButton>,
+          );
+        } else {
+          out.push(
+            <ConfirmButton key="dir" size="sm" disabled={busy}
+              message={<><b>프로덕션({r.prod.branch})</b>에 바로 내보낼까요? {directPlan(r, pr, "direct")}</>}
+              confirmLabel="prod 배포" onConfirm={() => onDeploy({ mode: "direct", ticket: t.gid })}>
+              prod 직행
+            </ConfirmButton>,
+          );
+        }
+      }
     }
     if (staged && r.modes.includes("promote")) {
       if (pr.awaiting_milestone_round)
         return <span className="text-xs text-text-muted">다음 마일스톤 PR 머지 대기</span>;
-      out.push(
-        <ConfirmButton key="pro" size="sm" disabled={busy}
-          message={<>PR #{pr.number}을 <b>프로덕션({r.prod.branch})</b>에 내보낼까요? {directPlan(r, pr, "promote")}</>}
-          confirmLabel="prod 반영" onConfirm={() => onDeploy({ mode: "promote", ticket: t.gid, pr_url: pr.url })}>
-          prod 반영
-        </ConfirmButton>,
-      );
+      if (supportsVersionBump(r)) {
+        out.push(
+          <DeployConfirmButton
+            key="pro"
+            size="sm"
+            disabled={busy}
+            rule={r}
+            currentVersion={repoVersions[pr.repo]}
+            renderMessage={() => (
+              <>
+                PR #{pr.number}을 <b>프로덕션({r.prod.branch})</b>에 내보낼까요? {directPlan(r, pr, "promote")}
+              </>
+            )}
+            confirmLabel="prod 반영"
+            onConfirm={(bump) => onDeploy({ mode: "promote", ticket: t.gid, pr_url: pr.url, bump })}
+          >
+            prod 반영
+          </DeployConfirmButton>,
+        );
+      } else {
+        out.push(
+          <ConfirmButton key="pro" size="sm" disabled={busy}
+            message={<>PR #{pr.number}을 <b>프로덕션({r.prod.branch})</b>에 내보낼까요? {directPlan(r, pr, "promote")}</>}
+            confirmLabel="prod 반영" onConfirm={() => onDeploy({ mode: "promote", ticket: t.gid, pr_url: pr.url })}>
+            prod 반영
+          </ConfirmButton>,
+        );
+      }
     }
     if (out.length) return <div className="flex flex-wrap gap-1.5">{out}</div>;
     return <span className="text-xs text-text-muted">{pr.direct_deploy_error ?? "이 레포 규칙에 없는 방식"}</span>;
@@ -286,10 +462,16 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
             {live.map((r) => {
               const prs = JSON.parse(r.prs_json || "[]") as { url: string; number: number; key: string; title: string }[];
               const [label, status] = REL_STATUS[r.status];
+              const relBump = releaseBump(r);
+              const showBump = relBump && (relBump !== "patch" || supportsVersionBump(rules[r.repo]) || Boolean(r.version));
               return (
                 <tr key={r.id}>
                   <td className="whitespace-nowrap text-text-muted">{r.id}</td>
-                  <td className="whitespace-nowrap">{r.mode ? modes[r.mode] ?? r.mode : "평일 자동 배포"}</td>
+                  <td className="whitespace-nowrap">
+                    {r.mode ? modes[r.mode] ?? r.mode : "평일 자동 배포"}
+                    {r.version ? ` v${r.version}` : ""}
+                    {showBump && <Badge status={BUMP_STATUS[relBump]} className="ml-1.5">{relBump}</Badge>}
+                  </td>
                   <td className="whitespace-nowrap">{r.repo}</td>
                   <td>
                     {r.ticket_gid && (
@@ -366,6 +548,7 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
                 <div className="flex flex-wrap items-center gap-1.5">
                   <p className="mr-1 text-sm font-bold text-text-main">{name}</p>
                   {r.train && <Badge status="info">평일 {rel?.at} 자동 배포</Badge>}
+                  {r.prod.release && <Badge>GitHub Release</Badge>}
                   {r.version && <Badge>버전 태그</Badge>}
                   <Badge status="draft">{r.merge}</Badge>
                 </div>
@@ -438,10 +621,16 @@ export function Release({ s, onHold, onDeploy, onCancelDeploy }: Props) {
             {history.map((r) => {
               const prs = JSON.parse(r.prs_json || "[]") as { url: string; number: number; key: string; title: string }[];
               const [label, status] = REL_STATUS[r.status];
+              const relBump = releaseBump(r);
+              const showBump = relBump && (relBump !== "patch" || supportsVersionBump(rules[r.repo]) || Boolean(r.version));
               return (
                 <tr key={r.id}>
                   <td className="whitespace-nowrap">{r.day}</td>
-                  <td className="whitespace-nowrap">{r.mode ? modes[r.mode] ?? r.mode : "평일 자동"}{r.version ? ` v${r.version}` : ""}</td>
+                  <td className="whitespace-nowrap">
+                    {r.mode ? modes[r.mode] ?? r.mode : "평일 자동"}
+                    {r.version ? ` v${r.version}` : ""}
+                    {showBump && <Badge status={BUMP_STATUS[relBump]} className="ml-1.5">{relBump}</Badge>}
+                  </td>
                   <td className="whitespace-nowrap">{r.repo || "-"}</td>
                   <td><Badge status={status} className="whitespace-nowrap">{label}</Badge></td>
                   <td>

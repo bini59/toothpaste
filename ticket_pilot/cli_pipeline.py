@@ -206,7 +206,9 @@ def register(sp: Subparsers) -> None:
     dp.add_argument("--ticket")
     dp.add_argument("--repo")
     dp.add_argument("--pr", metavar="URL", help="PR to promote (defaults to the latest run's PR)")
-    dp.set_defaults(fn=action(lambda a: print(D.request_deploy(a.mode, a.ticket, a.repo, pr_url=a.pr) or "approval requested")))
+    dp.add_argument("--bump", default="patch", choices=list(D.BUMPS),
+                    help="version bump for release PR / npm version: patch | minor | major")
+    dp.set_defaults(fn=action(lambda a: print(D.request_deploy(a.mode, a.ticket, a.repo, pr_url=a.pr, bump=a.bump) or "approval requested")))
 
     dc = sp.add_parser("deploy-cancel")
     dc.add_argument("id", type=int)

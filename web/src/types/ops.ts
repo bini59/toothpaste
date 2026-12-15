@@ -10,10 +10,12 @@ export type ReleaseStatus =
   | "empty";
 
 export type Mode = "staging" | "direct" | "promote" | "all" | "preview";
+export type VersionBump = "patch" | "minor" | "major";
 export type DeployRequest =
-  | { mode: "staging" | "direct" | "preview"; ticket: string }
-  | { mode: "promote"; ticket: string; pr_url: string }
-  | { mode: "all"; repo: string };
+  | { mode: "staging" | "preview"; ticket: string }
+  | { mode: "direct"; ticket: string; bump?: VersionBump }
+  | { mode: "promote"; ticket: string; pr_url: string; bump?: VersionBump }
+  | { mode: "all"; repo: string; bump?: VersionBump };
 export interface Rule {
   staging: { branch: string; pipeline?: string } | null;
   prod: { branch: string; pipeline?: string; workflow?: string; release?: boolean; ecs?: unknown; smoke?: string[] };
@@ -38,6 +40,8 @@ export interface Release {
   ticket_gid: string | null;
   step: string | null;
   version: string | null;
+  bump?: VersionBump | null;
+  state_json?: string | null;
   requested_at: string | null;
   reason: string | null;
   prs_json: string | null;
