@@ -3,15 +3,21 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tp_core::{
-    ApiClientConfig, ApproveRequest, ChatReadAllItem, ChatReadAllRequest, ChatSendFile,
-    ChatStreamEvent, CompatibilityStatus, CoreError, DashboardStreamEvent, DeployRequest,
-    DeviceLoginPollResult, EvaluateCapabilitiesOptions, FileConfigBackend, FileTokenStore,
-    InboxFilter, InboxPriorityFilter, LanMeOutcome, MemoryConfigBackend, MemoryTokenStore,
-    MultiInboxHub, MultiInboxProfileInput, NotificationPriority, ProfileColor,
-    ProfileConnectionStatus, ProfileStore, ReplyRequest, ServerMeta, ServerMetaProbe,
-    ServerProfile, SseParser, TokenStore, TpClient, UpsertProfileInput, compare_versions,
-    evaluate_server_capabilities, is_loopback_url, merge_multi_profile_inbox,
-    normalize_profile_url, parse_semver, resolve_notification_priority, summarize_profile_inbox,
+    ActiveProfileSession, ActiveProfileStreamEvent, ApiClientConfig, ApproveRequest,
+    ChatReadAllItem, ChatReadAllRequest, ChatSendFile, ChatStreamEvent, CompatibilityStatus,
+    CoreError, DashboardStreamEvent, DeployRequest, DeviceLoginPollResult,
+    EvaluateCapabilitiesOptions, FileConfigBackend, FileTokenStore, InboxDestination, InboxFilter,
+    InboxNotification, InboxPriorityFilter, InboxResponse, InboxScope, InboxTarget, LanMeOutcome,
+    MemoryConfigBackend, MemoryTokenStore, MultiInboxHub, MultiInboxProfileInput,
+    NotificationPriority, ProfileColor, ProfileConnectionStatus, ProfileInboxBadge,
+    ProfileInboxState, ProfileStore, ReplyRequest, ServerMeta, ServerMetaProbe, ServerProfile,
+    SseParser, TokenStore, TpClient, UpsertProfileInput, build_compatibility_dismiss_key,
+    compare_versions, evaluate_server_capabilities, is_loopback_url, mark_inbox_target_read,
+    mark_multi_profile_all_read, mark_multi_profile_info_read, merge_multi_profile_inbox,
+    merge_scoped_inbox, normalize_profile_url, notification_kind_label, parse_semver,
+    plan_open_inbox_item, profile_web_url, resolve_inbox_destination,
+    resolve_notification_priority, sanitize_inbox_href, summarize_profile_inbox,
+    summarize_profile_switcher,
 };
 
 #[derive(Debug, Clone)]
@@ -1119,4 +1125,663 @@ async fn live_server_smoke_test() {
         first,
         DashboardStreamEvent::Ready { topics, .. } if topics.iter().any(|t| t == "state")
     ));
+}
+
+#[test]
+fn compatibility_restricted_features_tooltip_and_dismiss_key() {
+    let partial_meta = ServerMeta {
+        name: "legacy-remote".to_string(),
+        version: "v0.5.10".to_string(),
+        api_version: 1,
+        mode: "docker".to_string(),
+        capabilities: vec!["bearer_auth".to_string()],
+    };
+    let report = evaluate_server_capabilities(
+        Some(&partial_meta),
+        &EvaluateCapabilitiesOptions {
+            is_remote: true,
+            app_version: "v0.5.50".to_string(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.status, CompatibilityStatus::BackendOutdated);
+    assert!(report.has_warning);
+    assert!(
+        report
+            .tooltip
+            .as_deref()
+            .is_some_and(|t| t.contains("구버전 서버"))
+    );
+    assert_eq!(report.restricted_features.len(), 3);
+    // Required capabilities come before optional (web_push).
+    assert!(report.restricted_features[0].required);
+    assert!(report.restricted_features[1].required);
+    assert!(!report.restricted_features[2].required);
+    assert_eq!(report.restricted_features[2].key, "web_push");
+
+    let key = build_compatibility_dismiss_key("srv-1", &report).expect("dismiss key");
+    assert!(
+        key.contains(
+            "srv-1|backend_outdated|app:v0.5.50|srv:v0.5.10|api:1|req:fetch_sse,file_token"
+        )
+    );
+
+    let ok_meta = ServerMeta {
+        name: "ok".to_string(),
+        version: "v0.5.50".to_string(),
+        api_version: 1,
+        mode: "docker".to_string(),
+        capabilities: vec![
+            "bearer_auth".to_string(),
+            "fetch_sse".to_string(),
+            "file_token".to_string(),
+        ],
+    };
+    let ok_report = evaluate_server_capabilities(
+        Some(&ok_meta),
+        &EvaluateCapabilitiesOptions {
+            is_remote: true,
+            app_version: "v0.5.50".to_string(),
+            ..Default::default()
+        },
+    );
+    assert!(!ok_report.has_warning);
+    assert_eq!(build_compatibility_dismiss_key("srv-1", &ok_report), None);
+
+    let meta_unavail = evaluate_server_capabilities(
+        None,
+        &EvaluateCapabilitiesOptions {
+            is_remote: true,
+            meta_legacy: true,
+            app_version: "v0.5.50".to_string(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(meta_unavail.status, CompatibilityStatus::MetaUnavailable);
+    assert!(build_compatibility_dismiss_key("srv-legacy", &meta_unavail).is_some());
+}
+
+#[test]
+fn profile_switcher_summary_badges_and_compatibility() {
+    let p_a = ServerProfile {
+        id: "srv-a".to_string(),
+        name: "알파".to_string(),
+        url: "https://alpha.example.com".to_string(),
+        color: ProfileColor::Primary,
+        login: Some("alice".to_string()),
+        meta: Some(ServerMeta {
+            name: "alpha".to_string(),
+            version: "v0.5.50".to_string(),
+            api_version: 1,
+            mode: "docker".to_string(),
+            capabilities: vec![
+                "bearer_auth".to_string(),
+                "fetch_sse".to_string(),
+                "file_token".to_string(),
+            ],
+        }),
+        meta_legacy: false,
+    };
+    let p_b = ServerProfile {
+        id: "srv-b".to_string(),
+        name: "베타".to_string(),
+        url: "https://beta.example.com".to_string(),
+        color: ProfileColor::Info,
+        login: Some("alice".to_string()),
+        meta: Some(ServerMeta {
+            name: "beta".to_string(),
+            version: "v0.6.0".to_string(),
+            api_version: 2,
+            mode: "docker".to_string(),
+            capabilities: vec![
+                "bearer_auth".to_string(),
+                "fetch_sse".to_string(),
+                "file_token".to_string(),
+            ],
+        }),
+        meta_legacy: false,
+    };
+    let p_c = ServerProfile {
+        id: "srv-c".to_string(),
+        name: "감마".to_string(),
+        url: "https://gamma.example.com".to_string(),
+        color: ProfileColor::Danger,
+        login: None,
+        meta: None,
+        meta_legacy: true,
+    };
+
+    let inputs = vec![
+        MultiInboxProfileInput::new(p_a, Some("tok-a".to_string())),
+        MultiInboxProfileInput::new(p_b, Some("tok-b".to_string())),
+        MultiInboxProfileInput::new(p_c, None),
+    ];
+
+    let mut states = HashMap::new();
+    states.insert(
+        "srv-a".to_string(),
+        ProfileInboxState {
+            profile_id: "srv-a".to_string(),
+            status: ProfileConnectionStatus::Online,
+            data: None,
+            badge: ProfileInboxBadge {
+                urgent: 0,
+                action: 1,
+                info: 2,
+                actionable: 1,
+                chat_unread: 0,
+                chat_threads: 0,
+                total_badge_count: 1,
+            },
+            error: String::new(),
+            updated_at_ms: Some(100),
+            stream_connected: true,
+        },
+    );
+    states.insert(
+        "srv-b".to_string(),
+        ProfileInboxState {
+            profile_id: "srv-b".to_string(),
+            status: ProfileConnectionStatus::Online,
+            data: None,
+            badge: ProfileInboxBadge {
+                urgent: 2,
+                action: 1,
+                info: 0,
+                actionable: 3,
+                chat_unread: 4,
+                chat_threads: 1,
+                total_badge_count: 7,
+            },
+            error: String::new(),
+            updated_at_ms: Some(100),
+            stream_connected: true,
+        },
+    );
+
+    let summary = summarize_profile_switcher(&inputs, Some("srv-a"), &states, "v0.5.50");
+    assert_eq!(summary.active_id.as_deref(), Some("srv-a"));
+    assert!(summary.any_urgent);
+    assert_eq!(summary.other_total, 7);
+    assert_eq!(summary.other_urgent, 2);
+    assert!(!summary.active_report.as_ref().unwrap().has_warning);
+
+    assert_eq!(summary.entries[0].badge_tooltip, "조치 1");
+    assert_eq!(summary.entries[1].badge_tooltip, "긴급 2 · 조치 1 · 채팅 4");
+    assert_eq!(
+        summary.entries[1].compatibility.status,
+        CompatibilityStatus::FrontendOutdated
+    );
+    assert_eq!(
+        summary.entries[1]
+            .compatibility
+            .short_badge_label
+            .as_deref(),
+        Some("앱 업데이트")
+    );
+    assert_eq!(
+        summary.entries[2].status,
+        ProfileConnectionStatus::Unauthorized
+    );
+    assert_eq!(
+        summary.entries[2].status_label.as_deref(),
+        Some("로그인 필요")
+    );
+    assert_eq!(
+        summary.entries[2].compatibility.status,
+        CompatibilityStatus::MetaUnavailable
+    );
+}
+
+#[test]
+fn scoped_inbox_filters_kind_chips_and_navigation_plans() {
+    let p_a = ServerProfile {
+        id: "srv-a".to_string(),
+        name: "알파".to_string(),
+        url: "https://alpha.example.com".to_string(),
+        color: ProfileColor::Primary,
+        login: None,
+        meta: None,
+        meta_legacy: false,
+    };
+    let p_b = ServerProfile {
+        id: "srv-b".to_string(),
+        name: "베타".to_string(),
+        url: "https://beta.example.com".to_string(),
+        color: ProfileColor::Success,
+        login: None,
+        meta: None,
+        meta_legacy: false,
+    };
+    let inputs = vec![
+        MultiInboxProfileInput::new(p_a.clone(), Some("tok-a".to_string())),
+        MultiInboxProfileInput::new(p_b.clone(), Some("tok-b".to_string())),
+    ];
+
+    let mut states = HashMap::new();
+    let resp_a = InboxResponse {
+        items: vec![],
+        notifications: vec![
+            InboxNotification {
+                id: 1,
+                ts: "2026-12-15T01:00:00Z".to_string(),
+                kind: "deploy_done".to_string(),
+                priority: Some(NotificationPriority::Info),
+                ticket_gid: None,
+                title: "배포 완료".to_string(),
+                body: String::new(),
+                href: "#deploy".to_string(),
+                pr_url: None,
+                ticket_key: None,
+                ticket_url: None,
+            },
+            InboxNotification {
+                id: 2,
+                ts: "2026-12-15T02:00:00Z".to_string(),
+                kind: "blocked".to_string(),
+                priority: Some(NotificationPriority::Urgent),
+                ticket_gid: Some("gid-2".to_string()),
+                title: "질문".to_string(),
+                body: String::new(),
+                href: "#board/TP-2".to_string(),
+                pr_url: None,
+                ticket_key: Some("TP-2".to_string()),
+                ticket_url: None,
+            },
+        ],
+        ..Default::default()
+    };
+    let resp_b = InboxResponse {
+        items: vec![],
+        notifications: vec![InboxNotification {
+            id: 3,
+            ts: "2026-12-15T03:00:00Z".to_string(),
+            kind: "review_approved".to_string(),
+            priority: Some(NotificationPriority::Action),
+            ticket_gid: Some("gid-3".to_string()),
+            title: "승인".to_string(),
+            body: String::new(),
+            href: "#board".to_string(),
+            pr_url: None,
+            ticket_key: Some("TP-3".to_string()),
+            ticket_url: None,
+        }],
+        ..Default::default()
+    };
+    states.insert(
+        "srv-a".to_string(),
+        ProfileInboxState {
+            profile_id: "srv-a".to_string(),
+            status: ProfileConnectionStatus::Online,
+            badge: summarize_profile_inbox(Some(&resp_a)),
+            data: Some(resp_a),
+            error: String::new(),
+            updated_at_ms: Some(1),
+            stream_connected: true,
+        },
+    );
+    states.insert(
+        "srv-b".to_string(),
+        ProfileInboxState {
+            profile_id: "srv-b".to_string(),
+            status: ProfileConnectionStatus::Online,
+            badge: summarize_profile_inbox(Some(&resp_b)),
+            data: Some(resp_b),
+            error: String::new(),
+            updated_at_ms: Some(1),
+            stream_connected: true,
+        },
+    );
+
+    let all_merged = merge_scoped_inbox(
+        InboxScope::All,
+        Some("srv-a"),
+        &inputs,
+        &states,
+        &InboxFilter::default(),
+    );
+    assert_eq!(all_merged.summary.total, 3);
+    assert_eq!(all_merged.kind_chips.len(), 3);
+    assert_eq!(all_merged.kind_chips[0].kind, "blocked");
+    assert_eq!(notification_kind_label("blocked"), "답변 필요");
+    assert!(!all_merged.auto_expand_info);
+
+    let info_only_filter = merge_scoped_inbox(
+        InboxScope::All,
+        Some("srv-a"),
+        &inputs,
+        &states,
+        &InboxFilter {
+            priority: InboxPriorityFilter::All,
+            kind: "deploy_done".to_string(),
+        },
+    );
+    assert!(info_only_filter.auto_expand_info);
+    assert_eq!(info_only_filter.info_alerts.len(), 1);
+    assert!(info_only_filter.attention_alerts.is_empty());
+
+    let current_only = merge_scoped_inbox(
+        InboxScope::Current,
+        Some("srv-a"),
+        &inputs,
+        &states,
+        &InboxFilter::default(),
+    );
+    assert_eq!(current_only.summary.total, 2);
+    assert_eq!(current_only.connected_profiles.len(), 1);
+
+    // Navigation sanitization and routing
+    assert_eq!(
+        sanitize_inbox_href("javascript:alert(1)", "#board"),
+        "#board"
+    );
+    assert_eq!(
+        sanitize_inbox_href("https://github.com/org/repo/pull/1", "#board"),
+        "https://github.com/org/repo/pull/1"
+    );
+    assert_eq!(
+        profile_web_url(&p_a, Some("#board/TP-2")),
+        "https://alpha.example.com/#board/TP-2"
+    );
+
+    let board_target = InboxTarget::Alert {
+        profile_id: "srv-b".to_string(),
+        alert_id: 3,
+        href: "#projects/p1/blocked/gid-3".to_string(),
+        ticket_gid: Some("gid-3".to_string()),
+        ticket_key: Some("TP-3".to_string()),
+    };
+    let board_plan =
+        plan_open_inbox_item(&board_target, Some("srv-a"), &[p_a.clone(), p_b.clone()]);
+    assert!(board_plan.switched_profile);
+    assert_eq!(board_plan.target_profile_id, "srv-b");
+    assert!(matches!(
+        board_plan.destination,
+        InboxDestination::BoardTicket {
+            ticket_gid: Some(ref g),
+            project_id: Some(ref p),
+            ..
+        } if g == "gid-3" && p == "p1"
+    ));
+
+    let chat_target = InboxTarget::Chat {
+        profile_id: "srv-b".to_string(),
+        conversation_id: "c-9".to_string(),
+        project_id: "p-2".to_string(),
+        last_id: 14,
+    };
+    assert!(matches!(
+        resolve_inbox_destination(&chat_target),
+        InboxDestination::Chat {
+            ref project_id,
+            conversation_id: Some(ref cid),
+            ..
+        } if project_id == "p-2" && cid == "c-9"
+    ));
+
+    let ext_target = InboxTarget::Alert {
+        profile_id: "srv-b".to_string(),
+        alert_id: 9,
+        href: "https://github.com/bini59/toothpaste/pull/1".to_string(),
+        ticket_gid: None,
+        ticket_key: None,
+    };
+    let ext_plan = plan_open_inbox_item(&ext_target, Some("srv-a"), &[p_a, p_b]);
+    assert!(!ext_plan.switched_profile);
+    assert!(ext_plan.external);
+}
+
+#[tokio::test]
+async fn inbox_read_marks_and_sync_profiles_token_reset() {
+    let (url_a, reqs_a, _) =
+        spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/notifications/read") => {
+                MockReply::json(200, serde_json::json!({"ok": true}))
+            }
+            ("POST", "/api/chat/read") => MockReply::json(200, serde_json::json!({"ok": true})),
+            ("POST", "/api/notifications/read-all") => {
+                MockReply::json(200, serde_json::json!({"ok": true}))
+            }
+            ("POST", "/api/chat/read-all") => MockReply::json(200, serde_json::json!({"ok": true})),
+            ("GET", "/api/chat/inbox") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "items": [],
+                    "notifications": []
+                }),
+            ),
+            _ => MockReply::json(404, serde_json::json!({})),
+        })
+        .await;
+
+    let http = reqwest::Client::new();
+    let cfg = ApiClientConfig::new(&url_a, Some("tok-a".to_string()));
+
+    mark_inbox_target_read(
+        &http,
+        &InboxTarget::Alert {
+            profile_id: "srv-a".to_string(),
+            alert_id: 42,
+            href: "#board".to_string(),
+            ticket_gid: None,
+            ticket_key: None,
+        },
+        cfg.clone(),
+    )
+    .await
+    .expect("read alert");
+
+    mark_inbox_target_read(
+        &http,
+        &InboxTarget::Chat {
+            profile_id: "srv-a".to_string(),
+            conversation_id: "c1".to_string(),
+            project_id: "p1".to_string(),
+            last_id: 19,
+        },
+        cfg,
+    )
+    .await
+    .expect("read chat");
+
+    let profile_a = ServerProfile {
+        id: "srv-a".to_string(),
+        name: "서버 A".to_string(),
+        url: url_a.clone(),
+        color: ProfileColor::Primary,
+        login: None,
+        meta: None,
+        meta_legacy: false,
+    };
+    let inputs = vec![MultiInboxProfileInput::new(
+        profile_a,
+        Some("tok-a".to_string()),
+    )];
+    let info_alert = tp_core::UnifiedInboxNotification {
+        notification: InboxNotification {
+            id: 77,
+            ts: "2026-12-15T01:00:00Z".to_string(),
+            kind: "deploy_done".to_string(),
+            priority: Some(NotificationPriority::Info),
+            ticket_gid: None,
+            title: "배포 완료".to_string(),
+            body: String::new(),
+            href: "#deploy".to_string(),
+            pr_url: None,
+            ticket_key: None,
+            ticket_url: None,
+        },
+        resolved_priority: NotificationPriority::Info,
+        profile_id: "srv-a".to_string(),
+        profile_name: "서버 A".to_string(),
+        profile_color: ProfileColor::Primary,
+        profile_host: "127.0.0.1".to_string(),
+        composite_key: "srv-a:n:77".to_string(),
+    };
+    let info_res =
+        mark_multi_profile_info_read(&http, std::slice::from_ref(&info_alert), &inputs).await;
+    assert!(info_res.errors.is_empty());
+    assert_eq!(info_res.succeeded_profile_ids, vec!["srv-a"]);
+
+    let all_res = mark_multi_profile_all_read(&http, &[], &[info_alert], false, &inputs).await;
+    assert!(all_res.errors.is_empty());
+
+    {
+        let recorded = reqs_a.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|r| { r.path == "/api/notifications/read" && r.body.contains("\"id\":42") })
+        );
+        assert!(recorded.iter().any(|r| {
+            r.path == "/api/chat/read"
+                && r.body.contains("\"id\":\"c1\"")
+                && r.body.contains("\"upto\":19")
+        }));
+        assert!(recorded.iter().any(|r| {
+            r.path == "/api/notifications/read-all"
+                && r.body.contains("\"upto\":77")
+                && r.body.contains("\"info\"")
+        }));
+        assert!(recorded.iter().any(|r| {
+            r.path == "/api/chat/read-all"
+                && r.body.contains("\"notifications_upto\":77")
+                && r.body.contains("\"action\"")
+        }));
+    }
+
+    // Verify MultiInboxHub::sync_profiles resets stale Unauthorized state when token updates.
+    let unauthorized_profile = ServerProfile {
+        id: "srv-reauth".to_string(),
+        name: "재인증".to_string(),
+        url: "https://remote.example.com".to_string(),
+        color: ProfileColor::Info,
+        login: None,
+        meta: None,
+        meta_legacy: false,
+    };
+    let hub = MultiInboxHub::new(vec![MultiInboxProfileInput::new(
+        unauthorized_profile.clone(),
+        None,
+    )])
+    .expect("hub");
+    assert_eq!(
+        hub.snapshot().await.states["srv-reauth"].status,
+        ProfileConnectionStatus::Unauthorized
+    );
+    hub.sync_profiles(vec![MultiInboxProfileInput::new(
+        unauthorized_profile,
+        Some("new-tok".to_string()),
+    )])
+    .await;
+    assert_eq!(
+        hub.snapshot().await.states["srv-reauth"].status,
+        ProfileConnectionStatus::Idle
+    );
+}
+
+#[tokio::test]
+async fn active_profile_session_isolates_streams_across_switches() {
+    let (url_a, _, _) = spawn_mock_server(|req| match req.path.as_str() {
+        "/api/meta" => MockReply::json(
+            200,
+            serde_json::json!({
+                "name": "Server A",
+                "version": "v0.5.50",
+                "api_version": 1,
+                "mode": "host",
+                "capabilities": ["bearer_auth", "fetch_sse", "file_token"]
+            }),
+        ),
+        "/api/state" => MockReply::json(
+            200,
+            serde_json::json!({"tickets": [{"gid": "a1", "key": "TP-1", "name": "A"}]}),
+        ),
+        "/api/stream" => MockReply::sse(vec![
+            b"event: ready\ndata: {\"topics\":[\"state\"],\"version\":1}\n\n",
+        ]),
+        _ => MockReply::json(404, serde_json::json!({})),
+    })
+    .await;
+
+    let (url_b, _, _) = spawn_mock_server(|req| match req.path.as_str() {
+        "/api/meta" => MockReply::json(
+            200,
+            serde_json::json!({
+                "name": "Server B",
+                "version": "v0.5.51",
+                "api_version": 1,
+                "mode": "docker",
+                "capabilities": ["bearer_auth", "fetch_sse", "file_token"]
+            }),
+        ),
+        "/api/state" => MockReply::json(
+            200,
+            serde_json::json!({"tickets": [{"gid": "b1", "key": "TP-2", "name": "B"}]}),
+        ),
+        "/api/stream" => MockReply::sse(vec![
+            b"event: ready\ndata: {\"topics\":[\"state\"],\"version\":1}\n\n",
+            b"event: update\ndata: {\"topics\":[\"projects\"],\"version\":2}\n\n",
+        ]),
+        _ => MockReply::json(404, serde_json::json!({})),
+    })
+    .await;
+
+    let session = ActiveProfileSession::new().expect("session");
+    let mut rx = session.subscribe();
+
+    let input_a = MultiInboxProfileInput::new(
+        ServerProfile {
+            id: "srv-a".to_string(),
+            name: "A".to_string(),
+            url: url_a,
+            color: ProfileColor::Primary,
+            login: None,
+            meta: None,
+            meta_legacy: false,
+        },
+        Some("tok-a".to_string()),
+    );
+    let gen_a = session.switch_profile(Some(input_a)).await;
+    assert_eq!(gen_a, 1);
+
+    let input_b = MultiInboxProfileInput::new(
+        ServerProfile {
+            id: "srv-b".to_string(),
+            name: "B".to_string(),
+            url: url_b,
+            color: ProfileColor::Info,
+            login: None,
+            meta: None,
+            meta_legacy: false,
+        },
+        Some("tok-b".to_string()),
+    );
+    let gen_b = session.switch_profile(Some(input_b)).await;
+    assert_eq!(gen_b, 2);
+    assert!(!session.is_current_generation(gen_a));
+    assert!(session.is_current_generation(gen_b));
+
+    let state_b = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Ok(ActiveProfileStreamEvent::StateUpdated {
+                    generation,
+                    profile_id,
+                    state,
+                }) if session.is_current_generation(generation) && profile_id == "srv-b" => {
+                    return state;
+                }
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("stream closed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for server B state");
+
+    assert_eq!(state_b.tickets.len(), 1);
+    assert_eq!(state_b.tickets[0].key, "TP-2");
+    session.shutdown().await;
 }

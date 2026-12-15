@@ -3,6 +3,7 @@ pub mod client;
 pub mod error;
 pub mod inbox;
 pub mod profile;
+pub mod session;
 pub mod sse;
 pub mod types;
 
@@ -10,17 +11,24 @@ pub const TP_CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use capabilities::{
     CapabilityReport, CompatibilityStatus, EXPECTED_API_VERSION, EvaluateCapabilitiesOptions,
-    OPTIONAL_CAPABILITIES, REQUIRED_CAPABILITIES, SemverParts, compare_versions,
-    evaluate_server_capabilities, parse_semver,
+    OPTIONAL_CAPABILITIES, REQUIRED_CAPABILITIES, RestrictedFeature, SemverParts,
+    build_compatibility_dismiss_key, compare_versions, describe_capability,
+    evaluate_server_capabilities, format_version_label, map_missing_capabilities, parse_semver,
 };
 pub use client::TpClient;
 pub use error::CoreError;
 pub use inbox::{
-    InboxFilter, InboxPriorityFilter, MergedMultiInbox, MultiInboxHub, MultiInboxProfileInput,
-    MultiInboxSnapshot, ProfileConnectionStatus, ProfileInboxBadge, ProfileInboxState,
-    UnifiedInboxChatItem, UnifiedInboxNotification, UnifiedProfileStatusSummary,
-    is_profile_subscribable, merge_multi_profile_inbox, resolve_notification_priority,
-    summarize_profile_inbox,
+    InboxDestination, InboxFilter, InboxKindChip, InboxPriorityFilter, InboxScope, InboxTarget,
+    MergedMultiInbox, MultiInboxHub, MultiInboxProfileInput, MultiInboxSnapshot,
+    MultiProfileBatchReadError, MultiProfileBatchReadResult, OpenInboxItemPlan,
+    ProfileConnectionStatus, ProfileInboxBadge, ProfileInboxState, ProfileSwitcherEntry,
+    ProfileSwitcherSummary, UnifiedInboxChatItem, UnifiedInboxNotification,
+    UnifiedProfileStatusSummary, format_profile_badge_tooltip, is_external_http_url,
+    is_profile_subscribable, mark_inbox_target_read, mark_multi_profile_all_read,
+    mark_multi_profile_info_read, merge_multi_profile_inbox, merge_scoped_inbox,
+    notification_kind_label, plan_open_inbox_item, profile_web_url, resolve_inbox_destination,
+    resolve_notification_priority, sanitize_inbox_href, summarize_profile_inbox,
+    summarize_profile_switcher,
 };
 pub use profile::{
     ApiClientConfig, ConfigBackend, DEFAULT_KEYRING_SERVICE, FileConfigBackend, FileTokenStore,
@@ -28,6 +36,7 @@ pub use profile::{
     ServerProfile, TokenStore, UpsertProfileInput, format_profile_host, is_loopback_url,
     normalize_profile_url,
 };
+pub use session::{ActiveProfileSession, ActiveProfileStreamEvent};
 pub use sse::{
     ChatStream, DashboardStream, SseParser, SseStream, parse_chat_event, parse_dashboard_event,
 };

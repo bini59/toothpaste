@@ -7166,7 +7166,10 @@ dependencies = [
 name = "tp-desktop"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "gpui-kit",
+ "reqwest 0.13.5",
+ "tokio",
  "tp-core",
 ]
 
