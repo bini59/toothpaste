@@ -14,6 +14,11 @@ pub fn rem_size_for_scale(percent: u16) -> Pixels {
     px(BASE_REM_SIZE_PX * ui_scale_factor(percent))
 }
 
+#[inline]
+pub fn mono_font_size_for_scale(percent: u16) -> Pixels {
+    px(13.0 * ui_scale_factor(percent))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreference {
     #[default]
@@ -107,7 +112,7 @@ impl Default for TpTypography {
         Self {
             sans_family: ".SystemUIFont".into(),
             mono_family: default_mono_font().into(),
-            base: px(14.),
+            base: px(BASE_REM_SIZE_PX),
             mono: px(13.),
         }
     }
@@ -424,9 +429,9 @@ pub fn apply_tp_theme(
     cx: &mut App,
 ) {
     let normalized_scale = normalize_ui_scale_percent(ui_scale_percent);
-    let scale = ui_scale_factor(normalized_scale);
+    let rem_size = rem_size_for_scale(normalized_scale);
     if let Some(w) = window.as_deref_mut() {
-        w.set_rem_size(rem_size_for_scale(normalized_scale));
+        w.set_rem_size(rem_size);
     }
 
     let appearance = window
@@ -440,8 +445,11 @@ pub fn apply_tp_theme(
         light_palette()
     };
     let mut typography = resolve_typography(cx);
-    typography.base = px(14.0 * scale);
-    typography.mono = px(13.0 * scale);
+    // Keep `Theme::font_size` aligned with the scaled 16px root rem size because
+    // `gpui_component`'s `WindowStateHost::prepare` resets `window.rem_size` from
+    // `cx.theme().font_size` on every frame.
+    typography.base = rem_size;
+    typography.mono = mono_font_size_for_scale(normalized_scale);
     let mode = if is_dark {
         ThemeMode::Dark
     } else {
@@ -646,11 +654,14 @@ mod tests {
 
     #[test]
     fn ui_scale_computes_expected_rem_sizes() {
+        assert_eq!(TpTypography::default().base, px(BASE_REM_SIZE_PX));
         assert_eq!(rem_size_for_scale(DEFAULT_UI_SCALE_PERCENT), px(16.0));
         assert_eq!(rem_size_for_scale(90), px(14.4));
         assert_eq!(rem_size_for_scale(120), px(19.2));
         assert_eq!(rem_size_for_scale(140), px(22.4));
         assert_eq!(rem_size_for_scale(200), px(22.4));
         assert_eq!(rem_size_for_scale(50), px(14.4));
+        assert_eq!(mono_font_size_for_scale(DEFAULT_UI_SCALE_PERCENT), px(13.0));
+        assert_eq!(mono_font_size_for_scale(120), px(15.6));
     }
 }

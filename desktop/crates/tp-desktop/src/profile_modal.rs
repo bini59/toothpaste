@@ -714,8 +714,8 @@ pub fn render_profile_modal(
                     } else {
                         "프로필 삭제"
                     })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.delete_modal_profile(cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.delete_modal_profile(window, cx);
                     })),
             )
         }))

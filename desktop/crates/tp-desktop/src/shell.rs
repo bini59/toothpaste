@@ -414,6 +414,9 @@ impl DesktopShell {
                 cx.notify();
             }
         }));
+        subscriptions.push(cx.on_focus_lost(window, |this, window, cx| {
+            window.focus(&this.focus_handle, cx);
+        }));
 
         Self {
             runtime,
@@ -1300,7 +1303,7 @@ impl DesktopShell {
                             if outcome.token_cleared {
                                 modal.saving = false;
                             } else {
-                                shell.finish_save_modal_profile(&outcome.url, cx);
+                                shell.finish_save_modal_profile(&outcome.url, window, cx);
                             }
                         }
                     }
@@ -1449,10 +1452,15 @@ impl DesktopShell {
             self.probe_modal_server(true, window, cx);
             return;
         }
-        self.finish_save_modal_profile(&normalized, cx);
+        self.finish_save_modal_profile(&normalized, window, cx);
     }
 
-    fn finish_save_modal_profile(&mut self, normalized_url: &str, cx: &mut Context<Self>) {
+    fn finish_save_modal_profile(
+        &mut self,
+        normalized_url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(mut modal) = self.modal.take() else {
             return;
         };
@@ -1492,6 +1500,7 @@ impl DesktopShell {
                 self.refresh_cached_profile_inputs();
                 self.sync_hub_profiles();
                 self.switch_active_session_to(Some(&saved.id));
+                window.focus(&self.focus_handle, cx);
             }
             Err(err) => {
                 modal.saving = false;
@@ -1502,7 +1511,7 @@ impl DesktopShell {
         cx.notify();
     }
 
-    pub(crate) fn delete_modal_profile(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn delete_modal_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(modal) = self.modal.as_mut() else {
             return;
         };
@@ -1517,6 +1526,7 @@ impl DesktopShell {
         if let Some(mut taken) = self.modal.take() {
             taken.abort_polling();
         }
+        window.focus(&self.focus_handle, cx);
         let prev_active = self.active_profile_id.clone();
         let _ = self.store.delete(&editing_id);
         let next_active = self.store.active_profile().map(|p| p.id);
@@ -2727,7 +2737,7 @@ impl Render for DesktopShell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    if window.focused(cx).is_none() {
+                    if !this.focus_handle.contains_focused(window, cx) {
                         window.focus(&this.focus_handle, cx);
                     }
                 }),
