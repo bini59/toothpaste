@@ -2,10 +2,22 @@ use crate::theme::{TpPalette, profile_color_tokens};
 use chrono::{DateTime, Utc};
 use gpui_kit::component::{IconName, StyledExt as _, h_flex};
 use gpui_kit::{
-    AnyElement, Hsla, IntoElement, ParentElement as _, Styled as _, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, Hsla, IntoElement, ParentElement as _, Rems, Styled as _, div,
+    prelude::FluentBuilder as _, rems,
 };
 use tp_core::ProfileColor;
+
+/// 13px at 100% scale (scales with window rem size).
+#[inline]
+pub fn text_secondary_size() -> Rems {
+    rems(0.8125)
+}
+
+/// 12px at 100% scale for compact pill badges (scales with window rem size).
+#[inline]
+pub fn text_badge_size() -> Rems {
+    rems(0.75)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PillTone {
@@ -43,9 +55,9 @@ pub fn pill_badge(
         .rounded_full()
         .bg(bg)
         .text_color(fg)
-        .px_2()
-        .py(px(2.))
-        .text_xs()
+        .px_2p5()
+        .py(rems(0.1875))
+        .text_size(text_badge_size())
         .font_semibold()
         .when_some(icon, |el, ic| el.child(ic))
         .child(text.into())
@@ -55,16 +67,16 @@ pub fn pill_badge(
 pub fn server_color_badge(name: &str, color: ProfileColor, palette: &TpPalette) -> AnyElement {
     let tokens = profile_color_tokens(palette, color);
     h_flex()
-        .gap_1()
+        .gap_1p5()
         .items_center()
         .rounded_full()
         .bg(tokens.badge_bg)
         .text_color(tokens.badge_fg)
-        .px_2()
-        .py(px(2.))
-        .text_xs()
+        .px_2p5()
+        .py(rems(0.1875))
+        .text_size(text_badge_size())
         .font_semibold()
-        .child(div().size(px(6.)).rounded_full().bg(tokens.dot))
+        .child(div().size(rems(0.45)).rounded_full().bg(tokens.dot))
         .child(name.to_string())
         .into_any_element()
 }

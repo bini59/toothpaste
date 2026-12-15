@@ -5,19 +5,20 @@ use tokio::net::TcpListener;
 use tp_core::{
     ActiveProfileSession, ActiveProfileStreamEvent, ApiClientConfig, ApproveRequest,
     ChatReadAllItem, ChatReadAllRequest, ChatSendFile, ChatStreamEvent, CompatibilityStatus,
-    CoreError, DashboardStreamEvent, DeployRequest, DeviceLoginPollResult,
-    EvaluateCapabilitiesOptions, FileConfigBackend, FileTokenStore, InboxDestination, InboxFilter,
-    InboxNotification, InboxPriorityFilter, InboxResponse, InboxScope, InboxTarget, LanMeOutcome,
+    CoreError, DEFAULT_UI_SCALE_PERCENT, DashboardStreamEvent, DeployRequest,
+    DeviceLoginPollResult, EvaluateCapabilitiesOptions, FileConfigBackend, FileTokenStore,
+    InboxDestination, InboxFilter, InboxNotification, InboxPriorityFilter, InboxResponse,
+    InboxScope, InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT,
     MemoryConfigBackend, MemoryTokenStore, MultiInboxHub, MultiInboxProfileInput,
     NotificationPriority, ProfileColor, ProfileConnectionStatus, ProfileInboxBadge,
     ProfileInboxState, ProfileStore, ReplyRequest, ServerMeta, ServerMetaProbe, ServerProfile,
     SseParser, TokenStore, TpClient, UpsertProfileInput, build_compatibility_dismiss_key,
     compare_versions, evaluate_server_capabilities, is_loopback_url, mark_inbox_target_read,
     mark_multi_profile_all_read, mark_multi_profile_info_read, merge_multi_profile_inbox,
-    merge_scoped_inbox, normalize_profile_url, notification_kind_label, parse_semver,
-    plan_open_inbox_item, profile_web_url, resolve_inbox_destination,
-    resolve_notification_priority, sanitize_inbox_href, summarize_profile_inbox,
-    summarize_profile_switcher,
+    merge_scoped_inbox, normalize_profile_url, normalize_ui_scale_percent, notification_kind_label,
+    parse_semver, plan_open_inbox_item, profile_web_url, resolve_inbox_destination,
+    resolve_notification_priority, sanitize_inbox_href, step_ui_scale_down, step_ui_scale_up,
+    summarize_profile_inbox, summarize_profile_switcher,
 };
 
 #[derive(Debug, Clone)]
@@ -1823,6 +1824,54 @@ async fn active_profile_session_isolates_streams_across_switches() {
     assert_eq!(state_b.tickets.len(), 1);
     assert_eq!(state_b.tickets[0].key, "TP-2");
     session.shutdown().await;
+}
+
+#[test]
+fn ui_scale_normalization_stepping_and_persistence() {
+    assert_eq!(normalize_ui_scale_percent(0), MIN_UI_SCALE_PERCENT);
+    assert_eq!(normalize_ui_scale_percent(85), 90);
+    assert_eq!(normalize_ui_scale_percent(90), 90);
+    assert_eq!(normalize_ui_scale_percent(94), 90);
+    assert_eq!(normalize_ui_scale_percent(95), 100);
+    assert_eq!(normalize_ui_scale_percent(100), 100);
+    assert_eq!(normalize_ui_scale_percent(116), 120);
+    assert_eq!(normalize_ui_scale_percent(140), 140);
+    assert_eq!(normalize_ui_scale_percent(250), MAX_UI_SCALE_PERCENT);
+
+    assert_eq!(step_ui_scale_up(90), 100);
+    assert_eq!(step_ui_scale_up(100), 110);
+    assert_eq!(step_ui_scale_up(130), 140);
+    assert_eq!(step_ui_scale_up(140), 140);
+
+    assert_eq!(step_ui_scale_down(140), 130);
+    assert_eq!(step_ui_scale_down(100), 90);
+    assert_eq!(step_ui_scale_down(90), 90);
+
+    let config = Arc::new(MemoryConfigBackend::new());
+    let tokens = Arc::new(MemoryTokenStore::new());
+    let store = ProfileStore::open(config.clone(), tokens.clone()).expect("open");
+    assert_eq!(store.ui_scale_percent(), DEFAULT_UI_SCALE_PERCENT);
+
+    assert_eq!(store.set_ui_scale_percent(120).expect("set 120"), 120);
+    assert_eq!(store.ui_scale_percent(), 120);
+
+    // Reload from same config backend simulates app restart.
+    let reopened = ProfileStore::open(config.clone(), tokens.clone()).expect("reopen");
+    assert_eq!(reopened.ui_scale_percent(), 120);
+
+    // Resetting to 100% persists cleanly and omits the default field.
+    assert_eq!(
+        reopened
+            .set_ui_scale_percent(DEFAULT_UI_SCALE_PERCENT)
+            .expect("reset 100"),
+        100
+    );
+    assert_eq!(reopened.ui_scale_percent(), 100);
+    let json = config.snapshot().expect("persisted json");
+    assert!(!json.contains("ui_scale_percent"));
+
+    let reopened_again = ProfileStore::open(config, tokens).expect("reopen again");
+    assert_eq!(reopened_again.ui_scale_percent(), 100);
 }
 
 #[tokio::test]

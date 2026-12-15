@@ -10,6 +10,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 pub const DEFAULT_KEYRING_SERVICE: &str = "toothpaste.desktop.profile-token";
+pub const DEFAULT_UI_SCALE_PERCENT: u16 = 100;
+pub const MIN_UI_SCALE_PERCENT: u16 = 90;
+pub const MAX_UI_SCALE_PERCENT: u16 = 140;
+pub const UI_SCALE_STEP_PERCENT: u16 = 10;
+
+/// Clamp and snap a UI zoom percentage to supported 10% steps (`90..=140`).
+pub fn normalize_ui_scale_percent(percent: u16) -> u16 {
+    let clamped = percent.clamp(MIN_UI_SCALE_PERCENT, MAX_UI_SCALE_PERCENT);
+    ((clamped + UI_SCALE_STEP_PERCENT / 2) / UI_SCALE_STEP_PERCENT) * UI_SCALE_STEP_PERCENT
+}
+
+pub fn step_ui_scale_up(current: u16) -> u16 {
+    normalize_ui_scale_percent(
+        normalize_ui_scale_percent(current).saturating_add(UI_SCALE_STEP_PERCENT),
+    )
+}
+
+pub fn step_ui_scale_down(current: u16) -> u16 {
+    normalize_ui_scale_percent(
+        normalize_ui_scale_percent(current).saturating_sub(UI_SCALE_STEP_PERCENT),
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -445,12 +467,15 @@ struct StoredProfilesDocument {
     version: u32,
     active_id: Option<String>,
     profiles: Vec<ServerProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ui_scale_percent: Option<u16>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct ProfileStoreState {
     profiles: Vec<ServerProfile>,
     active_id: Option<String>,
+    ui_scale_percent: Option<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -739,6 +764,29 @@ impl ProfileStore {
         let token = self.tokens.get(&profile.id)?;
         Ok(Some(ApiClientConfig::new(profile.url, token)))
     }
+
+    pub fn ui_scale_percent(&self) -> u16 {
+        self.state
+            .read()
+            .ok()
+            .and_then(|g| g.ui_scale_percent)
+            .map(normalize_ui_scale_percent)
+            .unwrap_or(DEFAULT_UI_SCALE_PERCENT)
+    }
+
+    pub fn set_ui_scale_percent(&self, percent: u16) -> Result<u16, CoreError> {
+        let normalized = normalize_ui_scale_percent(percent);
+        let stored = (normalized != DEFAULT_UI_SCALE_PERCENT).then_some(normalized);
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| CoreError::Storage("profile store lock poisoned".to_string()))?;
+        if guard.ui_scale_percent != stored {
+            guard.ui_scale_percent = stored;
+            persist_state(&*self.config, &guard)?;
+        }
+        Ok(normalized)
+    }
 }
 
 fn load_state_from_backend(backend: &dyn ConfigBackend) -> Result<ProfileStoreState, CoreError> {
@@ -777,9 +825,15 @@ fn load_state_from_backend(backend: &dyn ConfigBackend) -> Result<ProfileStoreSt
         .filter(|id| profiles.iter().any(|p| &p.id == id))
         .or_else(|| profiles.first().map(|p| p.id.clone()));
 
+    let ui_scale_percent = doc
+        .ui_scale_percent
+        .map(normalize_ui_scale_percent)
+        .filter(|&v| v != DEFAULT_UI_SCALE_PERCENT);
+
     Ok(ProfileStoreState {
         profiles,
         active_id,
+        ui_scale_percent,
     })
 }
 
@@ -788,6 +842,7 @@ fn persist_state(backend: &dyn ConfigBackend, state: &ProfileStoreState) -> Resu
         version: 1,
         active_id: state.active_id.clone(),
         profiles: state.profiles.clone(),
+        ui_scale_percent: state.ui_scale_percent,
     };
     let raw = serde_json::to_string_pretty(&doc)?;
     backend.save(&raw)

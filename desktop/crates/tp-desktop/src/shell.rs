@@ -5,15 +5,17 @@ use crate::inbox_view::{InboxViewState, render_inbox_view};
 use crate::profile_modal::{DeviceFlowState, ProbeState, ProfileModalState, render_profile_modal};
 use crate::switcher::{render_switcher_dropdown, render_switcher_trigger};
 use crate::theme::{ThemePreference, TpTheme, apply_tp_theme};
-use crate::ui::{PillTone, pill_badge, server_color_badge};
+use crate::ui::{PillTone, pill_badge, server_color_badge, text_secondary_size};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, prelude::FluentBuilder as _, px,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Render, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, rems,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -21,16 +23,20 @@ use tokio::sync::mpsc;
 use tp_core::{
     ActiveProfileSession, ActiveProfileStreamEvent, ApiClientConfig, ApproveRequest,
     CHAT_FALLBACK_POLL_DELAY_MS, ChatLiveTurn, ChatMessagesResponse, ChatStreamConnection,
-    ChatStreamEvent, ChatThreadSyncAction, Conversation, DashboardState, DeviceLoginPollResult,
-    EvaluateCapabilitiesOptions, InboxDestination, InboxPriorityFilter, InboxScope, InboxTarget,
-    LanMeOutcome, MultiInboxHub, MultiInboxProfileInput, MultiInboxSnapshot,
-    ProfileConnectionStatus, ProfileStore, Project, ReplyRequest, ServerMeta, ServerMetaProbe,
-    ServerProfile, TpClient, UpsertProfileInput, active_turn_role, apply_done_to_thread,
-    build_compatibility_dismiss_key, encode_hash_segment, evaluate_server_capabilities,
-    latest_readable_assistant_message_id, mark_inbox_target_read, mark_multi_profile_all_read,
-    mark_multi_profile_info_read, merge_scoped_inbox, normalize_profile_url, plan_chat_thread_sync,
-    plan_open_inbox_item, profile_web_url, summarize_profile_switcher,
+    ChatStreamEvent, ChatThreadSyncAction, Conversation, DEFAULT_UI_SCALE_PERCENT, DashboardState,
+    DeviceLoginPollResult, EvaluateCapabilitiesOptions, InboxDestination, InboxPriorityFilter,
+    InboxScope, InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT,
+    MultiInboxHub, MultiInboxProfileInput, MultiInboxSnapshot, ProfileConnectionStatus,
+    ProfileStore, Project, ReplyRequest, ServerMeta, ServerMetaProbe, ServerProfile, TpClient,
+    UpsertProfileInput, active_turn_role, apply_done_to_thread, build_compatibility_dismiss_key,
+    encode_hash_segment, evaluate_server_capabilities, latest_readable_assistant_message_id,
+    mark_inbox_target_read, mark_multi_profile_all_read, mark_multi_profile_info_read,
+    merge_scoped_inbox, normalize_profile_url, normalize_ui_scale_percent, plan_chat_thread_sync,
+    plan_open_inbox_item, profile_web_url, step_ui_scale_down, step_ui_scale_up,
+    summarize_profile_switcher,
 };
+
+gpui_kit::actions!(tp_desktop, [ZoomIn, ZoomOut, ZoomReset]);
 
 pub const TP_APP_VERSION: &str = match option_env!("TP_APP_VERSION") {
     Some(v) => v,
@@ -184,6 +190,8 @@ pub struct DesktopShell {
 
     route: NavRoute,
     theme_preference: ThemePreference,
+    ui_scale_percent: u16,
+    focus_handle: FocusHandle,
     switcher_open: bool,
     compat_modal_open: bool,
     dismissed_compat_keys: HashSet<String>,
@@ -223,6 +231,10 @@ impl DesktopShell {
 
         let store =
             Arc::new(ProfileStore::open_native().unwrap_or_else(|_| ProfileStore::in_memory()));
+        let ui_scale_percent = store.ui_scale_percent();
+        apply_tp_theme(ThemePreference::System, ui_scale_percent, Some(window), cx);
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
         let active_profile = store.active_profile();
         let active_profile_id = active_profile.as_ref().map(|p| p.id.clone());
         let inputs = build_profile_inputs(&store);
@@ -393,9 +405,17 @@ impl DesktopShell {
         ));
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
             if this.theme_preference == ThemePreference::System {
-                apply_tp_theme(ThemePreference::System, Some(window), cx);
+                apply_tp_theme(
+                    ThemePreference::System,
+                    this.ui_scale_percent,
+                    Some(window),
+                    cx,
+                );
                 cx.notify();
             }
+        }));
+        subscriptions.push(cx.on_focus_lost(window, |this, window, cx| {
+            window.focus(&this.focus_handle, cx);
         }));
 
         Self {
@@ -418,6 +438,8 @@ impl DesktopShell {
             active_status_error: None,
             route: NavRoute::Inbox,
             theme_preference: ThemePreference::System,
+            ui_scale_percent,
+            focus_handle,
             switcher_open: false,
             compat_modal_open: false,
             dismissed_compat_keys: HashSet::new(),
@@ -1054,8 +1076,60 @@ impl DesktopShell {
 
     pub(crate) fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.theme_preference = self.theme_preference.next();
-        apply_tp_theme(self.theme_preference, Some(window), cx);
+        apply_tp_theme(
+            self.theme_preference,
+            self.ui_scale_percent,
+            Some(window),
+            cx,
+        );
         cx.notify();
+    }
+
+    pub(crate) fn set_ui_scale(
+        &mut self,
+        percent: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = normalize_ui_scale_percent(percent);
+        if self.ui_scale_percent == next {
+            return;
+        }
+        self.ui_scale_percent = next;
+        let _ = self.store.set_ui_scale_percent(next);
+        apply_tp_theme(
+            self.theme_preference,
+            self.ui_scale_percent,
+            Some(window),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn zoom_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = step_ui_scale_up(self.ui_scale_percent);
+        self.set_ui_scale(next, window, cx);
+    }
+
+    pub(crate) fn zoom_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = step_ui_scale_down(self.ui_scale_percent);
+        self.set_ui_scale(next, window, cx);
+    }
+
+    pub(crate) fn zoom_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_ui_scale(DEFAULT_UI_SCALE_PERCENT, window, cx);
+    }
+
+    fn on_zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_in(window, cx);
+    }
+
+    fn on_zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_out(window, cx);
+    }
+
+    fn on_zoom_reset(&mut self, _: &ZoomReset, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_reset(window, cx);
     }
 
     // ------------------------------------------------------------ Compatibility Banner & Modal
@@ -1065,8 +1139,9 @@ impl DesktopShell {
         cx.notify();
     }
 
-    pub(crate) fn close_compat_modal(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_compat_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.compat_modal_open = false;
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -1122,9 +1197,10 @@ impl DesktopShell {
         cx.notify();
     }
 
-    pub(crate) fn close_profile_modal(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_profile_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mut modal) = self.modal.take() {
             modal.abort_polling();
+            window.focus(&self.focus_handle, cx);
             cx.notify();
         }
     }
@@ -1227,7 +1303,7 @@ impl DesktopShell {
                             if outcome.token_cleared {
                                 modal.saving = false;
                             } else {
-                                shell.finish_save_modal_profile(&outcome.url, cx);
+                                shell.finish_save_modal_profile(&outcome.url, window, cx);
                             }
                         }
                     }
@@ -1376,10 +1452,15 @@ impl DesktopShell {
             self.probe_modal_server(true, window, cx);
             return;
         }
-        self.finish_save_modal_profile(&normalized, cx);
+        self.finish_save_modal_profile(&normalized, window, cx);
     }
 
-    fn finish_save_modal_profile(&mut self, normalized_url: &str, cx: &mut Context<Self>) {
+    fn finish_save_modal_profile(
+        &mut self,
+        normalized_url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(mut modal) = self.modal.take() else {
             return;
         };
@@ -1419,6 +1500,7 @@ impl DesktopShell {
                 self.refresh_cached_profile_inputs();
                 self.sync_hub_profiles();
                 self.switch_active_session_to(Some(&saved.id));
+                window.focus(&self.focus_handle, cx);
             }
             Err(err) => {
                 modal.saving = false;
@@ -1429,7 +1511,7 @@ impl DesktopShell {
         cx.notify();
     }
 
-    pub(crate) fn delete_modal_profile(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn delete_modal_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(modal) = self.modal.as_mut() else {
             return;
         };
@@ -1444,6 +1526,7 @@ impl DesktopShell {
         if let Some(mut taken) = self.modal.take() {
             taken.abort_polling();
         }
+        window.focus(&self.focus_handle, cx);
         let prev_active = self.active_profile_id.clone();
         let _ = self.store.delete(&editing_id);
         let next_active = self.store.active_profile().map(|p| p.id);
@@ -2637,6 +2720,7 @@ impl Render for DesktopShell {
                     profile,
                     report,
                     Some(&route_hash),
+                    window,
                     cx,
                 )),
                 _ => None,
@@ -2645,7 +2729,22 @@ impl Render for DesktopShell {
             None
         };
 
+        let rem_size = window.rem_size();
+
         div()
+            .id("desktop-shell-root")
+            .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if !this.focus_handle.contains_focused(window, cx) {
+                        window.focus(&this.focus_handle, cx);
+                    }
+                }),
+            )
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_zoom_reset))
             .relative()
             .size_full()
             .bg(palette.background)
@@ -2653,7 +2752,7 @@ impl Render for DesktopShell {
             .font_family(theme.typography.sans_family.clone())
             .child(h_flex().size_full().child(sidebar).child(main_area))
             .when(self.switcher_open, |root| {
-                root.child(render_switcher_dropdown(&switcher_summary, cx))
+                root.child(render_switcher_dropdown(&switcher_summary, rem_size, cx))
             })
             .when_some(compat_modal_overlay, |root, ov| root.child(ov))
             .when_some(modal_overlay, |root, ov| root.child(ov))
@@ -2694,8 +2793,12 @@ impl DesktopShell {
             IconName::Sun
         };
 
+        let scale_percent = self.ui_scale_percent;
+        let can_zoom_out = scale_percent > MIN_UI_SCALE_PERCENT;
+        let can_zoom_in = scale_percent < MAX_UI_SCALE_PERCENT;
+
         v_flex()
-            .w(px(256.))
+            .w(rems(17.0))
             .flex_shrink_0()
             .h_full()
             .bg(palette.surface)
@@ -2711,8 +2814,8 @@ impl DesktopShell {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .p_2()
-                    .gap_1()
+                    .p_3()
+                    .gap_1p5()
                     .child(sidebar_nav_item(
                         "nav-inbox",
                         IconName::Inbox,
@@ -2772,10 +2875,10 @@ impl DesktopShell {
                     ))
                     .child(
                         div()
-                            .pt_3()
-                            .pb_1()
-                            .px_2p5()
-                            .text_xs()
+                            .pt_4()
+                            .pb_1p5()
+                            .px_3()
+                            .text_size(text_secondary_size())
                             .font_semibold()
                             .text_color(palette.text_muted)
                             .child("바로가기"),
@@ -2817,18 +2920,20 @@ impl DesktopShell {
             )
             .child(
                 v_flex()
-                    .gap_2()
+                    .flex_shrink_0()
+                    .gap_2p5()
                     .border_t_1()
                     .border_color(palette.border)
-                    .p_3()
+                    .px_3p5()
+                    .py_3()
                     .child(
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(div().size(px(8.)).rounded_full().bg(status_label.1))
+                            .child(div().size(rems(0.55)).rounded_full().bg(status_label.1))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_secondary_size())
                                     .text_color(palette.text_muted)
                                     .truncate()
                                     .child(status_label.0),
@@ -2836,12 +2941,58 @@ impl DesktopShell {
                     )
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(text_secondary_size())
+                                    .text_color(palette.text_muted)
+                                    .child("화면 배율"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("sidebar-zoom-out")
+                                            .secondary()
+                                            .small()
+                                            .disabled(!can_zoom_out)
+                                            .label("-")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.zoom_out(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("sidebar-zoom-reset")
+                                            .ghost()
+                                            .small()
+                                            .label(format!("{scale_percent}%"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.zoom_reset(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("sidebar-zoom-in")
+                                            .secondary()
+                                            .small()
+                                            .disabled(!can_zoom_in)
+                                            .label("+")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.zoom_in(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
                             .items_center()
                             .child(
                                 Button::new("sidebar-theme-toggle")
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .icon(theme_icon)
                                     .label(self.theme_preference.label())
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2853,7 +3004,7 @@ impl DesktopShell {
                                 row.child(
                                     Button::new("sidebar-open-web")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .icon(IconName::ExternalLink)
                                         .label("웹")
                                         .on_click(move |_, _, cx| {
@@ -2875,17 +3026,17 @@ impl DesktopShell {
             .p_6()
             .child(
                 v_flex()
-                    .w(px(460.))
+                    .w(rems(32.))
                     .max_w_full()
-                    .gap_3()
+                    .gap_4()
                     .rounded_xl()
                     .border_1()
                     .border_color(palette.border)
                     .bg(palette.surface)
-                    .p_6()
+                    .p_7()
                     .child(
                         div()
-                            .text_lg()
+                            .text_xl()
                             .font_bold()
                             .text_color(palette.text_main)
                             .child("toothpaste 데스크톱 시작하기"),
@@ -2902,7 +3053,6 @@ impl DesktopShell {
                             .child(
                                 Button::new("onboarding-add-profile")
                                     .primary()
-                                    .small()
                                     .icon(IconName::Plus)
                                     .label("서버 프로필 추가")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2926,25 +3076,25 @@ impl DesktopShell {
 
         v_flex()
             .flex_1()
-            .p_5()
+            .p_6()
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(680.))
+                    .max_w(rems(46.))
                     .mx_auto()
-                    .gap_3()
+                    .gap_4()
                     .rounded_xl()
                     .border_1()
                     .border_color(palette.border)
                     .bg(palette.surface)
-                    .p_5()
+                    .p_6()
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_2p5()
                             .items_center()
                             .child(
                                 div()
-                                    .text_lg()
+                                    .text_xl()
                                     .font_bold()
                                     .text_color(palette.text_main)
                                     .child(label.to_string()),
@@ -2956,7 +3106,7 @@ impl DesktopShell {
                     .child(
                         div()
                             .font_family(theme.typography.mono_family.clone())
-                            .text_xs()
+                            .text_size(text_secondary_size())
                             .text_color(palette.text_muted)
                             .child(hash.to_string()),
                     )
@@ -2965,7 +3115,6 @@ impl DesktopShell {
                             h_flex().pt_1().child(
                                 Button::new("web-route-open")
                                     .primary()
-                                    .small()
                                     .icon(IconName::ExternalLink)
                                     .label("웹에서 열기")
                                     .on_click(move |_, _, cx| {
@@ -2995,10 +3144,10 @@ fn sidebar_nav_item(
         .w_full()
         .items_center()
         .justify_between()
-        .gap_2()
+        .gap_2p5()
         .rounded_lg()
-        .px_2p5()
-        .py_2()
+        .px_3()
+        .py_2p5()
         .bg(if active {
             palette.primary_scale.s50
         } else {
@@ -3013,9 +3162,9 @@ fn sidebar_nav_item(
         .on_click(on_click)
         .child(
             h_flex()
-                .gap_2()
+                .gap_2p5()
                 .items_center()
-                .child(icon)
+                .child(Icon::new(icon).size(rems(1.1)))
                 .child(div().text_sm().font_medium().child(label.to_string())),
         )
         .when_some(trailing, |row, el| row.child(el))

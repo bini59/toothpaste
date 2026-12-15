@@ -1,6 +1,8 @@
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
-use crate::ui::{PillTone, format_relative_time, pill_badge, server_color_badge};
+use crate::ui::{
+    PillTone, format_relative_time, pill_badge, server_color_badge, text_secondary_size,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -10,7 +12,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, rems,
 };
 use tokio::task::AbortHandle;
 use tp_core::{
@@ -134,19 +136,19 @@ pub fn render_chat_view(
         .flex_wrap()
         .justify_between()
         .items_center()
-        .gap_2()
-        .px_5()
-        .py_3()
+        .gap_3()
+        .px_6()
+        .py_3p5()
         .border_b_1()
         .border_color(palette.border)
         .bg(palette.surface)
         .child(
             h_flex()
-                .gap_2()
+                .gap_2p5()
                 .items_center()
                 .child(
                     div()
-                        .text_lg()
+                        .text_xl()
                         .font_bold()
                         .text_color(palette.text_main)
                         .child("프로젝트 채팅"),
@@ -162,7 +164,6 @@ pub fn render_chat_view(
                 .child(
                     Button::new("chat-refresh")
                         .secondary()
-                        .small()
                         .icon(IconName::RefreshCw)
                         .label("새로고침")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -173,7 +174,6 @@ pub fn render_chat_view(
                     row.child(
                         Button::new("chat-open-web")
                             .primary()
-                            .small()
                             .icon(IconName::ExternalLink)
                             .label("웹에서 열기")
                             .on_click(move |_, _, cx| {
@@ -240,9 +240,9 @@ fn render_left_pane(
                 } else {
                     palette.text_muted
                 })
-                .px_2p5()
-                .py_1()
-                .text_xs()
+                .px_3()
+                .py_1p5()
+                .text_size(text_secondary_size())
                 .font_semibold()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_chat_project(pid.clone(), None, cx);
@@ -256,14 +256,14 @@ fn render_left_pane(
         .flex_1()
         .min_h_0()
         .overflow_y_scrollbar()
-        .p_2()
-        .gap_1();
+        .p_2p5()
+        .gap_1p5();
 
     if state.projects_loading && state.projects.is_empty() {
         conv_list = conv_list.child(
             div()
                 .p_3()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.text_muted)
                 .child("프로젝트를 불러오는 중…"),
         );
@@ -271,7 +271,7 @@ fn render_left_pane(
         conv_list = conv_list.child(
             div()
                 .p_3()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.danger.s700)
                 .child(err.clone()),
         );
@@ -279,7 +279,7 @@ fn render_left_pane(
         conv_list = conv_list.child(
             div()
                 .p_3()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.text_muted)
                 .child("등록된 프로젝트가 없어요."),
         );
@@ -287,7 +287,7 @@ fn render_left_pane(
         conv_list = conv_list.child(
             div()
                 .p_3()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.text_muted)
                 .child("대화 목록을 불러오는 중…"),
         );
@@ -295,14 +295,18 @@ fn render_left_pane(
         conv_list = conv_list.child(
             div()
                 .p_3()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.danger.s700)
                 .child(err.clone()),
         );
     } else if state.conversations.is_empty() {
-        conv_list = conv_list.child(div().p_3().text_xs().text_color(palette.text_muted).child(
-            "아직 대화가 없어요. 아래 입력창에서 새 대화를 시작하거나 '새 대화'를 누르세요.",
-        ));
+        conv_list = conv_list.child(
+            div()
+                .p_3()
+                .text_size(text_secondary_size())
+                .text_color(palette.text_muted)
+                .child("아직 대화가 없어요. 아래 입력창에서 새 대화를 시작하거나 '새 대화'를 누르세요."),
+        );
     } else {
         for (idx, conv) in state.conversations.iter().enumerate() {
             let cid = conv.id.clone();
@@ -320,7 +324,7 @@ fn render_left_pane(
                 v_flex()
                     .id(("chat-conv-item", idx))
                     .cursor_pointer()
-                    .gap_1()
+                    .gap_1p5()
                     .rounded_lg()
                     .border_1()
                     .border_color(if active {
@@ -334,8 +338,8 @@ fn render_left_pane(
                         gpui_kit::transparent_black()
                     })
                     .hover(|s| if active { s } else { s.bg(palette.grey.s50) })
-                    .px_2p5()
-                    .py_2()
+                    .px_3()
+                    .py_2p5()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_chat_conversation(cid.clone(), cx);
                     }))
@@ -343,13 +347,13 @@ fn render_left_pane(
                         h_flex()
                             .justify_between()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_xs()
+                                    .text_sm()
                                     .font_semibold()
                                     .text_color(if active {
                                         palette.primary
@@ -379,7 +383,7 @@ fn render_left_pane(
                             col.child(
                                 div()
                                     .truncate()
-                                    .text_xs()
+                                    .text_size(text_secondary_size())
                                     .text_color(palette.text_muted)
                                     .child(prev.to_string()),
                             )
@@ -389,7 +393,7 @@ fn render_left_pane(
                         h_flex()
                             .justify_between()
                             .items_center()
-                            .text_xs()
+                            .text_size(text_secondary_size())
                             .text_color(palette.text_muted)
                             .child(conv.repo.clone())
                             .child(time_label),
@@ -399,7 +403,7 @@ fn render_left_pane(
     }
 
     v_flex()
-        .w(px(280.))
+        .w(rems(19.5))
         .flex_shrink_0()
         .h_full()
         .border_r_1()
@@ -407,8 +411,8 @@ fn render_left_pane(
         .bg(palette.surface)
         .child(
             v_flex()
-                .gap_2()
-                .p_3()
+                .gap_2p5()
+                .p_3p5()
                 .border_b_1()
                 .border_color(palette.border)
                 .child(
@@ -417,7 +421,7 @@ fn render_left_pane(
                         .items_center()
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(text_secondary_size())
                                 .font_semibold()
                                 .text_color(palette.text_muted)
                                 .child("프로젝트"),
@@ -425,7 +429,7 @@ fn render_left_pane(
                         .child(
                             Button::new("chat-new-conv")
                                 .secondary()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Plus)
                                 .loading(state.creating_conversation)
                                 .disabled(
@@ -475,8 +479,8 @@ fn render_thread_pane(
         .flex_1()
         .min_h_0()
         .overflow_y_scrollbar()
-        .p_5()
-        .gap_3();
+        .p_6()
+        .gap_4();
 
     if let Some(err) = &state.thread_error {
         timeline = timeline.child(
@@ -485,8 +489,8 @@ fn render_thread_pane(
                 .border_1()
                 .border_color(palette.danger.s200)
                 .bg(palette.danger.s50)
-                .p_3()
-                .text_xs()
+                .p_3p5()
+                .text_size(text_secondary_size())
                 .text_color(palette.danger.s800)
                 .child(err.clone()),
         );
@@ -495,7 +499,7 @@ fn render_thread_pane(
     if state.thread_loading && state.thread.is_none() {
         timeline = timeline.child(
             div()
-                .text_xs()
+                .text_sm()
                 .text_color(palette.text_muted)
                 .child("메시지를 불러오는 중…"),
         );
@@ -513,8 +517,8 @@ fn render_thread_pane(
                     .border_1()
                     .border_color(palette.border)
                     .bg(palette.surface)
-                    .p_4()
-                    .text_xs()
+                    .p_5()
+                    .text_sm()
                     .text_color(palette.text_muted)
                     .child("아직 메시지가 없어요. 아래에서 첫 메시지를 보내 보세요."),
             );
@@ -531,8 +535,8 @@ fn render_thread_pane(
                 .border_1()
                 .border_color(palette.border)
                 .bg(palette.surface)
-                .p_4()
-                .text_xs()
+                .p_5()
+                .text_sm()
                 .text_color(palette.text_muted)
                 .child("왼쪽에서 대화를 선택하거나, 아래 입력창에 메시지를 입력해 새 대화를 시작하세요."),
         );
@@ -552,12 +556,12 @@ fn render_thread_pane(
     let can_send = state.can_send();
 
     let composer = v_flex()
-        .gap_2()
+        .gap_2p5()
         .border_t_1()
         .border_color(palette.border)
         .bg(palette.surface)
-        .px_4()
-        .py_3()
+        .px_5()
+        .py_4()
         .when_some(state.send_error.clone(), |col, err| {
             col.child(
                 div()
@@ -565,14 +569,14 @@ fn render_thread_pane(
                     .border_1()
                     .border_color(palette.danger.s200)
                     .bg(palette.danger.s50)
-                    .px_3()
-                    .py_1p5()
-                    .text_xs()
+                    .px_3p5()
+                    .py_2()
+                    .text_size(text_secondary_size())
                     .text_color(palette.danger.s800)
                     .child(err),
             )
         })
-        .child(Textarea::new(composer_input).h(px(76.)))
+        .child(Textarea::new(composer_input).h(rems(5.5)))
         .child(
             h_flex()
                 .justify_between()
@@ -580,7 +584,7 @@ fn render_thread_pane(
                 .gap_2()
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(text_secondary_size())
                         .text_color(palette.text_muted)
                         .child(format!(
                             "Enter 또는 {}로 전송 · Shift+Enter 줄바꿈 · 이미지 주석·HTML 아티팩트는 웹에서 열기",
@@ -589,14 +593,13 @@ fn render_thread_pane(
                 )
                 .child(
                     h_flex()
-                        .gap_1p5()
+                        .gap_2()
                         .items_center()
                         .when(is_streaming, |row| {
                             row.child(
                                 Button::new("chat-stop-btn")
                                     .danger()
                                     .outline()
-                                    .small()
                                     .loading(state.stopping)
                                     .disabled(state.stopping)
                                     .label("중지")
@@ -608,7 +611,6 @@ fn render_thread_pane(
                         .child(
                             Button::new("chat-send-btn")
                                 .primary()
-                                .small()
                                 .loading(state.sending)
                                 .disabled(!can_send)
                                 .label("전송")
@@ -629,8 +631,8 @@ fn render_thread_pane(
                 .justify_between()
                 .items_center()
                 .gap_2()
-                .px_5()
-                .py_2p5()
+                .px_6()
+                .py_3()
                 .border_b_1()
                 .border_color(palette.border)
                 .bg(palette.surface)
@@ -640,7 +642,7 @@ fn render_thread_pane(
                         .items_center()
                         .child(
                             div()
-                                .text_sm()
+                                .text_base()
                                 .font_semibold()
                                 .text_color(palette.text_main)
                                 .child(thread_title),
@@ -653,7 +655,7 @@ fn render_thread_pane(
                     row.child(
                         Button::new("chat-thread-web-link")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .icon(IconName::ExternalLink)
                             .label("웹에서 고급 기능 열기")
                             .on_click(move |_, _, cx| {
@@ -702,8 +704,8 @@ fn render_chat_message(
 
     let mut card = v_flex()
         .w_full()
-        .max_w(px(860.))
-        .gap_2()
+        .max_w(rems(58.))
+        .gap_2p5()
         .rounded_xl()
         .border_1()
         .border_color(if msg.failed {
@@ -718,7 +720,7 @@ fn render_chat_message(
         } else {
             palette.surface
         })
-        .p_3p5()
+        .p_4()
         .child(
             h_flex()
                 .justify_between()
@@ -744,7 +746,7 @@ fn render_chat_message(
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(text_secondary_size())
                         .text_color(palette.text_muted)
                         .child(time_label),
                 ),
@@ -770,32 +772,36 @@ fn render_chat_message(
     }
 
     if web_only && let Some(url) = web_url.map(str::to_string) {
-        card =
-            card.child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(palette.info.s200)
-                    .bg(palette.info.s50)
-                    .px_2p5()
-                    .py_1p5()
-                    .child(div().text_xs().text_color(palette.info.s800).child(
-                        "HTML 아티팩트 미리보기 및 이미지 주석 편집은 웹에서 사용할 수 있어요.",
-                    ))
-                    .child(
-                        Button::new(("msg-open-web", msg_idx))
-                            .secondary()
-                            .xsmall()
-                            .icon(IconName::ExternalLink)
-                            .label("웹에서 열기")
-                            .on_click(move |_, _, cx| {
-                                cx.open_url(&url);
-                            }),
-                    ),
-            );
+        card = card.child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.info.s200)
+                .bg(palette.info.s50)
+                .px_3()
+                .py_2()
+                .child(
+                    div()
+                        .text_size(text_secondary_size())
+                        .text_color(palette.info.s800)
+                        .child(
+                            "HTML 아티팩트 미리보기 및 이미지 주석 편집은 웹에서 사용할 수 있어요.",
+                        ),
+                )
+                .child(
+                    Button::new(("msg-open-web", msg_idx))
+                        .secondary()
+                        .small()
+                        .icon(IconName::ExternalLink)
+                        .label("웹에서 열기")
+                        .on_click(move |_, _, cx| {
+                            cx.open_url(&url);
+                        }),
+                ),
+        );
     }
 
     card.into_any_element()
@@ -817,13 +823,13 @@ fn render_live_turn_bubble(
 
     let mut card = v_flex()
         .w_full()
-        .max_w(px(860.))
-        .gap_2()
+        .max_w(rems(58.))
+        .gap_2p5()
         .rounded_xl()
         .border_1()
         .border_color(palette.primary_scale.s300)
         .bg(palette.surface)
-        .p_3p5()
+        .p_4()
         .child(
             h_flex()
                 .justify_between()
@@ -862,7 +868,7 @@ fn render_live_turn_bubble(
                     Button::new("live-turn-stop")
                         .danger()
                         .outline()
-                        .xsmall()
+                        .small()
                         .loading(stopping)
                         .disabled(stopping)
                         .label("중지")
@@ -873,7 +879,7 @@ fn render_live_turn_bubble(
         );
 
     if !live.tools.is_empty() {
-        let mut tools_col = v_flex().gap_1();
+        let mut tools_col = v_flex().gap_1p5();
         for tool in live.tools.iter().rev().take(6).rev() {
             let tone = match tool.status {
                 ChatToolStatus::Running => PillTone::Info,
@@ -884,7 +890,7 @@ fn render_live_turn_bubble(
                 h_flex()
                     .gap_1p5()
                     .items_center()
-                    .text_xs()
+                    .text_size(text_secondary_size())
                     .child(pill_badge(tool.status.label(), tone, &palette, None))
                     .child(
                         div()
@@ -911,7 +917,7 @@ fn render_live_turn_bubble(
     if live.text.trim().is_empty() {
         card = card.child(
             div()
-                .text_xs()
+                .text_sm()
                 .text_color(palette.text_muted)
                 .child("응답을 생성하고 있어요…"),
         );
@@ -970,15 +976,15 @@ fn render_markdown_body(
                             h_flex()
                                 .justify_between()
                                 .items_center()
-                                .px_3()
-                                .py_1()
+                                .px_3p5()
+                                .py_1p5()
                                 .border_b_1()
                                 .border_color(palette.border)
                                 .bg(palette.grey.s50)
                                 .child(
                                     div()
                                         .font_family(theme.typography.mono_family.clone())
-                                        .text_xs()
+                                        .text_size(text_secondary_size())
                                         .font_semibold()
                                         .text_color(palette.text_muted)
                                         .child(lang_label),
@@ -987,7 +993,7 @@ fn render_markdown_body(
                                     row.child(
                                         Button::new((html_id.clone(), elem_idx))
                                             .link()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::ExternalLink)
                                             .label("HTML 아티팩트 · 웹에서 열기")
                                             .on_click(move |_, _, cx| {
@@ -999,10 +1005,10 @@ fn render_markdown_body(
                         .child(
                             div()
                                 .id((scroll_id, elem_idx))
-                                .p_3()
+                                .p_3p5()
                                 .overflow_x_scrollbar()
                                 .font_family(theme.typography.mono_family.clone())
-                                .text_xs()
+                                .text_size(text_secondary_size())
                                 .text_color(palette.text_main)
                                 .child(code),
                         ),
