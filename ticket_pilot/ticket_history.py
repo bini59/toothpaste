@@ -18,17 +18,19 @@ from .staging import configuration_error
 
 # The general events log also has process errors, command lines and other operational detail.
 SYSTEM_EVENTS = {
-    "abandoned", "adopt", "agent_exit", "agent_timeout", "approve", "assign", "check_fail", "check_override",
+    "abandoned", "adopt", "agent_exit", "agent_limit", "agent_timeout", "approve", "assign", "check_fail", "check_override",
     "conflict", "conflict_rework", "deploy", "dispatch", "merge", "milestone", "release", "retarget", "review_override",
     "rework", "rework_cap", "skip", "stage", "unblock", "violation", "ws_set_blocked",
 }
-BLOCK_CAUSES = {"agent_exit", "agent_timeout", "check_fail", "rework_cap", "violation", "ws_set_blocked"}
-EXIT_CAUSES = {"agent_exit", "agent_timeout"}
+BLOCK_CAUSES = {"agent_exit", "agent_limit", "agent_timeout", "check_fail", "rework_cap", "violation", "ws_set_blocked"}
+EXIT_CAUSES = {"agent_exit", "agent_limit", "agent_timeout"}
 # Some records have whole-second timestamps and no shared sequence number.
 TIMELINE_ORDER = {"instruction": -4, "run": -3, "execution": -2, "pr": -1}
 RETAINED_TEXT_LIMIT = 64_000
 EXIT_REASON = re.compile(
-    r"(?m)^\(?(agent (?:stopped after \d+ min \(agent_max_min\)|exited \(code (?:-?\d+|None)\))"
+    r"(?m)^\(?(agent (?:stopped after \d+ min \(agent_max_min\)"
+    r"|stopped after exceeding [^\n;]+"
+    r"|exited \(code (?:-?\d+|None)\))"
     r" without marking the PR ready)(?:; log [^\n]*)?\)?$"
 )
 
@@ -52,7 +54,7 @@ def _instructions(t):
 
 def _legacy_block(row, blocks):
     kind, message = row["kind"], row["message"] or ""
-    if kind in ("agent_exit", "agent_timeout") and ": BLOCKED:" not in message:
+    if kind in ("agent_exit", "agent_limit", "agent_timeout") and ": BLOCKED:" not in message:
         return None
     if kind == "check_fail" and not message.endswith("-> asked the owner"):
         return None
@@ -64,7 +66,7 @@ def _legacy_block(row, blocks):
         if saved is None or abs(saved - at) > 1:
             continue
         body = block["body"] or ""
-        if kind in ("agent_exit", "agent_timeout") and not body.startswith(message.split(": BLOCKED:", 1)[1].strip()):
+        if kind in ("agent_exit", "agent_limit", "agent_timeout") and not body.startswith(message.split(": BLOCKED:", 1)[1].strip()):
             continue
         if kind == "rework_cap" and "계속 / 방향 변경 / 그만두기?" not in body:
             continue
@@ -82,6 +84,8 @@ def _system_text(row):
         return "완료 신호 없이 에이전트가 종료됐어요." if ": BLOCKED" in message else message
     if kind == "agent_timeout":
         return "제한 시간을 지나 에이전트를 중단했어요."
+    if kind == "agent_limit":
+        return "툴콜·토큰 상한을 초과해 에이전트를 중단했어요."
     if kind == "dispatch":
         return None  # repo/worktree and execution are already available in structured records
     return message

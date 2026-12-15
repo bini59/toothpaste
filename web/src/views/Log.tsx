@@ -7,7 +7,7 @@ import type { AutomationsResponse, EventRow, State } from "../types";
 import { useMonitoringData } from "./useMonitoringData";
 
 const kindStatus = (k: string): Status =>
-  k === "error" || k === "violation" || k === "agent_timeout" ? "danger" : k === "dispatch" || k === "tagged" || k === "asana_write" ? "info" : k === "stage" ? "success" : "draft";
+  k === "error" || k === "violation" || k === "agent_timeout" || k === "agent_limit" ? "danger" : k === "dispatch" || k === "tagged" || k === "asana_write" ? "info" : k === "stage" ? "success" : "draft";
 const runStatus = (st: string): Status => (/skip/.test(st) ? "warning" : /fail|error/.test(st) ? "danger" : /complete|done|success/.test(st) ? "success" : "info");
 
 export function Log({ s, jobRole, syncing }: { s: State; jobRole?: Role; syncing: boolean }) {

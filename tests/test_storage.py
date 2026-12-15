@@ -43,7 +43,7 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(main.execute("PRAGMA journal_mode").fetchone()[0], "wal")
         self.assertEqual(main.execute("PRAGMA busy_timeout").fetchone()[0], 30000)
         self.assertEqual(main.execute("PRAGMA foreign_keys").fetchone()[0], 1)
-        self.assertEqual(main.execute("PRAGMA user_version").fetchone()[0], 1)
+        self.assertEqual(main.execute("PRAGMA user_version").fetchone()[0], schema.SCHEMA_VERSION)
         self.assertIsInstance(main.execute("SELECT 1").fetchone(), sqlite3.Row)
         self.assertFalse(main.in_transaction)
         self.assertEqual(config_runtime.settings()["asana_tag"], "tp")
@@ -348,7 +348,7 @@ class StorageTest(unittest.TestCase):
             """)
 
         con = self.open_db()
-        self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 1)
+        self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], schema.SCHEMA_VERSION)
         self.assertEqual(con.execute("PRAGMA foreign_keys").fetchone()[0], 1)
         self.assertEqual(con.execute("PRAGMA foreign_key_check").fetchall(), [])
 
@@ -401,7 +401,23 @@ class StorageTest(unittest.TestCase):
         # Re-opening is idempotent
         connection.close_db(con)
         reopened = self.open_db()
-        self.assertEqual(reopened.execute("PRAGMA user_version").fetchone()[0], 1)
+        self.assertEqual(reopened.execute("PRAGMA user_version").fetchone()[0], schema.SCHEMA_VERSION)
+
+    def test_v1_db_migrates_runs_check_constraint_for_agent_limit(self):
+        # Simulate an existing user_version=1 DB whose runs CHECK constraint predates 'agent_limit'.
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path)) as raw:
+            old_schema = schema.SCHEMA.replace(", 'agent_limit'", "")
+            raw.executescript(old_schema)
+            raw.execute("INSERT INTO tickets(gid, key, name) VALUES ('t1', 'TP-1', 'task')")
+            raw.execute("INSERT INTO runs(id, ticket_gid, repo, ws_status, state) VALUES (1, 't1', 'app', 'in-progress', 'active')")
+            raw.execute("PRAGMA user_version = 1")
+            raw.commit()
+
+        con = self.open_db()
+        self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], schema.SCHEMA_VERSION)
+        con.execute("UPDATE runs SET ws_status='todo', block_reason='agent_limit' WHERE id=1")
+        self.assertEqual(con.execute("SELECT block_reason FROM runs WHERE id=1").fetchone()[0], "agent_limit")
 
     def test_create_rebuild_table_handles_inline_comments_and_table_constraints(self):
         with closing(sqlite3.connect(":memory:")) as con:

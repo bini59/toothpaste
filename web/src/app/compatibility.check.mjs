@@ -431,6 +431,8 @@ test("compatibility status evaluation, capability Korean mapping, dismissal, SW 
             clone_root: "/tmp/clones",
             branch_prefix: "tp/",
             agent_max_min: 60,
+            agent_max_tool_calls: 300,
+            agent_max_tokens: 40000000,
             agent_asana_write: true,
             asana_tag: "tp",
             owner_name: "demo",

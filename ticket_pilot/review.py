@@ -281,6 +281,7 @@ def escalate_rework(con, t, cap, dry_run=False, log=print) -> bool:
 HANDOFF_AGENT_MSG_MAX_CHARS = 800
 BLOCK_REASON_LABEL = {
     BlockReason.AGENT_TIMEOUT: "agent_timeout",
+    BlockReason.AGENT_LIMIT: "agent_limit",
     BlockReason.AGENT_EXIT: "agent_exit",
     BlockReason.REWORK_CAP: "rework_cap",
     BlockReason.CHECK_FAIL: "check_fail",

@@ -77,7 +77,7 @@ export const ROLES = {
     label: "배차 담당",
     re: /dispatch/i,
     kinds: ["tagged", "assign", "dispatch", "adopt", "rework", "rework_cap", "conflict_rework", "unblock", "abandoned",
-      "agent_exit", "agent_timeout", "violation", "asana_write"],
+      "agent_exit", "agent_limit", "agent_timeout", "violation", "asana_write"],
     err: /^cmd_\w*dispatch|github issues|worktree create failed|launch failed/,
   },
   reviews: { label: "리뷰어", re: /review/i, kinds: ["review", "conflict", "retarget"], err: /^(cmd_\w*review|gh pr list|retarget)\b/ },
