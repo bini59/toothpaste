@@ -4,7 +4,9 @@ pub mod chat;
 pub mod client;
 pub mod error;
 pub mod inbox;
+pub mod milestone;
 pub mod profile;
+pub mod release;
 pub mod session;
 pub mod sse;
 pub mod types;
@@ -17,7 +19,8 @@ pub use board::{
     BoardMilestoneGroup, BoardSnapshot, BoardSummary, DONE_KEEP_DAYS, DROPPABLE_STAGES,
     PENDING_STAGES, RepoBadge, RepoOption, StageTone, TicketCardContext, available_board_projects,
     build_board_snapshot, build_project_board_snapshot, compute_ticket_card_context,
-    encode_hash_segment, format_repo_badges, group_board_tickets, is_milestone_ticket, is_overdue,
+    decode_hash_segment, encode_hash_segment, format_repo_badges, group_board_tickets,
+    is_milestone_ticket, is_overdue,
     is_stale_done, milestone_repo, on_board, project_label, stage_meta, ticket_in_project,
     verdict_meta,
 };
@@ -49,6 +52,19 @@ pub use inbox::{
     notification_kind_label, plan_open_inbox_item, profile_web_url, resolve_inbox_destination,
     resolve_notification_priority, sanitize_inbox_href, summarize_profile_inbox,
     summarize_profile_switcher,
+};
+pub use milestone::{
+    MILESTONE_COLUMNS, MilestoneColumnId, MilestoneColumnSpec, MilestoneData, MilestonesSnapshot,
+    build_milestones_snapshot, dev_server_url_for_base, extract_milestones, find_milestone,
+    milestone_branch, milestone_column_index, milestone_column_tone, milestone_tag_from_state,
+    short_milestone_repo,
+};
+pub use release::{
+    DeployRule, LIVE_RELEASE_STATUSES, ReleaseCandidate, RuleProd, RuleStaging,
+    build_release_candidates, bump_tone, diff_verdict_meta, is_live_release,
+    latest_pr_for_ticket, live_release_of, note_level_meta, parse_deploy_rules, parse_diff_items,
+    parse_release_prs, pending_diff_items, preview_next_version, release_at_from_state,
+    release_bump, release_status_meta,
 };
 pub use profile::{
     ApiClientConfig, ConfigBackend, DEFAULT_KEYRING_SERVICE, DEFAULT_UI_SCALE_PERCENT,

@@ -1,4 +1,4 @@
-use crate::shell::DesktopShell;
+use crate::shell::{DesktopShell, NavRoute};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{PillTone, pill_badge, server_color_badge, text_secondary_size};
 use chrono::Utc;
@@ -50,7 +50,7 @@ impl BoardViewState {
     }
 }
 
-fn tone_to_pill(tone: StageTone) -> PillTone {
+pub(crate) fn tone_to_pill(tone: StageTone) -> PillTone {
     match tone {
         StageTone::Neutral => PillTone::Neutral,
         StageTone::Primary => PillTone::Primary,
@@ -123,13 +123,6 @@ fn render_board_inner(
         .map(|k| format!("#board/{}", encode_hash_segment(k)))
         .unwrap_or_else(|| "#board".to_string());
     let board_web_url = profile.map(|p| profile_web_url(p, Some(&web_hash)));
-    let milestones_web_url = profile.map(|p| {
-        let hash = match scoped_project {
-            Some(proj) => format!("#projects/{}/milestones", encode_hash_segment(&proj.id)),
-            None => "#milestones".to_string(),
-        };
-        profile_web_url(p, Some(&hash))
-    });
 
     let header = scoped_project.is_none().then(|| {
         h_flex()
@@ -280,23 +273,26 @@ fn render_board_inner(
             ));
         }
     }
-    if snapshot.summary.hidden_milestone_subtasks > 0
-        && let Some(ms_url) = milestones_web_url
-    {
+    if snapshot.summary.hidden_milestone_subtasks > 0 {
         has_filter_bar = true;
         let label = format!(
-            "마일스톤 하위작업 {}개 (웹에서 열기)",
+            "마일스톤 하위작업 {}개 보기",
             snapshot.summary.hidden_milestone_subtasks
         );
         filter_bar = filter_bar.child(
             Button::new("board-hidden-ms")
                 .link()
                 .small()
-                .icon(IconName::ExternalLink)
+                .icon(IconName::Network)
                 .label(label)
-                .on_click(move |_, _, cx| {
-                    cx.open_url(&ms_url);
-                }),
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_route(
+                        NavRoute::Milestones {
+                            milestone_gid: None,
+                        },
+                        cx,
+                    );
+                })),
         );
     }
 
@@ -597,7 +593,7 @@ fn render_board_column(
             match item {
                 BoardItem::Milestone(group) => {
                     cards = cards.child(render_milestone_card(
-                        card_id, group, profile, now, &palette,
+                        card_id, group, now, &palette, cx,
                     ));
                 }
                 BoardItem::Ticket(ticket) => {
@@ -682,16 +678,13 @@ fn render_board_column(
 fn render_milestone_card(
     card_id: usize,
     group: &BoardMilestoneGroup,
-    profile: Option<&ServerProfile>,
     now: chrono::DateTime<Utc>,
     palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let (stage_label, stage_tone) = stage_meta(&group.stage);
     let overdue = is_overdue(group.due_on.as_deref(), now);
-    let ms_hash = format!("#milestones/{}", encode_hash_segment(&group.parent_gid));
-    let web_url = profile
-        .map(|p| profile_web_url(p, Some(&ms_hash)))
-        .or_else(|| group.url.clone());
+    let parent_gid = group.parent_gid.clone();
 
     let mut top_row = h_flex().flex_wrap().items_center().gap_1p5();
     if let Some(ext_url) = group.url.clone() {
@@ -766,27 +759,30 @@ fn render_milestone_card(
                 .child(group.title.clone()),
         )
         .when(!group.repo_badges.is_empty(), |col| col.child(badges_row))
-        .when_some(web_url, |col, url| {
+        .child({
             let btn = if group.stage == "ms_hold" {
-                Button::new(("ms-open-web", card_id)).primary()
+                Button::new(("ms-open-detail", card_id)).primary()
             } else {
-                Button::new(("ms-open-web", card_id)).secondary()
+                Button::new(("ms-open-detail", card_id)).secondary()
             };
-            col.child(
-                btn.small()
-                    .w_full()
-                    .icon(IconName::ExternalLink)
-                    .label("웹에서 열기")
-                    .on_click(move |_, _, cx| {
-                        cx.open_url(&url);
-                    }),
-            )
+            btn.small()
+                .w_full()
+                .icon(IconName::Network)
+                .label("마일스톤 열기")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_route(
+                        NavRoute::Milestones {
+                            milestone_gid: Some(parent_gid.clone()),
+                        },
+                        cx,
+                    );
+                }))
         })
         .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_ticket_card(
+pub(crate) fn render_ticket_card(
     card_id: usize,
     ticket: &Ticket,
     dashboard: &DashboardState,
@@ -1316,7 +1312,7 @@ fn render_ticket_card(
         .into_any_element()
 }
 
-fn filter_chip(
+pub(crate) fn filter_chip(
     id: impl Into<gpui_kit::ElementId>,
     label: &str,
     active: bool,
