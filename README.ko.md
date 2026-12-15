@@ -15,7 +15,7 @@
 
 ---
 
-**toothpaste**는 **Asana**, **GitHub Issues**, **Notion** 티켓을 받아 격리된 git worktree에서 헤드리스 코딩 에이전트(**Claude Code** `claude`, **Codex** `codex`, **Antigravity** `agy` — 본인 CLI 로그인 사용)를 실행하는 로컬 파이프라인 오케스트레이터입니다. 모든 PR은 호스트 격리 검증(`tp check`)과 AI 코드 리뷰를 거친 뒤 로컬 대시보드(`http://127.0.0.1:3032`)에서 사람의 승인으로 머지·배포됩니다.
+**toothpaste**는 **Asana**, **GitHub Issues**, **Notion** 티켓을 받아 격리된 git worktree에서 헤드리스 코딩 에이전트(**Claude Code** `claude`, **Codex** `codex`, **Antigravity** `agy` — 본인 CLI 로그인 사용)를 실행하는 로컬 파이프라인 오케스트레이터입니다. 모든 PR은 호스트 격리 검증(`tp check`)과 AI 코드 리뷰를 거친 뒤 로컬 대시보드(`http://127.0.0.1:43032`)에서 사람의 승인으로 머지·배포됩니다.
 
 - **의존성 없는 호스트 런타임**: Python 3.11+ 표준 라이브러리 전용, SQLite(`data/tp.db`), `git`, `gh`만 필요하며, 릴리즈에 빌드된 UI(`web/dist`)가 포함돼 실행에 Node.js가 필요하지 않습니다.
 - **이벤트 기반 즉시 깨우기 + 안전 틱**: 상태 변화 시 `tp wake`가 1~2초 내로 다음 단계를 깨우고, 1분 주기 `tp tick`이 안전망 역할을 합니다.
@@ -197,7 +197,7 @@ gh repo clone bini59/toothpaste ~/tp-work/app
 ~/tp-work/app/bin/tp setup
 ```
 
-`tp setup`은 사전 요구사항을 점검하고 Node 없이 `web/dist`를 준비한 뒤 대시보드와 1분 주기 `tp tick` 서비스를 등록해 `http://127.0.0.1:3032/#start` 온보딩 화면을 엽니다:
+`tp setup`은 사전 요구사항을 점검하고 Node 없이 `web/dist`를 준비한 뒤 대시보드와 1분 주기 `tp tick` 서비스를 등록해 `http://127.0.0.1:43032/#start` 온보딩 화면을 엽니다:
 
 1. **Asana 연결** *(선택)* — Personal Access Token을 저장하거나 GitHub Issues·Notion만 사용할 경우 비활성화합니다.
 2. **GitHub 연결** — Device Flow로 계정을 인증합니다.

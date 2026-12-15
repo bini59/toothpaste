@@ -49,6 +49,7 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(config_runtime.settings()["asana_tag"], "tp")
         self.assertTrue(records.meta_get(main, "roots_pinned"))
         self.assertTrue(records.meta_get(main, "tags_pinned"))
+        self.assertTrue(records.meta_get(main, "port_pinned"))
         self.assertIsNone(records.meta_get(main, "config_imported"))
         records.meta_set(main, "example", {"retained": True})
         main.commit()
@@ -129,18 +130,19 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(settings["worktree_root"], "~/ticket-pilot/worktrees")
         self.assertEqual(settings["asana_tag"], "custom")
         self.assertEqual(settings["milestone_tag"], "orca-milestone")
+        self.assertEqual(settings["dashboard_port"], 3032)
         self.assertEqual(config_runtime.project_map()["projects"][0]["id"], "web")
         self.assertEqual(tuple(con.execute("SELECT stage,done_at FROM tickets").fetchone()), ("done", "2026-10-01"))
         self.assertEqual(tuple(con.execute("SELECT ticket_gid,repo,state FROM runs").fetchone()), ("old", "shop", "finished"))
         self.assertEqual(tuple(con.execute("SELECT title,project_id,read_id FROM chat_conversations").fetchone()),
                          ("기존 채팅", "web", 1))
         events = [tuple(row) for row in con.execute("SELECT kind,message FROM events ORDER BY id")]
-        self.assertEqual([kind for kind, _ in events], ["old", "config", "config", "config", "config"])
+        self.assertEqual([kind for kind, _ in events], ["old", "config", "config", "config", "config", "config"])
         self.assertEqual(events[0], ("old", "retained"))
-        for (_, message), marker in zip(events[1:], ("TP-91", "settings.json", "TP-121", "TP-184")):
+        for (_, message), marker in zip(events[1:], ("TP-91", "settings.json", "TP-121", "TP-184", "TOOTHPASTE-356")):
             self.assertIn(marker, message)
         self.assertEqual([row[0] for row in con.execute("SELECT k FROM meta ORDER BY k")],
-                         ["config_imported", "roots_pinned", "tags_pinned"])
+                         ["config_imported", "port_pinned", "roots_pinned", "tags_pinned"])
         self.assertEqual(len(list((self.path.parent / "backups").glob("config-*.json"))), 1)
 
     def test_failed_backfill_rolls_back_added_columns_and_retries(self):

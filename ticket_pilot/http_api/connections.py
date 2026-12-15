@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import urllib.error
 import urllib.parse
@@ -16,6 +17,7 @@ from .. import config as G
 from .. import lan as L
 from .. import runner
 from .. import setup as SU
+from .. import update as UP
 from .. import usage as U
 from ..config_runtime import settings
 from ..integrations.asana import AsanaError, asana_token
@@ -168,6 +170,27 @@ def lan_share_set(enabled, org, actor: str) -> dict:
     return {"ok": True, "restart": True}
 
 
+def _server_name() -> str:
+    st = settings()
+    name = (st.get("instance_name") or "").strip()
+    if name:
+        return name
+    owner = (st.get("owner_name") or "").strip()
+    if owner and owner != "the user":
+        return owner
+    return socket.gethostname() or "toothpaste"
+
+
+def get_meta(req):
+    return req._send(200, {
+        "name": _server_name(),
+        "version": UP.current(),
+        "api_version": 1,
+        "mode": "docker" if docker() else "host",
+        "capabilities": ["bearer_auth", "fetch_sse", "file_token"],
+    })
+
+
 def get_me(req):
     me = {"local": req.local, "login": req.login, "actor": req.actor}
     return req._send(200, {**me, "docker": True, "admin": req.admin, "public_url": L.public_url()} if docker() else me)
@@ -238,12 +261,15 @@ def post_login_poll(req, body):
     con = db()
     event(con, "login", f"{r['login']} logged in from {seen}")
     con.commit()
-    return req._send(200, {"login": r["login"]}, headers=[("Set-Cookie", (
+    payload = {"login": r["login"]}
+    if isinstance(body, dict) and (body.get("return_token") is True or body.get("token") is True):
+        payload["token"] = r["sid"]
+    return req._send(200, payload, headers=[("Set-Cookie", (
         f"{L.COOKIE}={r['sid']}; {req._cookie_attrs()}; Max-Age={L.MAX_DAYS * 86400}"))])
 
 
 def post_logout(req, _body):
-    L.end_session(sid=req._cookie())
+    L.end_session(sid=req._session_token())
     return req._send(200, {"ok": True}, headers=[("Set-Cookie", (
         f"{L.COOKIE}=; {req._cookie_attrs()}; Max-Age=0"))])
 

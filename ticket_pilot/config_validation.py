@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import antigravity, notion, notion_stages, notion_tickets, skills
+from . import antigravity, lan, notion, notion_stages, notion_tickets, skills
 from .agent_env import resolve_with_sources
 from .gardener import common as gardener
 from .storage import config_io
@@ -110,6 +110,17 @@ def _validate_global(st: dict, pm: dict, err: list[str], *, models_loader=None) 
     need(_text(st.get("worktree_root")), "global.worktree_root", "비어 있으면 안 돼요")
     need(_text(st.get("clone_root")), "global.clone_root", "비어 있으면 안 돼요")
     need(_text(st.get("owner_name")), "global.owner_name", "비어 있으면 안 돼요")
+    iname = st.get("instance_name", "")
+    need(isinstance(iname, str) and len(iname.strip()) <= 80, "global.instance_name", "80자 이내 문자열이어야 해요")
+    cors = st.get("cors_origins", [])
+    if isinstance(cors, list) and all(isinstance(x, str) for x in cors):
+        norms = [lan.normalize_origin(x) for x in cors]
+        bad = [x for x, n in zip(cors, norms) if n is None]
+        need(not bad, "global.cors_origins", f"올바른 http/https Origin 형식이 아니에요: {', '.join(bad)}")
+        if not bad:
+            need(len(set(norms)) == len(norms), "global.cors_origins", "같은 Origin이 두 번 있어요")
+    else:
+        err.append("global.cors_origins: Origin 문자열 목록이어야 해요")
     ls = st.get("lan_share")
     need(isinstance(ls, dict) and isinstance(ls.get("enabled"), bool)
          and isinstance(ls.get("org"), str) and (re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", ls["org"]) is not None

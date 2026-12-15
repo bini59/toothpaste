@@ -15,7 +15,7 @@
 
 ---
 
-**toothpaste** turns tickets from **Asana**, **GitHub Issues**, and **Notion** into isolated git worktrees driven by headless coding agents (**Claude Code** `claude`, **Codex** `codex`, or **Antigravity** `agy` using your own CLI logins). Every PR passes host-isolated checks (`tp check`) and an AI review before reaching a human merge/deploy gate in the local dashboard (`http://127.0.0.1:3032`).
+**toothpaste** turns tickets from **Asana**, **GitHub Issues**, and **Notion** into isolated git worktrees driven by headless coding agents (**Claude Code** `claude`, **Codex** `codex`, or **Antigravity** `agy` using your own CLI logins). Every PR passes host-isolated checks (`tp check`) and an AI review before reaching a human merge/deploy gate in the local dashboard (`http://127.0.0.1:43032`).
 
 - **Zero-dependency host runtime**: Python 3.11+ stdlib only, SQLite (`data/tp.db`), `git`, and `gh`. Prebuilt React UI (`web/dist`) ships with releases—no Node.js needed to run.
 - **Event-driven + safety tick**: State changes wake the pipeline in 1–2 seconds (`tp wake`), backed by a 1-minute safety tick (`tp tick`).
@@ -197,7 +197,7 @@ gh repo clone bini59/toothpaste ~/tp-work/app
 ~/tp-work/app/bin/tp setup
 ```
 
-`tp setup` checks prerequisites, installs `web/dist` (no Node required), starts the background dashboard and 1-minute `tp tick` service, and opens `http://127.0.0.1:3032/#start` to finish onboarding:
+`tp setup` checks prerequisites, installs `web/dist` (no Node required), starts the background dashboard and 1-minute `tp tick` service, and opens `http://127.0.0.1:43032/#start` to finish onboarding:
 
 1. **Asana** *(optional)* — Connect a Personal Access Token (or disable Asana if using GitHub Issues / Notion only).
 2. **GitHub** — Authorize via Device Flow.
