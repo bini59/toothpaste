@@ -7,6 +7,7 @@ pub mod error;
 pub mod gardener;
 pub mod inbox;
 pub mod milestone;
+pub mod monitoring;
 pub mod palette;
 pub mod profile;
 pub mod release;
@@ -94,6 +95,24 @@ pub use milestone::{
     build_milestones_snapshot, dev_server_url_for_base, extract_milestones, find_milestone,
     milestone_branch, milestone_column_index, milestone_column_tone, milestone_tag_from_state,
     short_milestone_repo,
+};
+pub use monitoring::{
+    CORE_OVERVIEW_SPECS, ChatCompactionRow, ChatCompactionsResponse, CiMeasureRowSpec, CiPeriod,
+    CiStats, CiWorkflow, CompactionBucket, CompactionPeriod, CompactionSummary, ConfigHistoryKind,
+    ConfigHistoryResponse, ConfigHistoryRow, EventRow, EventsResponse, GuideResponse, GuideSection,
+    METRICS_COMPARE_TOOLS, MetricComparison, MetricCounts, MetricMarkRequest, MetricMarker,
+    MetricPeriod, MetricSeriesSpec, MetricValue, MetricsBetter, MetricsDayRange, MetricsDelta,
+    MetricsDeltaTone, MetricsReport, MetricsToolFilter, MetricsUnit, OfficeAttentionFlag,
+    OfficeCrewStatus, OfficeRepoLine, OfficeScene, OfficeStageBucket, OfficeTicketItem,
+    REVIEW_RUN_SPEC, REVIEW_VERDICT_FILTERS, ResolvedMetricSeries, SystemJob, SystemJobFile,
+    SystemJobLog, SystemJobsResponse, TREND_METRIC_SPECS, TickAutomation, TickAutomationItem,
+    TickAutomationUsage, TickAutomationsResponse, WAIT_TOTAL_SPEC, WORK_RUN_SPEC,
+    bucket_compactions, build_office_scene, ci_measure_specs_for, compute_period_delta,
+    config_actor_label, config_scope_kind, default_day_range, format_byte_size,
+    format_config_value, format_int_commas, format_metric_value, format_signed_int_commas,
+    format_timestamp_value, parse_guide_sections, pr_number_from_url, short_utc_day,
+    slice_metric_buckets, spread_summary_line, summarize_compactions, system_job_source_label,
+    system_job_status_label,
 };
 pub use palette::{
     PaletteInput, PaletteItem, PaletteKind, PaletteTarget, build_palette_items,

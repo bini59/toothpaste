@@ -23,11 +23,14 @@ use crate::gardener_view::{
     FindingFilter, GardenerTab, GardenerViewState, RepoErrorState, create_gardener_dismiss_input,
     render_gardener_view,
 };
+use crate::help_view::{HelpViewState, render_help_view};
 use crate::inbox_view::{InboxViewState, render_inbox_view};
 use crate::milestones_view::{
     MilestonesViewState, OtherSubtasksConflictModal, render_milestones_view,
     render_other_subtasks_modal,
 };
+use crate::monitoring_view::{MetricsSubTab, MonitoringViewState, render_monitoring_view};
+use crate::office_view::{OfficeViewState, render_office_view};
 use crate::profile_modal::{DeviceFlowState, ProbeState, ProfileModalState, render_profile_modal};
 use crate::release_view::{ReleaseViewState, render_release_view};
 use crate::settings_view::{AppUpdatePhase, AppUpdateState, render_settings_view};
@@ -56,24 +59,29 @@ use tp_core::{
     ActiveProfileSession, ActiveProfileStreamEvent, AgentUsage, ApiClientConfig, AppUpdater,
     ApproveRequest, CHAT_FALLBACK_POLL_DELAY_MS, COMPOSER_MAX_FILE_BYTES, ChatLiveTurn,
     ChatMessagesResponse, ChatStreamConnection, ChatStreamEvent, ChatThreadSyncAction,
+    ChatCompactionRow, CompactionPeriod, ConfigHistoryKind, ConfigHistoryRow,
     Conversation, CoreError, DEFAULT_UI_SCALE_PERCENT, DashboardState, DeployRequest, DevCheck,
     DeviceLoginPollResult, DownloadProgress, DownloadedUpdate, DraftAttachment,
-    EvaluateCapabilitiesOptions, GardenMode, GardenerFindingsResponse, GardenerOverviewResponse,
+    EvaluateCapabilitiesOptions, EventRow, GardenMode, GardenerFindingsResponse,
+    GardenerOverviewResponse,
     GardenerProposalApproveResponse, GardenerProposalDismissResponse, GardenerProseAuditResponse,
     GardenerRun, GardenerRunLogResponse, GardenerRunStatus, GardenerRunTriggerResponse,
     GardenerRunsResponse,
     HTML_ARTIFACT_MAX_BYTES, HtmlArtifactKind, InboxDestination, InboxPriorityFilter, InboxScope,
-    InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, MultiInboxHub,
+    InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, MetricMarker,
+    MetricsReport, MultiInboxHub,
     MultiInboxProfileInput, MultiInboxSnapshot, PaletteTarget, ProfileConnectionStatus,
     ProfileStore, Project, ReplyRequest, Review, ReviewFindingStatus, Routine,
     RoutineBuilderApplyResponse, RoutineBuilderCreateResponse, RoutineBuilderMessage,
     RoutineBuilderMessagesResponse,
     RoutineCreatePayload, RoutineDetailResponse, RoutineDraft, RoutineRunDetailResponse,
     RoutineRunNowResponse, RoutineRunStopResponse, RoutineRunsResponse, RoutineUpdatePayload,
-    RoutinesResponse, ServerMeta, ServerMetaProbe, ServerProfile, TicketHistoryDetail, TpClient,
+    RoutinesResponse, ServerMeta, ServerMetaProbe, ServerProfile, SystemJobLog,
+    SystemJobsResponse, TickAutomationsResponse, TicketHistoryDetail, TpClient,
     UpdateCheckResult, UpsertProfileInput, active_turn_role, apply_done_to_thread,
     apply_downloaded_update, build_artifact_preview_html, build_chat_send_files,
-    build_compatibility_dismiss_key, build_repo_garden_patch, decode_hash_segment,
+    build_compatibility_dismiss_key, build_repo_garden_patch, config_scope_kind,
+    decode_hash_segment,
     encode_hash_segment, evaluate_server_capabilities, find_milestone, infer_content_type,
     is_image_filename, latest_readable_assistant_message_id, mark_inbox_target_read,
     mark_multi_profile_all_read, mark_multi_profile_info_read, merge_scoped_inbox,
@@ -120,6 +128,16 @@ pub enum ProjectTab {
     Milestones,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitoringSection {
+    Hub,
+    Metrics,
+    Reviews,
+    Log,
+    SystemJobs,
+    SettingsHistory,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavRoute {
     Inbox,
@@ -137,8 +155,11 @@ pub enum NavRoute {
         milestone_gid: Option<String>,
     },
     Release,
+    Office,
     Automations,
     Gardener,
+    Monitoring(MonitoringSection),
+    Help,
     Project {
         project_id: String,
         tab: ProjectTab,
@@ -185,8 +206,18 @@ impl NavRoute {
                 _ => "#milestones".to_string(),
             },
             Self::Release => "#release".to_string(),
+            Self::Office => "#office".to_string(),
             Self::Automations => "#automations".to_string(),
             Self::Gardener => "#gardener".to_string(),
+            Self::Monitoring(sec) => match sec {
+                MonitoringSection::Hub => "#monitoring".to_string(),
+                MonitoringSection::Metrics => "#metrics".to_string(),
+                MonitoringSection::Reviews => "#reviews".to_string(),
+                MonitoringSection::Log => "#log".to_string(),
+                MonitoringSection::SystemJobs => "#jobs".to_string(),
+                MonitoringSection::SettingsHistory => "#history".to_string(),
+            },
+            Self::Help => "#help".to_string(),
             Self::Project {
                 project_id,
                 tab,
@@ -228,8 +259,18 @@ impl NavRoute {
                 _ => "마일스톤".to_string(),
             },
             Self::Release => "배포".to_string(),
+            Self::Office => "작업실".to_string(),
             Self::Automations => "자동화".to_string(),
             Self::Gardener => "정원사".to_string(),
+            Self::Monitoring(sec) => match sec {
+                MonitoringSection::Hub => "모니터링".to_string(),
+                MonitoringSection::Metrics => "모니터링 · 지표".to_string(),
+                MonitoringSection::Reviews => "모니터링 · 리뷰어".to_string(),
+                MonitoringSection::Log => "모니터링 · 전체 로그".to_string(),
+                MonitoringSection::SystemJobs => "모니터링 · 시스템 자동화".to_string(),
+                MonitoringSection::SettingsHistory => "모니터링 · 설정 이력".to_string(),
+            },
+            Self::Help => "도움말".to_string(),
             Self::Project {
                 project_id, tab, ..
             } => {
@@ -541,6 +582,55 @@ enum ShellAsyncEvent {
         status: ReviewFindingStatus,
         result: Result<(), String>,
     },
+    MetricsLoaded {
+        profile_id: String,
+        result: Result<MetricsReport, String>,
+    },
+    MetricsComparisonLoaded {
+        profile_id: String,
+        marker_id: i64,
+        days: i64,
+        result: Result<MetricsReport, String>,
+    },
+    MetricMarkerCreated {
+        profile_id: String,
+        result: Result<MetricMarker, String>,
+    },
+    ChatCompactionsLoaded {
+        profile_id: String,
+        period: CompactionPeriod,
+        result: Result<Vec<ChatCompactionRow>, String>,
+    },
+    MonitoringReviewsLoaded {
+        profile_id: String,
+        result: Result<Vec<Review>, String>,
+    },
+    MonitoringEventsLoaded {
+        profile_id: String,
+        result: Result<Vec<EventRow>, String>,
+    },
+    TickAutomationsLoaded {
+        profile_id: String,
+        result: Result<TickAutomationsResponse, String>,
+    },
+    SystemJobsLoaded {
+        profile_id: String,
+        result: Result<SystemJobsResponse, String>,
+    },
+    SystemJobLogLoaded {
+        profile_id: String,
+        job_id: String,
+        index: usize,
+        result: Result<SystemJobLog, String>,
+    },
+    ConfigHistoryLoaded {
+        profile_id: String,
+        result: Result<Vec<ConfigHistoryRow>, String>,
+    },
+    HelpGuideLoaded {
+        profile_id: String,
+        result: Result<String, String>,
+    },
 }
 
 struct ProbeOutcome {
@@ -576,6 +666,9 @@ pub struct DesktopShell {
     pub(crate) release_state: ReleaseViewState,
     pub(crate) automations_state: AutomationsViewState,
     pub(crate) gardener_state: GardenerViewState,
+    pub(crate) monitoring_state: MonitoringViewState,
+    pub(crate) office_state: OfficeViewState,
+    pub(crate) help_state: HelpViewState,
     dev_poll_abort: Option<tokio::task::AbortHandle>,
 
     pub(crate) dashboard_state: Option<DashboardState>,
@@ -607,6 +700,8 @@ pub struct DesktopShell {
     dev_port_input: Entity<InputState>,
     pub(crate) routine_inputs: RoutineInputs,
     pub(crate) gardener_dismiss_input: Entity<InputState>,
+    monitoring_log_search_input: Entity<InputState>,
+    monitoring_mark_label_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -785,6 +880,11 @@ impl DesktopShell {
         let dev_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("포트"));
         let routine_inputs = RoutineInputs::new(window, cx);
         let gardener_dismiss_input = create_gardener_dismiss_input(window, cx);
+        let monitoring_log_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("이벤트 메시지·티켓·종류 검색…"));
+        let monitoring_mark_label_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("예: brief에 screenshot 사용법 추가")
+        });
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(
@@ -802,6 +902,15 @@ impl DesktopShell {
             |this, entity, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.tickets_state.filter.query = entity.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &monitoring_log_search_input,
+            |this, entity, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.monitoring_state.event_search = entity.read(cx).value().to_string();
                     cx.notify();
                 }
             },
@@ -942,6 +1051,9 @@ impl DesktopShell {
             release_state: ReleaseViewState::default(),
             automations_state: AutomationsViewState::default(),
             gardener_state: GardenerViewState::default(),
+            monitoring_state: MonitoringViewState::new(),
+            office_state: OfficeViewState::default(),
+            help_state: HelpViewState::default(),
             dev_poll_abort: None,
             dashboard_state: None,
             active_stream_connected: false,
@@ -970,6 +1082,8 @@ impl DesktopShell {
             dev_port_input,
             routine_inputs,
             gardener_dismiss_input,
+            monitoring_log_search_input,
+            monitoring_mark_label_input,
             _subscriptions: subscriptions,
         };
         if shell.active_profile_id.is_some() {
@@ -1073,6 +1187,21 @@ impl DesktopShell {
                                 if self.gardener_state.tab == GardenerTab::Findings {
                                     self.fetch_gardener_findings_list(cx);
                                 }
+                            } else if let NavRoute::Monitoring(sec) = self.route {
+                                match sec {
+                                    MonitoringSection::Reviews => {
+                                        self.fetch_monitoring_reviews(cx);
+                                    }
+                                    MonitoringSection::Log => {
+                                        self.fetch_monitoring_log_data(cx);
+                                    }
+                                    MonitoringSection::SettingsHistory => {
+                                        self.fetch_config_history_data(cx);
+                                    }
+                                    _ => {}
+                                }
+                            } else if matches!(self.route, NavRoute::Office) {
+                                self.fetch_office_automations(cx);
                             }
                         }
                         if topics.iter().any(|t| t == "automations")
@@ -2685,6 +2814,215 @@ impl DesktopShell {
                 }
                 cx.notify();
             }
+            ShellAsyncEvent::MetricsLoaded { profile_id, result } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.monitoring_state.metrics_loading = false;
+                match result {
+                    Ok(report) => {
+                        self.monitoring_state.metrics_report = Some(report);
+                        self.monitoring_state.metrics_error = None;
+                    }
+                    Err(err) => {
+                        self.monitoring_state.metrics_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::MetricsComparisonLoaded {
+                profile_id,
+                marker_id,
+                days,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.monitoring_state.selected_marker_id != Some(marker_id)
+                    || self.monitoring_state.comparison_days != days
+                {
+                    return;
+                }
+                self.monitoring_state.comparison_loading = false;
+                match result {
+                    Ok(report) => {
+                        self.monitoring_state.comparison_report = Some(report);
+                        self.monitoring_state.comparison_error = None;
+                    }
+                    Err(err) => {
+                        self.monitoring_state.comparison_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::MetricMarkerCreated { profile_id, result } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.monitoring_state.mark_busy = false;
+                match result {
+                    Ok(marker) => {
+                        let marker_id = marker.id;
+                        if let Some(report) = self.monitoring_state.metrics_report.as_mut() {
+                            report.markers.insert(0, marker);
+                        }
+                        self.monitoring_state.mark_modal_open = false;
+                        self.monitoring_state.mark_error = None;
+                        self.monitoring_state.pending_clear_mark_input = true;
+                        self.monitoring_state.metrics_tab = MetricsSubTab::Comparison;
+                        self.select_comparison_marker(marker_id, cx);
+                        self.fetch_metrics_data(cx);
+                    }
+                    Err(err) => {
+                        self.monitoring_state.mark_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatCompactionsLoaded {
+                profile_id,
+                period,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.monitoring_state.compaction_period != period
+                {
+                    return;
+                }
+                self.monitoring_state.compactions_loading = false;
+                match result {
+                    Ok(rows) => {
+                        self.monitoring_state.compactions = rows;
+                        self.monitoring_state.compactions_loaded = true;
+                        self.monitoring_state.compactions_error = None;
+                    }
+                    Err(err) => {
+                        self.monitoring_state.compactions_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::MonitoringReviewsLoaded { profile_id, result } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.monitoring_state.reviews_loading = false;
+                match result {
+                    Ok(reviews) => {
+                        self.monitoring_state.reviews = reviews;
+                        self.monitoring_state.reviews_loaded = true;
+                        self.monitoring_state.reviews_error = None;
+                    }
+                    Err(err) => {
+                        self.monitoring_state.reviews_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::MonitoringEventsLoaded { profile_id, result } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.monitoring_state.events_loading = false;
+                match result {
+                    Ok(events) => {
+                        self.monitoring_state.events = events;
+                        self.monitoring_state.events_loaded = true;
+                        self.monitoring_state.events_error = None;
+                    }
+                    Err(err) => {
+                        self.monitoring_state.events_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::TickAutomationsLoaded { profile_id, result } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.monitoring_state.tick_automations_loading = false;
+                match result {
+                    Ok(snap) => {
+                        self.monitoring_state.tick_automations = Some(snap);
+                        self.monitoring_state.tick_automations_error = None;
+                    }
+                    Err(err) => {
+                        self.monitoring_state.tick_automations_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::SystemJobsLoaded { profile_id, result } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.monitoring_state.system_jobs_loading = false;
+                match result {
+                    Ok(resp) => {
+                        self.monitoring_state.system_jobs = Some(resp);
+                        self.monitoring_state.system_jobs_error = None;
+                    }
+                    Err(err) => {
+                        self.monitoring_state.system_jobs_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::SystemJobLogLoaded {
+                profile_id,
+                job_id,
+                index,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.monitoring_state.selected_job_id.as_deref() != Some(job_id.as_str())
+                    || self.monitoring_state.selected_job_log_index != index
+                {
+                    return;
+                }
+                self.monitoring_state.selected_job_log_loading = false;
+                match result {
+                    Ok(log) => {
+                        self.monitoring_state.selected_job_log = Some(log);
+                        self.monitoring_state.selected_job_log_error = None;
+                    }
+                    Err(err) => {
+                        self.monitoring_state.selected_job_log_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ConfigHistoryLoaded { profile_id, result } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.monitoring_state.history_loading = false;
+                match result {
+                    Ok(rows) => {
+                        self.monitoring_state.history_rows = rows;
+                        self.monitoring_state.history_loaded = true;
+                        self.monitoring_state.history_error = None;
+                    }
+                    Err(err) => {
+                        self.monitoring_state.history_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::HelpGuideLoaded { profile_id, result } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.help_state.loading = false;
+                match result {
+                    Ok(text) => {
+                        self.help_state.set_markdown(text);
+                    }
+                    Err(err) => {
+                        self.help_state.error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -2783,6 +3121,13 @@ impl DesktopShell {
         self.release_state.reset_for_profile_switch();
         self.automations_state.reset_for_profile_switch();
         self.gardener_state.reset_for_profile_switch();
+        self.monitoring_state.reset_for_profile_switch();
+        self.office_state.reset_for_profile_switch();
+        self.help_state.reset_for_profile_switch();
+        self.monitoring_log_search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.monitoring_mark_label_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.routine_inputs
             .reset_empty(&mut self.automations_state.form, window, cx);
         self.gardener_dismiss_input
@@ -2896,6 +3241,12 @@ impl DesktopShell {
                 self.fetch_routines_list(cx);
             } else if matches!(self.route, NavRoute::Gardener) {
                 self.refresh_gardener_all(cx);
+            } else if let NavRoute::Monitoring(sec) = self.route {
+                self.load_monitoring_section(sec, cx);
+            } else if matches!(self.route, NavRoute::Office) {
+                self.fetch_office_automations(cx);
+            } else if matches!(self.route, NavRoute::Help) {
+                self.fetch_help_guide_data(cx);
             }
             cx.notify();
         }
@@ -3801,6 +4152,44 @@ impl DesktopShell {
                     apply_gardener_repo_selection(&mut self.gardener_state, repo);
                     self.refresh_gardener_all(cx);
                     NavRoute::Gardener
+                } else if tab == "monitoring" || hash == "#monitoring" {
+                    NavRoute::Monitoring(MonitoringSection::Hub)
+                } else if tab == "metrics" || hash == "#metrics" || hash.starts_with("#metrics/") {
+                    self.monitoring_state.metrics_tab = match sub.trim() {
+                        "weekly" => MetricsSubTab::Trend,
+                        "comparison" => MetricsSubTab::Comparison,
+                        "ci-cd" => MetricsSubTab::CiCd,
+                        "chat-compactions" => MetricsSubTab::ChatCompactions,
+                        _ => MetricsSubTab::Overview,
+                    };
+                    self.load_monitoring_section(MonitoringSection::Metrics, cx);
+                    NavRoute::Monitoring(MonitoringSection::Metrics)
+                } else if tab == "reviews" || hash == "#reviews" {
+                    self.load_monitoring_section(MonitoringSection::Reviews, cx);
+                    NavRoute::Monitoring(MonitoringSection::Reviews)
+                } else if tab == "log" || hash == "#log" {
+                    self.load_monitoring_section(MonitoringSection::Log, cx);
+                    NavRoute::Monitoring(MonitoringSection::Log)
+                } else if tab == "jobs" || tab == "system-jobs" || hash == "#jobs" || hash.starts_with("#jobs/") {
+                    self.load_monitoring_section(MonitoringSection::SystemJobs, cx);
+                    NavRoute::Monitoring(MonitoringSection::SystemJobs)
+                } else if tab == "history" || hash == "#history" || hash.starts_with("#history/") {
+                    let scope = decode_hash_segment(sub.trim());
+                    if scope.is_empty() {
+                        self.monitoring_state.history_scope.clear();
+                        self.monitoring_state.history_kind = ConfigHistoryKind::All;
+                    } else {
+                        self.monitoring_state.history_kind = config_scope_kind(&scope);
+                        self.monitoring_state.history_scope = scope;
+                    }
+                    self.load_monitoring_section(MonitoringSection::SettingsHistory, cx);
+                    NavRoute::Monitoring(MonitoringSection::SettingsHistory)
+                } else if tab == "office" || hash == "#office" {
+                    self.fetch_office_automations(cx);
+                    NavRoute::Office
+                } else if tab == "help" || hash == "#help" {
+                    self.fetch_help_guide_data(cx);
+                    NavRoute::Help
                 } else {
                     NavRoute::WebRoute { label: tab, hash }
                 };
@@ -5116,8 +5505,16 @@ impl DesktopShell {
                     cx,
                 ),
                 "release" => self.set_route(NavRoute::Release, cx),
+                "office" => self.open_office(cx),
                 "automations" => self.open_automations_list(cx),
                 "gardener" => self.open_gardener(cx),
+                "monitoring" => self.open_monitoring(MonitoringSection::Hub, cx),
+                "metrics" => self.open_monitoring(MonitoringSection::Metrics, cx),
+                "reviews" => self.open_monitoring(MonitoringSection::Reviews, cx),
+                "log" => self.open_monitoring(MonitoringSection::Log, cx),
+                "system-jobs" => self.open_monitoring(MonitoringSection::SystemJobs, cx),
+                "history" => self.open_monitoring(MonitoringSection::SettingsHistory, cx),
+                "help" => self.open_help(cx),
                 "settings" => self.open_settings(cx),
                 _ => {}
             },
@@ -6865,6 +7262,310 @@ impl DesktopShell {
         });
         cx.notify();
     }
+
+    // ------------------------------------------------------------ Monitoring, Office & Help
+
+    pub(crate) fn open_monitoring(&mut self, section: MonitoringSection, cx: &mut Context<Self>) {
+        self.set_route(NavRoute::Monitoring(section), cx);
+        self.load_monitoring_section(section, cx);
+    }
+
+    pub(crate) fn load_monitoring_section(
+        &mut self,
+        section: MonitoringSection,
+        cx: &mut Context<Self>,
+    ) {
+        match section {
+            MonitoringSection::Hub => {}
+            MonitoringSection::Metrics => {
+                if self.monitoring_state.metrics_tab == MetricsSubTab::ChatCompactions {
+                    self.fetch_chat_compactions_data(cx);
+                } else {
+                    self.fetch_metrics_data(cx);
+                }
+            }
+            MonitoringSection::Reviews => {
+                self.fetch_monitoring_reviews(cx);
+            }
+            MonitoringSection::Log => {
+                self.fetch_monitoring_log_data(cx);
+            }
+            MonitoringSection::SystemJobs => {
+                self.fetch_system_jobs_data(cx);
+            }
+            MonitoringSection::SettingsHistory => {
+                self.fetch_config_history_data(cx);
+            }
+        }
+    }
+
+    pub(crate) fn open_office(&mut self, cx: &mut Context<Self>) {
+        self.set_route(NavRoute::Office, cx);
+        self.fetch_office_automations(cx);
+    }
+
+    pub(crate) fn open_help(&mut self, cx: &mut Context<Self>) {
+        self.set_route(NavRoute::Help, cx);
+        if self.help_state.markdown.is_none() && !self.help_state.loading {
+            self.fetch_help_guide_data(cx);
+        }
+    }
+
+    pub(crate) fn fetch_metrics_data(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.monitoring_state.metrics_loading = true;
+        self.monitoring_state.metrics_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_metrics(Some("day"), None, None)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::MetricsLoaded { profile_id, result });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn select_comparison_marker(&mut self, marker_id: i64, cx: &mut Context<Self>) {
+        self.monitoring_state.selected_marker_id = Some(marker_id);
+        let days = self.monitoring_state.comparison_days.clamp(1, 90);
+        self.fetch_metrics_comparison(marker_id, days, cx);
+    }
+
+    pub(crate) fn fetch_metrics_comparison(
+        &mut self,
+        marker_id: i64,
+        days: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.monitoring_state.comparison_loading = true;
+        self.monitoring_state.comparison_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_metrics(None, Some(marker_id), Some(days))
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::MetricsComparisonLoaded {
+                profile_id,
+                marker_id,
+                days,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn submit_metric_marker(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let label = self
+            .monitoring_mark_label_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if label.is_empty() {
+            self.monitoring_state.mark_error = Some("시점 이름을 입력하세요.".to_string());
+            cx.notify();
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.monitoring_state.mark_busy = true;
+        self.monitoring_state.mark_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .create_metric_marker(&label)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::MetricMarkerCreated { profile_id, result });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_chat_compactions_data(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let period = self.monitoring_state.compaction_period;
+        let period_q = period.query_value();
+        self.monitoring_state.compactions_loading = true;
+        self.monitoring_state.compactions_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_chat_compactions(period_q)
+                .await
+                .map(|r| r.rows)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ChatCompactionsLoaded {
+                profile_id,
+                period,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_monitoring_reviews(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.monitoring_state.reviews_loading = true;
+        self.monitoring_state.reviews_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_reviews()
+                .await
+                .map(|r| r.reviews)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::MonitoringReviewsLoaded { profile_id, result });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_monitoring_log_data(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.monitoring_state.events_loading = true;
+        self.monitoring_state.events_error = None;
+        self.monitoring_state.tick_automations_loading = true;
+        self.monitoring_state.tick_automations_error = None;
+
+        let tx1 = self.event_tx.clone();
+        let pid1 = profile_id.clone();
+        let c1 = client.clone();
+        self.runtime.spawn(async move {
+            let result = c1
+                .fetch_events()
+                .await
+                .map(|r| r.events)
+                .map_err(|e| e.to_string());
+            let _ = tx1.send(ShellAsyncEvent::MonitoringEventsLoaded {
+                profile_id: pid1,
+                result,
+            });
+        });
+
+        let tx2 = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_tick_automations()
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx2.send(ShellAsyncEvent::TickAutomationsLoaded { profile_id, result });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_office_automations(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.monitoring_state.tick_automations_loading = true;
+        self.monitoring_state.tick_automations_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_tick_automations()
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::TickAutomationsLoaded { profile_id, result });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_system_jobs_data(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.monitoring_state.system_jobs_loading = true;
+        self.monitoring_state.system_jobs_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_system_automations()
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::SystemJobsLoaded { profile_id, result });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_system_job_log(
+        &mut self,
+        job_id: String,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.monitoring_state.selected_job_id = Some(job_id.clone());
+        self.monitoring_state.selected_job_log_index = index;
+        self.monitoring_state.selected_job_log = None;
+        self.monitoring_state.selected_job_log_loading = true;
+        self.monitoring_state.selected_job_log_error = None;
+        let tx = self.event_tx.clone();
+        let jid = job_id.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_system_automation_log(&jid, index)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::SystemJobLogLoaded {
+                profile_id,
+                job_id,
+                index,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_config_history_data(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.monitoring_state.history_loading = true;
+        self.monitoring_state.history_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_config_history(None, None)
+                .await
+                .map(|r| r.rows)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ConfigHistoryLoaded { profile_id, result });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_help_guide_data(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.help_state.loading = true;
+        self.help_state.error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_guide()
+                .await
+                .map(|r| r.text)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::HelpGuideLoaded { profile_id, result });
+        });
+        cx.notify();
+    }
 }
 
 impl Render for DesktopShell {
@@ -6872,6 +7573,11 @@ impl Render for DesktopShell {
         if let Some(draft) = self.automations_state.pending_hydrate_draft.take() {
             self.routine_inputs
                 .hydrate_from_draft(&draft, &mut self.automations_state.form, window, cx);
+        }
+        if self.monitoring_state.pending_clear_mark_input {
+            self.monitoring_state.pending_clear_mark_input = false;
+            self.monitoring_mark_label_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
         }
 
         let theme = TpTheme::global(cx).clone();
@@ -6960,10 +7666,20 @@ impl Render for DesktopShell {
                     cx,
                 ),
                 NavRoute::Release => render_release_view(self, active_profile.as_ref(), cx),
+                NavRoute::Office => render_office_view(self, active_profile.as_ref(), cx),
                 NavRoute::Automations => {
                     render_automations_view(self, active_profile.as_ref(), cx)
                 }
                 NavRoute::Gardener => render_gardener_view(self, active_profile.as_ref(), cx),
+                NavRoute::Monitoring(sec) => render_monitoring_view(
+                    self,
+                    active_profile.as_ref(),
+                    *sec,
+                    &self.monitoring_log_search_input,
+                    &self.monitoring_mark_label_input,
+                    cx,
+                ),
+                NavRoute::Help => render_help_view(self, active_profile.as_ref(), cx),
                 NavRoute::Project {
                     project_id, tab, ..
                 } => self.render_project_view(
@@ -7725,6 +8441,39 @@ impl DesktopShell {
                             }),
                         )
                     })
+                    .child(sidebar_nav_item(
+                        "nav-office",
+                        IconName::LayoutDashboard,
+                        "작업실",
+                        matches!(self.route, NavRoute::Office),
+                        None,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_office(cx);
+                        }),
+                    ))
+                    .child(sidebar_nav_item(
+                        "nav-monitoring",
+                        IconName::Info,
+                        "모니터링",
+                        matches!(self.route, NavRoute::Monitoring(_)),
+                        None,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_monitoring(MonitoringSection::Hub, cx);
+                        }),
+                    ))
+                    .child(sidebar_nav_item(
+                        "nav-help",
+                        IconName::Info,
+                        "도움말",
+                        matches!(self.route, NavRoute::Help),
+                        None,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_help(cx);
+                        }),
+                    ))
                     .child(sidebar_nav_item(
                         "nav-settings",
                         IconName::Settings,

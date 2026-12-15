@@ -3222,3 +3222,602 @@ async fn gardener_api_round_trip() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn monitoring_system_jobs_history_and_guide_api_round_trip() {
+    let (base_url, recorded, handle) = spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", p) if p == "/api/metrics" || p.starts_with("/api/metrics?") => {
+            if p.contains("marker=7") {
+                MockReply::json(
+                    200,
+                    serde_json::json!({
+                        "granularity": "week",
+                        "period": {
+                            "start": "2026-11-15T00:00:00Z",
+                            "end": "2026-12-15T00:00:00Z",
+                            "observed_until": "2026-12-15T00:00:00Z",
+                            "values": {},
+                            "tools": {}
+                        },
+                        "buckets": [],
+                        "markers": [
+                            { "id": 7, "at": "2026-12-01T00:00:00Z", "label": "v0.9.0", "kind": "version" }
+                        ],
+                        "pending": 0,
+                        "initialized": true,
+                        "comparison": {
+                            "complete": false,
+                            "before": {
+                                "start": "2026-11-17T00:00:00Z",
+                                "end": "2026-12-01T00:00:00Z",
+                                "observed_until": "2026-12-01T00:00:00Z",
+                                "values": {
+                                    "intervention_free": { "value": 0.72, "n": 18 }
+                                },
+                                "tools": {}
+                            },
+                            "after": {
+                                "start": "2026-12-01T00:00:00Z",
+                                "end": "2026-12-15T00:00:00Z",
+                                "observed_until": "2026-12-14T12:00:00Z",
+                                "values": {
+                                    "intervention_free": { "value": 0.85, "n": 20 }
+                                },
+                                "tools": {}
+                            }
+                        }
+                    }),
+                )
+            } else {
+                MockReply::json(
+                    200,
+                    serde_json::json!({
+                        "granularity": "day",
+                        "period": {
+                            "start": "2026-11-15T00:00:00Z",
+                            "end": "2026-12-15T00:00:00Z",
+                            "observed_until": "2026-12-15T00:00:00Z",
+                            "token_sources": ["claude", "codex"],
+                            "token_runs": 18,
+                            "linked_runs": 20,
+                            "execution_count": 25,
+                            "work_execution_count": 20,
+                            "values": {
+                                "intervention_free": { "value": 0.8, "n": 15 },
+                                "tokens_per_ticket": { "value": 42500.0, "n": 12 },
+                                "work_minutes_ticket_mean": { "value": 12.5, "n": 15 },
+                                "work_minutes_ticket_p50": { "value": 10.0, "n": 15 },
+                                "work_minutes_ticket_p75": { "value": 15.0, "n": 15 },
+                                "work_minutes_ticket_p99": { "value": 24.0, "n": 15 },
+                                "review_minutes_ticket_mean": { "value": 3.2, "n": 15 }
+                            },
+                            "tools": {
+                                "claude": {
+                                    "token_sources": ["claude"],
+                                    "token_runs": 10,
+                                    "linked_runs": 11,
+                                    "execution_count": 14,
+                                    "work_execution_count": 11
+                                }
+                            },
+                            "ci": {
+                                "status": "ok",
+                                "message": null,
+                                "failed": [],
+                                "measures": {
+                                    "ci_per_ticket": { "mean": 4.5, "p50": 4.0, "p75": 5.5, "p99": 9.0, "n": 12 }
+                                },
+                                "workflows": [
+                                    {
+                                        "repo": "bini59/toothpaste",
+                                        "workflow": "staging-ci",
+                                        "kinds": ["ci"],
+                                        "mean": 3.5,
+                                        "p50": 3.1,
+                                        "p75": 4.0,
+                                        "p99": 6.2,
+                                        "n": 10,
+                                        "queue": { "mean": 0.4, "p50": 0.3, "p75": 0.5, "p99": 1.2, "n": 10 }
+                                    }
+                                ]
+                            }
+                        },
+                        "buckets": [
+                            {
+                                "start": "2026-12-13T00:00:00Z",
+                                "end": "2026-12-14T00:00:00Z",
+                                "observed_until": "2026-12-14T00:00:00Z",
+                                "execution_count": 4,
+                                "values": {
+                                    "intervention_free": { "value": 0.75, "n": 4 },
+                                    "tokens_per_ticket": { "value": 50000.0, "n": 4 }
+                                }
+                            },
+                            {
+                                "start": "2026-12-14T00:00:00Z",
+                                "end": "2026-12-15T00:00:00Z",
+                                "observed_until": "2026-12-15T00:00:00Z",
+                                "execution_count": 5,
+                                "values": {
+                                    "intervention_free": { "value": 0.85, "n": 5 },
+                                    "tokens_per_ticket": { "value": 40000.0, "n": 5 }
+                                }
+                            }
+                        ],
+                        "markers": [
+                            { "id": 7, "at": "2026-12-01T00:00:00Z", "label": "v0.9.0", "kind": "version" }
+                        ],
+                        "pending": 1,
+                        "initialized": true,
+                        "comparison": null
+                    }),
+                )
+            }
+        }
+        ("POST", "/api/metrics/mark") => MockReply::json(
+            201,
+            serde_json::json!({
+                "id": 8,
+                "at": "2026-12-15T10:00:00Z",
+                "label": "GPUI 출시",
+                "kind": "manual"
+            }),
+        ),
+        ("GET", p) if p.starts_with("/api/chat/compactions") => MockReply::json(
+            200,
+            serde_json::json!({
+                "rows": [
+                    {
+                        "id": 1,
+                        "title": "아키텍처 논의",
+                        "finished_at": "2026-12-14T08:30:00Z",
+                        "failed": false,
+                        "continued": true,
+                        "before_context_tokens": 120000,
+                        "first_context_tokens": 25000,
+                        "first_savings_tokens": 95000,
+                        "cost_tokens": 6000,
+                        "net_savings_tokens": 89000,
+                        "turns": 4,
+                        "measured": 4
+                    },
+                    {
+                        "id": 2,
+                        "title": null,
+                        "finished_at": "2026-12-14T12:00:00Z",
+                        "failed": false,
+                        "continued": false,
+                        "cost_tokens": 4000,
+                        "net_savings_tokens": null,
+                        "turns": 0,
+                        "measured": 0
+                    }
+                ]
+            }),
+        ),
+        ("GET", "/api/events") => MockReply::json(
+            200,
+            serde_json::json!({
+                "events": [
+                    {
+                        "id": 401,
+                        "ts": "2026-12-15T09:00:00Z",
+                        "kind": "dispatch",
+                        "ticket_gid": "gh:1",
+                        "actor": "tp",
+                        "message": "dispatched TOOTHPASTE-417"
+                    },
+                    {
+                        "id": 400,
+                        "ts": "2026-12-15T08:50:00Z",
+                        "kind": "error",
+                        "message": "rate limit"
+                    }
+                ]
+            }),
+        ),
+        ("GET", "/api/automations") => MockReply::json(
+            200,
+            serde_json::json!({
+                "captured_at": "2026-12-15T09:01:00Z",
+                "automations": [
+                    {
+                        "id": "dispatch",
+                        "name": "ticket-pilot dispatch",
+                        "rrule": "FREQ=MINUTELY;INTERVAL=1",
+                        "enabled": true,
+                        "nextRunAt": 1765789320000_i64,
+                        "lastRunAt": "2026-12-15T09:00:00Z"
+                    }
+                ],
+                "items": [
+                    {
+                        "automationId": "dispatch",
+                        "usageSummary": {
+                            "lastRunStatus": "completed",
+                            "knownRuns": 42,
+                            "estimatedCostUsd": 1.25
+                        }
+                    }
+                ]
+            }),
+        ),
+        ("GET", "/api/system-automations") => MockReply::json(
+            200,
+            serde_json::json!({
+                "collected_at": "2026-12-15T09:02:00Z",
+                "errors": [],
+                "jobs": [
+                    {
+                        "id": "launchd:com.tp.tick",
+                        "source": "launchd",
+                        "name": "com.tp.tick",
+                        "file": "~/Library/LaunchAgents/com.tp.tick.plist",
+                        "command": "/opt/tp/bin/tp tick",
+                        "schedule": "매 1분",
+                        "status": "running",
+                        "pid": 1234,
+                        "app_item": false,
+                        "logs": [
+                            { "label": "stdout", "path": "/tmp/tick.log", "size": 2048, "mtime": "2026-12-15T09:01:00Z" }
+                        ]
+                    }
+                ]
+            }),
+        ),
+        ("GET", p) if p.starts_with("/api/system-automations/log") => MockReply::json(
+            200,
+            serde_json::json!({
+                "label": "stdout",
+                "path": "/tmp/tick.log",
+                "size": 2048,
+                "mtime": "2026-12-15T09:01:00Z",
+                "log": "tick ok\n",
+                "truncated": false
+            }),
+        ),
+        ("GET", p) if p == "/api/config/history" || p.starts_with("/api/config/history?") => MockReply::json(
+            200,
+            serde_json::json!({
+                "rows": [
+                    {
+                        "id": 10,
+                        "ts": "2026-12-15T08:00:00Z",
+                        "actor": "dashboard",
+                        "scope": "global",
+                        "key": "max_active_runs",
+                        "old": 2,
+                        "new": 4
+                    },
+                    {
+                        "id": 9,
+                        "ts": "2026-12-14T10:00:00Z",
+                        "actor": "cli",
+                        "scope": "project:p1",
+                        "key": "name",
+                        "old": "old",
+                        "new": "new"
+                    }
+                ]
+            }),
+        ),
+        ("GET", "/api/guide") => MockReply::json(
+            200,
+            serde_json::json!({
+                "text": "# toothpaste 설명서\n\n소개 본문\n\n## start · 시작하기\n\n시작 안내\n\n## metrics · 지표\n\n지표 설명\n"
+            }),
+        ),
+        _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).unwrap();
+
+    // 1. Metrics report & delta
+    let report = client
+        .fetch_metrics(Some("day"), None, None)
+        .await
+        .expect("fetch_metrics");
+    assert!(report.initialized);
+    assert_eq!(report.pending, 1);
+    assert_eq!(report.all_buckets().len(), 2);
+    assert_eq!(
+        tp_core::format_metric_value(
+            report.period.value_of("intervention_free"),
+            tp_core::MetricsUnit::Percent,
+            false
+        ),
+        "80%"
+    );
+    assert_eq!(
+        tp_core::format_metric_value(
+            report.period.value_of("tokens_per_ticket"),
+            tp_core::MetricsUnit::Tokens,
+            false
+        ),
+        "42,500"
+    );
+    let delta = tp_core::compute_period_delta(
+        report.all_buckets(),
+        "intervention_free",
+        tp_core::MetricsUnit::Percent,
+        Some(tp_core::MetricsBetter::Up),
+    )
+    .expect("period delta");
+    assert_eq!(delta.text, "+10%p");
+    assert_eq!(delta.tone, tp_core::MetricsDeltaTone::Success);
+
+    let tok_delta = tp_core::compute_period_delta(
+        report.all_buckets(),
+        "tokens_per_ticket",
+        tp_core::MetricsUnit::Tokens,
+        Some(tp_core::MetricsBetter::Down),
+    )
+    .expect("token delta");
+    assert_eq!(tok_delta.text, "-20%");
+    assert_eq!(tok_delta.tone, tp_core::MetricsDeltaTone::Success);
+
+    assert_eq!(
+        tp_core::spread_summary_line(
+            &report.period,
+            "work_minutes_ticket",
+            None,
+            tp_core::MetricsUnit::Minutes
+        ),
+        "p50 10분 · p75 15분 · p99 24분"
+    );
+
+    // 2. Metrics comparison & marker creation
+    let cmp_report = client
+        .fetch_metrics(None, Some(7), Some(14))
+        .await
+        .expect("fetch_metrics comparison");
+    let cmp = cmp_report.comparison.expect("comparison");
+    assert!(!cmp.complete);
+    assert_eq!(cmp.before.value_of("intervention_free"), Some(0.72));
+    assert_eq!(cmp.after.value_of("intervention_free"), Some(0.85));
+
+    let marker = client
+        .create_metric_marker("GPUI 출시")
+        .await
+        .expect("create_metric_marker");
+    assert_eq!(marker.id, 8);
+    assert_eq!(marker.kind, "manual");
+
+    // 3. Chat compactions
+    let compactions = client
+        .fetch_chat_compactions("30")
+        .await
+        .expect("fetch_chat_compactions");
+    assert_eq!(compactions.rows.len(), 2);
+    let csum = tp_core::summarize_compactions(&compactions.rows);
+    assert_eq!(csum.total, 2);
+    assert_eq!(csum.successes, 2);
+    assert_eq!(csum.no_followup, 1);
+    assert_eq!(csum.cost_tokens, Some(10_000));
+    assert_eq!(csum.net_savings_tokens, Some(89_000));
+    let cbuckets = tp_core::bucket_compactions(&compactions.rows, tp_core::CompactionPeriod::Days30);
+    assert_eq!(cbuckets.len(), 1);
+    assert_eq!(cbuckets[0].count, 2);
+
+    // Year-boundary compaction buckets sort chronologically (Dec before Jan) and UTF-8 short_utc_day is panic-free
+    let cross_year = vec![
+        tp_core::ChatCompactionRow {
+            id: 11,
+            finished_at: "2027-01-02T05:00:00Z".to_string(),
+            ..Default::default()
+        },
+        tp_core::ChatCompactionRow {
+            id: 10,
+            finished_at: "2026-12-30T05:00:00Z".to_string(),
+            ..Default::default()
+        },
+    ];
+    let cross_buckets = tp_core::bucket_compactions(&cross_year, tp_core::CompactionPeriod::Days30);
+    assert_eq!(cross_buckets.len(), 2);
+    assert_eq!(cross_buckets[0].label, "12-30");
+    assert_eq!(cross_buckets[1].label, "01-02");
+    assert_eq!(tp_core::short_utc_day("한글문자열테스트입니다"), "한글문자열테스트입니다");
+
+    // 4. Events & tick automations
+    let evs = client.fetch_events().await.expect("fetch_events");
+    assert_eq!(evs.events.len(), 2);
+    assert_eq!(evs.events[0].kind, "dispatch");
+
+    let autos = client
+        .fetch_tick_automations()
+        .await
+        .expect("fetch_tick_automations");
+    assert_eq!(autos.automations.len(), 1);
+    assert_eq!(autos.items[0].automation_id, "dispatch");
+
+    // 5. System automations & log
+    let sys = client
+        .fetch_system_automations()
+        .await
+        .expect("fetch_system_automations");
+    assert_eq!(sys.jobs.len(), 1);
+    assert_eq!(tp_core::format_byte_size(sys.jobs[0].logs[0].size), "2.0 KB");
+    let (status_label, status_tone) = tp_core::system_job_status_label(&sys.jobs[0]);
+    assert_eq!(status_label, "실행 중 · pid 1234");
+    assert_eq!(status_tone, "success");
+
+    let slog = client
+        .fetch_system_automation_log("launchd:com.tp.tick", 0)
+        .await
+        .expect("fetch_system_automation_log");
+    assert_eq!(slog.log, "tick ok\n");
+
+    // 6. Config history
+    let hist = client
+        .fetch_config_history(None, None)
+        .await
+        .expect("fetch_config_history");
+    assert_eq!(hist.rows.len(), 2);
+    assert_eq!(
+        tp_core::config_scope_kind(&hist.rows[0].scope),
+        tp_core::ConfigHistoryKind::Global
+    );
+    assert_eq!(
+        tp_core::config_scope_kind(&hist.rows[1].scope),
+        tp_core::ConfigHistoryKind::Project
+    );
+    assert_eq!(tp_core::config_actor_label(&hist.rows[0].actor), "대시보드");
+    assert_eq!(tp_core::format_config_value(&hist.rows[0].new), "4");
+
+    // 7. Guide & TOC parsing
+    let guide = client.fetch_guide().await.expect("fetch_guide");
+    let sections = tp_core::parse_guide_sections(&guide.text);
+    assert_eq!(sections.len(), 3);
+    assert_eq!(sections[0].slug, "overview");
+    assert_eq!(sections[1].slug, "start");
+    assert_eq!(sections[1].title, "시작하기");
+    assert_eq!(sections[2].slug, "metrics");
+    assert_eq!(sections[2].title, "지표");
+
+    // 8. Office scene builder
+    let state: tp_core::DashboardState = serde_json::from_value(serde_json::json!({
+        "meta": {
+            "release_hold": false,
+            "next_release_at": "2026-12-16T00:00:00Z",
+            "settings": { "max_active_runs": 3 }
+        },
+        "repos": [
+            {
+                "name": "toothpaste",
+                "agent": { "tool": "claude", "model": "sonnet" },
+                "checks": ["ruff"],
+                "ci": true,
+                "deploy": { "train": true },
+                "max_rework": 3
+            }
+        ],
+        "tickets": [
+            { "gid": "t1", "key": "TP-1", "name": "Queued", "stage": "queued" },
+            { "gid": "t2", "key": "TP-2", "name": "Blocked task", "stage": "blocked" },
+            { "gid": "t3", "key": "TP-3", "name": "PR open", "stage": "pr_open" },
+            { "gid": "t4", "key": "TP-4", "name": "Milestone wait", "stage": "milestone" },
+            { "gid": "t5", "key": "TP-5", "name": "Deploying", "stage": "deploying" }
+        ],
+        "runs": [
+            { "id": 1, "ticket_gid": "t2", "repo": "toothpaste", "worktree_name": "tp-2", "state": "active", "ws_comment": "질문 있어요", "created_at": "2026-12-15T08:00:00Z" }
+        ],
+        "prs": [
+            { "id": 10, "ticket_gid": "t3", "repo": "toothpaste", "number": 42, "url": "https://github.com/bini59/toothpaste/pull/42", "checks": { "rows": [{ "name": "ruff", "status": "pass" }] } },
+            { "id": 11, "ticket_gid": "t4", "repo": "toothpaste", "number": 43, "url": "https://github.com/bini59/toothpaste/pull/43" },
+            { "id": 12, "ticket_gid": "t5", "repo": "toothpaste", "number": 44, "url": "https://github.com/bini59/toothpaste/pull/44" }
+        ],
+        "releases": []
+    }))
+    .expect("dashboard state");
+    let scene = tp_core::build_office_scene(&state, Some(&autos));
+    assert_eq!(scene.max_runs, 3);
+    assert_eq!(scene.pending.len(), 1);
+    assert_eq!(scene.active_benches.len(), 1);
+    assert_eq!(scene.attention.len(), 1);
+    assert_eq!(scene.attention[0].reason, "막힘");
+    assert_eq!(scene.repo_lines.len(), 1);
+    assert_eq!(scene.repo_lines[0].working.len(), 1);
+    assert_eq!(scene.repo_lines[0].review.len(), 1);
+    assert_eq!(scene.repo_lines[0].review[0].checks_status, "pass");
+    assert_eq!(scene.repo_lines[0].milestone.len(), 1);
+    assert_eq!(scene.repo_lines[0].deploy.len(), 1);
+    assert_eq!(scene.crew.len(), 5);
+    assert_eq!(scene.crew[0].note, "완료");
+
+    let reqs = recorded.lock().unwrap();
+    assert!(reqs.iter().any(|r| r.path.starts_with("/api/metrics/mark")));
+    assert!(reqs.iter().any(|r| r.path.starts_with("/api/system-automations/log")));
+    assert!(reqs.iter().any(|r| r.path.starts_with("/api/config/history")));
+    assert!(reqs.iter().any(|r| r.path.starts_with("/api/guide")));
+
+    handle.abort();
+}
+
+#[test]
+fn review_verdict_filters_and_pr_url_parsing_match_backend_contract() {
+    assert_eq!(
+        tp_core::REVIEW_VERDICT_FILTERS,
+        &[
+            ("", "전체"),
+            ("approve", "괜찮음"),
+            ("changes", "수정 필요"),
+            ("blocked", "막힘"),
+        ]
+    );
+    for &(key, label) in tp_core::REVIEW_VERDICT_FILTERS {
+        if key.is_empty() {
+            continue;
+        }
+        let (meta_label, _) = tp_core::verdict_meta(key)
+            .unwrap_or_else(|| panic!("verdict filter key `{key}` must exist in verdict_meta"));
+        assert_eq!(meta_label, label);
+    }
+
+    assert_eq!(
+        tp_core::pr_number_from_url("https://github.com/bini59/toothpaste/pull/428"),
+        Some(428)
+    );
+    assert_eq!(
+        tp_core::pr_number_from_url("https://github.com/bini59/toothpaste/pull/428/?w=1#diff"),
+        Some(428)
+    );
+    assert_eq!(
+        tp_core::pr_number_from_url("https://github.com/bini59/toothpaste/issues/417"),
+        None
+    );
+    assert_eq!(tp_core::pr_number_from_url(""), None);
+}
+
+#[test]
+fn metrics_compare_series_and_ci_measure_specs_expand_per_tool() {
+    let tokens_spec = tp_core::CORE_OVERVIEW_SPECS[1];
+    assert_eq!(tokens_spec.key, "tokens_per_ticket");
+
+    let all_series = tokens_spec.series_for(tp_core::MetricsToolFilter::All);
+    assert_eq!(all_series.len(), 1);
+    assert_eq!(all_series[0].key, "tokens_per_ticket");
+
+    let codex_series = tokens_spec.series_for(tp_core::MetricsToolFilter::Codex);
+    assert_eq!(codex_series.len(), 1);
+    assert_eq!(codex_series[0].key, "tokens_per_ticket_codex");
+
+    let compare_series = tokens_spec.series_for(tp_core::MetricsToolFilter::Compare);
+    let keys: Vec<&str> = compare_series.iter().map(|s| s.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            "tokens_per_ticket_codex",
+            "tokens_per_ticket_claude",
+            "tokens_per_ticket_agy",
+        ]
+    );
+
+    let errors_spec = tp_core::TREND_METRIC_SPECS
+        .iter()
+        .find(|s| s.key == "errors")
+        .expect("errors spec");
+    assert!(errors_spec.total_only);
+    let errors_compare = errors_spec.series_for(tp_core::MetricsToolFilter::Compare);
+    assert_eq!(errors_compare.len(), 1);
+    assert_eq!(errors_compare[0].key, "errors");
+
+    let ci_all = tp_core::ci_measure_specs_for(tp_core::MetricsToolFilter::All);
+    assert_eq!(ci_all.len(), 5);
+    assert_eq!(ci_all[0].id, "ci_per_ticket");
+    assert_eq!(ci_all[3].label, "릴리스 PR당 CD 시간");
+
+    let ci_claude = tp_core::ci_measure_specs_for(tp_core::MetricsToolFilter::Claude);
+    assert_eq!(ci_claude.len(), 5);
+    assert_eq!(ci_claude[0].id, "ci_per_ticket_claude");
+    assert!(ci_claude[3].label.ends_with("(전체만)"));
+
+    let ci_compare = tp_core::ci_measure_specs_for(tp_core::MetricsToolFilter::Compare);
+    assert_eq!(ci_compare.len(), 14);
+    assert_eq!(ci_compare[0].id, "ci_per_ticket");
+    assert_eq!(ci_compare[1].id, "ci_per_ticket_codex");
+    assert_eq!(ci_compare[2].id, "ci_per_ticket_claude");
+    assert_eq!(ci_compare[3].id, "ci_per_ticket_agy");
+    assert_eq!(ci_compare[12].id, "cd_per_release");
+    assert_eq!(ci_compare[13].id, "cd_queue_per_release");
+}

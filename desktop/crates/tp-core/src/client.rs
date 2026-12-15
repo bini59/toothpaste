@@ -14,6 +14,11 @@ use crate::gardener::{
     GardenerProposalApproveResponse, GardenerProposalDismissResponse, GardenerProseAuditResponse,
     GardenerRunLogResponse, GardenerRunTriggerResponse, GardenerRunsResponse, ReviewFindingStatus,
 };
+use crate::monitoring::{
+    ChatCompactionsResponse, ConfigHistoryResponse, EventsResponse, GuideResponse,
+    MetricMarkRequest, MetricMarker, MetricsReport, SystemJobLog, SystemJobsResponse,
+    TickAutomationsResponse,
+};
 use crate::profile::{ApiClientConfig, is_loopback_url, normalize_profile_url};
 use crate::sse::{ChatStream, DashboardStream, SseStream};
 use crate::types::{
@@ -960,6 +965,87 @@ impl TpClient {
             return Err(api_error_from_body(status, &body));
         }
         Ok(SseStream::from_response(resp))
+    }
+
+    // ------------------------------------------------------------ Monitoring, Office & Help
+
+    pub async fn fetch_metrics(
+        &self,
+        granularity: Option<&str>,
+        marker: Option<i64>,
+        days: Option<i64>,
+    ) -> Result<MetricsReport, CoreError> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(g) = granularity.filter(|s| !s.is_empty()) {
+            params.push(("granularity", g.to_string()));
+        }
+        if let Some(m) = marker {
+            params.push(("marker", m.to_string()));
+        }
+        if let Some(d) = days {
+            params.push(("days", d.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/metrics", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn create_metric_marker(&self, label: &str) -> Result<MetricMarker, CoreError> {
+        let req = MetricMarkRequest {
+            label: label.to_string(),
+        };
+        self.post_json("/api/metrics/mark", &req).await
+    }
+
+    pub async fn fetch_chat_compactions(
+        &self,
+        days: &str,
+    ) -> Result<ChatCompactionsResponse, CoreError> {
+        let path = format_query_path("/api/chat/compactions", &[("days", days)])?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_events(&self) -> Result<EventsResponse, CoreError> {
+        self.get_json("/api/events").await
+    }
+
+    pub async fn fetch_tick_automations(&self) -> Result<TickAutomationsResponse, CoreError> {
+        self.get_json("/api/automations").await
+    }
+
+    pub async fn fetch_system_automations(&self) -> Result<SystemJobsResponse, CoreError> {
+        self.get_json("/api/system-automations").await
+    }
+
+    pub async fn fetch_system_automation_log(
+        &self,
+        id: &str,
+        index: usize,
+    ) -> Result<SystemJobLog, CoreError> {
+        let idx = index.to_string();
+        let path = format_query_path("/api/system-automations/log", &[("id", id), ("i", &idx)])?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_config_history(
+        &self,
+        scope: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<ConfigHistoryResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(s) = scope.filter(|s| !s.is_empty()) {
+            params.push(("scope", s.to_string()));
+        }
+        if let Some(l) = limit {
+            params.push(("limit", l.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/config/history", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_guide(&self) -> Result<GuideResponse, CoreError> {
+        self.get_json("/api/guide").await
     }
 
     pub async fn connect_dashboard_stream(&self) -> Result<DashboardStream, CoreError> {
