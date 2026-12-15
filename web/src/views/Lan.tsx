@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Badge, Button, Card, Input } from "../ui";
-import { createApiClient, fetchServerMeta, getJson, postJson } from "../api";
+import { classifyLanMeResponse, createApiClient, fetchServerMeta, getJson, postJson } from "../api";
 import { evaluateServerCapabilities } from "../app/capabilities";
 import {
   formatProfileHost,
@@ -170,6 +170,98 @@ export interface ProfileSessionState {
   reload: () => void;
 }
 
+type ProfileSessionSnapshot = Omit<ProfileSessionState, "reload">;
+
+/** Probe /api/lan/me and /api/meta for a profile, clearing expired remote Bearer tokens on 401 or unauthenticated 200.
+ * @testonly */
+export async function probeProfileSession(
+  profile: Pick<ServerProfile, "id" | "url" | "token" | "login">,
+  opts: {
+    signal?: AbortSignal;
+    fallbackMeta?: ServerMeta | null;
+    fallbackMetaLegacy?: boolean;
+    fetchImpl?: typeof fetch;
+  } = {},
+): Promise<ProfileSessionSnapshot | null> {
+  const {
+    signal,
+    fallbackMeta = null,
+    fallbackMetaLegacy = false,
+    fetchImpl = fetch,
+  } = opts;
+  const client = createApiClient({ baseUrl: profile.url, token: profile.token }, fetchImpl, {
+    notifyUnauthorized: false,
+  });
+  const metaPromise = fetchServerMeta(profile.url, signal, fetchImpl).catch(() => null);
+  const mePromise = client.fetch("/api/lan/me", { signal });
+
+  try {
+    const res = await mePromise;
+    if (signal?.aborted) return null;
+    const metaResult = await metaPromise;
+    if (signal?.aborted) return null;
+
+    let nextMeta: ServerMeta | null = fallbackMeta;
+    let metaLegacy = fallbackMetaLegacy;
+    if (metaResult?.status === "ok") {
+      nextMeta = metaResult.meta;
+      metaLegacy = false;
+      updateProfileMeta(profile.id, metaResult.meta);
+    } else if (metaResult?.status === "legacy") {
+      nextMeta = null;
+      metaLegacy = true;
+      updateProfileMeta(profile.id, undefined, { legacy: true });
+    }
+
+    if (res.status >= 500) {
+      return {
+        status: "offline",
+        me: null,
+        meta: nextMeta,
+        metaLegacy,
+        error: `서버가 응답하지 않아요 (HTTP ${res.status})`,
+      };
+    }
+
+    const outcome = await classifyLanMeResponse(res);
+    if (signal?.aborted) return null;
+    if (outcome.kind === "authenticated") {
+      if (profile.url && outcome.me.login && profile.login !== outcome.me.login) {
+        updateProfileAuth(profile.id, { token: profile.token, login: outcome.me.login });
+      }
+      return {
+        status: "ready",
+        me: outcome.me,
+        meta: nextMeta,
+        metaLegacy,
+        error: "",
+      };
+    }
+
+    if (profile.url && (profile.token || profile.login) && outcome.kind === "unauthenticated") {
+      updateProfileAuth(profile.id, { token: "", login: undefined });
+      profileQueryRegistry.reset(profile.id);
+      clearRemoteObjectUrls();
+    }
+    return {
+      status: "login",
+      me: null,
+      meta: nextMeta,
+      metaLegacy,
+      error: "",
+    };
+  } catch (e) {
+    if (signal?.aborted) return null;
+    return {
+      status: "offline",
+      me: null,
+      meta: fallbackMeta,
+      metaLegacy: fallbackMetaLegacy,
+      error: e instanceof Error ? e.message : "서버에 연결할 수 없어요.",
+    };
+  }
+}
+
 /** Probe /api/lan/me and /api/meta for the active profile, separating offline servers from login gates. */
 export function useProfileSession(profile: ServerProfile): ProfileSessionState {
   const [nonce, setNonce] = useState(0);
@@ -177,7 +269,9 @@ export function useProfileSession(profile: ServerProfile): ProfileSessionState {
   metaRef.current = profile.meta;
   const metaLegacyRef = useRef(Boolean(profile.metaLegacy));
   metaLegacyRef.current = Boolean(profile.metaLegacy);
-  const [state, setState] = useState<Omit<ProfileSessionState, "reload">>({
+  const loginRef = useRef(profile.login);
+  loginRef.current = profile.login;
+  const [state, setState] = useState<ProfileSessionSnapshot>({
     status: "loading",
     me: null,
     meta: profile.meta ?? null,
@@ -190,7 +284,6 @@ export function useProfileSession(profile: ServerProfile): ProfileSessionState {
   useEffect(() => {
     void nonce;
     const ctrl = new AbortController();
-    const client = createApiClient({ baseUrl: profile.url, token: profile.token });
     setState((prev) => ({
       ...prev,
       status: "loading",
@@ -199,73 +292,18 @@ export function useProfileSession(profile: ServerProfile): ProfileSessionState {
       metaLegacy: metaLegacyRef.current,
     }));
 
-    const metaPromise = fetchServerMeta(profile.url, ctrl.signal).catch(() => null);
-    const mePromise = client.fetch("/api/lan/me", { signal: ctrl.signal });
-
-    void (async () => {
-      try {
-        const res = await mePromise;
-        if (ctrl.signal.aborted) return;
-        const metaResult = await metaPromise;
-        if (ctrl.signal.aborted) return;
-
-        let nextMeta: ServerMeta | null = metaRef.current ?? null;
-        let metaLegacy = metaLegacyRef.current;
-        if (metaResult?.status === "ok") {
-          nextMeta = metaResult.meta;
-          metaLegacy = false;
-          updateProfileMeta(profile.id, metaResult.meta);
-        } else if (metaResult?.status === "legacy") {
-          nextMeta = null;
-          metaLegacy = true;
-          updateProfileMeta(profile.id, undefined, { legacy: true });
-        }
-
-        if (res.status >= 500) {
-          setState({
-            status: "offline",
-            me: null,
-            meta: nextMeta,
-            metaLegacy,
-            error: `서버가 응답하지 않아요 (HTTP ${res.status})`,
-          });
-          return;
-        }
-
-        const j = res.ok ? ((await res.json().catch(() => null)) as LanMe | null) : null;
-        if (ctrl.signal.aborted) return;
-        if (j && (j.local || j.login)) {
-          setState({
-            status: "ready",
-            me: j,
-            meta: nextMeta,
-            metaLegacy,
-            error: "",
-          });
-          return;
-        }
-
-        if (profile.url && profile.token && res.status === 401) {
-          updateProfileAuth(profile.id, { token: "", login: undefined });
-        }
-        setState({
-          status: "login",
-          me: null,
-          meta: nextMeta,
-          metaLegacy,
-          error: "",
-        });
-      } catch (e) {
-        if (ctrl.signal.aborted) return;
-        setState({
-          status: "offline",
-          me: null,
-          meta: metaRef.current ?? null,
-          metaLegacy: metaLegacyRef.current,
-          error: e instanceof Error ? e.message : "서버에 연결할 수 없어요.",
-        });
+    void probeProfileSession(
+      { id: profile.id, url: profile.url, token: profile.token, login: loginRef.current },
+      {
+        signal: ctrl.signal,
+        fallbackMeta: metaRef.current ?? null,
+        fallbackMetaLegacy: metaLegacyRef.current,
+      },
+    ).then((next) => {
+      if (next && !ctrl.signal.aborted) {
+        setState(next);
       }
-    })();
+    });
 
     return () => ctrl.abort();
   }, [nonce, profile.id, profile.token, profile.url]);

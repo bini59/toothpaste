@@ -29,6 +29,8 @@ test("profiles store, API client routing, Query cache isolation, capabilities, a
     const remoteFilesMod = await vite.ssrLoadModule("/src/app/remoteFiles.ts");
     const pwaMod = await vite.ssrLoadModule("/src/pwa.ts");
     const artifactMod = await vite.ssrLoadModule("/src/views/chat/htmlArtifact.ts");
+    const lanMod = await vite.ssrLoadModule("/src/views/Lan.tsx");
+    const multiInboxMod = await vite.ssrLoadModule("/src/app/multiInbox.ts");
     const { ProfileSwitcher } = await vite.ssrLoadModule("/src/components/ProfileSwitcher.tsx");
     const { ProfileModal } = await vite.ssrLoadModule("/src/components/ProfileModal.tsx");
 
@@ -324,6 +326,166 @@ test("profiles store, API client routing, Query cache isolation, capabilities, a
         else globalThis.window = prevWindow;
         if (prevFetch === undefined) delete globalThis.fetch;
         else globalThis.fetch = prevFetch;
+      }
+
+      // 10. classifyLanMeResponse & probeProfileSession expired remote Bearer cleanup
+      assert.deepEqual(
+        await apiMod.classifyLanMeResponse(
+          new Response(JSON.stringify({ local: false, login: null, actor: null }), { status: 200 }),
+        ),
+        { kind: "unauthenticated" },
+      );
+      assert.deepEqual(
+        await apiMod.classifyLanMeResponse(
+          new Response(JSON.stringify({ error: "로그인이 필요해요" }), { status: 401 }),
+        ),
+        { kind: "unauthenticated" },
+      );
+      assert.deepEqual(
+        await apiMod.classifyLanMeResponse(
+          new Response(JSON.stringify({ local: false, login: "alice", actor: "alice" }), { status: 200 }),
+        ),
+        { kind: "authenticated", me: { local: false, login: "alice", actor: "alice" } },
+      );
+      assert.deepEqual(
+        await apiMod.classifyLanMeResponse(
+          new Response(JSON.stringify({ local: true, login: null, actor: "Owner" }), { status: 200 }),
+        ),
+        { kind: "authenticated", me: { local: true, login: null, actor: "Owner" } },
+      );
+      assert.deepEqual(
+        await apiMod.classifyLanMeResponse(new Response("<html>captive</html>", { status: 200 })),
+        { kind: "unknown", status: 200 },
+      );
+      assert.deepEqual(
+        await apiMod.classifyLanMeResponse(new Response(JSON.stringify({ error: "proxy" }), { status: 200 })),
+        { kind: "unknown", status: 200 },
+      );
+      assert.deepEqual(
+        await apiMod.classifyLanMeResponse(new Response(JSON.stringify({ error: "forbidden" }), { status: 403 })),
+        { kind: "unknown", status: 403 },
+      );
+
+      const metaJson = {
+        name: "Remote",
+        version: "v1.0.0",
+        api_version: 1,
+        mode: "docker",
+        capabilities: ["bearer_auth", "fetch_sse", "file_token"],
+      };
+      const sessionTarget = profilesMod.upsertRemoteProfile({
+        name: "Remote",
+        url: "https://session.example.com",
+        color: "info",
+        token: "expired-tok",
+        login: "alice",
+      });
+      try {
+        // 200 {local: false, login: null} clears expired token, login, query cache, and multiInbox subscribability
+        const qc = queryMod.profileQueryRegistry.get(sessionTarget.id);
+        qc.setQueryData(queryMod.queryKeys.state(), { stale: true });
+        assert.equal(multiInboxMod.isProfileSubscribable(sessionTarget), true);
+
+        const expiredState = await lanMod.probeProfileSession(sessionTarget, {
+          fetchImpl: async (url) => {
+            if (url === "https://session.example.com/api/meta") {
+              return new Response(JSON.stringify(metaJson), { status: 200 });
+            }
+            if (url === "https://session.example.com/api/lan/me") {
+              return new Response(JSON.stringify({ local: false, login: null, actor: null }), { status: 200 });
+            }
+            throw new Error(`Unexpected URL: ${url}`);
+          },
+        });
+        assert.equal(expiredState?.status, "login");
+        assert.equal(expiredState?.me, null);
+        const after200Clear = profilesMod.getProfiles().find((p) => p.id === sessionTarget.id);
+        assert.equal(after200Clear?.token, "");
+        assert.equal(after200Clear?.login, undefined);
+        assert.equal(qc.getQueryData(queryMod.queryKeys.state()), undefined);
+        assert.equal(multiInboxMod.isProfileSubscribable(after200Clear), false);
+        const rawStored = storage.getItem(profilesMod.PROFILES_STORAGE_KEY) ?? "";
+        assert.equal(rawStored.includes("expired-tok"), false);
+
+        // 401 also clears token and login
+        profilesMod.updateProfileAuth(sessionTarget.id, { token: "stale-401-tok", login: "bob" });
+        const target401 = profilesMod.getProfiles().find((p) => p.id === sessionTarget.id);
+        const state401 = await lanMod.probeProfileSession(target401, {
+          fetchImpl: async (url) => {
+            if (url === "https://session.example.com/api/meta") {
+              return new Response(JSON.stringify(metaJson), { status: 200 });
+            }
+            return new Response(JSON.stringify({ error: "로그인이 필요해요" }), { status: 401 });
+          },
+        });
+        assert.equal(state401?.status, "login");
+        const after401 = profilesMod.getProfiles().find((p) => p.id === sessionTarget.id);
+        assert.equal(after401?.token, "");
+        assert.equal(after401?.login, undefined);
+
+        // Captive portal HTML / 503 / network error must NOT wipe valid stored token & login
+        profilesMod.updateProfileAuth(sessionTarget.id, { token: "good-tok", login: "alice" });
+        const targetKeep = profilesMod.getProfiles().find((p) => p.id === sessionTarget.id);
+        const captiveState = await lanMod.probeProfileSession(targetKeep, {
+          fetchImpl: async (url) => {
+            if (url === "https://session.example.com/api/meta") {
+              return new Response(JSON.stringify(metaJson), { status: 200 });
+            }
+            return new Response("<html>captive</html>", { status: 200 });
+          },
+        });
+        assert.equal(captiveState?.status, "login");
+        assert.equal(profilesMod.getProfiles().find((p) => p.id === sessionTarget.id)?.token, "good-tok");
+        assert.equal(profilesMod.getProfiles().find((p) => p.id === sessionTarget.id)?.login, "alice");
+
+        const down503State = await lanMod.probeProfileSession(targetKeep, {
+          fetchImpl: async (url) => {
+            if (url === "https://session.example.com/api/meta") {
+              return new Response(JSON.stringify(metaJson), { status: 200 });
+            }
+            return new Response("unavailable", { status: 503 });
+          },
+        });
+        assert.equal(down503State?.status, "offline");
+        assert.equal(profilesMod.getProfiles().find((p) => p.id === sessionTarget.id)?.token, "good-tok");
+
+        const networkErrState = await lanMod.probeProfileSession(targetKeep, {
+          fetchImpl: async () => {
+            throw new TypeError("Failed to fetch");
+          },
+        });
+        assert.equal(networkErrState?.status, "offline");
+        assert.equal(profilesMod.getProfiles().find((p) => p.id === sessionTarget.id)?.token, "good-tok");
+
+        // Valid remote session returns ready, keeps token, and syncs login
+        const readyState = await lanMod.probeProfileSession(targetKeep, {
+          fetchImpl: async (url) => {
+            if (url === "https://session.example.com/api/meta") {
+              return new Response(JSON.stringify(metaJson), { status: 200 });
+            }
+            return new Response(JSON.stringify({ local: false, login: "carol", actor: "carol" }), { status: 200 });
+          },
+        });
+        assert.equal(readyState?.status, "ready");
+        assert.equal(readyState?.me?.login, "carol");
+        const afterReady = profilesMod.getProfiles().find((p) => p.id === sessionTarget.id);
+        assert.equal(afterReady?.token, "good-tok");
+        assert.equal(afterReady?.login, "carol");
+
+        // Local host session returns ready without clearing anything
+        const localState = await lanMod.probeProfileSession(profilesMod.getProfiles()[0], {
+          fetchImpl: async (url) => {
+            if (url === "/api/meta") {
+              return new Response(JSON.stringify({ ...metaJson, mode: "host" }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ local: true, login: null, actor: "Owner" }), { status: 200 });
+          },
+        });
+        assert.equal(localState?.status, "ready");
+        assert.equal(localState?.me?.local, true);
+      } finally {
+        queryMod.profileQueryRegistry.clearAll();
+        profilesMod.deleteRemoteProfile(sessionTarget.id);
       }
     } finally {
       profilesMod.configureProfileStorageForTest(null);

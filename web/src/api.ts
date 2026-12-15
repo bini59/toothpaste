@@ -7,7 +7,7 @@ import {
 import type {
   AgentAccounts, AgentModelsState, AutomationsResponse, ConfigChange, ConfigState, DevCheck, DevConflict, DevServer,
   GardenerFindingsResponse, GardenerOverviewResponse, GardenerProposal, GardenerProposalStatus, GardenerRun,
-  GardenerRunLogResponse, GardenerRunStatus, GardenerRunsResponse, HistoryRow, RepoInfo, ReviewFinding,
+  GardenerRunLogResponse, GardenerRunStatus, GardenerRunsResponse, HistoryRow, LanMe, RepoInfo, ReviewFinding,
   ReviewFindingStatus, Routine, RoutineBuilderChat, RoutineBuilderMessagesResponse, RoutineCreatePayload,
   RoutineDetailResponse, RoutineDraft, RoutineRun, RoutineRunDetailResponse, RoutineRunStatus, RoutineRunsResponse,
   RoutinesResponse, RoutineUpdatePayload, State, SystemJobLog, SystemJobsResponse,
@@ -132,6 +132,37 @@ export async function fetchServerMeta(
     throw new Error((j as { error?: string }).error || `서버 메타를 불러오지 못했어요 (HTTP ${r.status})`);
   }
   return { status: "ok", meta: j as ServerMeta };
+}
+
+type LanMeProbeOutcome =
+  | { kind: "authenticated"; me: LanMe }
+  | { kind: "unauthenticated" }
+  | { kind: "unknown"; status: number };
+
+function isLanMePayload(value: unknown): value is LanMe {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    ("local" in value || "login" in value)
+  );
+}
+
+/** Classify a /api/lan/me Response so Gate and ProfileModal agree on expired remote sessions. */
+export async function classifyLanMeResponse(res: Response): Promise<LanMeProbeOutcome> {
+  if (res.status === 401) {
+    return { kind: "unauthenticated" };
+  }
+  if (res.ok) {
+    const raw: unknown = await res.json().catch(() => null);
+    if (isLanMePayload(raw)) {
+      if (raw.local || raw.login) {
+        return { kind: "authenticated", me: raw };
+      }
+      return { kind: "unauthenticated" };
+    }
+  }
+  return { kind: "unknown", status: res.status };
 }
 
 /** Trigger a file download that works both on same-origin cookies and remote Bearer profiles. */

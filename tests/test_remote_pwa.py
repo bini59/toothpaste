@@ -155,6 +155,8 @@ class RemotePwaTest(unittest.TestCase):
         self.assertEqual((code, out), (200, {"ok": True}))
         self.assertIn("Max-Age=0", hdrs.get("Set-Cookie") or "")
         self.assertEqual(self.call("GET", "/api/state", bearer=sid)[0], 401)
+        code, me_after, _ = self.call("GET", "/api/lan/me", bearer=sid)
+        self.assertEqual((code, me_after["local"], me_after["login"], me_after["actor"]), (200, False, None, None))
 
     def test_bearer_works_in_docker_mode_including_sse_stream_and_revoke(self):
         with mock.patch.dict(os.environ, {"TP_MODE": "docker", "TP_ADMINS": "admin1", "TP_ORG": ""}):

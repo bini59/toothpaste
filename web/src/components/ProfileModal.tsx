@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CheckCircle2, Copy, ExternalLink, Loader2, Trash2, X } from "lucide-react";
-import { createApiClient, fetchServerMeta } from "../api";
+import { classifyLanMeResponse, createApiClient, fetchServerMeta } from "../api";
 import { evaluateServerCapabilities } from "../app/capabilities";
 import {
   deleteRemoteProfile,
@@ -16,7 +16,7 @@ import {
 } from "../app/profiles";
 import { profileQueryRegistry } from "../app/query";
 import { clearRemoteObjectUrls } from "../app/remoteFiles";
-import type { GitHubDevice, LanMe } from "../types";
+import type { GitHubDevice } from "../types";
 import { Badge, Button, cn, Input } from "../ui";
 
 export interface ProfileModalProps {
@@ -148,7 +148,13 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
     };
   }, [dev, open]);
 
-  const probeServer = async (): Promise<{ url: string; meta?: ServerMeta; metaLegacy?: boolean; login?: string } | null> => {
+  const probeServer = async (): Promise<{
+    url: string;
+    meta?: ServerMeta;
+    metaLegacy?: boolean;
+    login?: string;
+    tokenCleared?: boolean;
+  } | null> => {
     setSaveError("");
     setAuthError("");
     let normalized: string;
@@ -168,31 +174,44 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
       if (ctrl.signal.aborted) return null;
       let localNoAuth = false;
       let probedLogin: string | undefined;
+      let tokenCleared = false;
       try {
         // Only send a saved token if probing the exact URL it was issued for.
         const probeToken = token && tokenUrl === normalized ? token : "";
-        const me = await createApiClient({ baseUrl: normalized, token: probeToken }).getJson<LanMe>(
-          "/api/lan/me",
-          ctrl.signal,
-        );
-        localNoAuth = Boolean(me.local);
-        if (me.login) {
-          probedLogin = me.login;
-          setLogin(me.login);
+        const meRes = await createApiClient(
+          { baseUrl: normalized, token: probeToken },
+          fetch,
+          { notifyUnauthorized: false },
+        ).fetch("/api/lan/me", { signal: ctrl.signal });
+        if (ctrl.signal.aborted) return null;
+        const outcome = await classifyLanMeResponse(meRes);
+        if (ctrl.signal.aborted) return null;
+        if (outcome.kind === "authenticated") {
+          localNoAuth = Boolean(outcome.me.local);
+          if (outcome.me.login) {
+            probedLogin = outcome.me.login;
+            setLogin(outcome.me.login);
+          }
+        } else if (outcome.kind === "unauthenticated" && probeToken) {
+          tokenCleared = true;
+          setToken("");
+          setTokenUrl("");
+          setLogin(undefined);
+          setAuthError("저장된 토큰이 만료됐어요. 다시 로그인해 주세요.");
         }
       } catch {
-        // Unauthenticated remote servers return 200 without login or 401; continue normally.
+        // Unauthenticated remote servers or network blips on /api/lan/me; continue normally.
       }
       if (ctrl.signal.aborted) return null;
       if (result.status === "legacy") {
         setProbe({ kind: "legacy", url: normalized, localNoAuth });
-        return { url: normalized, metaLegacy: true, login: probedLogin };
+        return { url: normalized, metaLegacy: true, login: probedLogin, tokenCleared };
       }
       setProbe({ kind: "ok", url: normalized, meta: result.meta, localNoAuth });
       if (!nameInput.trim() && result.meta.name) {
         setNameInput(result.meta.name);
       }
-      return { url: normalized, meta: result.meta, login: probedLogin };
+      return { url: normalized, meta: result.meta, login: probedLogin, tokenCleared };
     } catch (e) {
       if (ctrl.signal.aborted) return null;
       const originHint = typeof location !== "undefined" ? location.origin : "";
@@ -246,15 +265,17 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
         : editing?.url === normalized
           ? editing.meta
           : undefined;
+    let tokenCleared = false;
     if (!hasCheckedUrl) {
       const checked = await probeServer();
       if (!checked) return;
       meta = checked.meta;
       isLegacy = Boolean(checked.metaLegacy);
       probedLogin = checked.login;
+      tokenCleared = Boolean(checked.tokenCleared);
     }
 
-    const effectiveToken = token && tokenUrl === normalized ? token : "";
+    const effectiveToken = !tokenCleared && token && tokenUrl === normalized ? token : "";
     const effectiveLogin = effectiveToken ? (login ?? "") : (probedLogin ?? "");
     const saved = upsertRemoteProfile({
       id: editing?.id,

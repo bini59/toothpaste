@@ -410,12 +410,14 @@ export function updateProfileAuth(id: string, auth: { token: string; login?: str
   let changed = false;
   const next = remotes.map((p) => {
     if (p.id !== id) return p;
+    const nextLogin = auth.login || undefined;
+    if (p.token === auth.token && p.login === nextLogin) return p;
     changed = true;
     const updated: ServerProfile = {
       ...p,
       token: auth.token,
     };
-    if (auth.login) updated.login = auth.login;
+    if (nextLogin) updated.login = nextLogin;
     else delete updated.login;
     return updated;
   });
