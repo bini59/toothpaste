@@ -110,6 +110,14 @@ export function formatProfileHost(url: string): string {
   }
 }
 
+/** Human-readable display name for a server profile (prefers /api/meta name for the default profile). */
+export function profileDisplayName(profile: ServerProfile): string {
+  if (profile.isDefault) {
+    return profile.meta?.name?.trim() || profile.name;
+  }
+  return profile.name;
+}
+
 /** Scope browser localStorage keys per profile while keeping default profile keys unchanged. */
 export function profileScopeKey(profileId: string, baseKey: string): string {
   return profileId === DEFAULT_PROFILE_ID ? baseKey : `tp.profile.${profileId}.${baseKey}`;

@@ -21,11 +21,12 @@ import {
   type ServerMeta,
   type ServerProfile,
 } from "./app/profiles";
+import { multiInboxStore, useMultiProfileInbox } from "./app/multiInbox";
 import { queryKeys, withTimeout } from "./app/query";
 import { clearRemoteObjectUrls } from "./app/remoteFiles";
 import { summarizeInboxBadge } from "./app/notifications";
 import { useAgentUsage, useDashboardProjects, useDashboardState } from "./app/useDashboardData";
-import { streamPollingInterval, useDashboardStream, useStreamConnected } from "./app/stream";
+import { streamPollingInterval, useDashboardStream, useStreamConnected, useStreamTopic } from "./app/stream";
 import { useCommandPalette, useHashNavigation } from "./app/useNavigation";
 import { CommandPalette } from "./components/CommandPalette";
 import { CompatibilityBanner } from "./components/CompatibilityBanner";
@@ -107,6 +108,7 @@ export default function App({
 }) {
   const activeProfile = useActiveProfile();
   const profiles = useProfiles();
+  const profileInboxes = useMultiProfileInbox();
   const capabilities = evaluateServerCapabilities(serverMeta ?? activeProfile.meta, {
     isRemote: Boolean(activeProfile.url),
     metaLegacy: metaLegacy || Boolean(activeProfile.metaLegacy),
@@ -143,6 +145,11 @@ export default function App({
 
   useDashboardStream(capabilities.supportsFetchSse);
   const streamConnected = useStreamConnected();
+  const refreshActiveMultiInbox = useCallback(() => {
+    multiInboxStore.scheduleRefresh(activeProfile.id);
+  }, [activeProfile.id]);
+  useStreamTopic("chat", refreshActiveMultiInbox);
+  useStreamTopic("projects", refreshActiveMultiInbox);
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("tp.collapsed") === "1");
   const [mobileOpen, setMobileOpen] = useState(false);
   const closeMobile = useCallback(() => setMobileOpen(false), []);
@@ -312,6 +319,7 @@ export default function App({
           <ProfileSwitcher
             profiles={profiles}
             activeProfile={activeProfile}
+            profileInboxes={profileInboxes}
             activeServerMeta={serverMeta}
             activeMetaLegacy={metaLegacy}
             collapsed={collapsed}
@@ -396,7 +404,7 @@ export default function App({
             error ? <p className="text-sm text-danger-700">데이터를 불러오지 못했어요: {error}</p>
               : <p className="text-sm text-text-muted">불러오는 중…</p>
           ) : tab === "inbox" ? (
-            <Inbox onChanged={loadProjects} />
+            <Inbox onChanged={loadProjects} onSelectProfile={handleSelectProfile} />
           ) : tab === "board" ? (
             <Board s={s} I={I} projects={projects} {...actions} />
           ) : tab === "milestones" ? (

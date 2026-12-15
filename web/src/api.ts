@@ -56,12 +56,19 @@ export async function apiFetch(
   init: RequestInit = {},
   client: ApiClientConfig = getActiveClientConfig(),
   fetchImpl: typeof fetch = fetch,
+  options: { notifyUnauthorized?: boolean } = {},
 ): Promise<Response> {
   const url = resolveApiUrl(path, client);
   const reqInit = buildApiFetchInit(init, client);
   const res = await fetchImpl(url, reqInit);
   const cleanPath = path.split("?", 1)[0] ?? "";
-  if (res.status === 401 && client.baseUrl && client.token && !cleanPath.startsWith("/api/lan/")) {
+  if (
+    options.notifyUnauthorized !== false &&
+    res.status === 401 &&
+    client.baseUrl &&
+    client.token &&
+    !cleanPath.startsWith("/api/lan/")
+  ) {
     remoteUnauthorizedHandler?.();
   }
   return res;
@@ -75,12 +82,16 @@ export interface ApiClient {
 }
 
 /** Create a bound API client for a specific server profile (e.g. probing or logging into a remote URL). */
-export function createApiClient(client: ApiClientConfig, fetchImpl: typeof fetch = fetch): ApiClient {
+export function createApiClient(
+  client: ApiClientConfig,
+  fetchImpl: typeof fetch = fetch,
+  options: { notifyUnauthorized?: boolean } = {},
+): ApiClient {
   return {
     resolveUrl: (path) => resolveApiUrl(path, client),
-    fetch: (path, init) => apiFetch(path, init, client, fetchImpl),
+    fetch: (path, init) => apiFetch(path, init, client, fetchImpl, options),
     async getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
-      const r = await apiFetch(path, { signal }, client, fetchImpl);
+      const r = await apiFetch(path, { signal }, client, fetchImpl, options);
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error((j as { error?: string }).error || `${path} ${r.status}`);
       return j as T;
@@ -91,6 +102,7 @@ export function createApiClient(client: ApiClientConfig, fetchImpl: typeof fetch
         { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal },
         client,
         fetchImpl,
+        options,
       );
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error((j as { error?: string }).error || "실패");
