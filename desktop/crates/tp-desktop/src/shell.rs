@@ -1,5 +1,7 @@
 use crate::board_view::{BoardViewState, render_board_view, render_project_board_view};
-use crate::chat_view::{ChatViewState, render_chat_view};
+use crate::chat_view::{
+    ChatViewState, ConversationsLoadedAction, ProjectsLoadedAction, render_chat_view,
+};
 use crate::compat_banner::{render_compatibility_banner, render_compatibility_modal};
 use crate::inbox_view::{InboxViewState, render_inbox_view};
 use crate::profile_modal::{DeviceFlowState, ProbeState, ProfileModalState, render_profile_modal};
@@ -128,15 +130,12 @@ enum ShellAsyncEvent {
         profile_id: String,
         req_seq: u64,
         result: Result<Vec<Project>, String>,
-        target_project_id: Option<String>,
-        target_conversation_id: Option<String>,
-        select_for_chat: bool,
     },
     ChatConversationsLoaded {
         profile_id: String,
         project_id: String,
+        req_seq: u64,
         result: Result<Vec<Conversation>, String>,
-        target_conversation_id: Option<String>,
     },
     ChatThreadLoaded {
         profile_id: String,
@@ -672,64 +671,30 @@ impl DesktopShell {
                 profile_id,
                 req_seq,
                 result,
-                target_project_id,
-                target_conversation_id,
-                select_for_chat,
             } => {
-                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
-                    || self.chat_state.projects_req_seq != req_seq
-                {
-                    return;
-                }
-                self.chat_state.projects_loading = false;
-                match result {
-                    Ok(projects) => {
-                        self.chat_state.loaded_profile_id = Some(profile_id);
-                        self.chat_state.projects_error = None;
-                        let active_chat_route_pid = match &self.route {
-                            NavRoute::Project {
-                                project_id,
-                                tab: ProjectTab::Chat,
-                                ..
-                            } => Some(project_id.clone()),
-                            _ => None,
-                        };
-                        let should_select = select_for_chat || active_chat_route_pid.is_some();
-                        let chosen = target_project_id
-                            .filter(|pid| projects.iter().any(|p| p.id == *pid))
-                            .or_else(|| {
-                                active_chat_route_pid
-                                    .filter(|pid| projects.iter().any(|p| p.id == *pid))
-                            })
-                            .or_else(|| {
-                                self.chat_state
-                                    .selected_project_id
-                                    .clone()
-                                    .filter(|pid| projects.iter().any(|p| p.id == *pid))
-                            });
-                        self.chat_state.projects = projects;
-                        if should_select {
-                            if let Some(pid) = chosen {
-                                let already_loaded_same = self
-                                    .chat_state
-                                    .selected_project_id
-                                    .as_deref()
-                                    == Some(pid.as_str())
-                                    && target_conversation_id.is_none()
-                                    && !select_for_chat;
-                                if !already_loaded_same {
-                                    self.select_chat_project(pid, target_conversation_id, cx);
-                                }
-                            } else {
-                                self.chat_state.selected_project_id = None;
-                                self.chat_state.conversations.clear();
-                                self.chat_state.selected_conversation_id = None;
-                                self.chat_state.thread = None;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        self.chat_state.projects_error = Some(err);
+                let route_chat_target = match &self.route {
+                    NavRoute::Project {
+                        project_id,
+                        tab: ProjectTab::Chat,
+                        conversation_id,
+                    } => Some((project_id.as_str(), conversation_id.as_deref())),
+                    _ => None,
+                };
+                let action = self.chat_state.resolve_projects_loaded(
+                    self.active_profile_id.as_deref(),
+                    &profile_id,
+                    req_seq,
+                    route_chat_target,
+                    result,
+                );
+                match action {
+                    ProjectsLoadedAction::Ignore => return,
+                    ProjectsLoadedAction::None | ProjectsLoadedAction::ClearSelection => {}
+                    ProjectsLoadedAction::SelectProject {
+                        project_id,
+                        target_conversation_id,
+                    } => {
+                        self.select_chat_project(project_id, target_conversation_id, cx);
                     }
                 }
                 cx.notify();
@@ -737,52 +702,31 @@ impl DesktopShell {
             ShellAsyncEvent::ChatConversationsLoaded {
                 profile_id,
                 project_id,
+                req_seq,
                 result,
-                target_conversation_id,
             } => {
-                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
-                    || self.chat_state.selected_project_id.as_deref() != Some(project_id.as_str())
-                {
-                    return;
-                }
-                self.chat_state.conversations_loading = false;
-                match result {
-                    Ok(convs) => {
-                        self.chat_state.conversations_error = None;
-                        let chosen = target_conversation_id
-                            .filter(|cid| convs.iter().any(|c| c.id == *cid))
-                            .or_else(|| {
-                                self.chat_state
-                                    .selected_conversation_id
-                                    .clone()
-                                    .filter(|cid| convs.iter().any(|c| c.id == *cid))
-                            })
-                            .or_else(|| convs.first().map(|c| c.id.clone()));
-                        self.chat_state.conversations = convs;
-                        let on_project_chat = matches!(
-                            &self.route,
-                            NavRoute::Project {
-                                project_id: pid,
-                                tab: ProjectTab::Chat,
-                                ..
-                            } if pid == &project_id
-                        );
-                        if let Some(cid) = chosen {
-                            let needs_load = self.chat_state.selected_conversation_id.as_deref()
-                                != Some(cid.as_str())
-                                || self.chat_state.thread.is_none();
-                            if needs_load && on_project_chat {
-                                self.select_chat_conversation(cid, cx);
-                            }
-                        } else {
-                            self.chat_state.abort_stream();
-                            self.chat_state.selected_conversation_id = None;
-                            self.chat_state.thread = None;
-                            self.chat_state.live_turn = None;
-                        }
-                    }
-                    Err(err) => {
-                        self.chat_state.conversations_error = Some(err);
+                let on_project_chat = matches!(
+                    &self.route,
+                    NavRoute::Project {
+                        project_id: pid,
+                        tab: ProjectTab::Chat,
+                        ..
+                    } if pid == &project_id
+                );
+                let action = self.chat_state.resolve_conversations_loaded(
+                    self.active_profile_id.as_deref(),
+                    &profile_id,
+                    &project_id,
+                    req_seq,
+                    on_project_chat,
+                    result,
+                );
+                match action {
+                    ConversationsLoadedAction::Ignore => return,
+                    ConversationsLoadedAction::None
+                    | ConversationsLoadedAction::ClearConversation => {}
+                    ConversationsLoadedAction::SelectConversation(cid) => {
+                        self.select_chat_conversation(cid, cx);
                     }
                 }
                 cx.notify();
@@ -835,8 +779,7 @@ impl DesktopShell {
                                 if was_busy
                                     && let Some(pid) = self.chat_state.selected_project_id.clone()
                                 {
-                                    let target = self.chat_state.selected_conversation_id.clone();
-                                    self.load_chat_conversations(pid, target, cx);
+                                    self.load_chat_conversations(pid, None, cx);
                                 }
                             }
                             ChatThreadSyncAction::KeepActiveStream => {}
@@ -951,8 +894,7 @@ impl DesktopShell {
                             }
                         }
                         if let Some(pid) = self.chat_state.selected_project_id.clone() {
-                            let target = self.chat_state.selected_conversation_id.clone();
-                            self.load_chat_conversations(pid, target, cx);
+                            self.load_chat_conversations(pid, None, cx);
                         }
                     }
                     Err(err) => {
@@ -1005,8 +947,7 @@ impl DesktopShell {
                         }
                         self.load_chat_thread(conversation_id, cx);
                         if let Some(pid) = self.chat_state.selected_project_id.clone() {
-                            let target = self.chat_state.selected_conversation_id.clone();
-                            self.load_chat_conversations(pid, target, cx);
+                            self.load_chat_conversations(pid, None, cx);
                         }
                     }
                     other => {
@@ -1158,6 +1099,7 @@ impl DesktopShell {
         } else {
             self.chat_state.abort_stream();
             self.chat_state.live_turn = None;
+            self.chat_state.clear_pending_navigation();
             self.route = route;
         }
         cx.notify();
@@ -1850,6 +1792,7 @@ impl DesktopShell {
             } => {
                 self.chat_state.abort_stream();
                 self.chat_state.live_turn = None;
+                self.chat_state.clear_pending_navigation();
                 self.board_state.project_filter = None;
                 self.route = NavRoute::Board {
                     ticket_key,
@@ -1872,6 +1815,7 @@ impl DesktopShell {
             InboxDestination::WebRoute { tab, hash, .. } => {
                 self.chat_state.abort_stream();
                 self.chat_state.live_turn = None;
+                self.chat_state.clear_pending_navigation();
                 self.route = NavRoute::WebRoute { label: tab, hash };
             }
         }
@@ -2291,8 +2235,20 @@ impl DesktopShell {
     }
 
     pub(crate) fn refresh_chat_view(&mut self, cx: &mut Context<Self>) {
-        let pid = self.chat_state.selected_project_id.clone();
-        let cid = self.chat_state.selected_conversation_id.clone();
+        let (route_pid, route_cid) = match &self.route {
+            NavRoute::Project {
+                project_id,
+                tab: ProjectTab::Chat,
+                conversation_id,
+            } => (Some(project_id.clone()), conversation_id.clone()),
+            _ => (None, None),
+        };
+        let pid = self.chat_state.selected_project_id.clone().or(route_pid);
+        let cid = self
+            .chat_state
+            .selected_conversation_id
+            .clone()
+            .or(route_cid);
         self.load_projects(pid, cid, true, cx);
     }
 
@@ -2302,9 +2258,9 @@ impl DesktopShell {
 
     fn refresh_chat_on_topic_update(&mut self, cx: &mut Context<Self>) {
         if let Some(pid) = self.chat_state.selected_project_id.clone() {
-            let cid = self.chat_state.selected_conversation_id.clone();
-            self.load_chat_conversations(pid, cid.clone(), cx);
-            if let Some(cid) = cid
+            self.load_chat_conversations(pid, None, cx);
+            if self.chat_state.pending_conversation_target.is_none()
+                && let Some(cid) = self.chat_state.selected_conversation_id.clone()
                 && self.chat_state.stream_abort.is_none()
             {
                 self.load_chat_thread(cid, cx);
@@ -2322,10 +2278,11 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        self.chat_state.projects_req_seq = self.chat_state.projects_req_seq.wrapping_add(1);
-        let req_seq = self.chat_state.projects_req_seq;
-        self.chat_state.projects_loading = true;
-        self.chat_state.projects_error = None;
+        let req_seq = self.chat_state.begin_projects_load(
+            target_project_id,
+            target_conversation_id,
+            select_for_chat,
+        );
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
             let result = client
@@ -2337,9 +2294,6 @@ impl DesktopShell {
                 profile_id,
                 req_seq,
                 result,
-                target_project_id,
-                target_conversation_id,
-                select_for_chat,
             });
         });
         cx.notify();
@@ -2351,6 +2305,8 @@ impl DesktopShell {
         target_conversation_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.chat_state.pending_projects_target = None;
+        self.chat_state.pending_conversation_target = target_conversation_id.clone();
         let changed = self.chat_state.selected_project_id.as_deref() != Some(project_id.as_str());
         if changed {
             self.chat_state.abort_stream();
@@ -2390,8 +2346,9 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        self.chat_state.conversations_loading = true;
-        self.chat_state.conversations_error = None;
+        let req_seq = self
+            .chat_state
+            .begin_conversations_load(target_conversation_id);
         let tx = self.event_tx.clone();
         let pid = project_id.clone();
         self.runtime.spawn(async move {
@@ -2403,8 +2360,8 @@ impl DesktopShell {
             let _ = tx.send(ShellAsyncEvent::ChatConversationsLoaded {
                 profile_id,
                 project_id: pid,
+                req_seq,
                 result,
-                target_conversation_id,
             });
         });
         cx.notify();
@@ -2415,6 +2372,7 @@ impl DesktopShell {
         conversation_id: String,
         cx: &mut Context<Self>,
     ) {
+        self.chat_state.pending_conversation_target = None;
         let changed =
             self.chat_state.selected_conversation_id.as_deref() != Some(conversation_id.as_str());
         if changed {
