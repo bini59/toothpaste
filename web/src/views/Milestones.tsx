@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
+import type { ExternalMilestoneSubtask, OtherSubtasksConflict } from "../api";
 import { Badge, Button, Card } from "../ui";
 import { ConfirmButton } from "../components/ConfirmButton";
 import { DevServerPanel } from "../components/DevServer";
@@ -19,7 +20,7 @@ interface Props {
   onOverride: (gid: string, reason: string) => void;
   onReply: (gid: string, text: string) => void;
   onDrop: (gid: string) => void;
-  onMilestoneDone: (parent: string, cancel: boolean) => void;
+  onMilestoneDone: (parent: string, cancel: boolean, force?: boolean) => Promise<OtherSubtasksConflict | null> | undefined;
   onReload: () => void;
 }
 
@@ -143,19 +144,89 @@ export function List({ s, I, project }: { s: State; I?: Index; project?: Project
   );
 }
 
+/** @testonly */
+export function OtherSubtasksWarning({
+  count,
+  subtasks,
+  submitting = false,
+  onConfirm,
+  onCancel,
+}: {
+  count: number;
+  subtasks: readonly ExternalMilestoneSubtask[];
+  submitting?: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div role="alert" className="rounded-lg border border-warning-300 bg-warning-50 p-3">
+      <p className="text-xs font-bold text-warning-900 sm:text-sm">다른 담당자 작업 {count}개 진행 중</p>
+      <p className="mt-1 text-xs leading-relaxed text-warning-800">
+        Notion에 완료되지 않은 다른 담당자(또는 tp 미추적) 하위 작업이 남아 있어요. 그래도 마일스톤 작업 완료를 진행할까요?
+      </p>
+      {subtasks.length > 0 && (
+        <ul className="mt-2 list-disc space-y-1 pl-5 text-xs text-warning-900">
+          {subtasks.map((item) => (
+            <li key={item.gid}>
+              {item.url ? (
+                <a href={item.url} target="_blank" rel="noreferrer" className="font-medium underline hover:text-primary">
+                  {item.title}
+                </a>
+              ) : (
+                <span className="font-medium">{item.title}</span>
+              )}
+              {" "}
+              <span className="text-warning-800">
+                ({item.assignees.length ? item.assignees.join(", ") : "담당자 없음"}
+                {item.status ? ` · ${item.status}` : ""})
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="mt-3 flex flex-wrap gap-2">
+        <Button size="sm" loading={submitting} onClick={onConfirm}>
+          그래도 작업 완료
+        </Button>
+        <Button size="sm" variant="secondary" disabled={submitting} onClick={onCancel}>
+          취소
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 /** 마일스톤 작업 완료: until the owner presses it the milestone waits in 대기 (no PR, review or staging approval) */
 function DoneButton({ m, I, onMilestoneDone }: { m: Milestone; I: Index; onMilestoneDone: Props["onMilestoneDone"] }) {
+  const [otherWarning, setOtherWarning] = useState<OtherSubtasksConflict | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
   const open = m.ms.filter((t) => !t.completed && t.stage !== "closed");
   if (!open.length) return null;
   const doneAt = open.find((t) => t.ms_done_at)?.ms_done_at;
   const busy = busySubtasks(m, I);
+
+  const submit = async (force: boolean) => {
+    setSubmitting(true);
+    try {
+      const conflict = await onMilestoneDone(m.gid, false, force);
+      if (conflict) {
+        setOtherWarning(conflict);
+      } else {
+        setOtherWarning(null);
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   if (doneAt)
     return (
       <div className="flex flex-wrap items-center gap-2 text-xs text-text-muted">
         <span>
           작업 완료 {ago(doneAt)} · staging으로 가는 마일스톤 PR이 열리고 리뷰를 받아요. 하위작업이 다시 진행되면 자동으로 취소돼요.
         </span>
-        <Button size="sm" variant="secondary" onClick={() => onMilestoneDone(m.gid, true)}>
+        <Button size="sm" variant="secondary" disabled={submitting} onClick={() => void onMilestoneDone(m.gid, true)}>
           취소
         </Button>
       </div>
@@ -169,9 +240,20 @@ function DoneButton({ m, I, onMilestoneDone }: { m: Milestone; I: Index; onMiles
         <span className="text-xs text-text-muted">하위작업 {busy.length}개가 아직 진행 중이에요</span>
       </div>
     );
+  if (otherWarning)
+    return (
+      <OtherSubtasksWarning
+        count={otherWarning.count}
+        subtasks={otherWarning.subtasks}
+        submitting={submitting}
+        onConfirm={() => void submit(true)}
+        onCancel={() => setOtherWarning(null)}
+      />
+    );
   return (
     <ConfirmButton
       size="sm"
+      loading={submitting}
       message={
         <>
           하위작업을 다 끝냈나요? 누르면 레포마다 staging으로 가는 마일스톤 PR이 열리고 AI 리뷰를 받아요. staging 머지는 그
@@ -179,7 +261,7 @@ function DoneButton({ m, I, onMilestoneDone }: { m: Milestone; I: Index; onMiles
         </>
       }
       confirmLabel="작업 완료"
-      onConfirm={() => onMilestoneDone(m.gid, false)}
+      onConfirm={() => void submit(false)}
     >
       마일스톤 작업 완료
     </ConfirmButton>
@@ -212,7 +294,7 @@ function Detail({ m, ...p }: Props & { m: Milestone }) {
         </div>
         <Progress m={m} />
         <div className="mt-4">
-          <DoneButton m={m} I={I} onMilestoneDone={p.onMilestoneDone} />
+          <DoneButton key={m.gid} m={m} I={I} onMilestoneDone={p.onMilestoneDone} />
         </div>
       </Card>
       {m.ms.length > 0 && (

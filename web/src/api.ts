@@ -33,6 +33,42 @@ export async function post(path: string, body: unknown): Promise<void> {
   if (!r.ok) throw new Error(j.error || "실패");
 }
 
+export interface ExternalMilestoneSubtask {
+  gid: string;
+  key: string;
+  title: string;
+  url: string | null;
+  status: string | null;
+  assignees: string[];
+}
+
+export class OtherSubtasksConflict extends Error {
+  constructor(
+    message: string,
+    public count: number,
+    public subtasks: ExternalMilestoneSubtask[],
+  ) {
+    super(message);
+  }
+}
+
+export async function milestoneDone(parent: string, cancel: boolean, force = false): Promise<void> {
+  const r = await fetch("/api/milestone-done", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ parent, cancel, ...(force ? { force: true } : {}) }),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (r.status === 409 && j.code === "other_subtasks_in_progress" && Array.isArray(j.other_subtasks)) {
+    throw new OtherSubtasksConflict(
+      j.error || `다른 담당자 작업 ${j.count ?? j.other_subtasks.length}개 진행 중`,
+      typeof j.count === "number" ? j.count : j.other_subtasks.length,
+      j.other_subtasks as ExternalMilestoneSubtask[],
+    );
+  }
+  if (!r.ok) throw new Error(j.error || "실패");
+}
+
 /** /api/dev/start answered 409: the port is in use (processes listening there, a free port to offer instead) */
 export class PortConflict extends Error {
   constructor(message: string, public info: DevConflict) {

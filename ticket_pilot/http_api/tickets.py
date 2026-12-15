@@ -228,7 +228,16 @@ def post_drop(req, body):
 def post_milestone_done(req, body):
     # only records it; the host tick opens the milestone PRs (milestone.py)
     cancel = bool(body.get("cancel"))
-    MS.mark_done(body["parent"], cancel=cancel)
+    force = bool(body.get("force"))
+    try:
+        MS.mark_done(body["parent"], cancel=cancel, force=force)
+    except MS.OtherSubtasksInProgress as e:
+        return req._send(409, {
+            "error": str(e),
+            "code": "other_subtasks_in_progress",
+            "count": e.count,
+            "other_subtasks": e.items,
+        })
     if not cancel:
         wake.notify(("release", "review"), reason="http:milestone-done")
     return req._send(200, {"ok": True})
