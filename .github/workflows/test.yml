@@ -91,6 +91,20 @@ jobs:
           [ "$code" = 401 ] || { echo "/api/state: $code"; docker logs tp; exit 1; }
           docker exec tp tp --help >/dev/null
           docker exec tp claude --version
+          docker exec tp rustc --version
+          docker exec tp cargo --version
+          docker exec tp cargo clippy --version
+          docker exec tp rustfmt --version
+          docker exec tp pkg-config --exists openssl xkbcommon xkbcommon-x11 xcb xcb-render xcb-shape xcb-xfixes x11 x11-xcb wayland-client vulkan fontconfig freetype2 libsecret-1 dbus-1
+          docker exec tp sh -eu -c '
+            test "$(id -un)" = node
+            test -w "$CARGO_HOME"
+            tmp=$(mktemp -d)
+            trap "rm -rf \"$tmp\"" EXIT
+            cargo new --quiet --vcs none "$tmp/smoke"
+            cargo test --manifest-path "$tmp/smoke/Cargo.toml" --offline
+            cargo clippy --manifest-path "$tmp/smoke/Cargo.toml" --offline -- -D warnings
+          '
           docker stop tp
           docker logs tp 2>&1 | grep "tp run: stopped"
       - name: update button replaces tp and rolls back a failed image
