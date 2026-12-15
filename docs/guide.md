@@ -367,6 +367,7 @@ AI 리뷰, 수정 라운드 상한, tp 검사, 사유를 적고 승인하기.
 
 - 에이전트가 PR을 열고 리뷰 준비를 알리면 리뷰 자동화가 새 head 커밋을 리뷰하고 결과를 PR 댓글과 대시보드에 남깁니다.
   판정은 괜찮음(approve), 수정 필요(changes), 막힘(blocked)입니다.
+- **리뷰 컨텍스트 프리패치**: `tp precheck-review` / `tp review-queue --json` 시점에 대기 PR의 메타(`title`, `body`, 변경 파일·커밋), diff(1라운드는 전체 diff, 2라운드 이상은 직전 리뷰 head 이후 증분 diff, 초대형 diff는 상한 절단 및 생략 안내 포함), 원본 브리프, 이전 리뷰, `tp 검사` 요약을 `data/reviews/context/` 번들 파일로 미리 1회 저장하고 큐 항목의 `context_file`로 넘겨 리뷰어가 `gh pr view` / `gh pr diff`를 반복 호출하지 않도록 해요(수집 실패 시 `context_file: null`로 기존 경로로 폴백).
 - **구조화 지적(`review_findings`)**: AI 리뷰의 ```` ```findings ```` 블록(또는 `--findings` 파일)은 `tp review-save`가 파싱해 `review_findings` 테이블에 PR 단위로 중복 없이 저장하며, GitHub PR 댓글 게시 전에는 본문에서 제거해 원시 JSON을 노출하지 않아요. `tp review-findings list|summary|update`로 미해결(`open`) 지적을 조회·집계하고 `encoded` / `wontfix` 상태로 갱신할 수 있어요.
 - **수정 필요** → 수정 대기 → 에이전트가 같은 worktree에서 리뷰를 받아 고치고 push → 새 head를 다시 리뷰(지난 리뷰 이후 바뀐 부분만).
 - **수정 라운드 상한**: 설정 `review.max_rework_rounds`(기본 3, 0 = 무제한, 레포 리뷰 설정에서 따로 정할 수 있음)번 고친 뒤에도 수정 필요가 나오면 사람에게 막힘으로 넘어옵니다.

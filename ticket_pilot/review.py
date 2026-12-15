@@ -17,6 +17,7 @@ from . import metrics_usage as MU
 from . import milestone_state as M
 from . import notifications as N
 from . import notion, notion_tickets
+from . import review_context as RC
 from . import review_findings as RF
 from . import runner as R
 from . import wake
@@ -36,6 +37,7 @@ from .effects import active_clock, active_effects
 from .integrations.github import gh_api
 from .proc import run
 from .pr_tracking import latest_run, run_pr
+from . import runtime
 from .runtime import ROOT
 from .secrets import visible_text
 from .staging import restage
@@ -72,7 +74,7 @@ def review_queue(con=None) -> list[dict]:
                            "ORDER BY id DESC LIMIT 1", (p["url"],)).fetchone()
         rounds = con.execute("SELECT count(*) c FROM reviews WHERE pr_url=? AND source IS NULL", (p["url"],)).fetchone()["c"]
         brief = find_brief(ROOT, p["ticket_gid"], p["key"], p["turl"])
-        out.append({
+        item = {
             "pr_url": p["url"], "github": p["github"], "number": p["number"], "title": p["title"],
             "head_sha": p["head_sha"], "ticket": p["key"], "ticket_title": p["tname"], "asana_url": p["turl"],
             "worktree_path": p["worktree_path"], "repo_path": p["repo_path"],
@@ -84,7 +86,9 @@ def review_queue(con=None) -> list[dict]:
             "checks": [{k: c[k] for k in ("name", "status", "cmd", "log_path")} for c in cs["rows"]],
             # The owner's reason for ignoring the checks of this head (they did not pass); null otherwise
             "check_override": p["check_override"] if over else None,
-        })
+        }
+        item["context_file"] = RC.prepare_review_context(item, data_dir=runtime.DATA)
+        out.append(item)
     return out
 
 
