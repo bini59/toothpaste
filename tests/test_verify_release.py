@@ -457,6 +457,19 @@ class ReleaseWorkflowTest(unittest.TestCase):
         ):
             self.assertIn(required, self.workflow)
 
+    def test_builds_and_attaches_macos_arm64_desktop_dmg(self):
+        for required in (
+            "build-desktop-macos:",
+            "runs-on: macos-latest",
+            "targets: aarch64-apple-darwin",
+            "desktop/macos/package-macos.sh",
+            "desktop/macos/verify-bundle.sh",
+            "name: desktop-macos-arm64-dmg",
+            "needs: [verify, prepare, build-image, build-desktop-macos]",
+            'gh release upload "$VERSION" "$dmg" --repo "$GITHUB_REPOSITORY" --clobber',
+        ):
+            self.assertIn(required, self.workflow)
+
 
 class TestWorkflowTest(unittest.TestCase):
     def setUp(self):
