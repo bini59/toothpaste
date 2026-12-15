@@ -643,7 +643,7 @@ def matches(con, project, work_tag, rules, *, track_runs=False, account=notion._
                     continue
                 except notion.NotionError:
                     continue
-            if page.get("id") != page_id or not isinstance(page.get("properties"), dict):
+            if not isinstance(page, dict) or page.get("id") != page_id or not isinstance(page.get("properties"), dict):
                 continue
             if not notion.active_page(page):
                 listing.closed_milestones[parent_gid] = (

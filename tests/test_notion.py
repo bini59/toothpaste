@@ -199,15 +199,18 @@ class NotionFixture:
                     target_id = f["relation"]["contains"]
                     schema = self.props_by_source.get(source, self.props)
                     col_id = schema[column]["id"]
-
-                    def _has_rel(row):
+                    matched = []
+                    for row in rows:
                         prop = row["properties"].get(column, {})
                         rel_path = f"/pages/{row['id']}/properties/{col_id}"
-                        if prop.get("has_more") and rel_path in self.relation_items:
-                            return target_id in self.relation_items[rel_path]
-                        return target_id in [v["id"] for v in prop.get("relation", [])]
-
-                    rows = [r for r in rows if _has_rel(r)]
+                        rel_ids = (
+                            self.relation_items[rel_path]
+                            if prop.get("has_more") and rel_path in self.relation_items
+                            else [v["id"] for v in prop.get("relation", [])]
+                        )
+                        if target_id in rel_ids:
+                            matched.append(row)
+                    rows = matched
                 else:
                     kind = "status" if "status" in f else "select"
                     rows = [r for r in rows if f[kind]["equals"] == (r["properties"][column][kind] or {}).get("name")]
