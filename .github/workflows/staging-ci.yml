@@ -21,12 +21,13 @@ jobs:
     outputs:
       docker: ${{ steps.filter.outputs.docker }}
       mode: ${{ steps.filter.outputs.mode }}
+      desktop: ${{ steps.filter.outputs.desktop }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Detect Docker and mode changes
+      - name: Detect Docker, mode, and desktop changes
         id: filter
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -47,6 +48,11 @@ jobs:
             echo "mode=true" >> "$GITHUB_OUTPUT"
           else
             echo "mode=false" >> "$GITHUB_OUTPUT"
+          fi
+          if printf '%s\n' "$changed" | grep -qE '^desktop/'; then
+            echo "desktop=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "desktop=false" >> "$GITHUB_OUTPUT"
           fi
 
   oss-check:
@@ -228,11 +234,63 @@ jobs:
         working-directory: docker
         run: docker compose logs tp || true; cat ~/tp-work/mode-state.json || true
 
+  staging-desktop-ubuntu:
+    name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-desktop-ubuntu' || 'staging-desktop-ubuntu-metadata-edit' }}
+    needs: changes
+    if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.desktop == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Linux GPUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libx11-dev libx11-xcb-dev \
+            libwayland-dev libvulkan-dev \
+            libfontconfig1-dev libfreetype-dev \
+            libsecret-1-dev libdbus-1-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop -> target"
+      - name: Run tp-core tests
+        working-directory: desktop
+        run: cargo test -p tp-core
+      - name: Run Rust clippy
+        working-directory: desktop
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  staging-desktop-macos:
+    name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-desktop-macos' || 'staging-desktop-macos-metadata-edit' }}
+    needs: changes
+    if: (github.event.action != 'edited' || github.event.changes.base.ref.from) && needs.changes.outputs.desktop == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop -> target"
+      - name: Check desktop workspace on macOS
+        working-directory: desktop
+        run: cargo check --workspace
+
   staging-ci-passed:
     # A skipped job with the required name could satisfy branch protection.
     name: ${{ (github.event.action != 'edited' || github.event.changes.base.ref.from) && 'staging-ci-passed' || 'staging-ci-metadata-edit' }}
     if: always() && (github.event.action != 'edited' || github.event.changes.base.ref.from)
-    needs: [changes, oss-check, staging-ubuntu, staging-macos, staging-docker, staging-mode]
+    needs: [changes, oss-check, staging-ubuntu, staging-macos, staging-docker, staging-mode, staging-desktop-ubuntu, staging-desktop-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -244,8 +302,11 @@ jobs:
           MACOS: ${{ needs.staging-macos.result }}
           DOCKER: ${{ needs.staging-docker.result }}
           MODE: ${{ needs.staging-mode.result }}
+          DESKTOP_UBUNTU: ${{ needs.staging-desktop-ubuntu.result }}
+          DESKTOP_MACOS: ${{ needs.staging-desktop-macos.result }}
           DOCKER_NEEDED: ${{ needs.changes.outputs.docker }}
           MODE_NEEDED: ${{ needs.changes.outputs.mode }}
+          DESKTOP_NEEDED: ${{ needs.changes.outputs.desktop }}
         shell: bash
         run: |
           if [ "$CHANGES" != success ] || [ "$OSS" != success ] || [ "$UBUNTU" != success ] || [ "$MACOS" != success ]; then
@@ -268,5 +329,14 @@ jobs:
             fi
           elif [ "$MODE_NEEDED" != false ] || [ "$MODE" != skipped ]; then
             echo "::error::Unexpected staging-mode state (needed=$MODE_NEEDED, result=$MODE)"
+            exit 1
+          fi
+          if [ "$DESKTOP_NEEDED" = true ]; then
+            if [ "$DESKTOP_UBUNTU" != success ] || [ "$DESKTOP_MACOS" != success ]; then
+              echo "::error::desktop CI was required but results were ubuntu=$DESKTOP_UBUNTU macos=$DESKTOP_MACOS"
+              exit 1
+            fi
+          elif [ "$DESKTOP_NEEDED" != false ] || [ "$DESKTOP_UBUNTU" != skipped ] || [ "$DESKTOP_MACOS" != skipped ]; then
+            echo "::error::Unexpected desktop CI state (needed=$DESKTOP_NEEDED, ubuntu=$DESKTOP_UBUNTU, macos=$DESKTOP_MACOS)"
             exit 1
           fi
