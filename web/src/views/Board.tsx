@@ -2,8 +2,8 @@ import { useEffect, useState } from "react";
 import { projectHref } from "../app/navigation";
 import { Button, Card } from "../ui";
 import { Select } from "../components/Select";
-import { TicketCard } from "../components/TicketCard";
-import { BOARD, DONE_KEEP_DAYS, byDue, inProject, isOverdue, onBoard, openTickets, staleDone, type Index } from "../lib";
+import { TicketCard, MilestoneCard } from "../components/TicketCard";
+import { BOARD, DONE_KEEP_DAYS, byDue, groupBoardTickets, inProject, isOverdue, onBoard, openTickets, staleDone, type BoardItem, type Index } from "../lib";
 import type { Project, Stage, State, Ticket } from "../types";
 
 export interface BoardActions {
@@ -24,35 +24,35 @@ interface Props extends BoardActions {
 
 // 충돌 대기 / 수정 대기 go first: tp dispatch takes them ahead of new tickets
 const first = (t: { stage: Stage }) => (t.stage === "conflict" ? 2 : t.stage === "rework" ? 1 : 0);
-const projOf = (t: Ticket) => t.project_name || "(없음)";
+const projOf = (t: { project_name: string | null }) => t.project_name || "(없음)";
 
 export function Board({ s, I, project, projects, ...actions }: Props) {
-  const [proj, setProj] = useState(() => localStorage.getItem("tp.board.proj") || "");
+  const [proj, setProj] = useState(() => (typeof localStorage !== "undefined" ? localStorage.getItem("tp.board.proj") || "" : ""));
   const splitKey = project ? "tp.repoboard.split" : "tp.board.split"; // the project boards keep #board's toggle untouched
-  const [split, setSplit] = useState(() => localStorage.getItem(splitKey) === "1");
-  useEffect(() => { if (!project) localStorage.setItem("tp.board.proj", proj); }, [proj, project]);
-  useEffect(() => localStorage.setItem(splitKey, split ? "1" : ""), [split, splitKey]);
+  const [split, setSplit] = useState(() => (typeof localStorage !== "undefined" ? localStorage.getItem(splitKey) === "1" : false));
+  useEffect(() => { if (!project && typeof localStorage !== "undefined") localStorage.setItem("tp.board.proj", proj); }, [proj, project]);
+  useEffect(() => { if (typeof localStorage !== "undefined") localStorage.setItem(splitKey, split ? "1" : ""); }, [split, splitKey]);
   const projs = [...new Set([...openTickets(s), ...s.tickets.filter((t) => t.stage !== "open")].map(projOf))].sort();
   const sel = proj && projs.includes(proj) ? proj : ""; // a saved project that no longer has tickets falls back to 전체
   const mine = (t: Ticket) => (project ? inProject(s, I, t, project) : !sel || projOf(t) === sel);
   const tickets = s.tickets.filter((t) => mine(t) && onBoard(t));
   const hidden = s.tickets.filter((t) => mine(t) && !onBoard(t) && t.stage !== "open" && !t.completed).length;
-  const tagged = tickets.filter((t) => t.stage !== "open");
-  const inc = openTickets(s).filter((t) => mine(t) && onBoard(t));
-  const overdue = inc.filter((t) => isOverdue(t.due_on)).length;
+  const tagged = groupBoardTickets(s, tickets.filter((t) => t.stage !== "open"));
+  const inc = groupBoardTickets(s, openTickets(s).filter((t) => mine(t) && onBoard(t)));
+  const overdue = inc.filter((it) => isOverdue(it.due_on)).length;
   // one bar segment per BOARD column; any stage without a column (today only skipped) counts as 완료 so the bar sums to tagged
   const groups = BOARD.map((col, i) => ({
     ...col,
-    n: tagged.filter((t) => col.stages.includes(t.stage) || (i === BOARD.length - 1 && !BOARD.some((b) => b.stages.includes(t.stage)))).length,
+    n: tagged.filter((it) => col.stages.includes(it.stage) || (i === BOARD.length - 1 && !BOARD.some((b) => b.stages.includes(it.stage)))).length,
   }));
   const blocked = groups.find((g) => g.stages.includes("blocked"))?.n ?? 0;
   const pct = (n: number) => Math.round((n / tagged.length) * 100);
-  const columns = (rows: Ticket[]) => (
+  const columns = (rows: BoardItem[]) => (
     <div className="flex items-start gap-3 overflow-x-auto pb-2">
       {BOARD.map((col) => {
-        const all = rows.filter((t) => col.stages.includes(t.stage));
+        const all = rows.filter((it) => col.stages.includes(it.stage));
         const items = all
-          .filter((t) => !staleDone(t))
+          .filter((it) => it.kind === "milestone" || !staleDone(it.ticket))
           .sort((a, b) => first(b) - first(a) || byDue(a, b));
         return (
           <div key={col.title} className="min-w-[260px] max-w-[300px] flex-1 rounded-xl bg-grey-100 p-3">
@@ -62,7 +62,13 @@ export function Board({ s, I, project, projects, ...actions }: Props) {
             </h3>
             <div className="flex flex-col gap-2">
               {items.length ? (
-                items.map((t) => <TicketCard key={t.gid} t={t} s={s} I={I} projects={projects} repoBadge={!!project} {...actions} />)
+                items.map((it) =>
+                  it.kind === "milestone" ? (
+                    <MilestoneCard key={it.key} group={it.group} />
+                  ) : (
+                    <TicketCard key={it.key} t={it.ticket} s={s} I={I} projects={projects} repoBadge={!!project} {...actions} />
+                  ),
+                )
               ) : (
                 <p className="p-5 text-center text-sm text-text-muted">없음</p>
               )}

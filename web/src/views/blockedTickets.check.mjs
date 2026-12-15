@@ -394,3 +394,203 @@ test("ticket card uses minimal layout, uniform height, and full-width actions", 
     await vite.close();
   }
 });
+
+test("board consolidates multi-repo collecting and ms_hold milestone cards and counts", async () => {
+  const vite = await createServer({ appType: "custom", server: { middlewareMode: true, ws: false, watch: null } });
+  const prevStorage = globalThis.localStorage;
+  try {
+    const { Board } = await vite.ssrLoadModule("/src/views/Board.tsx");
+    const { indexState } = await vite.ssrLoadModule("/src/lib.ts");
+    const noop = () => {};
+    const actions = { onAssign: noop, onSkip: noop, onApprove: noop, onOverride: noop, onReply: noop, onDrop: noop };
+    const project = {
+      id: "chatbot",
+      name: "Chatbot",
+      repos: [{ name: "29_App_Alpha" }, { name: "30_App_Beta" }],
+      repo: "29_App_Alpha",
+      path_ok: true,
+    };
+    const baseRule = {
+      modes: ["staging", "direct"],
+      staging: { branch: "staging" },
+      prod: { branch: "main", pipeline: "deploy" },
+      train: true,
+    };
+    const parentGid = "notion:ms-qa";
+    const parent = {
+      gid: parentGid,
+      key: "NT-50",
+      name: "chatbot - 2차 - QA",
+      url: "https://notion.so/ms-qa",
+      project_gid: "proj-chat",
+      project_name: "Chatbot",
+      parent_gid: null,
+      parent_name: null,
+      parent_url: null,
+      completed: 0,
+      assigned: 0,
+      stage: "open",
+      due_on: null,
+    };
+    const makeMs = (repo, stage) => ({
+      gid: `ms:${parentGid}:${repo}`,
+      key: `NT-50-${repo}`,
+      name: `chatbot - 2차 - QA · ${repo.split("_").at(-1)} 마일스톤`,
+      url: "https://notion.so/ms-qa",
+      project_gid: "proj-chat",
+      project_name: "Chatbot",
+      parent_gid: parentGid,
+      parent_name: "chatbot - 2차 - QA",
+      parent_url: "https://notion.so/ms-qa",
+      repo_override: repo,
+      completed: 0,
+      assigned: 1,
+      stage,
+      due_on: null,
+    });
+    const normal = {
+      gid: "notion:normal-1",
+      key: "NT-51",
+      name: "단일 일반 티켓",
+      url: "https://notion.so/normal-1",
+      project_gid: "proj-chat",
+      project_name: "Chatbot",
+      parent_gid: null,
+      completed: 0,
+      assigned: 1,
+      stage: "queued",
+      due_on: null,
+    };
+    const projectMap = [
+      { project_gid: "proj-chat", project_id: "chatbot", repo: "29_App_Alpha" },
+      { project_gid: "proj-chat", project_id: "chatbot", repo: "30_App_Beta" },
+    ];
+    const renderBoard = (tickets, extra = {}, prs = []) => {
+      const s = {
+        tickets,
+        project_map: projectMap,
+        runs: [],
+        prs,
+        repos: [{ name: "29_App_Alpha" }, { name: "30_App_Beta" }],
+        releases: [],
+        meta: {
+          rules: { "29_App_Alpha": baseRule, "30_App_Beta": baseRule },
+          settings: {},
+          modes: {},
+        },
+      };
+      return renderToStaticMarkup(
+        createElement(Board, { s, I: indexState(s), projects: [project], ...actions, ...extra }),
+      );
+    };
+
+    const countMatches = (html, re) => [...html.matchAll(re)].length;
+
+    // 1. collecting: 2 repo ms: tickets -> 1 consolidated card + deduplicated summary/column counts (global + project board)
+    const collectingTickets = [parent, makeMs("29_App_Alpha", "collecting"), makeMs("30_App_Beta", "collecting"), normal];
+    for (const extra of [{}, { project }]) {
+      const html = renderBoard(collectingTickets, extra);
+      assert.equal(countMatches(html, /href="#milestones\/notion%3Ams-qa"/g), 1);
+      assert.equal(countMatches(html, /마일스톤 열기/g), 1);
+      assert.equal(countMatches(html, />chatbot - 2차 - QA</g), 1);
+      assert.match(html, /하위작업 진행 중/);
+      assert.match(html, /title="29_App_Alpha"[^>]*>Alpha<\/span>/);
+      assert.match(html, /title="30_App_Beta"[^>]*>Beta<\/span>/);
+      assert.doesNotMatch(html, /· Alpha 마일스톤|· Beta 마일스톤/);
+      assert.match(html, /가져온 미완료 티켓<\/dt><dd[^>]*>2<\/dd>/);
+      assert.match(html, /추적 중 2<\/li>/);
+      assert.match(html, /<span>대기<\/span><span class="text-xs text-text-muted">1<\/span>/);
+      assert.match(html, /<span>작업 중<\/span><span class="text-xs text-text-muted">1<\/span>/);
+      assert.match(html, /title="대기 1개 \(50%\)"/);
+      assert.match(html, /title="작업 중 1개 \(50%\)"/);
+    }
+
+    // Split-by-project view also shows deduplicated counts and consolidated card
+    globalThis.localStorage = { getItem: (k) => (k === "tp.board.split" ? "1" : ""), setItem: noop };
+    const splitHtml = renderBoard(collectingTickets);
+    assert.equal(countMatches(splitHtml, /href="#milestones\/notion%3Ams-qa"/g), 1);
+    assert.match(splitHtml, /Chatbot <span class="text-xs font-normal text-text-muted">2<\/span>/);
+    globalThis.localStorage = prevStorage;
+
+    // 2. ms_hold: 2 repo ms: tickets -> 1 primary consolidated card in 대기 + deduplicated counts
+    const holdTickets = [parent, makeMs("29_App_Alpha", "ms_hold"), makeMs("30_App_Beta", "ms_hold")];
+    for (const extra of [{}, { project }]) {
+      const html = renderBoard(holdTickets, extra);
+      assert.equal(countMatches(html, /href="#milestones\/notion%3Ams-qa"/g), 1);
+      assert.match(html, /<a href="#milestones\/notion%3Ams-qa" class="ui-button ui-button-sm ui-button-primary w-full">마일스톤 열기<\/a>/);
+      assert.match(html, /작업 완료 대기/);
+      assert.match(html, /title="29_App_Alpha"[^>]*>Alpha<\/span>/);
+      assert.match(html, /title="30_App_Beta"[^>]*>Beta<\/span>/);
+      assert.match(html, /가져온 미완료 티켓<\/dt><dd[^>]*>1<\/dd>/);
+      assert.match(html, /추적 중 1<\/li>/);
+      assert.match(html, /<span>대기<\/span><span class="text-xs text-text-muted">1<\/span>/);
+    }
+
+    // 3. Post-PR stages (reviewed, conflict): per-repo individual cards and actions remain intact
+    const postPrTickets = [parent, makeMs("29_App_Alpha", "reviewed"), makeMs("30_App_Beta", "conflict")];
+    const postPrs = [
+      {
+        ticket_gid: "ms:notion:ms-qa:29_App_Alpha",
+        repo: "29_App_Alpha",
+        number: 201,
+        url: "https://github.com/example/alpha/pull/201",
+        state: "OPEN",
+        base: "staging",
+        head_sha: "aaa1111",
+        head_ai_verdict: "approve",
+        checks: { state: "pass", gate: null, rows: [] },
+      },
+      {
+        ticket_gid: "ms:notion:ms-qa:30_App_Beta",
+        repo: "30_App_Beta",
+        number: 202,
+        url: "https://github.com/example/beta/pull/202",
+        state: "OPEN",
+        base: "staging",
+        head_sha: "bbb2222",
+        mergeable: "CONFLICTING",
+        checks: { state: "pass", gate: null, rows: [] },
+      },
+    ];
+    for (const extra of [{}, { project }]) {
+      const html = renderBoard(postPrTickets, extra, postPrs);
+      assert.equal(countMatches(html, /href="#milestones\/notion%3Ams-qa"/g), 2);
+      assert.match(html, /chatbot - 2차 - QA · Alpha 마일스톤/);
+      assert.match(html, /chatbot - 2차 - QA · Beta 마일스톤/);
+      assert.match(html, /PR #201/);
+      assert.match(html, /PR #202/);
+      assert.match(html, /staging 머지 승인/);
+      assert.match(html, /staging 충돌/);
+      assert.match(html, /가져온 미완료 티켓<\/dt><dd[^>]*>2<\/dd>/);
+      assert.match(html, /추적 중 2<\/li>/);
+    }
+
+    // 4. Mixed state: 2 repos in collecting + 1 repo in reviewed -> 1 consolidated collecting card + 1 individual reviewed card
+    const mixedTickets = [
+      parent,
+      makeMs("29_App_Alpha", "collecting"),
+      makeMs("30_App_Beta", "collecting"),
+      makeMs("31_App_Gamma", "reviewed"),
+    ];
+    const mixedHtml = renderBoard(mixedTickets, {}, [
+      {
+        ticket_gid: "ms:notion:ms-qa:31_App_Gamma",
+        repo: "31_App_Gamma",
+        number: 203,
+        url: "https://github.com/example/gamma/pull/203",
+        state: "OPEN",
+        base: "staging",
+        head_sha: "ccc3333",
+        head_ai_verdict: "approve",
+        checks: { state: "pass", gate: null, rows: [] },
+      },
+    ]);
+    assert.equal(countMatches(mixedHtml, /href="#milestones\/notion%3Ams-qa"/g), 2);
+    assert.match(mixedHtml, /<span>작업 중<\/span><span class="text-xs text-text-muted">1<\/span>/);
+    assert.match(mixedHtml, /<span>리뷰 완료<\/span><span class="text-xs text-text-muted">1<\/span>/);
+    assert.match(mixedHtml, /추적 중 2<\/li>/);
+  } finally {
+    globalThis.localStorage = prevStorage;
+    await vite.close();
+  }
+});
