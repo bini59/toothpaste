@@ -3159,6 +3159,7 @@ impl DesktopShell {
             })
             .child(
                 Button::new("titlebar-sidebar-toggle")
+                    .occlude()
                     .ghost()
                     .xsmall()
                     .icon(sidebar_icon)
