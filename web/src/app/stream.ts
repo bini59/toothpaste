@@ -1,6 +1,8 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useActiveProfile } from "./profiles";
 import { invalidateStreamTopics, STREAM_TOPICS, type StreamTopic } from "./query";
+import { createProfileEventSource } from "./sse";
 
 /** @testonly */
 export const STREAM_SAFETY_NET_MS = 300_000;
@@ -60,7 +62,7 @@ export function createDashboardStream(opts: DashboardStreamOptions): DashboardSt
   const {
     queryClient,
     url = "/api/stream",
-    createEventSource = (target) => new EventSource(target) as unknown as StreamSource,
+    createEventSource = (target) => createProfileEventSource(target),
     setTimer = (fn, ms) => setTimeout(fn, ms),
     clearTimer = (id) => clearTimeout(id),
     baseRetryMs = STREAM_RETRY_BASE_MS,
@@ -177,6 +179,7 @@ export function createDashboardStream(opts: DashboardStreamOptions): DashboardSt
 
 let sharedStream: DashboardStream | null = null;
 let sharedClient: QueryClient | null = null;
+let sharedProfileKey: string | null = null;
 let sharedUnsub: (() => void) | null = null;
 let sharedRefs = 0;
 const connectionListeners = new Set<() => void>();
@@ -203,24 +206,38 @@ function getConnectionSnapshot(): boolean {
   return sharedStream?.getConnected() ?? false;
 }
 
-/** Open and share a single SSE subscription for the dashboard lifecycle. */
-export function useDashboardStream(): void {
+function closeSharedStream() {
+  if (!sharedStream) return;
+  sharedUnsub?.();
+  sharedUnsub = null;
+  sharedStream.close();
+  sharedStream = null;
+  sharedClient = null;
+  sharedProfileKey = null;
+  sharedRefs = 0;
+  notifyConnectionListeners();
+}
+
+/** Open and share a single SSE subscription for the dashboard lifecycle, isolated per active profile. */
+export function useDashboardStream(enabled = true): void {
   const queryClient = useQueryClient();
+  const profile = useActiveProfile();
+  const profileKey = `${profile.id}|${profile.url}|${profile.token}`;
 
   useEffect(() => {
-    if (typeof EventSource === "undefined") return;
+    const canStream = enabled && (typeof EventSource !== "undefined" || typeof fetch === "function");
+    if (!canStream) {
+      closeSharedStream();
+      return;
+    }
 
-    if (sharedStream && sharedClient !== queryClient) {
-      sharedUnsub?.();
-      sharedUnsub = null;
-      sharedStream.close();
-      sharedStream = null;
-      sharedClient = null;
-      sharedRefs = 0;
+    if (sharedStream && (sharedClient !== queryClient || sharedProfileKey !== profileKey)) {
+      closeSharedStream();
     }
 
     if (!sharedStream) {
       sharedClient = queryClient;
+      sharedProfileKey = profileKey;
       sharedStream = createDashboardStream({
         queryClient,
         onTopic: emitTopic,
@@ -245,15 +262,10 @@ export function useDashboardStream(): void {
       }
       sharedRefs = Math.max(0, sharedRefs - 1);
       if (sharedRefs === 0 && sharedStream) {
-        sharedUnsub?.();
-        sharedUnsub = null;
-        sharedStream.close();
-        sharedStream = null;
-        sharedClient = null;
-        notifyConnectionListeners();
+        closeSharedStream();
       }
     };
-  }, [queryClient]);
+  }, [enabled, profileKey, queryClient]);
 }
 
 /** Subscribe to whether the shared SSE stream is currently open. */

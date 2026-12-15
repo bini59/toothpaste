@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight, Download, ExternalLink, X, ZoomIn, ZoomOut } from "lucide-react";
+import { evaluateServerCapabilities } from "../../app/capabilities";
+import { useActiveProfile } from "../../app/profiles";
+import { downloadRemoteFile, openRemoteFile, useResolvedFileUrl } from "../../app/remoteFiles";
 import { Badge, Button, cn } from "../../ui";
 import {
   canPanImage,
@@ -72,6 +75,13 @@ export function ImageViewer({
 
   const safeIndex = clampImageIndex(index, images.length);
   const current = open && images.length > 0 ? images[safeIndex] : null;
+  const profile = useActiveProfile();
+  const isRemote = Boolean(profile.url);
+  const { supportsFileToken } = evaluateServerCapabilities(profile.meta, {
+    isRemote,
+    metaLegacy: isRemote && !profile.meta,
+  });
+  const { src: resolvedSrc, loading: imageLoading, error: resolvedError } = useResolvedFileUrl(current?.url);
   const isOpen = Boolean(current);
   const isOpenRef = useRef(isOpen);
   isOpenRef.current = isOpen;
@@ -455,21 +465,23 @@ export function ImageViewer({
 
               <div className="flex items-center gap-1">
                 <a
-                  href={current.url}
+                  href={resolvedSrc || current.url}
                   target="_blank"
                   rel="noreferrer"
                   aria-label="원본 새 탭에서 열기"
                   title="원본 새 탭에서 열기"
+                  onClick={isRemote ? (e) => { e.preventDefault(); void openRemoteFile(current.url, supportsFileToken).catch((err) => alert((err as Error).message)); } : undefined}
                   className="ui-button ui-button-sm ui-button-secondary"
                 >
                   <ExternalLink className="h-4 w-4" />
                   <span className="hidden sm:inline">원본</span>
                 </a>
                 <a
-                  href={current.url}
+                  href={resolvedSrc || current.url}
                   download={current.name}
                   aria-label="다운로드"
                   title="다운로드"
+                  onClick={isRemote ? (e) => { e.preventDefault(); void downloadRemoteFile(current.url, current.name).catch((err) => alert((err as Error).message)); } : undefined}
                   className="ui-button ui-button-sm ui-button-secondary"
                 >
                   <Download className="h-4 w-4" />
@@ -501,9 +513,13 @@ export function ImageViewer({
               dragging ? "cursor-grabbing" : panEnabled ? "cursor-grab" : "cursor-default",
             )}
           >
-            {loadError ? (
+            {loadError || resolvedError ? (
               <p role="alert" className="rounded-lg border border-border bg-surface px-4 py-3 text-sm text-danger-700">
                 이미지를 불러오지 못했어요.
+              </p>
+            ) : imageLoading || !resolvedSrc ? (
+              <p role="status" className="rounded-lg border border-border bg-surface px-4 py-3 text-sm text-text-muted">
+                이미지를 불러오는 중…
               </p>
             ) : (
               <div
@@ -522,7 +538,7 @@ export function ImageViewer({
                 <img
                   key={activeKey}
                   ref={imgRef}
-                  src={current.url}
+                  src={resolvedSrc}
                   alt={current.name}
                   draggable={false}
                   onDoubleClick={handleImageDoubleClick}

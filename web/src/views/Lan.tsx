@@ -1,34 +1,74 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Badge, Button, Card, Input } from "../ui";
-import { getJson, postJson } from "../api";
-import { invalidateConfigQueries, queryErrorMessage, queryKeys } from "../app/query";
+import { createApiClient, fetchServerMeta, getJson, postJson } from "../api";
+import {
+  formatProfileHost,
+  updateProfileAuth,
+  updateProfileMeta,
+  type ServerMeta,
+  type ServerProfile,
+} from "../app/profiles";
+import { invalidateConfigQueries, profileQueryRegistry, queryErrorMessage, queryKeys } from "../app/query";
+import { clearRemoteObjectUrls } from "../app/remoteFiles";
 import { ConfirmButton } from "../components/ConfirmButton";
 import { ago } from "../lib";
 import type { GitHubDevice, LanMe, LanStatus, TunnelStatus } from "../types";
 
-/** 로컬망 공유 (TP-152): the login screen a teammate on the office network sees before anything else.
+/** 로컬망 공유 (TP-152): login screen for same-origin LAN/Docker or remote Bearer profiles.
  * GitHub Device Flow (read:org); the server keeps the device code and checks the org membership. */
-export function Login({ onDone }: { onDone: () => void }) {
+export function Login({
+  profile,
+  profileSwitcher,
+  onDone,
+}: {
+  profile?: ServerProfile;
+  profileSwitcher?: ReactNode;
+  onDone: () => void;
+}) {
+  const isRemote = Boolean(profile?.url);
   const [dev, setDev] = useState<(GitHubDevice & { id: string }) | null>(null);
   const [err, setErr] = useState("");
   const [copied, setCopied] = useState(false);
   const [pub, setPub] = useState<string | null>(null);
+  const baseUrl = profile?.url ?? "";
+  const profileId = profile?.id ?? "default";
+
   useEffect(() => {
-    getJson<LanMe>("/api/lan/me").then((m) => setPub(m.public_url ?? null), () => {});
-  }, []);
-  // TP-166: with TP_PUBLIC_URL a POST is only accepted from that address or 127.0.0.1
-  const elsewhere = pub && location.origin !== pub && location.hostname !== "127.0.0.1";
+    void profileId;
+    setDev(null);
+    setErr("");
+    setCopied(false);
+    setPub(null);
+    const client = createApiClient({ baseUrl, token: "" });
+    client.getJson<LanMe>("/api/lan/me").then((m) => setPub(m.public_url ?? null), () => {});
+  }, [baseUrl, profileId]);
+
+  // TP-166: with TP_PUBLIC_URL on same-origin, POST is only accepted from that address or 127.0.0.1
+  const elsewhere = !isRemote && pub && location.origin !== pub && location.hostname !== "127.0.0.1";
+
   useEffect(() => {
     if (!dev) return;
     let stop = false;
     let t = 0;
+    const pollClient = createApiClient({ baseUrl: profile?.url ?? "", token: "" });
     const tick = (s: number) => {
       t = window.setTimeout(async () => {
         try {
-          const r = await postJson<{ pending?: boolean; interval?: number; login?: string }>("/api/lan/login/poll", { id: dev.id });
+          const r = await pollClient.postJson<{ pending?: boolean; interval?: number; login?: string; token?: string }>(
+            "/api/lan/login/poll",
+            isRemote ? { id: dev.id, return_token: true } : { id: dev.id },
+          );
           if (stop) return;
           if (r.pending) return tick(r.interval ?? s);
+          if (isRemote && profile) {
+            if (!r.token) {
+              setDev(null);
+              setErr("이 서버가 원격 토큰 발급(return_token)을 지원하지 않아요. 서버를 최신 버전으로 업데이트하세요.");
+              return;
+            }
+            updateProfileAuth(profile.id, { token: r.token, login: r.login });
+          }
           onDone();
         } catch (e) {
           if (stop) return;
@@ -42,65 +82,183 @@ export function Login({ onDone }: { onDone: () => void }) {
       stop = true;
       clearTimeout(t);
     };
-  }, [dev, onDone]);
+  }, [dev, isRemote, onDone, profile]);
+
   const start = async () => {
     setErr("");
     setCopied(false);
     try {
-      setDev(await postJson<GitHubDevice & { id: string }>("/api/lan/login", {}));
+      const client = createApiClient({ baseUrl, token: "" });
+      setDev(await client.postJson<GitHubDevice & { id: string }>("/api/lan/login", {}));
     } catch (e) {
       setErr((e as Error).message);
     }
   };
   const copy = () => navigator.clipboard?.writeText(dev?.user_code ?? "").then(() => setCopied(true), () => setCopied(false));
+  const titleName = isRemote && profile ? profile.name : "toothpaste(치약)";
+
   return (
-    <main className="flex min-h-screen items-center justify-center bg-background p-4">
-      <Card className="w-full max-w-md p-6">
-        <h1 className="text-xl font-bold text-text-main">toothpaste(치약) 로그인</h1>
-        <p className="mt-2 text-sm text-text-muted">
-          이 대시보드는 로그인이 필요해요. GitHub 계정으로 로그인하면 허용된 사람(조직 멤버나 관리자)인지 확인해요.
-          로그인한 사람의 모든 행동은 GitHub 아이디로 기록돼요.
-        </p>
-        {elsewhere && (
-          <p className="mt-3 text-sm text-text-main">
-            이 대시보드의 주소는 <a href={pub} className="font-mono font-semibold text-primary-700 underline">{pub}</a>예요. 그 주소로 접속해서 로그인하세요.
-          </p>
-        )}
-        {dev ? (
-          <div className="mt-4 rounded-lg border border-border bg-grey-50 p-4">
-            <p className="text-sm text-text-main">GitHub에서 이 코드를 입력하세요. 입력하면 자동으로 로그인돼요.</p>
-            <div className="mt-3 flex flex-wrap items-center gap-3">
-              <span className="font-mono text-3xl font-bold tracking-widest text-text-main">{dev.user_code}</span>
-              {navigator.clipboard && <Button size="sm" variant="secondary" onClick={copy}>{copied ? "복사됨" : "복사"}</Button>}
-              <a href={dev.verification_uri} target="_blank" rel="noreferrer" className="text-sm font-semibold text-primary-700 underline">
-                GitHub에서 입력
-              </a>
-            </div>
-            <p className="mt-2 text-xs text-text-muted" role="status">기다리는 중… 코드는 {Math.round(dev.expires_in / 60)}분 동안 쓸 수 있어요.</p>
+    <main className="safe-top safe-bottom flex min-h-screen flex-col bg-background p-4">
+      {profileSwitcher && <div className="flex justify-end">{profileSwitcher}</div>}
+      <div className="flex flex-1 items-center justify-center">
+        <Card className="w-full max-w-md p-6">
+          <div className="flex items-center justify-between gap-2">
+            <h1 className="text-xl font-bold text-text-main">{titleName} 로그인</h1>
+            {isRemote && profile && (
+              <Badge status="info" className="font-mono">{formatProfileHost(profile.url)}</Badge>
+            )}
           </div>
-        ) : null}
-        <Button className="mt-4" onClick={start}>{dev ? "새 코드 받기" : "GitHub로 로그인"}</Button>
-        {err && <p role="alert" className="mt-3 rounded-lg border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700">{err}</p>}
-      </Card>
+          <p className="mt-2 text-sm text-text-muted">
+            이 대시보드는 로그인이 필요해요. GitHub 계정으로 로그인하면 허용된 사람(조직 멤버나 관리자)인지 확인해요.
+            로그인한 사람의 모든 행동은 GitHub 아이디로 기록돼요.
+          </p>
+          {elsewhere && (
+            <p className="mt-3 text-sm text-text-main">
+              이 대시보드의 주소는 <a href={pub} className="font-mono font-semibold text-primary-700 underline">{pub}</a>예요. 그 주소로 접속해서 로그인하세요.
+            </p>
+          )}
+          {dev ? (
+            <div className="mt-4 rounded-lg border border-border bg-grey-50 p-4">
+              <p className="text-sm text-text-main">GitHub에서 이 코드를 입력하세요. 입력하면 자동으로 로그인돼요.</p>
+              <div className="mt-3 flex flex-wrap items-center gap-3">
+                <span className="font-mono text-3xl font-bold tracking-widest text-text-main">{dev.user_code}</span>
+                {navigator.clipboard && <Button size="sm" variant="secondary" onClick={copy}>{copied ? "복사됨" : "복사"}</Button>}
+                <a href={dev.verification_uri} target="_blank" rel="noreferrer" className="text-sm font-semibold text-primary-700 underline">
+                  GitHub에서 입력
+                </a>
+              </div>
+              <p className="mt-2 text-xs text-text-muted" role="status">기다리는 중… 코드는 {Math.round(dev.expires_in / 60)}분 동안 쓸 수 있어요.</p>
+            </div>
+          ) : null}
+          <Button className="mt-4" onClick={start}>{dev ? "새 코드 받기" : "GitHub로 로그인"}</Button>
+          {err && <p role="alert" className="mt-3 rounded-lg border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700">{err}</p>}
+        </Card>
+      </div>
     </main>
   );
 }
 
-/** Who this browser is: a 127.0.0.1 visitor (no login) or a logged-in LAN user; null = the login screen. */
-export function useMe() {
-  const [me, setMe] = useState<LanMe | null | undefined>(undefined);
-  const load = useCallback(() => {
-    fetch("/api/lan/me").then(async (r) => {
-      const j = r.ok ? ((await r.json()) as LanMe) : null;
-      setMe(j && (j.local || j.login) ? j : null);
-    }, () => setMe(null));
-  }, []);
-  useEffect(load, [load]);
-  return [me, load] as const;
+export interface ProfileSessionState {
+  status: "loading" | "ready" | "login" | "offline";
+  me: LanMe | null;
+  meta: ServerMeta | null;
+  metaLegacy: boolean;
+  error: string;
+  reload: () => void;
 }
 
-export async function logout() {
+/** Probe /api/lan/me and /api/meta for the active profile, separating offline servers from login gates. */
+export function useProfileSession(profile: ServerProfile): ProfileSessionState {
+  const [nonce, setNonce] = useState(0);
+  const metaRef = useRef(profile.meta);
+  metaRef.current = profile.meta;
+  const [state, setState] = useState<Omit<ProfileSessionState, "reload">>({
+    status: "loading",
+    me: null,
+    meta: profile.meta ?? null,
+    metaLegacy: false,
+    error: "",
+  });
+
+  const reload = useCallback(() => setNonce((n) => n + 1), []);
+
+  useEffect(() => {
+    void nonce;
+    const ctrl = new AbortController();
+    const client = createApiClient({ baseUrl: profile.url, token: profile.token });
+    setState((prev) => ({
+      ...prev,
+      status: "loading",
+      error: "",
+      meta: metaRef.current ?? null,
+      metaLegacy: false,
+    }));
+
+    const metaPromise = fetchServerMeta(profile.url, ctrl.signal).catch(() => null);
+    const mePromise = client.fetch("/api/lan/me", { signal: ctrl.signal });
+
+    void (async () => {
+      try {
+        const res = await mePromise;
+        if (ctrl.signal.aborted) return;
+        const metaResult = await metaPromise;
+        if (ctrl.signal.aborted) return;
+
+        let nextMeta: ServerMeta | null = metaRef.current ?? null;
+        let metaLegacy = false;
+        if (metaResult?.status === "ok") {
+          nextMeta = metaResult.meta;
+          updateProfileMeta(profile.id, metaResult.meta);
+        } else if (metaResult?.status === "legacy") {
+          nextMeta = null;
+          metaLegacy = true;
+          updateProfileMeta(profile.id, undefined);
+        }
+
+        if (res.status >= 500) {
+          setState({
+            status: "offline",
+            me: null,
+            meta: nextMeta,
+            metaLegacy,
+            error: `서버가 응답하지 않아요 (HTTP ${res.status})`,
+          });
+          return;
+        }
+
+        const j = res.ok ? ((await res.json().catch(() => null)) as LanMe | null) : null;
+        if (ctrl.signal.aborted) return;
+        if (j && (j.local || j.login)) {
+          setState({
+            status: "ready",
+            me: j,
+            meta: nextMeta,
+            metaLegacy,
+            error: "",
+          });
+          return;
+        }
+
+        if (profile.url && profile.token && res.status === 401) {
+          updateProfileAuth(profile.id, { token: "", login: undefined });
+        }
+        setState({
+          status: "login",
+          me: null,
+          meta: nextMeta,
+          metaLegacy,
+          error: "",
+        });
+      } catch (e) {
+        if (ctrl.signal.aborted) return;
+        setState({
+          status: "offline",
+          me: null,
+          meta: metaRef.current ?? null,
+          metaLegacy: false,
+          error: e instanceof Error ? e.message : "서버에 연결할 수 없어요.",
+        });
+      }
+    })();
+
+    return () => ctrl.abort();
+  }, [nonce, profile.id, profile.token, profile.url]);
+
+  return { ...state, reload };
+}
+
+export async function logout(profile?: ServerProfile, onRemoteDone?: () => void) {
+  if (profile?.url) {
+    const client = createApiClient({ baseUrl: profile.url, token: profile.token });
+    await client.postJson("/api/lan/logout", {}).catch(() => {});
+    updateProfileAuth(profile.id, { token: "", login: undefined });
+    profileQueryRegistry.reset(profile.id);
+    clearRemoteObjectUrls();
+    onRemoteDone?.();
+    return;
+  }
   await postJson("/api/lan/logout", {}).catch(() => {});
+  clearRemoteObjectUrls();
   location.reload();
 }
 

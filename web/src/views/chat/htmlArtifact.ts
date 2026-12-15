@@ -58,11 +58,29 @@ export function buildArtifactSrcDoc(source: string, kind: HtmlArtifactKind): str
 
 export async function fetchArtifactSource(
   url: string,
-  options?: { maxBytes?: number; signal?: AbortSignal; fetchImpl?: typeof fetch },
+  options?: {
+    maxBytes?: number;
+    signal?: AbortSignal;
+    fetchImpl?: typeof fetch;
+    client?: { baseUrl: string; token: string };
+  },
 ): Promise<string> {
   const maxBytes = options?.maxBytes ?? HTML_ARTIFACT_MAX_BYTES;
   const fetchImpl = options?.fetchImpl ?? fetch;
-  const res = await fetchImpl(url, { credentials: "same-origin", signal: options?.signal });
+  const client = options?.client;
+  const targetUrl = client?.baseUrl
+    ? (/^https?:\/\//i.test(url)
+      ? url
+      : `${client.baseUrl.replace(/\/+$/, "")}${url.startsWith("/") ? url : `/${url}`}`)
+    : url;
+  const init: RequestInit = {
+    credentials: client?.baseUrl ? "omit" : "same-origin",
+    signal: options?.signal,
+  };
+  if (client?.token) {
+    init.headers = { Authorization: `Bearer ${client.token}` };
+  }
+  const res = await fetchImpl(targetUrl, init);
   if (!res.ok) {
     throw new Error(`아티팩트를 불러오지 못했어요 (HTTP ${res.status})`);
   }

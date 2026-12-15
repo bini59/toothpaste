@@ -1,5 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { Download, Loader2, RefreshCw, X } from "lucide-react";
+import { useActiveProfile } from "../../app/profiles";
+import { downloadRemoteFile } from "../../app/remoteFiles";
 import { Badge, Button, SegmentedControl } from "../../ui";
 import {
   ArtifactTooLargeError,
@@ -37,6 +39,13 @@ export function HtmlArtifactViewer({
   const isOpen = Boolean(open && artifact);
   const isOpenRef = useRef(isOpen);
   isOpenRef.current = isOpen;
+  const profile = useActiveProfile();
+  const isRemote = Boolean(profile.url);
+  const handleDownloadClick = (e: ReactMouseEvent<HTMLAnchorElement>) => {
+    if (!isRemote || !artifact) return;
+    e.preventDefault();
+    void downloadRemoteFile(artifact.url, artifact.name).catch((err) => alert((err as Error).message));
+  };
 
   const kind = artifact ? (getHtmlArtifactKind(artifact) ?? "html") : "html";
   const oversized = artifact ? isArtifactTooLarge(artifact.size) : false;
@@ -88,7 +97,10 @@ export function HtmlArtifactViewer({
     const controller = new AbortController();
     setStatus("loading");
     setError("");
-    fetchArtifactSource(activeUrl, { signal: controller.signal })
+    fetchArtifactSource(activeUrl, {
+      signal: controller.signal,
+      client: { baseUrl: profile.url, token: profile.token },
+    })
       .then((text) => {
         if (controller.signal.aborted) return;
         setSource(text);
@@ -104,7 +116,7 @@ export function HtmlArtifactViewer({
         setStatus("error");
       });
     return () => controller.abort();
-  }, [activeUrl, initialSource, isOpen, oversized, reloadKey]);
+  }, [activeUrl, initialSource, isOpen, oversized, profile.token, profile.url, reloadKey]);
 
   const isOversized = oversized || status === "oversized";
   const handleRefresh = () => {
@@ -186,6 +198,7 @@ export function HtmlArtifactViewer({
                 download={artifact.name}
                 aria-label="다운로드"
                 title="다운로드"
+                onClick={handleDownloadClick}
                 className="ui-button ui-button-sm ui-button-secondary"
               >
                 <Download className="h-4 w-4" />
@@ -216,6 +229,7 @@ export function HtmlArtifactViewer({
                 <a
                   href={artifact.url}
                   download={artifact.name}
+                  onClick={handleDownloadClick}
                   className="ui-button ui-button-sm ui-button-secondary"
                 >
                   <Download className="h-4 w-4" />
@@ -240,6 +254,7 @@ export function HtmlArtifactViewer({
                   <a
                     href={artifact.url}
                     download={artifact.name}
+                    onClick={handleDownloadClick}
                     className="ui-button ui-button-sm ui-button-secondary"
                   >
                     다운로드

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Badge, Button, Card, Input } from "../ui";
-import { getJson, postJson } from "../api";
+import { apiFetch, getJson, postJson } from "../api";
 import { ConfirmButton } from "../components/ConfirmButton";
 import type { ModeInfo } from "../types";
 
@@ -29,7 +29,7 @@ export function ModeSection() {
     if (since == null || (result && result !== "away")) return;
     const id = setInterval(async () => {
       try {
-        const r = await fetch(`/api/mode?since=${since}`);
+        const r = await apiFetch(`/api/mode?since=${since}`);
         if (r.status === 401) return setResult("login"); // the container's dashboard is up
         const d: ModeInfo = await r.json();
         const log = d.log ?? [];

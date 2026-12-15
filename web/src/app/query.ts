@@ -3,7 +3,8 @@ import { QueryClient } from "@tanstack/react-query";
 const REQUEST_TIMEOUT_MS = 30_000;
 const TIMEOUT_ERROR = new DOMException("요청 시간이 초과됐어요", "TimeoutError");
 
-/** Shared QueryClient factory so the browser app and SSR/unit checks use identical defaults. */
+/** Shared QueryClient factory so the browser app and SSR/unit checks use identical defaults.
+ * @testonly */
 export function createQueryClient() {
   return new QueryClient({
     defaultOptions: {
@@ -16,6 +17,51 @@ export function createQueryClient() {
     },
   });
 }
+
+export interface ProfileQueryRegistry {
+  get: (profileId: string) => QueryClient;
+  reset: (profileId: string) => void;
+  remove: (profileId: string) => void;
+  clearAll: () => void;
+}
+
+/** Manage isolated React Query caches per backend profile ID.
+ * @testonly */
+export function createProfileQueryRegistry(factory: () => QueryClient = createQueryClient): ProfileQueryRegistry {
+  const clients = new Map<string, QueryClient>();
+  return {
+    get(profileId) {
+      let client = clients.get(profileId);
+      if (!client) {
+        client = factory();
+        clients.set(profileId, client);
+      }
+      return client;
+    },
+    reset(profileId) {
+      const client = clients.get(profileId);
+      if (!client) return;
+      void client.cancelQueries();
+      client.clear();
+    },
+    remove(profileId) {
+      const client = clients.get(profileId);
+      if (!client) return;
+      void client.cancelQueries();
+      client.clear();
+      clients.delete(profileId);
+    },
+    clearAll() {
+      for (const client of clients.values()) {
+        void client.cancelQueries();
+        client.clear();
+      }
+      clients.clear();
+    },
+  };
+}
+
+export const profileQueryRegistry = createProfileQueryRegistry();
 
 /** Central query key factory so caching and invalidation stay consistent across views. */
 export const queryKeys = {

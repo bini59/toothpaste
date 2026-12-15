@@ -1,3 +1,4 @@
+import { createProfileEventSource } from "../../app/sse";
 import { reconnectDelayMs, type StreamEvent, type StreamSource } from "../../app/stream";
 import type {
   ChatBusy,
@@ -351,7 +352,7 @@ export function createChatTurnStream(opts: ChatTurnStreamOptions): ChatTurnStrea
   let source: StreamSource | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
-  if (!createEventSource && typeof EventSource === "undefined") {
+  if (!createEventSource && typeof EventSource === "undefined" && typeof fetch === "undefined") {
     state = { ...state, connection: "fallback", retryCount: 0 };
     onState(state, { event: "fallback", wasLive: false });
     return {
@@ -370,7 +371,7 @@ export function createChatTurnStream(opts: ChatTurnStreamOptions): ChatTurnStrea
     };
   }
 
-  const openSource = createEventSource ?? ((target: string) => new EventSource(target) as unknown as StreamSource);
+  const openSource = createEventSource ?? ((target: string) => createProfileEventSource(target));
 
   const clearRetry = () => {
     if (retryTimer === null) return;

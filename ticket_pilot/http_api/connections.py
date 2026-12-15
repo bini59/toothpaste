@@ -191,6 +191,26 @@ def get_meta(req):
     })
 
 
+def manifest_payload() -> dict:
+    server = _server_name()
+    default_only = not server or server == "toothpaste"
+    return {
+        "name": "toothpaste (치약)" if default_only else f"toothpaste · {server}",
+        "short_name": "toothpaste" if default_only else server[:16],
+        "description": "Squeeze a ticket, get a PR.",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "background_color": "#f8fafe",
+        "theme_color": "#4e60c0",
+        "icons": [
+            {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+            {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"},
+        ],
+    }
+
+
 def get_me(req):
     me = {"local": req.local, "login": req.login, "actor": req.actor}
     return req._send(200, {**me, "docker": True, "admin": req.admin, "public_url": L.public_url()} if docker() else me)

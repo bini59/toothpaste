@@ -354,6 +354,27 @@ class RemotePwaTest(unittest.TestCase):
         self.call("POST", "/api/lan/logout", {}, bearer=sid, origin="http://127.0.0.1:43032")
         self.assertEqual(self.call("GET", tok_res2["url"])[0], 401)
 
+    def test_dynamic_manifest_webmanifest(self):
+        code, manifest, hdrs = self.call("GET", "/manifest.webmanifest")
+        self.assertEqual(code, 200)
+        self.assertEqual(hdrs.get("Content-Type"), "application/manifest+json; charset=utf-8")
+        self.assertEqual(manifest["display"], "standalone")
+        self.assertEqual(manifest["name"], "toothpaste · Owner")
+        self.assertEqual(manifest["short_name"], "Owner")
+        self.assertTrue(any(icon["sizes"] == "192x192" for icon in manifest["icons"]))
+        self.assertTrue(any(icon["sizes"] == "512x512" for icon in manifest["icons"]))
+
+        G.update("global", {"instance_name": "Work Mac Studio"}, actor="cli")
+        code2, manifest2, _ = self.call("GET", "/manifest.webmanifest")
+        self.assertEqual(code2, 200)
+        self.assertEqual(manifest2["name"], "toothpaste · Work Mac Studio")
+        self.assertEqual(manifest2["short_name"], "Work Mac Studio")
+
+        with mock.patch.dict(os.environ, {"TP_MODE": "docker", "TP_ADMINS": "admin1", "TP_ORG": ""}):
+            code_doc, manifest_doc, _ = self.call("GET", "/manifest.webmanifest", ip="127.0.0.1")
+        self.assertEqual(code_doc, 200)
+        self.assertEqual(manifest_doc["display"], "standalone")
+
     def test_host_port_43032_and_docker_port_3032_kept(self):
         self.assertEqual(config_io.DEFAULT_SETTINGS["dashboard_port"], 43032)
         self.assertEqual(SU.PORT_FROM, 43032)

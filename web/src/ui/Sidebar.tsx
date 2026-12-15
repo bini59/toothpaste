@@ -55,8 +55,8 @@ function Group({ group }: { group: SidebarGroup }) {
  * Fixed sidebar on desktop (the logo button collapses it to an icon rail), overlay drawer on mobile.
  * The rail lists groups flat. The whole sidebar scrolls if the navigation and footer cannot fit.
  */
-export function Sidebar({ serviceName, version, logo, items, pinnedItems, collapsed, onCollapsedChange, mobileOpen, onMobileClose, className, footer }: {
-  serviceName: string; version: string; logo: React.ReactNode; items: SidebarEntry[]; pinnedItems?: SidebarItem[];
+export function Sidebar({ serviceName, version, logo, topSlot, items, pinnedItems, collapsed, onCollapsedChange, mobileOpen, onMobileClose, className, footer }: {
+  serviceName: string; version: string; logo: React.ReactNode; topSlot?: React.ReactNode; items: SidebarEntry[]; pinnedItems?: SidebarItem[];
   collapsed: boolean; onCollapsedChange: (collapsed: boolean) => void;
   mobileOpen: boolean; onMobileClose: () => void; className?: string; footer?: React.ReactNode;
 }) {
@@ -65,7 +65,7 @@ export function Sidebar({ serviceName, version, logo, items, pinnedItems, collap
     <>
       <div aria-hidden={!mobileOpen} onClick={onMobileClose}
         className={cn("fixed inset-0 z-50 bg-black/40 backdrop-blur-sm lg:hidden", slide, mobileOpen ? "opacity-100" : "pointer-events-none opacity-0")} />
-      <aside className={cn("fixed inset-y-0 left-0 z-50 flex w-[260px] max-w-[85vw] flex-col overflow-y-auto border-r border-border bg-surface lg:max-w-none",
+      <aside className={cn("safe-top safe-bottom fixed inset-y-0 left-0 z-50 flex w-[260px] max-w-[85vw] flex-col overflow-y-auto border-r border-border bg-surface lg:max-w-none",
         // transform, not Tailwind's translate-x (the translate property): `slide` transitions transform
         collapsed ? "lg:w-[72px]" : "lg:w-[260px]", mobileOpen ? "transform-none" : "[transform:translateX(-100%)] lg:transform-none", slide, className)}>
         <div className="flex h-14 shrink-0 items-center gap-2 border-b border-border px-3">
@@ -78,6 +78,7 @@ export function Sidebar({ serviceName, version, logo, items, pinnedItems, collap
             <span className="shrink-0 text-[10px] font-semibold text-text-muted">v{version}</span>
           </div>
         </div>
+        {topSlot}
         <nav className={cn("min-h-20 flex-1 overflow-y-auto px-2 py-2", collapsed && "lg:hidden")}>
           <ul className="flex flex-col gap-1">
             {items.map((e) => isGroup(e) ? <Group key={e.label} group={e} /> : <li key={e.label}><NavLink item={e} /></li>)}

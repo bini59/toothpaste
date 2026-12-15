@@ -5,6 +5,7 @@ import { cn } from "../ui";
 import { getJson } from "../api";
 import type { Project } from "../types";
 import { projectHref } from "../app/navigation";
+import { getActiveProfile, profileScopeKey } from "../app/profiles";
 import { queryErrorMessage, queryKeys } from "../app/query";
 
 export interface PaletteTab { key: string; label: string; group: string | null; icon: LucideIcon }
@@ -13,7 +14,8 @@ interface Item { id: string; label: string; hint: string; href: string; icon: Lu
 /** starred projects, shared with the sidebar (TP-79): a JSON array of project ids (repo names before TP-91, App migrates them) */
 const starred = (): string[] => {
   try {
-    const v = JSON.parse(localStorage.getItem("tp.projects.starred") || "[]");
+    const key = profileScopeKey(getActiveProfile().id, "tp.projects.starred");
+    const v = JSON.parse(localStorage.getItem(key) || "[]");
     return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
   } catch { return []; }
 };
