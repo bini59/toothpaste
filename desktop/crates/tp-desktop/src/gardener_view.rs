@@ -1081,8 +1081,8 @@ fn render_proposals_section(
         let expanded = state.expanded_proposals.contains(&pid);
         let is_long = p.body.chars().count() > 360 || p.body.lines().count() > 7;
         let preview_body = if is_long && !expanded {
-            let mut lines: Vec<&str> = p.body.lines().take(7).collect();
-            let joined = lines.drain(..).collect::<Vec<_>>().join("\n");
+            let lines: Vec<&str> = p.body.lines().take(7).collect();
+            let joined = lines.join("\n");
             let truncated: String = joined.chars().take(360).collect();
             format!("{truncated}…")
         } else {

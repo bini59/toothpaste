@@ -35,12 +35,14 @@ use crate::profile_modal::{DeviceFlowState, ProbeState, ProfileModalState, rende
 use crate::project_settings_view::{ProjectSettingsState, render_project_settings_view};
 use crate::release_view::{ReleaseViewState, render_release_view};
 use crate::settings_view::{
-    AppUpdatePhase, AppUpdateState, GlobalSettingsState, render_settings_view,
+    AppUpdatePhase, AppUpdateState, GlobalSettingsSection, GlobalSettingsState,
+    render_settings_view,
 };
 use crate::start_update_view::{render_server_update_view, render_start_view};
 use crate::switcher::{render_switcher_dropdown, render_switcher_trigger};
 use crate::theme::{ThemePreference, TpTheme, apply_tp_theme, profile_color_tokens};
 use crate::tickets_view::{TicketsViewState, render_tickets_view};
+use crate::tray::{TrayAction, TrayController};
 use crate::ui::{PillTone, pill_badge, server_color_badge, text_secondary_size};
 use crate::usage_card::{UsageCardState, render_usage_card};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -52,8 +54,8 @@ use gpui_kit::component::{
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardEntry, Context, Entity, FocusHandle, Image,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathPromptOptions,
-    Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px, rems,
+    Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification,
+    Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -74,7 +76,8 @@ use tp_core::{
     HTML_ARTIFACT_MAX_BYTES, HtmlArtifactKind, InboxDestination, InboxPriorityFilter, InboxScope,
     InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, MetricMarker,
     MetricsReport, MultiInboxHub,
-    MultiInboxProfileInput, MultiInboxSnapshot, PaletteTarget, ProfileConnectionStatus,
+    MultiInboxProfileInput, MultiInboxSnapshot, NativeNotificationTracker, PaletteTarget,
+    ProfileConnectionStatus,
     ProfileStore, Project, ReplyRequest, Review, ReviewFindingStatus, Routine,
     RoutineBuilderApplyResponse, RoutineBuilderCreateResponse, RoutineBuilderMessage,
     RoutineBuilderMessagesResponse,
@@ -92,7 +95,7 @@ use tp_core::{
     normalize_profile_url, normalize_ui_scale_percent, parse_ticket_history,
     plan_chat_thread_sync, plan_open_inbox_item, preflight_update_install, profile_web_url,
     sort_projects_with_stars, step_ui_scale_down, step_ui_scale_up, summarize_profile_switcher,
-    validate_draft_attachments,
+    summarize_tray_badge, validate_draft_attachments,
 };
 
 gpui_kit::actions!(tp_desktop, [ZoomIn, ZoomOut, ZoomReset, OpenCommandPalette]);
@@ -312,9 +315,10 @@ impl NavRoute {
     }
 }
 
-pub(crate) struct SettingsCallback(
-    pub Box<dyn FnOnce(&mut DesktopShell, &mut Context<DesktopShell>) + Send>,
-);
+pub(crate) type SettingsCallbackFn =
+    Box<dyn FnOnce(&mut DesktopShell, &mut Context<DesktopShell>) + Send>;
+
+pub(crate) struct SettingsCallback(pub SettingsCallbackFn);
 
 impl std::fmt::Debug for SettingsCallback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -325,6 +329,9 @@ impl std::fmt::Debug for SettingsCallback {
 #[derive(Debug)]
 pub(crate) enum ShellAsyncEvent {
     InboxSnapshot(MultiInboxSnapshot),
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    TrayAction(TrayAction),
+    NativeNotificationClicked(String),
     ActiveStream(ActiveProfileStreamEvent),
     InboxBatchReadDone {
         error: Option<String>,
@@ -704,6 +711,11 @@ pub struct DesktopShell {
     route: NavRoute,
     pub(crate) theme_preference: ThemePreference,
     pub(crate) ui_scale_percent: u16,
+    pub(crate) minimize_to_tray: bool,
+    pub(crate) native_notifications_enabled: bool,
+    allow_close_quit: bool,
+    notification_tracker: NativeNotificationTracker,
+    tray_controller: TrayController,
     focus_handle: FocusHandle,
     sidebar_collapsed: bool,
     switcher_open: bool,
@@ -761,6 +773,8 @@ impl DesktopShell {
         let store =
             Arc::new(ProfileStore::open_native().unwrap_or_else(|_| ProfileStore::in_memory()));
         let ui_scale_percent = store.ui_scale_percent();
+        let minimize_to_tray = store.minimize_to_tray();
+        let native_notifications_enabled = store.native_notifications_enabled();
         apply_tp_theme(ThemePreference::System, ui_scale_percent, Some(window), cx);
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -854,10 +868,10 @@ impl DesktopShell {
         }
 
         // Pump async events on GPUI's foreground executor.
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             while let Some(ev) = event_rx.recv().await {
-                let res = this.update(cx, |shell, cx| {
-                    shell.handle_async_event(ev, cx);
+                let res = this.update_in(cx, |shell, window, cx| {
+                    shell.handle_async_event(ev, window, cx);
                 });
                 if res.is_err() {
                     break;
@@ -865,6 +879,47 @@ impl DesktopShell {
             }
         })
         .detach();
+
+        // Forward OS notification click responses to deep-link navigation.
+        {
+            let tx = event_tx.clone();
+            cx.on_system_notification_response(move |response, _cx| {
+                let _ = tx.send(ShellAsyncEvent::NativeNotificationClicked(
+                    response.tag.to_string(),
+                ));
+            });
+        }
+
+        // Intercept window close to keep resident in tray/menu bar when enabled.
+        {
+            let entity = cx.entity().downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                let keep_in_tray = entity
+                    .read_with(cx, |shell, _| {
+                        !shell.allow_close_quit
+                            && shell.minimize_to_tray
+                            && TrayController::is_supported()
+                    })
+                    .unwrap_or(false);
+                if keep_in_tray {
+                    #[cfg(target_os = "macos")]
+                    cx.hide();
+                    #[cfg(target_os = "windows")]
+                    window.minimize_window();
+                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                    let _ = (window, cx);
+                    false
+                } else {
+                    cx.quit();
+                    true
+                }
+            });
+        }
+
+        let mut notification_tracker = NativeNotificationTracker::new();
+        let _ = notification_tracker.ingest_snapshot(&initial_snapshot, false);
+        let mut tray_controller = TrayController::new(minimize_to_tray, event_tx.clone());
+        tray_controller.update_badge(&summarize_tray_badge(&initial_snapshot));
 
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1119,6 +1174,11 @@ impl DesktopShell {
             route: NavRoute::Inbox,
             theme_preference: ThemePreference::System,
             ui_scale_percent,
+            minimize_to_tray,
+            native_notifications_enabled,
+            allow_close_quit: false,
+            notification_tracker,
+            tray_controller,
             focus_handle,
             sidebar_collapsed: false,
             switcher_open: false,
@@ -1184,11 +1244,52 @@ impl DesktopShell {
             .or_else(|| self.store.active_profile())
     }
 
-    fn handle_async_event(&mut self, ev: ShellAsyncEvent, cx: &mut Context<Self>) {
+    fn handle_async_event(
+        &mut self,
+        ev: ShellAsyncEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match ev {
             ShellAsyncEvent::InboxSnapshot(snap) => {
+                let pending = self
+                    .notification_tracker
+                    .ingest_snapshot(&snap, self.native_notifications_enabled);
+                for item in pending {
+                    cx.show_system_notification(SystemNotification {
+                        tag: item.tag.into(),
+                        title: item.title.into(),
+                        body: item.body.into(),
+                        actions: Vec::new(),
+                    });
+                }
+                let tray_summary = summarize_tray_badge(&snap);
+                self.tray_controller.update_badge(&tray_summary);
                 self.inbox_snapshot = snap;
                 cx.notify();
+            }
+            ShellAsyncEvent::TrayAction(action) => match action {
+                TrayAction::Open => {
+                    cx.activate(true);
+                    window.activate_window();
+                }
+                TrayAction::CheckUpdate => {
+                    cx.activate(true);
+                    window.activate_window();
+                    self.open_global_settings_section(GlobalSettingsSection::Advanced, cx);
+                    self.check_for_app_update(cx);
+                }
+                TrayAction::Quit => {
+                    self.allow_close_quit = true;
+                    cx.quit();
+                }
+            },
+            ShellAsyncEvent::NativeNotificationClicked(tag) => {
+                cx.activate(true);
+                window.activate_window();
+                if let Some(target) = self.notification_tracker.resolve_click_target(&tag) {
+                    self.open_inbox_item(target, window, cx);
+                }
             }
             ShellAsyncEvent::ActiveStream(stream_ev) => {
                 if !self
@@ -1772,6 +1873,7 @@ impl DesktopShell {
                 Ok(()) => {
                     self.update_state.phase = AppUpdatePhase::Restarting;
                     self.update_state.error = None;
+                    self.allow_close_quit = true;
                     cx.notify();
                     cx.quit();
                 }
@@ -3469,6 +3571,26 @@ impl DesktopShell {
         self.set_ui_scale(DEFAULT_UI_SCALE_PERCENT, window, cx);
     }
 
+    pub(crate) fn set_minimize_to_tray(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let saved = self.store.set_minimize_to_tray(enabled).unwrap_or(enabled);
+        self.minimize_to_tray = saved;
+        self.tray_controller.set_visible(saved);
+        cx.notify();
+    }
+
+    pub(crate) fn set_native_notifications_enabled(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let saved = self
+            .store
+            .set_native_notifications_enabled(enabled)
+            .unwrap_or(enabled);
+        self.native_notifications_enabled = saved;
+        cx.notify();
+    }
+
     fn on_zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
         self.zoom_in(window, cx);
     }
@@ -4973,6 +5095,7 @@ impl DesktopShell {
                             conversation_id: cid,
                             result: res,
                         },
+                        window,
                         cx,
                     );
                 });
@@ -5033,6 +5156,7 @@ impl DesktopShell {
                                     conversation_id: new_id,
                                     result: send_res,
                                 },
+                                window,
                                 cx,
                             );
                         }
@@ -5765,6 +5889,7 @@ impl DesktopShell {
                         error,
                         state,
                     },
+                    window,
                     cx,
                 );
             });

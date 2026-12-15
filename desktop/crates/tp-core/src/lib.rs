@@ -8,6 +8,7 @@ pub mod gardener;
 pub mod inbox;
 pub mod milestone;
 pub mod monitoring;
+pub mod notifications;
 pub mod palette;
 pub mod profile;
 pub mod release;
@@ -115,6 +116,10 @@ pub use monitoring::{
     slice_metric_buckets, spread_summary_line, summarize_compactions, system_job_source_label,
     system_job_status_label,
 };
+pub use notifications::{
+    NativeNotificationTracker, PendingNativeNotification, TrayBadgeSummary,
+    resolve_notification_deeplink, summarize_tray_badge,
+};
 pub use palette::{
     PaletteInput, PaletteItem, PaletteKind, PaletteTarget, build_palette_items,
     filter_palette_items,
@@ -139,11 +144,12 @@ pub use release::{
     release_bump, release_status_meta,
 };
 pub use profile::{
-    ApiClientConfig, ConfigBackend, DEFAULT_KEYRING_SERVICE, DEFAULT_UI_SCALE_PERCENT,
-    FileConfigBackend, FileTokenStore, KeyringTokenStore, MAX_UI_SCALE_PERCENT,
-    MIN_UI_SCALE_PERCENT, MemoryConfigBackend, MemoryTokenStore, ProfileColor, ProfileStore,
-    ServerProfile, TokenStore, UI_SCALE_STEP_PERCENT, UpsertProfileInput, format_profile_host,
-    is_loopback_url, normalize_profile_url, normalize_ui_scale_percent, sort_projects_with_stars,
+    ApiClientConfig, ConfigBackend, DEFAULT_KEYRING_SERVICE, DEFAULT_MINIMIZE_TO_TRAY,
+    DEFAULT_NATIVE_NOTIFICATIONS_ENABLED, DEFAULT_UI_SCALE_PERCENT, FileConfigBackend,
+    FileTokenStore, KeyringTokenStore, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT,
+    MemoryConfigBackend, MemoryTokenStore, ProfileColor, ProfileStore, ServerProfile, TokenStore,
+    UI_SCALE_STEP_PERCENT, UpsertProfileInput, format_profile_host, is_loopback_url,
+    normalize_profile_url, normalize_ui_scale_percent, sort_projects_with_stars,
     step_ui_scale_down, step_ui_scale_up,
 };
 pub use session::{ActiveProfileSession, ActiveProfileStreamEvent};

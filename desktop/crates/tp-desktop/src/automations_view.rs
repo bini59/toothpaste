@@ -43,8 +43,9 @@ pub enum RoutineBuilderPaneMode {
     Direct,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AutomationsSubView {
+    #[default]
     List,
     Detail {
         routine_id: String,
@@ -58,12 +59,6 @@ pub enum AutomationsSubView {
         routine_id: String,
         run_id: i64,
     },
-}
-
-impl Default for AutomationsSubView {
-    fn default() -> Self {
-        Self::List
-    }
 }
 
 #[derive(Debug, Clone)]

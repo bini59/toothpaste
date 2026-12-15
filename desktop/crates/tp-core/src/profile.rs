@@ -14,6 +14,8 @@ pub const DEFAULT_UI_SCALE_PERCENT: u16 = 100;
 pub const MIN_UI_SCALE_PERCENT: u16 = 90;
 pub const MAX_UI_SCALE_PERCENT: u16 = 140;
 pub const UI_SCALE_STEP_PERCENT: u16 = 10;
+pub const DEFAULT_MINIMIZE_TO_TRAY: bool = true;
+pub const DEFAULT_NATIVE_NOTIFICATIONS_ENABLED: bool = true;
 
 /// Clamp and snap a UI zoom percentage to supported 10% steps (`90..=140`).
 pub fn normalize_ui_scale_percent(percent: u16) -> u16 {
@@ -471,6 +473,10 @@ struct StoredProfilesDocument {
     ui_scale_percent: Option<u16>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     starred_projects: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    minimize_to_tray: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_notifications_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -479,6 +485,8 @@ struct ProfileStoreState {
     active_id: Option<String>,
     ui_scale_percent: Option<u16>,
     starred_projects: BTreeMap<String, Vec<String>>,
+    minimize_to_tray: Option<bool>,
+    native_notifications_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -792,6 +800,48 @@ impl ProfileStore {
         Ok(normalized)
     }
 
+    pub fn minimize_to_tray(&self) -> bool {
+        self.state
+            .read()
+            .ok()
+            .and_then(|g| g.minimize_to_tray)
+            .unwrap_or(DEFAULT_MINIMIZE_TO_TRAY)
+    }
+
+    pub fn set_minimize_to_tray(&self, enabled: bool) -> Result<bool, CoreError> {
+        let stored = (enabled != DEFAULT_MINIMIZE_TO_TRAY).then_some(enabled);
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| CoreError::Storage("profile store lock poisoned".to_string()))?;
+        if guard.minimize_to_tray != stored {
+            guard.minimize_to_tray = stored;
+            persist_state(&*self.config, &guard)?;
+        }
+        Ok(enabled)
+    }
+
+    pub fn native_notifications_enabled(&self) -> bool {
+        self.state
+            .read()
+            .ok()
+            .and_then(|g| g.native_notifications_enabled)
+            .unwrap_or(DEFAULT_NATIVE_NOTIFICATIONS_ENABLED)
+    }
+
+    pub fn set_native_notifications_enabled(&self, enabled: bool) -> Result<bool, CoreError> {
+        let stored = (enabled != DEFAULT_NATIVE_NOTIFICATIONS_ENABLED).then_some(enabled);
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| CoreError::Storage("profile store lock poisoned".to_string()))?;
+        if guard.native_notifications_enabled != stored {
+            guard.native_notifications_enabled = stored;
+            persist_state(&*self.config, &guard)?;
+        }
+        Ok(enabled)
+    }
+
     pub fn starred_projects(&self, profile_id: &str) -> Vec<String> {
         self.state
             .read()
@@ -971,6 +1021,12 @@ fn load_state_from_backend(backend: &dyn ConfigBackend) -> Result<ProfileStoreSt
         active_id,
         ui_scale_percent,
         starred_projects,
+        minimize_to_tray: doc
+            .minimize_to_tray
+            .filter(|&v| v != DEFAULT_MINIMIZE_TO_TRAY),
+        native_notifications_enabled: doc
+            .native_notifications_enabled
+            .filter(|&v| v != DEFAULT_NATIVE_NOTIFICATIONS_ENABLED),
     })
 }
 
@@ -981,6 +1037,8 @@ fn persist_state(backend: &dyn ConfigBackend, state: &ProfileStoreState) -> Resu
         profiles: state.profiles.clone(),
         ui_scale_percent: state.ui_scale_percent,
         starred_projects: state.starred_projects.clone(),
+        minimize_to_tray: state.minimize_to_tray,
+        native_notifications_enabled: state.native_notifications_enabled,
     };
     let raw = serde_json::to_string_pretty(&doc)?;
     backend.save(&raw)
