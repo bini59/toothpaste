@@ -49,10 +49,12 @@ pub use inbox::{
     summarize_profile_switcher,
 };
 pub use profile::{
-    ApiClientConfig, ConfigBackend, DEFAULT_KEYRING_SERVICE, FileConfigBackend, FileTokenStore,
-    KeyringTokenStore, MemoryConfigBackend, MemoryTokenStore, ProfileColor, ProfileStore,
-    ServerProfile, TokenStore, UpsertProfileInput, format_profile_host, is_loopback_url,
-    normalize_profile_url,
+    ApiClientConfig, ConfigBackend, DEFAULT_KEYRING_SERVICE, DEFAULT_UI_SCALE_PERCENT,
+    FileConfigBackend, FileTokenStore, KeyringTokenStore, MAX_UI_SCALE_PERCENT,
+    MIN_UI_SCALE_PERCENT, MemoryConfigBackend, MemoryTokenStore, ProfileColor, ProfileStore,
+    ServerProfile, TokenStore, UI_SCALE_STEP_PERCENT, UpsertProfileInput, format_profile_host,
+    is_loopback_url, normalize_profile_url, normalize_ui_scale_percent, step_ui_scale_down,
+    step_ui_scale_up,
 };
 pub use session::{ActiveProfileSession, ActiveProfileStreamEvent};
 pub use sse::{

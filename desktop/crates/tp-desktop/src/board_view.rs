@@ -1,6 +1,6 @@
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
-use crate::ui::{PillTone, pill_badge, server_color_badge};
+use crate::ui::{PillTone, pill_badge, server_color_badge, text_secondary_size};
 use chrono::Utc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
@@ -10,7 +10,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, Context, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px, relative,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, relative, rems,
 };
 use tp_core::{
     BoardColumnData, BoardColumnId, BoardItem, BoardMilestoneGroup, DONE_KEEP_DAYS, DashboardState,
@@ -98,14 +98,14 @@ pub fn render_board_view(
         .flex_wrap()
         .justify_between()
         .items_center()
-        .gap_2()
+        .gap_3()
         .child(
             h_flex()
-                .gap_2()
+                .gap_2p5()
                 .items_center()
                 .child(
                     div()
-                        .text_lg()
+                        .text_xl()
                         .font_bold()
                         .text_color(palette.text_main)
                         .child("보드"),
@@ -121,7 +121,6 @@ pub fn render_board_view(
                 .child(
                     Button::new("board-refresh")
                         .secondary()
-                        .small()
                         .icon(IconName::RefreshCw)
                         .loading(state.refreshing)
                         .disabled(state.refreshing)
@@ -134,7 +133,6 @@ pub fn render_board_view(
                     row.child(
                         Button::new("board-open-web")
                             .primary()
-                            .small()
                             .icon(IconName::ExternalLink)
                             .label("웹에서 열기")
                             .on_click(move |_, _, cx| {
@@ -161,7 +159,7 @@ pub fn render_board_view(
         return v_flex()
             .flex_1()
             .min_h_0()
-            .p_5()
+            .p_6()
             .gap_4()
             .child(header)
             .when_some(state.action_error.clone(), |col, err| {
@@ -171,9 +169,9 @@ pub fn render_board_view(
                         .border_1()
                         .border_color(palette.danger.s200)
                         .bg(palette.danger.s50)
-                        .px_3()
-                        .py_2()
-                        .text_xs()
+                        .px_3p5()
+                        .py_2p5()
+                        .text_size(text_secondary_size())
                         .text_color(palette.danger.s800)
                         .child(err),
                 )
@@ -181,8 +179,8 @@ pub fn render_board_view(
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(640.))
-                    .gap_2()
+                    .max_w(rems(42.))
+                    .gap_2p5()
                     .rounded_xl()
                     .border_1()
                     .border_color(if is_err {
@@ -191,10 +189,10 @@ pub fn render_board_view(
                         palette.border
                     })
                     .bg(palette.surface)
-                    .p_5()
+                    .p_6()
                     .child(
                         div()
-                            .text_sm()
+                            .text_base()
                             .font_semibold()
                             .text_color(if is_err {
                                 palette.danger.s700
@@ -203,7 +201,7 @@ pub fn render_board_view(
                             })
                             .child(title),
                     )
-                    .child(div().text_xs().text_color(palette.text_muted).child(detail)),
+                    .child(div().text_sm().text_color(palette.text_muted).child(detail)),
             )
             .into_any_element();
     };
@@ -245,7 +243,7 @@ pub fn render_board_view(
         filter_bar = filter_bar.child(
             Button::new("board-hidden-ms")
                 .link()
-                .xsmall()
+                .small()
                 .icon(IconName::ExternalLink)
                 .label(label)
                 .on_click(move |_, _, cx| {
@@ -268,19 +266,19 @@ pub fn render_board_view(
             .border_1()
             .border_color(palette.danger.s200)
             .bg(palette.danger.s50)
-            .px_3()
-            .py_2()
+            .px_3p5()
+            .py_2p5()
             .child(
                 div()
                     .flex_1()
-                    .text_xs()
+                    .text_size(text_secondary_size())
                     .text_color(palette.danger.s800)
                     .child(msg.clone()),
             )
             .child(
                 Button::new("board-err-dismiss")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .label("닫기")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.board_state.action_error = None;
@@ -299,19 +297,19 @@ pub fn render_board_view(
             .border_1()
             .border_color(palette.success.s200)
             .bg(palette.success.s50)
-            .px_3()
-            .py_2()
+            .px_3p5()
+            .py_2p5()
             .child(
                 div()
                     .flex_1()
-                    .text_xs()
+                    .text_size(text_secondary_size())
                     .text_color(palette.success.s800)
                     .child(msg.clone()),
             )
             .child(
                 Button::new("board-notice-dismiss")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .label("닫기")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.board_state.action_notice = None;
@@ -327,7 +325,7 @@ pub fn render_board_view(
         .min_h_0()
         .w_full()
         .items_start()
-        .gap_3()
+        .gap_3p5()
         .pb_3()
         .overflow_x_scrollbar();
 
@@ -352,8 +350,8 @@ pub fn render_board_view(
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .p_5()
-        .gap_3()
+        .p_6()
+        .gap_4()
         .child(header)
         .child(filter_bar)
         .child(summary_bar)
@@ -366,8 +364,8 @@ pub fn render_board_view(
                     .border_1()
                     .border_color(palette.border)
                     .bg(palette.surface)
-                    .p_4()
-                    .text_xs()
+                    .p_5()
+                    .text_sm()
                     .text_color(palette.text_muted)
                     .child("아직 작업 대기열에 들어온 티켓이 없어요. 프로젝트의 티켓 출처와 작업 태그를 확인하세요."),
             )
@@ -383,7 +381,7 @@ fn render_summary_bar(
 ) -> AnyElement {
     let mut bar = h_flex()
         .w_full()
-        .h(px(10.))
+        .h(rems(0.65))
         .rounded_full()
         .bg(palette.grey.s100)
         .overflow_hidden();
@@ -402,10 +400,10 @@ fn render_summary_bar(
         }
     }
 
-    let mut legend = h_flex().flex_wrap().items_center().gap_x_4().gap_y_1();
+    let mut legend = h_flex().flex_wrap().items_center().gap_x_4().gap_y_1p5();
     legend = legend.child(
         div()
-            .text_xs()
+            .text_size(text_secondary_size())
             .font_semibold()
             .text_color(palette.text_main)
             .child(format!("추적 중 {}", summary.tracked_total)),
@@ -415,11 +413,11 @@ fn render_summary_bar(
             h_flex()
                 .gap_1p5()
                 .items_center()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.text_muted)
                 .child(
                     div()
-                        .size(px(8.))
+                        .size(rems(0.55))
                         .rounded_full()
                         .bg(column_bar_color(col.id, palette)),
                 )
@@ -437,16 +435,16 @@ fn render_summary_bar(
         .w_full()
         .flex_wrap()
         .items_center()
-        .gap_5()
+        .gap_6()
         .rounded_xl()
         .border_1()
         .border_color(palette.border)
         .bg(palette.surface)
-        .px_4()
-        .py_3()
+        .px_5()
+        .py_4()
         .child(
             h_flex()
-                .gap_5()
+                .gap_6()
                 .flex_shrink_0()
                 .child(metric_cell(
                     "가져온 미완료 티켓",
@@ -478,8 +476,8 @@ fn render_summary_bar(
         .child(
             v_flex()
                 .flex_1()
-                .min_w(px(260.))
-                .gap_2()
+                .min_w(rems(17.))
+                .gap_2p5()
                 .child(bar)
                 .child(legend),
         )
@@ -488,17 +486,17 @@ fn render_summary_bar(
 
 fn metric_cell(label: &str, value: usize, value_color: Hsla, palette: &TpPalette) -> AnyElement {
     v_flex()
-        .gap_0p5()
+        .gap_1()
         .child(
             div()
-                .text_xl()
+                .text_2xl()
                 .font_bold()
                 .text_color(value_color)
                 .child(value.to_string()),
         )
         .child(
             div()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.text_muted)
                 .child(label.to_string()),
         )
@@ -527,14 +525,14 @@ fn render_board_column(
         .flex_1()
         .min_h_0()
         .overflow_y_scrollbar()
-        .gap_2();
+        .gap_2p5();
 
     if col.items.is_empty() {
         cards = cards.child(
             div()
-                .py_6()
+                .py_8()
                 .text_center()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.text_muted)
                 .child("없음"),
         );
@@ -573,7 +571,7 @@ fn render_board_column(
             div()
                 .px_1()
                 .pt_1()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.text_muted)
                 .child(format!(
                     "{DONE_KEEP_DAYS}일 지난 완료 {}개 숨김",
@@ -583,14 +581,14 @@ fn render_board_column(
     }
 
     v_flex()
-        .w(px(286.))
+        .w(rems(20.0))
         .flex_shrink_0()
         .h_full()
         .max_h_full()
         .rounded_xl()
         .bg(palette.grey.s100)
-        .p_3()
-        .gap_2p5()
+        .p_3p5()
+        .gap_3()
         .child(
             h_flex()
                 .justify_between()
@@ -598,17 +596,17 @@ fn render_board_column(
                 .px_1()
                 .child(
                     h_flex()
-                        .gap_1p5()
+                        .gap_2()
                         .items_center()
                         .child(
                             div()
-                                .size(px(8.))
+                                .size(rems(0.55))
                                 .rounded_full()
                                 .bg(column_bar_color(col.id, &palette)),
                         )
                         .child(
                             div()
-                                .text_sm()
+                                .text_base()
                                 .font_semibold()
                                 .text_color(palette.text_main)
                                 .child(col.title),
@@ -616,7 +614,7 @@ fn render_board_column(
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(text_secondary_size())
                         .font_semibold()
                         .text_color(palette.text_muted)
                         .child(col.items.len().to_string()),
@@ -647,7 +645,7 @@ fn render_milestone_card(
             div()
                 .id(("ms-key-link", card_id))
                 .cursor_pointer()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .font_semibold()
                 .text_color(palette.primary)
                 .on_click(move |_, _, cx| {
@@ -658,7 +656,7 @@ fn render_milestone_card(
     } else {
         top_row = top_row.child(
             div()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .font_semibold()
                 .text_color(palette.text_muted)
                 .child(group.key.clone()),
@@ -673,7 +671,7 @@ fn render_milestone_card(
     if let Some(due) = &group.due_on {
         top_row = top_row.child(
             div()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(if overdue {
                     palette.danger.s700
                 } else {
@@ -683,7 +681,7 @@ fn render_milestone_card(
         );
     }
 
-    let mut badges_row = h_flex().flex_wrap().items_center().gap_1();
+    let mut badges_row = h_flex().flex_wrap().items_center().gap_1p5();
     for badge in &group.repo_badges {
         badges_row = badges_row.child(pill_badge(
             badge.label.clone(),
@@ -694,7 +692,7 @@ fn render_milestone_card(
     }
 
     v_flex()
-        .gap_2()
+        .gap_2p5()
         .rounded_xl()
         .border_1()
         .border_color(if group.stage == "ms_hold" {
@@ -703,7 +701,7 @@ fn render_milestone_card(
             palette.primary_scale.s200
         })
         .bg(palette.surface)
-        .p_3()
+        .p_4()
         .child(top_row)
         .child(
             div()
@@ -720,7 +718,7 @@ fn render_milestone_card(
                 Button::new(("ms-open-web", card_id)).secondary()
             };
             col.child(
-                btn.xsmall()
+                btn.small()
                     .w_full()
                     .icon(IconName::ExternalLink)
                     .label("웹에서 열기")
@@ -759,7 +757,7 @@ fn render_ticket_card(
             div()
                 .id(("ticket-key-link", card_id))
                 .cursor_pointer()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .font_semibold()
                 .text_color(palette.primary)
                 .on_click(move |_, _, cx| {
@@ -770,7 +768,7 @@ fn render_ticket_card(
     } else {
         top_row = top_row.child(
             div()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .font_semibold()
                 .text_color(palette.text_muted)
                 .child(ticket.key.clone()),
@@ -785,7 +783,7 @@ fn render_ticket_card(
     if let Some(due) = &ticket.due_on {
         top_row = top_row.child(
             div()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(if overdue {
                     palette.danger.s700
                 } else {
@@ -817,13 +815,13 @@ fn render_ticket_card(
         } else {
             PillTone::Neutral
         };
-        let mut row = h_flex().flex_wrap().items_center().gap_1();
+        let mut row = h_flex().flex_wrap().items_center().gap_1p5();
         row = row
             .child(
                 div()
                     .id(("ticket-pr-link", card_id))
                     .cursor_pointer()
-                    .text_xs()
+                    .text_size(text_secondary_size())
                     .font_medium()
                     .text_color(palette.primary)
                     .on_click(move |_, _, cx| {
@@ -878,15 +876,15 @@ fn render_ticket_card(
             .border_1()
             .border_color(palette.danger.s200)
             .bg(palette.danger.s50)
-            .px_2p5()
-            .py_1p5()
-            .text_xs()
+            .px_3()
+            .py_2()
+            .text_size(text_secondary_size())
             .text_color(palette.danger.s800)
             .child(ctx.block_reason.clone().unwrap_or_default())
     });
 
     // Build actions area
-    let mut actions = v_flex().gap_1p5().pt_1();
+    let mut actions = v_flex().gap_2().pt_1();
 
     // 1. Repo selector (`assign`)
     if !ctx.repo_options.is_empty() {
@@ -900,7 +898,7 @@ fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-repo-toggle", card_id))
                 .secondary()
-                .xsmall()
+                .small()
                 .w_full()
                 .disabled(is_busy)
                 .label(if picker_open {
@@ -919,14 +917,14 @@ fn render_ticket_card(
                 .border_1()
                 .border_color(palette.border)
                 .bg(palette.grey.s50)
-                .p_1p5();
+                .p_2();
             for (opt_idx, opt) in ctx.repo_options.iter().enumerate() {
                 let gid_assign = ticket.gid.clone();
                 let repo_val = opt.value.clone();
                 list = list.child(
                     Button::new(("ticket-repo-opt", card_id * 100 + opt_idx))
                         .ghost()
-                        .xsmall()
+                        .small()
                         .w_full()
                         .disabled(is_busy)
                         .label(opt.label.clone())
@@ -951,25 +949,25 @@ fn render_ticket_card(
             let gid_ok = ticket.gid.clone();
             actions = actions.child(
                 v_flex()
-                    .gap_1p5()
+                    .gap_2()
                     .rounded_lg()
                     .border_1()
                     .border_color(palette.primary_scale.s200)
                     .bg(palette.primary_scale.s50)
-                    .p_2()
+                    .p_2p5()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_secondary_size())
                             .text_color(palette.text_main)
                             .child(format!("{stg} 브랜치로 머지 승인할까요?")),
                     )
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .child(
                                 Button::new(("ticket-approve-confirm", card_id))
                                     .primary()
-                                    .xsmall()
+                                    .small()
                                     .flex_1()
                                     .loading(is_busy)
                                     .disabled(is_busy)
@@ -981,7 +979,7 @@ fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-approve-cancel-dlg", card_id))
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .label("취소")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.board_state.confirm_action = None;
@@ -995,7 +993,7 @@ fn render_ticket_card(
             actions = actions.child(
                 Button::new(("ticket-approve", card_id))
                     .primary()
-                    .xsmall()
+                    .small()
                     .w_full()
                     .disabled(is_busy)
                     .icon(IconName::Check)
@@ -1012,7 +1010,7 @@ fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-approve-cancel", card_id))
                 .secondary()
-                .xsmall()
+                .small()
                 .w_full()
                 .loading(is_busy)
                 .disabled(is_busy)
@@ -1032,7 +1030,7 @@ fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-override-web", card_id))
                 .secondary()
-                .xsmall()
+                .small()
                 .w_full()
                 .icon(IconName::ExternalLink)
                 .label(note)
@@ -1049,20 +1047,20 @@ fn render_ticket_card(
             let gid_send = ticket.gid.clone();
             actions = actions.child(
                 v_flex()
-                    .gap_1p5()
+                    .gap_2()
                     .rounded_lg()
                     .border_1()
                     .border_color(palette.border)
                     .bg(palette.grey.s50)
-                    .p_2()
-                    .child(Textarea::new(reply_input).h(px(68.)))
+                    .p_2p5()
+                    .child(Textarea::new(reply_input).h(rems(5.)))
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .child(
                                 Button::new(("ticket-reply-send", card_id))
                                     .primary()
-                                    .xsmall()
+                                    .small()
                                     .flex_1()
                                     .loading(is_busy)
                                     .disabled(is_busy)
@@ -1074,7 +1072,7 @@ fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-reply-close", card_id))
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .label("닫기")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.board_state.replying_ticket_gid = None;
@@ -1088,7 +1086,7 @@ fn render_ticket_card(
             actions = actions.child(
                 Button::new(("ticket-reply-open", card_id))
                     .primary()
-                    .xsmall()
+                    .small()
                     .w_full()
                     .disabled(is_busy)
                     .label("막힘 답장 입력")
@@ -1102,14 +1100,14 @@ fn render_ticket_card(
         actions = actions
             .child(
                 div()
-                    .text_xs()
+                    .text_size(text_secondary_size())
                     .text_color(palette.text_muted)
                     .child("답장 보냄 · 재실행 대기"),
             )
             .child(
                 Button::new(("ticket-reply-cancel", card_id))
                     .secondary()
-                    .xsmall()
+                    .small()
                     .w_full()
                     .loading(is_busy)
                     .disabled(is_busy)
@@ -1126,7 +1124,7 @@ fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-skip", card_id))
                 .secondary()
-                .xsmall()
+                .small()
                 .w_full()
                 .loading(is_busy)
                 .disabled(is_busy)
@@ -1140,7 +1138,7 @@ fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-unskip", card_id))
                 .secondary()
-                .xsmall()
+                .small()
                 .w_full()
                 .loading(is_busy)
                 .disabled(is_busy)
@@ -1161,25 +1159,25 @@ fn render_ticket_card(
             let gid_drop = ticket.gid.clone();
             actions = actions.child(
                 v_flex()
-                    .gap_1p5()
+                    .gap_2()
                     .rounded_lg()
                     .border_1()
                     .border_color(palette.danger.s200)
                     .bg(palette.danger.s50)
-                    .p_2()
+                    .p_2p5()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_secondary_size())
                             .text_color(palette.danger.s800)
                             .child("이 작업을 그만두고 건너뜀으로 옮길까요?"),
                     )
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .child(
                                 Button::new(("ticket-drop-confirm", card_id))
                                     .danger()
-                                    .xsmall()
+                                    .small()
                                     .flex_1()
                                     .loading(is_busy)
                                     .disabled(is_busy)
@@ -1191,7 +1189,7 @@ fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-drop-cancel", card_id))
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .label("취소")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.board_state.confirm_action = None;
@@ -1205,7 +1203,7 @@ fn render_ticket_card(
             actions = actions.child(
                 Button::new(("ticket-drop", card_id))
                     .secondary()
-                    .xsmall()
+                    .small()
                     .w_full()
                     .disabled(is_busy)
                     .label("그만두기")
@@ -1228,7 +1226,7 @@ fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-open-web", card_id))
                 .ghost()
-                .xsmall()
+                .small()
                 .w_full()
                 .icon(IconName::ExternalLink)
                 .label(open_label)
@@ -1239,7 +1237,7 @@ fn render_ticket_card(
     }
 
     v_flex()
-        .gap_2()
+        .gap_2p5()
         .rounded_xl()
         .border_1()
         .border_color(if highlighted {
@@ -1248,7 +1246,7 @@ fn render_ticket_card(
             palette.border
         })
         .bg(palette.surface)
-        .p_3()
+        .p_4()
         .child(top_row)
         .child(
             div()
@@ -1290,9 +1288,9 @@ fn filter_chip(
         } else {
             palette.text_muted
         })
-        .px_2p5()
-        .py_1()
-        .text_xs()
+        .px_3()
+        .py_1p5()
+        .text_size(text_secondary_size())
         .font_semibold()
         .on_click(on_click)
         .child(label.to_string())

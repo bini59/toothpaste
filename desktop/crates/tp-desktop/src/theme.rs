@@ -1,6 +1,18 @@
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Global, Hsla, Pixels, SharedString, Window, WindowAppearance, px, rgb};
-use tp_core::ProfileColor;
+use tp_core::{ProfileColor, normalize_ui_scale_percent};
+
+pub const BASE_REM_SIZE_PX: f32 = 16.0;
+
+#[inline]
+pub fn ui_scale_factor(percent: u16) -> f32 {
+    normalize_ui_scale_percent(percent) as f32 / 100.0
+}
+
+#[inline]
+pub fn rem_size_for_scale(percent: u16) -> Pixels {
+    px(BASE_REM_SIZE_PX * ui_scale_factor(percent))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreference {
@@ -96,7 +108,7 @@ impl Default for TpTypography {
             sans_family: ".SystemUIFont".into(),
             mono_family: default_mono_font().into(),
             base: px(14.),
-            mono: px(12.),
+            mono: px(13.),
         }
     }
 }
@@ -405,7 +417,18 @@ fn resolve_typography(cx: &App) -> TpTypography {
     }
 }
 
-pub fn apply_tp_theme(preference: ThemePreference, window: Option<&mut Window>, cx: &mut App) {
+pub fn apply_tp_theme(
+    preference: ThemePreference,
+    ui_scale_percent: u16,
+    mut window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    let normalized_scale = normalize_ui_scale_percent(ui_scale_percent);
+    let scale = ui_scale_factor(normalized_scale);
+    if let Some(w) = window.as_deref_mut() {
+        w.set_rem_size(rem_size_for_scale(normalized_scale));
+    }
+
     let appearance = window
         .as_ref()
         .map(|w| w.appearance())
@@ -416,7 +439,9 @@ pub fn apply_tp_theme(preference: ThemePreference, window: Option<&mut Window>, 
     } else {
         light_palette()
     };
-    let typography = resolve_typography(cx);
+    let mut typography = resolve_typography(cx);
+    typography.base = px(14.0 * scale);
+    typography.mono = px(13.0 * scale);
     let mode = if is_dark {
         ThemeMode::Dark
     } else {
@@ -564,6 +589,7 @@ pub fn apply_tp_theme(preference: ThemePreference, window: Option<&mut Window>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tp_core::DEFAULT_UI_SCALE_PERCENT;
 
     #[test]
     fn light_and_dark_palettes_match_tokens_css_and_dark_json() {
@@ -616,5 +642,15 @@ mod tests {
         assert!(ThemePreference::System.is_dark(WindowAppearance::VibrantDark));
         assert!(!ThemePreference::Light.is_dark(WindowAppearance::Dark));
         assert!(ThemePreference::Dark.is_dark(WindowAppearance::Light));
+    }
+
+    #[test]
+    fn ui_scale_computes_expected_rem_sizes() {
+        assert_eq!(rem_size_for_scale(DEFAULT_UI_SCALE_PERCENT), px(16.0));
+        assert_eq!(rem_size_for_scale(90), px(14.4));
+        assert_eq!(rem_size_for_scale(120), px(19.2));
+        assert_eq!(rem_size_for_scale(140), px(22.4));
+        assert_eq!(rem_size_for_scale(200), px(22.4));
+        assert_eq!(rem_size_for_scale(50), px(14.4));
     }
 }

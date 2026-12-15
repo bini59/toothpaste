@@ -1,6 +1,8 @@
 use crate::shell::DesktopShell;
 use crate::theme::TpTheme;
-use crate::ui::{PillTone, format_relative_time, pill_badge, server_color_badge};
+use crate::ui::{
+    PillTone, format_relative_time, pill_badge, server_color_badge, text_secondary_size,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
@@ -8,7 +10,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, rems,
 };
 use tp_core::{
     InboxFilter, InboxPriorityFilter, InboxScope, InboxTarget, MergedMultiInbox,
@@ -98,27 +100,27 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
         .flex_wrap()
         .justify_between()
         .items_center()
-        .gap_2()
+        .gap_3()
         .child(
             h_flex()
                 .flex_wrap()
                 .items_center()
-                .gap_2()
+                .gap_3()
                 .child(
                     div()
-                        .text_lg()
+                        .text_xl()
                         .font_bold()
                         .text_color(palette.text_main)
                         .child("수신함"),
                 )
                 .child(
                     h_flex()
-                        .gap_0p5()
+                        .gap_1()
                         .rounded_lg()
                         .border_1()
                         .border_color(palette.border)
                         .bg(palette.grey.s100)
-                        .p(px(2.))
+                        .p(rems(0.2))
                         .child(scope_tab_button(
                             "inbox-scope-current",
                             "현재 서버",
@@ -140,11 +142,11 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
                 )
                 .child(
                     h_flex()
-                        .gap_1p5()
+                        .gap_2()
                         .items_center()
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(text_secondary_size())
                                 .text_color(palette.text_muted)
                                 .child(format!(
                                     "연결됨 {}/{}",
@@ -155,7 +157,7 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
                         .child(
                             Button::new("inbox-refresh")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::RefreshCw)
                                 .label("새로고침")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -172,7 +174,6 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
                 .child(
                     Button::new("inbox-read-info")
                         .secondary()
-                        .small()
                         .icon(IconName::Check)
                         .disabled(state.busy || merged.info_alerts_all.is_empty())
                         .label(if merged.info_alerts_all.is_empty() {
@@ -187,7 +188,6 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
                 .child(
                     Button::new("inbox-read-all")
                         .secondary()
-                        .small()
                         .icon(IconName::CircleCheck)
                         .disabled(state.busy || merged.total_all == 0)
                         .label("모두 읽음")
@@ -202,15 +202,15 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
             .w_full()
             .flex_wrap()
             .items_center()
-            .gap_2()
+            .gap_2p5()
             .rounded_xl()
             .border_1()
             .border_color(palette.border)
             .bg(palette.grey.s50)
-            .p_3()
+            .p_3p5()
             .child(
                 div()
-                    .text_xs()
+                    .text_size(text_secondary_size())
                     .font_semibold()
                     .text_color(palette.text_main)
                     .child("일부 서버는 제외됐어요:"),
@@ -241,7 +241,7 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
                         let action_btn = if entry.status == ProfileConnectionStatus::Unauthorized {
                             Button::new(("unavail-login", idx))
                                 .link()
-                                .xsmall()
+                                .small()
                                 .label("로그인")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_edit_profile_modal(profile.clone(), window, cx);
@@ -249,21 +249,21 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
                         } else {
                             Button::new(("unavail-retry", idx))
                                 .link()
-                                .xsmall()
+                                .small()
                                 .label("재시도")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.refresh_single_profile(&profile_id, cx);
                                 }))
                         };
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .items_center()
                             .rounded_lg()
                             .border_1()
                             .border_color(palette.border)
                             .bg(palette.surface)
-                            .px_2()
-                            .py_1()
+                            .px_2p5()
+                            .py_1p5()
                             .child(server_color_badge(
                                 entry.profile.display_name(),
                                 entry.profile.color,
@@ -288,12 +288,12 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
             .border_1()
             .border_color(palette.warning.s200)
             .bg(palette.warning.s50)
-            .p_3p5()
+            .p_4()
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(240.))
-                    .text_xs()
+                    .min_w(rems(16.))
+                    .text_size(text_secondary_size())
                     .text_color(palette.warning.s900)
                     .child(format!(
                         "긴급 알림 {}건(답변 필요·실패 등)이 남아 있어요. 실수로 지워지지 않게 긴급 알림을 남기고 나머지만 읽음 처리할 수 있어요.",
@@ -307,7 +307,7 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
                     .child(
                         Button::new("confirm-read-non-urgent")
                             .primary()
-                            .xsmall()
+                            .small()
                             .disabled(state.busy || !has_non_urgent)
                             .label("긴급 제외하고 읽음")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -317,7 +317,7 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
                     .child(
                         Button::new("confirm-read-including-urgent")
                             .secondary()
-                            .xsmall()
+                            .small()
                             .disabled(state.busy)
                             .label("긴급 포함 모두 읽음")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -327,7 +327,7 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
                     .child(
                         Button::new("confirm-read-cancel")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .disabled(state.busy)
                             .label("취소")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -344,7 +344,7 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
         .border_1()
         .border_color(palette.border)
         .bg(palette.grey.s100)
-        .p(px(3.))
+        .p(rems(0.25))
         .children(
             [
                 (
@@ -443,7 +443,6 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
             Some(
                 Button::new("inbox-reset-filters")
                     .secondary()
-                    .small()
                     .label("필터 초기화")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.reset_inbox_filters(cx);
@@ -498,13 +497,13 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
         .flex_1()
         .min_h_0()
         .overflow_y_scrollbar()
-        .p_5()
+        .p_6()
         .child(
             v_flex()
                 .w_full()
-                .max_w(px(860.))
+                .max_w(rems(58.))
                 .mx_auto()
-                .gap_3()
+                .gap_4()
                 .child(header)
                 .when_some(unavailable_card, |col, card| col.child(card))
                 .when_some(confirm_card, |col, card| col.child(card))
@@ -516,9 +515,9 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
                             .border_color(palette.danger.s200)
                             .bg(palette.danger.s50)
                             .text_color(palette.danger.s700)
-                            .px_3()
-                            .py_2()
-                            .text_xs()
+                            .px_3p5()
+                            .py_2p5()
+                            .text_size(text_secondary_size())
                             .child(err),
                     )
                 })
@@ -550,9 +549,9 @@ fn scope_tab_button(
         .id(id.into())
         .cursor_pointer()
         .rounded_md()
-        .px_2p5()
-        .py_1()
-        .text_xs()
+        .px_3()
+        .py_1p5()
+        .text_size(text_secondary_size())
         .font_semibold()
         .bg(if active {
             palette.surface
@@ -614,9 +613,9 @@ fn kind_chip_button(
                 s.bg(palette.grey.s50).text_color(palette.text_main)
             }
         })
-        .px_2p5()
-        .py_1()
-        .text_xs()
+        .px_3()
+        .py_1p5()
+        .text_size(text_secondary_size())
         .font_medium()
         .on_click(on_click)
         .child(label.to_string())
@@ -663,7 +662,7 @@ fn render_alert_section(
                 .items_center()
                 .child(
                     div()
-                        .text_sm()
+                        .text_base()
                         .font_bold()
                         .text_color(palette.text_main)
                         .child(title.to_string()),
@@ -725,7 +724,7 @@ fn render_alert_row(
         .justify_between()
         .gap_3()
         .px_4()
-        .py_3()
+        .py_3p5()
         .when(with_top_border, |el| {
             el.border_t_1().border_color(palette.border)
         })
@@ -737,7 +736,7 @@ fn render_alert_row(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_1()
+                .gap_1p5()
                 .child(
                     h_flex()
                         .flex_wrap()
@@ -754,7 +753,7 @@ fn render_alert_row(
                             row.child(
                                 div()
                                     .font_family(theme.typography.mono_family.clone())
-                                    .text_xs()
+                                    .text_size(text_secondary_size())
                                     .font_semibold()
                                     .text_color(palette.primary)
                                     .child(key),
@@ -771,7 +770,7 @@ fn render_alert_row(
                 .when(!alert.notification.body.trim().is_empty(), |col| {
                     col.child(
                         div()
-                            .text_xs()
+                            .text_size(text_secondary_size())
                             .text_color(palette.text_muted)
                             .truncate()
                             .child(alert.notification.body.clone()),
@@ -781,7 +780,7 @@ fn render_alert_row(
         .child(
             div()
                 .flex_shrink_0()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.text_muted)
                 .child(ts_label),
         )
@@ -802,7 +801,7 @@ fn render_chat_section(
                 .items_center()
                 .child(
                     div()
-                        .text_sm()
+                        .text_base()
                         .font_bold()
                         .text_color(palette.text_main)
                         .child("채팅 답장"),
@@ -860,7 +859,7 @@ fn render_chat_row(
         .justify_between()
         .gap_3()
         .px_4()
-        .py_3()
+        .py_3p5()
         .when(with_top_border, |el| {
             el.border_t_1().border_color(palette.border)
         })
@@ -872,7 +871,7 @@ fn render_chat_row(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_1()
+                .gap_1p5()
                 .child(
                     h_flex()
                         .flex_wrap()
@@ -905,7 +904,7 @@ fn render_chat_row(
                 .when(!chat.item.preview.trim().is_empty(), |col| {
                     col.child(
                         div()
-                            .text_xs()
+                            .text_size(text_secondary_size())
                             .text_color(palette.text_muted)
                             .truncate()
                             .child(chat.item.preview.clone()),
@@ -927,7 +926,7 @@ fn render_chat_row(
                 })
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(text_secondary_size())
                         .text_color(palette.text_muted)
                         .child(ts_label),
                 ),
@@ -956,7 +955,7 @@ fn render_info_section(
                 .items_center()
                 .gap_2()
                 .px_4()
-                .py_3()
+                .py_3p5()
                 .hover(|s| s.bg(palette.grey.s50))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_inbox_info_expanded(!expanded, cx);
@@ -968,7 +967,7 @@ fn render_info_section(
                 }))
                 .child(
                     div()
-                        .text_sm()
+                        .text_base()
                         .font_bold()
                         .text_color(palette.text_main)
                         .child("참고 알림"),
@@ -983,7 +982,7 @@ fn render_info_section(
                     row.child(
                         div()
                             .ml_auto()
-                            .text_xs()
+                            .text_size(text_secondary_size())
                             .text_color(palette.text_muted)
                             .child("기본 접힘 · 눌러서 펼치기"),
                     )

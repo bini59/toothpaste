@@ -1,6 +1,6 @@
 use crate::shell::DesktopShell;
 use crate::theme::{PROFILE_COLOR_ORDER, TpTheme, profile_color_tokens};
-use crate::ui::{PillTone, pill_badge};
+use crate::ui::{PillTone, pill_badge, text_secondary_size};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -10,7 +10,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, hsla,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _, px, rems,
 };
 use tokio::task::AbortHandle;
 use tp_core::{
@@ -305,13 +305,12 @@ pub fn render_profile_modal(
         .is_some_and(|report| !report.supports_bearer_auth);
 
     let url_row = h_flex()
-        .gap_2()
+        .gap_2p5()
         .items_center()
         .child(div().flex_1().min_w_0().child(Input::new(url_input)))
         .child(
             Button::new("profile-modal-probe")
                 .secondary()
-                .small()
                 .loading(matches!(state.probe, ProbeState::Checking))
                 .disabled(matches!(state.probe, ProbeState::Checking))
                 .label("연결 확인")
@@ -327,13 +326,13 @@ pub fn render_profile_modal(
             ..
         } => {
             let mut badges = h_flex()
-                .gap_1p5()
+                .gap_2()
                 .flex_wrap()
                 .items_center()
                 .child(IconName::CircleCheck)
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(text_secondary_size())
                         .font_semibold()
                         .text_color(palette.success.s800)
                         .child(meta.name.clone()),
@@ -350,7 +349,7 @@ pub fn render_profile_modal(
             if !meta.version.trim().is_empty() {
                 badges = badges.child(
                     div()
-                        .text_xs()
+                        .text_size(text_secondary_size())
                         .font_family(theme.typography.mono_family.clone())
                         .text_color(palette.success.s800)
                         .child(meta.version.clone()),
@@ -358,19 +357,19 @@ pub fn render_profile_modal(
             }
             Some(
                 v_flex()
-                    .gap_1()
+                    .gap_1p5()
                     .rounded_lg()
                     .border_1()
                     .border_color(palette.success.s200)
                     .bg(palette.success.s50)
                     .text_color(palette.success.s800)
-                    .px_3()
-                    .py_2()
+                    .px_3p5()
+                    .py_2p5()
                     .child(badges)
                     .when(*local_no_auth, |el| {
                         el.child(
                             div()
-                                .text_xs()
+                                .text_size(text_secondary_size())
                                 .text_color(palette.success.s700)
                                 .child("로컬(127.0.0.1) 호스트 모드로 바로 연결돼요."),
                         )
@@ -385,9 +384,9 @@ pub fn render_profile_modal(
                 .border_color(palette.danger.s200)
                 .bg(palette.danger.s50)
                 .text_color(palette.danger.s700)
-                .px_3()
-                .py_2()
-                .text_xs()
+                .px_3p5()
+                .py_2p5()
+                .text_size(text_secondary_size())
                 .child(msg.clone())
                 .into_any_element(),
         ),
@@ -413,9 +412,9 @@ pub fn render_profile_modal(
                 .border_color(border_c)
                 .bg(bg_c)
                 .text_color(fg_c)
-                .px_3()
-                .py_2()
-                .text_xs()
+                .px_3p5()
+                .py_2p5()
+                .text_size(text_secondary_size())
                 .child(text.clone())
                 .into_any_element(),
         )
@@ -430,7 +429,7 @@ pub fn render_profile_modal(
                 div()
                     .id(("profile-color", candidate as usize))
                     .cursor_pointer()
-                    .size(px(26.))
+                    .size(rems(1.85))
                     .rounded_full()
                     .bg(tokens.dot)
                     .border_2()
@@ -471,10 +470,10 @@ pub fn render_profile_modal(
                     .border_1()
                     .border_color(palette.border)
                     .bg(palette.surface)
-                    .p_3()
+                    .p_3p5()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_secondary_size())
                             .text_color(palette.text_main)
                             .child("GitHub에 아래 코드를 입력하면 자동으로 토큰이 저장돼요."),
                     )
@@ -489,7 +488,7 @@ pub fn render_profile_modal(
                                     .text_lg()
                                     .font_bold()
                                     .text_color(palette.text_main)
-                                    .px_2()
+                                    .px_2p5()
                                     .py_1()
                                     .rounded_md()
                                     .bg(palette.grey.s100)
@@ -498,7 +497,7 @@ pub fn render_profile_modal(
                             .child(
                                 Button::new("device-code-copy")
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Copy)
                                     .label(if *copied {
                                         "복사됨"
@@ -515,7 +514,7 @@ pub fn render_profile_modal(
                             .child(
                                 Button::new("device-code-open")
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::ExternalLink)
                                     .label("GitHub에서 입력")
                                     .on_click(move |_, _, cx| {
@@ -525,7 +524,7 @@ pub fn render_profile_modal(
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_secondary_size())
                             .text_color(palette.text_muted)
                             .child(format!("확인 기다리는 중… ({mins}분 유효)")),
                     )
@@ -535,7 +534,7 @@ pub fn render_profile_modal(
         DeviceFlowState::Error(msg) => Some(
             div()
                 .mt_2()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.danger.s700)
                 .child(msg.clone())
                 .into_any_element(),
@@ -544,45 +543,46 @@ pub fn render_profile_modal(
     };
 
     let auth_panel = v_flex()
-        .gap_2()
+        .gap_2p5()
         .rounded_lg()
         .border_1()
         .border_color(palette.border)
         .bg(palette.grey.s50)
-        .p_3()
+        .p_4()
         .child(
             h_flex()
                 .justify_between()
                 .items_start()
-                .gap_2()
+                .gap_3()
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap_0p5()
+                        .gap_1()
                         .child(
                             div()
-                                .text_xs()
+                                .text_sm()
                                 .font_semibold()
                                 .text_color(palette.text_main)
                                 .child("원격 서버 인증 (GitHub Device Flow)"),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(text_secondary_size())
                                 .text_color(palette.text_muted)
                                 .child(auth_subtitle),
                         ),
                 )
                 .child(
                     h_flex()
-                        .gap_1p5()
+                        .flex_shrink_0()
+                        .gap_2()
                         .items_center()
                         .when(!state.token.is_empty(), |row| {
                             row.child(
                                 Button::new("profile-clear-token")
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .label("토큰 지우기")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.clear_modal_token(cx);
@@ -592,7 +592,7 @@ pub fn render_profile_modal(
                         .child(
                             Button::new("profile-device-login")
                                 .secondary()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Github)
                                 .loading(matches!(state.device, DeviceFlowState::Starting))
                                 .disabled(
@@ -618,9 +618,9 @@ pub fn render_profile_modal(
                     .border_color(palette.warning.s200)
                     .bg(palette.warning.s50)
                     .text_color(palette.warning.s800)
-                    .px_2p5()
-                    .py_2()
-                    .text_xs()
+                    .px_3()
+                    .py_2p5()
+                    .text_size(text_secondary_size())
                     .child("이 서버는 원격 Bearer 인증(bearer_auth)을 지원하지 않아 원격 로그인을 사용할 수 없어요. 서버를 최신 버전으로 업데이트하세요."),
             )
         })
@@ -628,18 +628,17 @@ pub fn render_profile_modal(
 
     let body = v_flex()
         .id("profile-modal-scroll")
-        .flex_1()
-        .min_h_0()
+        .size_full()
         .overflow_y_scrollbar()
         .gap_4()
-        .px_5()
-        .py_4()
+        .px_6()
+        .py_5()
         .child(
             v_flex()
-                .gap_1p5()
+                .gap_2()
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .font_semibold()
                         .text_color(palette.text_main)
                         .child("서버 주소 (URL)"),
@@ -656,10 +655,10 @@ pub fn render_profile_modal(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap_1p5()
+                        .gap_2()
                         .child(
                             div()
-                                .text_xs()
+                                .text_sm()
                                 .font_semibold()
                                 .text_color(palette.text_main)
                                 .child("표시 이름"),
@@ -668,10 +667,10 @@ pub fn render_profile_modal(
                 )
                 .child(
                     v_flex()
-                        .gap_1p5()
+                        .gap_2()
                         .child(
                             div()
-                                .text_xs()
+                                .text_sm()
                                 .font_semibold()
                                 .text_color(palette.text_main)
                                 .child("식별 색상"),
@@ -688,27 +687,27 @@ pub fn render_profile_modal(
                     .border_color(palette.danger.s200)
                     .bg(palette.danger.s50)
                     .text_color(palette.danger.s700)
-                    .px_3()
-                    .py_2()
-                    .text_xs()
+                    .px_3p5()
+                    .py_2p5()
+                    .text_size(text_secondary_size())
                     .child(err),
             )
         });
 
     let footer = h_flex()
+        .flex_shrink_0()
         .justify_between()
         .items_center()
         .border_t_1()
         .border_color(palette.border)
         .bg(palette.grey.s50)
-        .px_5()
-        .py_3()
+        .px_6()
+        .py_3p5()
         .child(div().when(is_edit, |slot| {
             slot.child(
                 Button::new("profile-modal-delete")
                     .danger()
                     .outline()
-                    .small()
                     .icon(IconName::Delete)
                     .label(if state.confirm_delete {
                         "정말 삭제할까요?"
@@ -722,21 +721,19 @@ pub fn render_profile_modal(
         }))
         .child(
             h_flex()
-                .gap_2()
+                .gap_2p5()
                 .items_center()
                 .child(
                     Button::new("profile-modal-cancel")
                         .secondary()
-                        .small()
                         .label("취소")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.close_profile_modal(cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_profile_modal(window, cx);
                         })),
                 )
                 .child(
                     Button::new("profile-modal-save")
                         .primary()
-                        .small()
                         .loading(state.saving)
                         .disabled(state.saving)
                         .label("저장 후 전환")
@@ -746,7 +743,25 @@ pub fn render_profile_modal(
                 ),
         );
 
-    let _ = window;
+    let viewport_h = window.viewport_size().height;
+    let rem_size = window.rem_size();
+    let has_expanded_content = !matches!(state.probe, ProbeState::Idle | ProbeState::Checking)
+        || !matches!(
+            state.device,
+            DeviceFlowState::Idle | DeviceFlowState::Starting
+        )
+        || cap_report
+            .as_ref()
+            .is_some_and(|r| r.warning_banner.is_some())
+        || state.save_error.is_some();
+    let preferred_h = if has_expanded_content {
+        rems(44.)
+    } else {
+        rems(35.)
+    }
+    .to_pixels(rem_size);
+    let max_h = (viewport_h - rems(3.).to_pixels(rem_size)).max(px(360.));
+    let card_h = preferred_h.min(max_h);
 
     div()
         .id("profile-modal-backdrop")
@@ -756,16 +771,17 @@ pub fn render_profile_modal(
         .items_center()
         .justify_center()
         .bg(hsla(0., 0., 0., 0.55))
-        .p_4()
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.close_profile_modal(cx);
+        .p_6()
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.close_profile_modal(window, cx);
         }))
         .child(
             v_flex()
                 .id("profile-modal-card")
-                .w(px(560.))
+                .w(rems(38.))
                 .max_w_full()
-                .max_h(px(680.))
+                .h(card_h)
+                .max_h(max_h)
                 .rounded_xl()
                 .border_1()
                 .border_color(palette.border)
@@ -778,15 +794,16 @@ pub fn render_profile_modal(
                 })
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .justify_between()
                         .items_center()
                         .border_b_1()
                         .border_color(palette.border)
-                        .px_5()
-                        .py_3()
+                        .px_6()
+                        .py_4()
                         .child(
                             div()
-                                .text_base()
+                                .text_lg()
                                 .font_bold()
                                 .text_color(palette.text_main)
                                 .child(if is_edit {
@@ -798,14 +815,21 @@ pub fn render_profile_modal(
                         .child(
                             Button::new("profile-modal-close")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(IconName::Close)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_profile_modal(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_profile_modal(window, cx);
                                 })),
                         ),
                 )
-                .child(body)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(body),
+                )
                 .child(footer),
         )
         .into_any_element()
