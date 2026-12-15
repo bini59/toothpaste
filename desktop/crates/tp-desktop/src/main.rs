@@ -15,8 +15,29 @@ mod ui;
 
 use crate::shell::{DesktopShell, ZoomIn, ZoomOut, ZoomReset};
 use crate::theme::{ThemePreference, apply_tp_theme};
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use tp_core::DEFAULT_UI_SCALE_PERCENT;
+
+fn main_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
+    let mut titlebar = TitleBar::title_bar_options();
+    titlebar.title = Some("toothpaste".into());
+    #[cfg(target_os = "macos")]
+    {
+        titlebar.traffic_light_position = Some(point(px(12.0), px(10.0)));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        titlebar.traffic_light_position = None;
+    }
+
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(titlebar),
+        window_decorations: Some(WindowDecorations::Client),
+        ..TitleBar::window_options()
+    }
+}
 
 fn zoom_key_bindings() -> Vec<KeyBinding> {
     #[cfg(target_os = "macos")]
@@ -50,14 +71,7 @@ fn main() {
             apply_tp_theme(ThemePreference::System, DEFAULT_UI_SCALE_PERCENT, None, cx);
 
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("toothpaste".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
+            let options = main_window_options(bounds);
 
             gpui_kit::open_window(options, cx, |window, cx| {
                 apply_tp_theme(
@@ -74,11 +88,32 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::zoom_key_bindings;
+    use super::{main_window_options, zoom_key_bindings};
+    use gpui_kit::{Bounds, point, px, size};
 
     #[test]
     fn zoom_key_bindings_parse_without_panicking() {
         let bindings = zoom_key_bindings();
         assert_eq!(bindings.len(), 5);
+    }
+
+    #[test]
+    fn main_window_options_enables_custom_transparent_titlebar() {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(820.)));
+        let options = main_window_options(bounds);
+        assert!(options.app_owns_titlebar_drag);
+        assert_eq!(options.window_decorations, Some(gpui_kit::WindowDecorations::Client));
+
+        let titlebar = options.titlebar.expect("titlebar options");
+        assert!(titlebar.appears_transparent);
+        assert_eq!(titlebar.title.as_deref(), Some("toothpaste"));
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                titlebar.traffic_light_position,
+                Some(point(px(12.0), px(10.0)))
+            );
+        } else {
+            assert_eq!(titlebar.traffic_light_position, None);
+        }
     }
 }

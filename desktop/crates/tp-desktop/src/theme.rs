@@ -571,6 +571,8 @@ pub fn apply_tp_theme(
         c.sidebar_accent_foreground = palette.primary;
         c.sidebar_primary = palette.primary;
         c.sidebar_primary_foreground = palette.white;
+        c.title_bar = palette.surface;
+        c.title_bar_border = palette.border;
 
         c.popover = palette.surface;
         c.popover_foreground = palette.text_main;
