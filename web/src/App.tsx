@@ -1,9 +1,14 @@
 import { forwardRef, lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { FolderGit2, type LucideIcon, type LucideProps, LayoutGrid, RefreshCw, Search, Star, X } from "lucide-react";
+import { FolderGit2, type LucideIcon, type LucideProps, LayoutGrid, RefreshCw, Search, Star } from "lucide-react";
 import { Button, Header, Sidebar, cn, type BreadcrumbItem, type SidebarEntry, type SidebarItem } from "./ui";
 import { fetchGardenerOverview, fetchRoutines } from "./api";
-import { evaluateServerCapabilities } from "./app/capabilities";
+import {
+  buildCompatibilityDismissKey,
+  dismissCompatibilityBanner,
+  evaluateServerCapabilities,
+  isBannerDismissed,
+} from "./app/capabilities";
 import {
   MONITORING, MONITORING_TABS, PALETTE_TABS, SECTIONS, TABS, parseAutomationSub, parseProjectSub,
   projectHref, projectOfRepo, routineHref, type Tab,
@@ -16,16 +21,20 @@ import {
   type ServerMeta,
   type ServerProfile,
 } from "./app/profiles";
+import { multiInboxStore, useMultiProfileInbox } from "./app/multiInbox";
 import { queryKeys, withTimeout } from "./app/query";
 import { clearRemoteObjectUrls } from "./app/remoteFiles";
 import { summarizeInboxBadge } from "./app/notifications";
 import { useAgentUsage, useDashboardProjects, useDashboardState } from "./app/useDashboardData";
-import { streamPollingInterval, useDashboardStream, useStreamConnected } from "./app/stream";
+import { streamPollingInterval, useDashboardStream, useStreamConnected, useStreamTopic } from "./app/stream";
 import { useCommandPalette, useHashNavigation } from "./app/useNavigation";
 import { CommandPalette } from "./components/CommandPalette";
+import { CompatibilityBanner } from "./components/CompatibilityBanner";
+import { CompatibilityModal } from "./components/CompatibilityModal";
 import { ProfileSwitcher } from "./components/ProfileSwitcher";
 import { UsageCard } from "./components/UsageCard";
 import { ago, deployable, indexState, milestones } from "./lib";
+import { applyAppUpdate } from "./pwa";
 import type { DeployRequest, LanMe } from "./types";
 import { Automations } from "./views/Automations";
 import { Board } from "./views/Board";
@@ -99,16 +108,48 @@ export default function App({
 }) {
   const activeProfile = useActiveProfile();
   const profiles = useProfiles();
+  const profileInboxes = useMultiProfileInbox();
   const capabilities = evaluateServerCapabilities(serverMeta ?? activeProfile.meta, {
     isRemote: Boolean(activeProfile.url),
-    metaLegacy,
+    metaLegacy: metaLegacy || Boolean(activeProfile.metaLegacy),
   });
+  const bannerKey = buildCompatibilityDismissKey(activeProfile.id, capabilities);
   const [dismissedBannerKey, setDismissedBannerKey] = useState<string | null>(null);
-  const bannerKey = capabilities.warningBanner ? `${activeProfile.id}:${capabilities.warningBanner}` : null;
-  const bannerDismissed = bannerKey !== null && dismissedBannerKey === bannerKey;
+  const bannerDismissed =
+    bannerKey !== null && (dismissedBannerKey === bannerKey || isBannerDismissed(bannerKey));
+  const [compatModalOpen, setCompatModalOpen] = useState(false);
+  const [updatingApp, setUpdatingApp] = useState(false);
+
+  const handleDismissBanner = useCallback(() => {
+    if (!bannerKey) return;
+    dismissCompatibilityBanner(bannerKey);
+    setDismissedBannerKey(bannerKey);
+  }, [bannerKey]);
+
+  const handleOpenServerUpdate = useCallback(() => {
+    setCompatModalOpen(false);
+    if (typeof location !== "undefined") {
+      location.hash = "#settings/update";
+    }
+  }, []);
+
+  const handleApplyAppUpdate = useCallback(() => {
+    if (updatingApp) return;
+    setUpdatingApp(true);
+    void applyAppUpdate().finally(() => setUpdatingApp(false));
+  }, [updatingApp]);
+
+  const activeServerName = activeProfile.isDefault
+    ? (serverMeta?.name?.trim() || activeProfile.meta?.name?.trim() || activeProfile.name)
+    : activeProfile.name;
 
   useDashboardStream(capabilities.supportsFetchSse);
   const streamConnected = useStreamConnected();
+  const refreshActiveMultiInbox = useCallback(() => {
+    multiInboxStore.scheduleRefresh(activeProfile.id);
+  }, [activeProfile.id]);
+  useStreamTopic("chat", refreshActiveMultiInbox);
+  useStreamTopic("projects", refreshActiveMultiInbox);
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("tp.collapsed") === "1");
   const [mobileOpen, setMobileOpen] = useState(false);
   const closeMobile = useCallback(() => setMobileOpen(false), []);
@@ -278,6 +319,9 @@ export default function App({
           <ProfileSwitcher
             profiles={profiles}
             activeProfile={activeProfile}
+            profileInboxes={profileInboxes}
+            activeServerMeta={serverMeta}
+            activeMetaLegacy={metaLegacy}
             collapsed={collapsed}
             onSelect={handleSelectProfile}
             onAdd={() => onOpenProfileModal?.(null)}
@@ -326,25 +370,26 @@ export default function App({
         />
         <main className={cn("min-w-0 flex-1", chatFull ? "flex min-h-0 flex-col" : "p-4 sm:p-6", tab === "office" && "flex min-h-0 flex-col overflow-y-auto",
           tab === "metrics" && "flex min-h-0 flex-col")}>
-          {capabilities.warningBanner && !bannerDismissed && (
-            <div
-              role="status"
-              className={cn(
-                "flex items-start justify-between gap-3 rounded-lg border border-warning-200 bg-warning-50 px-3.5 py-2.5 text-xs text-warning-800",
-                chatFull ? "mx-4 mt-3" : "mb-4",
-              )}
-            >
-              <span>{capabilities.warningBanner}</span>
-              <button
-                type="button"
-                aria-label="안내 배너 닫기"
-                onClick={() => setDismissedBannerKey(bannerKey)}
-                className="shrink-0 cursor-pointer rounded p-0.5 text-warning-700 hover:bg-warning-100"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          )}
+          <CompatibilityBanner
+            report={capabilities}
+            serverName={activeServerName}
+            dismissed={bannerDismissed}
+            updatingApp={updatingApp}
+            className={chatFull ? "mx-4 mt-3" : "mb-4"}
+            onOpenDetails={() => setCompatModalOpen(true)}
+            onOpenServerUpdate={handleOpenServerUpdate}
+            onApplyAppUpdate={handleApplyAppUpdate}
+            onDismiss={handleDismissBanner}
+          />
+          <CompatibilityModal
+            open={compatModalOpen}
+            profile={activeProfile}
+            report={capabilities}
+            updatingApp={updatingApp}
+            onClose={() => setCompatModalOpen(false)}
+            onOpenServerUpdate={handleOpenServerUpdate}
+            onApplyAppUpdate={handleApplyAppUpdate}
+          />
           {tab === "monitoring" ? (
             <Monitoring title={MONITORING} items={MONITORING_TABS} />
           ) : tab === "automations" ? (
@@ -359,7 +404,7 @@ export default function App({
             error ? <p className="text-sm text-danger-700">데이터를 불러오지 못했어요: {error}</p>
               : <p className="text-sm text-text-muted">불러오는 중…</p>
           ) : tab === "inbox" ? (
-            <Inbox onChanged={loadProjects} />
+            <Inbox onChanged={loadProjects} onSelectProfile={handleSelectProfile} />
           ) : tab === "board" ? (
             <Board s={s} I={I} projects={projects} {...actions} />
           ) : tab === "milestones" ? (

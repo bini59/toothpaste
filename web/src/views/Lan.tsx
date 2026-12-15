@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Badge, Button, Card, Input } from "../ui";
 import { createApiClient, fetchServerMeta, getJson, postJson } from "../api";
+import { evaluateServerCapabilities } from "../app/capabilities";
 import {
   formatProfileHost,
   updateProfileAuth,
@@ -19,14 +20,23 @@ import type { GitHubDevice, LanMe, LanStatus, TunnelStatus } from "../types";
  * GitHub Device Flow (read:org); the server keeps the device code and checks the org membership. */
 export function Login({
   profile,
+  serverMeta,
+  metaLegacy = false,
   profileSwitcher,
   onDone,
 }: {
   profile?: ServerProfile;
+  serverMeta?: ServerMeta | null;
+  metaLegacy?: boolean;
   profileSwitcher?: ReactNode;
   onDone: () => void;
 }) {
   const isRemote = Boolean(profile?.url);
+  const capabilities = evaluateServerCapabilities(serverMeta ?? profile?.meta, {
+    isRemote,
+    metaLegacy: Boolean(metaLegacy || profile?.metaLegacy),
+  });
+  const bearerBlocked = isRemote && !capabilities.supportsBearerAuth;
   const [dev, setDev] = useState<(GitHubDevice & { id: string }) | null>(null);
   const [err, setErr] = useState("");
   const [copied, setCopied] = useState(false);
@@ -130,7 +140,20 @@ export function Login({
               <p className="mt-2 text-xs text-text-muted" role="status">기다리는 중… 코드는 {Math.round(dev.expires_in / 60)}분 동안 쓸 수 있어요.</p>
             </div>
           ) : null}
-          <Button className="mt-4" onClick={start}>{dev ? "새 코드 받기" : "GitHub로 로그인"}</Button>
+          <Button
+            className="mt-4"
+            disabled={bearerBlocked}
+            data-capability-control="bearer_auth"
+            title={bearerBlocked ? "연결된 서버가 원격 Bearer 인증(bearer_auth)을 지원하지 않아 비활성화됐어요." : undefined}
+            onClick={start}
+          >
+            {dev ? "새 코드 받기" : "GitHub로 로그인"}
+          </Button>
+          {bearerBlocked && (
+            <p role="status" className="mt-3 rounded-lg border border-warning-200 bg-warning-50 p-3 text-xs text-warning-800">
+              이 서버는 원격 Bearer 인증(<code className="font-mono">bearer_auth</code>)을 지원하지 않는 구버전이에요. 서버를 최신 버전으로 업데이트한 뒤 로그인해 주세요.
+            </p>
+          )}
           {err && <p role="alert" className="mt-3 rounded-lg border border-danger-200 bg-danger-50 p-3 text-sm text-danger-700">{err}</p>}
         </Card>
       </div>
@@ -152,11 +175,13 @@ export function useProfileSession(profile: ServerProfile): ProfileSessionState {
   const [nonce, setNonce] = useState(0);
   const metaRef = useRef(profile.meta);
   metaRef.current = profile.meta;
+  const metaLegacyRef = useRef(Boolean(profile.metaLegacy));
+  metaLegacyRef.current = Boolean(profile.metaLegacy);
   const [state, setState] = useState<Omit<ProfileSessionState, "reload">>({
     status: "loading",
     me: null,
     meta: profile.meta ?? null,
-    metaLegacy: false,
+    metaLegacy: Boolean(profile.metaLegacy),
     error: "",
   });
 
@@ -171,7 +196,7 @@ export function useProfileSession(profile: ServerProfile): ProfileSessionState {
       status: "loading",
       error: "",
       meta: metaRef.current ?? null,
-      metaLegacy: false,
+      metaLegacy: metaLegacyRef.current,
     }));
 
     const metaPromise = fetchServerMeta(profile.url, ctrl.signal).catch(() => null);
@@ -185,14 +210,15 @@ export function useProfileSession(profile: ServerProfile): ProfileSessionState {
         if (ctrl.signal.aborted) return;
 
         let nextMeta: ServerMeta | null = metaRef.current ?? null;
-        let metaLegacy = false;
+        let metaLegacy = metaLegacyRef.current;
         if (metaResult?.status === "ok") {
           nextMeta = metaResult.meta;
+          metaLegacy = false;
           updateProfileMeta(profile.id, metaResult.meta);
         } else if (metaResult?.status === "legacy") {
           nextMeta = null;
           metaLegacy = true;
-          updateProfileMeta(profile.id, undefined);
+          updateProfileMeta(profile.id, undefined, { legacy: true });
         }
 
         if (res.status >= 500) {
@@ -235,7 +261,7 @@ export function useProfileSession(profile: ServerProfile): ProfileSessionState {
           status: "offline",
           me: null,
           meta: metaRef.current ?? null,
-          metaLegacy: false,
+          metaLegacy: metaLegacyRef.current,
           error: e instanceof Error ? e.message : "서버에 연결할 수 없어요.",
         });
       }

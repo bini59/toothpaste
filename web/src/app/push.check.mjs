@@ -192,7 +192,7 @@ test("Web Push helpers, deep-link profile switching, iOS guidance, and WebPushRo
         mode: "docker",
         capabilities: ["bearer_auth", "fetch_sse", "file_token", "web_push"],
       },
-      { isRemote: true },
+      { isRemote: true, appVersion: "v1.0.0" },
     );
     assert.equal(capWithPush.supportsWebPush, true);
     assert.equal(capWithPush.warningBanner, null);
@@ -244,6 +244,13 @@ test("Web Push helpers, deep-link profile switching, iOS guidance, and WebPushRo
         url: "https://office.example.com/",
         color: "info",
         token: "tok-office",
+        meta: {
+          name: "Office Mac",
+          version: "v1.0.0",
+          api_version: 1,
+          mode: "docker",
+          capabilities: ["bearer_auth", "fetch_sse", "file_token", "web_push"],
+        },
       });
       const home = profilesMod.upsertRemoteProfile({
         name: "Home Mini",
@@ -283,11 +290,45 @@ test("Web Push helpers, deep-link profile switching, iOS guidance, and WebPushRo
       assert.equal(profilesMod.getActiveProfile().id, office.id);
       assert.equal(globalThis.location.hash, "#projects/p1/blocked/t2");
 
-      // WebPushRow SSR smoke check displays active profile & iOS 16.4+ guidance
+      // WebPushRow SSR smoke check displays active profile & iOS 16.4+ guidance when supported
       const html = renderToStaticMarkup(createElement(WebPushRow));
       assert.match(html, /백그라운드 푸시 \(Web Push\)/);
       assert.match(html, /Office Mac/);
       assert.match(html, /홈 화면에 추가/);
+      assert.doesNotMatch(html, /data-capability-control="web_push"/);
+
+      // WebPushRow disables push control when server has metaLegacy or lacks web_push capability
+      const legacyServer = profilesMod.upsertRemoteProfile({
+        name: "Legacy Box",
+        url: "https://legacy.example.com",
+        color: "warning",
+        metaLegacy: true,
+      });
+      profilesMod.setActiveProfile(legacyServer.id);
+      const legacyHtml = renderToStaticMarkup(createElement(WebPushRow));
+      assert.match(legacyHtml, /<button[^>]*disabled=""[^>]*data-capability-control="web_push"/);
+      assert.match(legacyHtml, /백그라운드 푸시 구독/);
+      assert.match(legacyHtml, /미지원/);
+      assert.match(legacyHtml, /web_push/);
+
+      const noPushServer = profilesMod.upsertRemoteProfile({
+        name: "NoPush Box",
+        url: "https://nopush.example.com",
+        color: "secondary",
+        token: "tok-nopush",
+        meta: {
+          name: "NoPush Box",
+          version: "v0.5.20",
+          api_version: 1,
+          mode: "host",
+          capabilities: ["bearer_auth", "fetch_sse", "file_token"],
+        },
+      });
+      profilesMod.setActiveProfile(noPushServer.id);
+      const noPushHtml = renderToStaticMarkup(createElement(WebPushRow));
+      assert.match(noPushHtml, /<button[^>]*disabled=""[^>]*data-capability-control="web_push"/);
+      assert.match(noPushHtml, /v0\.5\.20/);
+      assert.match(noPushHtml, /web_push/);
     } finally {
       if (prevLocation === undefined) delete globalThis.location;
       else globalThis.location = prevLocation;

@@ -30,6 +30,7 @@ export interface ServerProfile {
   token: string;
   login?: string;
   meta?: ServerMeta;
+  metaLegacy?: boolean;
   isDefault?: boolean;
 }
 
@@ -38,7 +39,6 @@ export interface ApiClientConfig {
   token: string;
 }
 
-/** @testonly */
 export interface ProfileStorageAdapter {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
@@ -110,6 +110,14 @@ export function formatProfileHost(url: string): string {
   }
 }
 
+/** Human-readable display name for a server profile (prefers /api/meta name for the default profile). */
+export function profileDisplayName(profile: ServerProfile): string {
+  if (profile.isDefault) {
+    return profile.meta?.name?.trim() || profile.name;
+  }
+  return profile.name;
+}
+
 /** Scope browser localStorage keys per profile while keeping default profile keys unchanged. */
 export function profileScopeKey(profileId: string, baseKey: string): string {
   return profileId === DEFAULT_PROFILE_ID ? baseKey : `tp.profile.${profileId}.${baseKey}`;
@@ -168,6 +176,8 @@ function sanitizeStoredProfile(raw: unknown): ServerProfile | null {
     return null;
   }
   const name = typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : formatProfileHost(url);
+  const parsedMeta = normalizeServerMeta(obj.meta);
+  const metaLegacy = !parsedMeta && obj.metaLegacy === true;
   return {
     id,
     name,
@@ -175,12 +185,14 @@ function sanitizeStoredProfile(raw: unknown): ServerProfile | null {
     color: isProfileColor(obj.color) ? obj.color : "info",
     token: typeof obj.token === "string" ? obj.token : "",
     ...(typeof obj.login === "string" && obj.login ? { login: obj.login } : {}),
-    ...(normalizeServerMeta(obj.meta) ? { meta: normalizeServerMeta(obj.meta) } : {}),
+    ...(parsedMeta ? { meta: parsedMeta } : {}),
+    ...(metaLegacy ? { metaLegacy: true } : {}),
   };
 }
 
 let customStorage: ProfileStorageAdapter | null = null;
 let defaultMeta: ServerMeta | undefined;
+let defaultMetaLegacy = false;
 let cachedProfiles: ServerProfile[] | null = null;
 let cachedActiveId: string | null = null;
 const listeners = new Set<() => void>();
@@ -206,11 +218,18 @@ function loadRemoteProfiles(): ServerProfile[] {
   }
 }
 
+function buildDefaultProfileEntry(): ServerProfile {
+  if (defaultMeta) {
+    return { ...DEFAULT_PROFILE_BASE, meta: defaultMeta };
+  }
+  if (defaultMetaLegacy) {
+    return { ...DEFAULT_PROFILE_BASE, metaLegacy: true };
+  }
+  return DEFAULT_PROFILE_BASE;
+}
+
 function buildSnapshot(): ServerProfile[] {
-  const defaultEntry: ServerProfile = defaultMeta
-    ? { ...DEFAULT_PROFILE_BASE, meta: defaultMeta }
-    : DEFAULT_PROFILE_BASE;
-  return [defaultEntry, ...loadRemoteProfiles()];
+  return [buildDefaultProfileEntry(), ...loadRemoteProfiles()];
 }
 
 function ensureSnapshot(): ServerProfile[] {
@@ -235,16 +254,14 @@ function persistRemoteProfiles(remotes: ServerProfile[]): void {
     token: p.token,
     ...(p.login ? { login: p.login } : {}),
     ...(p.meta ? { meta: p.meta } : {}),
+    ...(p.metaLegacy && !p.meta ? { metaLegacy: true } : {}),
   }));
   writeStorage(PROFILES_STORAGE_KEY, JSON.stringify(serializable));
 }
 
 function commit(remotes: ServerProfile[], nextActiveId?: string): void {
   persistRemoteProfiles(remotes);
-  const defaultEntry: ServerProfile = defaultMeta
-    ? { ...DEFAULT_PROFILE_BASE, meta: defaultMeta }
-    : DEFAULT_PROFILE_BASE;
-  cachedProfiles = [defaultEntry, ...remotes];
+  cachedProfiles = [buildDefaultProfileEntry(), ...remotes];
   const candidate = nextActiveId ?? cachedActiveId ?? DEFAULT_PROFILE_ID;
   cachedActiveId = cachedProfiles.some((p) => p.id === candidate) ? candidate : DEFAULT_PROFILE_ID;
   writeStorage(ACTIVE_PROFILE_STORAGE_KEY, cachedActiveId);
@@ -296,6 +313,7 @@ export interface UpsertRemoteProfileInput {
   token?: string;
   login?: string;
   meta?: ServerMeta;
+  metaLegacy?: boolean;
 }
 
 /** Create or update a remote server profile and persist it to localStorage. */
@@ -308,6 +326,14 @@ export function upsertRemoteProfile(input: UpsertRemoteProfileInput): ServerProf
   const nextToken = input.token !== undefined ? input.token : urlChanged ? "" : existing?.token ?? "";
   const nextLogin = input.login !== undefined ? input.login : urlChanged ? "" : existing?.login ?? "";
   const nextMeta = input.meta !== undefined ? input.meta : urlChanged ? undefined : existing?.meta;
+  const nextMetaLegacy =
+    input.meta !== undefined
+      ? false
+      : input.metaLegacy !== undefined
+        ? Boolean(input.metaLegacy)
+        : urlChanged
+          ? false
+          : Boolean(existing?.metaLegacy);
   const next: ServerProfile = {
     id,
     name: input.name.trim() || nextMeta?.name || formatProfileHost(url),
@@ -316,6 +342,7 @@ export function upsertRemoteProfile(input: UpsertRemoteProfileInput): ServerProf
     token: nextToken,
     ...(nextLogin ? { login: nextLogin } : {}),
     ...(nextMeta !== undefined ? { meta: nextMeta } : {}),
+    ...(nextMetaLegacy && nextMeta === undefined ? { metaLegacy: true } : {}),
   };
   const remotes = existing
     ? current.map((p) => (p.id === id ? next : p))
@@ -324,21 +351,33 @@ export function upsertRemoteProfile(input: UpsertRemoteProfileInput): ServerProf
   return next;
 }
 
-/** Cache or clear fetched /api/meta on either the default or a remote profile. */
-export function updateProfileMeta(id: string, meta: ServerMeta | undefined): void {
+function sameServerMeta(a: ServerMeta | undefined, b: ServerMeta | undefined): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    a.name === b.name &&
+    a.version === b.version &&
+    a.api_version === b.api_version &&
+    a.mode === b.mode &&
+    a.capabilities.join(",") === b.capabilities.join(",")
+  );
+}
+
+/** Cache or clear fetched /api/meta (or mark /api/meta 404 legacy) on either the default or a remote profile. */
+export function updateProfileMeta(
+  id: string,
+  meta: ServerMeta | undefined,
+  opts?: { legacy?: boolean },
+): void {
+  const nextLegacy = !meta && Boolean(opts?.legacy);
   if (id === DEFAULT_PROFILE_ID) {
-    if (
-      defaultMeta?.name === meta?.name &&
-      defaultMeta?.version === meta?.version &&
-      defaultMeta?.api_version === meta?.api_version &&
-      defaultMeta?.mode === meta?.mode &&
-      (defaultMeta?.capabilities.join(",") ?? "") === (meta?.capabilities.join(",") ?? "")
-    ) {
+    if (sameServerMeta(defaultMeta, meta) && defaultMetaLegacy === nextLegacy) {
       return;
     }
     defaultMeta = meta;
+    defaultMetaLegacy = nextLegacy;
     const remotes = ensureSnapshot().filter((p) => !p.isDefault);
-    cachedProfiles = [{ ...DEFAULT_PROFILE_BASE, ...(meta ? { meta } : {}) }, ...remotes];
+    cachedProfiles = [buildDefaultProfileEntry(), ...remotes];
     for (const listener of listeners) listener();
     return;
   }
@@ -346,10 +385,19 @@ export function updateProfileMeta(id: string, meta: ServerMeta | undefined): voi
   let changed = false;
   const next = remotes.map((p) => {
     if (p.id !== id) return p;
+    if (sameServerMeta(p.meta, meta) && Boolean(p.metaLegacy) === nextLegacy) {
+      return p;
+    }
     changed = true;
     const copy = { ...p };
-    if (meta) copy.meta = meta;
-    else delete copy.meta;
+    if (meta) {
+      copy.meta = meta;
+      delete copy.metaLegacy;
+    } else {
+      delete copy.meta;
+      if (nextLegacy) copy.metaLegacy = true;
+      else delete copy.metaLegacy;
+    }
     return copy;
   });
   if (changed) commit(next);
@@ -405,6 +453,7 @@ export function useActiveProfile(): ServerProfile {
 export function configureProfileStorageForTest(storage: ProfileStorageAdapter | null): void {
   customStorage = storage;
   defaultMeta = undefined;
+  defaultMetaLegacy = false;
   cachedProfiles = null;
   cachedActiveId = null;
   for (const listener of listeners) listener();

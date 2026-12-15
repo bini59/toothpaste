@@ -23,8 +23,11 @@ export function WebPushRow() {
   const profileLabel = activeProfile.isDefault
     ? activeProfile.meta?.name?.trim() || activeProfile.name
     : activeProfile.name;
-  const cap = evaluateServerCapabilities(activeProfile.meta, { isRemote: !activeProfile.isDefault });
-  const serverSupportsWebPush = activeProfile.isDefault || !activeProfile.meta || cap.supportsWebPush;
+  const cap = evaluateServerCapabilities(activeProfile.meta, {
+    isRemote: Boolean(activeProfile.url),
+    metaLegacy: Boolean(activeProfile.metaLegacy),
+  });
+  const serverSupportsWebPush = cap.supportsWebPush;
 
   const [state, setState] = useState<WebPushState>(() => ({
     support: detectPushSupport(),
@@ -135,7 +138,9 @@ export function WebPushRow() {
             <span className="font-mono text-[11px] text-text-muted">{formatProfileHost(activeProfile.url)}</span>
           </span>
 
-          {state.subscribed ? (
+          {!serverSupportsWebPush ? (
+            <Badge status="draft">미지원</Badge>
+          ) : state.subscribed ? (
             <Badge status="success">이 기기 구독 중</Badge>
           ) : (
             <Badge status="draft">꺼짐</Badge>
@@ -147,9 +152,31 @@ export function WebPushRow() {
         </div>
 
         {!serverSupportsWebPush ? (
-          <p className="text-xs text-text-muted">
-            이 서버({activeProfile.meta?.version || "구버전"})는 백그라운드 Web Push를 지원하지 않아요.
-          </p>
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                disabled
+                data-capability-control="web_push"
+                title="연결된 서버가 백그라운드 웹 푸시(web_push)를 지원하지 않아 비활성화됐어요."
+              >
+                <BellOff className="h-4 w-4" /> 백그라운드 푸시 구독
+              </Button>
+            </div>
+            <p className="text-xs text-text-muted">
+              이 서버({activeProfile.meta?.version || "구버전"})는 <code className="font-mono">web_push</code> 백그라운드 푸시 기능을 지원하지 않아 비활성화됐어요. 앱이 열려 있을 때의 브라우저 알림만 동작해요.
+              {cap.legacyServer && (
+                <>
+                  {" "}
+                  <a href="#settings/update" className="font-semibold text-primary hover:underline">
+                    설정 → 업데이트
+                  </a>
+                </>
+              )}
+            </p>
+          </div>
         ) : state.support.needsIosHomeScreen ? (
           <div
             role="status"

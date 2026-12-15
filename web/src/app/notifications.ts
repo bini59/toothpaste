@@ -133,7 +133,6 @@ function inferNotificationPriority(
   return "info";
 }
 
-/** @testonly */
 export function resolveNotificationPriority(
   alert: Pick<InboxNotification, "kind" | "title"> & { priority?: string | null },
 ): NotificationPriority {
@@ -222,7 +221,9 @@ export function summarizeInboxBadge(
 }
 
 export type InboxPriorityFilter = "all" | "urgent" | "action" | "info" | "chat";
-export type ResolvedAlert = InboxNotification & { resolvedPriority: NotificationPriority };
+export type ResolvedAlert<TAlert extends InboxNotification = InboxNotification> = TAlert & {
+  resolvedPriority: NotificationPriority;
+};
 export type InboxKindChip = {
   kind: string;
   label: string;
@@ -230,35 +231,38 @@ export type InboxKindChip = {
   priority: NotificationPriority;
 };
 
-function compareAlertsNewest(a: ResolvedAlert, b: ResolvedAlert): number {
+function compareAlertsNewest(a: ResolvedAlert<InboxNotification>, b: ResolvedAlert<InboxNotification>): number {
   const tsDiff = (Date.parse(b.ts) || 0) - (Date.parse(a.ts) || 0);
   return tsDiff !== 0 ? tsDiff : b.id - a.id;
 }
 
-function compareAttentionAlerts(a: ResolvedAlert, b: ResolvedAlert): number {
+function compareAttentionAlerts(a: ResolvedAlert<InboxNotification>, b: ResolvedAlert<InboxNotification>): number {
   const rankDiff = PRIORITY_RANK[b.resolvedPriority] - PRIORITY_RANK[a.resolvedPriority];
   return rankDiff !== 0 ? rankDiff : compareAlertsNewest(a, b);
 }
 
-export function partitionInbox(
-  items: readonly InboxItem[],
-  alerts: readonly InboxNotification[],
+export function partitionInbox<
+  TItem extends InboxItem = InboxItem,
+  TAlert extends InboxNotification = InboxNotification,
+>(
+  items: readonly TItem[],
+  alerts: readonly TAlert[],
   filter: { priority: InboxPriorityFilter; kind: string },
 ): {
   summary: NotificationSummary;
   chatCount: number;
   totalAll: number;
-  urgentAlerts: ResolvedAlert[];
-  actionAlerts: ResolvedAlert[];
-  infoAlertsAll: ResolvedAlert[];
-  nonUrgentAlerts: ResolvedAlert[];
+  urgentAlerts: ResolvedAlert<TAlert>[];
+  actionAlerts: ResolvedAlert<TAlert>[];
+  infoAlertsAll: ResolvedAlert<TAlert>[];
+  nonUrgentAlerts: ResolvedAlert<TAlert>[];
   kindChips: InboxKindChip[];
-  attentionAlerts: ResolvedAlert[];
-  chatItems: InboxItem[];
-  infoAlerts: ResolvedAlert[];
+  attentionAlerts: ResolvedAlert<TAlert>[];
+  chatItems: TItem[];
+  infoAlerts: ResolvedAlert<TAlert>[];
   autoExpandInfo: boolean;
 } {
-  const resolved: ResolvedAlert[] = alerts.map((a) => ({
+  const resolved: ResolvedAlert<TAlert>[] = alerts.map((a) => ({
     ...a,
     resolvedPriority: resolveNotificationPriority(a),
   }));
@@ -304,7 +308,7 @@ export function partitionInbox(
     return a.kind.localeCompare(b.kind);
   });
 
-  const matchesKind = (a: ResolvedAlert) => filter.kind === "all" || a.kind === filter.kind;
+  const matchesKind = (a: ResolvedAlert<TAlert>) => filter.kind === "all" || a.kind === filter.kind;
 
   const attentionAlerts =
     filter.priority === "all" || filter.priority === "urgent" || filter.priority === "action"

@@ -17,13 +17,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterable
-from contextlib import closing
 from pathlib import Path
 from typing import Any, cast
 
 from . import lan, runtime
 from .agent_env import agent_path
 from .config_runtime import settings
+from .storage.connection import close_db
 from .storage.db import db
 from .storage.records import now
 
@@ -452,9 +452,12 @@ def _delete_expired_endpoints(endpoints: Iterable[str], db_path: Path | None = N
         finally:
             con.close()
         return
-    with closing(db()) as con:
+    con = db()
+    try:
         con.executemany("DELETE FROM push_subscriptions WHERE endpoint=?", [(e,) for e in targets])
         con.commit()
+    finally:
+        close_db(con)
 
 
 def deliver_notification(

@@ -6,11 +6,19 @@ import "./index.css";
 import App from "./App";
 import { setRemoteUnauthorizedHandler } from "./api";
 import {
+  multiInboxStore,
+  type ProfileInboxState,
+  useMultiProfileInbox,
+  useMultiProfileInboxSync,
+} from "./app/multiInbox";
+import {
   formatProfileHost,
   PROFILE_COLOR_STYLES,
+  profileDisplayName,
   setActiveProfile,
   useActiveProfile,
   useProfiles,
+  type ServerMeta,
   type ServerProfile,
 } from "./app/profiles";
 import { profileQueryRegistry } from "./app/query";
@@ -20,7 +28,7 @@ import { ProfileSwitcher } from "./components/ProfileSwitcher";
 import { registerServiceWorker } from "./pwa";
 import { applyPushDeepLink, consumePushDeepLinkFromLocation, type PushDeepLinkMessage } from "./app/push";
 import { startTheme } from "./theme/theme";
-import { Button, Card, cn } from "./ui";
+import { Badge, Button, Card, cn } from "./ui";
 import { Login, useProfileSession } from "./views/Lan";
 import { NotionCallback } from "./views/NotionSource";
 
@@ -30,6 +38,9 @@ consumePushDeepLinkFromLocation();
 function OfflineScreen({
   activeProfile,
   profiles,
+  profileInboxes,
+  activeServerMeta,
+  activeMetaLegacy,
   error,
   onRetry,
   onSelectProfile,
@@ -38,6 +49,9 @@ function OfflineScreen({
 }: {
   activeProfile: ServerProfile;
   profiles: ServerProfile[];
+  profileInboxes: Readonly<Record<string, ProfileInboxState>>;
+  activeServerMeta?: ServerMeta | null;
+  activeMetaLegacy?: boolean;
   error: string;
   onRetry: () => void;
   onSelectProfile: (id: string) => void;
@@ -52,6 +66,9 @@ function OfflineScreen({
           compact
           profiles={profiles}
           activeProfile={activeProfile}
+          profileInboxes={profileInboxes}
+          activeServerMeta={activeServerMeta}
+          activeMetaLegacy={activeMetaLegacy}
           onSelect={onSelectProfile}
           onAdd={onAddProfile}
           onEdit={onEditProfile}
@@ -65,7 +82,7 @@ function OfflineScreen({
             </span>
             <div className="min-w-0">
               <h1 className="truncate text-lg font-bold text-text-main">
-                {activeProfile.isDefault ? (activeProfile.meta?.name || activeProfile.name) : activeProfile.name}에 연결할 수 없어요
+                {profileDisplayName(activeProfile)}에 연결할 수 없어요
               </h1>
               <p className="truncate font-mono text-xs text-text-muted">{formatProfileHost(activeProfile.url)}</p>
             </div>
@@ -97,6 +114,7 @@ function OfflineScreen({
               <ul className="mt-2 space-y-1.5">
                 {others.map((p) => {
                   const st = PROFILE_COLOR_STYLES[p.color] ?? PROFILE_COLOR_STYLES.primary;
+                  const inboxSt = profileInboxes[p.id];
                   return (
                     <li key={p.id}>
                       <button
@@ -105,8 +123,17 @@ function OfflineScreen({
                         className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg border border-border bg-grey-50 px-3 py-2 text-left text-sm transition-colors hover:bg-grey-100"
                       >
                         <span aria-hidden="true" className={cn("h-2.5 w-2.5 shrink-0 rounded-full", st.dot)} />
-                        <span className="min-w-0 flex-1 truncate font-medium text-text-main">{p.name}</span>
+                        <span className="min-w-0 flex-1 truncate font-medium text-text-main">{profileDisplayName(p)}</span>
                         <span className="truncate font-mono text-xs text-text-muted">{formatProfileHost(p.url)}</span>
+                        {inboxSt?.status === "offline" && <Badge status="draft">오프라인</Badge>}
+                        {inboxSt?.status === "unauthorized" && (
+                          <Badge status="warning">{inboxSt.error === "인증 만료" ? "인증 만료" : "로그인 필요"}</Badge>
+                        )}
+                        {inboxSt?.status === "online" && inboxSt.badge.totalBadgeCount > 0 && (
+                          <Badge status={inboxSt.badge.urgent > 0 ? "danger" : inboxSt.badge.action > 0 ? "warning" : "info"}>
+                            {inboxSt.badge.totalBadgeCount}
+                          </Badge>
+                        )}
                       </button>
                     </li>
                   );
@@ -124,6 +151,8 @@ function OfflineScreen({
 function Gate() {
   const activeProfile = useActiveProfile();
   const profiles = useProfiles();
+  useMultiProfileInboxSync(profiles, activeProfile.id);
+  const profileInboxes = useMultiProfileInbox();
   const session = useProfileSession(activeProfile);
   const queryClient = profileQueryRegistry.get(activeProfile.id);
 
@@ -151,8 +180,9 @@ function Gate() {
   useEffect(() => {
     if (session.status === "ready") {
       void startTheme({ baseUrl: activeProfile.url, token: activeProfile.token }); // /api/themes needs the session on a LAN/remote visit
+      void multiInboxStore.refreshProfile(activeProfile.id);
     }
-  }, [activeProfile.token, activeProfile.url, session.status]);
+  }, [activeProfile.id, activeProfile.token, activeProfile.url, session.status]);
 
   const handleSelectProfile = useCallback((id: string) => {
     clearRemoteObjectUrls();
@@ -171,6 +201,9 @@ function Gate() {
       compact
       profiles={profiles}
       activeProfile={activeProfile}
+      profileInboxes={profileInboxes}
+      activeServerMeta={session.meta}
+      activeMetaLegacy={session.metaLegacy}
       onSelect={handleSelectProfile}
       onAdd={openAddModal}
       onEdit={openEditModal}
@@ -183,6 +216,9 @@ function Gate() {
         <OfflineScreen
           activeProfile={activeProfile}
           profiles={profiles}
+          profileInboxes={profileInboxes}
+          activeServerMeta={session.meta}
+          activeMetaLegacy={session.metaLegacy}
           error={session.error}
           onRetry={session.reload}
           onSelectProfile={handleSelectProfile}
@@ -190,7 +226,13 @@ function Gate() {
           onEditProfile={openEditModal}
         />
       ) : session.status === "login" || !session.me ? (
-        <Login profile={activeProfile} profileSwitcher={switcher} onDone={session.reload} />
+        <Login
+          profile={activeProfile}
+          serverMeta={session.meta}
+          metaLegacy={session.metaLegacy}
+          profileSwitcher={switcher}
+          onDone={session.reload}
+        />
       ) : location.pathname === "/notion/callback" ? (
         <NotionCallback />
       ) : (

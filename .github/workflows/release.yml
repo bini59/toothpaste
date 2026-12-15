@@ -89,6 +89,8 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: build web/dist (reused by images and web-dist.tar.gz)
         working-directory: web
+        env:
+          TP_RELEASE_VERSION: ${{ steps.version.outputs.tag }}
         run: npm ci --no-audit --no-fund && npm run build
       - name: upload web/dist artifact
         uses: actions/upload-artifact@v4

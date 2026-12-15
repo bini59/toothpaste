@@ -434,6 +434,34 @@ class WebPushApiAndNotificationsTest(unittest.TestCase):
         self.assertEqual(len(delivered), 1)
         self.assertEqual(delivered[0]["headers"]["Urgency"], "high")
 
+    def test_delete_expired_endpoints_default_db_uses_close_db_on_main_thread(self):
+        ua = _make_ua_subscription_keys()
+        endpoint = "https://push.example.com/main-thread-expired"
+        con = storage_db.db()
+        web_push.save_subscription(
+            con,
+            {
+                "endpoint": endpoint,
+                "p256dh": ua["ua_public"],
+                "auth": ua["auth"],
+                "server_url": "https://studio.example.com",
+            },
+            login="alice",
+            actor="alice",
+        )
+        con.commit()
+
+        # Calling _delete_expired_endpoints(db_path=None) on the main thread must
+        # discard the cached _main_connections entry via close_db(con) so later db() calls stay open.
+        web_push._delete_expired_endpoints([endpoint], db_path=None)
+
+        reopened = storage_db.db()
+        remaining = reopened.execute(
+            "SELECT COUNT(*) FROM push_subscriptions WHERE endpoint=?",
+            (endpoint,),
+        ).fetchone()[0]
+        self.assertEqual(remaining, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
