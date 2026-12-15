@@ -15,9 +15,9 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, rems,
 };
 use tp_core::{
-    DROPPABLE_STAGES, ParsedTicketHistory, Project, ServerProfile, TimelineEntry,
-    blocked_tickets_for_scope, pending_reply_record_id, profile_web_url, resolve_ticket_project_id,
-    stage_meta, timeline_kind_label, verdict_meta,
+    DROPPABLE_STAGES, DashboardState, ParsedTicketHistory, Project, ServerProfile, Ticket,
+    TimelineEntry, blocked_tickets_for_scope, pending_reply_record_id, profile_web_url,
+    resolve_ticket_project_id, stage_meta, ticket_in_project, timeline_kind_label, verdict_meta,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -35,7 +35,7 @@ pub struct BlockedViewState {
 }
 
 impl BlockedViewState {
-    pub fn reset_for_profile_switch(&mut self) {
+    pub fn clear_selection(&mut self) {
         self.selected_gid = None;
         self.selected_project_id = None;
         self.history_req_seq = self.history_req_seq.wrapping_add(1);
@@ -46,6 +46,31 @@ impl BlockedViewState {
         self.action_error = None;
         self.confirm_drop_gid = None;
         self.expanded_review_entries.clear();
+    }
+
+    pub fn reset_for_profile_switch(&mut self) {
+        self.clear_selection();
+    }
+}
+
+pub(crate) fn is_selected_blocked_ticket_in_scope(
+    dashboard: &DashboardState,
+    scoped_project: Option<&Project>,
+    scoped_tickets: &[Ticket],
+    selected_gid: &str,
+    selected_project_id: Option<&str>,
+) -> bool {
+    match scoped_project {
+        None => true,
+        Some(proj) => {
+            scoped_tickets.iter().any(|t| t.gid == selected_gid)
+                || (selected_project_id == Some(proj.id.as_str())
+                    && dashboard
+                        .tickets
+                        .iter()
+                        .find(|t| t.gid == selected_gid)
+                        .is_some_and(|t| ticket_in_project(dashboard, t, proj)))
+        }
     }
 }
 
@@ -224,7 +249,16 @@ pub fn render_blocked_view(
     }
 
     // Right pane: ticket history timeline + reply / drop
-    let right_pane = render_history_pane(shell, state, &tickets, reply_input, &palette, cx);
+    let right_pane = render_history_pane(
+        shell,
+        dashboard,
+        scoped_project,
+        state,
+        &tickets,
+        reply_input,
+        &palette,
+        cx,
+    );
 
     v_flex()
         .flex_1()
@@ -242,15 +276,26 @@ pub fn render_blocked_view(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_history_pane(
     shell: &DesktopShell,
+    dashboard: &DashboardState,
+    scoped_project: Option<&Project>,
     state: &BlockedViewState,
-    tickets: &[tp_core::Ticket],
+    tickets: &[Ticket],
     reply_input: &Entity<TextareaState>,
     palette: &TpPalette,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
-    let Some(sel_gid) = state.selected_gid.as_deref() else {
+    let Some(sel_gid) = state.selected_gid.as_deref().filter(|gid| {
+        is_selected_blocked_ticket_in_scope(
+            dashboard,
+            scoped_project,
+            tickets,
+            gid,
+            state.selected_project_id.as_deref(),
+        )
+    }) else {
         return v_flex()
             .flex_1()
             .min_w_0()
@@ -286,41 +331,7 @@ fn render_history_pane(
             .into_any_element();
     }
 
-    if let Some(err) = state.error.as_ref().filter(|_| state.history.is_none()) {
-        return v_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .p_6()
-            .gap_3()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(palette.danger.s700)
-                    .child(format!("작업 기록을 불러오지 못했어요: {err}")),
-            )
-            .child(
-                Button::new("blocked-history-retry")
-                    .secondary()
-                    .small()
-                    .label("다시 시도")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.reload_selected_blocked_history(cx);
-                    })),
-            )
-            .into_any_element();
-    }
-
-    let Some(history) = state.history.as_ref() else {
-        return v_flex().flex_1().min_w_0().h_full().into_any_element();
-    };
-
-    let (stage_label, stage_tone) = stage_meta(&history.ticket.stage);
-    let ticket_url = history.ticket.url.clone();
-    let live_ticket = shell
-        .dashboard_state
-        .as_ref()
-        .and_then(|d| d.tickets.iter().find(|t| t.gid == sel_gid));
+    let live_ticket = dashboard.tickets.iter().find(|t| t.gid == sel_gid);
     let can_drop = live_ticket.is_some_and(|t| {
         let has_reply = t.reply.as_deref().is_some_and(|r| !r.trim().is_empty());
         let ms_kind = t.milestone_kind_blocked.unwrap_or(false);
@@ -328,6 +339,24 @@ fn render_history_pane(
             && (t.stage != "blocked" || !has_reply || ms_kind)
     });
     let confirming_drop = state.confirm_drop_gid.as_deref() == Some(sel_gid);
+
+    let Some(history) = state.history.as_ref() else {
+        return render_fallback_blocked_pane(
+            shell,
+            dashboard,
+            state,
+            sel_gid,
+            live_ticket,
+            can_drop,
+            confirming_drop,
+            reply_input,
+            palette,
+            cx,
+        );
+    };
+
+    let (stage_label, stage_tone) = stage_meta(&history.ticket.stage);
+    let ticket_url = history.ticket.url.clone();
     let gid_for_drop = sel_gid.to_string();
     let gid_for_drop_confirm = sel_gid.to_string();
 
@@ -861,5 +890,514 @@ fn render_timeline_entry(
         h_flex().w_full().pl_8().child(card).into_any_element()
     } else {
         card.into_any_element()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_fallback_blocked_pane(
+    shell: &DesktopShell,
+    dashboard: &DashboardState,
+    state: &BlockedViewState,
+    sel_gid: &str,
+    live_ticket: Option<&Ticket>,
+    can_drop: bool,
+    confirming_drop: bool,
+    reply_input: &Entity<TextareaState>,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let Some(ticket) = live_ticket else {
+        return v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .p_6()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(if state.error.is_some() {
+                        palette.danger.s700
+                    } else {
+                        palette.text_muted
+                    })
+                    .child(match state.error.as_deref() {
+                        Some(err) => format!("작업 기록을 불러오지 못했어요: {err}"),
+                        None => "선택한 티켓 정보를 찾을 수 없어요.".to_string(),
+                    }),
+            )
+            .when(state.selected_project_id.is_some(), |col| {
+                col.child(
+                    Button::new("blocked-history-retry")
+                        .secondary()
+                        .small()
+                        .label("다시 시도")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reload_selected_blocked_history(cx);
+                        })),
+                )
+            })
+            .into_any_element();
+    };
+
+    let (stage_label, stage_tone) = stage_meta(&ticket.stage);
+    let ticket_url = (!ticket.url.is_empty()).then(|| ticket.url.clone());
+    let gid_for_drop = sel_gid.to_string();
+    let gid_for_drop_confirm = sel_gid.to_string();
+    let has_project = state.selected_project_id.is_some();
+
+    let detail_header = v_flex()
+        .w_full()
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .px_5()
+        .py_3()
+        .gap_1p5()
+        .child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(if let Some(url) = ticket_url {
+                            div()
+                                .id("blocked-fallback-key-link")
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(palette.primary)
+                                .hover(|s| s.underline())
+                                .on_click(move |_, _, cx| cx.open_url(&url))
+                                .child(ticket.key.clone())
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(palette.text_muted)
+                                .child(ticket.key.clone())
+                                .into_any_element()
+                        })
+                        .child(pill_badge(
+                            stage_label,
+                            tone_to_pill(stage_tone),
+                            palette,
+                            None,
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when(can_drop && !confirming_drop, |row| {
+                            row.child(
+                                Button::new("blocked-fallback-drop-ask")
+                                    .secondary()
+                                    .small()
+                                    .disabled(state.action_busy)
+                                    .label("그만두기")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.blocked_state.confirm_drop_gid =
+                                            Some(gid_for_drop.clone());
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(has_project, |row| {
+                            row.child(
+                                Button::new("blocked-fallback-reload")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .loading(state.loading)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reload_selected_blocked_history(cx);
+                                    })),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .text_base()
+                .font_bold()
+                .text_color(palette.text_main)
+                .child(ticket.name.clone()),
+        )
+        .when(confirming_drop, |col| {
+            col.child(
+                v_flex()
+                    .mt_1()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.danger.s200)
+                    .bg(palette.danger.s50)
+                    .p_3()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.danger.s800)
+                            .child("이 작업을 그만두고 티켓을 건너뜀으로 옮길까요? 워크트리는 정리되고 원격 브랜치/PR은 유지돼요."),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("blocked-fallback-drop-confirm")
+                                    .danger()
+                                    .small()
+                                    .loading(state.action_busy)
+                                    .disabled(state.action_busy)
+                                    .label("그만두기 확인")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.submit_blocked_drop(gid_for_drop_confirm.clone(), cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("blocked-fallback-drop-cancel")
+                                    .secondary()
+                                    .small()
+                                    .label("취소")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.blocked_state.confirm_drop_gid = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+        });
+
+    let block_reason = ticket
+        .staging_config_error
+        .as_deref()
+        .or(ticket.milestone_error.as_deref())
+        .or(ticket.approve_error.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            dashboard
+                .runs
+                .iter()
+                .filter(|r| r.ticket_gid == ticket.gid)
+                .max_by_key(|r| r.id)
+                .and_then(|r| r.ws_comment.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+
+    let mut body = v_flex()
+        .id("blocked-fallback-scroll")
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scrollbar()
+        .p_5()
+        .gap_3();
+
+    if let Some(err) = state.error.as_ref() {
+        body = body.child(
+            v_flex()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.danger.s200)
+                .bg(palette.danger.s50)
+                .p_3()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.danger.s700)
+                        .child(format!("작업 기록을 불러오지 못했어요: {err}")),
+                )
+                .child(
+                    h_flex().child(
+                        Button::new("blocked-history-retry")
+                            .secondary()
+                            .small()
+                            .label("다시 시도")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reload_selected_blocked_history(cx);
+                            })),
+                    ),
+                ),
+        );
+    } else if !has_project {
+        let msg = if shell.chat_state.projects_loading {
+            "프로젝트 정보를 불러오는 중…"
+        } else {
+            "프로젝트에 매핑되지 않은 티켓이라 전체 작업 기록을 불러올 수 없어요."
+        };
+        body = body.child(
+            div()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .px_3()
+                .py_2p5()
+                .text_xs()
+                .text_color(palette.text_muted)
+                .child(msg),
+        );
+    }
+
+    if let Some(reason) = block_reason {
+        body = body.child(
+            v_flex()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.danger.s300)
+                .bg(palette.danger.s50)
+                .px_3p5()
+                .py_2p5()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(palette.danger.s700)
+                        .child("막힘 사유"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(palette.text_main)
+                        .child(reason),
+                ),
+        );
+    }
+
+    let can_reply_fallback =
+        ticket.stage == "blocked" && !ticket.milestone_kind_blocked.unwrap_or(false);
+    let reply_footer = can_reply_fallback.then(|| {
+        let is_pending = ticket.reply.as_deref().is_some_and(|r| !r.trim().is_empty());
+        let gid_send = ticket.gid.clone();
+        let gid_cancel = ticket.gid.clone();
+
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(palette.border)
+            .bg(palette.surface)
+            .px_5()
+            .py_3()
+            .gap_2()
+            .when_some(state.action_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.danger.s700)
+                        .child(err),
+                )
+            })
+            .child(if is_pending {
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(palette.text_muted)
+                            .child("답장 보냄 · 재실행 대기"),
+                    )
+                    .child(
+                        Button::new("blocked-fallback-reply-cancel")
+                            .secondary()
+                            .small()
+                            .loading(state.action_busy)
+                            .disabled(state.action_busy)
+                            .label("답장 취소")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.submit_blocked_reply(
+                                    String::new(),
+                                    gid_cancel.clone(),
+                                    None,
+                                    String::new(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(Textarea::new(reply_input))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .child(
+                                Button::new("blocked-fallback-reply-send")
+                                    .primary()
+                                    .small()
+                                    .loading(state.action_busy)
+                                    .disabled(state.action_busy)
+                                    .label("답장하고 재실행")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let text = this
+                                            .blocked_reply_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        if text.is_empty() {
+                                            this.blocked_state.action_error =
+                                                Some("답장 내용을 입력해 주세요.".to_string());
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.submit_blocked_reply(
+                                            String::new(),
+                                            gid_send.clone(),
+                                            None,
+                                            text,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            })
+    });
+
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .child(detail_header)
+        .child(body)
+        .when_some(reply_footer, |col, f| col.child(f))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_ticket(gid: &str, project_gid: Option<&str>, stage: &str) -> Ticket {
+        Ticket {
+            gid: gid.to_string(),
+            key: format!("TP-{gid}"),
+            name: format!("Ticket {gid}"),
+            stage: stage.to_string(),
+            project_gid: project_gid.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn sample_project(id: &str, asana_gid: &str) -> Project {
+        Project {
+            id: id.to_string(),
+            name: id.to_string(),
+            asana_gid: Some(asana_gid.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn sample_dashboard(tickets: Vec<Ticket>) -> DashboardState {
+        DashboardState {
+            tickets,
+            project_map: vec![
+                tp_core::ProjectMapRow {
+                    project_gid: Some("gid-a".to_string()),
+                    project_id: "proj-a".to_string(),
+                    ..Default::default()
+                },
+                tp_core::ProjectMapRow {
+                    project_gid: Some("gid-b".to_string()),
+                    project_id: "proj-b".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn selected_blocked_ticket_is_rejected_for_other_project_scope() {
+        let proj_a = sample_project("proj-a", "gid-a");
+        let proj_b = sample_project("proj-b", "gid-b");
+        let ticket_a = sample_ticket("1", Some("gid-a"), "blocked");
+        let dashboard = sample_dashboard(vec![ticket_a.clone()]);
+        let tickets_a = blocked_tickets_for_scope(&dashboard, Some(&proj_a));
+        let tickets_b = blocked_tickets_for_scope(&dashboard, Some(&proj_b));
+
+        assert!(is_selected_blocked_ticket_in_scope(
+            &dashboard,
+            Some(&proj_a),
+            &tickets_a,
+            "1",
+            Some("proj-a"),
+        ));
+        assert!(!is_selected_blocked_ticket_in_scope(
+            &dashboard,
+            Some(&proj_b),
+            &tickets_b,
+            "1",
+            Some("proj-a"),
+        ));
+        assert!(is_selected_blocked_ticket_in_scope(
+            &dashboard,
+            None,
+            &[ticket_a],
+            "1",
+            Some("proj-a"),
+        ));
+    }
+
+    #[test]
+    fn selected_ticket_remains_in_scope_after_unblocking_in_same_project() {
+        let proj_a = sample_project("proj-a", "gid-a");
+        let ticket_unblocked = sample_ticket("1", Some("gid-a"), "in_progress");
+        let dashboard = sample_dashboard(vec![ticket_unblocked]);
+        let tickets_a = blocked_tickets_for_scope(&dashboard, Some(&proj_a));
+        assert!(tickets_a.is_empty());
+
+        assert!(is_selected_blocked_ticket_in_scope(
+            &dashboard,
+            Some(&proj_a),
+            &tickets_a,
+            "1",
+            Some("proj-a"),
+        ));
+    }
+
+    #[test]
+    fn clear_selection_resets_state_and_bumps_seq() {
+        let mut state = BlockedViewState {
+            selected_gid: Some("1".to_string()),
+            selected_project_id: Some("proj-a".to_string()),
+            history_req_seq: 4,
+            loading: true,
+            error: Some("err".to_string()),
+            confirm_drop_gid: Some("1".to_string()),
+            ..Default::default()
+        };
+        state.expanded_review_entries.insert("e1".to_string());
+        state.clear_selection();
+
+        assert!(state.selected_gid.is_none());
+        assert!(state.selected_project_id.is_none());
+        assert_eq!(state.history_req_seq, 5);
+        assert!(!state.loading);
+        assert!(state.error.is_none());
+        assert!(state.confirm_drop_gid.is_none());
+        assert!(state.expanded_review_entries.is_empty());
     }
 }

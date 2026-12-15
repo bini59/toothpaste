@@ -17,7 +17,8 @@ use tp_core::{
     BoardColumnData, BoardColumnId, BoardItem, BoardMilestoneGroup, DONE_KEEP_DAYS, DashboardState,
     Project, Review, ServerProfile, StageTone, Ticket, build_board_project_lanes,
     build_board_snapshot, build_project_board_snapshot, compute_ticket_card_context,
-    encode_hash_segment, is_overdue, profile_web_url, project_label, stage_meta, verdict_meta,
+    encode_hash_segment, is_overdue, profile_web_url, project_label, resolve_ticket_project_id,
+    stage_meta, verdict_meta,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -445,6 +446,7 @@ fn render_board_inner(
                     lane_idx * 100 + col_idx,
                     col,
                     dashboard,
+                    &shell.chat_state.projects,
                     profile,
                     state,
                     false,
@@ -499,6 +501,7 @@ fn render_board_inner(
                 col_idx,
                 col,
                 dashboard,
+                &shell.chat_state.projects,
                 profile,
                 state,
                 snapshot.selected_project.is_none(),
@@ -682,6 +685,7 @@ fn render_board_column(
     col_idx: usize,
     col: &BoardColumnData,
     dashboard: &DashboardState,
+    projects: &[Project],
     profile: Option<&ServerProfile>,
     state: &BoardViewState,
     show_project_badge: bool,
@@ -726,6 +730,7 @@ fn render_board_column(
                         card_id,
                         ticket,
                         dashboard,
+                        projects,
                         profile,
                         state,
                         show_project_badge,
@@ -909,6 +914,7 @@ pub(crate) fn render_ticket_card(
     card_id: usize,
     ticket: &Ticket,
     dashboard: &DashboardState,
+    projects: &[Project],
     profile: Option<&ServerProfile>,
     state: &BoardViewState,
     show_project_badge: bool,
@@ -1354,8 +1360,10 @@ pub(crate) fn render_ticket_card(
         );
     }
 
-    // 2d. Open blocked history timeline directly for blocked tickets
-    if ctx.is_blocked {
+    // 2d. Open blocked history timeline directly for blocked tickets that map to a project
+    if ctx.is_blocked
+        && let Some(pid_hist) = resolve_ticket_project_id(dashboard, projects, ticket)
+    {
         let gid_hist = ticket.gid.clone();
         actions = actions.child(
             Button::new(("ticket-open-blocked-timeline", card_id))
@@ -1364,7 +1372,7 @@ pub(crate) fn render_ticket_card(
                 .w_full()
                 .label("막힘 이력 · 답장 열기")
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_blocked_ticket(None, gid_hist.clone(), cx);
+                    this.open_blocked_ticket(Some(pid_hist.clone()), gid_hist.clone(), cx);
                 })),
         );
     }

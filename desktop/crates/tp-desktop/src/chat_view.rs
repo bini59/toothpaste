@@ -191,6 +191,16 @@ impl ChatViewState {
         self.pending_conversation_target = None;
     }
 
+    pub fn clear_transient_ui(&mut self) {
+        self.renaming_conversation_id = None;
+        self.rename_busy = false;
+        self.confirm_delete_conversation_id = None;
+        self.delete_busy = false;
+        self.image_viewer = None;
+        self.attachment_notice = None;
+        self.expanded_artifact_code.clear();
+    }
+
     pub fn begin_projects_load(
         &mut self,
         target_project_id: Option<String>,
@@ -2132,5 +2142,29 @@ mod tests {
             ConversationsLoadedAction::SelectConversation("conv-2".to_string())
         );
         assert!(state.pending_conversation_target.is_none());
+    }
+
+    #[test]
+    fn clear_transient_ui_resets_modals_and_conversation_actions() {
+        let mut state = ChatViewState::default();
+        state.renaming_conversation_id = Some("conv-1".to_string());
+        state.rename_busy = true;
+        state.confirm_delete_conversation_id = Some("conv-1".to_string());
+        state.delete_busy = true;
+        state.image_viewer = Some(ImageViewerModal {
+            items: Vec::new(),
+            index: 0,
+        });
+        state.attachment_notice = Some("notice".to_string());
+        state.expanded_artifact_code.insert("art-1".to_string());
+        state.clear_transient_ui();
+
+        assert!(state.renaming_conversation_id.is_none());
+        assert!(!state.rename_busy);
+        assert!(state.confirm_delete_conversation_id.is_none());
+        assert!(!state.delete_busy);
+        assert!(state.image_viewer.is_none());
+        assert!(state.attachment_notice.is_none());
+        assert!(state.expanded_artifact_code.is_empty());
     }
 }

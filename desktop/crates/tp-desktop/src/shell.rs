@@ -1034,6 +1034,12 @@ impl DesktopShell {
                         self.select_chat_project(project_id, target_conversation_id, cx);
                     }
                 }
+                if self.blocked_state.selected_gid.is_some()
+                    && self.blocked_state.selected_project_id.is_none()
+                    && self.resolve_selected_blocked_project_id().is_some()
+                {
+                    self.reload_selected_blocked_history(cx);
+                }
                 cx.notify();
             }
             ShellAsyncEvent::ChatConversationsLoaded {
@@ -1863,7 +1869,12 @@ impl DesktopShell {
         let _ = self.sync_tx.send(self.cached_profile_inputs.clone());
     }
 
-    fn switch_active_session_to(&mut self, profile_id: Option<&str>) {
+    fn switch_active_session_to(
+        &mut self,
+        profile_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.dashboard_state = None;
         self.active_stream_connected = false;
         self.active_status_error = None;
@@ -1875,6 +1886,18 @@ impl DesktopShell {
         self.chat_state.reset_for_profile_switch();
         self.milestones_state.reset_for_profile_switch();
         self.release_state.reset_for_profile_switch();
+        self.tickets_search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.blocked_reply_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.board_reply_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.board_override_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.palette_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.chat_rename_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         if let Some(handle) = self.dev_poll_abort.take() {
             handle.abort();
         }
@@ -1927,7 +1950,12 @@ impl DesktopShell {
         }
     }
 
-    pub(crate) fn select_profile(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn select_profile(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.switcher_open = false;
         if self.active_profile_id.as_deref() == Some(id) {
             cx.notify();
@@ -1936,7 +1964,7 @@ impl DesktopShell {
         if let Ok(profile) = self.store.set_active(id) {
             self.active_profile_id = Some(profile.id.clone());
             self.compat_modal_open = false;
-            self.switch_active_session_to(Some(&profile.id));
+            self.switch_active_session_to(Some(&profile.id), window, cx);
             match &mut self.route {
                 NavRoute::Board {
                     ticket_key,
@@ -1995,6 +2023,9 @@ impl DesktopShell {
 
     pub(crate) fn set_route(&mut self, route: NavRoute, cx: &mut Context<Self>) {
         self.switcher_open = false;
+        if blocked_scope_of_route(&self.route) != blocked_scope_of_route(&route) {
+            self.blocked_state.clear_selection();
+        }
         if let NavRoute::Project {
             project_id,
             tab: ProjectTab::Chat,
@@ -2007,6 +2038,7 @@ impl DesktopShell {
             self.chat_state.abort_stream();
             self.chat_state.live_turn = None;
             self.chat_state.clear_pending_navigation();
+            self.chat_state.clear_transient_ui();
             self.route = route;
         }
         self.sync_dev_server_poll();
@@ -2486,7 +2518,7 @@ impl DesktopShell {
                 self.compat_modal_open = false;
                 self.refresh_cached_profile_inputs();
                 self.sync_hub_profiles();
-                self.switch_active_session_to(Some(&saved.id));
+                self.switch_active_session_to(Some(&saved.id), window, cx);
                 if (changed_profile || url_changed) && matches!(self.route, NavRoute::Project { .. })
                 {
                     self.route = NavRoute::Inbox;
@@ -2527,7 +2559,7 @@ impl DesktopShell {
         self.sync_hub_profiles();
         if prev_active != next_active {
             self.compat_modal_open = false;
-            self.switch_active_session_to(next_active.as_deref());
+            self.switch_active_session_to(next_active.as_deref(), window, cx);
             if matches!(self.route, NavRoute::Project { .. }) {
                 self.route = NavRoute::Inbox;
             }
@@ -2720,7 +2752,12 @@ impl DesktopShell {
         cx.notify();
     }
 
-    pub(crate) fn open_inbox_item(&mut self, target: InboxTarget, cx: &mut Context<Self>) {
+    pub(crate) fn open_inbox_item(
+        &mut self,
+        target: InboxTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let profiles = self.store.profiles();
         let plan = plan_open_inbox_item(&target, self.active_profile_id.as_deref(), &profiles);
 
@@ -2729,7 +2766,7 @@ impl DesktopShell {
             if !matches!(plan.destination, InboxDestination::Chat { .. }) {
                 self.route = NavRoute::Inbox;
             }
-            self.select_profile(&plan.target_profile_id, cx);
+            self.select_profile(&plan.target_profile_id, window, cx);
         }
 
         match plan.destination {
@@ -2742,9 +2779,11 @@ impl DesktopShell {
                 project_id,
                 ..
             } => {
+                self.blocked_state.clear_selection();
                 self.chat_state.abort_stream();
                 self.chat_state.live_turn = None;
                 self.chat_state.clear_pending_navigation();
+                self.chat_state.clear_transient_ui();
                 self.board_state.project_filter = None;
                 self.route = NavRoute::Board {
                     ticket_key,
@@ -2757,6 +2796,7 @@ impl DesktopShell {
                 conversation_id,
                 ..
             } => {
+                self.blocked_state.clear_selection();
                 self.route = NavRoute::Project {
                     project_id: project_id.clone(),
                     tab: ProjectTab::Chat,
@@ -2765,9 +2805,11 @@ impl DesktopShell {
                 self.ensure_chat_loaded(Some(project_id), conversation_id, cx);
             }
             InboxDestination::WebRoute { tab, sub, hash } => {
+                self.blocked_state.clear_selection();
                 self.chat_state.abort_stream();
                 self.chat_state.live_turn = None;
                 self.chat_state.clear_pending_navigation();
+                self.chat_state.clear_transient_ui();
                 self.route = if hash == "#settings" {
                     NavRoute::Settings
                 } else if tab == "milestones" || hash == "#milestones" || hash.starts_with("#milestones/") {
@@ -3272,6 +3314,7 @@ impl DesktopShell {
         let changed = self.chat_state.selected_project_id.as_deref() != Some(project_id.as_str());
         if changed {
             self.chat_state.abort_stream();
+            self.chat_state.clear_transient_ui();
             self.chat_state.selected_project_id = Some(project_id.clone());
             self.chat_state.conversations.clear();
             self.chat_state.selected_conversation_id = None;
@@ -3339,6 +3382,7 @@ impl DesktopShell {
             self.chat_state.selected_conversation_id.as_deref() != Some(conversation_id.as_str());
         if changed {
             self.chat_state.abort_stream();
+            self.chat_state.clear_transient_ui();
             self.chat_state.selected_conversation_id = Some(conversation_id.clone());
             self.chat_state.thread = None;
             self.chat_state.live_turn = None;
@@ -4114,7 +4158,7 @@ impl DesktopShell {
                 );
             }
             PaletteTarget::Profile { profile_id } => {
-                self.select_profile(&profile_id, cx);
+                self.select_profile(&profile_id, window, cx);
             }
         }
     }
@@ -4138,6 +4182,20 @@ impl DesktopShell {
         }
     }
 
+    fn resolve_selected_blocked_project_id(&self) -> Option<String> {
+        let gid = self.blocked_state.selected_gid.as_deref()?;
+        self.blocked_state
+            .selected_project_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let d = self.dashboard_state.as_ref()?;
+                let t = d.tickets.iter().find(|t| t.gid == gid)?;
+                tp_core::resolve_ticket_project_id(d, &self.chat_state.projects, t)
+            })
+    }
+
     pub(crate) fn select_blocked_ticket(
         &mut self,
         project_id: Option<String>,
@@ -4150,15 +4208,15 @@ impl DesktopShell {
                 let d = self.dashboard_state.as_ref()?;
                 let t = d.tickets.iter().find(|t| t.gid == gid)?;
                 tp_core::resolve_ticket_project_id(d, &self.chat_state.projects, t)
-            })
-            .unwrap_or_default();
+            });
 
-        self.blocked_state.selected_gid = Some(gid.clone());
-        self.blocked_state.selected_project_id = Some(resolved_pid.clone());
+        self.blocked_state.selected_gid = Some(gid);
+        self.blocked_state.selected_project_id = resolved_pid;
         self.blocked_state.history = None;
         self.blocked_state.error = None;
         self.blocked_state.action_error = None;
         self.blocked_state.confirm_drop_gid = None;
+        self.blocked_state.expanded_review_entries.clear();
         self.reload_selected_blocked_history(cx);
     }
 
@@ -4166,11 +4224,17 @@ impl DesktopShell {
         let Some(gid) = self.blocked_state.selected_gid.clone() else {
             return;
         };
-        let project_id = self
-            .blocked_state
-            .selected_project_id
-            .clone()
-            .unwrap_or_default();
+        let Some(project_id) = self.resolve_selected_blocked_project_id() else {
+            self.blocked_state.selected_project_id = None;
+            self.blocked_state.history_req_seq =
+                self.blocked_state.history_req_seq.wrapping_add(1);
+            self.blocked_state.loading = false;
+            self.blocked_state.history = None;
+            self.blocked_state.error = None;
+            cx.notify();
+            return;
+        };
+        self.blocked_state.selected_project_id = Some(project_id.clone());
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
@@ -6450,6 +6514,18 @@ async fn probe_server_async(
     }
 }
 
+fn blocked_scope_of_route(route: &NavRoute) -> Option<Option<&str>> {
+    match route {
+        NavRoute::Blocked { .. } => Some(None),
+        NavRoute::Project {
+            project_id,
+            tab: ProjectTab::Blocked,
+            ..
+        } => Some(Some(project_id.as_str())),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6633,5 +6709,47 @@ mod tests {
             .titlebar_label(&projects),
             "마일스톤"
         );
+    }
+
+    #[test]
+    fn blocked_scope_of_route_distinguishes_global_and_project_tabs() {
+        let global_a = NavRoute::Blocked {
+            project_id: None,
+            ticket_gid: Some("t1".to_string()),
+        };
+        let global_b = NavRoute::Blocked {
+            project_id: Some("p1".to_string()),
+            ticket_gid: Some("t2".to_string()),
+        };
+        let proj_a = NavRoute::Project {
+            project_id: "p1".to_string(),
+            tab: ProjectTab::Blocked,
+            conversation_id: None,
+        };
+        let proj_b = NavRoute::Project {
+            project_id: "p2".to_string(),
+            tab: ProjectTab::Blocked,
+            conversation_id: None,
+        };
+        let proj_a_board = NavRoute::Project {
+            project_id: "p1".to_string(),
+            tab: ProjectTab::Board,
+            conversation_id: None,
+        };
+
+        assert_eq!(blocked_scope_of_route(&global_a), Some(None));
+        assert_eq!(blocked_scope_of_route(&global_b), Some(None));
+        assert_eq!(blocked_scope_of_route(&proj_a), Some(Some("p1")));
+        assert_eq!(blocked_scope_of_route(&proj_b), Some(Some("p2")));
+        assert_ne!(
+            blocked_scope_of_route(&proj_a),
+            blocked_scope_of_route(&proj_b)
+        );
+        assert_ne!(
+            blocked_scope_of_route(&global_a),
+            blocked_scope_of_route(&proj_a)
+        );
+        assert_eq!(blocked_scope_of_route(&proj_a_board), None);
+        assert_eq!(blocked_scope_of_route(&NavRoute::Inbox), None);
     }
 }

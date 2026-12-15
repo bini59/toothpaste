@@ -729,8 +729,8 @@ fn render_alert_row(
             el.border_t_1().border_color(palette.border)
         })
         .hover(|s| s.bg(palette.grey.s50))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.open_inbox_item(target.clone(), cx);
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_inbox_item(target.clone(), window, cx);
         }))
         .child(
             v_flex()
@@ -864,8 +864,8 @@ fn render_chat_row(
             el.border_t_1().border_color(palette.border)
         })
         .hover(|s| s.bg(palette.grey.s50))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.open_inbox_item(target.clone(), cx);
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_inbox_item(target.clone(), window, cx);
         }))
         .child(
             v_flex()
