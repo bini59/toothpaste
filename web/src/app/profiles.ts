@@ -87,6 +87,16 @@ export function normalizeProfileUrl(raw: string): string {
   return `${parsed.origin}${path === "/" ? "" : path}`;
 }
 
+/** Return true only when rawUrl normalizes to the exact same server URL as normalizedTarget. */
+export function isSameProfileUrl(rawUrl: string, normalizedTarget: string): boolean {
+  if (!normalizedTarget) return false;
+  try {
+    return normalizeProfileUrl(rawUrl) === normalizedTarget;
+  } catch {
+    return false;
+  }
+}
+
 /** Human-readable host label for profile badges and switchers. */
 export function formatProfileHost(url: string): string {
   if (!url) {
@@ -294,14 +304,18 @@ export function upsertRemoteProfile(input: UpsertRemoteProfileInput): ServerProf
   const current = ensureSnapshot().filter((p) => !p.isDefault);
   const existing = input.id ? current.find((p) => p.id === input.id) : undefined;
   const id = existing?.id ?? (input.id && input.id !== DEFAULT_PROFILE_ID ? input.id : generateProfileId());
+  const urlChanged = Boolean(existing && existing.url !== url);
+  const nextToken = input.token !== undefined ? input.token : urlChanged ? "" : existing?.token ?? "";
+  const nextLogin = input.login !== undefined ? input.login : urlChanged ? "" : existing?.login ?? "";
+  const nextMeta = input.meta !== undefined ? input.meta : urlChanged ? undefined : existing?.meta;
   const next: ServerProfile = {
     id,
-    name: input.name.trim() || input.meta?.name || formatProfileHost(url),
+    name: input.name.trim() || nextMeta?.name || formatProfileHost(url),
     url,
     color: isProfileColor(input.color) ? input.color : "info",
-    token: input.token ?? existing?.token ?? "",
-    ...(input.login !== undefined ? (input.login ? { login: input.login } : {}) : existing?.login ? { login: existing.login } : {}),
-    ...(input.meta !== undefined ? { meta: input.meta } : existing?.meta ? { meta: existing.meta } : {}),
+    token: nextToken,
+    ...(nextLogin ? { login: nextLogin } : {}),
+    ...(nextMeta !== undefined ? { meta: nextMeta } : {}),
   };
   const remotes = existing
     ? current.map((p) => (p.id === id ? next : p))

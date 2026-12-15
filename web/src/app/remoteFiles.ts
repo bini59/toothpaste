@@ -151,7 +151,10 @@ export async function openRemoteFile(
     return;
   }
   // Open synchronously inside the click gesture so iOS/PWA popup blockers do not block the tab.
-  const popup = window.open("about:blank", "_blank", "noopener,noreferrer");
+  // Omit "noopener"/"noreferrer" here because HTML spec makes window.open return null when set;
+  // sever opener explicitly right after opening.
+  const popup = window.open("about:blank", "_blank");
+  if (popup) popup.opener = null;
   try {
     let targetUrl = "";
     const chatFile = parseChatFileQuery(url);
@@ -167,8 +170,8 @@ export async function openRemoteFile(
     if (!targetUrl) {
       targetUrl = await fetchRemoteObjectUrl(url, client);
     }
-    if (popup && !popup.closed) {
-      popup.location.href = targetUrl;
+    if (popup) {
+      if (!popup.closed) popup.location.href = targetUrl;
     } else {
       window.open(targetUrl, "_blank", "noopener,noreferrer");
     }

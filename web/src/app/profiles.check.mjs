@@ -26,6 +26,7 @@ test("profiles store, API client routing, Query cache isolation, capabilities, a
     const capMod = await vite.ssrLoadModule("/src/app/capabilities.ts");
     const queryMod = await vite.ssrLoadModule("/src/app/query.ts");
     const apiMod = await vite.ssrLoadModule("/src/api.ts");
+    const remoteFilesMod = await vite.ssrLoadModule("/src/app/remoteFiles.ts");
     const pwaMod = await vite.ssrLoadModule("/src/pwa.ts");
     const artifactMod = await vite.ssrLoadModule("/src/views/chat/htmlArtifact.ts");
     const { ProfileSwitcher } = await vite.ssrLoadModule("/src/components/ProfileSwitcher.tsx");
@@ -37,6 +38,12 @@ test("profiles store, API client routing, Query cache isolation, capabilities, a
     assert.throws(() => profilesMod.normalizeProfileUrl(""));
     assert.throws(() => profilesMod.normalizeProfileUrl("ftp://tp.example.com"));
     assert.throws(() => profilesMod.normalizeProfileUrl("https://user:pass@tp.example.com"));
+    assert.equal(profilesMod.isSameProfileUrl("https://tp.example.com/", "https://tp.example.com"), true);
+    assert.equal(profilesMod.isSameProfileUrl("https://tp.example.com", "https://tp.example.com"), true);
+    assert.equal(profilesMod.isSameProfileUrl("https://other.example.com", "https://tp.example.com"), false);
+    assert.equal(profilesMod.isSameProfileUrl("https://tp.example.com/sub", "https://tp.example.com"), false);
+    assert.equal(profilesMod.isSameProfileUrl("not-a-url", "https://tp.example.com"), false);
+    assert.equal(profilesMod.isSameProfileUrl("https://tp.example.com", ""), false);
 
     // 2. Profile persistence, switching, auth/meta updates, and deletion fallback
     const storage = makeMemoryStorage();
@@ -74,10 +81,43 @@ test("profiles store, API client routing, Query cache isolation, capabilities, a
       assert.ok(savedProfiles && savedProfiles.includes("https://office.example.com"));
       assert.equal(savedActive, remote.id);
 
-      // Auth update & deletion fall back to default
+      // Auth update, URL-change token reset, & deletion fall back to default
       profilesMod.updateProfileAuth(remote.id, { token: "remote-session-token-2", login: "bob" });
       assert.equal(profilesMod.getActiveProfile().token, "remote-session-token-2");
       assert.equal(profilesMod.getActiveProfile().login, "bob");
+
+      const movedRemote = profilesMod.upsertRemoteProfile({
+        id: remote.id,
+        name: "새 서버",
+        url: "https://other.example.com/",
+        color: "success",
+      });
+      assert.equal(movedRemote.token, "");
+      assert.equal(movedRemote.login, undefined);
+      assert.equal(movedRemote.meta, undefined);
+
+      const withTokenAgain = profilesMod.upsertRemoteProfile({
+        id: remote.id,
+        name: "새 서버",
+        url: "https://other.example.com",
+        color: "success",
+        token: "remote-session-token-new",
+        login: "carol",
+      });
+      assert.equal(withTokenAgain.token, "remote-session-token-new");
+      assert.equal(withTokenAgain.login, "carol");
+
+      const clearedToken = profilesMod.upsertRemoteProfile({
+        id: remote.id,
+        name: "새 서버",
+        url: "https://other.example.com",
+        color: "success",
+        token: "",
+        login: "",
+      });
+      assert.equal(clearedToken.token, "");
+      assert.equal(clearedToken.login, undefined);
+
       assert.equal(profilesMod.deleteRemoteProfile(remote.id), true);
       assert.equal(profilesMod.getActiveProfile().id, profilesMod.DEFAULT_PROFILE_ID);
 
@@ -205,6 +245,68 @@ test("profiles store, API client routing, Query cache isolation, capabilities, a
         }),
       );
       assert.match(modalHtml, /새 서버 프로필 추가/);
+
+      // 9. openRemoteFile popup handling: omit noopener/noreferrer on window.open, clear opener, navigate or close on error
+      const prevWindow = globalThis.window;
+      const prevFetch = globalThis.fetch;
+      try {
+        const openCalls = [];
+        let closeCalls = 0;
+        const popup = {
+          opener: { marker: true },
+          closed: false,
+          location: { href: "about:blank" },
+          close: () => {
+            closeCalls += 1;
+            popup.closed = true;
+          },
+        };
+        globalThis.window = {
+          open: (url, target, features) => {
+            openCalls.push({ url, target, features });
+            return popup;
+          },
+        };
+        globalThis.fetch = async (url) => {
+          assert.equal(url, "https://remote.example.com/api/chat/file-token");
+          return new Response(JSON.stringify({ url: "/api/chat/file?ft=tok1" }), { status: 200 });
+        };
+
+        await remoteFilesMod.openRemoteFile(
+          "/api/chat/file?id=c1&name=report.pdf",
+          true,
+          { baseUrl: "https://remote.example.com", token: "tok" },
+        );
+        assert.equal(openCalls.length, 1);
+        assert.equal(openCalls[0].url, "about:blank");
+        assert.equal(openCalls[0].target, "_blank");
+        assert.equal(openCalls[0].features, undefined);
+        assert.equal(popup.opener, null);
+        assert.equal(popup.location.href, "https://remote.example.com/api/chat/file?ft=tok1");
+        assert.equal(closeCalls, 0);
+
+        // Failure closes the synchronously opened blank popup
+        popup.opener = { marker: true };
+        popup.closed = false;
+        popup.location.href = "about:blank";
+        globalThis.fetch = async () => new Response("fail", { status: 500 });
+        await assert.rejects(
+          remoteFilesMod.openRemoteFile(
+            "/api/chat/file?id=c1&name=report.pdf",
+            true,
+            { baseUrl: "https://remote.example.com", token: "tok" },
+          ),
+        );
+        assert.equal(openCalls.length, 2);
+        assert.equal(popup.opener, null);
+        assert.equal(closeCalls, 1);
+      } finally {
+        remoteFilesMod.clearRemoteObjectUrls();
+        if (prevWindow === undefined) delete globalThis.window;
+        else globalThis.window = prevWindow;
+        if (prevFetch === undefined) delete globalThis.fetch;
+        else globalThis.fetch = prevFetch;
+      }
     } finally {
       profilesMod.configureProfileStorageForTest(null);
     }

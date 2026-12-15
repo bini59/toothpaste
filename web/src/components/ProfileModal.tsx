@@ -4,6 +4,7 @@ import { createApiClient, fetchServerMeta } from "../api";
 import { evaluateServerCapabilities } from "../app/capabilities";
 import {
   deleteRemoteProfile,
+  isSameProfileUrl,
   normalizeProfileUrl,
   PROFILE_COLORS,
   PROFILE_COLOR_STYLES,
@@ -44,9 +45,10 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
   const [nameInput, setNameInput] = useState("");
   const [color, setColor] = useState<ProfileColor>("info");
   const [token, setToken] = useState("");
+  const [tokenUrl, setTokenUrl] = useState("");
   const [login, setLogin] = useState<string | undefined>(undefined);
   const [probe, setProbe] = useState<ProbeState>({ kind: "idle" });
-  const [dev, setDev] = useState<(GitHubDevice & { id: string }) | null>(null);
+  const [dev, setDev] = useState<(GitHubDevice & { id: string; baseUrl: string }) | null>(null);
   const [copied, setCopied] = useState(false);
   const [authError, setAuthError] = useState("");
   const [saveError, setSaveError] = useState("");
@@ -78,6 +80,7 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
       setNameInput(editing.name);
       setColor(editing.color);
       setToken(editing.token);
+      setTokenUrl(editing.token ? editing.url : "");
       setLogin(editing.login);
       setProbe(
         editing.meta
@@ -89,6 +92,7 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
       setNameInput("");
       setColor("info");
       setToken("");
+      setTokenUrl("");
       setLogin(undefined);
       setProbe({ kind: "idle" });
     }
@@ -102,15 +106,9 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
   // Device Flow polling when logging into the target server URL
   useEffect(() => {
     if (!open || !dev) return;
-    let baseUrl = "";
-    try {
-      baseUrl = normalizeProfileUrl(urlInput);
-    } catch {
-      return;
-    }
     let stopped = false;
     let timer = 0;
-    const client = createApiClient({ baseUrl, token: "" });
+    const client = createApiClient({ baseUrl: dev.baseUrl, token: "" });
     const tick = (sec: number) => {
       timer = window.setTimeout(async () => {
         try {
@@ -130,6 +128,7 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
           }
           setDev(null);
           setToken(r.token);
+          setTokenUrl(dev.baseUrl);
           setLogin(r.login);
           setAuthError("");
         } catch (e) {
@@ -144,9 +143,9 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [dev, open, urlInput]);
+  }, [dev, open]);
 
-  const probeServer = async (): Promise<{ url: string; meta?: ServerMeta } | null> => {
+  const probeServer = async (): Promise<{ url: string; meta?: ServerMeta; login?: string } | null> => {
     setSaveError("");
     setAuthError("");
     let normalized: string;
@@ -165,28 +164,32 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
       const result = await fetchServerMeta(normalized, ctrl.signal);
       if (ctrl.signal.aborted) return null;
       let localNoAuth = false;
+      let probedLogin: string | undefined;
       try {
         // Only send a saved token if probing the exact URL it was issued for.
-        const probeToken = editing?.url === normalized ? token : "";
+        const probeToken = token && tokenUrl === normalized ? token : "";
         const me = await createApiClient({ baseUrl: normalized, token: probeToken }).getJson<LanMe>(
           "/api/lan/me",
           ctrl.signal,
         );
         localNoAuth = Boolean(me.local);
-        if (me.login) setLogin(me.login);
+        if (me.login) {
+          probedLogin = me.login;
+          setLogin(me.login);
+        }
       } catch {
         // Unauthenticated remote servers return 200 without login or 401; continue normally.
       }
       if (ctrl.signal.aborted) return null;
       if (result.status === "legacy") {
         setProbe({ kind: "legacy", url: normalized, localNoAuth });
-        return { url: normalized };
+        return { url: normalized, login: probedLogin };
       }
       setProbe({ kind: "ok", url: normalized, meta: result.meta, localNoAuth });
       if (!nameInput.trim() && result.meta.name) {
         setNameInput(result.meta.name);
       }
-      return { url: normalized, meta: result.meta };
+      return { url: normalized, meta: result.meta, login: probedLogin };
     } catch (e) {
       if (ctrl.signal.aborted) return null;
       const originHint = typeof location !== "undefined" ? location.origin : "";
@@ -214,7 +217,7 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
     try {
       const client = createApiClient({ baseUrl: normalized, token: "" });
       const res = await client.postJson<GitHubDevice & { id: string }>("/api/lan/login", {});
-      setDev(res);
+      setDev({ ...res, baseUrl: normalized });
     } catch (e) {
       setAuthError((e as Error).message);
     }
@@ -232,6 +235,7 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
 
     const hasCheckedUrl =
       (probe.kind === "ok" || probe.kind === "legacy") && probe.url === normalized;
+    let probedLogin = hasCheckedUrl ? login : undefined;
     let meta: ServerMeta | undefined =
       probe.kind === "ok" && probe.url === normalized
         ? probe.meta
@@ -242,15 +246,18 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
       const checked = await probeServer();
       if (!checked) return;
       meta = checked.meta;
+      probedLogin = checked.login;
     }
 
+    const effectiveToken = token && tokenUrl === normalized ? token : "";
+    const effectiveLogin = effectiveToken ? (login ?? "") : (probedLogin ?? "");
     const saved = upsertRemoteProfile({
       id: editing?.id,
       name: nameInput.trim(),
       url: normalized,
       color,
-      token,
-      login,
+      token: effectiveToken,
+      login: effectiveLogin,
       meta,
     });
     clearRemoteObjectUrls();
@@ -336,8 +343,9 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
                   setDev(null);
                   setAuthError("");
                   setProbe({ kind: "idle" });
-                  if (editing && nextUrl.trim().replace(/\/+$/, "") !== editing.url) {
+                  if ((token || login) && !isSameProfileUrl(nextUrl, tokenUrl)) {
                     setToken("");
+                    setTokenUrl("");
                     setLogin(undefined);
                   }
                 }}
@@ -437,6 +445,7 @@ export function ProfileModal({ open, editing, onClose, onSaved, onDeleted }: Pro
                     variant="secondary"
                     onClick={() => {
                       setToken("");
+                      setTokenUrl("");
                       setLogin(undefined);
                     }}
                   >
