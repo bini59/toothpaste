@@ -1,3 +1,7 @@
+use crate::automations_view::{
+    AutomationsSubView, AutomationsViewState, ROUTINE_RUNS_PAGE_LIMIT, RoutineBuilderMode,
+    RoutineBuilderPaneMode, RoutineInputs, render_automations_view,
+};
 use crate::blocked_view::{BlockedViewState, render_blocked_view};
 use crate::board_view::{
     BoardOverrideKind, BoardOverrideModal, BoardReviewModal, BoardViewState,
@@ -14,6 +18,10 @@ use crate::command_palette::{
 };
 use crate::compat_banner::{
     render_app_update_banner, render_compatibility_banner, render_compatibility_modal,
+};
+use crate::gardener_view::{
+    GardenerTab, GardenerViewState, RepoErrorState, create_gardener_dismiss_input,
+    render_gardener_view,
 };
 use crate::inbox_view::{InboxViewState, render_inbox_view};
 use crate::milestones_view::{
@@ -50,17 +58,24 @@ use tp_core::{
     ChatMessagesResponse, ChatStreamConnection, ChatStreamEvent, ChatThreadSyncAction,
     Conversation, CoreError, DEFAULT_UI_SCALE_PERCENT, DashboardState, DeployRequest, DevCheck,
     DeviceLoginPollResult, DownloadProgress, DownloadedUpdate, DraftAttachment,
-    EvaluateCapabilitiesOptions, HTML_ARTIFACT_MAX_BYTES, HtmlArtifactKind, InboxDestination,
-    InboxPriorityFilter, InboxScope, InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT,
-    MIN_UI_SCALE_PERCENT, MultiInboxHub, MultiInboxProfileInput, MultiInboxSnapshot,
-    PaletteTarget, ProfileConnectionStatus, ProfileStore, Project, ReplyRequest, Review,
-    ServerMeta, ServerMetaProbe, ServerProfile, TicketHistoryDetail, TpClient, UpdateCheckResult,
-    UpsertProfileInput, active_turn_role, apply_done_to_thread, apply_downloaded_update,
-    build_artifact_preview_html, build_chat_send_files, build_compatibility_dismiss_key,
-    decode_hash_segment, encode_hash_segment, evaluate_server_capabilities, find_milestone,
-    infer_content_type, is_image_filename, latest_readable_assistant_message_id,
-    mark_inbox_target_read, mark_multi_profile_all_read, mark_multi_profile_info_read,
-    merge_scoped_inbox, normalize_profile_url, normalize_ui_scale_percent, parse_ticket_history,
+    EvaluateCapabilitiesOptions, GardenMode, GardenerFindingsResponse, GardenerOverviewResponse,
+    GardenerProposalApproveResponse, GardenerProposalDismissResponse, GardenerProseAuditResponse,
+    GardenerRunLogResponse, GardenerRunTriggerResponse, GardenerRunsResponse,
+    HTML_ARTIFACT_MAX_BYTES, HtmlArtifactKind, InboxDestination, InboxPriorityFilter, InboxScope,
+    InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, MultiInboxHub,
+    MultiInboxProfileInput, MultiInboxSnapshot, PaletteTarget, ProfileConnectionStatus,
+    ProfileStore, Project, ReplyRequest, Review, ReviewFindingStatus, Routine,
+    RoutineBuilderApplyResponse, RoutineBuilderCreateResponse, RoutineBuilderMessagesResponse,
+    RoutineCreatePayload, RoutineDetailResponse, RoutineDraft, RoutineRunDetailResponse,
+    RoutineRunNowResponse, RoutineRunStopResponse, RoutineRunsResponse, RoutineUpdatePayload,
+    RoutinesResponse, ServerMeta, ServerMetaProbe, ServerProfile, TicketHistoryDetail, TpClient,
+    UpdateCheckResult, UpsertProfileInput, active_turn_role, apply_done_to_thread,
+    apply_downloaded_update, build_artifact_preview_html, build_chat_send_files,
+    build_compatibility_dismiss_key, build_repo_garden_patch, decode_hash_segment,
+    encode_hash_segment, evaluate_server_capabilities, find_milestone, infer_content_type,
+    is_image_filename, latest_readable_assistant_message_id, mark_inbox_target_read,
+    mark_multi_profile_all_read, mark_multi_profile_info_read, merge_scoped_inbox,
+    normalize_profile_url, normalize_ui_scale_percent, parse_ticket_history,
     plan_chat_thread_sync, plan_open_inbox_item, preflight_update_install, profile_web_url,
     sort_projects_with_stars, step_ui_scale_down, step_ui_scale_up, summarize_profile_switcher,
     validate_draft_attachments,
@@ -120,6 +135,8 @@ pub enum NavRoute {
         milestone_gid: Option<String>,
     },
     Release,
+    Automations,
+    Gardener,
     Project {
         project_id: String,
         tab: ProjectTab,
@@ -166,6 +183,8 @@ impl NavRoute {
                 _ => "#milestones".to_string(),
             },
             Self::Release => "#release".to_string(),
+            Self::Automations => "#automations".to_string(),
+            Self::Gardener => "#gardener".to_string(),
             Self::Project {
                 project_id,
                 tab,
@@ -207,6 +226,8 @@ impl NavRoute {
                 _ => "마일스톤".to_string(),
             },
             Self::Release => "배포".to_string(),
+            Self::Automations => "자동화".to_string(),
+            Self::Gardener => "정원사".to_string(),
             Self::Project {
                 project_id, tab, ..
             } => {
@@ -394,6 +415,125 @@ enum ShellAsyncEvent {
         profile_id: String,
         error: String,
     },
+    RoutinesLoaded {
+        profile_id: String,
+        result: Result<RoutinesResponse, String>,
+    },
+    RoutineDetailLoaded {
+        profile_id: String,
+        routine_id: String,
+        result: Result<RoutineDetailResponse, String>,
+    },
+    RoutineRunsLoaded {
+        profile_id: String,
+        result: Result<RoutineRunsResponse, String>,
+    },
+    RoutineRunDetailLoaded {
+        profile_id: String,
+        run_id: i64,
+        result: Result<RoutineRunDetailResponse, String>,
+    },
+    RoutineToggleDone {
+        profile_id: String,
+        routine_id: String,
+        result: Result<Routine, String>,
+    },
+    RoutineDeleteDone {
+        profile_id: String,
+        routine_id: String,
+        result: Result<String, String>,
+    },
+    RoutineRunNowDone {
+        profile_id: String,
+        routine_id: String,
+        result: Result<RoutineRunNowResponse, String>,
+    },
+    RoutineRunStopDone {
+        profile_id: String,
+        run_id: i64,
+        result: Result<RoutineRunStopResponse, String>,
+    },
+    RoutineBuilderCreateDone {
+        profile_id: String,
+        pending_text: Option<String>,
+        result: Result<RoutineBuilderCreateResponse, String>,
+    },
+    RoutineBuilderMessagesLoaded {
+        profile_id: String,
+        chat_id: String,
+        poll_seq: Option<u64>,
+        result: Result<RoutineBuilderMessagesResponse, String>,
+    },
+    RoutineBuilderSendDone {
+        profile_id: String,
+        chat_id: String,
+        result: Result<i64, String>,
+    },
+    RoutineBuilderStopDone {
+        profile_id: String,
+        chat_id: String,
+        result: Result<(), String>,
+    },
+    RoutineBuilderSaveDone {
+        profile_id: String,
+        run_now: bool,
+        result: Result<RoutineBuilderApplyResponse, String>,
+    },
+    GardenerOverviewLoaded {
+        profile_id: String,
+        result: Result<GardenerOverviewResponse, String>,
+    },
+    GardenerRunsLoaded {
+        profile_id: String,
+        result: Result<GardenerRunsResponse, String>,
+    },
+    GardenerRunLogLoaded {
+        profile_id: String,
+        run_id: i64,
+        result: Result<GardenerRunLogResponse, String>,
+    },
+    GardenerFindingsLoaded {
+        profile_id: String,
+        result: Result<GardenerFindingsResponse, String>,
+    },
+    GardenerGlobalToggleDone {
+        profile_id: String,
+        enabled: bool,
+        result: Result<(), String>,
+    },
+    GardenerRepoPatchDone {
+        profile_id: String,
+        repo: String,
+        notice: String,
+        result: Result<(), String>,
+    },
+    GardenerManualRunDone {
+        profile_id: String,
+        repo: String,
+        force: bool,
+        result: Result<GardenerRunTriggerResponse, String>,
+    },
+    GardenerProseAuditDone {
+        profile_id: String,
+        repo: String,
+        result: Result<GardenerProseAuditResponse, String>,
+    },
+    GardenerProposalApproveDone {
+        profile_id: String,
+        proposal_id: i64,
+        result: Result<GardenerProposalApproveResponse, String>,
+    },
+    GardenerProposalDismissDone {
+        profile_id: String,
+        proposal_id: i64,
+        result: Result<GardenerProposalDismissResponse, String>,
+    },
+    GardenerFindingUpdateDone {
+        profile_id: String,
+        finding_id: i64,
+        status: ReviewFindingStatus,
+        result: Result<(), String>,
+    },
 }
 
 struct ProbeOutcome {
@@ -427,6 +567,8 @@ pub struct DesktopShell {
     pub(crate) chat_state: ChatViewState,
     pub(crate) milestones_state: MilestonesViewState,
     pub(crate) release_state: ReleaseViewState,
+    pub(crate) automations_state: AutomationsViewState,
+    pub(crate) gardener_state: GardenerViewState,
     dev_poll_abort: Option<tokio::task::AbortHandle>,
 
     pub(crate) dashboard_state: Option<DashboardState>,
@@ -456,6 +598,8 @@ pub struct DesktopShell {
     palette_input: Entity<InputState>,
     tickets_search_input: Entity<InputState>,
     dev_port_input: Entity<InputState>,
+    pub(crate) routine_inputs: RoutineInputs,
+    pub(crate) gardener_dismiss_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -632,6 +776,8 @@ impl DesktopShell {
         let tickets_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("티켓 키 / 제목 검색…"));
         let dev_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("포트"));
+        let routine_inputs = RoutineInputs::new(window, cx);
+        let gardener_dismiss_input = create_gardener_dismiss_input(window, cx);
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(
@@ -725,6 +871,32 @@ impl DesktopShell {
                 cx.notify();
             }
         }));
+        subscriptions.push(cx.subscribe_in(
+            &routine_inputs.builder_chat,
+            window,
+            |this, entity, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary, shift } = ev
+                    && (*secondary || !*shift)
+                {
+                    let text = entity.read(cx).value().trim().to_string();
+                    if !text.is_empty() {
+                        this.send_routine_builder_message_text(text, window, cx);
+                    }
+                }
+            },
+        ));
+        for sched_input in [
+            &routine_inputs.interval,
+            &routine_inputs.time,
+            &routine_inputs.cron,
+            &routine_inputs.timezone,
+        ] {
+            subscriptions.push(cx.subscribe(sched_input, |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
+        }
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
             if this.theme_preference == ThemePreference::System {
                 apply_tp_theme(
@@ -761,6 +933,8 @@ impl DesktopShell {
             chat_state: ChatViewState::default(),
             milestones_state: MilestonesViewState::default(),
             release_state: ReleaseViewState::default(),
+            automations_state: AutomationsViewState::default(),
+            gardener_state: GardenerViewState::default(),
             dev_poll_abort: None,
             dashboard_state: None,
             active_stream_connected: false,
@@ -787,11 +961,14 @@ impl DesktopShell {
             palette_input,
             tickets_search_input,
             dev_port_input,
+            routine_inputs,
+            gardener_dismiss_input,
             _subscriptions: subscriptions,
         };
         if shell.active_profile_id.is_some() {
             shell.load_projects(None, None, false, cx);
             shell.load_agent_usage(cx);
+            shell.fetch_gardener_overview_data(cx);
         }
         shell.check_for_app_update(cx);
         shell
@@ -868,11 +1045,34 @@ impl DesktopShell {
                         {
                             self.load_agent_usage(cx);
                         }
+                        if self.gardener_state.overview.is_none()
+                            && !self.gardener_state.overview_loading
+                            && self.gardener_state.overview_error.is_none()
+                        {
+                            self.fetch_gardener_overview_data(cx);
+                        }
                     }
                     ActiveProfileStreamEvent::StreamConnected { connected, .. } => {
                         self.active_stream_connected = connected;
                     }
                     ActiveProfileStreamEvent::TopicsUpdated { topics, .. } => {
+                        if topics.iter().any(|t| t == "monitoring") {
+                            self.fetch_gardener_overview_data(cx);
+                            if matches!(self.route, NavRoute::Gardener) {
+                                self.fetch_gardener_runs_list(cx);
+                                if let Some(run_id) = self.gardener_state.selected_run_log_id {
+                                    self.open_gardener_run_log(run_id, cx);
+                                }
+                                if self.gardener_state.tab == GardenerTab::Findings {
+                                    self.fetch_gardener_findings_list(cx);
+                                }
+                            }
+                        }
+                        if topics.iter().any(|t| t == "automations")
+                            && matches!(self.route, NavRoute::Automations)
+                        {
+                            self.refresh_current_automation_view(cx);
+                        }
                         if topics.iter().any(|t| t == "chat" || t == "projects") {
                             self.load_projects(None, None, false, cx);
                             if matches!(
@@ -1790,6 +1990,671 @@ impl DesktopShell {
                 self.chat_state.send_error = Some(error);
                 cx.notify();
             }
+            ShellAsyncEvent::RoutinesLoaded { profile_id, result } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.automations_state.routines_loading = false;
+                match result {
+                    Ok(resp) => {
+                        self.automations_state.routines = resp.routines;
+                        self.automations_state.stats = resp.stats;
+                        self.automations_state.routines_loaded = true;
+                        self.automations_state.routines_error = None;
+                    }
+                    Err(err) => {
+                        self.automations_state.routines_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::RoutineDetailLoaded {
+                profile_id,
+                routine_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                let matches_sub_view = match &self.automations_state.sub_view {
+                    AutomationsSubView::Detail { routine_id: rid } => rid == &routine_id,
+                    AutomationsSubView::Builder {
+                        routine_id: Some(rid),
+                        ..
+                    } => rid == &routine_id,
+                    _ => false,
+                };
+                if !matches_sub_view {
+                    return;
+                }
+                self.automations_state.detail_loading = false;
+                match result {
+                    Ok(resp) => {
+                        self.automations_state.detail_routine = Some(resp.routine.clone());
+                        self.automations_state.detail_runs = resp.runs;
+                        self.automations_state.detail_error = None;
+                        if matches!(
+                            &self.automations_state.sub_view,
+                            AutomationsSubView::Builder {
+                                mode: RoutineBuilderMode::Edit,
+                                routine_id: Some(rid),
+                            } if rid == &routine_id
+                        ) && self.automations_state.last_applied_draft.is_none()
+                        {
+                            let draft = RoutineDraft {
+                                name: resp.routine.name.clone(),
+                                description: resp.routine.description.clone(),
+                                schedule_kind: resp.routine.schedule_kind,
+                                schedule_spec: resp.routine.schedule_spec.clone(),
+                                timezone: resp.routine.timezone.clone(),
+                                project_id: resp.routine.project_id.clone(),
+                                repo: resp.routine.repo.clone(),
+                                notify_mode: resp.routine.notify_mode,
+                                timeout_min: resp.routine.timeout_min,
+                                prompt: resp.routine.prompt.clone(),
+                                enabled: Some(resp.routine.enabled),
+                                agent: resp.routine.agent.clone(),
+                            };
+                            self.automations_state.last_applied_draft = Some(draft.clone());
+                            self.automations_state.pending_hydrate_draft = Some(draft);
+                        }
+                    }
+                    Err(err) => {
+                        self.automations_state.detail_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::RoutineRunsLoaded { profile_id, result } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.automations_state.runs_loading = false;
+                match result {
+                    Ok(resp) => {
+                        self.automations_state.runs = resp.runs;
+                        self.automations_state.runs_total = resp.total;
+                        self.automations_state.runs_error = None;
+                    }
+                    Err(err) => {
+                        self.automations_state.runs_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::RoutineRunDetailLoaded {
+                profile_id,
+                run_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.automations_state.run_detail_loading = false;
+                match result {
+                    Ok(resp) => {
+                        if matches!(
+                            self.automations_state.sub_view,
+                            AutomationsSubView::RunDetail { run_id: cur, .. } if cur == run_id
+                        ) {
+                            self.automations_state.run_detail = Some(resp);
+                            self.automations_state.run_detail_error = None;
+                        }
+                    }
+                    Err(err) => {
+                        self.automations_state.run_detail_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::RoutineToggleDone {
+                profile_id,
+                routine_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.automations_state.busy_routine_id = None;
+                match result {
+                    Ok(rt) => {
+                        self.automations_state.action_error = None;
+                        self.automations_state.action_notice = Some(format!(
+                            "'{}' 자동화를 {} 처리했어요.",
+                            rt.name,
+                            if rt.enabled { "활성화" } else { "비활성화" }
+                        ));
+                        if self
+                            .automations_state
+                            .detail_routine
+                            .as_ref()
+                            .is_some_and(|d| d.id == routine_id)
+                        {
+                            self.automations_state.detail_routine = Some(rt);
+                        }
+                        self.fetch_routines_list(cx);
+                    }
+                    Err(err) => {
+                        self.automations_state.action_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::RoutineDeleteDone {
+                profile_id,
+                routine_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.automations_state.busy_routine_id = None;
+                self.automations_state.confirm_delete_id = None;
+                match result {
+                    Ok(_) => {
+                        self.automations_state.action_error = None;
+                        self.automations_state.action_notice =
+                            Some("자동화를 삭제했어요.".to_string());
+                        if matches!(
+                            &self.automations_state.sub_view,
+                            AutomationsSubView::Detail { routine_id: rid } if rid == &routine_id
+                        ) {
+                            self.automations_state.sub_view = AutomationsSubView::List;
+                            self.automations_state.detail_routine = None;
+                        }
+                        self.fetch_routines_list(cx);
+                    }
+                    Err(err) => {
+                        self.automations_state.action_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::RoutineRunNowDone {
+                profile_id,
+                routine_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.automations_state.busy_routine_id = None;
+                match result {
+                    Ok(resp) => {
+                        self.automations_state.action_error = None;
+                        self.automations_state.action_notice = Some(format!(
+                            "'{}' 수동 실행(#{})을 시작했어요.",
+                            resp.routine.name, resp.run.id
+                        ));
+                        self.fetch_routines_list(cx);
+                        if matches!(
+                            &self.automations_state.sub_view,
+                            AutomationsSubView::Detail { routine_id: rid } if rid == &routine_id
+                        ) {
+                            self.fetch_routine_detail_data(routine_id, cx);
+                        }
+                    }
+                    Err(err) => {
+                        self.automations_state.action_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::RoutineRunStopDone {
+                profile_id,
+                run_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.automations_state.run_stopping = false;
+                match result {
+                    Ok(_) => {
+                        self.automations_state.action_error = None;
+                        self.automations_state.action_notice =
+                            Some(format!("실행 #{run_id} 중지를 요청했어요."));
+                        self.fetch_routine_run_detail_data(run_id, cx);
+                        self.fetch_routines_list(cx);
+                    }
+                    Err(err) => {
+                        self.automations_state.action_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::RoutineBuilderCreateDone {
+                profile_id,
+                pending_text,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(resp) => {
+                        let cid = resp.id.clone();
+                        self.automations_state.builder_chat_id = Some(cid.clone());
+                        self.automations_state.builder_chat = Some(resp.chat);
+                        self.automations_state.builder_error = None;
+                        if let Some(draft) = resp.draft {
+                            self.automations_state.last_applied_draft = Some(draft.clone());
+                            self.automations_state.pending_hydrate_draft = Some(draft);
+                        }
+                        if let Some(text) = pending_text {
+                            self.dispatch_routine_builder_send(cid, text, cx);
+                        } else {
+                            self.automations_state.builder_sending = false;
+                        }
+                    }
+                    Err(err) => {
+                        self.automations_state.builder_sending = false;
+                        self.automations_state.builder_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::RoutineBuilderMessagesLoaded {
+                profile_id,
+                chat_id,
+                poll_seq,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.automations_state.builder_chat_id.as_deref() != Some(chat_id.as_str())
+                    || !matches!(self.automations_state.sub_view, AutomationsSubView::Builder { .. })
+                {
+                    return;
+                }
+                if let Some(seq) = poll_seq
+                    && seq != self.automations_state.builder_poll_seq
+                {
+                    return;
+                }
+                match result {
+                    Ok(resp) => {
+                        let still_busy = resp.busy.is_some() || resp.chat.running;
+                        self.automations_state.builder_chat = Some(resp.chat);
+                        self.automations_state.builder_messages = resp.messages;
+                        self.automations_state.builder_busy = resp.busy;
+                        if !still_busy {
+                            self.automations_state.builder_sending = false;
+                        }
+                        if let Some(draft) = resp.draft {
+                            if self.automations_state.last_applied_draft.as_ref() != Some(&draft) {
+                                self.automations_state.last_applied_draft = Some(draft.clone());
+                                self.automations_state.pending_hydrate_draft = Some(draft);
+                                self.automations_state.builder_notice =
+                                    Some("AI가 제안한 설정 초안을 폼에 반영했어요.".to_string());
+                            }
+                        }
+                        if still_busy {
+                            self.schedule_routine_builder_poll(chat_id, cx);
+                        }
+                    }
+                    Err(err) => {
+                        self.automations_state.builder_sending = false;
+                        self.automations_state.builder_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::RoutineBuilderSendDone {
+                profile_id,
+                chat_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(_) => {
+                        self.automations_state.builder_error = None;
+                        self.fetch_routine_builder_messages_now(chat_id, cx);
+                    }
+                    Err(err) => {
+                        self.automations_state.builder_sending = false;
+                        self.automations_state.builder_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::RoutineBuilderStopDone {
+                profile_id,
+                chat_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.automations_state.builder_stopping = false;
+                self.automations_state.builder_sending = false;
+                if let Err(err) = result {
+                    self.automations_state.builder_error = Some(err);
+                } else {
+                    self.fetch_routine_builder_messages_now(chat_id, cx);
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::RoutineBuilderSaveDone {
+                profile_id,
+                run_now,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.automations_state.builder_saving = false;
+                match result {
+                    Ok(resp) => {
+                        self.automations_state.builder_save_error = None;
+                        self.automations_state.action_notice = Some(if run_now {
+                            format!("'{}' 자동화를 저장하고 바로 실행했어요.", resp.routine.name)
+                        } else {
+                            format!("'{}' 자동화를 저장했어요.", resp.routine.name)
+                        });
+                        let rt_id = resp.routine.id.clone();
+                        self.fetch_routines_list(cx);
+                        if let Some(run) = resp.run {
+                            self.open_routine_run_detail(rt_id, run.id, cx);
+                        } else {
+                            self.open_routine_detail(rt_id, cx);
+                        }
+                    }
+                    Err(err) => {
+                        self.automations_state.builder_save_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::GardenerOverviewLoaded { profile_id, result } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.gardener_state.overview_loading = false;
+                match result {
+                    Ok(ov) => {
+                        self.gardener_state.overview = Some(ov);
+                        self.gardener_state.overview_error = None;
+                    }
+                    Err(err) => {
+                        self.gardener_state.overview_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::GardenerRunsLoaded { profile_id, result } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.gardener_state.runs_loading = false;
+                match result {
+                    Ok(resp) => {
+                        self.gardener_state.runs = resp.runs;
+                        self.gardener_state.runs_total = resp.total;
+                        self.gardener_state.runs_error = None;
+                    }
+                    Err(err) => {
+                        self.gardener_state.runs_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::GardenerRunLogLoaded {
+                profile_id,
+                run_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.gardener_state.run_log_loading = false;
+                if self.gardener_state.selected_run_log_id == Some(run_id) {
+                    match result {
+                        Ok(log) => {
+                            self.gardener_state.run_log = Some(log);
+                            self.gardener_state.run_log_error = None;
+                        }
+                        Err(err) => {
+                            self.gardener_state.run_log_error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::GardenerFindingsLoaded { profile_id, result } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.gardener_state.findings_loading = false;
+                match result {
+                    Ok(resp) => {
+                        self.gardener_state.findings_data = Some(resp);
+                        self.gardener_state.findings_error = None;
+                    }
+                    Err(err) => {
+                        self.gardener_state.findings_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::GardenerGlobalToggleDone {
+                profile_id,
+                enabled,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.gardener_state.global_busy = false;
+                match result {
+                    Ok(()) => {
+                        self.gardener_state.action_error = None;
+                        self.gardener_state.notice = Some(if enabled {
+                            "전역 정원사를 켰어요.".to_string()
+                        } else {
+                            "전역 정원사를 껐어요.".to_string()
+                        });
+                        self.gardener_state.notice_ticket_key = None;
+                        self.gardener_state.notice_ticket_url = None;
+                        self.fetch_gardener_overview_data(cx);
+                    }
+                    Err(err) => {
+                        self.gardener_state.action_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::GardenerRepoPatchDone {
+                profile_id,
+                repo,
+                notice,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.gardener_state.busy_repos.remove(&repo);
+                match result {
+                    Ok(()) => {
+                        self.gardener_state.repo_errors.remove(&repo);
+                        self.gardener_state.notice = Some(notice);
+                        self.gardener_state.notice_ticket_key = None;
+                        self.gardener_state.notice_ticket_url = None;
+                        self.fetch_gardener_overview_data(cx);
+                    }
+                    Err(err) => {
+                        self.gardener_state.repo_errors.insert(
+                            repo,
+                            RepoErrorState {
+                                message: err,
+                                can_force_run: false,
+                            },
+                        );
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::GardenerManualRunDone {
+                profile_id,
+                repo,
+                force,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.gardener_state.busy_repos.remove(&repo);
+                self.gardener_state.confirm_force_run_repo = None;
+                match result {
+                    Ok(resp) => {
+                        self.gardener_state.repo_errors.remove(&repo);
+                        self.gardener_state.notice = Some(format!(
+                            "{repo}: 수동 정원사 분석을 시작했어요 (#{}).",
+                            resp.run.id
+                        ));
+                        self.gardener_state.notice_ticket_key = None;
+                        self.gardener_state.notice_ticket_url = None;
+                        self.refresh_gardener_all(cx);
+                    }
+                    Err(err) => {
+                        let can_force_run = !force
+                            && (err.contains("승인 대기") || err.contains("열려 있는 정원사 작업"));
+                        self.gardener_state.repo_errors.insert(
+                            repo,
+                            RepoErrorState {
+                                message: err,
+                                can_force_run,
+                            },
+                        );
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::GardenerProseAuditDone {
+                profile_id,
+                repo,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.gardener_state.busy_repos.remove(&repo);
+                self.gardener_state.confirm_prose_audit_repo = None;
+                match result {
+                    Ok(resp) => {
+                        self.gardener_state.repo_errors.remove(&repo);
+                        self.gardener_state.notice =
+                            Some(format!("{repo}: /no-prose 감사 티켓을 발행했어요."));
+                        self.gardener_state.notice_ticket_key = Some(resp.ticket.key);
+                        self.gardener_state.notice_ticket_url =
+                            (!resp.ticket.url.is_empty()).then_some(resp.ticket.url);
+                        self.refresh_gardener_all(cx);
+                    }
+                    Err(err) => {
+                        self.gardener_state.repo_errors.insert(
+                            repo,
+                            RepoErrorState {
+                                message: err,
+                                can_force_run: false,
+                            },
+                        );
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::GardenerProposalApproveDone {
+                profile_id,
+                proposal_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.gardener_state.busy_proposal_id = None;
+                self.gardener_state.confirm_approve_id = None;
+                match result {
+                    Ok(resp) => {
+                        self.gardener_state.proposal_errors.remove(&proposal_id);
+                        self.gardener_state.notice = Some(format!(
+                            "제안 #{proposal_id}을 승인해 티켓을 발행했어요."
+                        ));
+                        self.gardener_state.notice_ticket_key = Some(resp.ticket.key);
+                        self.gardener_state.notice_ticket_url =
+                            (!resp.ticket.url.is_empty()).then_some(resp.ticket.url);
+                        self.refresh_gardener_all(cx);
+                    }
+                    Err(err) => {
+                        self.gardener_state
+                            .proposal_errors
+                            .insert(proposal_id, err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::GardenerProposalDismissDone {
+                profile_id,
+                proposal_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.gardener_state.busy_proposal_id = None;
+                self.gardener_state.dismiss_open_id = None;
+                self.gardener_state.dismiss_wontfix = false;
+                match result {
+                    Ok(resp) => {
+                        self.gardener_state.proposal_errors.remove(&proposal_id);
+                        let wf = resp.wontfix_finding_ids.len();
+                        let msg = if wf > 0 {
+                            format!(
+                                "제안 #{proposal_id}을 기각하고 연결된 리뷰 지적 {wf}건을 wontfix 처리했어요."
+                            )
+                        } else {
+                            format!("제안 #{proposal_id}을 기각했어요.")
+                        };
+                        self.gardener_state.notice = Some(msg);
+                        self.gardener_state.notice_ticket_key = None;
+                        self.gardener_state.notice_ticket_url = None;
+                        self.refresh_gardener_all(cx);
+                    }
+                    Err(err) => {
+                        self.gardener_state
+                            .proposal_errors
+                            .insert(proposal_id, err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::GardenerFindingUpdateDone {
+                profile_id,
+                finding_id,
+                status,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.gardener_state.busy_finding_id = None;
+                match result {
+                    Ok(()) => {
+                        self.gardener_state.findings_error = None;
+                        self.gardener_state.notice = Some(format!(
+                            "리뷰 지적 #{finding_id}을 {} 상태로 바꿨어요.",
+                            status.label()
+                        ));
+                        self.gardener_state.notice_ticket_key = None;
+                        self.gardener_state.notice_ticket_url = None;
+                        self.fetch_gardener_findings_list(cx);
+                        self.fetch_gardener_overview_data(cx);
+                    }
+                    Err(err) => {
+                        self.gardener_state.findings_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -1886,6 +2751,12 @@ impl DesktopShell {
         self.chat_state.reset_for_profile_switch();
         self.milestones_state.reset_for_profile_switch();
         self.release_state.reset_for_profile_switch();
+        self.automations_state.reset_for_profile_switch();
+        self.gardener_state.reset_for_profile_switch();
+        self.routine_inputs
+            .reset_empty(&mut self.automations_state.form, window, cx);
+        self.gardener_dismiss_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.tickets_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.blocked_reply_input
@@ -1991,6 +2862,11 @@ impl DesktopShell {
                 _ => {}
             }
             self.load_projects(None, None, false, cx);
+            if matches!(self.route, NavRoute::Automations) {
+                self.fetch_routines_list(cx);
+            } else if matches!(self.route, NavRoute::Gardener) {
+                self.refresh_gardener_all(cx);
+            }
             cx.notify();
         }
     }
@@ -2042,6 +2918,12 @@ impl DesktopShell {
             self.route = route;
         }
         self.sync_dev_server_poll();
+        if matches!(self.route, NavRoute::Automations) && !self.automations_state.routines_loaded {
+            self.fetch_routines_list(cx);
+        }
+        if matches!(self.route, NavRoute::Gardener) {
+            self.fetch_gardener_overview_data(cx);
+        }
         cx.notify();
     }
 
@@ -2818,6 +3700,49 @@ impl DesktopShell {
                     NavRoute::Milestones { milestone_gid: gid }
                 } else if tab == "release" || hash == "#release" {
                     NavRoute::Release
+                } else if tab == "automations" || hash == "#automations" || hash.starts_with("#automations/") {
+                    let segs: Vec<String> = sub
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .map(decode_hash_segment)
+                        .collect();
+                    match segs.as_slice() {
+                        [first] if first == "runs" => {
+                            self.automations_state.sub_view = AutomationsSubView::Runs;
+                            self.fetch_routine_runs_list(cx);
+                        }
+                        [rid, second, run_str] if second == "runs" => {
+                            if let Ok(run_id) = run_str.parse::<i64>() {
+                                self.automations_state.sub_view = AutomationsSubView::RunDetail {
+                                    routine_id: rid.clone(),
+                                    run_id,
+                                };
+                                self.automations_state.run_detail = None;
+                                self.fetch_routine_run_detail_data(run_id, cx);
+                            } else {
+                                self.automations_state.sub_view = AutomationsSubView::Detail {
+                                    routine_id: rid.clone(),
+                                };
+                                self.fetch_routine_detail_data(rid.clone(), cx);
+                            }
+                        }
+                        [rid] if rid != "new" && rid != "system" => {
+                            self.automations_state.sub_view = AutomationsSubView::Detail {
+                                routine_id: rid.clone(),
+                            };
+                            self.fetch_routine_detail_data(rid.clone(), cx);
+                        }
+                        _ => {
+                            self.automations_state.sub_view = AutomationsSubView::List;
+                            self.fetch_routines_list(cx);
+                        }
+                    }
+                    NavRoute::Automations
+                } else if tab == "gardener" || hash == "#gardener" || hash.starts_with("#gardener/") {
+                    let repo = decode_hash_segment(sub.trim());
+                    self.gardener_state.selected_repo = repo;
+                    self.fetch_gardener_overview_data(cx);
+                    NavRoute::Gardener
                 } else {
                     NavRoute::WebRoute { label: tab, hash }
                 };
@@ -4133,6 +5058,8 @@ impl DesktopShell {
                     cx,
                 ),
                 "release" => self.set_route(NavRoute::Release, cx),
+                "automations" => self.open_automations_list(cx),
+                "gardener" => self.open_gardener(cx),
                 "settings" => self.open_settings(cx),
                 _ => {}
             },
@@ -4927,10 +5854,956 @@ impl DesktopShell {
         })
         .detach();
     }
+
+    // ------------------------------------------------------------ Automations Actions
+
+    pub(crate) fn open_automations_list(&mut self, cx: &mut Context<Self>) {
+        self.automations_state.sub_view = AutomationsSubView::List;
+        self.automations_state.confirm_delete_id = None;
+        self.set_route(NavRoute::Automations, cx);
+        self.fetch_routines_list(cx);
+    }
+
+    pub(crate) fn open_automations_runs(&mut self, cx: &mut Context<Self>) {
+        self.automations_state.sub_view = AutomationsSubView::Runs;
+        self.set_route(NavRoute::Automations, cx);
+        if !self.automations_state.routines_loaded {
+            self.fetch_routines_list(cx);
+        }
+        self.fetch_routine_runs_list(cx);
+    }
+
+    pub(crate) fn open_routine_detail(&mut self, routine_id: String, cx: &mut Context<Self>) {
+        let same = self
+            .automations_state
+            .detail_routine
+            .as_ref()
+            .is_some_and(|r| r.id == routine_id);
+        if !same {
+            self.automations_state.detail_routine = None;
+            self.automations_state.detail_runs.clear();
+        }
+        self.automations_state.sub_view = AutomationsSubView::Detail {
+            routine_id: routine_id.clone(),
+        };
+        self.automations_state.confirm_delete_id = None;
+        self.automations_state.detail_error = None;
+        self.set_route(NavRoute::Automations, cx);
+        self.fetch_routine_detail_data(routine_id, cx);
+    }
+
+    pub(crate) fn open_routine_run_detail(
+        &mut self,
+        routine_id: String,
+        run_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        self.automations_state.sub_view = AutomationsSubView::RunDetail {
+            routine_id,
+            run_id,
+        };
+        self.automations_state.run_detail = None;
+        self.automations_state.run_detail_error = None;
+        self.automations_state.run_log_open = false;
+        self.set_route(NavRoute::Automations, cx);
+        self.fetch_routine_run_detail_data(run_id, cx);
+    }
+
+    pub(crate) fn open_routine_builder(
+        &mut self,
+        mode: RoutineBuilderMode,
+        routine_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_routine_builder_with_pane(
+            mode,
+            routine_id,
+            RoutineBuilderPaneMode::Chat,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_routine_builder_with_pane(
+        &mut self,
+        mode: RoutineBuilderMode,
+        routine_id: Option<String>,
+        pane: RoutineBuilderPaneMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.automations_state.sub_view = AutomationsSubView::Builder {
+            mode,
+            routine_id: routine_id.clone(),
+        };
+        self.automations_state.builder_pane_mode = pane;
+        self.automations_state.builder_chat_id = None;
+        self.automations_state.builder_chat = None;
+        self.automations_state.builder_messages.clear();
+        self.automations_state.builder_busy = None;
+        self.automations_state.builder_sending = false;
+        self.automations_state.builder_stopping = false;
+        self.automations_state.builder_error = None;
+        self.automations_state.builder_notice = None;
+        self.automations_state.builder_saving = false;
+        self.automations_state.builder_validation_error = None;
+        self.automations_state.builder_save_error = None;
+        self.automations_state.last_applied_draft = None;
+        self.automations_state.pending_hydrate_draft = None;
+
+        match mode {
+            RoutineBuilderMode::Create => {
+                self.routine_inputs
+                    .reset_empty(&mut self.automations_state.form, window, cx);
+            }
+            RoutineBuilderMode::Edit => {
+                if let Some(rid) = routine_id {
+                    if let Some(rt) = self
+                        .automations_state
+                        .detail_routine
+                        .clone()
+                        .filter(|r| r.id == rid)
+                        .or_else(|| {
+                            self.automations_state
+                                .routines
+                                .iter()
+                                .find(|r| r.id == rid)
+                                .cloned()
+                        })
+                    {
+                        let draft = RoutineDraft {
+                            name: rt.name.clone(),
+                            description: rt.description.clone(),
+                            schedule_kind: rt.schedule_kind,
+                            schedule_spec: rt.schedule_spec.clone(),
+                            timezone: rt.timezone.clone(),
+                            project_id: rt.project_id.clone(),
+                            repo: rt.repo.clone(),
+                            notify_mode: rt.notify_mode,
+                            timeout_min: rt.timeout_min,
+                            prompt: rt.prompt.clone(),
+                            enabled: Some(rt.enabled),
+                            agent: rt.agent.clone(),
+                        };
+                        self.automations_state.last_applied_draft = Some(draft.clone());
+                        self.routine_inputs.hydrate_from_draft(
+                            &draft,
+                            &mut self.automations_state.form,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        self.fetch_routine_detail_data(rid, cx);
+                    }
+                }
+            }
+        }
+
+        self.set_route(NavRoute::Automations, cx);
+    }
+
+    pub(crate) fn refresh_current_automation_view(&mut self, cx: &mut Context<Self>) {
+        match self.automations_state.sub_view.clone() {
+            AutomationsSubView::List => self.fetch_routines_list(cx),
+            AutomationsSubView::Detail { routine_id } => {
+                self.fetch_routine_detail_data(routine_id, cx);
+            }
+            AutomationsSubView::Runs => self.fetch_routine_runs_list(cx),
+            AutomationsSubView::RunDetail { run_id, .. } => {
+                self.fetch_routine_run_detail_data(run_id, cx);
+            }
+            AutomationsSubView::Builder { .. } => {
+                if let Some(cid) = self.automations_state.builder_chat_id.clone() {
+                    self.fetch_routine_builder_messages_now(cid, cx);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn fetch_routines_list(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.automations_state.routines_loading = true;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_routines(None, None)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::RoutinesLoaded { profile_id, result });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_routine_detail_data(&mut self, routine_id: String, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.automations_state.detail_loading = true;
+        let tx = self.event_tx.clone();
+        let rid = routine_id.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_routine_detail(&rid, Some(20))
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::RoutineDetailLoaded {
+                profile_id,
+                routine_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_routine_runs_list(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.automations_state.runs_loading = true;
+        let routine_id = (!self.automations_state.runs_filter_routine_id.is_empty())
+            .then(|| self.automations_state.runs_filter_routine_id.clone());
+        let status = self
+            .automations_state
+            .runs_filter_status
+            .map(|s| s.as_str().to_string());
+        let offset = self.automations_state.runs_offset;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_routine_runs(
+                    routine_id.as_deref(),
+                    status.as_deref(),
+                    Some(ROUTINE_RUNS_PAGE_LIMIT),
+                    Some(offset),
+                )
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::RoutineRunsLoaded { profile_id, result });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_routine_run_detail_data(&mut self, run_id: i64, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.automations_state.run_detail_loading = true;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_routine_run_detail(run_id, None)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::RoutineRunDetailLoaded {
+                profile_id,
+                run_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_routine_enabled(
+        &mut self,
+        routine_id: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.automations_state.busy_routine_id = Some(routine_id.clone());
+        self.automations_state.action_error = None;
+        let tx = self.event_tx.clone();
+        let rid = routine_id.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .toggle_routine(&rid, Some(enabled))
+                .await
+                .map(|r| r.routine)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::RoutineToggleDone {
+                profile_id,
+                routine_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_routine_now(&mut self, routine_id: String, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.automations_state.busy_routine_id = Some(routine_id.clone());
+        self.automations_state.action_error = None;
+        let tx = self.event_tx.clone();
+        let rid = routine_id.clone();
+        self.runtime.spawn(async move {
+            let result = client.run_routine_now(&rid).await.map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::RoutineRunNowDone {
+                profile_id,
+                routine_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn delete_routine_by_id(&mut self, routine_id: String, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.automations_state.busy_routine_id = Some(routine_id.clone());
+        self.automations_state.action_error = None;
+        let tx = self.event_tx.clone();
+        let rid = routine_id.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .delete_routine(&rid)
+                .await
+                .map(|r| r.id)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::RoutineDeleteDone {
+                profile_id,
+                routine_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn stop_active_routine_run(&mut self, run_id: i64, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.automations_state.run_stopping = true;
+        self.automations_state.action_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .stop_routine_run(run_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::RoutineRunStopDone {
+                profile_id,
+                run_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn apply_builder_draft_to_form(
+        &mut self,
+        draft: &RoutineDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.automations_state.last_applied_draft = Some(draft.clone());
+        self.routine_inputs
+            .hydrate_from_draft(draft, &mut self.automations_state.form, window, cx);
+        self.automations_state.builder_notice =
+            Some("선택한 초안을 오른쪽 폼에 반영했어요.".to_string());
+        cx.notify();
+    }
+
+    pub(crate) fn send_routine_builder_message_text(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() || self.automations_state.is_builder_busy() {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.routine_inputs
+            .builder_chat
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.automations_state.builder_sending = true;
+        self.automations_state.builder_error = None;
+
+        if let Some(chat_id) = self.automations_state.builder_chat_id.clone() {
+            self.dispatch_routine_builder_send(chat_id, trimmed, cx);
+        } else {
+            let routine_id = match &self.automations_state.sub_view {
+                AutomationsSubView::Builder {
+                    mode: RoutineBuilderMode::Edit,
+                    routine_id,
+                } => routine_id.clone(),
+                _ => None,
+            };
+            let tx = self.event_tx.clone();
+            self.runtime.spawn(async move {
+                let result = client
+                    .create_routine_builder(routine_id.as_deref())
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(ShellAsyncEvent::RoutineBuilderCreateDone {
+                    profile_id,
+                    pending_text: Some(trimmed),
+                    result,
+                });
+            });
+            cx.notify();
+        }
+    }
+
+    fn dispatch_routine_builder_send(
+        &mut self,
+        chat_id: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let cid = chat_id.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .send_routine_builder_message(&cid, &text)
+                .await
+                .map(|r| r.turn)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::RoutineBuilderSendDone {
+                profile_id,
+                chat_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    fn fetch_routine_builder_messages_now(&mut self, chat_id: String, _cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let cid = chat_id.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_routine_builder_messages(&cid)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::RoutineBuilderMessagesLoaded {
+                profile_id,
+                chat_id,
+                poll_seq: None,
+                result,
+            });
+        });
+    }
+
+    fn schedule_routine_builder_poll(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.automations_state.builder_poll_seq =
+            self.automations_state.builder_poll_seq.wrapping_add(1);
+        let seq = self.automations_state.builder_poll_seq;
+        let tx = self.event_tx.clone();
+        let cid = chat_id.clone();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let result = client
+                .fetch_routine_builder_messages(&cid)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::RoutineBuilderMessagesLoaded {
+                profile_id,
+                chat_id,
+                poll_seq: Some(seq),
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn stop_routine_builder_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.automations_state.builder_chat_id.clone() else {
+            return;
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.automations_state.builder_stopping = true;
+        let tx = self.event_tx.clone();
+        let cid = chat_id.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .stop_routine_builder(&cid)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::RoutineBuilderStopDone {
+                profile_id,
+                chat_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn reset_routine_builder_chat(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.automations_state.builder_chat_id = None;
+        self.automations_state.builder_chat = None;
+        self.automations_state.builder_messages.clear();
+        self.automations_state.builder_busy = None;
+        self.automations_state.builder_sending = false;
+        self.automations_state.builder_error = None;
+        self.automations_state.builder_notice = None;
+        self.routine_inputs
+            .builder_chat
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn submit_routine_builder_save(&mut self, run_now: bool, cx: &mut Context<Self>) {
+        let draft = match self
+            .routine_inputs
+            .build_draft(&self.automations_state.form, cx)
+        {
+            Ok(d) => d,
+            Err(err) => {
+                self.automations_state.builder_validation_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.automations_state.builder_validation_error = None;
+        self.automations_state.builder_save_error = None;
+        self.automations_state.builder_saving = true;
+
+        let chat_id = self.automations_state.builder_chat_id.clone();
+        let sub_view = self.automations_state.sub_view.clone();
+        let tx = self.event_tx.clone();
+
+        self.runtime.spawn(async move {
+            let result = if let Some(cid) = chat_id {
+                client
+                    .apply_routine_builder(&cid, Some(&draft), run_now)
+                    .await
+                    .map_err(|e| e.to_string())
+            } else if let AutomationsSubView::Builder {
+                mode: RoutineBuilderMode::Edit,
+                routine_id: Some(rid),
+            } = sub_view
+            {
+                let payload = RoutineUpdatePayload {
+                    id: rid.clone(),
+                    name: Some(draft.name),
+                    description: Some(draft.description),
+                    enabled: draft.enabled,
+                    schedule_kind: Some(draft.schedule_kind),
+                    schedule_spec: Some(draft.schedule_spec),
+                    timezone: Some(draft.timezone),
+                    project_id: Some(draft.project_id),
+                    repo: Some(draft.repo),
+                    agent: None,
+                    timeout_min: Some(draft.timeout_min),
+                    notify_mode: Some(draft.notify_mode),
+                    prompt: Some(draft.prompt),
+                };
+                match client.update_routine(&payload).await {
+                    Ok(upd) => {
+                        if run_now {
+                            match client.run_routine_now(&rid).await {
+                                Ok(run_res) => Ok(RoutineBuilderApplyResponse {
+                                    ok: true,
+                                    routine: run_res.routine,
+                                    run: Some(run_res.run),
+                                }),
+                                Err(e) => Err(e.to_string()),
+                            }
+                        } else {
+                            Ok(RoutineBuilderApplyResponse {
+                                ok: true,
+                                routine: upd.routine,
+                                run: None,
+                            })
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            } else {
+                let payload = RoutineCreatePayload {
+                    name: draft.name,
+                    prompt: draft.prompt,
+                    schedule_kind: draft.schedule_kind,
+                    schedule_spec: draft.schedule_spec,
+                    description: Some(draft.description),
+                    enabled: draft.enabled,
+                    timezone: Some(draft.timezone),
+                    project_id: Some(draft.project_id),
+                    repo: Some(draft.repo),
+                    agent: None,
+                    timeout_min: Some(draft.timeout_min),
+                    notify_mode: Some(draft.notify_mode),
+                    builder_chat_id: None,
+                    run_now: Some(run_now),
+                };
+                client
+                    .create_routine(&payload)
+                    .await
+                    .map(|r| RoutineBuilderApplyResponse {
+                        ok: r.ok,
+                        routine: r.routine,
+                        run: r.run,
+                    })
+                    .map_err(|e| e.to_string())
+            };
+
+            let _ = tx.send(ShellAsyncEvent::RoutineBuilderSaveDone {
+                profile_id,
+                run_now,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------ Gardener Actions
+
+    pub(crate) fn open_gardener(&mut self, cx: &mut Context<Self>) {
+        self.set_route(NavRoute::Gardener, cx);
+        self.refresh_gardener_all(cx);
+    }
+
+    pub(crate) fn refresh_gardener_all(&mut self, cx: &mut Context<Self>) {
+        self.fetch_gardener_overview_data(cx);
+        self.fetch_gardener_runs_list(cx);
+        if self.gardener_state.tab == GardenerTab::Findings {
+            self.fetch_gardener_findings_list(cx);
+        }
+    }
+
+    pub(crate) fn set_gardener_repo_filter(&mut self, repo: String, cx: &mut Context<Self>) {
+        self.gardener_state.selected_repo = repo;
+        self.fetch_gardener_runs_list(cx);
+        if self.gardener_state.tab == GardenerTab::Findings {
+            self.fetch_gardener_findings_list(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_gardener_overview_data(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.gardener_state.overview_loading = true;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_gardener_overview(None, None, None)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::GardenerOverviewLoaded { profile_id, result });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_gardener_runs_list(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.gardener_state.runs_loading = true;
+        let repo = (!self.gardener_state.selected_repo.is_empty())
+            .then(|| self.gardener_state.selected_repo.clone());
+        let status = self
+            .gardener_state
+            .runs_status_filter
+            .map(|s| s.as_str().to_string());
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_gardener_runs(repo.as_deref(), status.as_deref(), Some(50), Some(0))
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::GardenerRunsLoaded { profile_id, result });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_gardener_run_log(&mut self, run_id: i64, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        if self.gardener_state.selected_run_log_id != Some(run_id) {
+            self.gardener_state.run_log = None;
+        }
+        self.gardener_state.selected_run_log_id = Some(run_id);
+        self.gardener_state.run_log_loading = true;
+        self.gardener_state.run_log_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_gardener_run_log(run_id, None)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::GardenerRunLogLoaded {
+                profile_id,
+                run_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_gardener_findings_list(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.gardener_state.findings_loading = true;
+        let repo = (!self.gardener_state.selected_repo.is_empty())
+            .then(|| self.gardener_state.selected_repo.clone());
+        let status = self.gardener_state.finding_status_filter.as_query_str();
+        let category = (!self.gardener_state.finding_category_filter.is_empty())
+            .then(|| self.gardener_state.finding_category_filter.clone());
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_gardener_findings(
+                    repo.as_deref(),
+                    Some(status),
+                    category.as_deref(),
+                    Some(200),
+                )
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::GardenerFindingsLoaded { profile_id, result });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_gardener_global(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.gardener_state.global_busy = true;
+        self.gardener_state.action_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .set_gardener_global_enabled(enabled)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::GardenerGlobalToggleDone {
+                profile_id,
+                enabled,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn patch_gardener_repo_config(
+        &mut self,
+        repo: String,
+        enabled: Option<bool>,
+        mode: Option<GardenMode>,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.gardener_state.busy_repos.insert(repo.clone());
+        self.gardener_state.repo_errors.remove(&repo);
+        let notice = if let Some(en) = enabled {
+            format!("{repo}: 정원사를 {}.", if en { "켰어요" } else { "껐어요" })
+        } else if let Some(m) = mode {
+            format!("{repo}: 발행 모드를 '{}'로 바꿨어요.", m.label())
+        } else {
+            format!("{repo}: 설정을 저장했어요.")
+        };
+        let tx = self.event_tx.clone();
+        let r = repo.clone();
+        self.runtime.spawn(async move {
+            let result = async {
+                let cfg = client.fetch_config().await.map_err(|e| e.to_string())?;
+                let repo_conf = cfg
+                    .get("config")
+                    .and_then(|c| c.get("repo"))
+                    .and_then(|rm| rm.get(&r))
+                    .ok_or_else(|| format!("설정에 없는 레포예요: {r}"))?;
+                let value = build_repo_garden_patch(repo_conf, enabled, mode);
+                client
+                    .post_config(&format!("repo.{r}"), value)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            .await;
+            let _ = tx.send(ShellAsyncEvent::GardenerRepoPatchDone {
+                profile_id,
+                repo,
+                notice,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_gardener_manual_run(
+        &mut self,
+        repo: String,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.gardener_state.busy_repos.insert(repo.clone());
+        self.gardener_state.repo_errors.remove(&repo);
+        let tx = self.event_tx.clone();
+        let r = repo.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .trigger_gardener_run(&r, force)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::GardenerManualRunDone {
+                profile_id,
+                repo,
+                force,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_gardener_prose_audit_run(
+        &mut self,
+        repo: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.gardener_state.busy_repos.insert(repo.clone());
+        self.gardener_state.repo_errors.remove(&repo);
+        let tx = self.event_tx.clone();
+        let r = repo.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .trigger_gardener_prose_audit(&r, false)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::GardenerProseAuditDone {
+                profile_id,
+                repo,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn approve_gardener_proposal_id(
+        &mut self,
+        proposal_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.gardener_state.busy_proposal_id = Some(proposal_id);
+        self.gardener_state.proposal_errors.remove(&proposal_id);
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .approve_gardener_proposal(proposal_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::GardenerProposalApproveDone {
+                profile_id,
+                proposal_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_gardener_proposal_id(
+        &mut self,
+        proposal_id: i64,
+        reason: String,
+        mark_findings_wontfix: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.gardener_state.busy_proposal_id = Some(proposal_id);
+        self.gardener_state.proposal_errors.remove(&proposal_id);
+        self.gardener_dismiss_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .dismiss_gardener_proposal(proposal_id, &reason, mark_findings_wontfix)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::GardenerProposalDismissDone {
+                profile_id,
+                proposal_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn update_gardener_finding_status(
+        &mut self,
+        finding_id: i64,
+        status: ReviewFindingStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.gardener_state.busy_finding_id = Some(finding_id);
+        self.gardener_state.findings_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .update_gardener_findings(&[finding_id], status, None)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::GardenerFindingUpdateDone {
+                profile_id,
+                finding_id,
+                status,
+                result,
+            });
+        });
+        cx.notify();
+    }
 }
 
 impl Render for DesktopShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(draft) = self.automations_state.pending_hydrate_draft.take() {
+            self.routine_inputs
+                .hydrate_from_draft(&draft, &mut self.automations_state.form, window, cx);
+        }
+
         let theme = TpTheme::global(cx).clone();
         let palette = theme.palette;
 
@@ -5017,6 +6890,10 @@ impl Render for DesktopShell {
                     cx,
                 ),
                 NavRoute::Release => render_release_view(self, active_profile.as_ref(), cx),
+                NavRoute::Automations => {
+                    render_automations_view(self, active_profile.as_ref(), cx)
+                }
+                NavRoute::Gardener => render_gardener_view(self, active_profile.as_ref(), cx),
                 NavRoute::Project {
                     project_id, tab, ..
                 } => self.render_project_view(
@@ -5739,6 +7616,45 @@ impl DesktopShell {
                             this.set_route(NavRoute::Release, cx);
                         }),
                     ))
+                    .child(sidebar_nav_item(
+                        "nav-automations",
+                        IconName::Bot,
+                        "자동화",
+                        matches!(self.route, NavRoute::Automations),
+                        (self.automations_state.stats.running > 0).then(|| {
+                            pill_badge(
+                                self.automations_state.stats.running.to_string(),
+                                PillTone::Info,
+                                &palette,
+                                None,
+                            )
+                        }),
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_automations_list(cx);
+                        }),
+                    ))
+                    .child({
+                        let pending = self.gardener_state.pending_proposals_count();
+                        sidebar_nav_item(
+                            "nav-gardener",
+                            IconName::CircleCheck,
+                            "정원사",
+                            matches!(self.route, NavRoute::Gardener),
+                            (pending > 0).then(|| {
+                                pill_badge(
+                                    format!("· {pending}"),
+                                    PillTone::Warning,
+                                    &palette,
+                                    None,
+                                )
+                            }),
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.open_gardener(cx);
+                            }),
+                        )
+                    })
                     .child(sidebar_nav_item(
                         "nav-settings",
                         IconName::Settings,

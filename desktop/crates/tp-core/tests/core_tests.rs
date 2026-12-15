@@ -2650,3 +2650,575 @@ async fn fetch_agent_usage_and_attachment_bytes_and_send_files() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn routines_and_builder_api_round_trip() {
+    let sample_routine = serde_json::json!({
+        "id": "rt-1",
+        "name": "매일 PR 요약",
+        "description": "열린 PR 점검",
+        "enabled": true,
+        "schedule_kind": "daily",
+        "schedule_spec": { "hour": 9, "minute": 0 },
+        "timezone": "Asia/Seoul",
+        "prompt": "열린 PR을 요약해 줘",
+        "project_id": "proj-1",
+        "repo": "bini59/toothpaste",
+        "agent": { "tool": "claude", "model": "sonnet", "effort": "high" },
+        "timeout_min": 30,
+        "notify_mode": "on_change",
+        "builder_chat_id": "bc-1",
+        "last_run_at": "2026-12-15T00:00:00Z",
+        "next_run_at": "2026-12-16T00:00:00Z",
+        "last_status": "completed",
+        "created_at": "2026-12-01T00:00:00Z",
+        "updated_at": "2026-12-15T00:00:00Z",
+        "running": false
+    });
+    let sample_run = serde_json::json!({
+        "id": 101,
+        "routine_id": "rt-1",
+        "routine_name": "매일 PR 요약",
+        "trigger": "manual",
+        "status": "running",
+        "handle": "h-1",
+        "log_path": "/tmp/run-101.log",
+        "started_at": "2026-12-15T09:00:00Z",
+        "finished_at": null,
+        "duration_s": 12.5,
+        "exit_code": null,
+        "summary": "PR 2건 확인 중",
+        "output": "## 요약\nPR 2건",
+        "error": null,
+        "notify_skipped": false,
+        "tokens": { "input": 100, "output": 50, "total": 150 }
+    });
+    let sample_draft = serde_json::json!({
+        "name": "매일 PR 요약",
+        "description": "열린 PR 점검",
+        "schedule_kind": "weekly",
+        "schedule_spec": { "days": [1, 2, 3, 4, 5], "hour": 9, "minute": 0 },
+        "timezone": "Asia/Seoul",
+        "project_id": "proj-1",
+        "repo": "bini59/toothpaste",
+        "notify_mode": "on_change",
+        "timeout_min": 30,
+        "prompt": "열린 PR을 요약해 줘",
+        "enabled": true
+    });
+
+    let r1 = sample_routine.clone();
+    let r2 = sample_run.clone();
+    let d1 = sample_draft.clone();
+
+    let (base_url, recorded, handle) = spawn_mock_server(move |req| {
+        let path_only = req.path.split('?').next().unwrap_or("");
+        match (req.method.as_str(), path_only) {
+            ("GET", "/api/routines") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "routines": [r1],
+                    "stats": {
+                        "total": 1,
+                        "enabled": 1,
+                        "running": 0,
+                        "recent_24h_completed": 3,
+                        "recent_24h_failed": 0
+                    }
+                }),
+            ),
+            ("GET", "/api/routines/detail") => MockReply::json(
+                200,
+                serde_json::json!({ "routine": r1, "runs": [r2] }),
+            ),
+            ("POST", "/api/routines") => MockReply::json(
+                200,
+                serde_json::json!({ "ok": true, "routine": r1, "run": r2 }),
+            ),
+            ("POST", "/api/routines/update") | ("POST", "/api/routines/toggle") => {
+                MockReply::json(200, serde_json::json!({ "ok": true, "routine": r1 }))
+            }
+            ("POST", "/api/routines/delete") => {
+                MockReply::json(200, serde_json::json!({ "ok": true, "id": "rt-1" }))
+            }
+            ("POST", "/api/routines/run") => MockReply::json(
+                200,
+                serde_json::json!({ "ok": true, "run": r2, "routine": r1 }),
+            ),
+            ("GET", "/api/routines/runs") => MockReply::json(
+                200,
+                serde_json::json!({ "runs": [r2], "total": 1 }),
+            ),
+            ("GET", "/api/routines/run-detail") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "run": r2,
+                    "routine": r1,
+                    "log_tail": {
+                        "run_id": 101,
+                        "log_path": "/tmp/run-101.log",
+                        "stdout": "hello stdout",
+                        "stderr": "",
+                        "truncated": false,
+                        "stdout_truncated": false,
+                        "stderr_truncated": false
+                    }
+                }),
+            ),
+            ("POST", "/api/routines/run-stop") => {
+                MockReply::json(200, serde_json::json!({ "ok": true, "run": r2 }))
+            }
+            ("POST", "/api/routines/builder/create") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "id": "bc-1",
+                    "chat": {
+                        "id": "bc-1",
+                        "routine_id": "rt-1",
+                        "title": "루틴 빌더",
+                        "running": false,
+                        "draft": d1
+                    },
+                    "draft": d1
+                }),
+            ),
+            ("GET", "/api/routines/builder/messages") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "chat": { "id": "bc-1", "routine_id": "rt-1", "title": "루틴 빌더", "running": false },
+                    "messages": [
+                        { "id": 1, "chat_id": "bc-1", "role": "user", "text": "평일 9시", "ts": "2026-12-15T09:00:00Z", "failed": false },
+                        { "id": 2, "chat_id": "bc-1", "role": "assistant", "text": "초안을 만들었어요.", "ts": "2026-12-15T09:00:05Z", "failed": false }
+                    ],
+                    "draft": d1,
+                    "busy": null
+                }),
+            ),
+            ("POST", "/api/routines/builder/send") => MockReply::json(
+                200,
+                serde_json::json!({ "ok": true, "turn": 1, "chat_id": "bc-1" }),
+            ),
+            ("POST", "/api/routines/builder/stop") => MockReply::json(
+                200,
+                serde_json::json!({ "ok": true, "chat": { "id": "bc-1", "running": false } }),
+            ),
+            ("POST", "/api/routines/builder/apply") => MockReply::json(
+                200,
+                serde_json::json!({ "ok": true, "routine": r1, "run": r2 }),
+            ),
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(&base_url, Some("tok-416".to_string())))
+        .expect("client");
+
+    let list = client
+        .fetch_routines(Some(true), Some("proj-1"))
+        .await
+        .expect("fetch_routines");
+    assert_eq!(list.routines.len(), 1);
+    assert_eq!(list.stats.enabled, 1);
+    assert_eq!(list.routines[0].schedule_kind, tp_core::RoutineScheduleKind::Daily);
+
+    let detail = client
+        .fetch_routine_detail("rt-1", Some(10))
+        .await
+        .expect("fetch_routine_detail");
+    assert_eq!(detail.routine.id, "rt-1");
+    assert_eq!(detail.runs.len(), 1);
+
+    let created = client
+        .create_routine(&tp_core::RoutineCreatePayload {
+            name: "매일 PR 요약".to_string(),
+            prompt: "요약".to_string(),
+            schedule_kind: tp_core::RoutineScheduleKind::Daily,
+            schedule_spec: tp_core::RoutineScheduleSpec::daily(9, 0),
+            description: Some("설명".to_string()),
+            enabled: Some(true),
+            timezone: Some("Asia/Seoul".to_string()),
+            project_id: Some(Some("proj-1".to_string())),
+            repo: Some(Some("bini59/toothpaste".to_string())),
+            agent: None,
+            timeout_min: Some(30),
+            notify_mode: Some(tp_core::RoutineNotifyMode::OnChange),
+            builder_chat_id: None,
+            run_now: Some(true),
+        })
+        .await
+        .expect("create_routine");
+    assert!(created.ok);
+    assert!(created.run.is_some());
+
+    let updated = client
+        .update_routine(&tp_core::RoutineUpdatePayload {
+            id: "rt-1".to_string(),
+            name: Some("새 이름".to_string()),
+            description: None,
+            enabled: Some(false),
+            schedule_kind: None,
+            schedule_spec: None,
+            timezone: None,
+            project_id: None,
+            repo: None,
+            agent: None,
+            timeout_min: None,
+            notify_mode: None,
+            prompt: None,
+        })
+        .await
+        .expect("update_routine");
+    assert!(updated.ok);
+
+    assert!(client.toggle_routine("rt-1", Some(false)).await.unwrap().ok);
+    assert_eq!(client.delete_routine("rt-1").await.unwrap().id, "rt-1");
+    assert_eq!(client.run_routine_now("rt-1").await.unwrap().run.id, 101);
+
+    let runs = client
+        .fetch_routine_runs(Some("rt-1"), Some("running"), Some(50), Some(0))
+        .await
+        .expect("fetch_routine_runs");
+    assert_eq!(runs.total, 1);
+
+    let run_detail = client
+        .fetch_routine_run_detail(101, Some(65536))
+        .await
+        .expect("fetch_routine_run_detail");
+    assert_eq!(run_detail.log_tail.stdout, "hello stdout");
+    assert_eq!(run_detail.run.tokens.as_ref().and_then(|t| t.total), Some(150));
+
+    assert!(client.stop_routine_run(101).await.unwrap().ok);
+
+    let b_create = client
+        .create_routine_builder(Some("rt-1"))
+        .await
+        .expect("create_routine_builder");
+    assert_eq!(b_create.id, "bc-1");
+    let b_msgs = client
+        .fetch_routine_builder_messages("bc-1")
+        .await
+        .expect("fetch_routine_builder_messages");
+    assert_eq!(b_msgs.messages.len(), 2);
+    assert_eq!(
+        client
+            .send_routine_builder_message("bc-1", "평일 9시로 바꿔줘")
+            .await
+            .unwrap()
+            .turn,
+        1
+    );
+    assert!(client.stop_routine_builder("bc-1").await.unwrap().ok);
+    let applied = client
+        .apply_routine_builder("bc-1", b_msgs.draft.as_ref(), true)
+        .await
+        .expect("apply_routine_builder");
+    assert!(applied.ok);
+    assert!(applied.run.is_some());
+
+    let reqs = recorded.lock().unwrap();
+    assert!(reqs.iter().any(|r| r.path == "/api/routines?enabled=true&project_id=proj-1"));
+    assert!(reqs.iter().any(|r| r.path == "/api/routines/runs?routine_id=rt-1&status=running&limit=50&offset=0"));
+    assert!(reqs.iter().any(|r| r.path == "/api/routines/run-detail?id=101&tail_bytes=65536"));
+    let stop_req = reqs
+        .iter()
+        .find(|r| r.path == "/api/routines/run-stop")
+        .expect("run-stop request");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&stop_req.body).unwrap()["id"], 101);
+    let apply_req = reqs
+        .iter()
+        .find(|r| r.path == "/api/routines/builder/apply")
+        .expect("builder apply request");
+    let apply_body: serde_json::Value = serde_json::from_str(&apply_req.body).unwrap();
+    assert_eq!(apply_body["id"], "bc-1");
+    assert_eq!(apply_body["run_now"], true);
+    assert_eq!(apply_body["overrides"]["schedule_kind"], "weekly");
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn gardener_api_round_trip() {
+    let sample_run = serde_json::json!({
+        "id": 7,
+        "repo": "bini59/toothpaste",
+        "trigger": "manual",
+        "status": "proposed",
+        "summary": "반복 지적 1건 발견",
+        "note": "",
+        "tickets": ["TOOTHPASTE-416"],
+        "proposal_ids": [12],
+        "started_at": "2026-12-15T08:00:00Z",
+        "duration_s": 42.0,
+        "created_at": "2026-12-15T08:00:00Z"
+    });
+    let sample_proposal = serde_json::json!({
+        "id": 12,
+        "run_id": 7,
+        "repo": "bini59/toothpaste",
+        "title": "미사용 심볼 차단 규칙 추가",
+        "body": "### 배경\n반복 지적됨",
+        "category": "dead-code",
+        "path": "desktop/crates/tp-core",
+        "symbol": "foo",
+        "pr_count": 3,
+        "finding_ids": [101, 102],
+        "evidence": {},
+        "status": "pending",
+        "created_at": "2026-12-15T08:01:00Z"
+    });
+    let sample_finding = serde_json::json!({
+        "id": 101,
+        "review_id": 55,
+        "repo": "bini59/toothpaste",
+        "pr_url": "https://github.com/bini59/toothpaste/pull/416",
+        "head_sha": "abcdef1",
+        "category": "dead-code",
+        "path": "src/a.rs",
+        "symbol": "unused_fn",
+        "summary": "미사용 함수",
+        "rule_candidate": "clippy dead_code",
+        "status": "open",
+        "encoded_by": null,
+        "created_at": "2026-12-14T10:00:00Z"
+    });
+
+    let r1 = sample_run.clone();
+    let p1 = sample_proposal.clone();
+    let f1 = sample_finding.clone();
+
+    let (base_url, recorded, handle) = spawn_mock_server(move |req| {
+        let path_only = req.path.split('?').next().unwrap_or("");
+        match (req.method.as_str(), path_only) {
+            ("GET", "/api/gardener") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "global_enabled": true,
+                    "garden": { "enabled": true },
+                    "eligible_count": 1,
+                    "pending_proposals_count": 1,
+                    "repos": [{
+                        "repo": "bini59/toothpaste",
+                        "eligible": true,
+                        "reasons": [],
+                        "garden": {
+                            "enabled": true,
+                            "mode": "propose",
+                            "interval": "weekly",
+                            "max_prs": 1,
+                            "min_occurrences": 2,
+                            "min_merged_prs": 1,
+                            "scope": ["findings"],
+                            "prose_audit": true
+                        },
+                        "last_run_at": "2026-12-15T08:00:00Z",
+                        "last_result": "proposed",
+                        "last_tickets": [],
+                        "last_run": r1,
+                        "running_run": null,
+                        "merged_prs_since": 4,
+                        "open_findings_count": 2,
+                        "new_open_findings": 1,
+                        "open_gardener_tickets": [],
+                        "open_gardener_prs": [],
+                        "pending_proposals": [p1],
+                        "pending_proposals_count": 1
+                    }],
+                    "proposals": [p1],
+                    "runs": [r1],
+                    "recurrence": {
+                        "window_days": 30,
+                        "summary": {
+                            "completed_tickets": 1,
+                            "before_findings": 4,
+                            "after_findings": 0,
+                            "before_prs": 2,
+                            "after_prs": 0,
+                            "no_recurrence_count": 1,
+                            "improved_count": 1,
+                            "recurred_count": 0,
+                            "change_pct": -100.0
+                        },
+                        "categories": [],
+                        "tickets": []
+                    }
+                }),
+            ),
+            ("GET", "/api/gardener/runs") => MockReply::json(
+                200,
+                serde_json::json!({ "runs": [r1], "total": 1 }),
+            ),
+            ("GET", "/api/gardener/run-log") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "run": r1,
+                    "log_tail": {
+                        "run_id": 7,
+                        "log_path": "/tmp/g-7.log",
+                        "stdout": "gardener out",
+                        "stderr": "",
+                        "truncated": false,
+                        "stdout_truncated": false,
+                        "stderr_truncated": false
+                    }
+                }),
+            ),
+            ("GET", "/api/gardener/findings") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "findings": [f1],
+                    "summary": [{
+                        "category": "dead-code",
+                        "path": "src/a.rs",
+                        "symbol": "unused_fn",
+                        "pr_urls": ["https://github.com/bini59/toothpaste/pull/416"],
+                        "pr_count": 2,
+                        "finding_ids": [101],
+                        "finding_count": 2,
+                        "summaries": ["미사용 함수"],
+                        "rule_candidates": ["clippy dead_code"],
+                        "first_seen": "2026-12-10T00:00:00Z",
+                        "last_seen": "2026-12-14T10:00:00Z"
+                    }],
+                    "counts": { "open": 1, "encoded": 0, "wontfix": 0, "total": 1 }
+                }),
+            ),
+            ("POST", "/api/gardener/findings/update") => {
+                MockReply::json(200, serde_json::json!({ "ok": true, "findings": [f1] }))
+            }
+            ("POST", "/api/gardener/run") => {
+                MockReply::json(200, serde_json::json!({ "ok": true, "run": r1 }))
+            }
+            ("POST", "/api/gardener/prose-audit") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "repo": "bini59/toothpaste",
+                    "project_id": "proj-1",
+                    "ticket": { "key": "TOOTHPASTE-500", "gid": "g-500", "url": "https://github.com/bini59/toothpaste/issues/500", "source": "github" }
+                }),
+            ),
+            ("POST", "/api/gardener/proposals/approve") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "proposal": p1,
+                    "ticket": { "key": "TOOTHPASTE-501", "gid": "g-501", "url": "https://github.com/bini59/toothpaste/issues/501", "source": "github" }
+                }),
+            ),
+            ("POST", "/api/gardener/proposals/dismiss") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "proposal": p1,
+                    "wontfix_finding_ids": [101, 102]
+                }),
+            ),
+            ("GET", "/api/config") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "config": {
+                        "global": { "garden": { "enabled": true } },
+                        "repo": { "bini59/toothpaste": { "path": "/repo/tp", "links": [] } }
+                    }
+                }),
+            ),
+            ("POST", "/api/config") => MockReply::json(200, serde_json::json!({ "ok": true })),
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(&base_url, Some("tok-416".to_string())))
+        .expect("client");
+
+    let ov = client
+        .fetch_gardener_overview(Some("bini59/toothpaste"), Some("pending"), Some(20))
+        .await
+        .expect("fetch_gardener_overview");
+    assert!(ov.global_enabled);
+    assert_eq!(ov.pending_proposals_count, 1);
+    assert_eq!(ov.repos.len(), 1);
+    assert!(ov.repos[0].garden.prose_audit);
+
+    let runs = client
+        .fetch_gardener_runs(Some("bini59/toothpaste"), Some("proposed"), Some(50), Some(0))
+        .await
+        .expect("fetch_gardener_runs");
+    assert_eq!(runs.total, 1);
+
+    let log = client
+        .fetch_gardener_run_log(7, Some(32768))
+        .await
+        .expect("fetch_gardener_run_log");
+    assert_eq!(log.log_tail.stdout, "gardener out");
+
+    let findings = client
+        .fetch_gardener_findings(Some("bini59/toothpaste"), Some("open"), Some("dead-code"), Some(200))
+        .await
+        .expect("fetch_gardener_findings");
+    assert_eq!(findings.counts.open, 1);
+    assert_eq!(findings.findings[0].id, 101);
+
+    let upd = client
+        .update_gardener_findings(&[101], tp_core::ReviewFindingStatus::Wontfix, None)
+        .await
+        .expect("update_gardener_findings");
+    assert!(upd.ok);
+
+    let trig = client
+        .trigger_gardener_run("bini59/toothpaste", true)
+        .await
+        .expect("trigger_gardener_run");
+    assert_eq!(trig.run.id, 7);
+
+    let audit = client
+        .trigger_gardener_prose_audit("bini59/toothpaste", false)
+        .await
+        .expect("trigger_gardener_prose_audit");
+    assert_eq!(audit.ticket.key, "TOOTHPASTE-500");
+
+    let approved = client
+        .approve_gardener_proposal(12)
+        .await
+        .expect("approve_gardener_proposal");
+    assert_eq!(approved.ticket.key, "TOOTHPASTE-501");
+
+    let dismissed = client
+        .dismiss_gardener_proposal(12, "중복 제안", true)
+        .await
+        .expect("dismiss_gardener_proposal");
+    assert_eq!(dismissed.wontfix_finding_ids, vec![101, 102]);
+
+    let cfg = client.fetch_config().await.expect("fetch_config");
+    let patched = tp_core::build_repo_garden_patch(
+        &cfg["config"]["repo"]["bini59/toothpaste"],
+        Some(true),
+        Some(tp_core::GardenMode::AutoTicket),
+    );
+    client
+        .post_config("repo.bini59/toothpaste", patched)
+        .await
+        .expect("post_config");
+
+    let reqs = recorded.lock().unwrap();
+    let dismiss_req = reqs
+        .iter()
+        .find(|r| r.path == "/api/gardener/proposals/dismiss")
+        .expect("dismiss request");
+    let dismiss_body: serde_json::Value = serde_json::from_str(&dismiss_req.body).unwrap();
+    assert_eq!(dismiss_body["id"], 12);
+    assert_eq!(dismiss_body["reason"], "중복 제안");
+    assert_eq!(dismiss_body["mark_findings_wontfix"], true);
+
+    let upd_req = reqs
+        .iter()
+        .find(|r| r.path == "/api/gardener/findings/update")
+        .expect("findings update request");
+    let upd_body: serde_json::Value = serde_json::from_str(&upd_req.body).unwrap();
+    assert_eq!(upd_body["ids"], serde_json::json!([101]));
+    assert_eq!(upd_body["status"], "wontfix");
+
+    handle.abort();
+}
