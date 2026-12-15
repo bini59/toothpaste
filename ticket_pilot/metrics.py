@@ -106,7 +106,7 @@ def _records(con, rules):
     for row in con.execute(f"""SELECT kind,ts,ticket_gid,message FROM events
                                WHERE kind IN ({','.join('?' for _ in INTERVENTIONS)},'error',
                                  'conflict_rework','rework_cap')
-                                 OR (kind IN ('agent_exit','agent_timeout') AND
+                                 OR (kind IN ('agent_exit','agent_limit','agent_timeout') AND
                                     id NOT IN (SELECT exit_event FROM metric_agent_runs WHERE exit_event IS NOT NULL
                                                AND finished_at>0))""", INTERVENTIONS):
         at, kind, gid, message = timestamp(row["ts"]), row["kind"], row["ticket_gid"], row["message"] or ""
@@ -438,7 +438,8 @@ def _active_records(con, agents, first_tool):
         if r["kind"] == "work" and r["ticket_gid"]:
             work[r["ticket_gid"]].append((start, end, r["tool"]))
         elif r["kind"] == "review":
-            boundaries, owners = _review_windows(con, r["log"], start, end, saved, charge_setup=False)
+            boundaries, owners = _review_windows(con, r["log"], start, end, saved, charge_setup=False,
+                                                 ticket_gid=r["ticket_gid"])
             for i, gid in enumerate(owners):
                 share_end = boundaries[i + 1] if i + 1 < len(boundaries) else end
                 if share_end > boundaries[i]:
@@ -594,7 +595,7 @@ def _values(records, start, observed_end, tool=None):
     errors = {message for kind, message in events if kind == "error"}
     work = [r for r in finished if r["kind"] == "work"]
     tracked = [r for r in work if r["has_ws_set"] is not None]
-    missing = sum(kind in ("agent_exit", "agent_timeout") for kind, _ in events)
+    missing = sum(kind in ("agent_exit", "agent_limit", "agent_timeout") for kind, _ in events)
     missing += sum(r["has_ws_set"] == 0 for r in tracked)
     values["missing_ws_set"] = _metric(missing if tracked or missing else None, len(tracked))
     conflicts = sum(kind == "conflict_rework" for kind, _ in events)

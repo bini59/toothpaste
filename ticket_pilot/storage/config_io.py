@@ -30,6 +30,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "branch_prefix": "tp/",
     "clone_root": "~/tp-work/repos",  # 프로젝트 추가 wizard clones a new repo into <clone_root>/<name> (onboard.py)
     "agent_max_min": 240,  # a ticket agent still running after this is stopped and the ticket blocked (0 = no limit)
+    "agent_max_tool_calls": 300,  # stop and block a ticket agent exceeding this many tool calls (0 = no limit)
+    "agent_max_tokens": 40_000_000,  # stop and block a ticket agent exceeding this many total tokens (0 = no limit)
     "agent_asana_write": True,  # chat / ticket agents may write to Asana through `tp asana` (asana_write.py, TP-97)
     "git_user": "",
     "owner_name": "the user",  # who the agent prompts address ({{OWNER}}, runner.launch)
@@ -37,7 +39,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "dashboard_port": 43032,
     "cors_origins": [],  # extra allowed browser Origins for remote PWA / CORS requests
     "theme": "light",  # dashboard theme id (themes.py): a built-in, a ~/tp-work/themes file stem, or auto
-    "review": {"max_rework_rounds": 3},
+    "review": {"max_rework_rounds": 3, "max_parallel": 2},
     "check": {"timeout_min": 10, "max_parallel": 2},
     "release": {"weekdays": [0, 1, 2, 3, 4], "at": "10:00", "window_min": 120, "timezone": "Asia/Seoul",
                 "staging_branch": "staging", "main_branch": "main", "retarget_since": ""},

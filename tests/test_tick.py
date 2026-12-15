@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from ticket_pilot import accounts, automation, cli, config as G, gardener, maintenance, precheck, runner, tick, wake
+from ticket_pilot import accounts, automation, cli, config as G, gardener, maintenance, metrics_usage, precheck, review, runner, tick, wake
 from ticket_pilot import runtime
 from ticket_pilot.storage import config_io
 from ticket_pilot.storage import db as storage_db
@@ -36,10 +36,12 @@ class ScheduleTest(unittest.TestCase):
         self.launch = mock.Mock(return_value="new-handle")
         self.on_timeout = mock.Mock()
 
-    def advance(self, snapshot, history=(), *, only=(), force=False, wake=()):
+    def advance(self, snapshot, history=(), *, only=(), force=False, wake=(),
+                review_max_parallel=1, review_targets=None):
         return automation.advance(snapshot, history, only=only, force=force, wake=wake, clock=lambda: AT,
                                   runner=self.runner, precheck=self.precheck, launch=self.launch,
-                                  on_timeout=self.on_timeout)
+                                  on_timeout=self.on_timeout, review_max_parallel=review_max_parallel,
+                                  review_targets=review_targets)
 
     def test_due_at_interval_minus_thirty_seconds_and_explicit_selection(self):
         last = (AT - timedelta(seconds=270)).isoformat()
@@ -103,6 +105,114 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(history[0]["handle"], "7")
         self.assertEqual([(row["handle"], row["status"]) for row in history[-2:]],
                          [("old-handle", "failed (None)"), ("new-handle", "running")])
+
+    def test_parallel_review_respects_max_parallel_and_deduplicates_pr_head(self):
+        pr1 = {"pr_url": "https://github.com/o/r/pull/1", "head_sha": "1" * 40, "ticket": "APP-1"}
+        pr2 = {"pr_url": "https://github.com/o/r/pull/2", "head_sha": "2" * 40, "ticket": "APP-2"}
+        pr3 = {"pr_url": "https://github.com/o/r/pull/3", "head_sha": "3" * 40, "ticket": "APP-3"}
+        queue = [pr1, pr2, pr3]
+        self.precheck.return_value = 0
+        self.launch.side_effect = ["h1", "h2", "h3"]
+
+        # Slot cap = 2: launches PR1 and PR2 only.
+        snap, hist = self.advance({}, only=["review"], force=True, review_max_parallel=2, review_targets=lambda: queue)
+        self.assertEqual(self.launch.call_args_list, [
+            mock.call("review", "automation_review.md", pr1),
+            mock.call("review", "automation_review.md", pr2),
+        ])
+        rev_sum = snap["items"][1]["usageSummary"]
+        self.assertEqual(rev_sum["lastRunStatus"], "running")
+        self.assertEqual(rev_sum["knownRuns"], 2)
+        self.assertEqual(rev_sum["handles"], [
+            {"handle": "h1", "pr_url": pr1["pr_url"], "head_sha": pr1["head_sha"], "ticket": "APP-1"},
+            {"handle": "h2", "pr_url": pr2["pr_url"], "head_sha": pr2["head_sha"], "ticket": "APP-2"},
+        ])
+
+        # Both alive -> slots == 0, precheck must not run.
+        self.precheck.reset_mock()
+        self.launch.reset_mock()
+        self.runner.agent_state.side_effect = [(True, None), (True, None)]
+        self.runner.started_at.side_effect = [AT.timestamp(), AT.timestamp()]
+        snap, hist = self.advance(snap, hist, only=["review"], force=True, review_max_parallel=2,
+                                  review_targets=lambda: queue)
+        self.precheck.assert_not_called()
+        self.launch.assert_not_called()
+
+        # PR1 finishes while PR2 is still running -> PR1 reaped, PR2 deduplicated, PR3 launches in freed slot.
+        self.runner.agent_state.side_effect = [(False, 0), (True, None)]
+        self.runner.started_at.side_effect = [AT.timestamp(), AT.timestamp()]
+        snap, hist = self.advance(snap, hist, only=["review"], force=True, review_max_parallel=2,
+                                  review_targets=lambda: [pr2, pr3])
+        self.precheck.assert_called_once_with("review")
+        self.launch.assert_called_once_with("review", "automation_review.md", pr3)
+        rev_sum = snap["items"][1]["usageSummary"]
+        self.assertEqual(rev_sum["lastRunStatus"], "running")
+        self.assertEqual(rev_sum["knownRuns"], 3)
+        self.assertEqual([e["handle"] for e in rev_sum["handles"]], ["h2", "h3"])
+        self.assertEqual([(r["handle"], r["status"]) for r in hist], [
+            ("h1", "completed"), ("h2", "running"), ("h3", "running"),
+        ])
+
+        # With a free slot and only in-flight PR2 in queue, no duplicate process is launched.
+        self.precheck.reset_mock()
+        self.launch.reset_mock()
+        self.runner.agent_state.side_effect = [(True, None), (False, 0)]
+        self.runner.started_at.side_effect = [AT.timestamp(), AT.timestamp()]
+        snap, hist = self.advance(snap, hist, only=["review"], force=True, review_max_parallel=2,
+                                  review_targets=lambda: [pr2])
+        self.precheck.assert_called_once_with("review")
+        self.launch.assert_not_called()
+        self.assertEqual([e["handle"] for e in snap["items"][1]["usageSummary"]["handles"]], ["h2"])
+        self.assertEqual(snap["items"][1]["usageSummary"]["lastRunStatus"], "running")
+
+    def test_parallel_review_reaps_timed_out_handle_individually_and_uses_freed_slot(self):
+        pr1 = {"pr_url": "https://github.com/o/r/pull/1", "head_sha": "1" * 40, "ticket": "APP-1"}
+        pr2 = {"pr_url": "https://github.com/o/r/pull/2", "head_sha": "2" * 40, "ticket": "APP-2"}
+        pr3 = {"pr_url": "https://github.com/o/r/pull/3", "head_sha": "3" * 40, "ticket": "APP-3"}
+        snapshot = {"items": [{"automationId": "review", "usageSummary": {
+            "knownRuns": 2,
+            "lastRunStatus": "running",
+            "handles": [
+                {"handle": "h1", "pr_url": pr1["pr_url"], "head_sha": pr1["head_sha"], "ticket": "APP-1"},
+                {"handle": "h2", "pr_url": pr2["pr_url"], "head_sha": pr2["head_sha"], "ticket": "APP-2"},
+            ],
+        }}]}
+        history = [
+            {"automationId": "review", "handle": "h1", "status": "running"},
+            {"automationId": "review", "handle": "h2", "status": "running"},
+        ]
+        self.runner.agent_state.side_effect = [(True, None), (True, None)]
+        self.runner.started_at.side_effect = [AT.timestamp() - 3601, AT.timestamp() - 60]
+        self.precheck.return_value = 0
+        self.launch.return_value = "h3"
+
+        snap, hist = self.advance(snapshot, history, only=["review"], force=True, review_max_parallel=2,
+                                  review_targets=lambda: [pr2, pr3])
+
+        self.runner.stop.assert_called_once_with("h1")
+        self.on_timeout.assert_called_once_with("review")
+        self.launch.assert_called_once_with("review", "automation_review.md", pr3)
+        self.assertEqual([e["handle"] for e in snap["items"][1]["usageSummary"]["handles"]], ["h2", "h3"])
+        self.assertEqual([(r["handle"], r["status"]) for r in hist], [
+            ("h1", "failed (None)"), ("h2", "running"), ("h3", "running"),
+        ])
+
+    def test_parallel_review_keeps_running_status_when_precheck_skips_with_active_handle(self):
+        pr1 = {"pr_url": "https://github.com/o/r/pull/1", "head_sha": "1" * 40}
+        snapshot = {"items": [{"automationId": "review", "usageSummary": {
+            "knownRuns": 1,
+            "lastRunStatus": "running",
+            "handles": [{"handle": "h1", "pr_url": pr1["pr_url"], "head_sha": pr1["head_sha"]}],
+        }}]}
+        self.runner.agent_state.return_value = (True, None)
+        self.runner.started_at.return_value = AT.timestamp()
+        self.precheck.return_value = 1
+
+        snap, _ = self.advance(snapshot, [], only=["review"], force=True, review_max_parallel=2,
+                               review_targets=lambda: [])
+        self.precheck.assert_called_once_with("review")
+        self.assertEqual(snap["items"][1]["usageSummary"]["lastRunStatus"], "running")
+        self.assertEqual(len(snap["items"][1]["usageSummary"]["handles"]), 1)
 
 
 class CliTest(unittest.TestCase):
@@ -205,7 +315,15 @@ class CliTest(unittest.TestCase):
                 return 3, "cleanup queue: 0"
             return 1, "gardener queue: 0"
 
+        review_item = {
+            "pr_url": "https://github.com/org/app/pull/1",
+            "head_sha": "a" * 40,
+            "ticket": "APP-1",
+            "ticket_gid": "T-1",
+            "number": 1,
+        }
         with mock.patch.object(precheck, "run", side_effect=fake_precheck) as run_fn, \
+                mock.patch.object(tick.review, "review_queue", return_value=[review_item]), \
                 mock.patch.object(tick.subprocess, "run") as cold_subproc, \
                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
             cli.main(["tick", "--force"])
@@ -221,13 +339,15 @@ class CliTest(unittest.TestCase):
             "gardener: precheck exit 1 gardener queue: 0",
         ])
         self.assertIn("RuntimeError: diff crashed", err.getvalue())
-        launch.assert_called_once_with(str(runtime.ROOT), (runtime.ROOT / "prompts/automation_review.md").read_text(),
+        expected_prompt = review.render_review_prompt((runtime.ROOT / "prompts/automation_review.md").read_text(), review_item)
+        launch.assert_called_once_with(str(runtime.ROOT), expected_prompt,
                                        "auto-review", role="review", wake_targets=("review",))
         handle = launch.return_value
         notion_worker.assert_called_once_with(con)
         maint.assert_called_once_with()
         self.assertEqual(lock_free_on_maintenance, [True])
-        self.assertEqual(con.execute("SELECT handle, kind FROM metric_agent_runs").fetchone()[:], (handle, "review"))
+        self.assertEqual(con.execute("SELECT handle, kind, ticket_gid FROM metric_agent_runs").fetchone()[:],
+                         (handle, "review", "T-1"))
         self.assertEqual([tuple(r) for r in con.execute("SELECT kind, message FROM events")],
                          [("error", "precheck-diff: diff crashed")])
         snapshot = records.meta_get(con, "automations")
@@ -237,7 +357,12 @@ class CliTest(unittest.TestCase):
                             for aid, name, _, every in automation.AUTOMATIONS],
             "items": [{"automationId": aid, "usageSummary": summary} for aid, summary in zip(IDS, [
                 {"knownRuns": 0, "lastRunStatus": "skipped_precheck"},
-                {"knownRuns": 1, "handle": handle, "lastRunStatus": "running"},
+                {"knownRuns": 1, "handles": [{
+                    "handle": handle,
+                    "pr_url": review_item["pr_url"],
+                    "head_sha": review_item["head_sha"],
+                    "ticket": "APP-1",
+                }], "lastRunStatus": "running"},
                 {"knownRuns": 0, "lastRunStatus": "precheck failed (2)"},
                 {"knownRuns": 0, "lastRunStatus": "precheck failed (3)"},
                 {"knownRuns": 0, "lastRunStatus": "skipped_precheck"},
@@ -246,7 +371,7 @@ class CliTest(unittest.TestCase):
         })
         self.assertEqual(records.meta_get(con, "automation_runs"), [
             {"automationId": "review", "name": "ticket-pilot: PR review", "startedAt": AT.isoformat(),
-             "status": "running", "handle": handle},
+             "status": "running", "handle": handle, "prUrl": review_item["pr_url"], "headSha": review_item["head_sha"]},
         ])
 
     def test_release_steps_deduplicated_within_single_tick_and_recovers_if_dispatch_fails(self):
@@ -533,3 +658,86 @@ class CliTest(unittest.TestCase):
         log_tail = gardener.read_run_log(con, run["id"])
         self.assertEqual(log_tail["log_path"], str(runner.log_path(handle)))
         self.assertIn("tick-sched", log_tail["stdout"])
+
+    def test_parallel_review_tick_launches_per_pr_and_records_metric_review_tokens(self):
+        con = self.db()
+        repo_dir = self.data / "app"
+        repo_dir.mkdir()
+        doc = config_io.effective_config({
+            "settings": {"review": {"max_rework_rounds": 3, "max_parallel": 2}},
+            "project_map": {"repos": {"app": {"path": str(repo_dir), "github": "org/app"}}},
+        })
+        G.save(con, doc, actor="test")
+        storage_db.load_map(con)
+
+        ts = AT.isoformat(timespec="seconds")
+        for idx in (1, 2):
+            gid = f"T-{idx}"
+            key = f"APP-{idx}"
+            pr_url = f"https://github.com/org/app/pull/{idx}"
+            sha = str(idx) * 40
+            con.execute(
+                "INSERT INTO tickets(gid,key,name,url,stage) VALUES(?,?,?,?,?)",
+                (gid, key, f"Task {idx}", f"https://example.test/{gid}", "pr_open"),
+            )
+            cur = con.execute(
+                "INSERT INTO runs(ticket_gid,repo,worktree_path,branch,state,ws_status,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (gid, "app", str(repo_dir), f"tp/app-{idx}", "active", "in-review", ts, ts),
+            )
+            con.execute(
+                "INSERT INTO prs(url,ticket_gid,run_id,repo,github,number,title,state,head_sha,base,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (pr_url, gid, cur.lastrowid, "app", "org/app", idx, f"PR {idx}", "OPEN", sha, "staging", ts),
+            )
+        con.commit()
+
+        # review_queue(pr_url=...) filters to a single PR.
+        with mock.patch.object(review.RC, "prepare_review_context", return_value=None):
+            single = review.review_queue(con, pr_url="https://github.com/org/app/pull/2")
+        self.assertEqual([item["pr_url"] for item in single], ["https://github.com/org/app/pull/2"])
+
+        log1 = self.data / "auto-review-1.log"
+        log2 = self.data / "auto-review-2.log"
+        launched_prompts: list[str] = []
+        handles = iter([f"1001 {log1}", f"1002 {log2}"])
+
+        def fake_launch(cwd, prompt, tag, **kwargs):
+            launched_prompts.append(prompt)
+            h = next(handles)
+            p = Path(h.split(" ", 1)[1])
+            p.write_text("ok")
+            Path(f"{p}.json").write_text(json.dumps({"started": AT.timestamp(), "agent": "codex"}))
+            return h
+
+        self.enterContext(mock.patch.object(tick, "start_maintenance"))
+        self.enterContext(mock.patch.object(tick.notion_stages, "start_worker"))
+        with mock.patch.object(precheck, "run", return_value=(0, "review queue: 2")), \
+                mock.patch.object(review.RC, "prepare_review_context", return_value=None), \
+                mock.patch.object(tick.runner, "launch", side_effect=fake_launch), \
+                contextlib.redirect_stdout(io.StringIO()):
+            tick.run_tick(only=("review",), force=True)
+
+        self.assertEqual(len(launched_prompts), 2)
+        self.assertIn("--pr https://github.com/org/app/pull/1", launched_prompts[0])
+        self.assertNotIn("https://github.com/org/app/pull/2", launched_prompts[0])
+        self.assertIn("--pr https://github.com/org/app/pull/2", launched_prompts[1])
+        self.assertNotIn("https://github.com/org/app/pull/1", launched_prompts[1])
+
+        # Simulate review 1 calling review-start, review 2 finishing without review-start (falls back to ticket_gid).
+        with mock.patch.dict(os.environ, {"TP_AGENT": "auto-review", "TP_REVIEW_LOG": str(log1)}):
+            metrics_usage.start_review(con, "https://github.com/org/app/pull/1")
+        for p in (log1, log2):
+            Path(f"{p}.exit").write_text("0\n")
+
+        def fake_measure(log, meta, start, end, boundaries=(), owners=(), decode_zst=True):
+            counts = (100, 200, 50, 25) if log == log1 else (300, 400, 60, 40)
+            shares = {owner: counts for owner in owners}
+            return "codex", counts, 3, [0, 0, 0], shares, 0, 0
+
+        with mock.patch.object(metrics_usage.runner, "running", return_value=False), \
+                mock.patch.object(metrics_usage, "measure", side_effect=fake_measure):
+            metrics_usage.collect(con)
+
+        rows = dict(con.execute("SELECT ticket_gid, tokens FROM metric_review_tokens ORDER BY ticket_gid").fetchall())
+        self.assertEqual(rows, {"T-1": 375, "T-2": 800})

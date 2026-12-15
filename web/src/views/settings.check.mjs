@@ -16,3 +16,11 @@ for (const [file, name] of [
   if (missing.length) throw new Error(`settings check failed: ${name} menu without content: ${missing.join(", ")}`);
   console.log(`settings check ok: ${name}`);
 }
+
+const globalSrc = readFileSync(new URL("./settings/GlobalSettings.tsx", import.meta.url), "utf8");
+for (const key of ["review.max_parallel", "review.max_rework_rounds"]) {
+  if (!globalSrc.includes(key)) {
+    throw new Error(`settings check failed: GlobalSettings.tsx missing ${key}`);
+  }
+}
+console.log("settings check ok: review settings");

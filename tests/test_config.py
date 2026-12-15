@@ -87,7 +87,8 @@ def old_repo_rules(st):
 
 
 # settings added after the pre-TP-49 files (local runner, milestones): an imported file without them reads the code defaults
-RUNNER_KEYS = ("asana_enabled", "worktree_root", "clone_root", "branch_prefix", "agent_max_min", "milestone_tag", "agent_asana_write",
+RUNNER_KEYS = ("asana_enabled", "worktree_root", "clone_root", "branch_prefix", "agent_max_min", "agent_max_tool_calls",
+               "agent_max_tokens", "milestone_tag", "agent_asana_write",
                "owner_name", "instance_name", "cors_origins", "lan_share", "theme", "agents", "agent_instructions", "update", "skills", "garden",
                "notifications")
 
@@ -98,7 +99,9 @@ def tp91(pm):
 
 
 def with_runner_defaults(st):
-    return {**{k: config_io.DEFAULT_SETTINGS[k] for k in RUNNER_KEYS}, **st}
+    out = {**{k: config_io.DEFAULT_SETTINGS[k] for k in RUNNER_KEYS}, **st}
+    out["review"] = {**config_io.DEFAULT_SETTINGS["review"], **(st.get("review") or {})}
+    return out
 
 
 class ConfigTest(unittest.TestCase):
@@ -201,6 +204,7 @@ class ConfigTest(unittest.TestCase):
         st = config_runtime.settings()
         self.assertEqual(st["max_active_runs"], 3)
         self.assertEqual(st["review"]["max_rework_rounds"], 3)
+        self.assertEqual(st["review"]["max_parallel"], 2)
         self.assertEqual((st["check"]["timeout_min"], st["check"]["max_parallel"]), (10, 2))
         self.assertEqual(st["dashboard_port"], 43032)
         self.assertEqual(config_runtime.repo_rules(), {})
@@ -245,6 +249,7 @@ class ConfigTest(unittest.TestCase):
         st = config_runtime.settings()
         self.assertEqual((st["max_active_runs"], st["check"]["timeout_min"], st["check"]["max_parallel"]), (5, 3, 2))
         self.assertEqual(st["review"]["max_rework_rounds"], 3)
+        self.assertEqual(st["review"]["max_parallel"], 2)
 
     # ------------------------------------------------------------ validation
     def test_invalid_values_are_not_saved(self):
@@ -261,6 +266,10 @@ class ConfigTest(unittest.TestCase):
                ("repo.shop.checks", [{"name": "a", "cmd": "b", "env": "x"}], "모르는 키"),
                ("repo.shop.ci", True, "같이 쓸 수 없어요"), ("repo.shop.path", str(self.tmp / "gone"), "폴더가 없어요"),
                ("repo.shop.review.max_rework_rounds", 50, "0~20"),
+               ("global.review.max_parallel", 0, "1~8"),
+               ("global.review.max_parallel", 9, "1~8"),
+               ("global.review.max_parallel", True, "1~8"),
+               ("global.review.max_parallel", "2", "1~8"),
                ("repo.site.depends_on", "shop", "목록"), ("repo.site.depends_on", ["ghost"], "레포 목록"),
                ("repo.site.depends_on", ["site"], "자기 자신"), ("repo.site.depends_on", ["shop", "shop"], "두 번"),
                ("global.update.check_min", 9, "10~10080"), ("global.update.auto", "yes", "true 또는 false"),
@@ -292,6 +301,10 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config_runtime.settings()["skills"], {"bundled": []})
         G.set_path("global.skills.bundled", ["pstack"])
         self.assertEqual(config_runtime.settings()["skills"], {"bundled": ["pstack"]})
+        G.set_path("global.review.max_parallel", 3)
+        self.assertEqual(config_runtime.settings()["review"]["max_parallel"], 3)
+        G.set_path("global.review.max_parallel", 1)
+        self.assertEqual(config_runtime.settings()["review"]["max_parallel"], 1)
 
     def test_depends_on_reaches_diff_queue(self):
         from ticket_pilot import diffs as F
@@ -564,6 +577,22 @@ class ConfigTest(unittest.TestCase):
         for level in ("urgent", "info", "action"):
             G.set_path("global.notifications.push_min_priority", level)
             self.assertEqual(G.get("global.notifications.push_min_priority"), level)
+
+    def test_agent_runaway_guardrail_settings_validation(self):
+        self.assertEqual(G.get("global.agent_max_tool_calls"), 300)
+        self.assertEqual(G.get("global.agent_max_tokens"), 40_000_000)
+
+        for key, valid_vals, bad_vals in (
+            ("global.agent_max_tool_calls", (0, 1, 500, 10_000), (-1, 10_001, True, "300", 1.5)),
+            ("global.agent_max_tokens", (0, 1_000_000, 1_000_000_000), (-1, 1_000_000_001, False, "100", 1.5)),
+        ):
+            for val in valid_vals:
+                G.set_path(key, val)
+                self.assertEqual(G.get(key), val)
+            for bad in bad_vals:
+                with self.assertRaises(G.ConfigError) as ctx:
+                    G.set_path(key, bad)
+                self.assertTrue(any(key in e for e in ctx.exception.errors), ctx.exception.errors)
 
 
 if __name__ == "__main__":

@@ -281,14 +281,14 @@ Notion 하위 티켓을 만들 때는 같은 작업 DB의 부모 키(`NT-…`), 
 **단계**(보드에 보이는 이름)
 - 대기: 투입 대기, 레포 선택 필요, 매핑 없음(프로젝트에 연결된 레포 없음), 선행 작업 대기, 수정 대기, 충돌 대기, 작업 완료 대기(마일스톤).
 - 작업 중: 투입됨, 작업 중, 하위작업 진행 중(마일스톤).
-- **막힘**에는 에이전트의 질문, 규칙 위반, 시간 초과와 Notion 마일스톤의 **마일스톤 연결 확인**, **staging 설정 필요**가 표시됩니다. `tp guide blocked`.
+- **막힘**에는 에이전트의 질문, 규칙 위반, 시간·툴콜·토큰 상한 초과와 Notion 마일스톤의 **마일스톤 연결 확인**, **staging 설정 필요**가 표시됩니다. `tp guide blocked`.
 - PR / 리뷰 대기: 에이전트 완료, 리뷰 대기.
 - 리뷰 완료: AI 리뷰 통과, staging 머지 중.
 - 배포 대기: staging에 들어감, 머지됨, 배포 중, 마일스톤에 합침.
 - 완료: 프로덕션에서 확인됨. 그 밖에 닫힘(배정 해제, 완료됨), 건너뜀, 미투입.
 
 동시에 일하는 티켓 수는 설정 `max_active_runs`(기본 3)까지이고, 이미 투입된 에이전트가 막히면 답장하거나 그만둘 때까지 자리를 차지합니다. 충돌 수정과 리뷰 수정이 새 티켓보다 먼저 자리를 받아요.
-에이전트가 `agent_max_min`(기본 240분)보다 오래 돌면 멈추고 막힘이 됩니다.
+에이전트가 `agent_max_min`(기본 240분), `agent_max_tool_calls`(기본 300회), `agent_max_tokens`(기본 40,000,000토큰) 중 하나를 넘기면 안전하게 중단되고 막힘이 됩니다(각 항목 `0` = 제한 없음).
 
 **여러 레포에 걸친 티켓**: 프로젝트에 레포가 여럿이면 티켓은 "레포 선택 필요"가 됩니다. 자동화가 확실한 경우에만 레포를
 고르고, 애매하면 사람이 보드 카드의 레포 선택에서 고릅니다(`tp assign <키> <레포>`). 한 티켓은 한 레포에서만 작업해요.
@@ -367,6 +367,8 @@ AI 리뷰, 수정 라운드 상한, tp 검사, 사유를 적고 승인하기.
 
 - 에이전트가 PR을 열고 리뷰 준비를 알리면 리뷰 자동화가 새 head 커밋을 리뷰하고 결과를 PR 댓글과 대시보드에 남깁니다.
   판정은 괜찮음(approve), 수정 필요(changes), 막힘(blocked)입니다.
+- **리뷰 컨텍스트 프리패치**: `tp precheck-review` / `tp review-queue --json` 시점에 대기 PR의 메타(`title`, `body`, 변경 파일·커밋), diff(1라운드는 전체 diff, 2라운드 이상은 직전 리뷰 head 이후 증분 diff, 초대형 diff는 상한 절단 및 생략 안내 포함), 원본 브리프, 이전 리뷰, `tp 검사` 요약을 `data/reviews/context/` 번들 파일로 미리 1회 저장하고 큐 항목의 `context_file`로 넘겨 리뷰어가 `gh pr view` / `gh pr diff`를 반복 호출하지 않도록 해요(수집 실패 시 `context_file: null`로 기존 경로로 폴백).
+- **PR별 병렬 리뷰**: 설정 `review.max_parallel`(기본 2, 1~8)만큼 PR당 1개의 리뷰 에이전트를 병렬 실행해요. 진행 중인 `(PR, head 커밋)` 핸들을 추적해 같은 커밋의 중복 실행을 막고, 완료·타임아웃된 핸들은 개별 정리하며, 리뷰가 진행 중이어도 남은 슬롯이 있으면 새로 올라온 PR을 스캔·리뷰해요(`1`이면 한 번에 1건씩 실행). `tp review-queue --json --pr <PR URL>`로 단일 PR 항목만 조회할 수 있어요.
 - **구조화 지적(`review_findings`)**: AI 리뷰의 ```` ```findings ```` 블록(또는 `--findings` 파일)은 `tp review-save`가 파싱해 `review_findings` 테이블에 PR 단위로 중복 없이 저장하며, GitHub PR 댓글 게시 전에는 본문에서 제거해 원시 JSON을 노출하지 않아요. `tp review-findings list|summary|update`로 미해결(`open`) 지적을 조회·집계하고 `encoded` / `wontfix` 상태로 갱신할 수 있어요.
 - **수정 필요** → 수정 대기 → 에이전트가 같은 worktree에서 리뷰를 받아 고치고 push → 새 head를 다시 리뷰(지난 리뷰 이후 바뀐 부분만).
 - **수정 라운드 상한**: 설정 `review.max_rework_rounds`(기본 3, 0 = 무제한, 레포 리뷰 설정에서 따로 정할 수 있음)번 고친 뒤에도 수정 필요가 나오면 사람에게 막힘으로 넘어옵니다.
@@ -550,9 +552,8 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
 - **안 됨**: PR 머지, main/master/staging/production 같은 base 브랜치에 push, force-push, 배포, 프로덕션 데이터나 secret 변경.
   base 브랜치 push와 실행 중 머지는 매 스캔에서 검사되고 규칙 위반으로 막힙니다.
 - **상태 변경은 대시보드에서**: 승인, 배포, 마일스톤 작업 완료, 그만두기, 건너뛰기는 사람이 대시보드에서 합니다. 에이전트가 대신 누르지 않아요.
-- **티켓 에이전트**: 자기 worktree에서만 작업하고, draft PR을 연 뒤 `tp ws-set --status in-review --comment "PR #<n> ready: ..."`로
-  끝을 알립니다. 사람의 결정이 필요하면 `tp ws-set --status todo --comment "BLOCKED: <질문>"`을 남기고 멈춥니다.
-- 티켓 화면을 확인할 때는 worktree에서 `tp dev start --worktree .`을 실행해요. 레포 설정이나 package.json에서 명령과 포트를 찾고,
+- **티켓 에이전트**: 자기 worktree에서만 작업하고, PR을 열기 전 셀프 리뷰는 소형·저위험 변경(변경 파일 3개 이하·총 100줄 이하, 인증/결제/마이그레이션/CI·배포 설정 제외)에서는 서브에이전트를 띄우지 않고 직접 diff만 확인하며 중·대형 또는 고위험 변경에서만 서브에이전트 셀프 리뷰를 수행합니다. draft PR을 열고 push한 뒤에는 GitHub CI 완료를 직접 기다리지 않고(`gh pr checks --watch` 등 생략, 호스트 `tp check`가 자동 추적) 바로 `tp ws-set --status in-review --comment "PR #<n> ready: ..."`로 끝을 알립니다. 사람의 결정이 필요하면 `tp ws-set --status todo --comment "BLOCKED: <질문>"`을 남기고 멈춥니다.
+- 티켓 화면을 확인할 때는 직접 서버를 띄워 `sleep` 폴링 루프를 돌리지 말고 먼저 worktree에서 `tp dev start --worktree .`을 실행해요. 레포 설정이나 package.json에서 명령과 포트를 찾고,
   같은 worktree에서 tp가 띄운 서버가 있으면 재사용해요. `--port N`으로 원하는 포트를 지정할 수 있고, 다른 프로세스가 사용 중이면 빈 포트를 골라요.
   포트가 열리면 URL, 포트, `data/dev/` 아래의 로그 경로를 출력해요. 60초 안에 열리지 않으면 로그 경로와 함께 실패를 알려요.
   worktree에 `.nvmrc`가 있으면 nvm에 설치된 버전 중 조건에 맞는 최신 버전을 사용해요. nvm에 없어도 현재 Node 버전이 맞으면 그대로 써요.
