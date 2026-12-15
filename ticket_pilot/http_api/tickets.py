@@ -90,21 +90,26 @@ def _state(con) -> dict:
                 p["direct_deploy_error"] = errors.get("direct")
         elif p["url"] in staged_urls and MS.awaiting_next_round(con, p["ticket_gid"]):
             p["awaiting_milestone_round"] = True
+    repo_rows = rows("SELECT * FROM repos")
+    releases = rows("SELECT * FROM releases ORDER BY id DESC LIMIT 100")
+    for rel in releases:
+        rel["bump"] = D.release_bump(rel)
     return {
         "meta": {"last_sync": meta_get(con, "last_sync"), "last_scan": meta_get(con, "last_scan"),
                  "settings": settings(),
                  "release_hold": bool(meta_get(con, "release_hold", False)),
                  "next_release_at": R.next_release_at().isoformat(),
                  "rules": rules, "modes": D.MODES, "last_diff_scan": meta_get(con, "last_diff_scan"),
+                 "repo_versions": D.current_repo_versions(con, rules, repo_rows),
                  "version": version(con)},
         "staging_diffs": rows("SELECT * FROM staging_diffs ORDER BY repo"),
         "tickets": tickets,
         "runs": rows("SELECT id,ticket_gid,repo,worktree_name,worktree_path,branch,terminal,ws_status,ws_comment,block_reason,state,origin,created_at,updated_at FROM runs"),
         "prs": prs,
         "staged_pr_urls": staged_pr_urls,
-        "repos": [{**r, **factory_repo(r["name"])} for r in rows("SELECT * FROM repos")],
+        "repos": [{**r, **factory_repo(r["name"])} for r in repo_rows],
         "project_map": rows("SELECT * FROM project_map"),
-        "releases": rows("SELECT * FROM releases ORDER BY id DESC LIMIT 100"),
+        "releases": releases,
         "dev_servers": DS.status(con),
     }
 
@@ -265,7 +270,8 @@ def post_check_override(req, body):
 
 def post_deploy(req, body):
     # only records the request; the host prechecks (every 5 min) run it
-    D.request_deploy(body["mode"], body.get("ticket") or None, body.get("repo") or None, pr_url=body.get("pr_url"))
+    D.request_deploy(body["mode"], body.get("ticket") or None, body.get("repo") or None,
+                     pr_url=body.get("pr_url"), bump=body.get("bump"))
     wake.notify(("release",), reason="http:deploy")
     return req._send(200, {"ok": True})
 

@@ -61,6 +61,7 @@ export type {
   SystemJobLog,
   SystemJobsResponse,
   UpdateInfo,
+  VersionBump,
 } from "./types/ops";
 export type {
   CheckRow,
