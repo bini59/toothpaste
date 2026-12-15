@@ -1,4 +1,6 @@
-import { Button, Card } from "../ui";
+import { useState } from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
+import { Badge, Button, Card } from "../ui";
 import { ConfirmButton } from "../components/ConfirmButton";
 import { DevServerPanel } from "../components/DevServer";
 import { StageBadge } from "../components/StageBadge";
@@ -23,7 +25,15 @@ interface Props {
 
 const colOf = (stage: Stage) => MILESTONE_COLS.findIndex((c) => c.stages.includes(stage));
 const counts = (m: Milestone) => MILESTONE_COLS.map((_, i) => m.subtasks.filter((t) => colOf(t.stage) === i).length);
-const finished = (m: Milestone) => m.ms.length > 0 && m.ms.every((t) => t.stage === "done");
+const isMsTerminal = (stage: Stage) => stage === "done" || stage === "closed";
+const isSubtaskTerminal = (stage: Stage) => stage === "done" || stage === "closed" || stage === "skipped";
+/** @testonly */
+export const isMilestoneVisible = (m: Milestone) => m.subtasks.length > 0 || m.ms.length > 0;
+/** @testonly */
+export const isMilestoneFinished = (m: Milestone) =>
+  (m.ms.length > 0 || m.subtasks.length > 0)
+  && m.ms.every((t) => isMsTerminal(t.stage))
+  && m.subtasks.every((t) => isSubtaskTerminal(t.stage));
 
 function Progress({ m }: { m: Milestone }) {
   const n = counts(m);
@@ -58,14 +68,32 @@ function RepoBadges({ m }: { m: Milestone }) {
   );
 }
 
-/** #milestones: every milestone. With project (프로젝트 마일스톤 탭, TP-88/TP-91): those with a ticket in that project
- * (same test as 전체 티켓) */
+function MilestoneCard({ m }: { m: Milestone }) {
+  return (
+    <a href={`#milestones/${encodeURIComponent(m.gid)}`} className="block rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+      <Card className="h-full p-4 transition-colors hover:border-primary">
+        <div className="text-xs font-medium text-text-muted">{m.project || "-"}</div>
+        <div className="my-1.5 text-base font-bold leading-snug text-text-main">{m.name}</div>
+        <div className="mb-3">
+          <RepoBadges m={m} />
+        </div>
+        <Progress m={m} />
+      </Card>
+    </a>
+  );
+}
+
+/** #milestones: milestones with my subtasks or repo milestone tickets. With project (프로젝트 마일스톤 탭, TP-88/TP-91):
+ * those with a ticket in that project (same test as 전체 티켓). Completed/closed milestones live in a collapsed section. */
 export function List({ s, I, project }: { s: State; I?: Index; project?: Project }) {
-  const list = milestones(s)
+  const [showFinished, setShowFinished] = useState(false);
+  const visible = milestones(s)
+    .filter((m) => isMilestoneVisible(m))
     .filter((m) => !project || !I || [...m.ms, ...m.subtasks].some((t) => inProject(s, I, t, project))
-      || s.tickets.some((t) => t.gid === m.gid && inProject(s, I, t, project)))
-    .sort((a, b) => Number(finished(a)) - Number(finished(b)) || a.name.localeCompare(b.name));
-  if (!list.length)
+      || s.tickets.some((t) => t.gid === m.gid && inProject(s, I, t, project)));
+  const active = visible.filter((m) => !isMilestoneFinished(m)).sort((a, b) => a.name.localeCompare(b.name));
+  const doneList = visible.filter((m) => isMilestoneFinished(m)).sort((a, b) => a.name.localeCompare(b.name));
+  if (!active.length && !doneList.length)
     return (
       <p className="p-5 text-center text-sm text-text-muted">
         {project ? "이 프로젝트의 마일스톤이 없어요." : "아직 마일스톤이 없어요."}{" "}
@@ -75,26 +103,49 @@ export function List({ s, I, project }: { s: State; I?: Index; project?: Project
       </p>
     );
   return (
-    <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-      {list.map((m) => (
-        <a key={m.gid} href={`#milestones/${encodeURIComponent(m.gid)}`} className="block rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-primary">
-          <Card className="h-full p-4 transition-colors hover:border-primary">
-            <div className="text-xs font-medium text-text-muted">{m.project || "-"}</div>
-            <div className="my-1.5 text-base font-bold leading-snug text-text-main">{m.name}</div>
-            <div className="mb-3">
-              <RepoBadges m={m} />
-            </div>
-            <Progress m={m} />
+    <>
+      {active.length > 0 ? (
+        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+          {active.map((m) => <MilestoneCard key={m.gid} m={m} />)}
+        </div>
+      ) : (
+        <p className="p-4 text-center text-sm text-text-muted">진행 중인 마일스톤이 없어요.</p>
+      )}
+      {doneList.length > 0 && (
+        <section aria-label="완료 · 닫힘 마일스톤" className="mt-6">
+          <Card className="overflow-hidden">
+            <button
+              type="button"
+              aria-expanded={showFinished}
+              onClick={() => setShowFinished((v) => !v)}
+              className="flex w-full cursor-pointer items-center gap-2 px-4 py-3 text-left outline-none transition-colors hover:bg-grey-50 focus-visible:ring-2 focus-visible:ring-primary-200"
+            >
+              {showFinished ? (
+                <ChevronDown className="h-4 w-4 shrink-0 text-text-muted" aria-hidden />
+              ) : (
+                <ChevronRight className="h-4 w-4 shrink-0 text-text-muted" aria-hidden />
+              )}
+              <span className="text-sm font-bold text-text-main">완료 · 닫힘 마일스톤</span>
+              <Badge status="draft">{doneList.length}</Badge>
+              {!showFinished && <span className="ml-auto text-xs text-text-muted">눌러서 펼치기</span>}
+            </button>
+            {showFinished && (
+              <div className="border-t border-border p-4">
+                <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+                  {doneList.map((m) => <MilestoneCard key={m.gid} m={m} />)}
+                </div>
+              </div>
+            )}
           </Card>
-        </a>
-      ))}
-    </div>
+        </section>
+      )}
+    </>
   );
 }
 
 /** 마일스톤 작업 완료: until the owner presses it the milestone waits in 대기 (no PR, review or staging approval) */
 function DoneButton({ m, I, onMilestoneDone }: { m: Milestone; I: Index; onMilestoneDone: Props["onMilestoneDone"] }) {
-  const open = m.ms.filter((t) => !t.completed);
+  const open = m.ms.filter((t) => !t.completed && t.stage !== "closed");
   if (!open.length) return null;
   const doneAt = open.find((t) => t.ms_done_at)?.ms_done_at;
   const busy = busySubtasks(m, I);
@@ -173,14 +224,14 @@ function Detail({ m, ...p }: Props & { m: Milestone }) {
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">{m.ms.map(card)}</div>
         </section>
       )}
-      {m.ms.some((t) => !t.completed) && (
+      {m.ms.some((t) => !t.completed && t.stage !== "closed") && (
         <section className="mb-6">
           <h3 className="mx-1 mb-2 text-sm font-semibold text-text-main">dev 서버</h3>
           <p className="mx-1 mb-3 text-xs text-text-muted">
             레포마다 <code>{branch}</code> 브랜치로 dev 서버를 띄워 하위작업을 합쳐서 확인해요. 띄우기 전에 .env와 포트를 점검해요.
           </p>
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-            {m.ms.filter((t) => !t.completed).map((t) => <DevServerPanel key={t.gid} t={t} s={s} onReload={p.onReload} />)}
+            {m.ms.filter((t) => !t.completed && t.stage !== "closed").map((t) => <DevServerPanel key={t.gid} t={t} s={s} onReload={p.onReload} />)}
           </div>
         </section>
       )}
