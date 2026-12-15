@@ -4144,47 +4144,62 @@ impl DesktopShell {
                 self.chat_state.live_turn = None;
                 self.chat_state.clear_pending_navigation();
                 self.chat_state.clear_transient_ui();
-                if hash == "#settings" || hash.starts_with("#settings/") {
+                if tab == "settings" || hash == "#settings" || hash.starts_with("#settings/") {
                     self.open_settings(cx);
-                    return;
                 } else if tab == "start" || hash == "#start" {
                     self.open_start(cx);
-                    return;
                 } else if tab == "update" || hash == "#update" {
                     self.open_server_update(cx);
-                    return;
-                }
-                self.route = if tab == "milestones" || hash == "#milestones" || hash.starts_with("#milestones/") {
-                    let decoded = decode_hash_segment(sub.trim());
-                    let gid = (!decoded.is_empty()).then_some(decoded);
-                    NavRoute::Milestones { milestone_gid: gid }
-                } else if tab == "release" || hash == "#release" {
-                    NavRoute::Release
-                } else if tab == "automations" || hash == "#automations" || hash.starts_with("#automations/") {
-                    let segs: Vec<String> = sub
-                        .split('/')
-                        .filter(|s| !s.is_empty())
-                        .map(decode_hash_segment)
-                        .collect();
-                    match segs.as_slice() {
-                        [first] if first == "runs" => {
-                            self.automations_state.sub_view = AutomationsSubView::Runs;
-                            if !self.automations_state.routines_loaded {
-                                self.fetch_routines_list(cx);
+                } else {
+                    self.route = if tab == "milestones" || hash == "#milestones" || hash.starts_with("#milestones/") {
+                        let decoded = decode_hash_segment(sub.trim());
+                        let gid = (!decoded.is_empty()).then_some(decoded);
+                        NavRoute::Milestones { milestone_gid: gid }
+                    } else if tab == "release" || hash == "#release" {
+                        NavRoute::Release
+                    } else if tab == "automations" || hash == "#automations" || hash.starts_with("#automations/") {
+                        let segs: Vec<String> = sub
+                            .split('/')
+                            .filter(|s| !s.is_empty())
+                            .map(decode_hash_segment)
+                            .collect();
+                        match segs.as_slice() {
+                            [first] if first == "runs" => {
+                                self.automations_state.sub_view = AutomationsSubView::Runs;
+                                if !self.automations_state.routines_loaded {
+                                    self.fetch_routines_list(cx);
+                                }
+                                self.fetch_routine_runs_list(cx);
                             }
-                            self.fetch_routine_runs_list(cx);
-                        }
-                        [rid, second, run_str] if second == "runs" => {
-                            if let Ok(run_id) = run_str.parse::<i64>() {
-                                self.automations_state.sub_view = AutomationsSubView::RunDetail {
-                                    routine_id: rid.clone(),
-                                    run_id,
-                                };
-                                self.automations_state.run_detail = None;
-                                self.automations_state.run_detail_error = None;
-                                self.automations_state.run_log_open = false;
-                                self.fetch_routine_run_detail_data(run_id, cx);
-                            } else {
+                            [rid, second, run_str] if second == "runs" => {
+                                if let Ok(run_id) = run_str.parse::<i64>() {
+                                    self.automations_state.sub_view = AutomationsSubView::RunDetail {
+                                        routine_id: rid.clone(),
+                                        run_id,
+                                    };
+                                    self.automations_state.run_detail = None;
+                                    self.automations_state.run_detail_error = None;
+                                    self.automations_state.run_log_open = false;
+                                    self.fetch_routine_run_detail_data(run_id, cx);
+                                } else {
+                                    let same = self
+                                        .automations_state
+                                        .detail_routine
+                                        .as_ref()
+                                        .is_some_and(|r| r.id == *rid);
+                                    if !same {
+                                        self.automations_state.detail_routine = None;
+                                        self.automations_state.detail_runs.clear();
+                                    }
+                                    self.automations_state.sub_view = AutomationsSubView::Detail {
+                                        routine_id: rid.clone(),
+                                    };
+                                    self.automations_state.confirm_delete_id = None;
+                                    self.automations_state.detail_error = None;
+                                    self.fetch_routine_detail_data(rid.clone(), cx);
+                                }
+                            }
+                            [rid] if rid != "new" && rid != "system" => {
                                 let same = self
                                     .automations_state
                                     .detail_routine
@@ -4201,77 +4216,60 @@ impl DesktopShell {
                                 self.automations_state.detail_error = None;
                                 self.fetch_routine_detail_data(rid.clone(), cx);
                             }
-                        }
-                        [rid] if rid != "new" && rid != "system" => {
-                            let same = self
-                                .automations_state
-                                .detail_routine
-                                .as_ref()
-                                .is_some_and(|r| r.id == *rid);
-                            if !same {
-                                self.automations_state.detail_routine = None;
-                                self.automations_state.detail_runs.clear();
+                            _ => {
+                                self.automations_state.sub_view = AutomationsSubView::List;
+                                self.automations_state.confirm_delete_id = None;
+                                self.fetch_routines_list(cx);
                             }
-                            self.automations_state.sub_view = AutomationsSubView::Detail {
-                                routine_id: rid.clone(),
-                            };
-                            self.automations_state.confirm_delete_id = None;
-                            self.automations_state.detail_error = None;
-                            self.fetch_routine_detail_data(rid.clone(), cx);
                         }
-                        _ => {
-                            self.automations_state.sub_view = AutomationsSubView::List;
-                            self.automations_state.confirm_delete_id = None;
-                            self.fetch_routines_list(cx);
+                        NavRoute::Automations
+                    } else if tab == "gardener" || hash == "#gardener" || hash.starts_with("#gardener/") {
+                        let repo = decode_hash_segment(sub.trim());
+                        apply_gardener_repo_selection(&mut self.gardener_state, repo);
+                        self.refresh_gardener_all(cx);
+                        NavRoute::Gardener
+                    } else if tab == "monitoring" || hash == "#monitoring" {
+                        NavRoute::Monitoring(MonitoringSection::Hub)
+                    } else if tab == "metrics" || hash == "#metrics" || hash.starts_with("#metrics/") {
+                        self.monitoring_state.metrics_tab = match sub.trim() {
+                            "weekly" => MetricsSubTab::Trend,
+                            "comparison" => MetricsSubTab::Comparison,
+                            "ci-cd" => MetricsSubTab::CiCd,
+                            "chat-compactions" => MetricsSubTab::ChatCompactions,
+                            _ => MetricsSubTab::Overview,
+                        };
+                        self.load_monitoring_section(MonitoringSection::Metrics, cx);
+                        NavRoute::Monitoring(MonitoringSection::Metrics)
+                    } else if tab == "reviews" || hash == "#reviews" {
+                        self.load_monitoring_section(MonitoringSection::Reviews, cx);
+                        NavRoute::Monitoring(MonitoringSection::Reviews)
+                    } else if tab == "log" || hash == "#log" {
+                        self.load_monitoring_section(MonitoringSection::Log, cx);
+                        NavRoute::Monitoring(MonitoringSection::Log)
+                    } else if tab == "jobs" || tab == "system-jobs" || hash == "#jobs" || hash.starts_with("#jobs/") {
+                        self.load_monitoring_section(MonitoringSection::SystemJobs, cx);
+                        NavRoute::Monitoring(MonitoringSection::SystemJobs)
+                    } else if tab == "history" || hash == "#history" || hash.starts_with("#history/") {
+                        let scope = decode_hash_segment(sub.trim());
+                        if scope.is_empty() {
+                            self.monitoring_state.history_scope.clear();
+                            self.monitoring_state.history_kind = ConfigHistoryKind::All;
+                        } else {
+                            self.monitoring_state.history_kind = config_scope_kind(&scope);
+                            self.monitoring_state.history_scope = scope;
                         }
-                    }
-                    NavRoute::Automations
-                } else if tab == "gardener" || hash == "#gardener" || hash.starts_with("#gardener/") {
-                    let repo = decode_hash_segment(sub.trim());
-                    apply_gardener_repo_selection(&mut self.gardener_state, repo);
-                    self.refresh_gardener_all(cx);
-                    NavRoute::Gardener
-                } else if tab == "monitoring" || hash == "#monitoring" {
-                    NavRoute::Monitoring(MonitoringSection::Hub)
-                } else if tab == "metrics" || hash == "#metrics" || hash.starts_with("#metrics/") {
-                    self.monitoring_state.metrics_tab = match sub.trim() {
-                        "weekly" => MetricsSubTab::Trend,
-                        "comparison" => MetricsSubTab::Comparison,
-                        "ci-cd" => MetricsSubTab::CiCd,
-                        "chat-compactions" => MetricsSubTab::ChatCompactions,
-                        _ => MetricsSubTab::Overview,
-                    };
-                    self.load_monitoring_section(MonitoringSection::Metrics, cx);
-                    NavRoute::Monitoring(MonitoringSection::Metrics)
-                } else if tab == "reviews" || hash == "#reviews" {
-                    self.load_monitoring_section(MonitoringSection::Reviews, cx);
-                    NavRoute::Monitoring(MonitoringSection::Reviews)
-                } else if tab == "log" || hash == "#log" {
-                    self.load_monitoring_section(MonitoringSection::Log, cx);
-                    NavRoute::Monitoring(MonitoringSection::Log)
-                } else if tab == "jobs" || tab == "system-jobs" || hash == "#jobs" || hash.starts_with("#jobs/") {
-                    self.load_monitoring_section(MonitoringSection::SystemJobs, cx);
-                    NavRoute::Monitoring(MonitoringSection::SystemJobs)
-                } else if tab == "history" || hash == "#history" || hash.starts_with("#history/") {
-                    let scope = decode_hash_segment(sub.trim());
-                    if scope.is_empty() {
-                        self.monitoring_state.history_scope.clear();
-                        self.monitoring_state.history_kind = ConfigHistoryKind::All;
+                        self.load_monitoring_section(MonitoringSection::SettingsHistory, cx);
+                        NavRoute::Monitoring(MonitoringSection::SettingsHistory)
+                    } else if tab == "office" || hash == "#office" {
+                        self.fetch_office_automations(cx);
+                        NavRoute::Office
+                    } else if tab == "help" || hash == "#help" {
+                        self.fetch_help_guide_data(cx);
+                        NavRoute::Help
                     } else {
-                        self.monitoring_state.history_kind = config_scope_kind(&scope);
-                        self.monitoring_state.history_scope = scope;
-                    }
-                    self.load_monitoring_section(MonitoringSection::SettingsHistory, cx);
-                    NavRoute::Monitoring(MonitoringSection::SettingsHistory)
-                } else if tab == "office" || hash == "#office" {
-                    self.fetch_office_automations(cx);
-                    NavRoute::Office
-                } else if tab == "help" || hash == "#help" {
-                    self.fetch_help_guide_data(cx);
-                    NavRoute::Help
-                } else {
-                    NavRoute::WebRoute { label: tab, hash }
-                };
+                        NavRoute::WebRoute { label: tab, hash }
+                    };
+                }
             }
         }
 

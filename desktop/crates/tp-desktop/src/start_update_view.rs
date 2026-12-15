@@ -26,10 +26,7 @@ pub fn render_start_view(
     let palette = &theme.palette;
     let st = &shell.global_settings_state;
 
-    let asana_ok = st
-        .asana
-        .as_ref()
-        .map(|a| a.enabled == Some(false) || (a.connected && a.workspace.is_some()));
+    let asana_ok = st.asana.as_ref().map(|a| a.is_ready());
     let github_ok = st.github.as_ref().map(|g| g.connected);
     let agents_ok = st
         .accounts

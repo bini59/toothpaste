@@ -559,6 +559,22 @@ pub struct AsanaStatus {
     pub workspace: Option<String>,
 }
 
+impl AsanaStatus {
+    /// Selected Asana workspace GID, ignoring empty/whitespace strings returned by the backend
+    /// before a workspace has been chosen.
+    pub fn active_workspace(&self) -> Option<&str> {
+        self.workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+    }
+
+    /// Whether the onboarding Asana step is complete (disabled, or connected with a chosen workspace).
+    pub fn is_ready(&self) -> bool {
+        self.enabled == Some(false) || (self.connected && self.active_workspace().is_some())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct NotionConnection {
@@ -1074,5 +1090,41 @@ mod tests {
         );
         assert!(normalize_cors_origin_input("https://example.com/path").is_err());
         assert!(normalize_cors_origin_input("ftp://example.com").is_err());
+    }
+
+    #[test]
+    fn asana_status_rejects_empty_workspace_as_not_ready() {
+        let empty_ws = AsanaStatus {
+            enabled: Some(true),
+            connected: true,
+            workspace: Some(String::new()),
+            ..AsanaStatus::default()
+        };
+        assert_eq!(empty_ws.active_workspace(), None);
+        assert!(!empty_ws.is_ready());
+
+        let whitespace_ws = AsanaStatus {
+            connected: true,
+            workspace: Some("   ".to_string()),
+            ..AsanaStatus::default()
+        };
+        assert_eq!(whitespace_ws.active_workspace(), None);
+        assert!(!whitespace_ws.is_ready());
+
+        let chosen_ws = AsanaStatus {
+            connected: true,
+            workspace: Some("1200001".to_string()),
+            ..AsanaStatus::default()
+        };
+        assert_eq!(chosen_ws.active_workspace(), Some("1200001"));
+        assert!(chosen_ws.is_ready());
+
+        let disabled = AsanaStatus {
+            enabled: Some(false),
+            connected: false,
+            workspace: None,
+            ..AsanaStatus::default()
+        };
+        assert!(disabled.is_ready());
     }
 }

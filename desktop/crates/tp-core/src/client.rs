@@ -710,13 +710,17 @@ impl TpClient {
             .await
     }
 
-    pub async fn fetch_repo_check_log(&self, run_id: i64, idx: usize) -> Result<String, CoreError> {
+    pub async fn fetch_repo_check_log(
+        &self,
+        run_id: i64,
+        name: Option<&str>,
+    ) -> Result<String, CoreError> {
         let run_str = run_id.to_string();
-        let idx_str = idx.to_string();
-        let path = format_query_path(
-            "/api/config/check-log",
-            &[("run_id", run_str.as_str()), ("idx", idx_str.as_str())],
-        )?;
+        let mut params = vec![("run", run_str.as_str())];
+        if let Some(check_name) = name.filter(|s| !s.is_empty()) {
+            params.push(("name", check_name));
+        }
+        let path = format_query_path("/api/config/check-log", &params)?;
         let val: Value = self.get_json(&path).await?;
         Ok(val
             .get("log")
@@ -725,29 +729,55 @@ impl TpClient {
             .to_string())
     }
 
-    pub async fn fetch_agent_instruction_file(
+    pub async fn fetch_agent_instruction_files(
         &self,
         repo: Option<&str>,
-    ) -> Result<AgentInstructionFileResponse, CoreError> {
+    ) -> Result<Vec<String>, CoreError> {
         let path = match repo.filter(|r| !r.is_empty()) {
             Some(r) => format_query_path("/api/config/agent-instruction-file", &[("repo", r)])?,
             None => "/api/config/agent-instruction-file".to_string(),
         };
+        let val: Value = self.get_json(&path).await?;
+        Ok(val
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    pub async fn fetch_agent_instruction_file(
+        &self,
+        repo: Option<&str>,
+        file: &str,
+    ) -> Result<AgentInstructionFileResponse, CoreError> {
+        let mut params = Vec::new();
+        if let Some(r) = repo.filter(|r| !r.is_empty()) {
+            params.push(("repo", r));
+        }
+        params.push(("file", file));
+        let path = format_query_path("/api/config/agent-instruction-file", &params)?;
         self.get_json(&path).await
     }
 
     pub async fn save_agent_instruction_file(
         &self,
         repo: Option<&str>,
+        file: &str,
         content: &str,
-        revision: Option<&str>,
+        revision: &str,
     ) -> Result<AgentInstructionFileResponse, CoreError> {
-        let mut body = json!({ "content": content });
+        let mut body = json!({
+            "file": file,
+            "content": content,
+            "revision": revision,
+        });
         if let Some(r) = repo.filter(|r| !r.is_empty()) {
             body["repo"] = json!(r);
-        }
-        if let Some(rev) = revision {
-            body["revision"] = json!(rev);
         }
         self.post_config_json("/api/config/agent-instruction-file", &body)
             .await

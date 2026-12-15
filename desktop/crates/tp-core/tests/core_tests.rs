@@ -4226,3 +4226,88 @@ async fn notion_update_lan_mode_skills_mcp_and_integrations_round_trip() {
     let asana = client.fetch_asana_status().await.expect("asana");
     assert_eq!(asana.workspace.as_deref(), Some("w1"));
 }
+
+#[tokio::test]
+async fn check_log_and_instruction_file_match_backend_contract() {
+    let (base_url, recorded, _handle) = spawn_mock_server(|req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/config/check-log?run=42") => {
+                MockReply::json(200, serde_json::json!({ "log": "run 42 summary" }))
+            }
+            ("GET", "/api/config/check-log?run=42&name=pytest") => {
+                MockReply::json(200, serde_json::json!({ "log": "pytest ok" }))
+            }
+            ("GET", "/api/config/agent-instruction-file?repo=toothpaste") => {
+                MockReply::json(200, serde_json::json!({ "files": ["AGENTS.md", "CLAUDE.md"] }))
+            }
+            ("GET", "/api/config/agent-instruction-file?repo=toothpaste&file=AGENTS.md") => {
+                MockReply::json(
+                    200,
+                    serde_json::json!({
+                        "path": "/repo/toothpaste/AGENTS.md",
+                        "exists": true,
+                        "content": "# Rules\n",
+                        "revision": "rev-1"
+                    }),
+                )
+            }
+            ("POST", "/api/config/agent-instruction-file") => {
+                let body: serde_json::Value =
+                    serde_json::from_str(&req.body).unwrap_or(serde_json::Value::Null);
+                if body.get("file").and_then(|v| v.as_str()) == Some("AGENTS.md")
+                    && body.get("content").and_then(|v| v.as_str()) == Some("# Updated\n")
+                    && body.get("revision").and_then(|v| v.as_str()) == Some("rev-1")
+                    && body.get("repo").and_then(|v| v.as_str()) == Some("toothpaste")
+                {
+                    MockReply::json(
+                        200,
+                        serde_json::json!({
+                            "path": "/repo/toothpaste/AGENTS.md",
+                            "exists": true,
+                            "content": "# Updated\n",
+                            "revision": "rev-2"
+                        }),
+                    )
+                } else {
+                    MockReply::json(400, serde_json::json!({ "error": "지침 파일 요청을 확인해 주세요" }))
+                }
+            }
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).expect("client");
+
+    let run_log = client.fetch_repo_check_log(42, None).await.expect("run log");
+    assert_eq!(run_log, "run 42 summary");
+
+    let check_log = client
+        .fetch_repo_check_log(42, Some("pytest"))
+        .await
+        .expect("check log");
+    assert_eq!(check_log, "pytest ok");
+
+    let files = client
+        .fetch_agent_instruction_files(Some("toothpaste"))
+        .await
+        .expect("instruction files");
+    assert_eq!(files, vec!["AGENTS.md", "CLAUDE.md"]);
+
+    let doc = client
+        .fetch_agent_instruction_file(Some("toothpaste"), "AGENTS.md")
+        .await
+        .expect("instruction doc");
+    assert!(doc.exists);
+    assert_eq!(doc.revision.as_deref(), Some("rev-1"));
+
+    let saved = client
+        .save_agent_instruction_file(Some("toothpaste"), "AGENTS.md", "# Updated\n", "rev-1")
+        .await
+        .expect("save instruction doc");
+    assert_eq!(saved.content, "# Updated\n");
+    assert_eq!(saved.revision.as_deref(), Some("rev-2"));
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 5);
+}

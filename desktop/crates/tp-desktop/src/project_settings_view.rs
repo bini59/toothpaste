@@ -283,24 +283,13 @@ impl ProjectSettingsInputs {
             self.deploy_note
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
-        let g = r.garden.clone().unwrap_or_default();
-        let val_to_str = |v: &Option<serde_json::Value>| -> String {
-            v.as_ref()
-                .and_then(|x| {
-                    x.as_u64()
-                        .map(|n| n.to_string())
-                        .or_else(|| x.as_str().map(ToOwned::to_owned))
-                })
-                .unwrap_or_default()
-        };
+        let [max_prs, min_occ, min_merged] = garden_input_values(r.garden.as_ref());
         self.garden_max_prs
-            .update(cx, |s, cx| s.set_value(val_to_str(&g.max_prs), window, cx));
-        self.garden_min_occ.update(cx, |s, cx| {
-            s.set_value(val_to_str(&g.min_occurrences), window, cx)
-        });
-        self.garden_min_merged.update(cx, |s, cx| {
-            s.set_value(val_to_str(&g.min_merged_prs), window, cx)
-        });
+            .update(cx, |s, cx| s.set_value(max_prs, window, cx));
+        self.garden_min_occ
+            .update(cx, |s, cx| s.set_value(min_occ, window, cx));
+        self.garden_min_merged
+            .update(cx, |s, cx| s.set_value(min_merged, window, cx));
     }
 
     pub fn apply_to_project(&self, p: &mut ProjectConf, cx: &App) {
@@ -393,25 +382,12 @@ impl ProjectSettingsInputs {
             };
         }
 
-        let parse_garden_num = |e: &Entity<InputState>| -> Option<serde_json::Value> {
-            let v = e.read(cx).value().trim().to_string();
-            if v.is_empty() {
-                None
-            } else if let Ok(n) = v.parse::<u32>() {
-                Some(serde_json::json!(n))
-            } else {
-                Some(serde_json::json!(v))
-            }
-        };
-        let gm_prs = parse_garden_num(&self.garden_max_prs);
-        let gm_occ = parse_garden_num(&self.garden_min_occ);
-        let gm_merged = parse_garden_num(&self.garden_min_merged);
-        if r.garden.is_some() || gm_prs.is_some() || gm_occ.is_some() || gm_merged.is_some() {
-            let g = r.garden.get_or_insert_with(RepoGardenConf::default);
-            g.max_prs = gm_prs;
-            g.min_occurrences = gm_occ;
-            g.min_merged_prs = gm_merged;
-        }
+        apply_garden_inputs(
+            &mut r.garden,
+            &self.garden_max_prs.read(cx).value(),
+            &self.garden_min_occ.read(cx).value(),
+            &self.garden_min_merged.read(cx).value(),
+        );
     }
 
     pub fn textarea_entities(&self) -> Vec<&Entity<TextareaState>> {
@@ -1073,7 +1049,7 @@ fn render_project_source_section(
                 let s_val = src_id.to_string();
                 let btn = Button::new(format!("proj-src-{src_id}")).small().label(label);
                 let btn = if selected { btn.primary() } else { btn.secondary() };
-                btn.on_click(cx.listener(move |this, _, _, cx| {
+                btn.on_click(cx.listener(move |this, _, window, cx| {
                     this.project_settings_state.project_draft.source = s_val.clone();
                     if s_val != "asana" {
                         this.project_settings_state.project_draft.asana_gid = None;
@@ -1082,10 +1058,18 @@ fn render_project_source_section(
                         if this.project_settings_state.project_draft.notion.is_none() {
                             this.project_settings_state.project_draft.notion =
                                 Some(NotionFilters::empty());
+                            this.project_settings_state
+                                .inputs
+                                .notion_contains_text
+                                .update(cx, |s, cx| s.set_value("", window, cx));
                         }
                         this.load_notion_accounts(cx);
                     } else {
                         this.project_settings_state.project_draft.notion = None;
+                        this.project_settings_state
+                            .inputs
+                            .notion_contains_text
+                            .update(cx, |s, cx| s.set_value("", window, cx));
                     }
                     cx.notify();
                 }))
@@ -1175,10 +1159,14 @@ fn render_project_source_section(
                             .small()
                             .label(format!("{} · {}", c.user_name, c.workspace_name));
                         let btn = if sel { btn.primary() } else { btn.secondary() };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                        btn.on_click(cx.listener(move |this, _, window, cx| {
                             let mut next = NotionFilters::empty();
                             next.connection_id = cid.clone();
                             this.project_settings_state.project_draft.notion = Some(next);
+                            this.project_settings_state
+                                .inputs
+                                .notion_contains_text
+                                .update(cx, |s, cx| s.set_value("", window, cx));
                             this.project_settings_state.notion_sources.clear();
                             this.project_settings_state.notion_people.clear();
                             this.project_settings_state.notion_properties.clear();
@@ -1208,11 +1196,15 @@ fn render_project_source_section(
                             .small()
                             .label(ds.name.clone());
                         let btn = if sel { btn.primary() } else { btn.secondary() };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                        btn.on_click(cx.listener(move |this, _, window, cx| {
                             let mut next = NotionFilters::empty();
                             next.connection_id = cid.clone();
                             next.data_source_id = ds_id.clone();
                             this.project_settings_state.project_draft.notion = Some(next);
+                            this.project_settings_state
+                                .inputs
+                                .notion_contains_text
+                                .update(cx, |s, cx| s.set_value("", window, cx));
                             this.project_settings_state.notion_properties.clear();
                             this.project_settings_state.notion_preview = None;
                             this.project_settings_state.notion_error = None;
@@ -1918,6 +1910,7 @@ fn render_repo_agent_section(
                         .get_or_insert_with(AgentConf::default);
                     entry.tool = Some(tool_val.clone());
                     entry.model = None;
+                    entry.effort = None;
                     cx.notify();
                 }))
             }))
@@ -2574,4 +2567,105 @@ fn render_repo_deploy_section(
         palette,
     ))
     .into_any_element()
+}
+
+fn garden_input_values(garden: Option<&RepoGardenConf>) -> [String; 3] {
+    let Some(g) = garden else {
+        return [String::new(), String::new(), String::new()];
+    };
+    let val_to_str = |v: &Option<serde_json::Value>| -> String {
+        v.as_ref()
+            .and_then(|x| {
+                x.as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| x.as_str().map(ToOwned::to_owned))
+            })
+            .unwrap_or_default()
+    };
+    [
+        val_to_str(&g.max_prs),
+        val_to_str(&g.min_occurrences),
+        val_to_str(&g.min_merged_prs),
+    ]
+}
+
+fn apply_garden_inputs(
+    garden: &mut Option<RepoGardenConf>,
+    max_prs_raw: &str,
+    min_occ_raw: &str,
+    min_merged_raw: &str,
+) {
+    let parse_garden_num = |raw: &str| -> Option<serde_json::Value> {
+        let v = raw.trim();
+        if v.is_empty() {
+            None
+        } else if let Ok(n) = v.parse::<u32>() {
+            Some(serde_json::json!(n))
+        } else {
+            Some(serde_json::json!(v))
+        }
+    };
+    let gm_prs = parse_garden_num(max_prs_raw);
+    let gm_occ = parse_garden_num(min_occ_raw);
+    let gm_merged = parse_garden_num(min_merged_raw);
+    if garden.is_some() || gm_prs.is_some() || gm_occ.is_some() || gm_merged.is_some() {
+        let g = garden.get_or_insert_with(RepoGardenConf::default);
+        g.max_prs = gm_prs;
+        g.min_occurrences = gm_occ;
+        g.min_merged_prs = gm_merged;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tp_core::serialize_repo_draft;
+
+    #[test]
+    fn repo_without_garden_stays_clean_after_sync_and_apply() {
+        let orig = RepoConf {
+            path: Some("/repo/app".to_string()),
+            garden: None,
+            ..RepoConf::default()
+        };
+        let [max_prs, min_occ, min_merged] = garden_input_values(orig.garden.as_ref());
+        assert_eq!(max_prs, "");
+        assert_eq!(min_occ, "");
+        assert_eq!(min_merged, "");
+
+        let mut draft = orig.clone();
+        apply_garden_inputs(&mut draft.garden, &max_prs, &min_occ, &min_merged);
+        assert!(draft.garden.is_none());
+        assert_eq!(serialize_repo_draft(&draft), serialize_repo_draft(&orig));
+    }
+
+    #[test]
+    fn repo_with_garden_round_trips_and_omits_empty_optional_numbers() {
+        let orig = RepoConf {
+            garden: Some(RepoGardenConf::default()),
+            ..RepoConf::default()
+        };
+        let [max_prs, min_occ, min_merged] = garden_input_values(orig.garden.as_ref());
+        assert_eq!([max_prs.as_str(), min_occ.as_str(), min_merged.as_str()], ["1", "2", "1"]);
+
+        let mut draft = orig.clone();
+        apply_garden_inputs(&mut draft.garden, &max_prs, &min_occ, &min_merged);
+        assert_eq!(serialize_repo_draft(&draft), serialize_repo_draft(&orig));
+
+        // Enabling garden on a repo with empty inputs omits null numeric fields from JSON.
+        let mut enabled_draft = RepoConf {
+            garden: Some(RepoGardenConf {
+                enabled: true,
+                ..RepoGardenConf::default()
+            }),
+            ..RepoConf::default()
+        };
+        apply_garden_inputs(&mut enabled_draft.garden, "", "", "");
+        let serialized = serialize_repo_draft(&enabled_draft);
+        let garden_obj = serialized.get("garden").and_then(|v| v.as_object()).unwrap();
+        assert_eq!(garden_obj.get("enabled"), Some(&serde_json::json!(true)));
+        assert!(!garden_obj.contains_key("max_prs"));
+        assert!(!garden_obj.contains_key("min_occurrences"));
+        assert!(!garden_obj.contains_key("min_merged_prs"));
+    }
 }

@@ -1560,7 +1560,7 @@ pub fn render_asana_connect_card(
             );
         }
         Some(a) if a.connected => {
-            let ws_name = a.workspace.as_deref().and_then(|gid| {
+            let ws_name = a.active_workspace().and_then(|gid| {
                 a.workspaces
                     .as_ref()
                     .and_then(|list| list.iter().find(|w| w.gid == gid))
