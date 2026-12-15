@@ -3821,3 +3821,493 @@ fn metrics_compare_series_and_ci_measure_specs_expand_per_tool() {
     assert_eq!(ci_compare[12].id, "cd_per_release");
     assert_eq!(ci_compare[13].id, "cd_queue_per_release");
 }
+
+#[tokio::test]
+async fn settings_config_fetch_save_and_400_validation_error_mapping() {
+    let (base_url, recorded, _handle) = spawn_mock_server(|req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/config") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "config": {
+                        "global": {
+                            "max_active_runs": 3,
+                            "agent": "codex",
+                            "agents": { "work": { "tool": "claude", "model": "claude-opus-4-6" } },
+                            "agent_instructions": "Be concise",
+                            "git_user": "tp-bot",
+                            "worktree_root": "~/tp-work/worktrees",
+                            "clone_root": "~/tp-work/repos",
+                            "branch_prefix": "tp/",
+                            "agent_max_min": 45,
+                            "agent_max_tool_calls": 200,
+                            "agent_max_tokens": 500000,
+                            "agent_asana_write": true,
+                            "asana_tag": "orca",
+                            "milestone_tag": "milestone",
+                            "owner_name": "Alice",
+                            "theme": "auto",
+                            "review": { "max_rework_rounds": 3, "max_parallel": 2 },
+                            "check": { "timeout_min": 15, "max_parallel": 2 },
+                            "release": {
+                                "weekdays": [1, 3],
+                                "at": "10:00",
+                                "window_min": 60,
+                                "timezone": "Asia/Seoul",
+                                "staging_branch": "staging",
+                                "main_branch": "main"
+                            },
+                            "deploy": { "deploy_timeout_min": 30 },
+                            "update": { "auto": false, "check_min": 360 },
+                            "garden": { "enabled": true },
+                            "notifications": { "push_min_priority": "action" },
+                            "github_issues": { "toothpaste": "TOOTHPASTE" },
+                            "hidden_projects": {},
+                            "cors_origins": ["https://pwa.example.com"]
+                        },
+                        "repo": {
+                            "toothpaste": {
+                                "path": "/repo/toothpaste",
+                                "github": "acme/toothpaste",
+                                "description": "tp",
+                                "checks": [{ "name": "pytest", "cmd": "pytest" }],
+                                "ci": true,
+                                "review": { "max_rework_rounds": 4 },
+                                "deploy": {
+                                    "modes": ["staging", "promote"],
+                                    "merge": "squash",
+                                    "train": true,
+                                    "staging": { "branch": "staging" },
+                                    "prod": { "branch": "main", "release": true }
+                                },
+                                "links": []
+                            }
+                        },
+                        "project": {
+                            "toothpaste": {
+                                "name": "Toothpaste",
+                                "source": "github",
+                                "asana_gid": null,
+                                "repos": [{ "repo": "toothpaste", "role": "app", "default": true }]
+                            }
+                        }
+                    },
+                    "read_only": ["db_path"],
+                    "modes": ["staging", "direct", "promote", "all", "preview"],
+                    "merges": ["merge", "squash"],
+                    "versions": ["package.json"],
+                    "agents": ["codex", "claude", "agy"],
+                    "agent_efforts": { "codex": ["low", "medium", "high"] },
+                    "notification_priorities": ["info", "action", "urgent"],
+                    "check_runs": {},
+                    "projects": { "123": "AsanaProj" },
+                    "imported_at": null,
+                    "backups": { "dir": "/tmp/backups", "count": 2 }
+                }),
+            ),
+            ("POST", "/api/config") => {
+                let body: serde_json::Value =
+                    serde_json::from_str(&req.body).unwrap_or(serde_json::Value::Null);
+                if body.get("value").and_then(|v| v.get("max_active_runs"))
+                    == Some(&serde_json::json!(99))
+                {
+                    MockReply::json(
+                        400,
+                        serde_json::json!({
+                            "error": "유효하지 않은 설정이 있어요",
+                            "errors": [
+                                "global.max_active_runs: 1~10 사이여야 해요",
+                                "global.cors_origins: 올바른 http/https Origin 형식이 아니에요"
+                            ]
+                        }),
+                    )
+                } else {
+                    MockReply::json(
+                        200,
+                        serde_json::json!({
+                            "changes": [{
+                                "scope": "global",
+                                "key": "owner_name",
+                                "old": "Alice",
+                                "new": "Bob"
+                            }]
+                        }),
+                    )
+                }
+            }
+            ("GET", "/api/config/agent-models?refresh=1") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "agent_models": {
+                        "codex": [{ "id": "gpt-5.4", "name": "GPT-5.4", "efforts": ["medium", "high"], "default_effort": "medium" }]
+                    },
+                    "agy_neon_reason": null
+                }),
+            ),
+            ("GET", "/api/config/repo-info?repo=toothpaste") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "repo": "toothpaste",
+                    "path_ok": true,
+                    "review_md": true,
+                    "base_ref": "origin/staging"
+                }),
+            ),
+            ("GET", "/api/agents/accounts?refresh=1") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "docker": false,
+                    "admin": true,
+                    "tools": {
+                        "codex": {
+                            "installed": true,
+                            "version": "0.1.0",
+                            "logged_in": true,
+                            "account": ["alice@example.com"],
+                            "method": "cli",
+                            "saved": null
+                        }
+                    }
+                }),
+            ),
+            ("POST", "/api/agents/codex/login") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "state": "pending",
+                    "url": "https://auth.openai.com/device",
+                    "code": "ABCD-1234",
+                    "expires_in": 900
+                }),
+            ),
+            ("GET", "/api/agents/codex/login") => MockReply::json(
+                200,
+                serde_json::json!({ "state": "done" }),
+            ),
+            ("POST", "/api/agents/codex/logout") => {
+                MockReply::json(200, serde_json::json!({ "ok": true }))
+            }
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).expect("client");
+
+    let cfg = client.fetch_config_state().await.expect("fetch_config_state");
+    assert_eq!(cfg.config.global.owner_name, "Alice");
+    assert_eq!(cfg.config.global.cors_origins, vec!["https://pwa.example.com"]);
+    assert_eq!(cfg.config.repo["toothpaste"].review.max_rework_rounds, Some(4));
+
+    let ok_save = client
+        .post_config_scoped("global", serde_json::json!({ "owner_name": "Bob" }), true)
+        .await
+        .expect("dry_run save");
+    assert_eq!(ok_save.changes.len(), 1);
+    assert_eq!(ok_save.changes[0].key, "owner_name");
+
+    let err = client
+        .post_config_scoped("global", serde_json::json!({ "max_active_runs": 99 }), false)
+        .await
+        .expect_err("400 validation error expected");
+    match err {
+        CoreError::ConfigValidation { message, errors } => {
+            assert_eq!(message, "유효하지 않은 설정이 있어요");
+            assert_eq!(errors.len(), 2);
+            assert!(errors[0].contains("max_active_runs"));
+        }
+        other => panic!("expected ConfigValidation, got {other:?}"),
+    }
+
+    let models = client.fetch_agent_models(true).await.expect("models");
+    assert_eq!(models.agent_models["codex"][0].id, "gpt-5.4");
+
+    let rinfo = client.fetch_repo_info("toothpaste").await.expect("repo_info");
+    assert!(rinfo.path_ok && rinfo.review_md);
+    assert_eq!(rinfo.base_ref.as_deref(), Some("origin/staging"));
+
+    let accounts = client.fetch_agent_accounts(true).await.expect("accounts");
+    assert!(accounts.admin);
+    assert!(accounts.tools["codex"].logged_in);
+
+    let login = client.start_agent_login("codex").await.expect("start_login");
+    assert_eq!(login.state, "pending");
+    assert_eq!(login.code.as_deref(), Some("ABCD-1234"));
+    let poll = client.poll_agent_login("codex").await.expect("poll_login");
+    assert_eq!(poll.state, "done");
+    client.logout_agent("codex").await.expect("logout");
+
+    let reqs = recorded.lock().unwrap();
+    assert!(reqs.iter().any(|r| r.path == "/api/config/agent-models?refresh=1"));
+}
+
+#[tokio::test]
+async fn notion_update_lan_mode_skills_mcp_and_integrations_round_trip() {
+    let (base_url, _recorded, _handle) = spawn_mock_server(|req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/notion/accounts") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "configured": true,
+                    "admin": true,
+                    "connections": [{ "id": "c1", "workspace_name": "Acme", "user_name": "Alice" }]
+                }),
+            ),
+            ("POST", "/api/notion/sources") => MockReply::json(
+                200,
+                serde_json::json!([{ "id": "ds-1", "name": "Tasks DB" }]),
+            ),
+            ("POST", "/api/notion/properties") => MockReply::json(
+                200,
+                serde_json::json!([{
+                    "id": "p-status",
+                    "name": "Status",
+                    "type": "status",
+                    "options": [{ "id": "o1", "name": "In Progress" }],
+                    "data_source_id": null
+                }]),
+            ),
+            ("POST", "/api/notion/preview") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "count": 1,
+                    "tickets": [{ "gid": "n1", "title": "Fix bug", "auto_start": true, "stage": "in_progress" }]
+                }),
+            ),
+            ("GET", "/api/update") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "current": "v0.10.0",
+                    "latest": "v0.11.0",
+                    "checked_at": "2026-12-15T10:00:00Z",
+                    "blocked": null,
+                    "available": true,
+                    "command": null,
+                    "notes": [{ "tag": "v0.11.0", "items": ["Added GPUI settings"] }]
+                }),
+            ),
+            ("POST", "/api/update") => MockReply::json(200, serde_json::json!({ "since": 42 })),
+            ("GET", "/api/update?since=42") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "current": "v0.11.0",
+                    "latest": "v0.11.0",
+                    "checked_at": "2026-12-15T10:01:00Z",
+                    "blocked": null,
+                    "available": false,
+                    "command": null,
+                    "notes": [],
+                    "log": ["2026-12-15T10:01:00Z 완료: v0.10.0 -> v0.11.0"]
+                }),
+            ),
+            ("GET", "/api/lan/status") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "enabled": true,
+                    "docker": false,
+                    "local": true,
+                    "org": "acme",
+                    "address": "http://192.168.0.10:3300",
+                    "sessions": [{
+                        "id": 7,
+                        "login": "octocat",
+                        "ip": "192.168.0.21",
+                        "created_at": "2026-12-15T09:00:00Z",
+                        "last_seen": "2026-12-15T10:00:00Z"
+                    }]
+                }),
+            ),
+            ("POST", "/api/lan/share") => MockReply::json(
+                200,
+                serde_json::json!({ "restart": true, "note": "restarting" }),
+            ),
+            ("POST", "/api/lan/sessions/delete") => {
+                MockReply::json(200, serde_json::json!({ "ok": true }))
+            }
+            ("GET", "/api/lan/tunnel") => MockReply::json(
+                200,
+                serde_json::json!({ "docker": true, "running": true, "connections": 4, "public_url": "https://tp.example.com" }),
+            ),
+            ("GET", "/api/mode") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "current": "macos",
+                    "state": null,
+                    "command": null,
+                    "checks": [{ "id": "docker", "title": "Docker", "ok": true, "detail": "ready", "fix": "" }]
+                }),
+            ),
+            ("POST", "/api/mode/preview") => MockReply::json(
+                200,
+                serde_json::json!({ "ok": true, "text": "will switch to docker" }),
+            ),
+            ("GET", "/api/agents/skills?agent=codex") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "locations": [{ "id": "user", "path": "~/.agents/skills", "shared": true }],
+                    "skills": [{ "location": "user", "name": "review", "enabled": true }]
+                }),
+            ),
+            ("GET", "/api/agents/mcp?tool=codex&repo=&claude_local=0") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "path": "~/.codex/config.toml",
+                    "revision": "rev-1",
+                    "servers": [{ "name": "github", "transport": "http", "enabled": true }]
+                }),
+            ),
+            ("GET", "/api/github/status") => MockReply::json(
+                200,
+                serde_json::json!({ "connected": true, "login": "octocat", "scopes": ["repo"] }),
+            ),
+            ("GET", "/api/asana/status") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "enabled": true,
+                    "connected": true,
+                    "name": "Alice",
+                    "workspace": "w1",
+                    "workspaces": [{ "gid": "w1", "name": "Main" }]
+                }),
+            ),
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).expect("client");
+
+    let na = client.fetch_notion_accounts().await.expect("notion accounts");
+    assert!(na.configured && na.connections.len() == 1);
+    let sources = client.fetch_notion_sources("c1").await.expect("notion sources");
+    assert_eq!(sources[0].id, "ds-1");
+    let props = client.fetch_notion_properties("c1", "ds-1").await.expect("notion props");
+    assert_eq!(props[0].prop_type, "status");
+    let mut filters = tp_core::NotionFilters::empty();
+    filters.connection_id = "c1".into();
+    filters.data_source_id = "ds-1".into();
+    let preview = client
+        .preview_notion_tickets("tp", &filters, &["toothpaste".into()])
+        .await
+        .expect("notion preview");
+    assert_eq!(preview.count, 1);
+    assert!(preview.tickets[0].auto_start);
+
+    let upd = client.fetch_server_update(None).await.expect("update");
+    assert!(upd.available);
+    assert_eq!(upd.latest.as_deref(), Some("v0.11.0"));
+    let start = client.start_server_update().await.expect("start update");
+    assert_eq!(start.since, Some(42));
+    let polled = client.fetch_server_update(Some(42)).await.expect("poll update");
+    assert_eq!(
+        tp_core::parse_update_log_end(polled.log.as_deref().unwrap_or(&[])),
+        Some(tp_core::UpdateLogEnd::Ok)
+    );
+
+    let lan = client.fetch_lan_status().await.expect("lan status");
+    assert!(lan.enabled && lan.sessions.len() == 1);
+    assert_eq!(lan.sessions[0].login, "octocat");
+    let share = client.update_lan_share(true, "acme").await.expect("lan share");
+    assert!(share.restart);
+    client.delete_lan_session(7).await.expect("kick session");
+    let tunnel = client.fetch_lan_tunnel().await.expect("tunnel");
+    assert_eq!(tunnel.connections, 4);
+
+    let mode = client.fetch_mode_info(None).await.expect("mode");
+    assert_eq!(mode.current, "macos");
+    let mp = client.preview_mode_switch("docker", Some("octocat")).await.expect("mode preview");
+    assert!(mp.ok);
+
+    let skills = client.fetch_skills("codex", None).await.expect("skills");
+    assert_eq!(skills.skills[0].name, "review");
+    let mcp = client.fetch_mcp_servers("codex", "", false).await.expect("mcp");
+    assert_eq!(mcp.servers[0].name, "github");
+    let gh = client.fetch_github_status().await.expect("gh");
+    assert_eq!(gh.login.as_deref(), Some("octocat"));
+    let asana = client.fetch_asana_status().await.expect("asana");
+    assert_eq!(asana.workspace.as_deref(), Some("w1"));
+}
+
+#[tokio::test]
+async fn check_log_and_instruction_file_match_backend_contract() {
+    let (base_url, recorded, _handle) = spawn_mock_server(|req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/config/check-log?run=42") => {
+                MockReply::json(200, serde_json::json!({ "log": "run 42 summary" }))
+            }
+            ("GET", "/api/config/check-log?run=42&name=pytest") => {
+                MockReply::json(200, serde_json::json!({ "log": "pytest ok" }))
+            }
+            ("GET", "/api/config/agent-instruction-file?repo=toothpaste") => {
+                MockReply::json(200, serde_json::json!({ "files": ["AGENTS.md", "CLAUDE.md"] }))
+            }
+            ("GET", "/api/config/agent-instruction-file?repo=toothpaste&file=AGENTS.md") => {
+                MockReply::json(
+                    200,
+                    serde_json::json!({
+                        "path": "/repo/toothpaste/AGENTS.md",
+                        "exists": true,
+                        "content": "# Rules\n",
+                        "revision": "rev-1"
+                    }),
+                )
+            }
+            ("POST", "/api/config/agent-instruction-file") => {
+                let body: serde_json::Value =
+                    serde_json::from_str(&req.body).unwrap_or(serde_json::Value::Null);
+                if body.get("file").and_then(|v| v.as_str()) == Some("AGENTS.md")
+                    && body.get("content").and_then(|v| v.as_str()) == Some("# Updated\n")
+                    && body.get("revision").and_then(|v| v.as_str()) == Some("rev-1")
+                    && body.get("repo").and_then(|v| v.as_str()) == Some("toothpaste")
+                {
+                    MockReply::json(
+                        200,
+                        serde_json::json!({
+                            "path": "/repo/toothpaste/AGENTS.md",
+                            "exists": true,
+                            "content": "# Updated\n",
+                            "revision": "rev-2"
+                        }),
+                    )
+                } else {
+                    MockReply::json(400, serde_json::json!({ "error": "지침 파일 요청을 확인해 주세요" }))
+                }
+            }
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).expect("client");
+
+    let run_log = client.fetch_repo_check_log(42, None).await.expect("run log");
+    assert_eq!(run_log, "run 42 summary");
+
+    let check_log = client
+        .fetch_repo_check_log(42, Some("pytest"))
+        .await
+        .expect("check log");
+    assert_eq!(check_log, "pytest ok");
+
+    let files = client
+        .fetch_agent_instruction_files(Some("toothpaste"))
+        .await
+        .expect("instruction files");
+    assert_eq!(files, vec!["AGENTS.md", "CLAUDE.md"]);
+
+    let doc = client
+        .fetch_agent_instruction_file(Some("toothpaste"), "AGENTS.md")
+        .await
+        .expect("instruction doc");
+    assert!(doc.exists);
+    assert_eq!(doc.revision.as_deref(), Some("rev-1"));
+
+    let saved = client
+        .save_agent_instruction_file(Some("toothpaste"), "AGENTS.md", "# Updated\n", "rev-1")
+        .await
+        .expect("save instruction doc");
+    assert_eq!(saved.content, "# Updated\n");
+    assert_eq!(saved.revision.as_deref(), Some("rev-2"));
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 5);
+}

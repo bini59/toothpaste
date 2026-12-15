@@ -32,8 +32,12 @@ use crate::milestones_view::{
 use crate::monitoring_view::{MetricsSubTab, MonitoringViewState, render_monitoring_view};
 use crate::office_view::{OfficeViewState, render_office_view};
 use crate::profile_modal::{DeviceFlowState, ProbeState, ProfileModalState, render_profile_modal};
+use crate::project_settings_view::{ProjectSettingsState, render_project_settings_view};
 use crate::release_view::{ReleaseViewState, render_release_view};
-use crate::settings_view::{AppUpdatePhase, AppUpdateState, render_settings_view};
+use crate::settings_view::{
+    AppUpdatePhase, AppUpdateState, GlobalSettingsState, render_settings_view,
+};
+use crate::start_update_view::{render_server_update_view, render_start_view};
 use crate::switcher::{render_switcher_dropdown, render_switcher_trigger};
 use crate::theme::{ThemePreference, TpTheme, apply_tp_theme, profile_color_tokens};
 use crate::tickets_view::{TicketsViewState, render_tickets_view};
@@ -65,7 +69,7 @@ use tp_core::{
     EvaluateCapabilitiesOptions, EventRow, GardenMode, GardenerFindingsResponse,
     GardenerOverviewResponse,
     GardenerProposalApproveResponse, GardenerProposalDismissResponse, GardenerProseAuditResponse,
-    GardenerRun, GardenerRunLogResponse, GardenerRunStatus, GardenerRunTriggerResponse,
+    GardenerRunLogResponse, GardenerRunStatus, GardenerRunTriggerResponse,
     GardenerRunsResponse,
     HTML_ARTIFACT_MAX_BYTES, HtmlArtifactKind, InboxDestination, InboxPriorityFilter, InboxScope,
     InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, MetricMarker,
@@ -126,6 +130,7 @@ pub enum ProjectTab {
     Tickets,
     Blocked,
     Milestones,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +165,8 @@ pub enum NavRoute {
     Gardener,
     Monitoring(MonitoringSection),
     Help,
+    Start,
+    Update,
     Project {
         project_id: String,
         tab: ProjectTab,
@@ -218,6 +225,8 @@ impl NavRoute {
                 MonitoringSection::SettingsHistory => "#history".to_string(),
             },
             Self::Help => "#help".to_string(),
+            Self::Start => "#start".to_string(),
+            Self::Update => "#update".to_string(),
             Self::Project {
                 project_id,
                 tab,
@@ -238,6 +247,7 @@ impl NavRoute {
                     ProjectTab::Tickets => format!("#projects/{enc_pid}/tickets"),
                     ProjectTab::Blocked => format!("#projects/{enc_pid}/blocked"),
                     ProjectTab::Milestones => format!("#projects/{enc_pid}/milestones"),
+                    ProjectTab::Settings => format!("#projects/{enc_pid}/settings"),
                 }
             }
             Self::Settings => "#settings".to_string(),
@@ -271,6 +281,8 @@ impl NavRoute {
                 MonitoringSection::SettingsHistory => "모니터링 · 설정 이력".to_string(),
             },
             Self::Help => "도움말".to_string(),
+            Self::Start => "시작하기".to_string(),
+            Self::Update => "서버 업데이트".to_string(),
             Self::Project {
                 project_id, tab, ..
             } => {
@@ -286,6 +298,7 @@ impl NavRoute {
                     ProjectTab::Tickets => "전체 티켓",
                     ProjectTab::Blocked => "막힘",
                     ProjectTab::Milestones => "마일스톤",
+                    ProjectTab::Settings => "설정",
                 };
                 if project_name.is_empty() {
                     tab_label.to_string()
@@ -299,8 +312,18 @@ impl NavRoute {
     }
 }
 
+pub(crate) struct SettingsCallback(
+    pub Box<dyn FnOnce(&mut DesktopShell, &mut Context<DesktopShell>) + Send>,
+);
+
+impl std::fmt::Debug for SettingsCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SettingsCallback(..)")
+    }
+}
+
 #[derive(Debug)]
-enum ShellAsyncEvent {
+pub(crate) enum ShellAsyncEvent {
     InboxSnapshot(MultiInboxSnapshot),
     ActiveStream(ActiveProfileStreamEvent),
     InboxBatchReadDone {
@@ -631,6 +654,7 @@ enum ShellAsyncEvent {
         profile_id: String,
         result: Result<String, String>,
     },
+    SettingsCallback(SettingsCallback),
 }
 
 struct ProbeOutcome {
@@ -643,14 +667,14 @@ struct ProbeOutcome {
 }
 
 pub struct DesktopShell {
-    runtime: Arc<tokio::runtime::Runtime>,
+    pub(crate) runtime: Arc<tokio::runtime::Runtime>,
     http: reqwest::Client,
     store: Arc<ProfileStore>,
     inbox_hub: Arc<MultiInboxHub>,
     active_session: Arc<ActiveProfileSession>,
     switch_tx: mpsc::UnboundedSender<Option<MultiInboxProfileInput>>,
     sync_tx: mpsc::UnboundedSender<Vec<MultiInboxProfileInput>>,
-    event_tx: mpsc::UnboundedSender<ShellAsyncEvent>,
+    pub(crate) event_tx: mpsc::UnboundedSender<ShellAsyncEvent>,
 
     pub(crate) active_profile_id: Option<String>,
     cached_profile_inputs: Vec<MultiInboxProfileInput>,
@@ -669,6 +693,8 @@ pub struct DesktopShell {
     pub(crate) monitoring_state: MonitoringViewState,
     pub(crate) office_state: OfficeViewState,
     pub(crate) help_state: HelpViewState,
+    pub(crate) global_settings_state: GlobalSettingsState,
+    pub(crate) project_settings_state: ProjectSettingsState,
     dev_poll_abort: Option<tokio::task::AbortHandle>,
 
     pub(crate) dashboard_state: Option<DashboardState>,
@@ -676,8 +702,8 @@ pub struct DesktopShell {
     pub(crate) active_status_error: Option<(ProfileConnectionStatus, String)>,
 
     route: NavRoute,
-    theme_preference: ThemePreference,
-    ui_scale_percent: u16,
+    pub(crate) theme_preference: ThemePreference,
+    pub(crate) ui_scale_percent: u16,
     focus_handle: FocusHandle,
     sidebar_collapsed: bool,
     switcher_open: bool,
@@ -1013,6 +1039,36 @@ impl DesktopShell {
                 }
             }));
         }
+        let global_settings_state = GlobalSettingsState::new(window, cx);
+        let project_settings_state = ProjectSettingsState::new(window, cx);
+        for ent in global_settings_state.inputs.global_input_entities() {
+            subscriptions.push(cx.subscribe(ent, |_this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
+        }
+        for ent in global_settings_state.inputs.textarea_entities() {
+            subscriptions.push(cx.subscribe(ent, |_this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
+        }
+        for ent in project_settings_state.inputs.input_entities() {
+            subscriptions.push(cx.subscribe(ent, |_this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
+        }
+        for ent in project_settings_state.inputs.textarea_entities() {
+            subscriptions.push(cx.subscribe(ent, |_this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
+        }
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
             if this.theme_preference == ThemePreference::System {
                 apply_tp_theme(
@@ -1054,6 +1110,8 @@ impl DesktopShell {
             monitoring_state: MonitoringViewState::new(),
             office_state: OfficeViewState::default(),
             help_state: HelpViewState::default(),
+            global_settings_state,
+            project_settings_state,
             dev_poll_abort: None,
             dashboard_state: None,
             active_stream_connected: false,
@@ -1119,7 +1177,7 @@ impl DesktopShell {
             .collect();
     }
 
-    fn active_profile(&self) -> Option<ServerProfile> {
+    pub(crate) fn active_profile(&self) -> Option<ServerProfile> {
         self.active_profile_id
             .as_deref()
             .and_then(|id| self.store.get(id))
@@ -3023,11 +3081,15 @@ impl DesktopShell {
                 }
                 cx.notify();
             }
+            ShellAsyncEvent::SettingsCallback(cb) => {
+                (cb.0)(self, cx);
+            }
         }
     }
 
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
-        self.set_route(NavRoute::Settings, cx);
+        let sec = self.global_settings_state.section;
+        self.open_global_settings_section(sec, cx);
     }
 
     pub(crate) fn dismiss_update_banner(&mut self, cx: &mut Context<Self>) {
@@ -3124,6 +3186,8 @@ impl DesktopShell {
         self.monitoring_state.reset_for_profile_switch();
         self.office_state.reset_for_profile_switch();
         self.help_state.reset_for_profile_switch();
+        self.global_settings_state.reset_for_profile_switch();
+        self.project_settings_state.reset_for_profile_switch();
         self.monitoring_log_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.monitoring_mark_label_input
@@ -3157,7 +3221,7 @@ impl DesktopShell {
         let _ = self.switch_tx.send(input);
     }
 
-    fn active_client(&self) -> Result<(String, TpClient), String> {
+    pub(crate) fn active_client(&self) -> Result<(String, TpClient), String> {
         let profile = self
             .active_profile()
             .ok_or_else(|| "활성 서버 프로필이 없어요.".to_string())?;
@@ -3247,6 +3311,13 @@ impl DesktopShell {
                 self.fetch_office_automations(cx);
             } else if matches!(self.route, NavRoute::Help) {
                 self.fetch_help_guide_data(cx);
+            } else if matches!(self.route, NavRoute::Settings) {
+                let sec = self.global_settings_state.section;
+                self.select_global_settings_section(sec, cx);
+            } else if matches!(self.route, NavRoute::Start) {
+                self.open_start(cx);
+            } else if matches!(self.route, NavRoute::Update) {
+                self.open_server_update(cx);
             }
             cx.notify();
         }
@@ -4073,39 +4144,62 @@ impl DesktopShell {
                 self.chat_state.live_turn = None;
                 self.chat_state.clear_pending_navigation();
                 self.chat_state.clear_transient_ui();
-                self.route = if hash == "#settings" {
-                    NavRoute::Settings
-                } else if tab == "milestones" || hash == "#milestones" || hash.starts_with("#milestones/") {
-                    let decoded = decode_hash_segment(sub.trim());
-                    let gid = (!decoded.is_empty()).then_some(decoded);
-                    NavRoute::Milestones { milestone_gid: gid }
-                } else if tab == "release" || hash == "#release" {
-                    NavRoute::Release
-                } else if tab == "automations" || hash == "#automations" || hash.starts_with("#automations/") {
-                    let segs: Vec<String> = sub
-                        .split('/')
-                        .filter(|s| !s.is_empty())
-                        .map(decode_hash_segment)
-                        .collect();
-                    match segs.as_slice() {
-                        [first] if first == "runs" => {
-                            self.automations_state.sub_view = AutomationsSubView::Runs;
-                            if !self.automations_state.routines_loaded {
-                                self.fetch_routines_list(cx);
+                if tab == "settings" || hash == "#settings" || hash.starts_with("#settings/") {
+                    self.open_settings(cx);
+                } else if tab == "start" || hash == "#start" {
+                    self.open_start(cx);
+                } else if tab == "update" || hash == "#update" {
+                    self.open_server_update(cx);
+                } else {
+                    self.route = if tab == "milestones" || hash == "#milestones" || hash.starts_with("#milestones/") {
+                        let decoded = decode_hash_segment(sub.trim());
+                        let gid = (!decoded.is_empty()).then_some(decoded);
+                        NavRoute::Milestones { milestone_gid: gid }
+                    } else if tab == "release" || hash == "#release" {
+                        NavRoute::Release
+                    } else if tab == "automations" || hash == "#automations" || hash.starts_with("#automations/") {
+                        let segs: Vec<String> = sub
+                            .split('/')
+                            .filter(|s| !s.is_empty())
+                            .map(decode_hash_segment)
+                            .collect();
+                        match segs.as_slice() {
+                            [first] if first == "runs" => {
+                                self.automations_state.sub_view = AutomationsSubView::Runs;
+                                if !self.automations_state.routines_loaded {
+                                    self.fetch_routines_list(cx);
+                                }
+                                self.fetch_routine_runs_list(cx);
                             }
-                            self.fetch_routine_runs_list(cx);
-                        }
-                        [rid, second, run_str] if second == "runs" => {
-                            if let Ok(run_id) = run_str.parse::<i64>() {
-                                self.automations_state.sub_view = AutomationsSubView::RunDetail {
-                                    routine_id: rid.clone(),
-                                    run_id,
-                                };
-                                self.automations_state.run_detail = None;
-                                self.automations_state.run_detail_error = None;
-                                self.automations_state.run_log_open = false;
-                                self.fetch_routine_run_detail_data(run_id, cx);
-                            } else {
+                            [rid, second, run_str] if second == "runs" => {
+                                if let Ok(run_id) = run_str.parse::<i64>() {
+                                    self.automations_state.sub_view = AutomationsSubView::RunDetail {
+                                        routine_id: rid.clone(),
+                                        run_id,
+                                    };
+                                    self.automations_state.run_detail = None;
+                                    self.automations_state.run_detail_error = None;
+                                    self.automations_state.run_log_open = false;
+                                    self.fetch_routine_run_detail_data(run_id, cx);
+                                } else {
+                                    let same = self
+                                        .automations_state
+                                        .detail_routine
+                                        .as_ref()
+                                        .is_some_and(|r| r.id == *rid);
+                                    if !same {
+                                        self.automations_state.detail_routine = None;
+                                        self.automations_state.detail_runs.clear();
+                                    }
+                                    self.automations_state.sub_view = AutomationsSubView::Detail {
+                                        routine_id: rid.clone(),
+                                    };
+                                    self.automations_state.confirm_delete_id = None;
+                                    self.automations_state.detail_error = None;
+                                    self.fetch_routine_detail_data(rid.clone(), cx);
+                                }
+                            }
+                            [rid] if rid != "new" && rid != "system" => {
                                 let same = self
                                     .automations_state
                                     .detail_routine
@@ -4122,77 +4216,60 @@ impl DesktopShell {
                                 self.automations_state.detail_error = None;
                                 self.fetch_routine_detail_data(rid.clone(), cx);
                             }
-                        }
-                        [rid] if rid != "new" && rid != "system" => {
-                            let same = self
-                                .automations_state
-                                .detail_routine
-                                .as_ref()
-                                .is_some_and(|r| r.id == *rid);
-                            if !same {
-                                self.automations_state.detail_routine = None;
-                                self.automations_state.detail_runs.clear();
+                            _ => {
+                                self.automations_state.sub_view = AutomationsSubView::List;
+                                self.automations_state.confirm_delete_id = None;
+                                self.fetch_routines_list(cx);
                             }
-                            self.automations_state.sub_view = AutomationsSubView::Detail {
-                                routine_id: rid.clone(),
-                            };
-                            self.automations_state.confirm_delete_id = None;
-                            self.automations_state.detail_error = None;
-                            self.fetch_routine_detail_data(rid.clone(), cx);
                         }
-                        _ => {
-                            self.automations_state.sub_view = AutomationsSubView::List;
-                            self.automations_state.confirm_delete_id = None;
-                            self.fetch_routines_list(cx);
+                        NavRoute::Automations
+                    } else if tab == "gardener" || hash == "#gardener" || hash.starts_with("#gardener/") {
+                        let repo = decode_hash_segment(sub.trim());
+                        apply_gardener_repo_selection(&mut self.gardener_state, repo);
+                        self.refresh_gardener_all(cx);
+                        NavRoute::Gardener
+                    } else if tab == "monitoring" || hash == "#monitoring" {
+                        NavRoute::Monitoring(MonitoringSection::Hub)
+                    } else if tab == "metrics" || hash == "#metrics" || hash.starts_with("#metrics/") {
+                        self.monitoring_state.metrics_tab = match sub.trim() {
+                            "weekly" => MetricsSubTab::Trend,
+                            "comparison" => MetricsSubTab::Comparison,
+                            "ci-cd" => MetricsSubTab::CiCd,
+                            "chat-compactions" => MetricsSubTab::ChatCompactions,
+                            _ => MetricsSubTab::Overview,
+                        };
+                        self.load_monitoring_section(MonitoringSection::Metrics, cx);
+                        NavRoute::Monitoring(MonitoringSection::Metrics)
+                    } else if tab == "reviews" || hash == "#reviews" {
+                        self.load_monitoring_section(MonitoringSection::Reviews, cx);
+                        NavRoute::Monitoring(MonitoringSection::Reviews)
+                    } else if tab == "log" || hash == "#log" {
+                        self.load_monitoring_section(MonitoringSection::Log, cx);
+                        NavRoute::Monitoring(MonitoringSection::Log)
+                    } else if tab == "jobs" || tab == "system-jobs" || hash == "#jobs" || hash.starts_with("#jobs/") {
+                        self.load_monitoring_section(MonitoringSection::SystemJobs, cx);
+                        NavRoute::Monitoring(MonitoringSection::SystemJobs)
+                    } else if tab == "history" || hash == "#history" || hash.starts_with("#history/") {
+                        let scope = decode_hash_segment(sub.trim());
+                        if scope.is_empty() {
+                            self.monitoring_state.history_scope.clear();
+                            self.monitoring_state.history_kind = ConfigHistoryKind::All;
+                        } else {
+                            self.monitoring_state.history_kind = config_scope_kind(&scope);
+                            self.monitoring_state.history_scope = scope;
                         }
-                    }
-                    NavRoute::Automations
-                } else if tab == "gardener" || hash == "#gardener" || hash.starts_with("#gardener/") {
-                    let repo = decode_hash_segment(sub.trim());
-                    apply_gardener_repo_selection(&mut self.gardener_state, repo);
-                    self.refresh_gardener_all(cx);
-                    NavRoute::Gardener
-                } else if tab == "monitoring" || hash == "#monitoring" {
-                    NavRoute::Monitoring(MonitoringSection::Hub)
-                } else if tab == "metrics" || hash == "#metrics" || hash.starts_with("#metrics/") {
-                    self.monitoring_state.metrics_tab = match sub.trim() {
-                        "weekly" => MetricsSubTab::Trend,
-                        "comparison" => MetricsSubTab::Comparison,
-                        "ci-cd" => MetricsSubTab::CiCd,
-                        "chat-compactions" => MetricsSubTab::ChatCompactions,
-                        _ => MetricsSubTab::Overview,
-                    };
-                    self.load_monitoring_section(MonitoringSection::Metrics, cx);
-                    NavRoute::Monitoring(MonitoringSection::Metrics)
-                } else if tab == "reviews" || hash == "#reviews" {
-                    self.load_monitoring_section(MonitoringSection::Reviews, cx);
-                    NavRoute::Monitoring(MonitoringSection::Reviews)
-                } else if tab == "log" || hash == "#log" {
-                    self.load_monitoring_section(MonitoringSection::Log, cx);
-                    NavRoute::Monitoring(MonitoringSection::Log)
-                } else if tab == "jobs" || tab == "system-jobs" || hash == "#jobs" || hash.starts_with("#jobs/") {
-                    self.load_monitoring_section(MonitoringSection::SystemJobs, cx);
-                    NavRoute::Monitoring(MonitoringSection::SystemJobs)
-                } else if tab == "history" || hash == "#history" || hash.starts_with("#history/") {
-                    let scope = decode_hash_segment(sub.trim());
-                    if scope.is_empty() {
-                        self.monitoring_state.history_scope.clear();
-                        self.monitoring_state.history_kind = ConfigHistoryKind::All;
+                        self.load_monitoring_section(MonitoringSection::SettingsHistory, cx);
+                        NavRoute::Monitoring(MonitoringSection::SettingsHistory)
+                    } else if tab == "office" || hash == "#office" {
+                        self.fetch_office_automations(cx);
+                        NavRoute::Office
+                    } else if tab == "help" || hash == "#help" {
+                        self.fetch_help_guide_data(cx);
+                        NavRoute::Help
                     } else {
-                        self.monitoring_state.history_kind = config_scope_kind(&scope);
-                        self.monitoring_state.history_scope = scope;
-                    }
-                    self.load_monitoring_section(MonitoringSection::SettingsHistory, cx);
-                    NavRoute::Monitoring(MonitoringSection::SettingsHistory)
-                } else if tab == "office" || hash == "#office" {
-                    self.fetch_office_automations(cx);
-                    NavRoute::Office
-                } else if tab == "help" || hash == "#help" {
-                    self.fetch_help_guide_data(cx);
-                    NavRoute::Help
-                } else {
-                    NavRoute::WebRoute { label: tab, hash }
-                };
+                        NavRoute::WebRoute { label: tab, hash }
+                    };
+                }
             }
         }
 
@@ -7579,6 +7656,7 @@ impl Render for DesktopShell {
             self.monitoring_mark_label_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
+        self.sync_pending_settings_inputs(window, cx);
 
         let theme = TpTheme::global(cx).clone();
         let palette = theme.palette;
@@ -7680,6 +7758,10 @@ impl Render for DesktopShell {
                     cx,
                 ),
                 NavRoute::Help => render_help_view(self, active_profile.as_ref(), cx),
+                NavRoute::Start => {
+                    render_start_view(self, active_profile.as_ref(), &theme, cx)
+                }
+                NavRoute::Update => render_server_update_view(self, &theme, cx),
                 NavRoute::Project {
                     project_id, tab, ..
                 } => self.render_project_view(
@@ -8474,6 +8556,52 @@ impl DesktopShell {
                             this.open_help(cx);
                         }),
                     ))
+                    .when(
+                        (!self.chat_state.projects_loading && self.chat_state.projects.is_empty())
+                            || matches!(self.route, NavRoute::Start),
+                        |col| {
+                            col.child(sidebar_nav_item(
+                                "nav-start",
+                                IconName::Star,
+                                "시작하기",
+                                matches!(self.route, NavRoute::Start),
+                                None,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_start(cx);
+                                }),
+                            ))
+                        },
+                    )
+                    .when(
+                        self.dashboard_state
+                            .as_ref()
+                            .and_then(|s| s.meta.version.update.as_deref())
+                            .is_some_and(|v| !v.is_empty())
+                            || matches!(self.route, NavRoute::Update),
+                        |col| {
+                            let ver = self
+                                .dashboard_state
+                                .as_ref()
+                                .and_then(|s| s.meta.version.update.clone())
+                                .filter(|v| !v.is_empty());
+                            let label = match &ver {
+                                Some(v) => format!("업데이트 {v}"),
+                                None => "업데이트".to_string(),
+                            };
+                            col.child(sidebar_nav_item(
+                                "nav-server-update",
+                                IconName::ArrowUp,
+                                &label,
+                                matches!(self.route, NavRoute::Update),
+                                ver.map(|_| pill_badge("새 버전", PillTone::Info, &palette, None)),
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_server_update(cx);
+                                }),
+                            ))
+                        },
+                    )
                     .child(sidebar_nav_item(
                         "nav-settings",
                         IconName::Settings,
@@ -8747,6 +8875,10 @@ impl DesktopShell {
                                             this.refresh_sidebar_projects(cx);
                                             this.refresh_board_state(cx);
                                         }
+                                        ProjectTab::Settings => {
+                                            this.load_global_config(cx);
+                                            this.refresh_sidebar_projects(cx);
+                                        }
                                     })),
                             )
                             .when_some(settings_url, |row, url| {
@@ -8854,7 +8986,20 @@ impl DesktopShell {
                                         cx,
                                     );
                                 }),
-                            )),
+                            ))
+                            .child({
+                                let pid_settings = project_id.to_string();
+                                project_tab_item(
+                                    "project-tab-settings",
+                                    IconName::Settings,
+                                    "설정",
+                                    tab == ProjectTab::Settings,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.open_project_settings_tab(pid_settings.clone(), cx);
+                                    }),
+                                )
+                            }),
                     )
                     .when_some(repo_summary, |row, repos| {
                         row.child(
@@ -8965,6 +9110,27 @@ impl DesktopShell {
                         &self.dev_port_input,
                         cx,
                     )
+                } else {
+                    v_flex()
+                        .flex_1()
+                        .p_6()
+                        .child(
+                            div()
+                                .rounded_xl()
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.surface)
+                                .p_5()
+                                .text_sm()
+                                .text_color(palette.text_muted)
+                                .child("선택한 프로젝트 정보를 찾을 수 없어요."),
+                        )
+                        .into_any_element()
+                }
+            }
+            ProjectTab::Settings => {
+                if let Some(proj) = project {
+                    render_project_settings_view(self, proj, theme, cx)
                 } else {
                     v_flex()
                         .flex_1()
@@ -9511,12 +9677,26 @@ mod tests {
         let projects = Vec::new();
         assert_eq!(NavRoute::Automations.hash(), "#automations");
         assert_eq!(NavRoute::Gardener.hash(), "#gardener");
+        assert_eq!(NavRoute::Start.hash(), "#start");
+        assert_eq!(NavRoute::Update.hash(), "#update");
+        assert_eq!(
+            NavRoute::Project {
+                project_id: "tp".to_string(),
+                tab: ProjectTab::Settings,
+                conversation_id: None,
+            }
+            .hash(),
+            "#projects/tp/settings"
+        );
         assert_eq!(NavRoute::Automations.titlebar_label(&projects), "자동화");
         assert_eq!(NavRoute::Gardener.titlebar_label(&projects), "정원사");
+        assert_eq!(NavRoute::Start.titlebar_label(&projects), "시작하기");
+        assert_eq!(NavRoute::Update.titlebar_label(&projects), "서버 업데이트");
     }
 
     #[test]
     fn apply_gardener_repo_selection_clears_stale_runs_and_findings() {
+        use tp_core::GardenerRun;
         let mut state = GardenerViewState {
             selected_repo: "repo-a".to_string(),
             runs: vec![GardenerRun {

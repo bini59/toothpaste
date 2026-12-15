@@ -20,6 +20,15 @@ use crate::monitoring::{
     TickAutomationsResponse,
 };
 use crate::profile::{ApiClientConfig, is_loopback_url, normalize_profile_url};
+use crate::settings::{
+    AgentAccounts, AgentInstructionFileResponse, AgentLoginState, AgentModelsState, AsanaStatus,
+    ConfigRepoInfo, ConfigSaveResponse, ConfigState, GitHubDevice, GitHubDevicePollResult,
+    GitHubStatus, LanShareResponse, LanStatus, McpMutationRequest, McpServerList, ModeInfo,
+    ModePreviewResponse, ModeStartResponse, NotionAccounts, NotionChoice, NotionConnectResponse,
+    NotionFilters, NotionPreview, NotionProperty, ServerUpdateInfo, ServerUpdateStartResponse,
+    SkillActionRequest, SkillDetail, SkillsInventory, TunnelStatus,
+    extract_config_validation_errors,
+};
 use crate::sse::{ChatStream, DashboardStream, SseStream};
 use crate::types::{
     ApproveRequest, AssignRequest, ChatMessagesResponse, ChatNewResponse, ChatReadAllRequest,
@@ -620,20 +629,460 @@ impl TpClient {
         .await
     }
 
+    async fn post_config_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, CoreError> {
+        let req = self.build_request(Method::POST, path)?.json(body);
+        let resp = req.timeout(Duration::from_secs(30)).send().await?;
+        let status = resp.status();
+        if status == StatusCode::BAD_REQUEST {
+            let text = resp.text().await.unwrap_or_default();
+            let (message, errors) = extract_config_validation_errors(&text);
+            return Err(CoreError::ConfigValidation { message, errors });
+        }
+        parse_json_response(resp).await
+    }
+
     // ------------------------------------------------------------ Config (/api/config)
 
     pub async fn fetch_config(&self) -> Result<Value, CoreError> {
         self.get_json("/api/config").await
     }
 
+    pub async fn fetch_config_state(&self) -> Result<ConfigState, CoreError> {
+        self.get_json("/api/config").await
+    }
+
     pub async fn post_config(&self, scope: &str, value: Value) -> Result<Value, CoreError> {
-        self.post_json("/api/config", &json!({ "scope": scope, "value": value }))
+        self.post_config_json("/api/config", &json!({ "scope": scope, "value": value }))
+            .await
+    }
+
+    pub async fn post_config_scoped(
+        &self,
+        scope: &str,
+        value: Value,
+        dry_run: bool,
+    ) -> Result<ConfigSaveResponse, CoreError> {
+        let body = if dry_run {
+            json!({ "scope": scope, "value": value, "dry_run": true })
+        } else {
+            json!({ "scope": scope, "value": value })
+        };
+        self.post_config_json("/api/config", &body).await
+    }
+
+    pub async fn export_config(&self) -> Result<Value, CoreError> {
+        self.get_json("/api/config/export").await
+    }
+
+    pub async fn import_config(
+        &self,
+        doc: Value,
+        dry_run: bool,
+    ) -> Result<ConfigSaveResponse, CoreError> {
+        let body = if dry_run {
+            json!({ "doc": doc, "dry_run": true })
+        } else {
+            json!({ "doc": doc })
+        };
+        self.post_config_json("/api/config/import", &body).await
+    }
+
+    pub async fn fetch_agent_models(&self, refresh: bool) -> Result<AgentModelsState, CoreError> {
+        let path = if refresh {
+            "/api/config/agent-models?refresh=1"
+        } else {
+            "/api/config/agent-models"
+        };
+        self.get_json(path).await
+    }
+
+    pub async fn fetch_repo_info(&self, repo: &str) -> Result<ConfigRepoInfo, CoreError> {
+        let path = format_query_path("/api/config/repo-info", &[("repo", repo)])?;
+        self.get_json(&path).await
+    }
+
+    pub async fn start_repo_check_run(&self, repo: &str) -> Result<Value, CoreError> {
+        self.post_config_json("/api/config/check-run", &json!({ "repo": repo }))
+            .await
+    }
+
+    pub async fn fetch_repo_check_log(
+        &self,
+        run_id: i64,
+        name: Option<&str>,
+    ) -> Result<String, CoreError> {
+        let run_str = run_id.to_string();
+        let mut params = vec![("run", run_str.as_str())];
+        if let Some(check_name) = name.filter(|s| !s.is_empty()) {
+            params.push(("name", check_name));
+        }
+        let path = format_query_path("/api/config/check-log", &params)?;
+        let val: Value = self.get_json(&path).await?;
+        Ok(val
+            .get("log")
+            .and_then(Value::as_str)
+            .unwrap_or("(로그 없음)")
+            .to_string())
+    }
+
+    pub async fn fetch_agent_instruction_files(
+        &self,
+        repo: Option<&str>,
+    ) -> Result<Vec<String>, CoreError> {
+        let path = match repo.filter(|r| !r.is_empty()) {
+            Some(r) => format_query_path("/api/config/agent-instruction-file", &[("repo", r)])?,
+            None => "/api/config/agent-instruction-file".to_string(),
+        };
+        let val: Value = self.get_json(&path).await?;
+        Ok(val
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    pub async fn fetch_agent_instruction_file(
+        &self,
+        repo: Option<&str>,
+        file: &str,
+    ) -> Result<AgentInstructionFileResponse, CoreError> {
+        let mut params = Vec::new();
+        if let Some(r) = repo.filter(|r| !r.is_empty()) {
+            params.push(("repo", r));
+        }
+        params.push(("file", file));
+        let path = format_query_path("/api/config/agent-instruction-file", &params)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn save_agent_instruction_file(
+        &self,
+        repo: Option<&str>,
+        file: &str,
+        content: &str,
+        revision: &str,
+    ) -> Result<AgentInstructionFileResponse, CoreError> {
+        let mut body = json!({
+            "file": file,
+            "content": content,
+            "revision": revision,
+        });
+        if let Some(r) = repo.filter(|r| !r.is_empty()) {
+            body["repo"] = json!(r);
+        }
+        self.post_config_json("/api/config/agent-instruction-file", &body)
             .await
     }
 
     pub async fn set_gardener_global_enabled(&self, enabled: bool) -> Result<Value, CoreError> {
         self.post_config("global", json!({ "garden": { "enabled": enabled } }))
             .await
+    }
+
+    // ------------------------------------------------------------ Agent Accounts, Skills & MCP
+
+    pub async fn fetch_agent_accounts(&self, refresh: bool) -> Result<AgentAccounts, CoreError> {
+        let path = if refresh {
+            "/api/agents/accounts?refresh=1"
+        } else {
+            "/api/agents/accounts"
+        };
+        self.get_json(path).await
+    }
+
+    pub async fn start_agent_login(&self, tool: &str) -> Result<AgentLoginState, CoreError> {
+        self.post_json(&format!("/api/agents/{tool}/login"), &json!({}))
+            .await
+    }
+
+    pub async fn poll_agent_login(&self, tool: &str) -> Result<AgentLoginState, CoreError> {
+        self.get_json(&format!("/api/agents/{tool}/login")).await
+    }
+
+    pub async fn cancel_agent_login(&self, tool: &str) -> Result<OkResponse, CoreError> {
+        self.post_json(&format!("/api/agents/{tool}/login/cancel"), &json!({}))
+            .await
+    }
+
+    pub async fn submit_agent_login_code(
+        &self,
+        tool: &str,
+        code: &str,
+    ) -> Result<OkResponse, CoreError> {
+        self.post_json(
+            &format!("/api/agents/{tool}/login/code"),
+            &json!({ "code": code }),
+        )
+        .await
+    }
+
+    pub async fn save_agent_token(&self, tool: &str, token: &str) -> Result<OkResponse, CoreError> {
+        self.post_json(
+            &format!("/api/agents/{tool}/token"),
+            &json!({ "token": token }),
+        )
+        .await
+    }
+
+    pub async fn save_agent_apikey(&self, tool: &str, key: &str) -> Result<OkResponse, CoreError> {
+        self.post_json(
+            &format!("/api/agents/{tool}/apikey"),
+            &json!({ "key": key }),
+        )
+        .await
+    }
+
+    pub async fn logout_agent(&self, tool: &str) -> Result<OkResponse, CoreError> {
+        self.post_json(&format!("/api/agents/{tool}/logout"), &json!({}))
+            .await
+    }
+
+    pub async fn fetch_skills(
+        &self,
+        agent: &str,
+        repo: Option<&str>,
+    ) -> Result<SkillsInventory, CoreError> {
+        let mut params = vec![("agent", agent)];
+        if let Some(r) = repo.filter(|r| !r.is_empty()) {
+            params.push(("repo", r));
+        }
+        let path = format_query_path("/api/agents/skills", &params)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_skill_detail(
+        &self,
+        agent: &str,
+        repo: Option<&str>,
+        location: &str,
+        name: &str,
+        enabled: bool,
+    ) -> Result<SkillDetail, CoreError> {
+        let enabled_str = enabled.to_string();
+        let mut params = vec![
+            ("agent", agent),
+            ("location", location),
+            ("name", name),
+            ("enabled", enabled_str.as_str()),
+        ];
+        if let Some(r) = repo.filter(|r| !r.is_empty()) {
+            params.push(("repo", r));
+        }
+        let path = format_query_path("/api/agents/skills", &params)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn mutate_skill(&self, req: &SkillActionRequest) -> Result<Value, CoreError> {
+        self.post_json("/api/agents/skills", req).await
+    }
+
+    pub async fn fetch_mcp_servers(
+        &self,
+        tool: &str,
+        repo: &str,
+        claude_local: bool,
+    ) -> Result<McpServerList, CoreError> {
+        let cl = if claude_local { "1" } else { "0" };
+        let path = format_query_path(
+            "/api/agents/mcp",
+            &[("tool", tool), ("repo", repo), ("claude_local", cl)],
+        )?;
+        self.get_json(&path).await
+    }
+
+    pub async fn mutate_mcp_server(
+        &self,
+        req: &McpMutationRequest,
+    ) -> Result<McpServerList, CoreError> {
+        self.post_json("/api/agents/mcp", req).await
+    }
+
+    // ------------------------------------------------------------ GitHub / Asana / Notion
+
+    pub async fn fetch_github_status(&self) -> Result<GitHubStatus, CoreError> {
+        self.get_json("/api/github/status").await
+    }
+
+    pub async fn start_github_device(&self) -> Result<GitHubDevice, CoreError> {
+        self.post_json("/api/github/device", &json!({})).await
+    }
+
+    pub async fn poll_github_device(&self) -> Result<GitHubDevicePollResult, CoreError> {
+        self.post_json("/api/github/device/poll", &json!({})).await
+    }
+
+    pub async fn disconnect_github(&self) -> Result<OkResponse, CoreError> {
+        self.post_json("/api/github/disconnect", &json!({})).await
+    }
+
+    pub async fn fetch_asana_status(&self) -> Result<AsanaStatus, CoreError> {
+        self.get_json("/api/asana/status").await
+    }
+
+    pub async fn save_asana_token(&self, token: &str) -> Result<OkResponse, CoreError> {
+        self.post_json("/api/asana/token", &json!({ "token": token }))
+            .await
+    }
+
+    pub async fn disconnect_asana(&self) -> Result<OkResponse, CoreError> {
+        self.post_json("/api/asana/disconnect", &json!({})).await
+    }
+
+    pub async fn fetch_notion_accounts(&self) -> Result<NotionAccounts, CoreError> {
+        self.post_json("/api/notion/accounts", &json!({})).await
+    }
+
+    pub async fn start_notion_connect(&self) -> Result<NotionConnectResponse, CoreError> {
+        self.post_json("/api/notion/connect", &json!({})).await
+    }
+
+    pub async fn fetch_notion_sources(
+        &self,
+        connection_id: &str,
+    ) -> Result<Vec<NotionChoice>, CoreError> {
+        self.post_json(
+            "/api/notion/sources",
+            &json!({ "connection_id": connection_id }),
+        )
+        .await
+    }
+
+    pub async fn fetch_notion_people(
+        &self,
+        connection_id: &str,
+    ) -> Result<Vec<NotionChoice>, CoreError> {
+        self.post_json(
+            "/api/notion/people",
+            &json!({ "connection_id": connection_id }),
+        )
+        .await
+    }
+
+    pub async fn fetch_notion_properties(
+        &self,
+        connection_id: &str,
+        data_source_id: &str,
+    ) -> Result<Vec<NotionProperty>, CoreError> {
+        self.post_json(
+            "/api/notion/properties",
+            &json!({ "connection_id": connection_id, "data_source_id": data_source_id }),
+        )
+        .await
+    }
+
+    pub async fn fetch_notion_rows(
+        &self,
+        connection_id: &str,
+        data_source_id: &str,
+    ) -> Result<Vec<NotionChoice>, CoreError> {
+        self.post_json(
+            "/api/notion/rows",
+            &json!({ "connection_id": connection_id, "data_source_id": data_source_id }),
+        )
+        .await
+    }
+
+    pub async fn preview_notion_tickets(
+        &self,
+        project_id: &str,
+        notion: &NotionFilters,
+        repos: &[String],
+    ) -> Result<NotionPreview, CoreError> {
+        self.post_json(
+            "/api/notion/preview",
+            &json!({ "project_id": project_id, "notion": notion, "repos": repos }),
+        )
+        .await
+    }
+
+    // ------------------------------------------------------------ Server Update / LAN / Mode
+
+    pub async fn fetch_server_update(
+        &self,
+        since: Option<u64>,
+    ) -> Result<ServerUpdateInfo, CoreError> {
+        let path = match since {
+            Some(s) => {
+                let s_str = s.to_string();
+                format_query_path("/api/update", &[("since", s_str.as_str())])?
+            }
+            None => "/api/update".to_string(),
+        };
+        self.get_json(&path).await
+    }
+
+    pub async fn check_server_update(&self) -> Result<ServerUpdateInfo, CoreError> {
+        self.post_json("/api/update/check", &json!({})).await
+    }
+
+    pub async fn start_server_update(&self) -> Result<ServerUpdateStartResponse, CoreError> {
+        self.post_json("/api/update", &json!({})).await
+    }
+
+    pub async fn fetch_lan_status(&self) -> Result<LanStatus, CoreError> {
+        self.get_json("/api/lan/status").await
+    }
+
+    pub async fn update_lan_share(
+        &self,
+        enabled: bool,
+        org: &str,
+    ) -> Result<LanShareResponse, CoreError> {
+        self.post_json("/api/lan/share", &json!({ "enabled": enabled, "org": org }))
+            .await
+    }
+
+    pub async fn delete_lan_session(&self, id: i64) -> Result<OkResponse, CoreError> {
+        self.post_json("/api/lan/sessions/delete", &json!({ "id": id }))
+            .await
+    }
+
+    pub async fn fetch_lan_tunnel(&self) -> Result<TunnelStatus, CoreError> {
+        self.get_json("/api/lan/tunnel").await
+    }
+
+    pub async fn fetch_mode_info(&self, since: Option<u64>) -> Result<ModeInfo, CoreError> {
+        let path = match since {
+            Some(s) => {
+                let s_str = s.to_string();
+                format_query_path("/api/mode", &[("since", s_str.as_str())])?
+            }
+            None => "/api/mode".to_string(),
+        };
+        self.get_json(&path).await
+    }
+
+    pub async fn preview_mode_switch(
+        &self,
+        to: &str,
+        admins: Option<&str>,
+    ) -> Result<ModePreviewResponse, CoreError> {
+        let mut body = json!({ "to": to });
+        if let Some(a) = admins.map(str::trim).filter(|s| !s.is_empty()) {
+            body["admins"] = json!(a);
+        }
+        self.post_json("/api/mode/preview", &body).await
+    }
+
+    pub async fn start_mode_switch(
+        &self,
+        to: &str,
+        admins: Option<&str>,
+    ) -> Result<ModeStartResponse, CoreError> {
+        let mut body = json!({ "to": to });
+        if let Some(a) = admins.map(str::trim).filter(|s| !s.is_empty()) {
+            body["admins"] = json!(a);
+        }
+        self.post_json("/api/mode", &body).await
     }
 
     // ------------------------------------------------------------ Automations / Routines

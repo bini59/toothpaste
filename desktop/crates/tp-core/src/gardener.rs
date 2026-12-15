@@ -69,8 +69,11 @@ pub struct RepoGardenConf {
     pub enabled: bool,
     pub mode: GardenMode,
     pub interval: GardenInterval,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_prs: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub min_occurrences: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub min_merged_prs: Option<Value>,
     pub scope: Vec<String>,
     pub prose_audit: bool,

@@ -1,21 +1,36 @@
 use crate::shell::{DesktopShell, display_app_version};
-use crate::theme::TpTheme;
+use crate::start_update_view::render_server_update_card;
+use crate::theme::{ThemePreference, TpPalette, TpTheme};
 use crate::ui::{
     PillTone, format_relative_time, pill_badge, server_color_badge, text_secondary_size,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
-    div, prelude::FluentBuilder as _, relative, rems,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px, relative, rems,
 };
 use tp_core::{
-    DesktopPlatform, DesktopUpdateRelease, DownloadProgress, ServerProfile, profile_web_url,
-    summarize_release_notes,
+    AgentAccounts, AgentLoginState, AgentModelsState, AsanaStatus, ConfigChange,
+    ConfigState, DesktopPlatform, DesktopUpdateRelease, DownloadProgress, GitHubDevice,
+    GitHubStatus, GlobalConf, LanStatus, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, McpServerList,
+    ModeInfo, ModePreviewResponse, NotionAccounts, NotificationPriority, ServerProfile,
+    ServerUpdateInfo, SkillDetail, SkillEntry, SkillsInventory, TunnelStatus, diff_json_object,
+    profile_web_url, summarize_release_notes,
 };
 
 const RELEASES_FALLBACK_URL: &str = "https://github.com/bini59/toothpaste/releases";
+const WEEKDAY_NAMES: [&str; 7] = ["월", "화", "수", "목", "금", "토", "일"];
+const SKILL_AGENTS: [(&str, &str); 3] = [
+    ("codex", "Codex"),
+    ("claude", "Claude Code"),
+    ("agy", "Antigravity"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppUpdatePhase {
@@ -64,6 +79,879 @@ impl Default for AppUpdateState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GlobalSettingsSection {
+    #[default]
+    Agents,
+    Skills,
+    Mcp,
+    Git,
+    Asana,
+    Notion,
+    Release,
+    Garden,
+    Notifications,
+    Theme,
+    Advanced,
+}
+
+impl GlobalSettingsSection {
+    pub const ALL: [Self; 11] = [
+        Self::Agents,
+        Self::Skills,
+        Self::Mcp,
+        Self::Git,
+        Self::Asana,
+        Self::Notion,
+        Self::Release,
+        Self::Garden,
+        Self::Notifications,
+        Self::Theme,
+        Self::Advanced,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Agents => "agents",
+            Self::Skills => "skills",
+            Self::Mcp => "mcp",
+            Self::Git => "git",
+            Self::Asana => "asana",
+            Self::Notion => "notion",
+            Self::Release => "release",
+            Self::Garden => "garden",
+            Self::Notifications => "notifications",
+            Self::Theme => "theme",
+            Self::Advanced => "advanced",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Agents => "에이전트",
+            Self::Skills => "스킬",
+            Self::Mcp => "MCP",
+            Self::Git => "Git · GitHub",
+            Self::Asana => "Asana",
+            Self::Notion => "Notion",
+            Self::Release => "배포 열차",
+            Self::Garden => "정원사",
+            Self::Notifications => "알림",
+            Self::Theme => "테마",
+            Self::Advanced => "고급",
+        }
+    }
+}
+
+pub struct GlobalSettingsInputs {
+    pub owner_name: Entity<InputState>,
+    pub git_user: Entity<InputState>,
+    pub branch_prefix: Entity<InputState>,
+    pub worktree_root: Entity<InputState>,
+    pub clone_root: Entity<InputState>,
+    pub asana_tag: Entity<InputState>,
+    pub milestone_tag: Entity<InputState>,
+    pub max_active_runs: Entity<InputState>,
+    pub agent_max_min: Entity<InputState>,
+    pub agent_max_tool_calls: Entity<InputState>,
+    pub agent_max_tokens: Entity<InputState>,
+    pub review_max_parallel: Entity<InputState>,
+    pub review_max_rework_rounds: Entity<InputState>,
+    pub check_timeout_min: Entity<InputState>,
+    pub check_max_parallel: Entity<InputState>,
+    pub release_at: Entity<InputState>,
+    pub release_window_min: Entity<InputState>,
+    pub release_timezone: Entity<InputState>,
+    pub release_staging_branch: Entity<InputState>,
+    pub release_main_branch: Entity<InputState>,
+    pub deploy_timeout_min: Entity<InputState>,
+    pub update_check_min: Entity<InputState>,
+    pub agent_instructions: Entity<TextareaState>,
+    pub cors_origin_add: Entity<InputState>,
+    pub gh_issue_repo: Entity<InputState>,
+    pub gh_issue_prefix: Entity<InputState>,
+    pub login_secret: Entity<InputState>,
+    pub asana_pat: Entity<InputState>,
+    pub skill_name: Entity<InputState>,
+    pub skill_content: Entity<TextareaState>,
+    pub mcp_name: Entity<InputState>,
+    pub mcp_json: Entity<TextareaState>,
+    pub lan_org: Entity<InputState>,
+    pub mode_admins: Entity<InputState>,
+    pub start_owner_name: Entity<InputState>,
+}
+
+impl GlobalSettingsInputs {
+    pub fn new(window: &mut Window, cx: &mut App) -> Self {
+        Self {
+            owner_name: cx.new(|cx| InputState::new(window, cx).placeholder("예: the owner")),
+            git_user: cx.new(|cx| InputState::new(window, cx).placeholder("git 사용자 이름")),
+            branch_prefix: cx.new(|cx| InputState::new(window, cx).placeholder("tp/")),
+            worktree_root: cx.new(|cx| InputState::new(window, cx).placeholder("~/tp-work/worktrees")),
+            clone_root: cx.new(|cx| InputState::new(window, cx).placeholder("~/tp-work/repos")),
+            asana_tag: cx.new(|cx| InputState::new(window, cx).placeholder("orca")),
+            milestone_tag: cx.new(|cx| InputState::new(window, cx).placeholder("milestone")),
+            max_active_runs: cx.new(|cx| InputState::new(window, cx).placeholder("1~10")),
+            agent_max_min: cx.new(|cx| InputState::new(window, cx).placeholder("45")),
+            agent_max_tool_calls: cx.new(|cx| InputState::new(window, cx).placeholder("0")),
+            agent_max_tokens: cx.new(|cx| InputState::new(window, cx).placeholder("0")),
+            review_max_parallel: cx.new(|cx| InputState::new(window, cx).placeholder("1~8")),
+            review_max_rework_rounds: cx.new(|cx| InputState::new(window, cx).placeholder("0")),
+            check_timeout_min: cx.new(|cx| InputState::new(window, cx).placeholder("15")),
+            check_max_parallel: cx.new(|cx| InputState::new(window, cx).placeholder("2")),
+            release_at: cx.new(|cx| InputState::new(window, cx).placeholder("10:00")),
+            release_window_min: cx.new(|cx| InputState::new(window, cx).placeholder("60")),
+            release_timezone: cx.new(|cx| InputState::new(window, cx).placeholder("Asia/Seoul")),
+            release_staging_branch: cx.new(|cx| InputState::new(window, cx).placeholder("staging")),
+            release_main_branch: cx.new(|cx| InputState::new(window, cx).placeholder("main")),
+            deploy_timeout_min: cx.new(|cx| InputState::new(window, cx).placeholder("30")),
+            update_check_min: cx.new(|cx| InputState::new(window, cx).placeholder("360")),
+            agent_instructions: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("모든 에이전트 실행에 추가로 전달할 지침을 적으세요.")
+            }),
+            cors_origin_add: cx
+                .new(|cx| InputState::new(window, cx).placeholder("https://app.example.com")),
+            gh_issue_repo: cx.new(|cx| InputState::new(window, cx).placeholder("레포 이름")),
+            gh_issue_prefix: cx.new(|cx| InputState::new(window, cx).placeholder("접두어 (예: TP)")),
+            login_secret: cx.new(|cx| InputState::new(window, cx).placeholder("코드 또는 토큰 입력")),
+            asana_pat: cx.new(|cx| InputState::new(window, cx).placeholder("Asana PAT 붙여넣기")),
+            skill_name: cx.new(|cx| InputState::new(window, cx).placeholder("my-skill")),
+            skill_content: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("---\nname: my-skill\ndescription: 설명\n---\n\n스킬 지침")
+            }),
+            mcp_name: cx.new(|cx| InputState::new(window, cx).placeholder("서버 이름")),
+            mcp_json: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("{\n  \"url\": \"https://...\"\n}")
+            }),
+            lan_org: cx.new(|cx| InputState::new(window, cx).placeholder("your-org")),
+            mode_admins: cx
+                .new(|cx| InputState::new(window, cx).placeholder("비우면 연결된 GitHub 계정")),
+            start_owner_name: cx.new(|cx| InputState::new(window, cx).placeholder("예: the owner")),
+        }
+    }
+
+    pub fn sync_from_global(&self, g: &GlobalConf, window: &mut Window, cx: &mut App) {
+        self.owner_name
+            .update(cx, |s, cx| s.set_value(g.owner_name.clone(), window, cx));
+        let start_name = if g.owner_name == tp_core::DEFAULT_OWNER_NAME {
+            String::new()
+        } else {
+            g.owner_name.clone()
+        };
+        self.start_owner_name
+            .update(cx, |s, cx| s.set_value(start_name, window, cx));
+        self.git_user
+            .update(cx, |s, cx| s.set_value(g.git_user.clone(), window, cx));
+        self.branch_prefix
+            .update(cx, |s, cx| s.set_value(g.branch_prefix.clone(), window, cx));
+        self.worktree_root
+            .update(cx, |s, cx| s.set_value(g.worktree_root.clone(), window, cx));
+        self.clone_root
+            .update(cx, |s, cx| s.set_value(g.clone_root.clone(), window, cx));
+        self.asana_tag
+            .update(cx, |s, cx| s.set_value(g.asana_tag.clone(), window, cx));
+        self.milestone_tag
+            .update(cx, |s, cx| s.set_value(g.milestone_tag.clone(), window, cx));
+        self.max_active_runs.update(cx, |s, cx| {
+            s.set_value(g.max_active_runs.to_string(), window, cx)
+        });
+        self.agent_max_min.update(cx, |s, cx| {
+            s.set_value(g.agent_max_min.to_string(), window, cx)
+        });
+        self.agent_max_tool_calls.update(cx, |s, cx| {
+            s.set_value(g.agent_max_tool_calls.to_string(), window, cx)
+        });
+        self.agent_max_tokens.update(cx, |s, cx| {
+            s.set_value(g.agent_max_tokens.to_string(), window, cx)
+        });
+        self.review_max_parallel.update(cx, |s, cx| {
+            s.set_value(g.review.max_parallel.to_string(), window, cx)
+        });
+        self.review_max_rework_rounds.update(cx, |s, cx| {
+            s.set_value(g.review.max_rework_rounds.to_string(), window, cx)
+        });
+        self.check_timeout_min.update(cx, |s, cx| {
+            s.set_value(g.check.timeout_min.to_string(), window, cx)
+        });
+        self.check_max_parallel.update(cx, |s, cx| {
+            s.set_value(g.check.max_parallel.to_string(), window, cx)
+        });
+        self.release_at
+            .update(cx, |s, cx| s.set_value(g.release.at.clone(), window, cx));
+        self.release_window_min.update(cx, |s, cx| {
+            s.set_value(g.release.window_min.to_string(), window, cx)
+        });
+        self.release_timezone.update(cx, |s, cx| {
+            s.set_value(g.release.timezone.clone(), window, cx)
+        });
+        self.release_staging_branch.update(cx, |s, cx| {
+            s.set_value(g.release.staging_branch.clone(), window, cx)
+        });
+        self.release_main_branch.update(cx, |s, cx| {
+            s.set_value(g.release.main_branch.clone(), window, cx)
+        });
+        self.deploy_timeout_min.update(cx, |s, cx| {
+            s.set_value(g.deploy.deploy_timeout_min.to_string(), window, cx)
+        });
+        self.update_check_min.update(cx, |s, cx| {
+            s.set_value(g.update.check_min.to_string(), window, cx)
+        });
+        self.agent_instructions.update(cx, |s, cx| {
+            s.set_value(g.agent_instructions.clone(), window, cx)
+        });
+    }
+
+    pub fn apply_to_global(&self, g: &mut GlobalConf, cx: &App) {
+        g.owner_name = self.owner_name.read(cx).value().to_string();
+        g.git_user = self.git_user.read(cx).value().to_string();
+        g.branch_prefix = self.branch_prefix.read(cx).value().to_string();
+        g.worktree_root = self.worktree_root.read(cx).value().to_string();
+        g.clone_root = self.clone_root.read(cx).value().to_string();
+        g.asana_tag = self.asana_tag.read(cx).value().to_string();
+        g.milestone_tag = self.milestone_tag.read(cx).value().to_string();
+        if let Ok(v) = self.max_active_runs.read(cx).value().trim().parse::<u32>() {
+            g.max_active_runs = v;
+        }
+        if let Ok(v) = self.agent_max_min.read(cx).value().trim().parse::<u32>() {
+            g.agent_max_min = v;
+        }
+        if let Ok(v) = self
+            .agent_max_tool_calls
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+        {
+            g.agent_max_tool_calls = v;
+        }
+        if let Ok(v) = self.agent_max_tokens.read(cx).value().trim().parse::<u64>() {
+            g.agent_max_tokens = v;
+        }
+        if let Ok(v) = self
+            .review_max_parallel
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+        {
+            g.review.max_parallel = v;
+        }
+        if let Ok(v) = self
+            .review_max_rework_rounds
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+        {
+            g.review.max_rework_rounds = v;
+        }
+        if let Ok(v) = self.check_timeout_min.read(cx).value().trim().parse::<u32>() {
+            g.check.timeout_min = v;
+        }
+        if let Ok(v) = self
+            .check_max_parallel
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+        {
+            g.check.max_parallel = v;
+        }
+        g.release.at = self.release_at.read(cx).value().to_string();
+        if let Ok(v) = self
+            .release_window_min
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+        {
+            g.release.window_min = v;
+        }
+        g.release.timezone = self.release_timezone.read(cx).value().to_string();
+        g.release.staging_branch = self.release_staging_branch.read(cx).value().to_string();
+        g.release.main_branch = self.release_main_branch.read(cx).value().to_string();
+        if let Ok(v) = self
+            .deploy_timeout_min
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+        {
+            g.deploy.deploy_timeout_min = v;
+        }
+        if let Ok(v) = self.update_check_min.read(cx).value().trim().parse::<u32>() {
+            g.update.check_min = v;
+        }
+        g.agent_instructions = self.agent_instructions.read(cx).value().to_string();
+    }
+
+    pub fn textarea_entities(&self) -> Vec<&Entity<TextareaState>> {
+        vec![&self.agent_instructions]
+    }
+
+    pub fn validate_numeric_inputs(&self, cx: &App) -> Vec<String> {
+        let mut errs = Vec::new();
+        let check_u32 = |ent: &Entity<InputState>, label: &str, errs: &mut Vec<String>| {
+            let v = ent.read(cx).value().trim().to_string();
+            if v.parse::<u32>().is_err() {
+                errs.push(format!("{label}: 0 이상의 정수를 입력해 주세요 (입력값: '{v}')"));
+            }
+        };
+        let check_u64 = |ent: &Entity<InputState>, label: &str, errs: &mut Vec<String>| {
+            let v = ent.read(cx).value().trim().to_string();
+            if v.parse::<u64>().is_err() {
+                errs.push(format!("{label}: 0 이상의 정수를 입력해 주세요 (입력값: '{v}')"));
+            }
+        };
+        check_u32(&self.max_active_runs, "동시 실행 수", &mut errs);
+        check_u32(&self.agent_max_min, "에이전트 최대 실행 (분)", &mut errs);
+        check_u32(&self.agent_max_tool_calls, "에이전트 최대 툴콜 수", &mut errs);
+        check_u64(&self.agent_max_tokens, "에이전트 최대 토큰 수", &mut errs);
+        check_u32(&self.review_max_parallel, "동시 리뷰 PR 수", &mut errs);
+        check_u32(&self.review_max_rework_rounds, "수정 왕복 한도", &mut errs);
+        check_u32(&self.check_timeout_min, "검사 제한 시간 (분)", &mut errs);
+        check_u32(&self.check_max_parallel, "동시 검사 PR 수", &mut errs);
+        check_u32(&self.release_window_min, "배포 열차 창 (분)", &mut errs);
+        check_u32(&self.deploy_timeout_min, "배포 확인 제한 시간 (분)", &mut errs);
+        check_u32(&self.update_check_min, "업데이트 확인 주기 (분)", &mut errs);
+        errs
+    }
+
+    pub fn global_input_entities(&self) -> Vec<&Entity<InputState>> {
+        vec![
+            &self.owner_name,
+            &self.git_user,
+            &self.branch_prefix,
+            &self.worktree_root,
+            &self.clone_root,
+            &self.asana_tag,
+            &self.milestone_tag,
+            &self.max_active_runs,
+            &self.agent_max_min,
+            &self.agent_max_tool_calls,
+            &self.agent_max_tokens,
+            &self.review_max_parallel,
+            &self.review_max_rework_rounds,
+            &self.check_timeout_min,
+            &self.check_max_parallel,
+            &self.release_at,
+            &self.release_window_min,
+            &self.release_timezone,
+            &self.release_staging_branch,
+            &self.release_main_branch,
+            &self.deploy_timeout_min,
+            &self.update_check_min,
+            &self.cors_origin_add,
+            &self.gh_issue_repo,
+            &self.gh_issue_prefix,
+            &self.login_secret,
+            &self.asana_pat,
+            &self.skill_name,
+            &self.mcp_name,
+            &self.lan_org,
+            &self.mode_admins,
+            &self.start_owner_name,
+        ]
+    }
+}
+
+pub struct GlobalSettingsState {
+    pub section: GlobalSettingsSection,
+    pub config: Option<ConfigState>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub draft: GlobalConf,
+    pub inputs_synced: bool,
+    pub saving: bool,
+    pub save_errors: Vec<String>,
+    pub save_notice: Option<String>,
+    pub dry_run_changes: Option<Vec<ConfigChange>>,
+
+    // Agent accounts & models
+    pub accounts: Option<AgentAccounts>,
+    pub accounts_loading: bool,
+    pub accounts_error: Option<String>,
+    pub agent_models: Option<AgentModelsState>,
+    pub active_login_tool: Option<String>,
+    pub login_state: Option<AgentLoginState>,
+    pub login_secret_kind: Option<String>,
+    pub login_busy: bool,
+    pub login_error: Option<String>,
+
+    // Skills
+    pub skills_agent: String,
+    pub skills_repo: Option<String>,
+    pub skills_inv: Option<SkillsInventory>,
+    pub skills_loading: bool,
+    pub skills_error: Option<String>,
+    pub skill_selected: Option<SkillEntry>,
+    pub skill_detail: Option<SkillDetail>,
+    pub pending_skill_content: Option<String>,
+    pub skill_installing: bool,
+    pub skill_busy: bool,
+    pub skill_notice: Option<String>,
+
+    // MCP
+    pub mcp_tool: String,
+    pub mcp_repo: String,
+    pub mcp_claude_local: bool,
+    pub mcp_list: Option<McpServerList>,
+    pub mcp_loading: bool,
+    pub mcp_error: Option<String>,
+    pub mcp_editor_action: Option<String>,
+    pub mcp_busy: bool,
+    pub mcp_notice: Option<String>,
+
+    // GitHub / Asana / Notion
+    pub github: Option<GitHubStatus>,
+    pub github_device: Option<GitHubDevice>,
+    pub github_busy: bool,
+    pub github_error: Option<String>,
+
+    pub asana: Option<AsanaStatus>,
+    pub asana_replacing: bool,
+    pub asana_busy: bool,
+    pub asana_error: Option<String>,
+
+    pub notion_accounts: Option<NotionAccounts>,
+    pub notion_loading: bool,
+    pub notion_busy: bool,
+    pub notion_error: Option<String>,
+
+    // Server Update (shared with NavRoute::Update)
+    pub server_update: Option<ServerUpdateInfo>,
+    pub server_update_loading: bool,
+    pub server_update_checking: bool,
+    pub server_update_starting: bool,
+    pub server_update_since: Option<u64>,
+    pub server_update_job_id: Option<String>,
+    pub server_update_log: Vec<String>,
+    pub server_update_result: Option<String>,
+    pub server_update_error: Option<String>,
+
+    // LAN / Tunnel / Mode / Export
+    pub lan_status: Option<LanStatus>,
+    pub lan_org_synced: bool,
+    pub lan_msg: Option<String>,
+    pub lan_error: Option<String>,
+    pub lan_busy: bool,
+    pub tunnel: Option<TunnelStatus>,
+
+    pub mode_info: Option<ModeInfo>,
+    pub mode_preview: Option<ModePreviewResponse>,
+    pub mode_since: Option<u64>,
+    pub mode_log: Vec<String>,
+    pub mode_result: Option<String>,
+    pub mode_busy: bool,
+    pub mode_error: Option<String>,
+
+    pub export_notice: Option<String>,
+    pub cors_error: Option<String>,
+    pub start_name_saving: bool,
+    pub start_name_error: Option<String>,
+
+    pub inputs: GlobalSettingsInputs,
+}
+
+impl GlobalSettingsState {
+    pub fn new(window: &mut Window, cx: &mut App) -> Self {
+        Self {
+            section: GlobalSettingsSection::Agents,
+            config: None,
+            loading: false,
+            error: None,
+            draft: GlobalConf::default(),
+            inputs_synced: false,
+            saving: false,
+            save_errors: Vec::new(),
+            save_notice: None,
+            dry_run_changes: None,
+            accounts: None,
+            accounts_loading: false,
+            accounts_error: None,
+            agent_models: None,
+            active_login_tool: None,
+            login_state: None,
+            login_secret_kind: None,
+            login_busy: false,
+            login_error: None,
+            skills_agent: "codex".to_string(),
+            skills_repo: None,
+            skills_inv: None,
+            skills_loading: false,
+            skills_error: None,
+            skill_selected: None,
+            skill_detail: None,
+            pending_skill_content: None,
+            skill_installing: false,
+            skill_busy: false,
+            skill_notice: None,
+            mcp_tool: "codex".to_string(),
+            mcp_repo: String::new(),
+            mcp_claude_local: true,
+            mcp_list: None,
+            mcp_loading: false,
+            mcp_error: None,
+            mcp_editor_action: None,
+            mcp_busy: false,
+            mcp_notice: None,
+            github: None,
+            github_device: None,
+            github_busy: false,
+            github_error: None,
+            asana: None,
+            asana_replacing: false,
+            asana_busy: false,
+            asana_error: None,
+            notion_accounts: None,
+            notion_loading: false,
+            notion_busy: false,
+            notion_error: None,
+            server_update: None,
+            server_update_loading: false,
+            server_update_checking: false,
+            server_update_starting: false,
+            server_update_since: None,
+            server_update_job_id: None,
+            server_update_log: Vec::new(),
+            server_update_result: None,
+            server_update_error: None,
+            lan_status: None,
+            lan_org_synced: false,
+            lan_msg: None,
+            lan_error: None,
+            lan_busy: false,
+            tunnel: None,
+            mode_info: None,
+            mode_preview: None,
+            mode_since: None,
+            mode_log: Vec::new(),
+            mode_result: None,
+            mode_busy: false,
+            mode_error: None,
+            export_notice: None,
+            cors_error: None,
+            start_name_saving: false,
+            start_name_error: None,
+            inputs: GlobalSettingsInputs::new(window, cx),
+        }
+    }
+
+    pub fn reset_for_profile_switch(&mut self) {
+        self.config = None;
+        self.loading = false;
+        self.error = None;
+        self.draft = GlobalConf::default();
+        self.inputs_synced = false;
+        self.saving = false;
+        self.save_errors.clear();
+        self.save_notice = None;
+        self.dry_run_changes = None;
+        self.accounts = None;
+        self.accounts_loading = false;
+        self.accounts_error = None;
+        self.agent_models = None;
+        self.active_login_tool = None;
+        self.login_state = None;
+        self.login_secret_kind = None;
+        self.login_error = None;
+        self.skills_inv = None;
+        self.skill_selected = None;
+        self.skill_detail = None;
+        self.skill_installing = false;
+        self.mcp_list = None;
+        self.mcp_editor_action = None;
+        self.github = None;
+        self.github_device = None;
+        self.github_error = None;
+        self.asana = None;
+        self.asana_replacing = false;
+        self.asana_error = None;
+        self.notion_accounts = None;
+        self.notion_error = None;
+        self.server_update = None;
+        self.server_update_since = None;
+        self.server_update_job_id = None;
+        self.server_update_log.clear();
+        self.server_update_result = None;
+        self.server_update_error = None;
+        self.lan_status = None;
+        self.lan_org_synced = false;
+        self.lan_msg = None;
+        self.lan_error = None;
+        self.tunnel = None;
+        self.mode_info = None;
+        self.mode_preview = None;
+        self.mode_since = None;
+        self.mode_log.clear();
+        self.mode_result = None;
+        self.mode_error = None;
+        self.export_notice = None;
+        self.cors_error = None;
+    }
+
+    pub fn effective_draft(&self, cx: &App) -> GlobalConf {
+        let mut d = self.draft.clone();
+        if self.inputs_synced {
+            self.inputs.apply_to_global(&mut d, cx);
+        }
+        d
+    }
+
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        let Some(cfg) = &self.config else {
+            return false;
+        };
+        if self.inputs_synced && !self.inputs.validate_numeric_inputs(cx).is_empty() {
+            return true;
+        }
+        let d = self.effective_draft(cx);
+        let d_val = serde_json::to_value(&d).unwrap_or_default();
+        let o_val = serde_json::to_value(&cfg.config.global).unwrap_or_default();
+        diff_json_object(&d_val, &o_val)
+            .as_object()
+            .is_some_and(|m| !m.is_empty())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reusable UI building blocks for settings views
+// ---------------------------------------------------------------------------
+
+pub fn section_card(
+    title: impl Into<String>,
+    desc: Option<String>,
+    aside: Option<AnyElement>,
+    palette: &TpPalette,
+) -> gpui_kit::Div {
+    let title_str = title.into();
+    v_flex()
+        .gap_3()
+        .rounded_xl()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .p_5()
+        .child(
+            h_flex()
+                .justify_between()
+                .items_start()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_bold()
+                                .text_color(palette.text_main)
+                                .child(title_str),
+                        )
+                        .when_some(desc, |col, d| {
+                            col.child(
+                                div()
+                                    .text_size(text_secondary_size())
+                                    .text_color(palette.text_muted)
+                                    .child(d),
+                            )
+                        }),
+                )
+                .when_some(aside, |row, a| row.child(a)),
+        )
+}
+
+pub fn setting_row(
+    label: impl Into<String>,
+    desc: Option<String>,
+    control: AnyElement,
+    palette: &TpPalette,
+) -> gpui_kit::Div {
+    let label_str = label.into();
+    h_flex()
+        .w_full()
+        .items_start()
+        .justify_between()
+        .gap_4()
+        .pt_3()
+        .border_t_1()
+        .border_color(palette.border)
+        .child(
+            v_flex()
+                .w(px(220.0))
+                .flex_shrink_0()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(palette.text_main)
+                        .child(label_str),
+                )
+                .when_some(desc, |col, d| {
+                    col.child(
+                        div()
+                            .text_size(text_secondary_size())
+                            .text_color(palette.text_muted)
+                            .child(d),
+                    )
+                }),
+        )
+        .child(div().flex_1().min_w_0().child(control))
+}
+
+pub fn render_save_bar(
+    id_prefix: &'static str,
+    dirty: bool,
+    saving: bool,
+    errors: &[String],
+    notice: Option<&str>,
+    dry_run_changes: Option<&[ConfigChange]>,
+    palette: &TpPalette,
+    on_reset: impl Fn(&mut DesktopShell, &mut Window, &mut Context<DesktopShell>) + 'static,
+    on_preview: impl Fn(&mut DesktopShell, &mut Window, &mut Context<DesktopShell>) + 'static,
+    on_save: impl Fn(&mut DesktopShell, &mut Window, &mut Context<DesktopShell>) + 'static,
+    cx: &mut Context<DesktopShell>,
+) -> Option<AnyElement> {
+    if !dirty && errors.is_empty() && notice.is_none() && dry_run_changes.is_none() {
+        return None;
+    }
+    Some(
+        v_flex()
+            .flex_shrink_0()
+            .gap_2p5()
+            .border_t_1()
+            .border_color(palette.border)
+            .bg(palette.surface)
+            .px_6()
+            .py_3p5()
+            .when(!errors.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .gap_1()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.danger.s200)
+                        .bg(palette.danger.s50)
+                        .px_3()
+                        .py_2()
+                        .children(errors.iter().map(|e| {
+                            div()
+                                .text_size(text_secondary_size())
+                                .text_color(palette.danger.s700)
+                                .child(format!("• {e}"))
+                        })),
+                )
+            })
+            .when_some(notice, |col, msg| {
+                col.child(
+                    div()
+                        .text_size(text_secondary_size())
+                        .font_medium()
+                        .text_color(palette.success.s700)
+                        .child(msg.to_string()),
+                )
+            })
+            .when_some(dry_run_changes, |col, changes| {
+                if changes.is_empty() {
+                    col.child(
+                        div()
+                            .text_size(text_secondary_size())
+                            .text_color(palette.text_muted)
+                            .child("바뀌는 항목이 없어요."),
+                    )
+                } else {
+                    col.child(
+                        v_flex()
+                            .gap_1()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.grey.s50)
+                            .px_3()
+                            .py_2()
+                            .child(
+                                div()
+                                    .text_size(text_secondary_size())
+                                    .font_semibold()
+                                    .text_color(palette.text_main)
+                                    .child(format!("변경 미리보기 ({}개 항목)", changes.len())),
+                            )
+                            .children(changes.iter().take(12).map(|ch| {
+                                div()
+                                    .text_size(text_secondary_size())
+                                    .text_color(palette.text_muted)
+                                    .child(format!(
+                                        "{}.{} : {} → {}",
+                                        ch.scope, ch.key, ch.old, ch.new
+                                    ))
+                            })),
+                    )
+                }
+            })
+            .when(dirty, |col| {
+                col.child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(pill_badge("저장되지 않은 변경", PillTone::Warning, palette, None))
+                                .child(
+                                    div()
+                                        .text_size(text_secondary_size())
+                                        .text_color(palette.text_muted)
+                                        .child("저장하면 다음 tick부터 적용돼요."),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new(format!("{id_prefix}-reset"))
+                                        .secondary()
+                                        .small()
+                                        .disabled(saving)
+                                        .label("되돌리기")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            on_reset(this, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(format!("{id_prefix}-preview"))
+                                        .secondary()
+                                        .small()
+                                        .disabled(saving)
+                                        .label("미리보기")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            on_preview(this, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(format!("{id_prefix}-save"))
+                                        .primary()
+                                        .small()
+                                        .loading(saving)
+                                        .disabled(saving)
+                                        .label("저장")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            on_save(this, window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .into_any_element(),
+    )
+}
+
 fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
@@ -76,9 +964,1080 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-pub fn render_settings_view(
+// ---------------------------------------------------------------------------
+// Shared cards reused across Global Settings & Start
+// ---------------------------------------------------------------------------
+
+pub fn render_agent_accounts_card(
     shell: &DesktopShell,
-    profile: Option<&ServerProfile>,
+    theme: &TpTheme,
+    show_default_tool: bool,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = &theme.palette;
+    let st = &shell.global_settings_state;
+    let mut card = section_card(
+        "활성 계정",
+        Some(
+            "서버의 Claude, Codex, Antigravity 계정을 확인하고 로그인해요. 하나만 연결해도 티켓 작업을 시작할 수 있어요."
+                .to_string(),
+        ),
+        Some(
+            Button::new("settings-accounts-refresh")
+                .secondary()
+                .small()
+                .icon(IconName::RefreshCw)
+                .loading(st.accounts_loading)
+                .label("다시 확인")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.refresh_agent_accounts(true, cx);
+                }))
+                .into_any_element(),
+        ),
+        palette,
+    );
+
+    if let Some(err) = &st.accounts_error {
+        card = card.child(
+            div()
+                .text_size(text_secondary_size())
+                .text_color(palette.danger.s700)
+                .child(format!("계정 정보를 불러오지 못했어요: {err}")),
+        );
+    }
+
+    if let Some(acc) = &st.accounts {
+        let mut tool_names: Vec<&String> = acc.tools.keys().collect();
+        tool_names.sort();
+        for tool_name in tool_names {
+            let Some(t) = acc.tools.get(tool_name) else {
+                continue;
+            };
+            let tool = tool_name.clone();
+            let display = if tool == "agy" {
+                "Antigravity (agy)"
+            } else {
+                tool.as_str()
+            };
+            let (badge_label, badge_tone) = if t.logged_in {
+                ("로그인됨", PillTone::Success)
+            } else if t.installed {
+                ("로그인 안 됨", PillTone::Warning)
+            } else {
+                ("설치 안 됨", PillTone::Danger)
+            };
+            let is_active_login = st.active_login_tool.as_deref() == Some(tool.as_str());
+            let mut body = v_flex().gap_2().child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(pill_badge(badge_label, badge_tone, palette, None))
+                    .when_some(t.method.clone(), |row, m| {
+                        let m_label = match m.as_str() {
+                            "cli" => "CLI 로그인",
+                            "oauth_token" => "tp 토큰",
+                            "api_key" => "API 키",
+                            other => other,
+                        };
+                        row.child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .text_color(palette.text_muted)
+                                .child(m_label.to_string()),
+                        )
+                    })
+                    .when(!t.account.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .text_color(palette.text_main)
+                                .child(t.account.join(" · ")),
+                        )
+                    }),
+            );
+
+            if t.installed && acc.admin {
+                let can_logout = if tool == "codex" {
+                    t.logged_in
+                } else {
+                    t.saved.is_some()
+                };
+                if !is_active_login {
+                    let t_login = tool.clone();
+                    let t_logout = tool.clone();
+                    let t_tok = tool.clone();
+                    let t_key = tool.clone();
+                    let mut btns = h_flex().gap_2().flex_wrap();
+                    if can_logout {
+                        btns = btns.child(
+                            Button::new(format!("agent-logout-{tool}"))
+                                .secondary()
+                                .small()
+                                .disabled(st.login_busy)
+                                .label("로그아웃")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.logout_agent_tool(&t_logout, cx);
+                                })),
+                        );
+                    } else {
+                        if !t.logged_in {
+                            btns = btns.child(
+                                Button::new(format!("agent-login-{tool}"))
+                                    .primary()
+                                    .small()
+                                    .disabled(st.login_busy)
+                                    .label(if tool == "agy" {
+                                        "Google 계정 로그인"
+                                    } else {
+                                        "로그인"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_agent_tool_login(&t_login, cx);
+                                    })),
+                            );
+                        }
+                        if tool == "claude" {
+                            btns = btns.child(
+                                Button::new(format!("agent-token-{tool}"))
+                                    .secondary()
+                                    .small()
+                                    .label("토큰 붙여넣기")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_agent_secret_form(&t_tok, "token", window, cx);
+                                    })),
+                            );
+                        }
+                        if tool == "claude" || tool == "agy" {
+                            btns = btns.child(
+                                Button::new(format!("agent-apikey-{tool}"))
+                                    .secondary()
+                                    .small()
+                                    .label("API 키")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_agent_secret_form(&t_key, "apikey", window, cx);
+                                    })),
+                            );
+                        }
+                    }
+                    body = body.child(btns);
+                } else {
+                    if let Some(ls) = &st.login_state {
+                        if let Some(code) = ls.code.clone() {
+                            let url = ls.url.clone().unwrap_or_default();
+                            let code_copy = code.clone();
+                            let t_cancel = tool.clone();
+                            body = body.child(
+                                v_flex()
+                                    .gap_2()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .bg(palette.grey.s50)
+                                    .p_3()
+                                    .child(
+                                        div()
+                                            .text_size(text_secondary_size())
+                                            .text_color(palette.text_main)
+                                            .child("브라우저에서 아래 코드를 입력하면 자동으로 로그인돼요."),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .font_family(theme.typography.mono_family.clone())
+                                                    .text_lg()
+                                                    .font_bold()
+                                                    .text_color(palette.text_main)
+                                                    .child(code),
+                                            )
+                                            .child(
+                                                Button::new(format!("agent-code-copy-{tool}"))
+                                                    .secondary()
+                                                    .small()
+                                                    .label("코드 복사")
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                code_copy.clone(),
+                                                            ),
+                                                        );
+                                                    }),
+                                            )
+                                            .when(!url.is_empty(), |row| {
+                                                row.child(
+                                                    Button::new(format!("agent-code-open-{tool}"))
+                                                        .primary()
+                                                        .small()
+                                                        .icon(IconName::ExternalLink)
+                                                        .label("열기")
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.open_url(&url);
+                                                        }),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new(format!("agent-login-cancel-{tool}"))
+                                                    .secondary()
+                                                    .small()
+                                                    .label("취소")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.cancel_agent_tool_login(&t_cancel, cx);
+                                                    })),
+                                            ),
+                                    ),
+                            );
+                        } else if let Some(url) = ls.url.clone() {
+                            let t_sub = tool.clone();
+                            let t_cancel = tool.clone();
+                            body = body.child(
+                                v_flex()
+                                    .gap_2()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .bg(palette.grey.s50)
+                                    .p_3()
+                                    .child(
+                                        h_flex().gap_2().items_center().child(
+                                            Button::new(format!("agent-oauth-open-{tool}"))
+                                                .primary()
+                                                .small()
+                                                .icon(IconName::ExternalLink)
+                                                .label("로그인 페이지 열기")
+                                                .on_click(move |_, _, cx| {
+                                                    cx.open_url(&url);
+                                                }),
+                                        ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .child(Input::new(&st.inputs.login_secret)),
+                                            )
+                                            .child(
+                                                Button::new(format!("agent-code-submit-{tool}"))
+                                                    .primary()
+                                                    .small()
+                                                    .loading(st.login_busy)
+                                                    .label("확인")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.submit_agent_secret(
+                                                            &t_sub, "code", cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(format!("agent-oauth-cancel-{tool}"))
+                                                    .secondary()
+                                                    .small()
+                                                    .label("취소")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.cancel_agent_tool_login(&t_cancel, cx);
+                                                    })),
+                                            ),
+                                    ),
+                            );
+                        }
+                    } else if let Some(kind) = st.login_secret_kind.clone() {
+                        let t_sub = tool.clone();
+                        let k_sub = kind.clone();
+                        body = body.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().flex_1().child(Input::new(&st.inputs.login_secret)))
+                                .child(
+                                    Button::new(format!("agent-secret-save-{tool}"))
+                                        .primary()
+                                        .small()
+                                        .loading(st.login_busy)
+                                        .label("저장")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.submit_agent_secret(&t_sub, &k_sub, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(format!("agent-secret-cancel-{tool}"))
+                                        .secondary()
+                                        .small()
+                                        .label("취소")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.global_settings_state.active_login_tool = None;
+                                            this.global_settings_state.login_secret_kind = None;
+                                            this.global_settings_state.login_error = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        );
+                    }
+                    if let Some(err) = &st.login_error {
+                        body = body.child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .text_color(palette.danger.s700)
+                                .child(err.clone()),
+                        );
+                    }
+                }
+            }
+            card = card.child(setting_row(display, t.version.clone(), body.into_any_element(), palette));
+        }
+    } else if st.accounts_loading {
+        card = card.child(
+            div()
+                .text_size(text_secondary_size())
+                .text_color(palette.text_muted)
+                .child("에이전트 계정을 확인하는 중…"),
+        );
+    }
+
+    if show_default_tool && let Some(cfg) = &st.config {
+        let current = st.draft.agent.clone();
+        let agents = cfg.agents.clone();
+        card = card.child(setting_row(
+            "기본 도구",
+            Some("역할별 설정에서 도구를 비우면 이 도구를 써요.".to_string()),
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .children(agents.into_iter().map(|a| {
+                    let selected = current == a;
+                    let val = a.clone();
+                    let btn = Button::new(format!("global-default-agent-{a}")).small().label(a);
+                    let btn = if selected { btn.primary() } else { btn.secondary() };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.global_settings_state.draft.agent = val.clone();
+                        cx.notify();
+                    }))
+                }))
+                .into_any_element(),
+            palette,
+        ));
+    }
+
+    card.into_any_element()
+}
+
+pub fn render_github_connect_card(
+    shell: &DesktopShell,
+    theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = &theme.palette;
+    let st = &shell.global_settings_state;
+    let connected = st.github.as_ref().is_some_and(|g| g.connected);
+    let aside = if connected {
+        Button::new("gh-disconnect")
+            .secondary()
+            .small()
+            .disabled(st.github_busy)
+            .label("연결 해제")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.disconnect_github_account(cx);
+            }))
+            .into_any_element()
+    } else {
+        Button::new("gh-connect")
+            .primary()
+            .small()
+            .loading(st.github_busy)
+            .label(if st.github_device.is_some() {
+                "새 코드 받기"
+            } else {
+                "GitHub 연결"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.start_github_device_connect(cx);
+            }))
+            .into_any_element()
+    };
+
+    let mut card = section_card(
+        "GitHub 연결",
+        Some("tp와 티켓 에이전트가 PR·검사·머지·git push에 사용하는 OAuth 토큰이에요.".to_string()),
+        Some(aside),
+        palette,
+    );
+
+    let status_row = match &st.github {
+        None => div()
+            .text_size(text_secondary_size())
+            .text_color(palette.text_muted)
+            .child("확인하는 중…")
+            .into_any_element(),
+        Some(gh) if gh.connected => h_flex()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .child(pill_badge("연결됨", PillTone::Success, palette, None))
+            .when_some(gh.login.clone(), |row, login| {
+                row.child(
+                    div()
+                        .font_family(theme.typography.mono_family.clone())
+                        .text_sm()
+                        .text_color(palette.text_main)
+                        .child(login),
+                )
+            })
+            .when_some(gh.scopes.clone().filter(|s| !s.is_empty()), |row, scopes| {
+                row.child(
+                    div()
+                        .text_size(text_secondary_size())
+                        .text_color(palette.text_muted)
+                        .child(format!("scope: {}", scopes.join(", "))),
+                )
+            })
+            .into_any_element(),
+        Some(_) => h_flex()
+            .gap_2()
+            .items_center()
+            .child(pill_badge("연결 안 됨", PillTone::Neutral, palette, None))
+            .child(
+                div()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.text_muted)
+                    .child("연결하기 전에는 GitHub 단계가 멈춰요."),
+            )
+            .into_any_element(),
+    };
+    card = card.child(status_row);
+
+    if let Some(dev) = &st.github_device {
+        let code_copy = dev.user_code.clone();
+        let verify_url = dev.verification_uri.clone();
+        card = card.child(
+            v_flex()
+                .gap_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.grey.s50)
+                .p_3()
+                .child(
+                    div()
+                        .text_size(text_secondary_size())
+                        .text_color(palette.text_main)
+                        .child("GitHub에서 이 코드를 입력하면 자동으로 연결돼요."),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .font_family(theme.typography.mono_family.clone())
+                                .text_lg()
+                                .font_bold()
+                                .text_color(palette.text_main)
+                                .child(dev.user_code.clone()),
+                        )
+                        .child(
+                            Button::new("gh-device-copy")
+                                .secondary()
+                                .small()
+                                .label("코드 복사")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        code_copy.clone(),
+                                    ));
+                                }),
+                        )
+                        .child(
+                            Button::new("gh-device-open")
+                                .primary()
+                                .small()
+                                .icon(IconName::ExternalLink)
+                                .label("GitHub에서 입력")
+                                .on_click(move |_, _, cx| {
+                                    cx.open_url(&verify_url);
+                                }),
+                        ),
+                ),
+        );
+    }
+
+    if let Some(err) = st
+        .github_error
+        .clone()
+        .or_else(|| st.github.as_ref().and_then(|g| g.error.clone()))
+    {
+        card = card.child(
+            div()
+                .text_size(text_secondary_size())
+                .text_color(palette.danger.s700)
+                .child(err),
+        );
+    }
+
+    card.into_any_element()
+}
+
+pub fn render_asana_connect_card(
+    shell: &DesktopShell,
+    theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = &theme.palette;
+    let st = &shell.global_settings_state;
+    let enabled = st.asana.as_ref().and_then(|a| a.enabled).unwrap_or(true);
+    let connected = st.asana.as_ref().is_some_and(|a| a.connected);
+
+    let aside = st.asana.as_ref().map(|_| {
+        h_flex()
+            .gap_2()
+            .child(
+                Button::new("asana-toggle-enabled")
+                    .secondary()
+                    .small()
+                    .disabled(st.asana_busy)
+                    .label(if enabled { "Asana 사용 안 함" } else { "Asana 사용" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_asana_enabled(!enabled, cx);
+                    })),
+            )
+            .when(enabled && connected && !st.asana_replacing, |row| {
+                row.child(
+                    Button::new("asana-replace")
+                        .secondary()
+                        .small()
+                        .label("교체")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.global_settings_state.asana_replacing = true;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("asana-disconnect")
+                        .secondary()
+                        .small()
+                        .disabled(st.asana_busy)
+                        .label("연결 해제")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.disconnect_asana_account(cx);
+                        })),
+                )
+            })
+            .into_any_element()
+    });
+
+    let mut card = section_card(
+        "Asana 연결",
+        Some("Asana를 꺼도 GitHub 이슈와 Notion 동기화는 계속돼요.".to_string()),
+        aside,
+        palette,
+    );
+
+    match &st.asana {
+        None => {
+            card = card.child(
+                div()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.text_muted)
+                    .child("확인하는 중…"),
+            );
+        }
+        Some(_) if !enabled => {
+            card = card.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(pill_badge("사용 안 함", PillTone::Neutral, palette, None))
+                    .child(
+                        div()
+                            .text_size(text_secondary_size())
+                            .text_color(palette.text_muted)
+                            .child("Asana 동기화를 중지했어요."),
+                    ),
+            );
+        }
+        Some(a) if a.connected => {
+            let ws_name = a.active_workspace().and_then(|gid| {
+                a.workspaces
+                    .as_ref()
+                    .and_then(|list| list.iter().find(|w| w.gid == gid))
+                    .map(|w| w.name.clone())
+                    .or_else(|| Some(gid.to_string()))
+            });
+            card = card.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(pill_badge("연결됨", PillTone::Success, palette, None))
+                    .when_some(a.name.clone(), |row, n| {
+                        row.child(div().text_sm().text_color(palette.text_main).child(n))
+                    })
+                    .when_some(a.email.clone(), |row, em| {
+                        row.child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .text_color(palette.text_muted)
+                                .child(em),
+                        )
+                    })
+                    .when_some(ws_name, |row, w| {
+                        row.child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .text_color(palette.text_muted)
+                                .child(format!("워크스페이스: {w}")),
+                        )
+                    }),
+            );
+            if let Some(workspaces) = &a.workspaces
+                && workspaces.len() > 1
+            {
+                let cur_ws = a.workspace.clone().unwrap_or_default();
+                card = card.child(setting_row(
+                    "워크스페이스",
+                    Some("Asana 티켓을 동기화할 워크스페이스를 선택하세요.".to_string()),
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .children(workspaces.iter().map(|w| {
+                            let selected = cur_ws == w.gid;
+                            let gid = w.gid.clone();
+                            let btn = Button::new(format!("asana-ws-{}", w.gid))
+                                .small()
+                                .label(w.name.clone());
+                            let btn = if selected { btn.primary() } else { btn.secondary() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_asana_workspace(&gid, cx);
+                            }))
+                        }))
+                        .into_any_element(),
+                    palette,
+                ));
+            }
+        }
+        Some(_) => {
+            card = card.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(pill_badge("연결 안 됨", PillTone::Neutral, palette, None))
+                    .child(
+                        div()
+                            .text_size(text_secondary_size())
+                            .text_color(palette.text_muted)
+                            .child("Asana PAT를 등록하면 Asana 프로젝트 티켓을 가져와요."),
+                    ),
+            );
+        }
+    }
+
+    if enabled && (!connected || st.asana_replacing) && st.asana.is_some() {
+        card = card.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(div().flex_1().child(Input::new(&st.inputs.asana_pat)))
+                .child(
+                    Button::new("asana-pat-save")
+                        .primary()
+                        .small()
+                        .loading(st.asana_busy)
+                        .label("저장")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_asana_pat(cx);
+                        })),
+                )
+                .when(st.asana_replacing, |row| {
+                    row.child(
+                        Button::new("asana-pat-cancel")
+                            .secondary()
+                            .small()
+                            .label("취소")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.global_settings_state.asana_replacing = false;
+                                cx.notify();
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("asana-pat-help")
+                        .ghost()
+                        .small()
+                        .icon(IconName::ExternalLink)
+                        .label("PAT 발급")
+                        .on_click(|_, _, cx| {
+                            cx.open_url("https://app.asana.com/0/my-apps");
+                        }),
+                ),
+        );
+    }
+
+    if let Some(err) = st
+        .asana_error
+        .clone()
+        .or_else(|| st.asana.as_ref().and_then(|a| a.error.clone()))
+    {
+        card = card.child(
+            div()
+                .text_size(text_secondary_size())
+                .text_color(palette.danger.s700)
+                .child(err),
+        );
+    }
+
+    card.into_any_element()
+}
+
+pub fn render_skills_panel(
+    shell: &DesktopShell,
+    repo: Option<&str>,
+    theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = &theme.palette;
+    let st = &shell.global_settings_state;
+    let repo_owned = repo.map(ToOwned::to_owned);
+    let r_refresh = repo_owned.clone();
+
+    let mut card = section_card(
+        "스킬",
+        Some(if let Some(r) = repo {
+            format!("{r} 레포의 에이전트 스킬을 조회·설치·토글해요.")
+        } else {
+            "전역 에이전트 스킬(SKILL.md)을 조회·설치·활성/비활성화해요.".to_string()
+        }),
+        Some(
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("skills-refresh")
+                        .secondary()
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .loading(st.skills_loading)
+                        .label("새로고침")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let agent = this.global_settings_state.skills_agent.clone();
+                            this.load_skills(&agent, r_refresh.as_deref(), cx);
+                        })),
+                )
+                .child(
+                    Button::new("skills-install-toggle")
+                        .primary()
+                        .small()
+                        .icon(IconName::Plus)
+                        .label("스킬 설치")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.global_settings_state.skill_installing =
+                                !this.global_settings_state.skill_installing;
+                            this.global_settings_state.skill_selected = None;
+                            this.global_settings_state.skill_detail = None;
+                            this.global_settings_state
+                                .inputs
+                                .skill_name
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.global_settings_state
+                                .inputs
+                                .skill_content
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        ),
+        palette,
+    );
+
+    card = card.child(
+        h_flex().gap_2().flex_wrap().children(SKILL_AGENTS.iter().map(
+            |(agent_id, label)| {
+                let selected = st.skills_agent == *agent_id;
+                let aid = (*agent_id).to_string();
+                let r_pick = repo_owned.clone();
+                let btn = Button::new(format!("skills-agent-{agent_id}"))
+                    .small()
+                    .label(*label);
+                let btn = if selected { btn.primary() } else { btn.secondary() };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.global_settings_state.skills_agent = aid.clone();
+                    this.global_settings_state.skill_selected = None;
+                    this.global_settings_state.skill_detail = None;
+                    this.load_skills(&aid, r_pick.as_deref(), cx);
+                }))
+            },
+        )),
+    );
+
+    if let Some(err) = &st.skills_error {
+        card = card.child(
+            div()
+                .text_size(text_secondary_size())
+                .text_color(palette.danger.s700)
+                .child(err.clone()),
+        );
+    }
+    if let Some(msg) = &st.skill_notice {
+        card = card.child(
+            div()
+                .text_size(text_secondary_size())
+                .text_color(palette.success.s700)
+                .child(msg.clone()),
+        );
+    }
+
+    if st.skill_installing {
+        let loc_id = st
+            .skills_inv
+            .as_ref()
+            .and_then(|inv| inv.locations.first())
+            .map(|l| l.id.clone())
+            .unwrap_or_else(|| "user".to_string());
+        let r_inst = repo_owned.clone();
+        card = card.child(
+            v_flex()
+                .gap_2p5()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.grey.s50)
+                .p_4()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(palette.text_main)
+                        .child("새 스킬 설치 (SKILL.md)"),
+                )
+                .child(Input::new(&st.inputs.skill_name))
+                .child(Textarea::new(&st.inputs.skill_content).h(px(140.0)))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("skills-install-submit")
+                                .primary()
+                                .small()
+                                .loading(st.skill_busy)
+                                .label("설치")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.install_skill_from_form(&loc_id, r_inst.as_deref(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("skills-install-cancel")
+                                .secondary()
+                                .small()
+                                .label("취소")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.global_settings_state.skill_installing = false;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        );
+    }
+
+    if let Some(inv) = &st.skills_inv {
+        if inv.skills.is_empty() {
+            card = card.child(
+                div()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.text_muted)
+                    .child("등록된 스킬이 없어요."),
+            );
+        } else {
+            card = card.child(v_flex().gap_1p5().children(inv.skills.iter().enumerate().map(
+                |(idx, sk)| {
+                    let sk_open = sk.clone();
+                    let r_open = repo_owned.clone();
+                    let is_sel = st.skill_selected.as_ref() == Some(sk);
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(if is_sel {
+                            palette.primary
+                        } else {
+                            palette.border
+                        })
+                        .bg(palette.grey.s50)
+                        .px_3()
+                        .py_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .font_family(theme.typography.mono_family.clone())
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(palette.text_main)
+                                        .child(sk.name.clone()),
+                                )
+                                .child(pill_badge(
+                                    if sk.enabled { "활성" } else { "비활성" },
+                                    if sk.enabled {
+                                        PillTone::Success
+                                    } else {
+                                        PillTone::Neutral
+                                    },
+                                    palette,
+                                    None,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(text_secondary_size())
+                                        .text_color(palette.text_muted)
+                                        .child(sk.location.clone()),
+                                ),
+                        )
+                        .child(
+                            Button::new(format!("skill-open-{idx}"))
+                                .secondary()
+                                .small()
+                                .label("열기")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_skill_detail(
+                                        sk_open.clone(),
+                                        r_open.as_deref(),
+                                        cx,
+                                    );
+                                })),
+                        )
+                },
+            )));
+        }
+    }
+
+    if let (Some(sk), Some(detail)) = (&st.skill_selected, &st.skill_detail) {
+        let sk_toggle = sk.clone();
+        let sk_del = sk.clone();
+        let sk_save = sk.clone();
+        let rev_meta = detail.revision.clone();
+        let rev_content = detail.content_revision.clone();
+        let r1 = repo_owned.clone();
+        let r2 = repo_owned.clone();
+        let r3 = repo_owned.clone();
+        card = card.child(
+            v_flex()
+                .gap_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.grey.s50)
+                .p_4()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .font_family(theme.typography.mono_family.clone())
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(detail.path.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("skill-detail-toggle")
+                                        .secondary()
+                                        .small()
+                                        .disabled(st.skill_busy || rev_meta.is_none())
+                                        .label(if sk.enabled { "비활성화" } else { "활성화" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.mutate_selected_skill(
+                                                &sk_toggle,
+                                                r1.as_deref(),
+                                                "toggle",
+                                                rev_meta.clone(),
+                                                None,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("skill-detail-delete")
+                                        .secondary()
+                                        .small()
+                                        .disabled(st.skill_busy || detail.revision.is_none())
+                                        .label("삭제")
+                                        .on_click(cx.listener({
+                                            let rev_del = detail.revision.clone();
+                                            move |this, _, _, cx| {
+                                                this.mutate_selected_skill(
+                                                    &sk_del,
+                                                    r2.as_deref(),
+                                                    "delete",
+                                                    rev_del.clone(),
+                                                    None,
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                ),
+                        ),
+                )
+                .child(Textarea::new(&st.inputs.skill_content).h(px(160.0)))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("skill-detail-save")
+                                .primary()
+                                .small()
+                                .loading(st.skill_busy)
+                                .label("내용 저장")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let content = this
+                                        .global_settings_state
+                                        .inputs
+                                        .skill_content
+                                        .read(cx)
+                                        .value()
+                                        .to_string();
+                                    this.mutate_selected_skill(
+                                        &sk_save,
+                                        r3.as_deref(),
+                                        "save",
+                                        Some(rev_content.clone()),
+                                        Some(content),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("skill-detail-close")
+                                .secondary()
+                                .small()
+                                .label("닫기")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.global_settings_state.skill_selected = None;
+                                    this.global_settings_state.skill_detail = None;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        );
+    }
+
+    card.into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Desktop App Update Card (embedded in Global Settings -> 고급)
+// ---------------------------------------------------------------------------
+
+pub fn render_app_update_card(
+    shell: &DesktopShell,
     theme: &TpTheme,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
@@ -147,21 +2106,6 @@ pub fn render_settings_view(
         .filter(|u| !u.trim().is_empty())
         .unwrap_or_else(|| RELEASES_FALLBACK_URL.to_string());
 
-    let platform_hint = match state.platform {
-        DesktopPlatform::MacosArm64 => {
-            "macOS에서는 .app.tar.gz를 내려받아 SHA-256 검증 후 현재 .app을 원자적으로 교체하고 자동으로 재실행합니다."
-        }
-        DesktopPlatform::WindowsX64Msi => {
-            "Windows MSI 설치판에서는 새 .msi를 검증한 뒤 msiexec(/passive)로 업그레이드합니다."
-        }
-        DesktopPlatform::WindowsX64Portable => {
-            "Windows 포터블 ZIP에서는 압축 해제 및 검증 후 tp-desktop.exe를 자동 교체하고 재실행합니다."
-        }
-        DesktopPlatform::Unsupported => {
-            "현재 플랫폼에서는 인앱 자동 교체가 지원되지 않습니다. GitHub Releases에서 수동으로 설치해 주세요."
-        }
-    };
-
     let progress_section = if matches!(
         state.phase,
         AppUpdatePhase::Downloading | AppUpdatePhase::Installing | AppUpdatePhase::Restarting
@@ -183,16 +2127,10 @@ pub fn render_settings_view(
                     ("다운로드 준비 중…".to_string(), 0.0)
                 }
             }
-            AppUpdatePhase::Installing => (
-                "SHA-256 무결성 검증 및 교체 헬퍼를 준비하고 있어요…".to_string(),
-                1.0,
-            ),
-            AppUpdatePhase::Restarting => {
-                ("업데이트를 적용하고 앱을 다시 실행하고 있어요…".to_string(), 1.0)
-            }
+            AppUpdatePhase::Installing => ("SHA-256 무결성 검증 및 교체 준비 중…".to_string(), 1.0),
+            AppUpdatePhase::Restarting => ("앱을 다시 실행하고 있어요…".to_string(), 1.0),
             _ => (String::new(), 0.0),
         };
-
         Some(
             v_flex()
                 .gap_2()
@@ -234,290 +2172,2101 @@ pub fn render_settings_view(
         && state.platform != DesktopPlatform::Unsupported
         && !is_busy;
 
-    let web_settings_url = profile.map(|p| profile_web_url(p, Some("#settings")));
-
     v_flex()
-        .id("settings-view-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scrollbar()
-        .p_6()
+        .gap_4()
+        .rounded_xl()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .p_5()
         .child(
-            v_flex()
-                .w_full()
-                .max_w(rems(48.))
-                .mx_auto()
-                .gap_5()
-                // Card 1: App Update
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_bold()
+                                .text_color(palette.text_main)
+                                .child("데스크톱 앱 업데이트"),
+                        )
+                        .child(pill_badge(status_label, status_tone, &palette, None)),
+                )
+                .child(
+                    div()
+                        .text_size(text_secondary_size())
+                        .text_color(palette.text_muted)
+                        .child(state.platform.label()),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap_3()
                 .child(
                     v_flex()
-                        .gap_4()
-                        .rounded_xl()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .rounded_lg()
                         .border_1()
                         .border_color(palette.border)
-                        .bg(palette.surface)
-                        .p_6()
+                        .bg(palette.grey.s50)
+                        .px_3()
+                        .py_2p5()
                         .child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .text_color(palette.text_muted)
+                                .child("현재 앱 버전"),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme.typography.mono_family.clone())
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .child(current_ver_label),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.grey.s50)
+                        .px_3()
+                        .py_2p5()
+                        .child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .text_color(palette.text_muted)
+                                .child("최신 버전"),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme.typography.mono_family.clone())
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .child(latest_ver_text),
+                        )
+                        .child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .text_color(palette.text_muted)
+                                .truncate()
+                                .child(latest_sub_text),
+                        ),
+                ),
+        )
+        .when_some(notes_summary, |card, summary| {
+            let url = release_url.clone();
+            card.child(
+                v_flex()
+                    .gap_1p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.grey.s50)
+                    .p_3()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(text_secondary_size())
+                                    .font_semibold()
+                                    .text_color(palette.text_main)
+                                    .child("릴리즈 노트 요약"),
+                            )
+                            .child(
+                                Button::new("settings-update-open-notes")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .label("전체 보기")
+                                    .on_click(move |_, _, cx| {
+                                        cx.open_url(&url);
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(text_secondary_size())
+                            .text_color(palette.text_muted)
+                            .child(summary),
+                    ),
+            )
+        })
+        .when_some(progress_section, |card, prog| card.child(prog))
+        .when_some(state.error.clone(), |card, err| {
+            let fallback_url = release_url.clone();
+            card.child(
+                v_flex()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.danger.s200)
+                    .bg(palette.danger.s50)
+                    .px_3()
+                    .py_2p5()
+                    .child(
+                        div()
+                            .text_size(text_secondary_size())
+                            .text_color(palette.danger.s900)
+                            .child(err),
+                    )
+                    .child(
+                        h_flex().child(
+                            Button::new("settings-update-manual-download")
+                                .secondary()
+                                .small()
+                                .icon(IconName::ExternalLink)
+                                .label("GitHub Releases 열기")
+                                .on_click(move |_, _, cx| {
+                                    cx.open_url(&fallback_url);
+                                }),
+                        ),
+                    ),
+            )
+        })
+        .child(
+            h_flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("settings-check-update")
+                        .secondary()
+                        .small()
+                        .disabled(is_busy)
+                        .icon(IconName::RefreshCw)
+                        .label(if state.phase == AppUpdatePhase::Checking {
+                            "확인 중…"
+                        } else {
+                            "업데이트 확인"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.check_for_app_update(cx);
+                        })),
+                )
+                .when(state.update_available, |row| {
+                    row.child(
+                        Button::new("settings-install-update")
+                            .primary()
+                            .small()
+                            .disabled(!can_install)
+                            .label(match state.phase {
+                                AppUpdatePhase::Downloading => "다운로드 중…",
+                                AppUpdatePhase::Installing => "검증 및 적용 중…",
+                                AppUpdatePhase::Restarting => "재실행 중…",
+                                _ => "다운로드 및 업데이트",
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_app_update_download(cx);
+                            })),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Global Settings View
+// ---------------------------------------------------------------------------
+
+fn render_role_agent_picker(
+    role: &'static str,
+    title: &'static str,
+    desc: &'static str,
+    shell: &DesktopShell,
+    cfg: &ConfigState,
+    palette: &TpPalette,
+    extra_rows: Vec<gpui_kit::Div>,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let st = &shell.global_settings_state;
+    let role_conf = st.draft.agents.get(role).cloned().unwrap_or_default();
+    let effective_tool = role_conf
+        .tool
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| st.draft.agent.clone());
+    let models = st
+        .agent_models
+        .as_ref()
+        .and_then(|m| m.agent_models.get(&effective_tool))
+        .cloned()
+        .unwrap_or_default();
+    let efforts = cfg
+        .agent_efforts
+        .get(&effective_tool)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut card = section_card(title, Some(desc.to_string()), None, palette);
+
+    // Tool selector (inherit or explicit)
+    let cur_tool = role_conf.tool.clone().unwrap_or_default();
+    card = card.child(setting_row(
+        "도구",
+        Some(format!("비우면 기본 도구({})를 따라요.", st.draft.agent)),
+        h_flex()
+            .gap_1p5()
+            .flex_wrap()
+            .child({
+                let btn = Button::new(format!("role-{role}-tool-inherit"))
+                    .small()
+                    .label("기본 도구 따름");
+                let btn = if cur_tool.is_empty() {
+                    btn.primary()
+                } else {
+                    btn.secondary()
+                };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    let entry = this
+                        .global_settings_state
+                        .draft
+                        .agents
+                        .entry(role.to_string())
+                        .or_default();
+                    entry.tool = None;
+                    entry.model = None;
+                    entry.effort = None;
+                    cx.notify();
+                }))
+            })
+            .children(cfg.agents.iter().map(|a| {
+                let selected = cur_tool == *a;
+                let tool_val = a.clone();
+                let btn = Button::new(format!("role-{role}-tool-{a}"))
+                    .small()
+                    .label(a.clone());
+                let btn = if selected { btn.primary() } else { btn.secondary() };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    let entry = this
+                        .global_settings_state
+                        .draft
+                        .agents
+                        .entry(role.to_string())
+                        .or_default();
+                    entry.tool = Some(tool_val.clone());
+                    entry.model = None;
+                    entry.effort = None;
+                    cx.notify();
+                }))
+            }))
+            .into_any_element(),
+        palette,
+    ));
+
+    // Model selector
+    if !models.is_empty() {
+        let cur_model = role_conf.model.clone().unwrap_or_default();
+        card = card.child(setting_row(
+            "모델",
+            None,
+            h_flex()
+                .gap_1p5()
+                .flex_wrap()
+                .child({
+                    let btn = Button::new(format!("role-{role}-model-default"))
+                        .small()
+                        .label("기본값");
+                    let btn = if cur_model.is_empty() {
+                        btn.primary()
+                    } else {
+                        btn.secondary()
+                    };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        let entry = this
+                            .global_settings_state
+                            .draft
+                            .agents
+                            .entry(role.to_string())
+                            .or_default();
+                        entry.model = None;
+                        cx.notify();
+                    }))
+                })
+                .children(models.iter().enumerate().map(|(i, m)| {
+                    let selected = cur_model == m.id;
+                    let mid = m.id.clone();
+                    let btn = Button::new(format!("role-{role}-model-{i}"))
+                        .small()
+                        .label(m.name.clone());
+                    let btn = if selected { btn.primary() } else { btn.secondary() };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        let entry = this
+                            .global_settings_state
+                            .draft
+                            .agents
+                            .entry(role.to_string())
+                            .or_default();
+                        entry.model = Some(mid.clone());
+                        cx.notify();
+                    }))
+                }))
+                .into_any_element(),
+            palette,
+        ));
+    }
+
+    // Effort selector
+    if !efforts.is_empty() {
+        let cur_effort = role_conf.effort.clone().unwrap_or_default();
+        card = card.child(setting_row(
+            "노력도 (effort)",
+            None,
+            h_flex()
+                .gap_1p5()
+                .flex_wrap()
+                .child({
+                    let btn = Button::new(format!("role-{role}-effort-default"))
+                        .small()
+                        .label("기본값");
+                    let btn = if cur_effort.is_empty() {
+                        btn.primary()
+                    } else {
+                        btn.secondary()
+                    };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        let entry = this
+                            .global_settings_state
+                            .draft
+                            .agents
+                            .entry(role.to_string())
+                            .or_default();
+                        entry.effort = None;
+                        cx.notify();
+                    }))
+                })
+                .children(efforts.iter().map(|ef| {
+                    let selected = cur_effort == *ef;
+                    let ef_val = ef.clone();
+                    let btn = Button::new(format!("role-{role}-effort-{ef}"))
+                        .small()
+                        .label(ef.clone());
+                    let btn = if selected { btn.primary() } else { btn.secondary() };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        let entry = this
+                            .global_settings_state
+                            .draft
+                            .agents
+                            .entry(role.to_string())
+                            .or_default();
+                        entry.effort = Some(ef_val.clone());
+                        cx.notify();
+                    }))
+                }))
+                .into_any_element(),
+            palette,
+        ));
+    }
+
+    for row in extra_rows {
+        card = card.child(row);
+    }
+
+    card.into_any_element()
+}
+
+pub fn render_settings_view(
+    shell: &DesktopShell,
+    profile: Option<&ServerProfile>,
+    theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = &theme.palette;
+    let st = &shell.global_settings_state;
+    let dirty = st.is_dirty(cx);
+
+    let left_nav = v_flex()
+        .w(px(190.0))
+        .flex_shrink_0()
+        .border_r_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .p_3()
+        .gap_1()
+        .child(
+            div()
+                .px_2p5()
+                .pb_1p5()
+                .text_size(text_secondary_size())
+                .font_semibold()
+                .text_color(palette.text_muted)
+                .child("전역 설정"),
+        )
+        .children(GlobalSettingsSection::ALL.iter().map(|&sec| {
+            let active = st.section == sec;
+            h_flex()
+                .id(format!("global-sec-{}", sec.id()))
+                .w_full()
+                .items_center()
+                .justify_between()
+                .rounded_md()
+                .px_2p5()
+                .py_1p5()
+                .cursor_pointer()
+                .bg(if active {
+                    palette.primary_scale.s100
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .text_color(if active {
+                    palette.primary_scale.s800
+                } else {
+                    palette.text_main
+                })
+                .text_sm()
+                .font_medium()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_global_settings_section(sec, cx);
+                }))
+                .child(sec.label())
+        }));
+
+    let section_body: AnyElement = match (&st.config, st.section) {
+        (_, GlobalSettingsSection::Theme) => {
+            // Theme + App UI Scale works even before config loads
+            let pref = shell.theme_preference;
+            let scale = shell.ui_scale_percent;
+            let server_theme = st.draft.theme.clone();
+            v_flex()
+                .gap_4()
+                .child(
+                    section_card(
+                        "데스크톱 앱 테마 · 배율",
+                        Some("이 데스크톱 앱의 색 테마와 UI 배율을 즉시 바꿀 수 있어요.".to_string()),
+                        None,
+                        palette,
+                    )
+                    .child(setting_row(
+                        "앱 테마",
+                        Some("시스템 설정을 따르거나 라이트/다크로 고정해요.".to_string()),
+                        h_flex()
+                            .gap_2()
+                            .children([
+                                (ThemePreference::System, "시스템"),
+                                (ThemePreference::Light, "라이트"),
+                                (ThemePreference::Dark, "다크"),
+                            ].into_iter().map(|(tp, label)| {
+                                let btn = Button::new(format!("app-theme-{label}")).small().label(label);
+                                let btn = if pref == tp { btn.primary() } else { btn.secondary() };
+                                btn.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.set_theme_preference(tp, window, cx);
+                                }))
+                            }))
+                            .into_any_element(),
+                        palette,
+                    ))
+                    .child(setting_row(
+                        "앱 UI 배율",
+                        Some(format!(
+                            "{MIN_UI_SCALE_PERCENT}%~{MAX_UI_SCALE_PERCENT}% (단축키 Cmd/Ctrl +/-/0)"
+                        )),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("settings-scale-down")
+                                    .secondary()
+                                    .small()
+                                    .disabled(scale <= MIN_UI_SCALE_PERCENT)
+                                    .label("-")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.zoom_out_ui(window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme.typography.mono_family.clone())
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(palette.text_main)
+                                    .child(format!("{scale}%")),
+                            )
+                            .child(
+                                Button::new("settings-scale-up")
+                                    .secondary()
+                                    .small()
+                                    .disabled(scale >= MAX_UI_SCALE_PERCENT)
+                                    .label("+")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.zoom_in_ui(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-scale-reset")
+                                    .ghost()
+                                    .small()
+                                    .label("100% 초기화")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reset_ui_scale(window, cx);
+                                    })),
+                            )
+                            .into_any_element(),
+                        palette,
+                    )),
+                )
+                .when(st.config.is_some(), |col| {
+                    col.child(
+                        section_card(
+                            "서버 웹 대시보드 테마",
+                            Some("서버 전역 설정(global.theme)으로 저장돼요.".to_string()),
+                            None,
+                            palette,
+                        )
+                        .child(setting_row(
+                            "기본 테마",
+                            None,
+                            h_flex()
+                                .gap_2()
+                                .children([
+                                    ("auto", "auto (시스템)"),
+                                    ("light", "light"),
+                                    ("dark", "dark"),
+                                ].into_iter().map(|(id, label)| {
+                                    let val = id.to_string();
+                                    let btn = Button::new(format!("srv-theme-{id}")).small().label(label);
+                                    let btn = if server_theme == id { btn.primary() } else { btn.secondary() };
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.global_settings_state.draft.theme = val.clone();
+                                        cx.notify();
+                                    }))
+                                }))
+                                .into_any_element(),
+                            palette,
+                        )),
+                    )
+                })
+                .into_any_element()
+        }
+        (None, _) => v_flex()
+            .gap_4()
+            .child(
+                v_flex()
+                    .gap_2()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .p_6()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_semibold()
+                            .text_color(palette.text_main)
+                            .child(if st.loading {
+                                "서버 설정을 불러오는 중…".to_string()
+                            } else if let Some(err) = &st.error {
+                                err.clone()
+                            } else {
+                                "서버에 연결되면 전역 설정을 편집할 수 있어요.".to_string()
+                            }),
+                    )
+                    .child(
+                        h_flex().gap_2().child(
+                            Button::new("settings-reload-cfg")
+                                .secondary()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .label("다시 불러오기")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.load_global_config(cx);
+                                })),
+                        ),
+                    ),
+            )
+            .child(render_app_update_card(shell, theme, cx))
+            .into_any_element(),
+        (Some(cfg), GlobalSettingsSection::Agents) => {
+            let asana_write = st.draft.agent_asana_write;
+            v_flex()
+                .gap_4()
+                .child(render_agent_accounts_card(shell, theme, true, cx))
+                .child(
+                    section_card(
+                        "에이전트 추가 지침",
+                        Some("모든 티켓·리뷰·검사 에이전트 프롬프트에 추가되는 전역 지침이에요.".to_string()),
+                        None,
+                        palette,
+                    )
+                    .child(Textarea::new(&st.inputs.agent_instructions).h(px(110.0))),
+                )
+                .child(render_role_agent_picker(
+                    "work",
+                    "투입",
+                    "티켓 작업 에이전트: 새 티켓, 리뷰 수정, 충돌 해결, 답장 뒤 재실행.",
+                    shell,
+                    cfg,
+                    palette,
+                    vec![
+                        setting_row(
+                            "동시 실행 수",
+                            Some("1~10".to_string()),
+                            div().w(px(120.0)).child(Input::new(&st.inputs.max_active_runs)).into_any_element(),
+                            palette,
+                        ),
+                        setting_row(
+                            "최대 실행 시간 (분)",
+                            Some("0 = 제한 없음".to_string()),
+                            div().w(px(120.0)).child(Input::new(&st.inputs.agent_max_min)).into_any_element(),
+                            palette,
+                        ),
+                        setting_row(
+                            "최대 툴콜 수",
+                            Some("0 = 제한 없음".to_string()),
+                            div().w(px(140.0)).child(Input::new(&st.inputs.agent_max_tool_calls)).into_any_element(),
+                            palette,
+                        ),
+                        setting_row(
+                            "최대 토큰 수",
+                            Some("0 = 제한 없음".to_string()),
+                            div().w(px(160.0)).child(Input::new(&st.inputs.agent_max_tokens)).into_any_element(),
+                            palette,
+                        ),
+                        setting_row(
+                            "Asana 쓰기 허용",
+                            Some("끄면 채팅·티켓 에이전트가 Asana를 읽기 전용으로만 써요.".to_string()),
+                            {
+                                let btn = Button::new("global-asana-write-toggle")
+                                    .small()
+                                    .label(if asana_write { "허용됨" } else { "읽기 전용" });
+                                let btn = if asana_write { btn.primary() } else { btn.secondary() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.global_settings_state.draft.agent_asana_write = !asana_write;
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                            },
+                            palette,
+                        ),
+                    ],
+                    cx,
+                ))
+                .child(render_role_agent_picker(
+                    "review",
+                    "리뷰",
+                    "AI PR 리뷰 자동화가 쓰는 에이전트예요.",
+                    shell,
+                    cfg,
+                    palette,
+                    vec![
+                        setting_row(
+                            "동시 리뷰 PR 수",
+                            Some("1~8".to_string()),
+                            div().w(px(120.0)).child(Input::new(&st.inputs.review_max_parallel)).into_any_element(),
+                            palette,
+                        ),
+                        setting_row(
+                            "수정 왕복 한도",
+                            Some("0 = 제한 없음 · 레포별로 덮어쓸 수 있어요.".to_string()),
+                            div().w(px(120.0)).child(Input::new(&st.inputs.review_max_rework_rounds)).into_any_element(),
+                            palette,
+                        ),
+                    ],
+                    cx,
+                ))
+                .child(render_role_agent_picker(
+                    "check",
+                    "검사",
+                    "배포 diff 요약, worktree 정리 판정, 정원사 등에 쓰는 에이전트와 tp check 설정이에요.",
+                    shell,
+                    cfg,
+                    palette,
+                    vec![
+                        setting_row(
+                            "검사 제한 시간 (분)",
+                            None,
+                            div().w(px(120.0)).child(Input::new(&st.inputs.check_timeout_min)).into_any_element(),
+                            palette,
+                        ),
+                        setting_row(
+                            "동시 검사 PR 수",
+                            None,
+                            div().w(px(120.0)).child(Input::new(&st.inputs.check_max_parallel)).into_any_element(),
+                            palette,
+                        ),
+                    ],
+                    cx,
+                ))
+                .into_any_element()
+        }
+        (Some(_), GlobalSettingsSection::Skills) => render_skills_panel(shell, None, theme, cx),
+        (Some(cfg), GlobalSettingsSection::Mcp) => {
+            let mut repos: Vec<String> = cfg
+                .config
+                .repo
+                .iter()
+                .filter(|(_, r)| r.path.as_deref().is_some_and(|p| !p.is_empty()))
+                .map(|(k, _)| k.clone())
+                .collect();
+            repos.sort();
+
+            let mut card = section_card(
+                "MCP 서버",
+                Some("CLI 설정 파일에 바로 저장해요. 전역 서버는 다음 실행부터 적용돼요.".to_string()),
+                Some(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("mcp-refresh")
+                                .secondary()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .loading(st.mcp_loading)
+                                .label("새로고침")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.load_mcp_servers(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("mcp-add-btn")
+                                .primary()
+                                .small()
+                                .icon(IconName::Plus)
+                                .label("서버 추가")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.global_settings_state.mcp_editor_action =
+                                        Some("add".to_string());
+                                    this.global_settings_state
+                                        .inputs
+                                        .mcp_name
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.global_settings_state
+                                        .inputs
+                                        .mcp_json
+                                        .update(cx, |s, cx| {
+                                            s.set_value("{\n  \"url\": \"\"\n}", window, cx)
+                                        });
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                ),
+                palette,
+            );
+
+            card = card.child(setting_row(
+                "CLI",
+                None,
+                h_flex()
+                    .gap_2()
+                    .children(SKILL_AGENTS.iter().map(|(tid, label)| {
+                        let selected = st.mcp_tool == *tid;
+                        let val = (*tid).to_string();
+                        let btn = Button::new(format!("mcp-tool-{tid}")).small().label(*label);
+                        let btn = if selected { btn.primary() } else { btn.secondary() };
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            this.global_settings_state.mcp_tool = val.clone();
+                            this.global_settings_state.mcp_editor_action = None;
+                            this.load_mcp_servers(cx);
+                        }))
+                    }))
+                    .into_any_element(),
+                palette,
+            ));
+
+            card = card.child(setting_row(
+                "설정 범위",
+                None,
+                h_flex()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child({
+                        let btn = Button::new("mcp-scope-global").small().label("전역");
+                        let btn = if st.mcp_repo.is_empty() {
+                            btn.primary()
+                        } else {
+                            btn.secondary()
+                        };
+                        btn.on_click(cx.listener(|this, _, _, cx| {
+                            this.global_settings_state.mcp_repo.clear();
+                            this.load_mcp_servers(cx);
+                        }))
+                    })
+                    .children(repos.into_iter().map(|r| {
+                        let selected = st.mcp_repo == r;
+                        let val = r.clone();
+                        let btn = Button::new(format!("mcp-scope-{r}")).small().label(r);
+                        let btn = if selected { btn.primary() } else { btn.secondary() };
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            this.global_settings_state.mcp_repo = val.clone();
+                            this.load_mcp_servers(cx);
+                        }))
+                    }))
+                    .into_any_element(),
+                palette,
+            ));
+
+            if let Some(err) = &st.mcp_error {
+                card = card.child(
+                    div()
+                        .text_size(text_secondary_size())
+                        .text_color(palette.danger.s700)
+                        .child(err.clone()),
+                );
+            }
+            if let Some(msg) = &st.mcp_notice {
+                card = card.child(
+                    div()
+                        .text_size(text_secondary_size())
+                        .text_color(palette.success.s700)
+                        .child(msg.clone()),
+                );
+            }
+
+            if let Some(action) = &st.mcp_editor_action {
+                let act = action.clone();
+                card = card.child(
+                    v_flex()
+                        .gap_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.grey.s50)
+                        .p_4()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .child(if act == "add" {
+                                    "MCP 서버 추가"
+                                } else {
+                                    "MCP 서버 수정"
+                                }),
+                        )
+                        .child(Input::new(&st.inputs.mcp_name))
+                        .child(Textarea::new(&st.inputs.mcp_json).h(px(120.0)))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("mcp-submit")
+                                        .primary()
+                                        .small()
+                                        .loading(st.mcp_busy)
+                                        .label("저장")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.submit_mcp_editor(&act, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("mcp-cancel")
+                                        .secondary()
+                                        .small()
+                                        .label("취소")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.global_settings_state.mcp_editor_action = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                );
+            }
+
+            if let Some(list) = &st.mcp_list {
+                card = card.child(
+                    div()
+                        .font_family(theme.typography.mono_family.clone())
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(list.path.clone()),
+                );
+                if list.servers.is_empty() {
+                    card = card.child(
+                        div()
+                            .text_size(text_secondary_size())
+                            .text_color(palette.text_muted)
+                            .child("등록된 MCP 서버가 없어요."),
+                    );
+                } else {
+                    card = card.child(v_flex().gap_1p5().children(list.servers.iter().enumerate().map(
+                        |(i, srv)| {
+                            let name_edit = srv.name.clone();
+                            let name_del = srv.name.clone();
                             h_flex()
                                 .justify_between()
                                 .items_center()
-                                .gap_3()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.grey.s50)
+                                .px_3()
+                                .py_2()
                                 .child(
                                     h_flex()
-                                        .gap_2p5()
+                                        .gap_2()
                                         .items_center()
                                         .child(
                                             div()
-                                                .text_xl()
-                                                .font_bold()
+                                                .text_sm()
+                                                .font_semibold()
                                                 .text_color(palette.text_main)
-                                                .child("앱 업데이트"),
+                                                .child(srv.name.clone()),
                                         )
-                                        .child(pill_badge(status_label, status_tone, &palette, None)),
+                                        .when_some(srv.transport.clone(), |row, t| {
+                                            row.child(pill_badge(t, PillTone::Neutral, palette, None))
+                                        }),
                                 )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new(format!("mcp-edit-{i}"))
+                                                .secondary()
+                                                .small()
+                                                .label("수정")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.global_settings_state.mcp_editor_action =
+                                                        Some("edit".to_string());
+                                                    this.global_settings_state
+                                                        .inputs
+                                                        .mcp_name
+                                                        .update(cx, |s, cx| {
+                                                            s.set_value(name_edit.clone(), window, cx)
+                                                        });
+                                                    this.global_settings_state
+                                                        .inputs
+                                                        .mcp_json
+                                                        .update(cx, |s, cx| {
+                                                            s.set_value("{}", window, cx)
+                                                        });
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(format!("mcp-del-{i}"))
+                                                .secondary()
+                                                .small()
+                                                .label("삭제")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.remove_mcp_server(&name_del, cx);
+                                                })),
+                                        ),
+                                )
+                        },
+                    )));
+                }
+            }
+            card.into_any_element()
+        }
+        (Some(_), GlobalSettingsSection::Git) => {
+            let mut gh_issues: Vec<(String, String)> = st
+                .draft
+                .github_issues
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            gh_issues.sort_by(|a, b| a.0.cmp(&b.0));
+
+            v_flex()
+                .gap_4()
+                .child(render_github_connect_card(shell, theme, cx))
+                .child(
+                    section_card(
+                        "경로 · git",
+                        Some("워크트리·클론 경로와 브랜치 접두어를 설정해요.".to_string()),
+                        None,
+                        palette,
+                    )
+                    .child(setting_row(
+                        "git 사용자",
+                        None,
+                        Input::new(&st.inputs.git_user).into_any_element(),
+                        palette,
+                    ))
+                    .child(setting_row(
+                        "브랜치 접두어",
+                        Some("예: tp/ → tp/crsc-349".to_string()),
+                        Input::new(&st.inputs.branch_prefix).into_any_element(),
+                        palette,
+                    ))
+                    .child(setting_row(
+                        "워크트리 위치",
+                        Some("<위치>/<레포>/<티켓>".to_string()),
+                        Input::new(&st.inputs.worktree_root).into_any_element(),
+                        palette,
+                    ))
+                    .child(setting_row(
+                        "클론 위치",
+                        Some("<위치>/<레포>".to_string()),
+                        Input::new(&st.inputs.clone_root).into_any_element(),
+                        palette,
+                    )),
+                )
+                .child(
+                    section_card(
+                        "GitHub 이슈",
+                        Some("여기 넣은 레포는 열린 이슈 전체를 티켓으로 가져와요.".to_string()),
+                        None,
+                        palette,
+                    )
+                    .children(gh_issues.into_iter().enumerate().map(|(i, (repo, prefix))| {
+                        let r_del = repo.clone();
+                        setting_row(
+                            repo,
+                            Some(format!("티켓 {}-<이슈 번호>", if prefix.is_empty() { "?" } else { &prefix })),
+                            h_flex()
+                                .gap_2()
+                                .items_center()
                                 .child(
                                     div()
-                                        .text_size(text_secondary_size())
-                                        .text_color(palette.text_muted)
-                                        .child(state.platform.label()),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_1()
-                                        .rounded_lg()
-                                        .border_1()
-                                        .border_color(palette.border)
-                                        .bg(palette.grey.s50)
-                                        .px_3p5()
-                                        .py_3()
-                                        .child(
-                                            div()
-                                                .text_size(text_secondary_size())
-                                                .text_color(palette.text_muted)
-                                                .child("현재 앱 버전"),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(theme.typography.mono_family.clone())
-                                                .text_sm()
-                                                .font_semibold()
-                                                .text_color(palette.text_main)
-                                                .child(current_ver_label),
-                                        ),
+                                        .font_family(theme.typography.mono_family.clone())
+                                        .text_sm()
+                                        .text_color(palette.text_main)
+                                        .child(if prefix.is_empty() {
+                                            "(접두어 없음)".to_string()
+                                        } else {
+                                            prefix
+                                        }),
                                 )
                                 .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_1()
-                                        .rounded_lg()
-                                        .border_1()
-                                        .border_color(palette.border)
-                                        .bg(palette.grey.s50)
-                                        .px_3p5()
-                                        .py_3()
-                                        .child(
-                                            div()
-                                                .text_size(text_secondary_size())
-                                                .text_color(palette.text_muted)
-                                                .child("최신 버전"),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(theme.typography.mono_family.clone())
-                                                .text_sm()
-                                                .font_semibold()
-                                                .text_color(palette.text_main)
-                                                .child(latest_ver_text),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(text_secondary_size())
-                                                .text_color(palette.text_muted)
-                                                .truncate()
-                                                .child(latest_sub_text),
-                                        ),
-                                ),
+                                    Button::new(format!("gh-issue-del-{i}"))
+                                        .secondary()
+                                        .small()
+                                        .label("삭제")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.global_settings_state
+                                                .draft
+                                                .github_issues
+                                                .remove(&r_del);
+                                            cx.notify();
+                                        })),
+                                )
+                                .into_any_element(),
+                            palette,
                         )
-                        .when_some(notes_summary, |card, summary| {
-                            let url = release_url.clone();
-                            card.child(
-                                v_flex()
-                                    .gap_2()
+                    }))
+                    .child(setting_row(
+                        "레포 추가",
+                        None,
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_1().child(Input::new(&st.inputs.gh_issue_repo)))
+                            .child(div().w(px(120.0)).child(Input::new(&st.inputs.gh_issue_prefix)))
+                            .child(
+                                Button::new("gh-issue-add")
+                                    .secondary()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label("추가")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let repo = this
+                                            .global_settings_state
+                                            .inputs
+                                            .gh_issue_repo
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        let prefix = this
+                                            .global_settings_state
+                                            .inputs
+                                            .gh_issue_prefix
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        if !repo.is_empty() {
+                                            this.global_settings_state
+                                                .draft
+                                                .github_issues
+                                                .insert(repo, prefix);
+                                            this.global_settings_state
+                                                .inputs
+                                                .gh_issue_repo
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.global_settings_state
+                                                .inputs
+                                                .gh_issue_prefix
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .into_any_element(),
+                        palette,
+                    )),
+                )
+                .into_any_element()
+        }
+        (Some(cfg), GlobalSettingsSection::Asana) => {
+            let hidden: Vec<(String, String)> = st
+                .draft
+                .hidden_projects
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let available_to_hide: Vec<(String, String)> = cfg
+                .projects
+                .iter()
+                .filter(|(g, _)| !st.draft.hidden_projects.contains_key(*g))
+                .map(|(g, n)| (g.clone(), n.clone()))
+                .collect();
+
+            v_flex()
+                .gap_4()
+                .child(render_asana_connect_card(shell, theme, cx))
+                .child(
+                    section_card(
+                        "태그",
+                        Some("어떤 Asana 티켓을 가져올지 정해요.".to_string()),
+                        None,
+                        palette,
+                    )
+                    .child(setting_row(
+                        "Asana 태그",
+                        Some("이 태그가 붙은 티켓만 투입해요.".to_string()),
+                        Input::new(&st.inputs.asana_tag).into_any_element(),
+                        palette,
+                    ))
+                    .child(setting_row(
+                        "마일스톤 태그",
+                        Some("부모 태스크에 달면 하위작업이 마일스톤 브랜치로 모여요.".to_string()),
+                        Input::new(&st.inputs.milestone_tag).into_any_element(),
+                        palette,
+                    )),
+                )
+                .child(
+                    section_card(
+                        "숨김 프로젝트",
+                        Some("숨긴 Asana 프로젝트는 동기화하지 않아요.".to_string()),
+                        None,
+                        palette,
+                    )
+                    .child(if hidden.is_empty() {
+                        div()
+                            .text_size(text_secondary_size())
+                            .text_color(palette.text_muted)
+                            .child("숨긴 프로젝트가 없어요.")
+                            .into_any_element()
+                    } else {
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .children(hidden.into_iter().enumerate().map(|(i, (gid, name))| {
+                                let g_rm = gid.clone();
+                                Button::new(format!("asana-unhide-{i}"))
+                                    .secondary()
+                                    .small()
+                                    .label(format!("{} ×", if name.is_empty() { gid } else { name }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.global_settings_state
+                                            .draft
+                                            .hidden_projects
+                                            .remove(&g_rm);
+                                        cx.notify();
+                                    }))
+                            }))
+                            .into_any_element()
+                    })
+                    .when(!available_to_hide.is_empty(), |card| {
+                        card.child(setting_row(
+                            "프로젝트 숨기기",
+                            None,
+                            h_flex()
+                                .gap_1p5()
+                                .flex_wrap()
+                                .children(available_to_hide.into_iter().take(8).enumerate().map(
+                                    |(i, (gid, name))| {
+                                        let g_add = gid.clone();
+                                        let n_add = name.clone();
+                                        Button::new(format!("asana-hide-add-{i}"))
+                                            .secondary()
+                                            .small()
+                                            .label(format!("+ {name}"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.global_settings_state
+                                                    .draft
+                                                    .hidden_projects
+                                                    .insert(g_add.clone(), n_add.clone());
+                                                cx.notify();
+                                            }))
+                                    },
+                                ))
+                                .into_any_element(),
+                            palette,
+                        ))
+                    }),
+                )
+                .into_any_element()
+        }
+        (Some(_), GlobalSettingsSection::Notion) => {
+            let mut card = section_card(
+                "Notion 계정 연결",
+                Some("회사·개인 Notion 계정을 각각 연결하고 프로젝트 티켓 출처로 쓸 수 있어요.".to_string()),
+                Some(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("notion-acc-refresh")
+                                .secondary()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .loading(st.notion_loading)
+                                .label("새로고침")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.load_notion_accounts(cx);
+                                })),
+                        )
+                        .when(
+                            st.notion_accounts
+                                .as_ref()
+                                .is_some_and(|a| a.configured && a.admin),
+                            |row| {
+                                row.child(
+                                    Button::new("notion-connect-btn")
+                                        .primary()
+                                        .small()
+                                        .loading(st.notion_busy)
+                                        .icon(IconName::ExternalLink)
+                                        .label("Notion으로 로그인")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_notion_oauth(cx);
+                                        })),
+                                )
+                            },
+                        )
+                        .into_any_element(),
+                ),
+                palette,
+            );
+
+            if let Some(err) = &st.notion_error {
+                card = card.child(
+                    div()
+                        .text_size(text_secondary_size())
+                        .text_color(palette.danger.s700)
+                        .child(err.clone()),
+                );
+            }
+            match &st.notion_accounts {
+                None => {
+                    card = card.child(
+                        div()
+                            .text_size(text_secondary_size())
+                            .text_color(palette.text_muted)
+                            .child("연결 계정을 불러오는 중…"),
+                    );
+                }
+                Some(acc) => {
+                    if acc.connections.is_empty() {
+                        card = card.child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .text_color(palette.text_muted)
+                                .child("연결된 Notion 계정이 없어요."),
+                        );
+                    } else {
+                        card = card.child(v_flex().gap_1p5().children(acc.connections.iter().map(
+                            |c| {
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
                                     .rounded_lg()
                                     .border_1()
                                     .border_color(palette.border)
                                     .bg(palette.grey.s50)
-                                    .p_3p5()
+                                    .px_3()
+                                    .py_2()
                                     .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_size(text_secondary_size())
-                                                    .font_semibold()
-                                                    .text_color(palette.text_main)
-                                                    .child("릴리즈 노트 요약"),
-                                            )
-                                            .child(
-                                                Button::new("settings-update-open-notes")
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::ExternalLink)
-                                                    .label("전체 보기")
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.open_url(&url);
-                                                    }),
-                                            ),
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(palette.text_main)
+                                            .child(c.user_name.clone()),
                                     )
                                     .child(
                                         div()
                                             .text_size(text_secondary_size())
                                             .text_color(palette.text_muted)
-                                            .child(summary),
-                                    ),
-                            )
-                        })
-                        .when_some(progress_section, |card, prog| card.child(prog))
-                        .when_some(state.error.clone(), |card, err| {
-                            let fallback_url = release_url.clone();
-                            card.child(
-                                v_flex()
-                                    .gap_2()
-                                    .rounded_lg()
-                                    .border_1()
-                                    .border_color(palette.danger.s200)
-                                    .bg(palette.danger.s50)
-                                    .text_color(palette.danger.s900)
-                                    .px_3p5()
-                                    .py_3()
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_start()
-                                            .child(
-                                                div()
-                                                    .mt_0p5()
-                                                    .text_color(palette.danger.s600)
-                                                    .child(IconName::TriangleAlert),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .text_size(text_secondary_size())
-                                                    .child(err),
-                                            ),
+                                            .child(c.workspace_name.clone()),
                                     )
-                                    .child(
-                                        h_flex().child(
-                                            Button::new("settings-update-manual-download")
-                                                .secondary()
-                                                .small()
-                                                .icon(IconName::ExternalLink)
-                                                .label("GitHub Releases 열기")
-                                                .on_click(move |_, _, cx| {
-                                                    cx.open_url(&fallback_url);
-                                                }),
-                                        ),
-                                    ),
-                            )
-                        })
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2p5()
-                                .child(
-                                    Button::new("settings-check-update")
-                                        .secondary()
-                                        .disabled(is_busy)
-                                        .icon(IconName::RefreshCw)
-                                        .label(if state.phase == AppUpdatePhase::Checking {
-                                            "확인 중…"
-                                        } else {
-                                            "업데이트 확인"
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.check_for_app_update(cx);
-                                        })),
-                                )
-                                .when(state.update_available, |row| {
-                                    row.child(
-                                        Button::new("settings-install-update")
-                                            .primary()
-                                            .disabled(!can_install)
-                                            .label(match state.phase {
-                                                AppUpdatePhase::Downloading => "다운로드 중…",
-                                                AppUpdatePhase::Installing => "검증 및 적용 중…",
-                                                AppUpdatePhase::Restarting => "재실행 중…",
-                                                _ => "다운로드 및 업데이트",
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.start_app_update_download(cx);
-                                            })),
-                                    )
-                                }),
-                        )
-                        .child(
+                            },
+                        )));
+                    }
+                    if !acc.configured {
+                        card = card.child(
                             div()
                                 .text_size(text_secondary_size())
                                 .text_color(palette.text_muted)
-                                .child(platform_hint),
-                        ),
-                )
-                // Card 2: Server Settings (Web Dashboard shortcut)
+                                .child("서버에 Notion OAuth 앱이 등록되어 있지 않아요. tp guide ticket을 참고하세요."),
+                        );
+                    }
+                }
+            }
+            card.into_any_element()
+        }
+        (Some(_), GlobalSettingsSection::Release) => section_card(
+            "배포 열차",
+            Some("정한 요일과 시각에 staging을 프로덕션으로 내보내요.".to_string()),
+            None,
+            palette,
+        )
+        .child(setting_row(
+            "요일",
+            None,
+            h_flex()
+                .gap_1p5()
+                .flex_wrap()
+                .children(WEEKDAY_NAMES.iter().enumerate().map(|(i, label)| {
+                    let day = i as u8;
+                    let active = st.draft.release.weekdays.contains(&day);
+                    let btn = Button::new(format!("release-day-{i}")).small().label(*label);
+                    let btn = if active { btn.primary() } else { btn.secondary() };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        let w = &mut this.global_settings_state.draft.release.weekdays;
+                        if let Some(pos) = w.iter().position(|&d| d == day) {
+                            w.remove(pos);
+                        } else {
+                            w.push(day);
+                            w.sort();
+                        }
+                        cx.notify();
+                    }))
+                }))
+                .into_any_element(),
+            palette,
+        ))
+        .child(setting_row(
+            "시작 시각",
+            Some("HH:MM".to_string()),
+            div().w(px(140.0)).child(Input::new(&st.inputs.release_at)).into_any_element(),
+            palette,
+        ))
+        .child(setting_row(
+            "창 (분)",
+            Some("시작 시각부터 이 시간 안에만 출발해요.".to_string()),
+            div().w(px(120.0)).child(Input::new(&st.inputs.release_window_min)).into_any_element(),
+            palette,
+        ))
+        .child(setting_row(
+            "시간대",
+            None,
+            Input::new(&st.inputs.release_timezone).into_any_element(),
+            palette,
+        ))
+        .child(setting_row(
+            "staging 브랜치",
+            None,
+            Input::new(&st.inputs.release_staging_branch).into_any_element(),
+            palette,
+        ))
+        .child(setting_row(
+            "main 브랜치",
+            None,
+            Input::new(&st.inputs.release_main_branch).into_any_element(),
+            palette,
+        ))
+        .child(setting_row(
+            "배포 확인 제한 시간 (분)",
+            Some("5~240".to_string()),
+            div().w(px(120.0)).child(Input::new(&st.inputs.deploy_timeout_min)).into_any_element(),
+            palette,
+        ))
+        .into_any_element(),
+        (Some(_), GlobalSettingsSection::Garden) => {
+            let enabled = st.draft.garden.enabled;
+            section_card(
+                "코드베이스 정원사 (Gardener)",
+                Some("반복 실수를 주기적으로 분석해 구조적 강제 장치 도입 티켓을 발행해요.".to_string()),
+                None,
+                palette,
+            )
+            .child(setting_row(
+                "정원사 자동화 활성화",
+                Some("켜면 각 레포 설정에서 개별적으로 켠 레포만 주기적으로 분석해요.".to_string()),
+                {
+                    let btn = Button::new("global-garden-toggle")
+                        .small()
+                        .label(if enabled { "켜짐" } else { "꺼짐" });
+                    let btn = if enabled { btn.primary() } else { btn.secondary() };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.global_settings_state.draft.garden.enabled = !enabled;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+                },
+                palette,
+            ))
+            .into_any_element()
+        }
+        (Some(_), GlobalSettingsSection::Notifications) => {
+            let cur = st
+                .draft
+                .notifications
+                .as_ref()
+                .and_then(|n| n.push_min_priority)
+                .unwrap_or(NotificationPriority::Action);
+            section_card(
+                "알림",
+                Some("알림을 띄울 최소 중요도를 정해요. 수신함 목록과 배지 기준은 바뀌지 않아요.".to_string()),
+                None,
+                palette,
+            )
+            .child(setting_row(
+                "최소 중요도",
+                Some("기본값은 조치 필요 이상이에요.".to_string()),
+                h_flex()
+                    .gap_2()
+                    .children([
+                        (NotificationPriority::Info, "모든 알림 (정보 이상)"),
+                        (NotificationPriority::Action, "조치 필요 이상"),
+                        (NotificationPriority::Urgent, "긴급만"),
+                    ].into_iter().map(|(p, label)| {
+                        let btn = Button::new(format!("notif-prio-{label}")).small().label(label);
+                        let btn = if cur == p { btn.primary() } else { btn.secondary() };
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            this.global_settings_state.draft.notifications =
+                                Some(tp_core::NotificationsGlobalConf {
+                                    push_min_priority: Some(p),
+                                });
+                            cx.notify();
+                        }))
+                    }))
+                    .into_any_element(),
+                palette,
+            ))
+            .into_any_element()
+        }
+        (Some(cfg), GlobalSettingsSection::Advanced) => {
+            let auto_upd = st.draft.update.auto;
+            let cors_list = st.draft.cors_origins.clone();
+            v_flex()
+                .gap_4()
                 .child(
-                    v_flex()
-                        .gap_3()
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(palette.border)
-                        .bg(palette.surface)
-                        .p_6()
-                        .child(
-                            h_flex()
-                                .gap_2p5()
-                                .items_center()
-                                .child(
+                    section_card("사용자", None, None, palette).child(setting_row(
+                        "사용자 이름",
+                        Some("에이전트 프롬프트에서 이 이름으로 불러요.".to_string()),
+                        Input::new(&st.inputs.owner_name).into_any_element(),
+                        palette,
+                    )),
+                )
+                .child(
+                    section_card(
+                        "서버 업데이트 설정",
+                        Some("새 릴리즈를 확인하고 서버의 toothpaste를 업데이트해요.".to_string()),
+                        None,
+                        palette,
+                    )
+                    .child(setting_row(
+                        "새 릴리즈 자동 적용",
+                        None,
+                        {
+                            let btn = Button::new("global-update-auto")
+                                .small()
+                                .label(if auto_upd { "켜짐" } else { "꺼짐" });
+                            let btn = if auto_upd { btn.primary() } else { btn.secondary() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.global_settings_state.draft.update.auto = !auto_upd;
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                        },
+                        palette,
+                    ))
+                    .child(setting_row(
+                        "확인 주기 (분)",
+                        Some("10 이상".to_string()),
+                        div().w(px(120.0)).child(Input::new(&st.inputs.update_check_min)).into_any_element(),
+                        palette,
+                    ))
+                    .child(render_server_update_card(shell, theme, cx)),
+                )
+                .child(render_app_update_card(shell, theme, cx))
+                .child(
+                    section_card(
+                        "설정 내보내기",
+                        Some(format!(
+                            "자동 백업: {}개 · {}",
+                            cfg.backups.count, cfg.backups.dir
+                        )),
+                        None,
+                        palette,
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("global-config-export")
+                                    .secondary()
+                                    .small()
+                                    .label("JSON 내보내기 (클립보드 복사)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_global_config_to_clipboard(cx);
+                                    })),
+                            )
+                            .when_some(st.export_notice.clone(), |row, msg| {
+                                row.child(
                                     div()
-                                        .text_lg()
-                                        .font_bold()
-                                        .text_color(palette.text_main)
-                                        .child("서버 설정 (웹 대시보드)"),
+                                        .text_size(text_secondary_size())
+                                        .text_color(palette.success.s700)
+                                        .child(msg),
                                 )
-                                .when_some(profile, |row, p| {
-                                    row.child(server_color_badge(p.display_name(), p.color, &palette))
-                                }),
-                        )
+                            }),
+                    ),
+                )
+                .child(render_mode_card(shell, theme, cx))
+                .child(render_lan_and_cors_card(shell, &cors_list, theme, cx))
+                .into_any_element()
+        }
+    };
+
+    let save_bar = render_save_bar(
+        "global-settings",
+        dirty,
+        st.saving,
+        &st.save_errors,
+        st.save_notice.as_deref(),
+        st.dry_run_changes.as_deref(),
+        palette,
+        |this, window, cx| this.reset_global_settings_draft(window, cx),
+        |this, _, cx| this.save_global_settings(true, cx),
+        |this, _, cx| this.save_global_settings(false, cx),
+        cx,
+    );
+
+    let web_settings_url = profile.map(|p| profile_web_url(p, Some("#settings")));
+
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .justify_between()
+                .items_center()
+                .border_b_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .px_6()
+                .py_3p5()
+                .child(
+                    h_flex()
+                        .gap_2p5()
+                        .items_center()
                         .child(
                             div()
-                                .text_size(text_secondary_size())
-                                .text_color(palette.text_muted)
-                                .child(
-                                    "프로젝트·자동화·알림·서버 업데이트 등 서버 측 설정은 웹 대시보드(#settings)에서 관리할 수 있어요.",
-                                ),
+                                .text_lg()
+                                .font_bold()
+                                .text_color(palette.text_main)
+                                .child("전역 설정"),
                         )
-                        .when_some(web_settings_url, |col, url| {
-                            col.child(
-                                h_flex().pt_1().child(
-                                    Button::new("settings-open-web")
-                                        .secondary()
-                                        .icon(IconName::ExternalLink)
-                                        .label("웹에서 열기")
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_url(&url);
-                                        }),
-                                ),
+                        .when_some(profile, |row, p| {
+                            row.child(server_color_badge(p.display_name(), p.color, palette))
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("settings-open-start")
+                                .ghost()
+                                .small()
+                                .label("시작하기")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_start(cx);
+                                })),
+                        )
+                        .when_some(web_settings_url, |row, url| {
+                            row.child(
+                                Button::new("settings-open-web")
+                                    .secondary()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .label("웹에서 열기")
+                                    .on_click(move |_, _, cx| {
+                                        cx.open_url(&url);
+                                    }),
                             )
                         }),
                 ),
         )
+        .child(
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .child(left_nav)
+                .child(
+                    v_flex()
+                        .id("settings-view-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .p_6()
+                        .child(v_flex().w_full().max_w(rems(52.)).mx_auto().child(section_body)),
+                ),
+        )
+        .when_some(save_bar, |col, bar| col.child(bar))
         .into_any_element()
+}
+
+fn render_mode_card(
+    shell: &DesktopShell,
+    theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = &theme.palette;
+    let st = &shell.global_settings_state;
+    let mut card = section_card(
+        "실행 방식",
+        Some("호스트 직접 설치(launchd/systemd)와 Docker 사이를 전환해요.".to_string()),
+        Some(
+            Button::new("mode-refresh")
+                .secondary()
+                .small()
+                .icon(IconName::RefreshCw)
+                .label("다시 점검")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.load_mode_info(cx);
+                }))
+                .into_any_element(),
+        ),
+        palette,
+    );
+
+    if let Some(err) = &st.mode_error {
+        card = card.child(
+            div()
+                .text_size(text_secondary_size())
+                .text_color(palette.danger.s700)
+                .child(err.clone()),
+        );
+    }
+
+    if let Some(info) = &st.mode_info {
+        let cur_label = match info.current.as_str() {
+            "macos" => "macOS 직접",
+            "linux" => "Linux 직접",
+            "docker" => "Docker",
+            other => other,
+        };
+        card = card.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(div().text_sm().text_color(palette.text_muted).child("현재 방식:"))
+                .child(pill_badge(
+                    cur_label,
+                    if info.current == "docker" {
+                        PillTone::Info
+                    } else {
+                        PillTone::Neutral
+                    },
+                    palette,
+                    None,
+                )),
+        );
+        if let Some(cmd) = &info.command {
+            card = card.child(
+                div()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.grey.s50)
+                    .p_3()
+                    .font_family(theme.typography.mono_family.clone())
+                    .text_xs()
+                    .text_color(palette.text_main)
+                    .child(cmd.clone()),
+            );
+        }
+        if let Some(checks) = &info.checks {
+            card = card.child(v_flex().gap_1().children(checks.iter().map(|c| {
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(pill_badge(
+                        if c.ok { "통과" } else { "실패" },
+                        if c.ok {
+                            PillTone::Success
+                        } else {
+                            PillTone::Danger
+                        },
+                        palette,
+                        None,
+                    ))
+                    .child(
+                        div()
+                            .text_size(text_secondary_size())
+                            .text_color(palette.text_main)
+                            .child(format!("{} — {}", c.title, c.detail)),
+                    )
+            })));
+        }
+        if info.command.is_none() {
+            let target = if info.current == "docker" {
+                "host"
+            } else {
+                "docker"
+            };
+            let t_prev = target.to_string();
+            let t_start = target.to_string();
+            let all_ok = info
+                .checks
+                .as_ref()
+                .map(|c| c.iter().all(|x| x.ok))
+                .unwrap_or(true);
+            if target == "docker" {
+                card = card.child(setting_row(
+                    "관리자 GitHub 아이디",
+                    Some("TP_ADMINS (쉼표 구분)".to_string()),
+                    Input::new(&st.inputs.mode_admins).into_any_element(),
+                    palette,
+                ));
+            }
+            card = card.child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("mode-preview-btn")
+                            .secondary()
+                            .small()
+                            .disabled(st.mode_busy || (target == "docker" && !all_ok))
+                            .label("미리보기")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.preview_mode_switch_action(&t_prev, cx);
+                            })),
+                    )
+                    .when(st.mode_preview.as_ref().is_some_and(|p| p.ok), |row| {
+                        row.child(
+                            Button::new("mode-start-btn")
+                                .primary()
+                                .small()
+                                .disabled(st.mode_busy)
+                                .label(if target == "docker" {
+                                    "Docker로 전환"
+                                } else {
+                                    "호스트로 전환"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.start_mode_switch_action(&t_start, cx);
+                                })),
+                        )
+                    }),
+            );
+            if let Some(prev) = &st.mode_preview {
+                card = card.child(
+                    div()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.grey.s50)
+                        .p_3()
+                        .font_family(theme.typography.mono_family.clone())
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(prev.text.clone()),
+                );
+            }
+            if !st.mode_log.is_empty() {
+                card = card.child(
+                    div()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.grey.s50)
+                        .p_3()
+                        .font_family(theme.typography.mono_family.clone())
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(st.mode_log.join("\n")),
+                );
+            }
+        }
+    } else {
+        card = card.child(
+            div()
+                .text_size(text_secondary_size())
+                .text_color(palette.text_muted)
+                .child("실행 방식 정보를 불러오는 중…"),
+        );
+    }
+
+    card.into_any_element()
+}
+
+fn render_lan_and_cors_card(
+    shell: &DesktopShell,
+    cors_list: &[String],
+    theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = &theme.palette;
+    let st = &shell.global_settings_state;
+    let mut card = section_card(
+        "로컬망 공유 · CORS 허용 Origin",
+        Some("같은 망의 팀원 공유, 활성 세션 종료, 원격 브라우저/PWA용 CORS 허용 Origin을 관리해요.".to_string()),
+        Some(
+            Button::new("lan-refresh")
+                .secondary()
+                .small()
+                .icon(IconName::RefreshCw)
+                .label("새로고침")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.load_lan_and_tunnel(cx);
+                }))
+                .into_any_element(),
+        ),
+        palette,
+    );
+
+    if let Some(lan) = &st.lan_status {
+        card = card.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(pill_badge(
+                    if lan.enabled { "공유 켜짐" } else { "공유 꺼짐" },
+                    if lan.enabled {
+                        PillTone::Warning
+                    } else {
+                        PillTone::Neutral
+                    },
+                    palette,
+                    None,
+                ))
+                .when_some(lan.address.clone(), |row, addr| {
+                    row.child(
+                        div()
+                            .font_family(theme.typography.mono_family.clone())
+                            .text_xs()
+                            .text_color(palette.text_main)
+                            .child(addr),
+                    )
+                }),
+        );
+        if !lan.docker && lan.local {
+            card = card.child(setting_row(
+                "허용할 GitHub 조직",
+                None,
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().child(Input::new(&st.inputs.lan_org)))
+                    .child(
+                        Button::new("lan-toggle-share")
+                            .primary()
+                            .small()
+                            .loading(st.lan_busy)
+                            .label(if lan.enabled { "공유 끄기" } else { "공유 켜기" })
+                            .on_click(cx.listener({
+                                let next = !lan.enabled;
+                                move |this, _, _, cx| {
+                                    this.save_lan_share(next, cx);
+                                }
+                            })),
+                    )
+                    .into_any_element(),
+                palette,
+            ));
+        }
+        if let Some(msg) = &st.lan_msg {
+            card = card.child(
+                div()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.success.s700)
+                    .child(msg.clone()),
+            );
+        }
+        if let Some(err) = &st.lan_error {
+            card = card.child(
+                div()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.danger.s700)
+                    .child(err.clone()),
+            );
+        }
+        card = card.child(setting_row(
+            format!("로그인 세션 ({}개)", lan.sessions.len()),
+            None,
+            if lan.sessions.is_empty() {
+                div()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.text_muted)
+                    .child("활성 세션이 없어요.")
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .gap_1p5()
+                    .children(lan.sessions.iter().map(|s| {
+                        let sid = s.id;
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.grey.s50)
+                            .px_3()
+                            .py_1p5()
+                            .child(
+                                div()
+                                    .text_size(text_secondary_size())
+                                    .text_color(palette.text_main)
+                                    .child(format!(
+                                        "{} · {} · 마지막 {}",
+                                        s.login,
+                                        s.ip,
+                                        format_relative_time(&s.last_seen)
+                                    )),
+                            )
+                            .when(lan.local, |row| {
+                                row.child(
+                                    Button::new(format!("lan-kick-{sid}"))
+                                        .secondary()
+                                        .small()
+                                        .label("종료")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.kick_lan_session(sid, cx);
+                                        })),
+                                )
+                            })
+                    }))
+                    .into_any_element()
+            },
+            palette,
+        ));
+    }
+
+    if let Some(t) = &st.tunnel {
+        let on = t.running && t.connections > 0;
+        card = card.child(setting_row(
+            "외부 공개 (Tunnel)",
+            None,
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(pill_badge(
+                    if on {
+                        format!("연결됨 ({})", t.connections)
+                    } else if t.running {
+                        "연결 안 됨".to_string()
+                    } else {
+                        "꺼짐".to_string()
+                    },
+                    if on {
+                        PillTone::Success
+                    } else {
+                        PillTone::Neutral
+                    },
+                    palette,
+                    None,
+                ))
+                .when_some(t.public_url.clone(), |row, u| {
+                    row.child(
+                        div()
+                            .font_family(theme.typography.mono_family.clone())
+                            .text_xs()
+                            .text_color(palette.text_main)
+                            .child(u),
+                    )
+                })
+                .into_any_element(),
+            palette,
+        ));
+    }
+
+    // CORS allowed origins (global.cors_origins)
+    card = card.child(setting_row(
+        "CORS 허용 Origin",
+        Some("원격 웹/PWA에서 이 서버에 접속할 때 허용할 Origin 목록이에요 (global.cors_origins).".to_string()),
+        v_flex()
+            .gap_2()
+            .when(!cors_list.is_empty(), |col| {
+                col.child(
+                    h_flex()
+                        .gap_1p5()
+                        .flex_wrap()
+                        .children(cors_list.iter().enumerate().map(|(i, origin)| {
+                            let o_rm = origin.clone();
+                            Button::new(format!("cors-rm-{i}"))
+                                .secondary()
+                                .small()
+                                .label(format!("{origin} ×"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.global_settings_state
+                                        .draft
+                                        .cors_origins
+                                        .retain(|x| x != &o_rm);
+                                    this.global_settings_state.cors_error = None;
+                                    cx.notify();
+                                }))
+                        })),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().child(Input::new(&st.inputs.cors_origin_add)))
+                    .child(
+                        Button::new("cors-add")
+                            .secondary()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label("추가")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let raw = this
+                                    .global_settings_state
+                                    .inputs
+                                    .cors_origin_add
+                                    .read(cx)
+                                    .value()
+                                    .to_string();
+                                match tp_core::normalize_cors_origin_input(&raw) {
+                                    Ok(norm) => {
+                                        if !this
+                                            .global_settings_state
+                                            .draft
+                                            .cors_origins
+                                            .contains(&norm)
+                                        {
+                                            this.global_settings_state
+                                                .draft
+                                                .cors_origins
+                                                .push(norm);
+                                        }
+                                        this.global_settings_state.cors_error = None;
+                                        this.global_settings_state
+                                            .inputs
+                                            .cors_origin_add
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                    }
+                                    Err(e) => {
+                                        this.global_settings_state.cors_error = Some(e);
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when_some(st.cors_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .text_size(text_secondary_size())
+                        .text_color(palette.danger.s700)
+                        .child(err),
+                )
+            })
+            .into_any_element(),
+        palette,
+    ));
+
+    card.into_any_element()
 }

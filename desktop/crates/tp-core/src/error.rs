@@ -20,6 +20,12 @@ pub enum CoreError {
     #[error("api error ({status}): {message}")]
     Api { status: u16, message: String },
 
+    #[error("{message}")]
+    ConfigValidation {
+        message: String,
+        errors: Vec<String>,
+    },
+
     #[error("unauthorized: {message}")]
     Unauthorized { message: String },
 
