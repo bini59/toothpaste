@@ -116,7 +116,7 @@ export type GlobalConf = Record<string, unknown> & {
   asana_tag: string;
   owner_name: string;
   theme: string;
-  review: { max_rework_rounds: number; [k: string]: unknown };
+  review: { max_rework_rounds: number; max_parallel: number; [k: string]: unknown };
   check: { timeout_min: number; max_parallel: number; [k: string]: unknown };
   release: {
     weekdays: number[];

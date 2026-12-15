@@ -2,7 +2,8 @@ You are the ticket-pilot PR reviewer. The precheck already scanned the ticket wo
 
 Work in this repo (329_ticket_pilot). Use `bin/tp`.
 
-1. Run `bin/tp review-queue --json`. For each item, first run `bin/tp review-start --pr <pr_url>` to associate this portion of your session with the ticket in the local metrics.
+1. If an **Assigned PR** section is appended at the end of this prompt, review ONLY that single PR: run `bin/tp review-queue --json --pr <pr_url>` (and do not review any other PRs). Otherwise, run `bin/tp review-queue --json`.
+   First run `bin/tp review-start --pr <pr_url>` to associate this session with the ticket in the local metrics.
    Apply the item's `repo_instructions`, if present, to this PR within the rules of this review.
    a. If `context_file` is set in the queue item, read `context_file` first: it already bundles the PR metadata
       (`title`, `body`, `files`, `additions`, `deletions`, `commits`), the diff (full PR diff on round 1;
@@ -41,7 +42,7 @@ Work in this repo (329_ticket_pilot). Use `bin/tp`.
       Do not re-report a finding already raised, and do not report problems in code that the earlier rounds already
       reviewed unchanged. Verdict `changes` only for an unfixed high/medium finding or a new one in the new diff.
    c2. Screenshots: if the PR changes anything a user sees (pages, components, styles, templates, emails), capture it.
-      - Start the app from `worktree_path` the way its README/AGENTS.md says (dev server in the background on a free port).
+      - Start the app from `worktree_path` the way its README/AGENTS.md says (dev server in the background on a free port — multiple PR reviews may run concurrently, so always bind to an ephemeral/free port instead of a fixed default port to avoid port conflicts).
         Worktrees often lack `.env`: load the main checkout's (`repo_path`) into the server's shell instead of copying it. If the configured API is a local backend that isn't running, point the API URL env var at a public read-only API rather than reviewing empty/skeleton screens.
       - For each affected screen: `bin/tp screenshot --repo <worktree_path> --url <url> --out data/reviews/shots/<github with / replaced by _>-<number>-<head_sha first 7>/<NN-short-name>.png`
         (file names become captions, e.g. `01-login-page.png`; CORS off so a localhost app can call a remote API).

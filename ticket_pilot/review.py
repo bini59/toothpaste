@@ -45,12 +45,12 @@ from .storage.db import db
 from .storage.records import event, now, preserve_pending_reply
 
 
-def review_queue(con=None) -> list[dict]:
+def review_queue(con=None, *, pr_url: str | None = None) -> list[dict]:
     """PRs waiting for an AI review of their head. Repos with tp checks (checks.py) only enter once every check of
     the head passed (or tp could not run it: 'error'); a failed head goes back to the agent instead, unless the owner
     overrode its checks with a reason (check_override)."""
     con = con or db()
-    rows = con.execute("""
+    sql = """
       SELECT p.*, t.key, t.name tname, t.url turl, t.check_override, t.check_override_sha,
              r.worktree_path, r.ws_status, r.branch, rp.path repo_path
       FROM prs p JOIN runs r ON r.id=p.run_id JOIN tickets t ON t.gid=p.ticket_gid LEFT JOIN repos rp ON rp.name=p.repo
@@ -61,7 +61,12 @@ def review_queue(con=None) -> list[dict]:
                         -- a reworked review whose agent marked in-review again without pushing needs a new pass
                         AND NOT (v.rework_at IS NOT NULL
                                  AND v.id=(SELECT max(id) FROM reviews WHERE pr_url=p.url)))
-    """).fetchall()
+    """
+    params: tuple[str, ...] = ()
+    if pr_url:
+        sql += " AND p.url = ?"
+        params = (pr_url,)
+    rows = con.execute(sql, params).fetchall()
     repos = project_map()["repos"]
     out = []
     for p in rows:
@@ -76,7 +81,8 @@ def review_queue(con=None) -> list[dict]:
         brief = find_brief(ROOT, p["ticket_gid"], p["key"], p["turl"])
         item = {
             "pr_url": p["url"], "github": p["github"], "number": p["number"], "title": p["title"],
-            "head_sha": p["head_sha"], "ticket": p["key"], "ticket_title": p["tname"], "asana_url": p["turl"],
+            "head_sha": p["head_sha"], "ticket": p["key"], "ticket_gid": p["ticket_gid"],
+            "ticket_title": p["tname"], "asana_url": p["turl"],
             "worktree_path": p["worktree_path"], "repo_path": p["repo_path"],
             "repo_instructions": (repos.get(p["repo"]) or {}).get("agent_instructions"),
             "brief_file": str(brief) if brief else None,
@@ -312,6 +318,42 @@ def max_rework_rounds(repo: str | None = None) -> int:
     if own.get("max_rework_rounds") is not None:
         return int(own["max_rework_rounds"])
     return int((settings().get("review") or {}).get("max_rework_rounds", 3))
+
+
+def max_parallel_reviews() -> int:
+    """Maximum concurrent per-PR AI review processes (global review.max_parallel, default 2)."""
+    val = (settings().get("review") or {}).get("max_parallel", 2)
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return 2
+    return max(1, n)
+
+
+def render_review_prompt(prompt_text: str, target: dict) -> str:
+    """Append a single-PR assignment block to prompts/automation_review.md for per-PR parallel execution."""
+    pr_url = target.get("pr_url") or ""
+    head_sha = target.get("head_sha") or ""
+    ticket = target.get("ticket") or ""
+    number = target.get("number")
+    context_file = target.get("context_file")
+    lines = [
+        "",
+        "## Assigned PR (review ONLY this PR)",
+        f"- PR URL: `{pr_url}`",
+    ]
+    if head_sha:
+        lines.append(f"- Head SHA: `{head_sha}`")
+    if ticket:
+        label = f"{ticket} (PR #{number})" if number is not None else str(ticket)
+        lines.append(f"- Ticket: {label}")
+    if context_file:
+        lines.append(f"- Context file: `{context_file}`")
+    lines.append(
+        f"- Run `bin/tp review-queue --json --pr {pr_url}` and `bin/tp review-start --pr {pr_url}`. "
+        "Review and save ONLY this PR; do not pick up other PRs in the queue."
+    )
+    return prompt_text.rstrip() + "\n" + "\n".join(lines) + "\n"
 
 
 def rework_rounds(con, t, pr) -> int:

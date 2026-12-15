@@ -39,7 +39,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "dashboard_port": 43032,
     "cors_origins": [],  # extra allowed browser Origins for remote PWA / CORS requests
     "theme": "light",  # dashboard theme id (themes.py): a built-in, a ~/tp-work/themes file stem, or auto
-    "review": {"max_rework_rounds": 3},
+    "review": {"max_rework_rounds": 3, "max_parallel": 2},
     "check": {"timeout_min": 10, "max_parallel": 2},
     "release": {"weekdays": [0, 1, 2, 3, 4], "at": "10:00", "window_min": 120, "timezone": "Asia/Seoul",
                 "staging_branch": "staging", "main_branch": "main", "retarget_since": ""},

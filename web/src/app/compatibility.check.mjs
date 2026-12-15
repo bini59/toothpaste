@@ -437,7 +437,7 @@ test("compatibility status evaluation, capability Korean mapping, dismissal, SW 
             asana_tag: "tp",
             owner_name: "demo",
             theme: "auto",
-            review: { max_rework_rounds: 3 },
+            review: { max_rework_rounds: 3, max_parallel: 2 },
             check: { timeout_min: 10, max_parallel: 2 },
             release: {
               weekdays: [1, 3, 5],
