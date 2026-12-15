@@ -6,6 +6,77 @@ use serde_json::Value;
 pub const CHAT_STREAM_TEXT_LIMIT: usize = 200_000;
 pub const CHAT_STREAM_LOG_LIMIT: usize = 4_000;
 pub const CHAT_STREAM_MAX_TOOLS: usize = 100;
+pub const CHAT_RECONNECT_DELAY_MS: u64 = 2_000;
+pub const CHAT_FALLBACK_POLL_DELAY_MS: u64 = 2_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatThreadSyncAction {
+    /// Turn is idle: abort any stream/fallback timer and clear `live_turn`.
+    ClearLiveTurn,
+    /// An SSE stream task is already running: keep listening to it.
+    KeepActiveStream,
+    /// Start (or reconnect) the SSE stream after `delay_ms` milliseconds.
+    StartStream { delay_ms: u64 },
+    /// Stay in (or enter) `Fallback` polling mode and poll after `delay_ms` milliseconds.
+    ScheduleFallbackPoll { delay_ms: u64 },
+}
+
+/// Decide how to synchronize an active chat thread after `GET /api/chat/messages` resolves.
+pub fn plan_chat_thread_sync(
+    is_busy: bool,
+    has_active_stream: bool,
+    existing_connection: Option<ChatStreamConnection>,
+    supports_fetch_sse: bool,
+) -> ChatThreadSyncAction {
+    if !is_busy {
+        return ChatThreadSyncAction::ClearLiveTurn;
+    }
+    if has_active_stream {
+        return ChatThreadSyncAction::KeepActiveStream;
+    }
+    if !supports_fetch_sse || existing_connection == Some(ChatStreamConnection::Fallback) {
+        return ChatThreadSyncAction::ScheduleFallbackPoll {
+            delay_ms: CHAT_FALLBACK_POLL_DELAY_MS,
+        };
+    }
+    let delay_ms = if existing_connection == Some(ChatStreamConnection::Reconnecting) {
+        CHAT_RECONNECT_DELAY_MS
+    } else {
+        0
+    };
+    ChatThreadSyncAction::StartStream { delay_ms }
+}
+
+/// Return the highest message id that should be marked as read for `thread`,
+/// matching the web client: only completed `assistant` messages (`text.is_some()`)
+/// with an id strictly greater than `thread.conversation.read_id.unwrap_or(0)`.
+pub fn latest_readable_assistant_message_id(thread: &ChatMessagesResponse) -> Option<i64> {
+    let seen = thread
+        .messages
+        .iter()
+        .filter(|m| m.role == "assistant" && m.text.is_some())
+        .map(|m| m.id)
+        .max()?;
+    if seen <= thread.conversation.read_id.unwrap_or(0) {
+        return None;
+    }
+    Some(seen)
+}
+
+/// Infer the role of the currently running turn from `thread.messages` (`"compaction"` or `"assistant"`).
+pub fn active_turn_role(thread: &ChatMessagesResponse) -> &'static str {
+    if thread
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.text.is_none())
+        .is_some_and(|m| m.role == "compaction")
+    {
+        "compaction"
+    } else {
+        "assistant"
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatToolStatus {
@@ -708,5 +779,110 @@ mod tests {
                 url: "/api/chat/file/shot.png".to_string(),
             }]
         ));
+    }
+
+    #[test]
+    fn latest_readable_assistant_message_id_ignores_in_progress_and_non_assistant() {
+        let mut thread = ChatMessagesResponse {
+            conversation: Conversation {
+                id: "c1".to_string(),
+                read_id: Some(10),
+                ..Conversation::default()
+            },
+            messages: vec![
+                ChatMessage {
+                    id: 10,
+                    role: "assistant".to_string(),
+                    text: Some("older reply".to_string()),
+                    ..ChatMessage::default()
+                },
+                ChatMessage {
+                    id: 11,
+                    role: "user".to_string(),
+                    text: Some("follow up".to_string()),
+                    ..ChatMessage::default()
+                },
+                ChatMessage {
+                    id: 12,
+                    role: "assistant".to_string(),
+                    text: None,
+                    ..ChatMessage::default()
+                },
+                ChatMessage {
+                    id: 13,
+                    role: "compaction".to_string(),
+                    text: Some("summary".to_string()),
+                    ..ChatMessage::default()
+                },
+            ],
+            busy: Some(ChatBusyProgress::default()),
+        };
+
+        // In-progress assistant (id 12, text None), user (11), and compaction (13) must not advance read_id.
+        assert_eq!(latest_readable_assistant_message_id(&thread), None);
+
+        // Once the assistant turn finishes with text, it becomes readable.
+        thread.messages[2].text = Some("done!".to_string());
+        assert_eq!(latest_readable_assistant_message_id(&thread), Some(12));
+
+        // Already marked read at 12 -> no redundant mark_read needed.
+        thread.conversation.read_id = Some(12);
+        assert_eq!(latest_readable_assistant_message_id(&thread), None);
+    }
+
+    #[test]
+    fn plan_chat_thread_sync_schedules_fallback_polling_and_sse_reconnects() {
+        assert_eq!(
+            plan_chat_thread_sync(false, false, Some(ChatStreamConnection::Fallback), true),
+            ChatThreadSyncAction::ClearLiveTurn
+        );
+        assert_eq!(
+            plan_chat_thread_sync(true, true, Some(ChatStreamConnection::Live), true),
+            ChatThreadSyncAction::KeepActiveStream
+        );
+        assert_eq!(
+            plan_chat_thread_sync(true, false, None, true),
+            ChatThreadSyncAction::StartStream { delay_ms: 0 }
+        );
+        assert_eq!(
+            plan_chat_thread_sync(true, false, Some(ChatStreamConnection::Reconnecting), true),
+            ChatThreadSyncAction::StartStream {
+                delay_ms: CHAT_RECONNECT_DELAY_MS
+            }
+        );
+        assert_eq!(
+            plan_chat_thread_sync(true, false, Some(ChatStreamConnection::Fallback), true),
+            ChatThreadSyncAction::ScheduleFallbackPoll {
+                delay_ms: CHAT_FALLBACK_POLL_DELAY_MS
+            }
+        );
+        assert_eq!(
+            plan_chat_thread_sync(true, false, None, false),
+            ChatThreadSyncAction::ScheduleFallbackPoll {
+                delay_ms: CHAT_FALLBACK_POLL_DELAY_MS
+            }
+        );
+    }
+
+    #[test]
+    fn active_turn_role_detects_compaction_placeholder() {
+        let thread = ChatMessagesResponse {
+            messages: vec![
+                ChatMessage {
+                    id: 1,
+                    role: "user".to_string(),
+                    text: Some("hi".to_string()),
+                    ..ChatMessage::default()
+                },
+                ChatMessage {
+                    id: 2,
+                    role: "compaction".to_string(),
+                    text: None,
+                    ..ChatMessage::default()
+                },
+            ],
+            ..ChatMessagesResponse::default()
+        };
+        assert_eq!(active_turn_role(&thread), "compaction");
     }
 }

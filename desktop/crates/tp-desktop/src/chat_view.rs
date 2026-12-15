@@ -39,6 +39,7 @@ pub struct ChatViewState {
 
     pub live_turn: Option<ChatLiveTurn>,
     pub stream_abort: Option<AbortHandle>,
+    pub fallback_poll_abort: Option<AbortHandle>,
     pub stream_seq: u64,
 
     pub sending: bool,
@@ -54,11 +55,25 @@ impl Drop for ChatViewState {
 }
 
 impl ChatViewState {
+    pub fn abort_fallback_poll(&mut self) {
+        if let Some(handle) = self.fallback_poll_abort.take() {
+            handle.abort();
+        }
+    }
+
     pub fn abort_stream(&mut self) {
         self.stream_seq = self.stream_seq.wrapping_add(1);
         if let Some(handle) = self.stream_abort.take() {
             handle.abort();
         }
+        self.abort_fallback_poll();
+    }
+
+    pub fn can_send(&self) -> bool {
+        self.selected_project_id.is_some()
+            && !self.sending
+            && !self.creating_conversation
+            && self.live_turn.is_none()
     }
 
     pub fn reset_for_profile_switch(&mut self) {
@@ -485,7 +500,13 @@ fn render_thread_pane(
                 .child("메시지를 불러오는 중…"),
         );
     } else if let Some(thread) = &state.thread {
-        if thread.messages.is_empty() && state.live_turn.is_none() {
+        let has_live_turn = state.live_turn.is_some();
+        let visible_messages: Vec<&ChatMessage> = thread
+            .messages
+            .iter()
+            .filter(|msg| should_render_thread_message(msg, has_live_turn))
+            .collect();
+        if visible_messages.is_empty() && !has_live_turn {
             timeline = timeline.child(
                 div()
                     .rounded_xl()
@@ -498,7 +519,7 @@ fn render_thread_pane(
                     .child("아직 메시지가 없어요. 아래에서 첫 메시지를 보내 보세요."),
             );
         } else {
-            for (msg_idx, msg) in thread.messages.iter().enumerate() {
+            for (msg_idx, msg) in visible_messages.into_iter().enumerate() {
                 timeline =
                     timeline.child(render_chat_message(msg_idx, msg, web_url.as_deref(), theme));
             }
@@ -528,8 +549,7 @@ fn render_thread_pane(
     }
 
     let is_streaming = state.live_turn.is_some();
-    let can_send =
-        state.selected_project_id.is_some() && !state.sending && !state.creating_conversation;
+    let can_send = state.can_send();
 
     let composer = v_flex()
         .gap_2()
@@ -642,6 +662,16 @@ fn render_thread_pane(
         .child(timeline)
         .child(composer)
         .into_any_element()
+}
+
+pub(crate) fn should_render_thread_message(msg: &ChatMessage, has_live_turn: bool) -> bool {
+    if msg.role == "user" || msg.text.is_some() {
+        return true;
+    }
+    if has_live_turn {
+        return false;
+    }
+    msg.failed || !msg.attachments.is_empty()
 }
 
 fn render_chat_message(
@@ -1000,5 +1030,70 @@ mod tests {
         assert_eq!(state.current_web_hash(), "#projects");
         assert!(state.loaded_profile_id.is_none());
         assert!(!state.sending);
+    }
+
+    #[test]
+    fn should_render_thread_message_skips_in_progress_placeholder_while_streaming() {
+        let user_msg = ChatMessage {
+            id: 1,
+            role: "user".to_string(),
+            text: Some("hello".to_string()),
+            ..ChatMessage::default()
+        };
+        let pending_assistant = ChatMessage {
+            id: 2,
+            role: "assistant".to_string(),
+            text: None,
+            ..ChatMessage::default()
+        };
+        let pending_compaction = ChatMessage {
+            id: 3,
+            role: "compaction".to_string(),
+            text: None,
+            ..ChatMessage::default()
+        };
+        let failed_empty = ChatMessage {
+            id: 4,
+            role: "assistant".to_string(),
+            text: None,
+            failed: true,
+            ..ChatMessage::default()
+        };
+        let finished_assistant = ChatMessage {
+            id: 5,
+            role: "assistant".to_string(),
+            text: Some("reply".to_string()),
+            ..ChatMessage::default()
+        };
+
+        assert!(should_render_thread_message(&user_msg, true));
+        assert!(!should_render_thread_message(&pending_assistant, true));
+        assert!(!should_render_thread_message(&pending_compaction, true));
+        assert!(!should_render_thread_message(&failed_empty, true));
+        assert!(should_render_thread_message(&finished_assistant, true));
+
+        assert!(!should_render_thread_message(&pending_assistant, false));
+        assert!(should_render_thread_message(&failed_empty, false));
+        assert!(should_render_thread_message(&finished_assistant, false));
+    }
+
+    #[test]
+    fn can_send_blocks_during_streaming_sending_and_creating() {
+        let mut state = ChatViewState::default();
+        assert!(!state.can_send());
+
+        state.selected_project_id = Some("proj-a".to_string());
+        assert!(state.can_send());
+
+        state.live_turn = Some(ChatLiveTurn::default());
+        assert!(!state.can_send());
+
+        state.live_turn = None;
+        state.sending = true;
+        assert!(!state.can_send());
+
+        state.sending = false;
+        state.creating_conversation = true;
+        assert!(!state.can_send());
     }
 }

@@ -26,10 +26,12 @@ pub use capabilities::{
     evaluate_server_capabilities, format_version_label, map_missing_capabilities, parse_semver,
 };
 pub use chat::{
-    CHAT_STREAM_LOG_LIMIT, CHAT_STREAM_MAX_TOOLS, CHAT_STREAM_TEXT_LIMIT, ChatLiveStatus,
-    ChatLiveTurn, ChatStreamConnection, ChatStreamPhase, ChatStreamTool, ChatToolStatus,
-    MarkdownSegment, apply_done_to_thread, has_web_only_features, is_html_artifact_code,
-    parse_markdown_segments,
+    CHAT_FALLBACK_POLL_DELAY_MS, CHAT_RECONNECT_DELAY_MS, CHAT_STREAM_LOG_LIMIT,
+    CHAT_STREAM_MAX_TOOLS, CHAT_STREAM_TEXT_LIMIT, ChatLiveStatus, ChatLiveTurn,
+    ChatStreamConnection, ChatStreamPhase, ChatStreamTool, ChatThreadSyncAction, ChatToolStatus,
+    MarkdownSegment, active_turn_role, apply_done_to_thread, has_web_only_features,
+    is_html_artifact_code, latest_readable_assistant_message_id, parse_markdown_segments,
+    plan_chat_thread_sync,
 };
 pub use client::TpClient;
 pub use error::CoreError;
