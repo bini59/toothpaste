@@ -31,7 +31,7 @@ from .briefs import (
     write_brief,
 )
 from .config_runtime import project_map, settings
-from .domain import BlockReason, ReviewVerdict, WorkspaceStatus, review_overridden, run_block_reason  # noqa: F401
+from .domain import BlockReason, ReviewVerdict, RunState, WorkspaceStatus, review_overridden, run_block_reason  # noqa: F401
 from .effects import active_clock, active_effects
 from .integrations.github import gh_api
 from .proc import run
@@ -466,8 +466,8 @@ def rework(con, t, dry_run=False, log=print) -> bool:
     con.execute("UPDATE reviews SET rework_at=? WHERE id=?", (ts, rv["id"]))
     # back to in-progress so the review automation waits for the agent's in-review signal
     con.execute(
-        "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
-        (WorkspaceStatus.IN_PROGRESS, comment, handle, ts, r["id"]),
+        "UPDATE runs SET state=?, ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
+        (RunState.ACTIVE, WorkspaceStatus.IN_PROGRESS, comment, handle, ts, r["id"]),
     )
     event(con, "rework", f"{t['key']}: PR #{pr['number']} {rv['summary'] if rv['source'] == 'check' else 'changes requested'}"
                          f" -> agent relaunched in {r['worktree_name']}", t["gid"],
@@ -517,8 +517,8 @@ def resolve_conflict(con, t, dry_run=False, log=print) -> bool:
     ts = now()
     con.execute("UPDATE prs SET conflict_sha=?, conflict_at=? WHERE url=?", (pr["head_sha"], ts, pr["url"]))
     con.execute(
-        "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
-        (WorkspaceStatus.IN_PROGRESS, comment, handle, ts, r["id"]),
+        "UPDATE runs SET state=?, ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
+        (RunState.ACTIVE, WorkspaceStatus.IN_PROGRESS, comment, handle, ts, r["id"]),
     )
     # a pending dashboard approval cannot merge a conflicting head; the new head needs a fresh review + approval
     con.execute("UPDATE tickets SET approve_requested_at=NULL, approve_error=NULL WHERE gid=?", (t["gid"],))
@@ -584,8 +584,8 @@ def unblock(con, t, dry_run=False, log=print) -> bool:
     preserve_pending_reply(con, t, block_id)
     N.read_blocked(con, t["gid"])
     con.execute(
-        "UPDATE runs SET ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
-        (WorkspaceStatus.IN_PROGRESS, comment, handle, now(), r["id"]),
+        "UPDATE runs SET state=?, ws_status=?, ws_comment=?, block_reason=NULL, terminal=?, updated_at=? WHERE id=?",
+        (RunState.ACTIVE, WorkspaceStatus.IN_PROGRESS, comment, handle, now(), r["id"]),
     )
     con.execute("UPDATE tickets SET reply=NULL WHERE gid=?", (t["gid"],))
     event(con, "unblock", f"{t['key']}: the owner answered -> agent relaunched in {r['worktree_name']}", t["gid"],
