@@ -229,6 +229,7 @@ export interface State {
     rules: Record<string, Rule>;
     modes: Record<Mode, string>;
     last_diff_scan: string | null;
+    repo_versions?: Record<string, string>;
     /** server.version: git describe of the checkout; update = a newer release tag tp tick saw, else null (TP-140) */
     version: { current: string; update: string | null };
   };
