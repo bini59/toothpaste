@@ -2,8 +2,10 @@
 
 extern crate gpui_kit as gpui;
 
+mod blocked_view;
 mod board_view;
 mod chat_view;
+mod command_palette;
 mod compat_banner;
 mod inbox_view;
 mod milestones_view;
@@ -13,9 +15,11 @@ mod settings_view;
 mod shell;
 mod switcher;
 mod theme;
+mod tickets_view;
 mod ui;
+mod usage_card;
 
-use crate::shell::{DesktopShell, ZoomIn, ZoomOut, ZoomReset};
+use crate::shell::{DesktopShell, OpenCommandPalette, ZoomIn, ZoomOut, ZoomReset};
 use crate::theme::{ThemePreference, apply_tp_theme};
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
@@ -64,12 +68,24 @@ fn zoom_key_bindings() -> Vec<KeyBinding> {
     }
 }
 
+fn command_palette_key_bindings() -> Vec<KeyBinding> {
+    #[cfg(target_os = "macos")]
+    {
+        vec![KeyBinding::new("cmd-k", OpenCommandPalette, None)]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![KeyBinding::new("ctrl-k", OpenCommandPalette, None)]
+    }
+}
+
 fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.bind_keys(zoom_key_bindings());
+            cx.bind_keys(command_palette_key_bindings());
             apply_tp_theme(ThemePreference::System, DEFAULT_UI_SCALE_PERCENT, None, cx);
 
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
@@ -90,13 +106,15 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{main_window_options, zoom_key_bindings};
+    use super::{command_palette_key_bindings, main_window_options, zoom_key_bindings};
     use gpui_kit::{Bounds, point, px, size};
 
     #[test]
     fn zoom_key_bindings_parse_without_panicking() {
         let bindings = zoom_key_bindings();
         assert_eq!(bindings.len(), 5);
+        let palette_bindings = command_palette_key_bindings();
+        assert_eq!(palette_bindings.len(), 1);
     }
 
     #[test]

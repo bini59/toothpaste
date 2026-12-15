@@ -1,6 +1,6 @@
 use crate::shell::{DesktopShell, NavRoute};
 use crate::theme::{TpPalette, TpTheme};
-use crate::ui::{PillTone, pill_badge, server_color_badge, text_secondary_size};
+use crate::ui::{PillTone, format_relative_time, pill_badge, server_color_badge, text_secondary_size};
 use chrono::Utc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
@@ -9,14 +9,15 @@ use gpui_kit::component::{
     Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, relative, rems,
+    AnyElement, Context, Entity, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, hsla,
+    prelude::FluentBuilder as _, px, relative, rems,
 };
 use tp_core::{
     BoardColumnData, BoardColumnId, BoardItem, BoardMilestoneGroup, DONE_KEEP_DAYS, DashboardState,
-    Project, ServerProfile, StageTone, Ticket, build_board_snapshot, build_project_board_snapshot,
-    compute_ticket_card_context, encode_hash_segment, is_overdue, profile_web_url, project_label,
-    stage_meta, verdict_meta,
+    Project, Review, ServerProfile, StageTone, Ticket, build_board_project_lanes,
+    build_board_snapshot, build_project_board_snapshot, compute_ticket_card_context,
+    encode_hash_segment, is_overdue, profile_web_url, project_label, stage_meta, verdict_meta,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,9 +26,48 @@ pub enum BoardConfirmAction {
     Drop(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoardOverrideKind {
+    /// Override AI review verdict (`approve_ticket` with `override_review`).
+    ReviewOverride {
+        staging_branch: String,
+        verdict_label: String,
+    },
+    /// Ignore failing check gate and send to AI review (`override_checks`).
+    CheckIgnore { gate: String },
+    /// Approve with check override (`approve_ticket` with `override_checks`).
+    CheckOverrideApprove {
+        staging_branch: String,
+        gate: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardOverrideModal {
+    pub ticket_gid: String,
+    pub ticket_key: String,
+    pub pr_number: Option<i64>,
+    pub head_sha: Option<String>,
+    pub kind: BoardOverrideKind,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoardReviewModal {
+    pub ticket_key: String,
+    pub ticket_name: String,
+    pub pr_number: i64,
+    pub pr_url: String,
+    pub summary: Option<String>,
+    pub reviews: Vec<Review>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BoardViewState {
     pub project_filter: Option<String>,
+    pub split_by_project: bool,
     pub busy_ticket_gid: Option<String>,
     pub refreshing: bool,
     pub action_error: Option<String>,
@@ -35,11 +75,14 @@ pub struct BoardViewState {
     pub confirm_action: Option<BoardConfirmAction>,
     pub replying_ticket_gid: Option<String>,
     pub repo_picker_ticket_gid: Option<String>,
+    pub override_modal: Option<BoardOverrideModal>,
+    pub review_modal: Option<BoardReviewModal>,
 }
 
 impl BoardViewState {
     pub fn reset_for_profile_switch(&mut self) {
         self.project_filter = None;
+        self.split_by_project = false;
         self.busy_ticket_gid = None;
         self.refreshing = false;
         self.action_error = None;
@@ -47,6 +90,8 @@ impl BoardViewState {
         self.confirm_action = None;
         self.replying_ticket_gid = None;
         self.repo_picker_ticket_gid = None;
+        self.override_modal = None;
+        self.review_modal = None;
     }
 }
 
@@ -272,6 +317,20 @@ fn render_board_inner(
                 }),
             ));
         }
+        filter_bar = filter_bar.child(
+            Button::new("board-split-toggle")
+                .secondary()
+                .small()
+                .label(if state.split_by_project {
+                    "한 보드로 보기"
+                } else {
+                    "프로젝트별로 나눠 보기"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.board_state.split_by_project = !this.board_state.split_by_project;
+                    cx.notify();
+                })),
+        );
     }
     if snapshot.summary.hidden_milestone_subtasks > 0 {
         has_filter_bar = true;
@@ -362,33 +421,97 @@ fn render_board_inner(
             )
     });
 
-    // Horizontal scrolling kanban columns
-    let mut columns_row = h_flex()
-        .id("board-columns-scroll")
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .items_start()
-        .gap_3p5()
-        .pb_3()
-        .overflow_x_scrollbar();
+    // Horizontal scrolling kanban columns (or project-split lanes)
+    let board_content: AnyElement = if scoped_project.is_none() && state.split_by_project {
+        let lanes = build_board_project_lanes(&snapshot);
+        let mut lanes_col = v_flex()
+            .id("board-lanes-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scrollbar()
+            .gap_5()
+            .pb_4();
+        for (lane_idx, lane) in lanes.iter().enumerate() {
+            let mut lane_row = h_flex()
+                .id(("board-lane-cols", lane_idx))
+                .w_full()
+                .items_start()
+                .gap_3p5()
+                .pb_2()
+                .overflow_x_scrollbar();
+            for (col_idx, col) in lane.columns.iter().enumerate() {
+                lane_row = lane_row.child(render_board_column(
+                    lane_idx * 100 + col_idx,
+                    col,
+                    dashboard,
+                    profile,
+                    state,
+                    false,
+                    highlight_key,
+                    highlight_gid,
+                    reply_input,
+                    now,
+                    &theme,
+                    cx,
+                ));
+            }
+            lanes_col = lanes_col.child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .px_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_bold()
+                                    .text_color(palette.text_main)
+                                    .child(lane.project.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(format!("{}개", lane.total_count)),
+                            ),
+                    )
+                    .child(lane_row),
+            );
+        }
+        lanes_col.into_any_element()
+    } else {
+        let mut columns_row = h_flex()
+            .id("board-columns-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .items_start()
+            .gap_3p5()
+            .pb_3()
+            .overflow_x_scrollbar();
 
-    for (col_idx, col) in snapshot.columns.iter().enumerate() {
-        columns_row = columns_row.child(render_board_column(
-            col_idx,
-            col,
-            dashboard,
-            profile,
-            state,
-            snapshot.selected_project.is_none(),
-            highlight_key,
-            highlight_gid,
-            reply_input,
-            now,
-            &theme,
-            cx,
-        ));
-    }
+        for (col_idx, col) in snapshot.columns.iter().enumerate() {
+            columns_row = columns_row.child(render_board_column(
+                col_idx,
+                col,
+                dashboard,
+                profile,
+                state,
+                snapshot.selected_project.is_none(),
+                highlight_key,
+                highlight_gid,
+                reply_input,
+                now,
+                &theme,
+                cx,
+            ));
+        }
+        columns_row.into_any_element()
+    };
 
     v_flex()
         .flex_1()
@@ -421,7 +544,7 @@ fn render_board_inner(
                     .child(empty_msg),
             )
         })
-        .child(columns_row)
+        .child(board_content)
         .into_any_element()
 }
 
@@ -918,7 +1041,59 @@ pub(crate) fn render_ticket_card(
                 None,
             ));
         }
-        row
+
+        let review_summary = pr
+            .latest_review_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let has_review_info =
+            review_summary.is_some() || pr.head_ai_verdict.is_some() || pr.head_verdict.is_some();
+        let pr_url_review = pr.url.clone();
+        let pr_num_review = pr.number;
+        let t_key_review = ticket.key.clone();
+        let t_name_review = ticket.name.clone();
+        let summary_for_modal = review_summary.clone();
+
+        v_flex()
+            .gap_1()
+            .child(row)
+            .when_some(review_summary, |col, summary| {
+                col.child(
+                    div()
+                        .rounded_md()
+                        .bg(palette.grey.s50)
+                        .px_2()
+                        .py_1()
+                        .text_size(rems(0.72))
+                        .text_color(palette.text_muted)
+                        .truncate()
+                        .child(summary),
+                )
+            })
+            .when(has_review_info, |col| {
+                col.child(
+                    div()
+                        .id(("ticket-review-detail", card_id))
+                        .cursor_pointer()
+                        .text_size(rems(0.72))
+                        .font_medium()
+                        .text_color(palette.primary)
+                        .hover(|s| s.underline())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_board_review_modal(
+                                t_key_review.clone(),
+                                t_name_review.clone(),
+                                pr_num_review,
+                                pr_url_review.clone(),
+                                summary_for_modal.clone(),
+                                cx,
+                            );
+                        }))
+                        .child("리뷰 상세 보기"),
+                )
+            })
     });
 
     let block_reason_box = (ctx.is_blocked && ctx.block_reason.is_some()).then(|| {
@@ -1070,24 +1245,127 @@ pub(crate) fn render_ticket_card(
                     this.approve_board_ticket(&gid_cancel, true, cx);
                 })),
         );
-    } else if (ctx.can_approve_with_check_override || ctx.can_approve_with_review_override)
-        && let Some(url) = profile.map(|p| profile_web_url(p, Some(&ctx.web_hash)))
+    } else if ctx.can_approve_with_check_override
+        && let Some(stg) = ctx.staging_branch.clone()
+        && let Some(gate) = ctx.check_gate.clone()
     {
-        let note = if let Some(gate) = &ctx.check_gate {
-            format!("검사 게이트({gate}) — 웹에서 예외 승인")
-        } else {
-            "웹에서 예외 승인".to_string()
-        };
+        let gid_ov = ticket.gid.clone();
+        let key_ov = ticket.key.clone();
+        let pr_num = ctx.latest_pr.as_ref().map(|p| p.number);
+        let head_sha = ctx.latest_pr.as_ref().and_then(|p| p.head_sha.clone());
         actions = actions.child(
-            Button::new(("ticket-override-web", card_id))
+            Button::new(("ticket-check-override-approve", card_id))
                 .secondary()
                 .small()
                 .w_full()
-                .icon(IconName::ExternalLink)
-                .label(note)
-                .on_click(move |_, _, cx| {
-                    cx.open_url(&url);
-                }),
+                .disabled(is_busy)
+                .label("사유 적고 예외 승인…")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_board_override_modal(
+                        BoardOverrideModal {
+                            ticket_gid: gid_ov.clone(),
+                            ticket_key: key_ov.clone(),
+                            pr_number: pr_num,
+                            head_sha: head_sha.clone(),
+                            kind: BoardOverrideKind::CheckOverrideApprove {
+                                staging_branch: stg.clone(),
+                                gate: gate.clone(),
+                            },
+                            error: None,
+                        },
+                        window,
+                        cx,
+                    );
+                })),
+        );
+    }
+
+    // 2b. Override AI review verdict ("사유 적고 승인…")
+    if ctx.can_approve_with_review_override
+        && let Some(stg) = ctx.staging_branch.clone()
+    {
+        let verdict_label = ctx
+            .latest_pr
+            .as_ref()
+            .and_then(|p| p.head_ai_verdict.as_deref())
+            .and_then(verdict_meta)
+            .map(|(l, _)| l.to_string())
+            .unwrap_or_else(|| "수정 필요".to_string());
+        let gid_ov = ticket.gid.clone();
+        let key_ov = ticket.key.clone();
+        let pr_num = ctx.latest_pr.as_ref().map(|p| p.number);
+        let head_sha = ctx.latest_pr.as_ref().and_then(|p| p.head_sha.clone());
+        actions = actions.child(
+            Button::new(("ticket-review-override", card_id))
+                .secondary()
+                .small()
+                .w_full()
+                .disabled(is_busy)
+                .label("사유 적고 승인…")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_board_override_modal(
+                        BoardOverrideModal {
+                            ticket_gid: gid_ov.clone(),
+                            ticket_key: key_ov.clone(),
+                            pr_number: pr_num,
+                            head_sha: head_sha.clone(),
+                            kind: BoardOverrideKind::ReviewOverride {
+                                staging_branch: stg.clone(),
+                                verdict_label: verdict_label.clone(),
+                            },
+                            error: None,
+                        },
+                        window,
+                        cx,
+                    );
+                })),
+        );
+    }
+
+    // 2c. Ignore failing check gate ("사유 적고 검사 무시…")
+    if ctx.can_ignore_checks
+        && let Some(gate) = ctx.check_gate.clone()
+    {
+        let gid_ov = ticket.gid.clone();
+        let key_ov = ticket.key.clone();
+        let pr_num = ctx.latest_pr.as_ref().map(|p| p.number);
+        let head_sha = ctx.latest_pr.as_ref().and_then(|p| p.head_sha.clone());
+        actions = actions.child(
+            Button::new(("ticket-check-ignore", card_id))
+                .secondary()
+                .small()
+                .w_full()
+                .disabled(is_busy)
+                .label("사유 적고 검사 무시…")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_board_override_modal(
+                        BoardOverrideModal {
+                            ticket_gid: gid_ov.clone(),
+                            ticket_key: key_ov.clone(),
+                            pr_number: pr_num,
+                            head_sha: head_sha.clone(),
+                            kind: BoardOverrideKind::CheckIgnore { gate: gate.clone() },
+                            error: None,
+                        },
+                        window,
+                        cx,
+                    );
+                })),
+        );
+    }
+
+    // 2d. Open blocked history timeline directly for blocked tickets
+    if ctx.is_blocked {
+        let gid_hist = ticket.gid.clone();
+        actions = actions.child(
+            Button::new(("ticket-open-blocked-timeline", card_id))
+                .primary()
+                .small()
+                .w_full()
+                .label("막힘 이력 · 답장 열기")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_blocked_ticket(None, gid_hist.clone(), cx);
+                })),
         );
     }
 
@@ -1345,5 +1623,389 @@ pub(crate) fn filter_chip(
         .font_semibold()
         .on_click(on_click)
         .child(label.to_string())
+        .into_any_element()
+}
+
+pub fn render_board_override_modal(
+    modal: &BoardOverrideModal,
+    reason_input: &Entity<TextareaState>,
+    busy: bool,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let short_sha = modal
+        .head_sha
+        .as_deref()
+        .map(|s| s.chars().take(7).collect::<String>())
+        .unwrap_or_else(|| "HEAD".to_string());
+    let pr_label = modal
+        .pr_number
+        .map(|n| format!("PR #{n}"))
+        .unwrap_or_else(|| modal.ticket_key.clone());
+
+    let (title, badge_text, description, confirm_label) = match &modal.kind {
+        BoardOverrideKind::ReviewOverride {
+            staging_branch,
+            verdict_label,
+        } => (
+            format!("{} 사유 적고 승인", modal.ticket_key),
+            format!("AI 판정: {verdict_label}"),
+            format!(
+                "{pr_label}을 {staging_branch}에 예외 승인할까요? 이 커밋({short_sha})에만 적용되고 PR 코멘트에도 남겨요."
+            ),
+            "예외 승인",
+        ),
+        BoardOverrideKind::CheckIgnore { gate } => (
+            format!("{} 사유 적고 검사 무시", modal.ticket_key),
+            format!("검사 게이트: {gate}"),
+            format!(
+                "이 커밋({short_sha})을 에이전트에게 돌려보내지 않고 AI 리뷰로 넘길까요? 머지는 AI '괜찮음' 판정 뒤 승인 버튼으로 해요."
+            ),
+            "검사 무시",
+        ),
+        BoardOverrideKind::CheckOverrideApprove {
+            staging_branch,
+            gate,
+        } => (
+            format!("{} 사유 적고 예외 승인", modal.ticket_key),
+            format!("검사 게이트: {gate}"),
+            format!(
+                "{pr_label}의 검사 게이트를 무시하고 {staging_branch}에 머지 승인할까요? 이 커밋({short_sha})에만 적용돼요."
+            ),
+            "예외 승인",
+        ),
+    };
+
+    let card = v_flex()
+        .id("board-override-modal-card")
+        .w(rems(32.0))
+        .max_w(px(560.0))
+        .rounded_xl()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .shadow_xl()
+        .p_5()
+        .gap_3()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_base()
+                        .font_bold()
+                        .text_color(palette.text_main)
+                        .child(title),
+                )
+                .child(pill_badge(badge_text, PillTone::Warning, palette, None)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.text_muted)
+                .child(description),
+        )
+        .child(Textarea::new(reason_input).h(rems(5.5)))
+        .when_some(modal.error.clone(), |col, err| {
+            col.child(
+                div()
+                    .text_xs()
+                    .text_color(palette.danger.s700)
+                    .child(err),
+            )
+        })
+        .child(
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("board-override-cancel")
+                        .secondary()
+                        .small()
+                        .disabled(busy)
+                        .label("취소")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.board_state.override_modal = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("board-override-submit")
+                        .primary()
+                        .small()
+                        .loading(busy)
+                        .disabled(busy)
+                        .label(confirm_label)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_board_override_modal(window, cx);
+                        })),
+                ),
+        );
+
+    div()
+        .id("board-override-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_4()
+        .bg(hsla(0.0, 0.0, 0.0, 0.42))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                if this.board_state.busy_ticket_gid.is_none() {
+                    this.board_state.override_modal = None;
+                    cx.notify();
+                }
+            }),
+        )
+        .child(card)
+        .into_any_element()
+}
+
+pub fn render_board_review_modal(
+    modal: &BoardReviewModal,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let pr_url = modal.pr_url.clone();
+
+    let mut body_col = v_flex()
+        .id("board-review-modal-scroll")
+        .flex_1()
+        .min_h_0()
+        .max_h(rems(28.0))
+        .overflow_y_scrollbar()
+        .gap_3();
+
+    if let Some(summary) = modal.summary.as_ref() {
+        body_col = body_col.child(
+            v_flex()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.background)
+                .p_3()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(palette.text_muted)
+                        .child("최신 리뷰 요약"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(palette.text_main)
+                        .child(summary.clone()),
+                ),
+        );
+    }
+
+    if modal.loading {
+        body_col = body_col.child(
+            div()
+                .py_4()
+                .text_sm()
+                .text_color(palette.text_muted)
+                .child("리뷰 이력을 불러오는 중…"),
+        );
+    } else if let Some(err) = modal.error.as_ref() {
+        body_col = body_col.child(
+            div()
+                .text_xs()
+                .text_color(palette.danger.s700)
+                .child(format!("리뷰 목록을 불러오지 못했어요: {err}")),
+        );
+    } else if modal.reviews.is_empty() {
+        body_col = body_col.child(
+            div()
+                .py_4()
+                .text_sm()
+                .text_color(palette.text_muted)
+                .child("저장된 상세 리뷰 기록이 없어요."),
+        );
+    } else {
+        for (idx, rev) in modal.reviews.iter().enumerate() {
+            let v_badge = verdict_meta(&rev.verdict)
+                .map(|(lbl, tone)| pill_badge(lbl, tone_to_pill(tone), palette, None));
+            let comment_url = rev
+                .comment_url
+                .as_ref()
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .cloned();
+            let sha = rev
+                .head_sha
+                .as_deref()
+                .map(|s| s.chars().take(7).collect::<String>());
+            body_col = body_col.child(
+                v_flex()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .p_3()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when_some(v_badge, |row, b| row.child(b))
+                                    .when_some(rev.source.as_ref(), |row, src| {
+                                        row.child(pill_badge(
+                                            src.clone(),
+                                            PillTone::Neutral,
+                                            palette,
+                                            None,
+                                        ))
+                                    })
+                                    .when_some(sha, |row, s| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.text_muted)
+                                                .child(s),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .child(format_relative_time(&rev.created_at)),
+                                    )
+                                    .when_some(comment_url, |row, url| {
+                                        row.child(
+                                            div()
+                                                .id(("review-modal-comment-link", idx))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(palette.primary)
+                                                .hover(|s| s.underline())
+                                                .on_click(move |_, _, cx| cx.open_url(&url))
+                                                .child("코멘트 열기"),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when(!rev.summary.trim().is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .text_color(palette.text_main)
+                                .child(rev.summary.clone()),
+                        )
+                    })
+                    .when(!rev.body.trim().is_empty() && rev.body != rev.summary, |col| {
+                        col.child(
+                            div()
+                                .rounded_md()
+                                .bg(palette.background)
+                                .p_2p5()
+                                .text_xs()
+                                .text_color(palette.text_main)
+                                .child(rev.body.clone()),
+                        )
+                    }),
+            );
+        }
+    }
+
+    let card = v_flex()
+        .id("board-review-modal-card")
+        .w(rems(42.0))
+        .max_w(px(720.0))
+        .rounded_xl()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .shadow_xl()
+        .p_5()
+        .gap_3()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_bold()
+                                .text_color(palette.text_main)
+                                .truncate()
+                                .child(format!("{} · PR #{} 리뷰 상세", modal.ticket_key, modal.pr_number)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .truncate()
+                                .child(modal.ticket_name.clone()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .child(
+                            Button::new("review-modal-open-pr")
+                                .secondary()
+                                .small()
+                                .icon(IconName::ExternalLink)
+                                .label("PR 열기")
+                                .on_click(move |_, _, cx| cx.open_url(&pr_url)),
+                        )
+                        .child(
+                            Button::new("review-modal-close")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.board_state.review_modal = None;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+        .child(body_col);
+
+    div()
+        .id("board-review-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_4()
+        .bg(hsla(0.0, 0.0, 0.0, 0.42))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.board_state.review_modal = None;
+                cx.notify();
+            }),
+        )
+        .child(card)
         .into_any_element()
 }

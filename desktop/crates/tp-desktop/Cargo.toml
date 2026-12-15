@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 chrono.workspace = true
+dirs.workspace = true
 gpui-kit.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
