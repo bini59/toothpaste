@@ -2,21 +2,25 @@ use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{PillTone, format_relative_time, pill_badge, text_secondary_size};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
     Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, rems,
+    AnyElement, Context, Entity, Image, ImageFormat, InteractiveElement as _, IntoElement,
+    MouseButton, ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, div, hsla, img, prelude::FluentBuilder as _, px, rems,
 };
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use tokio::task::AbortHandle;
 use tp_core::{
-    ChatLiveTurn, ChatMessage, ChatMessagesResponse, ChatStreamConnection, ChatToolStatus,
-    Conversation, MarkdownSegment, Project, ServerProfile, encode_hash_segment,
-    has_web_only_features, parse_markdown_segments, profile_web_url,
+    ChatAttachment, ChatLiveTurn, ChatMessage, ChatMessagesResponse, ChatStreamConnection,
+    ChatToolStatus, Conversation, DraftAttachment, HtmlArtifactKind, MarkdownSegment, Project,
+    ServerProfile, encode_hash_segment, format_artifact_size, html_artifact_kind,
+    is_html_artifact_attachment, parse_markdown_segments, profile_web_url,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +47,66 @@ pub enum ConversationsLoadedAction {
     None,
     SelectConversation(String),
     ClearConversation,
+}
+
+#[derive(Debug, Clone)]
+pub enum CachedAttachmentImage {
+    Loading,
+    Ready {
+        image: Arc<Image>,
+        bytes: Vec<u8>,
+    },
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum CachedArtifactSource {
+    Loading,
+    Ready(String),
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageViewerEntry {
+    pub name: String,
+    pub image: Arc<Image>,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageViewerModal {
+    pub items: Vec<ImageViewerEntry>,
+    pub index: usize,
+}
+
+pub fn image_format_from_mime_or_name(content_type: &str, name: &str) -> ImageFormat {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match mime.as_str() {
+        "image/png" => return ImageFormat::Png,
+        "image/jpeg" | "image/jpg" => return ImageFormat::Jpeg,
+        "image/webp" => return ImageFormat::Webp,
+        "image/gif" => return ImageFormat::Gif,
+        "image/bmp" => return ImageFormat::Bmp,
+        "image/tiff" => return ImageFormat::Tiff,
+        _ => {}
+    }
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        ImageFormat::Jpeg
+    } else if lower.ends_with(".webp") {
+        ImageFormat::Webp
+    } else if lower.ends_with(".gif") {
+        ImageFormat::Gif
+    } else if lower.ends_with(".bmp") {
+        ImageFormat::Bmp
+    } else {
+        ImageFormat::Png
+    }
 }
 
 #[derive(Debug, Default)]
@@ -75,6 +139,23 @@ pub struct ChatViewState {
     pub send_error: Option<String>,
     pub creating_conversation: bool,
     pub stopping: bool,
+
+    // Conversation management (rename / delete)
+    pub renaming_conversation_id: Option<String>,
+    pub rename_busy: bool,
+    pub confirm_delete_conversation_id: Option<String>,
+    pub delete_busy: bool,
+
+    // Draft attachments & preview images
+    pub draft_attachments: Vec<DraftAttachment>,
+    pub draft_images: Vec<Option<Arc<Image>>>,
+
+    // Remote attachment caches & modals
+    pub cached_images: HashMap<String, CachedAttachmentImage>,
+    pub cached_artifacts: HashMap<String, CachedArtifactSource>,
+    pub expanded_artifact_code: HashSet<String>,
+    pub image_viewer: Option<ImageViewerModal>,
+    pub attachment_notice: Option<String>,
 }
 
 impl Drop for ChatViewState {
@@ -108,6 +189,16 @@ impl ChatViewState {
     pub fn clear_pending_navigation(&mut self) {
         self.pending_projects_target = None;
         self.pending_conversation_target = None;
+    }
+
+    pub fn clear_transient_ui(&mut self) {
+        self.renaming_conversation_id = None;
+        self.rename_busy = false;
+        self.confirm_delete_conversation_id = None;
+        self.delete_busy = false;
+        self.image_viewer = None;
+        self.attachment_notice = None;
+        self.expanded_artifact_code.clear();
     }
 
     pub fn begin_projects_load(
@@ -305,6 +396,17 @@ impl ChatViewState {
         self.send_error = None;
         self.creating_conversation = false;
         self.stopping = false;
+        self.renaming_conversation_id = None;
+        self.rename_busy = false;
+        self.confirm_delete_conversation_id = None;
+        self.delete_busy = false;
+        self.draft_attachments.clear();
+        self.draft_images.clear();
+        self.cached_images.clear();
+        self.cached_artifacts.clear();
+        self.expanded_artifact_code.clear();
+        self.image_viewer = None;
+        self.attachment_notice = None;
     }
 
     pub fn current_web_hash(&self) -> String {
@@ -342,7 +444,14 @@ pub fn render_chat_view(
     let left_pane = render_left_pane(state, &palette, cx);
 
     // Right pane: message timeline + streaming bubble + composer
-    let right_pane = render_thread_pane(state, web_url, composer_input, &theme, cx);
+    let right_pane = render_thread_pane(
+        state,
+        web_url,
+        composer_input,
+        &shell.chat_rename_input,
+        &theme,
+        cx,
+    );
 
     h_flex()
         .flex_1()
@@ -558,6 +667,7 @@ fn render_thread_pane(
     state: &ChatViewState,
     web_url: Option<String>,
     composer_input: &Entity<TextareaState>,
+    rename_input: &Entity<InputState>,
     theme: &TpTheme,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
@@ -630,8 +740,14 @@ fn render_thread_pane(
             );
         } else {
             for (msg_idx, msg) in visible_messages.into_iter().enumerate() {
-                timeline =
-                    timeline.child(render_chat_message(msg_idx, msg, web_url.as_deref(), theme));
+                timeline = timeline.child(render_chat_message(
+                    msg_idx,
+                    msg,
+                    state,
+                    web_url.as_deref(),
+                    theme,
+                    cx,
+                ));
             }
         }
     } else if state.thread_error.is_none() {
@@ -661,6 +777,62 @@ fn render_thread_pane(
     let is_streaming = state.live_turn.is_some();
     let can_send = state.can_send();
 
+    let draft_strip = (!state.draft_attachments.is_empty()).then(|| {
+        let mut strip = h_flex().w_full().flex_wrap().items_center().gap_2();
+        for (idx, draft) in state.draft_attachments.iter().enumerate() {
+            let thumb = state.draft_images.get(idx).and_then(|o| o.clone());
+            strip = strip.child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.background)
+                    .px_2()
+                    .py_1()
+                    .when_some(thumb, |chip, image| {
+                        chip.child(
+                            img(image)
+                                .w(px(36.0))
+                                .h(px(36.0))
+                                .rounded_md()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .max_w(rems(11.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(palette.text_main)
+                                    .truncate()
+                                    .child(draft.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(0.68))
+                                    .text_color(palette.text_muted)
+                                    .child(format_artifact_size(draft.bytes.len() as u64)),
+                            ),
+                    )
+                    .child(
+                        Button::new(("chat-draft-remove", idx))
+                            .ghost()
+                            .small()
+                            .icon(IconName::Close)
+                            .disabled(state.sending)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_chat_draft_attachment(idx, cx);
+                            })),
+                    ),
+            );
+        }
+        strip
+    });
+
     let composer = v_flex()
         .gap_2p5()
         .border_t_1()
@@ -682,20 +854,78 @@ fn render_thread_pane(
                     .child(err),
             )
         })
+        .when_some(state.attachment_notice.clone(), |col, notice| {
+            col.child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.info.s200)
+                    .bg(palette.info.s50)
+                    .px_3()
+                    .py_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.info.s800)
+                            .child(notice),
+                    )
+                    .child(
+                        Button::new("chat-notice-close")
+                            .ghost()
+                            .small()
+                            .label("닫기")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.chat_state.attachment_notice = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+        })
+        .when_some(draft_strip, |col, strip| col.child(strip))
         .child(Textarea::new(composer_input).h(rems(5.5)))
         .child(
             h_flex()
                 .justify_between()
                 .items_center()
+                .flex_wrap()
                 .gap_2()
                 .child(
-                    div()
-                        .text_size(text_secondary_size())
-                        .text_color(palette.text_muted)
-                        .child(format!(
-                            "Enter 또는 {}로 전송 · Shift+Enter 줄바꿈 · 이미지 주석·HTML 아티팩트는 웹에서 열기",
-                            crate::ui::send_shortcut_label()
-                        )),
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Button::new("chat-attach-file")
+                                .secondary()
+                                .small()
+                                .icon(IconName::Plus)
+                                .disabled(!can_send)
+                                .label("파일 첨부")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pick_chat_attachments(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("chat-paste-clipboard")
+                                .secondary()
+                                .small()
+                                .icon(IconName::Copy)
+                                .disabled(!can_send)
+                                .label("클립보드 이미지")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.paste_chat_clipboard_attachments(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .text_color(palette.text_muted)
+                                .child(format!(
+                                    "Enter / {} 전송 · Shift+Enter 줄바꿈",
+                                    crate::ui::send_shortcut_label()
+                                )),
+                        ),
                 )
                 .child(
                     h_flex()
@@ -708,7 +938,7 @@ fn render_thread_pane(
                                     .outline()
                                     .loading(state.stopping)
                                     .disabled(state.stopping)
-                                    .label("중지")
+                                    .label("응답 중지")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stop_active_chat_turn(cx);
                                     })),
@@ -727,49 +957,187 @@ fn render_thread_pane(
                 ),
         );
 
-    v_flex()
-        .flex_1()
-        .min_h_0()
-        .min_w_0()
-        .bg(palette.background)
+    let active_conv_id = state.selected_conversation_id.clone();
+    let is_renaming = active_conv_id
+        .as_deref()
+        .is_some_and(|cid| state.renaming_conversation_id.as_deref() == Some(cid));
+    let is_confirming_delete = active_conv_id
+        .as_deref()
+        .is_some_and(|cid| state.confirm_delete_conversation_id.as_deref() == Some(cid));
+    let cid_for_rename = active_conv_id.clone();
+    let cid_for_delete = active_conv_id.clone();
+    let cid_for_delete_confirm = active_conv_id.clone();
+    let current_title_for_rename = thread_title.clone();
+
+    let header_bar = v_flex()
+        .border_b_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
         .child(
             h_flex()
                 .justify_between()
                 .items_center()
+                .flex_wrap()
                 .gap_2()
                 .px_6()
                 .py_3()
-                .border_b_1()
-                .border_color(palette.border)
-                .bg(palette.surface)
-                .child(
+                .child(if is_renaming {
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(rems(20.0)).child(Input::new(rename_input)))
+                        .child(
+                            Button::new("chat-rename-save")
+                                .primary()
+                                .small()
+                                .loading(state.rename_busy)
+                                .disabled(state.rename_busy)
+                                .label("저장")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_chat_rename(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("chat-rename-cancel")
+                                .secondary()
+                                .small()
+                                .disabled(state.rename_busy)
+                                .label("취소")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.chat_state.renaming_conversation_id = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element()
+                } else {
                     h_flex()
                         .gap_2()
                         .items_center()
+                        .min_w_0()
                         .child(
                             div()
                                 .text_base()
                                 .font_semibold()
                                 .text_color(palette.text_main)
+                                .truncate()
                                 .child(thread_title),
                         )
                         .when_some(selected_project, |row, p| {
                             row.child(pill_badge(p.name.clone(), PillTone::Info, &palette, None))
+                        })
+                        .into_any_element()
+                })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when_some(
+                            cid_for_rename.filter(|_| !is_renaming),
+                            |row, cid| {
+                                let title_copy = current_title_for_rename.clone();
+                                row.child(
+                                    Button::new("chat-conv-rename-btn")
+                                        .ghost()
+                                        .small()
+                                        .label("이름 변경")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.start_chat_rename(
+                                                cid.clone(),
+                                                title_copy.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            },
+                        )
+                        .when_some(
+                            cid_for_delete.filter(|_| !is_confirming_delete),
+                            |row, cid| {
+                                row.child(
+                                    Button::new("chat-conv-delete-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Delete)
+                                        .label("삭제")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.chat_state.confirm_delete_conversation_id =
+                                                Some(cid.clone());
+                                            cx.notify();
+                                        })),
+                                )
+                            },
+                        )
+                        .when_some(web_url, |row, url| {
+                            row.child(
+                                Button::new("chat-thread-web-link")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .label("웹에서 열기")
+                                    .on_click(move |_, _, cx| {
+                                        cx.open_url(&url);
+                                    }),
+                            )
                         }),
-                )
-                .when_some(web_url, |row, url| {
-                    row.child(
-                        Button::new("chat-thread-web-link")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ExternalLink)
-                            .label("웹에서 고급 기능 열기")
-                            .on_click(move |_, _, cx| {
-                                cx.open_url(&url);
-                            }),
-                    )
-                }),
+                ),
         )
+        .when(is_confirming_delete, |col| {
+            let cid = cid_for_delete_confirm.clone().unwrap_or_default();
+            col.child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(palette.danger.s200)
+                    .bg(palette.danger.s50)
+                    .px_6()
+                    .py_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.danger.s800)
+                            .child("이 대화를 삭제할까요? 메시지 기록이 함께 지워져요."),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new("chat-delete-confirm")
+                                    .danger()
+                                    .small()
+                                    .loading(state.delete_busy)
+                                    .disabled(state.delete_busy)
+                                    .label("대화 삭제")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_chat_conversation(cid.clone(), cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("chat-delete-cancel")
+                                    .secondary()
+                                    .small()
+                                    .disabled(state.delete_busy)
+                                    .label("취소")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.chat_state.confirm_delete_conversation_id = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+        });
+
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .bg(palette.background)
+        .child(header_bar)
         .child(timeline)
         .child(composer)
         .into_any_element()
@@ -788,8 +1156,10 @@ pub(crate) fn should_render_thread_message(msg: &ChatMessage, has_live_turn: boo
 fn render_chat_message(
     msg_idx: usize,
     msg: &ChatMessage,
+    state: &ChatViewState,
     web_url: Option<&str>,
     theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
     let is_user = msg.role == "user";
@@ -806,7 +1176,6 @@ fn render_chat_message(
     };
     let time_label = format_relative_time(&msg.ts);
     let body_text = msg.text.as_deref().unwrap_or("");
-    let web_only = has_web_only_features(msg.text.as_deref(), &msg.attachments);
 
     let mut card = v_flex()
         .w_full()
@@ -861,56 +1230,451 @@ fn render_chat_message(
     card = render_markdown_body(card, "chat-msg", msg_idx * 1000, body_text, web_url, theme);
 
     if !msg.attachments.is_empty() {
-        let mut att_row = h_flex().flex_wrap().gap_1p5().pt_1();
-        for att in &msg.attachments {
-            att_row = att_row.child(pill_badge(
-                format!("{} ({}B)", att.name, att.size),
-                if att.image {
-                    PillTone::Info
-                } else {
-                    PillTone::Neutral
-                },
-                &palette,
-                None,
-            ));
+        let image_atts: Vec<&ChatAttachment> = msg.attachments.iter().filter(|a| a.image).collect();
+        let artifact_atts: Vec<&ChatAttachment> = msg
+            .attachments
+            .iter()
+            .filter(|a| !a.image && is_html_artifact_attachment(a))
+            .collect();
+        let other_atts: Vec<&ChatAttachment> = msg
+            .attachments
+            .iter()
+            .filter(|a| !a.image && !is_html_artifact_attachment(a))
+            .collect();
+
+        // 1. Inline image thumbnails (click to expand in ImageViewerModal)
+        if !image_atts.is_empty() {
+            let mut img_row = h_flex().flex_wrap().items_start().gap_2().pt_1();
+            for (img_idx, att) in image_atts.iter().enumerate() {
+                let att_url = att.url.clone();
+                let att_name = att.name.clone();
+                let cached = state.cached_images.get(&att.url);
+                let id_key = msg_idx * 1000 + img_idx;
+                let tile: AnyElement = match cached {
+                    Some(CachedAttachmentImage::Ready { image, .. }) => {
+                        let open_url = att_url.clone();
+                        v_flex()
+                            .id(("chat-img-thumb", id_key))
+                            .cursor_pointer()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.background)
+                            .overflow_hidden()
+                            .hover(|s| s.border_color(palette.primary))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_chat_image_viewer(&open_url, cx);
+                            }))
+                            .child(
+                                img(image.clone())
+                                    .h(px(120.0))
+                                    .max_w(px(220.0))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .max_w(px(220.0))
+                                    .text_size(rems(0.7))
+                                    .text_color(palette.text_muted)
+                                    .truncate()
+                                    .child(att_name),
+                            )
+                            .into_any_element()
+                    }
+                    Some(CachedAttachmentImage::Error(err)) => v_flex()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.danger.s200)
+                        .bg(palette.danger.s50)
+                        .p_2()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.danger.s700)
+                                .child(format!("{att_name}: {err}")),
+                        )
+                        .child(
+                            Button::new(("chat-img-retry", id_key))
+                                .secondary()
+                                .small()
+                                .label("다시 불러오기")
+                                .on_click(cx.listener({
+                                    let att_ct = att.content_type.clone();
+                                    move |this, _, _, cx| {
+                                        this.fetch_chat_image_attachment(
+                                            att_url.clone(),
+                                            att_name.clone(),
+                                            att_ct.clone(),
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                        .into_any_element(),
+                    _ => div()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.background)
+                        .px_3()
+                        .py_4()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(format!("{att_name} 불러오는 중…"))
+                        .into_any_element(),
+                };
+                img_row = img_row.child(tile);
+            }
+            card = card.child(img_row);
         }
-        card = card.child(att_row);
+
+        // 2. HTML / SVG artifact cards
+        for (art_idx, att) in artifact_atts.iter().enumerate() {
+            if let Some(kind) = html_artifact_kind(att) {
+                card = card.child(render_html_artifact_card(
+                    msg_idx * 1000 + art_idx,
+                    att,
+                    kind,
+                    state,
+                    theme,
+                    cx,
+                ));
+            }
+        }
+
+        // 3. Other file attachments with download action
+        if !other_atts.is_empty() {
+            let mut file_row = h_flex().flex_wrap().gap_1p5().pt_1();
+            for (f_idx, att) in other_atts.iter().enumerate() {
+                let dl_url = att.url.clone();
+                let dl_name = att.name.clone();
+                file_row = file_row.child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.background)
+                        .px_2p5()
+                        .py_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(palette.text_main)
+                                .child(format!(
+                                    "{} ({})",
+                                    att.name,
+                                    format_artifact_size(att.size)
+                                )),
+                        )
+                        .child(
+                            Button::new(("chat-file-dl", msg_idx * 1000 + f_idx))
+                                .ghost()
+                                .small()
+                                .label("다운로드")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.download_chat_attachment(
+                                        dl_url.clone(),
+                                        dl_name.clone(),
+                                        cx,
+                                    );
+                                })),
+                        ),
+                );
+            }
+            card = card.child(file_row);
+        }
     }
 
-    if web_only && let Some(url) = web_url.map(str::to_string) {
-        card = card.child(
+    card.into_any_element()
+}
+
+fn render_html_artifact_card(
+    id_key: usize,
+    att: &ChatAttachment,
+    kind: HtmlArtifactKind,
+    state: &ChatViewState,
+    theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = theme.palette;
+    let expanded = state.expanded_artifact_code.contains(&att.url);
+    let cached = state.cached_artifacts.get(&att.url);
+
+    let url_toggle = att.url.clone();
+    let url_dl = att.url.clone();
+    let name_dl = att.name.clone();
+    let url_preview = att.url.clone();
+    let name_preview = att.name.clone();
+
+    v_flex()
+        .w_full()
+        .rounded_lg()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(palette.border)
+                .bg(palette.grey.s50)
+                .px_3()
+                .py_2()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .truncate()
+                                .child(att.name.clone()),
+                        )
+                        .child(pill_badge(kind.badge(), PillTone::Info, &palette, None))
+                        .child(
+                            div()
+                                .text_size(rems(0.7))
+                                .text_color(palette.text_muted)
+                                .child(format_artifact_size(att.size)),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Button::new(("artifact-code-toggle", id_key))
+                                .secondary()
+                                .small()
+                                .label(if expanded { "코드 숨기기" } else { "코드 보기" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_chat_artifact_code(url_toggle.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("artifact-download", id_key))
+                                .secondary()
+                                .small()
+                                .label("다운로드")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.download_chat_attachment(
+                                        url_dl.clone(),
+                                        name_dl.clone(),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(("artifact-preview", id_key))
+                                .primary()
+                                .small()
+                                .icon(IconName::ExternalLink)
+                                .label("브라우저 미리보기")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.preview_chat_artifact_in_browser(
+                                        url_preview.clone(),
+                                        name_preview.clone(),
+                                        kind,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                ),
+        )
+        .when(expanded, |col| {
+            let body: AnyElement = match cached {
+                Some(CachedArtifactSource::Ready(source)) => div()
+                    .id(("artifact-code-body", id_key))
+                    .max_h(rems(20.0))
+                    .overflow_y_scrollbar()
+                    .bg(palette.background)
+                    .p_3()
+                    .font_family(theme.typography.mono_family.clone())
+                    .text_size(theme.typography.mono)
+                    .text_color(palette.text_main)
+                    .child(source.clone())
+                    .into_any_element(),
+                Some(CachedArtifactSource::Error(err)) => div()
+                    .p_3()
+                    .text_xs()
+                    .text_color(palette.danger.s700)
+                    .child(format!("원본 코드를 불러오지 못했어요: {err}"))
+                    .into_any_element(),
+                _ => div()
+                    .p_3()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child("원본 코드를 불러오는 중…")
+                    .into_any_element(),
+            };
+            col.child(body)
+        })
+        .into_any_element()
+}
+
+pub fn render_image_viewer_modal(
+    modal: &ImageViewerModal,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let total = modal.items.len();
+    let idx = modal.index.min(total.saturating_sub(1));
+    let Some(entry) = modal.items.get(idx) else {
+        return div().into_any_element();
+    };
+    let dl_name = entry.name.clone();
+    let dl_bytes = entry.bytes.clone();
+
+    let card = v_flex()
+        .id("chat-image-viewer-card")
+        .w(rems(56.0))
+        .max_w(px(960.0))
+        .max_h(px(760.0))
+        .rounded_xl()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .shadow_xl()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
             h_flex()
                 .justify_between()
                 .items_center()
                 .gap_2()
-                .rounded_lg()
-                .border_1()
-                .border_color(palette.info.s200)
-                .bg(palette.info.s50)
-                .px_3()
-                .py_2()
+                .border_b_1()
+                .border_color(palette.border)
+                .px_4()
+                .py_2p5()
                 .child(
-                    div()
-                        .text_size(text_secondary_size())
-                        .text_color(palette.info.s800)
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
                         .child(
-                            "HTML 아티팩트 미리보기 및 이미지 주석 편집은 웹에서 사용할 수 있어요.",
-                        ),
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .truncate()
+                                .child(entry.name.clone()),
+                        )
+                        .when(total > 1, |row| {
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(format!("{} / {}", idx + 1, total)),
+                            )
+                        }),
                 )
                 .child(
-                    Button::new(("msg-open-web", msg_idx))
-                        .secondary()
-                        .small()
-                        .icon(IconName::ExternalLink)
-                        .label("웹에서 열기")
-                        .on_click(move |_, _, cx| {
-                            cx.open_url(&url);
-                        }),
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when(total > 1, |row| {
+                            row.child(
+                                Button::new("img-viewer-prev")
+                                    .secondary()
+                                    .small()
+                                    .label("이전")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(v) = this.chat_state.image_viewer.as_mut()
+                                            && !v.items.is_empty()
+                                        {
+                                            v.index = (v.index + v.items.len() - 1) % v.items.len();
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("img-viewer-next")
+                                    .secondary()
+                                    .small()
+                                    .label("다음")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(v) = this.chat_state.image_viewer.as_mut()
+                                            && !v.items.is_empty()
+                                        {
+                                            v.index = (v.index + 1) % v.items.len();
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("img-viewer-download")
+                                .secondary()
+                                .small()
+                                .label("다운로드")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.save_bytes_with_prompt(
+                                        dl_name.clone(),
+                                        dl_bytes.clone(),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("img-viewer-close")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.chat_state.image_viewer = None;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(palette.background)
+                .p_4()
+                .child(
+                    img(entry.image.clone())
+                        .max_w(px(900.0))
+                        .max_h(px(640.0))
+                        .object_fit(ObjectFit::Contain),
                 ),
         );
-    }
 
-    card.into_any_element()
+    div()
+        .id("chat-image-viewer-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .bg(hsla(0.0, 0.0, 0.0, 0.65))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.chat_state.image_viewer = None;
+                cx.notify();
+            }),
+        )
+        .child(card)
+        .into_any_element()
 }
 
 fn render_live_turn_bubble(
@@ -1378,5 +2142,29 @@ mod tests {
             ConversationsLoadedAction::SelectConversation("conv-2".to_string())
         );
         assert!(state.pending_conversation_target.is_none());
+    }
+
+    #[test]
+    fn clear_transient_ui_resets_modals_and_conversation_actions() {
+        let mut state = ChatViewState::default();
+        state.renaming_conversation_id = Some("conv-1".to_string());
+        state.rename_busy = true;
+        state.confirm_delete_conversation_id = Some("conv-1".to_string());
+        state.delete_busy = true;
+        state.image_viewer = Some(ImageViewerModal {
+            items: Vec::new(),
+            index: 0,
+        });
+        state.attachment_notice = Some("notice".to_string());
+        state.expanded_artifact_code.insert("art-1".to_string());
+        state.clear_transient_ui();
+
+        assert!(state.renaming_conversation_id.is_none());
+        assert!(!state.rename_busy);
+        assert!(state.confirm_delete_conversation_id.is_none());
+        assert!(!state.delete_busy);
+        assert!(state.image_viewer.is_none());
+        assert!(state.attachment_notice.is_none());
+        assert!(state.expanded_artifact_code.is_empty());
     }
 }

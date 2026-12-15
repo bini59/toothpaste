@@ -5,24 +5,27 @@ pub mod client;
 pub mod error;
 pub mod inbox;
 pub mod milestone;
+pub mod palette;
 pub mod profile;
 pub mod release;
 pub mod session;
 pub mod sse;
+pub mod tickets;
 pub mod types;
 pub mod updater;
+pub mod usage;
 
 pub const TP_CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use board::{
     BLOCKED_STAGES, BOARD_COLUMNS, BoardColumnData, BoardColumnId, BoardColumnSpec, BoardItem,
-    BoardMilestoneGroup, BoardSnapshot, BoardSummary, DONE_KEEP_DAYS, DROPPABLE_STAGES,
-    PENDING_STAGES, RepoBadge, RepoOption, StageTone, TicketCardContext, available_board_projects,
-    build_board_snapshot, build_project_board_snapshot, compute_ticket_card_context,
-    decode_hash_segment, encode_hash_segment, format_repo_badges, group_board_tickets,
-    is_milestone_ticket, is_overdue,
+    BoardMilestoneGroup, BoardProjectLane, BoardSnapshot, BoardSummary, DONE_KEEP_DAYS,
+    DROPPABLE_STAGES, PENDING_STAGES, RepoBadge, RepoOption, StageTone, TicketCardContext,
+    available_board_projects, build_board_project_lanes, build_board_snapshot,
+    build_project_board_snapshot, compute_ticket_card_context, decode_hash_segment,
+    encode_hash_segment, format_repo_badges, group_board_tickets, is_milestone_ticket, is_overdue,
     is_stale_done, milestone_repo, on_board, project_label, stage_meta, ticket_in_project,
-    verdict_meta,
+    ticket_repos, verdict_meta,
 };
 pub use capabilities::{
     CapabilityReport, CompatibilityStatus, EXPECTED_API_VERSION, EvaluateCapabilitiesOptions,
@@ -32,11 +35,14 @@ pub use capabilities::{
 };
 pub use chat::{
     CHAT_FALLBACK_POLL_DELAY_MS, CHAT_RECONNECT_DELAY_MS, CHAT_STREAM_LOG_LIMIT,
-    CHAT_STREAM_MAX_TOOLS, CHAT_STREAM_TEXT_LIMIT, ChatLiveStatus, ChatLiveTurn,
-    ChatStreamConnection, ChatStreamPhase, ChatStreamTool, ChatThreadSyncAction, ChatToolStatus,
-    MarkdownSegment, active_turn_role, apply_done_to_thread, has_web_only_features,
-    is_html_artifact_code, latest_readable_assistant_message_id, parse_markdown_segments,
-    plan_chat_thread_sync,
+    CHAT_STREAM_MAX_TOOLS, CHAT_STREAM_TEXT_LIMIT, COMPOSER_MAX_FILE_BYTES, COMPOSER_MAX_FILES,
+    COMPOSER_MAX_TOTAL_BYTES, ChatLiveStatus, ChatLiveTurn, ChatStreamConnection, ChatStreamPhase,
+    ChatStreamTool, ChatThreadSyncAction, ChatToolStatus, DraftAttachment, HTML_ARTIFACT_MAX_BYTES,
+    HtmlArtifactKind, MarkdownSegment, active_turn_role, apply_done_to_thread,
+    build_artifact_preview_html, build_chat_send_files, encode_base64, format_artifact_size,
+    has_web_only_features, html_artifact_kind, infer_content_type, is_html_artifact_attachment,
+    is_html_artifact_code, is_image_filename, latest_readable_assistant_message_id,
+    parse_markdown_segments, plan_chat_thread_sync, validate_draft_attachments,
 };
 pub use client::TpClient;
 pub use error::CoreError;
@@ -58,6 +64,22 @@ pub use milestone::{
     build_milestones_snapshot, dev_server_url_for_base, extract_milestones, find_milestone,
     milestone_branch, milestone_column_index, milestone_column_tone, milestone_tag_from_state,
     short_milestone_repo,
+};
+pub use palette::{
+    PaletteInput, PaletteItem, PaletteKind, PaletteTarget, build_palette_items,
+    filter_palette_items,
+};
+pub use tickets::{
+    ParsedCurrentBlock, ParsedTicketHistory, ParsedTicketSummary, TicketSortMode,
+    TicketTableFilter, TicketTableRow, TimelineEntry, TimelineEntryData,
+    available_ticket_projects, available_ticket_repos, available_ticket_stages,
+    blocked_tickets_for_scope, build_ticket_table_rows, is_ticket_done, parse_ticket_history,
+    pending_reply_record_id, resolve_ticket_project_id, timeline_kind_label,
+};
+pub use usage::{
+    AgentUsage, AntigravityGroup, AntigravityLimit, AntigravityUsage, ClaudeUsage, CodexBucket,
+    CodexUsage, CodexWindow, UsageMeterTone, UsageMeterView, UsageRowView, UsageWindow,
+    build_usage_card_rows, usage_error_reason,
 };
 pub use release::{
     DeployRule, LIVE_RELEASE_STATUSES, ReleaseCandidate, RuleProd, RuleStaging,

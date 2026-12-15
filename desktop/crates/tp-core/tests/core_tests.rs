@@ -2563,3 +2563,90 @@ async fn deploy_bump_serialization_and_milestone_done_conflict_force_cancel() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn fetch_agent_usage_and_attachment_bytes_and_send_files() {
+    let (base_url, recorded, handle) = spawn_mock_server(|req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/agents/usage") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "claude": {
+                        "five_hour": { "utilization": 33.5, "resets_at": "2026-12-15T20:00:00Z" },
+                        "seven_day": { "utilization": 12.0, "resets_at": "2026-12-20T00:00:00Z" },
+                        "fetched_at": "2026-12-15T17:15:00Z",
+                        "checked_at": "2026-12-15T17:15:00Z",
+                        "error": null
+                    },
+                    "codex": {
+                        "buckets": [{
+                            "id": "b1",
+                            "name": "Primary",
+                            "windows": [
+                                { "window": "primary", "windowDurationMins": 300, "remainingPercent": 70.0, "resetAt": 1797364800 }
+                            ]
+                        }],
+                        "fetched_at": "2026-12-15T17:15:00Z",
+                        "checked_at": "2026-12-15T17:15:00Z",
+                        "error": null
+                    }
+                }),
+            ),
+            ("GET", "/api/chat/file?id=c1&name=demo.html") => MockReply::Raw {
+                status: 200,
+                content_type: "text/html".to_string(),
+                chunks: vec![b"<h1>hello</h1>".to_vec()],
+            },
+            ("POST", "/api/chat/send") => MockReply::json(200, serde_json::json!({ "ok": true, "turn": 3 })),
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(&base_url, Some("tok-415".to_string())))
+        .expect("client");
+
+    let usage = client.fetch_agent_usage().await.expect("fetch_agent_usage");
+    let rows = tp_core::build_usage_card_rows(&usage, chrono::Utc::now());
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].name, "Claude");
+    assert_eq!(rows[0].meters[0].used_percent, Some(33.5));
+    assert_eq!(rows[1].name, "Codex");
+    assert_eq!(rows[1].meters[0].used_percent, Some(30.0));
+
+    let bytes = client
+        .fetch_attachment_bytes("/api/chat/file?id=c1&name=demo.html", 1024)
+        .await
+        .expect("fetch_attachment_bytes");
+    assert_eq!(bytes, b"<h1>hello</h1>");
+
+    let too_big = client
+        .fetch_attachment_bytes("/api/chat/file?id=c1&name=demo.html", 4)
+        .await
+        .expect_err("should enforce max_bytes");
+    assert!(too_big.to_string().contains("초과"));
+
+    let drafts = vec![tp_core::DraftAttachment {
+        name: "note.txt".to_string(),
+        content_type: "text/plain".to_string(),
+        bytes: b"hello".to_vec(),
+        is_image: false,
+    }];
+    let send_files = tp_core::build_chat_send_files(&drafts).expect("send files");
+    let sent = client
+        .send_chat_message("c1", "첨부 확인", &send_files)
+        .await
+        .expect("send_chat_message");
+    assert_eq!(sent.turn, 3);
+
+    let reqs = recorded.lock().unwrap();
+    let send_req = reqs
+        .iter()
+        .find(|r| r.path == "/api/chat/send")
+        .expect("send request recorded");
+    let send_body: serde_json::Value = serde_json::from_str(&send_req.body).unwrap();
+    assert_eq!(send_body["files"][0]["name"], "note.txt");
+    assert_eq!(send_body["files"][0]["data"], "aGVsbG8=");
+
+    handle.abort();
+}

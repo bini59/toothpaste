@@ -504,7 +504,7 @@ fn sort_priority(stage: &str) -> u8 {
     }
 }
 
-fn ticket_repos(state: &DashboardState, ticket: &Ticket) -> Vec<String> {
+pub fn ticket_repos(state: &DashboardState, ticket: &Ticket) -> Vec<String> {
     if let Some(ov) = ticket
         .repo_override
         .as_deref()
@@ -747,6 +747,63 @@ where
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoardProjectLane {
+    pub project: String,
+    pub total_count: usize,
+    pub columns: Vec<BoardColumnData>,
+}
+
+/// Partition a `BoardSnapshot`'s columns by project name (for "프로젝트별로 나눠 보기").
+pub fn build_board_project_lanes(snapshot: &BoardSnapshot) -> Vec<BoardProjectLane> {
+    let item_project = |it: &BoardItem| -> String {
+        match it {
+            BoardItem::Ticket(t) => project_label(t.project_name.as_deref()),
+            BoardItem::Milestone(g) => project_label(g.project_name.as_deref()),
+        }
+    };
+
+    let mut lane_names = BTreeSet::new();
+    for col in &snapshot.columns {
+        for it in &col.items {
+            lane_names.insert(item_project(it));
+        }
+    }
+
+    lane_names
+        .into_iter()
+        .map(|project| {
+            let mut total_count = 0usize;
+            let columns = snapshot
+                .columns
+                .iter()
+                .map(|col| {
+                    let items: Vec<BoardItem> = col
+                        .items
+                        .iter()
+                        .filter(|it| item_project(it) == project)
+                        .cloned()
+                        .collect();
+                    let count = items.len();
+                    total_count += count;
+                    BoardColumnData {
+                        id: col.id,
+                        title: col.title,
+                        items,
+                        summary_count: count,
+                        hidden_done_count: 0,
+                    }
+                })
+                .collect();
+            BoardProjectLane {
+                project,
+                total_count,
+                columns,
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoOption {
     pub value: String,
@@ -764,6 +821,7 @@ pub struct TicketCardContext {
     pub can_approve: bool,
     pub can_approve_with_check_override: bool,
     pub can_approve_with_review_override: bool,
+    pub can_ignore_checks: bool,
     pub can_cancel_approve: bool,
     pub is_blocked: bool,
     pub block_reason: Option<String>,
@@ -922,6 +980,16 @@ pub fn compute_ticket_card_context(state: &DashboardState, ticket: &Ticket) -> T
             || (ticket.stage == "blocked" && !ws_comment.starts_with("BLOCKED: 규칙 위반")))
         && matches!(verdict, Some("blocked") | Some("changes"));
 
+    let checks_state = latest_pr
+        .as_ref()
+        .and_then(|pr| pr.checks.as_ref())
+        .map(|c| c.state.as_str());
+    let can_ignore_checks = check_gate.is_some()
+        && pr_open
+        && !approval_shown
+        && ticket.stage != "approving"
+        && matches!(checks_state, Some("fail") | Some("error"));
+
     let can_cancel_approve = ticket.stage == "approving";
 
     let is_blocked = BLOCKED_STAGES.contains(&ticket.stage.as_str());
@@ -970,6 +1038,7 @@ pub fn compute_ticket_card_context(state: &DashboardState, ticket: &Ticket) -> T
         can_approve,
         can_approve_with_check_override,
         can_approve_with_review_override,
+        can_ignore_checks,
         can_cancel_approve,
         is_blocked,
         block_reason,

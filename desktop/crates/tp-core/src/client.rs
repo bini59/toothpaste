@@ -13,6 +13,7 @@ use crate::types::{
     NotificationPriority, OkResponse, ProjectsResponse, ReplyRequest, ReviewsResponse, ServerMeta,
     ServerMetaProbe, SkipRequest, TicketHistoryDetail,
 };
+use crate::usage::AgentUsage;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, HeaderMap, HeaderValue, ORIGIN};
 use reqwest::{Method, Response, StatusCode};
 use serde::Serialize;
@@ -413,6 +414,43 @@ impl TpClient {
 
     pub async fn refresh(&self) -> Result<OkResponse, CoreError> {
         self.post_json("/api/refresh", &json!({})).await
+    }
+
+    pub async fn fetch_agent_usage(&self) -> Result<AgentUsage, CoreError> {
+        self.get_json("/api/agents/usage").await
+    }
+
+    pub async fn fetch_attachment_bytes(
+        &self,
+        url_or_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, CoreError> {
+        let resp = self
+            .build_request(Method::GET, url_or_path)?
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(api_error_from_body(status, &body));
+        }
+        if let Some(len) = resp.content_length()
+            && len as usize > max_bytes
+        {
+            return Err(CoreError::Api {
+                status: status.as_u16(),
+                message: format!("파일 크기가 제한({max_bytes}B)을 초과했어요."),
+            });
+        }
+        let bytes = resp.bytes().await?;
+        if bytes.len() > max_bytes {
+            return Err(CoreError::Api {
+                status: status.as_u16(),
+                message: format!("파일 크기가 제한({max_bytes}B)을 초과했어요."),
+            });
+        }
+        Ok(bytes.to_vec())
     }
 
     // ------------------------------------------------------------ Chat & Inbox

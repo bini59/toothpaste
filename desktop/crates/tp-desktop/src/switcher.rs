@@ -362,8 +362,8 @@ fn render_switcher_row(
                 .items_center()
                 .px_1p5()
                 .py_1()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_profile(&profile_id, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_profile(&profile_id, window, cx);
                 }))
                 .child(
                     div()
