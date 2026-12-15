@@ -1,11 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Bell, BellOff, Download, Plus, RefreshCw, Trash2, Upload } from "lucide-react";
-import { Badge, Button, Input, cn } from "../../ui";
+import { Bell, Download, Plus, RefreshCw, Trash2, Upload } from "lucide-react";
+import { Button, Input, cn } from "../../ui";
 import { ConfigError, downloadApiFile, postConfig } from "../../api";
-import { evaluateServerCapabilities } from "../../app/capabilities";
 import { NOTIFICATION_PRIORITIES, normalizeNotificationPriority, PRIORITY_META } from "../../app/notifications";
-import { useActiveProfile } from "../../app/profiles";
 import { invalidateConfigQueries, queryKeys } from "../../app/query";
 import { Select } from "../../components/Select";
 import type { ConfigChange, ConfigState, GlobalConf, NotificationPriority } from "../../types";
@@ -26,6 +24,7 @@ import { GitHubConnect } from "./GitHubConnect";
 import { SaveBar } from "./SaveBar";
 import { Sectioned, sectionOf, type SectionDef } from "./Sectioned";
 import { Skills } from "./Skills";
+import { WebPushRow } from "./WebPushRow";
 import { ConfigLoading, useAgentModels, useConfig, useConfigDraft } from "./useConfig";
 import { changed, fmt, num, same, text } from "./values";
 
@@ -92,11 +91,6 @@ function NotificationSection({
   onChange: (next: NotificationPriority) => void;
 }) {
   const [perm, setPerm] = useState(() => (typeof Notification === "undefined" ? undefined : Notification.permission));
-  const activeProfile = useActiveProfile();
-  const cap = evaluateServerCapabilities(activeProfile.meta, {
-    isRemote: Boolean(activeProfile.url),
-    metaLegacy: Boolean(activeProfile.metaLegacy),
-  });
   const pushMinPriority = normalizeNotificationPriority(value, "action");
   const choices = priorities?.length ? priorities : NOTIFICATION_PRIORITIES;
 
@@ -138,41 +132,7 @@ function NotificationSection({
           <span className="inline-flex h-9 items-center text-sm text-text-muted">이 브라우저에서는 지원하지 않아요</span>
         )}
       </Row>
-      <Row group label="백그라운드 웹 푸시" desc="앱을 닫아 둔 상태에서도 서버에서 긴급·조치 필요 알림을 받아요">
-        {cap.supportsWebPush ? (
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge status="success">서버 지원됨</Badge>
-            <span className="text-xs text-text-muted">이 서버는 web_push 기능을 지원해요.</span>
-          </div>
-        ) : (
-          <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                disabled
-                data-capability-control="web_push"
-                title="연결된 서버가 백그라운드 웹 푸시(web_push)를 지원하지 않아 비활성화됐어요."
-              >
-                <BellOff className="h-4 w-4" /> 백그라운드 푸시 구독
-              </Button>
-              <Badge status="draft">미지원</Badge>
-            </div>
-            <p className="text-xs text-text-muted">
-              연결된 서버가 <code className="font-mono">web_push</code> 기능을 지원하지 않아 비활성화됐어요. 앱이 열려 있을 때의 브라우저 알림만 동작해요.
-              {cap.legacyServer && (
-                <>
-                  {" "}
-                  <a href="#settings/update" className="font-semibold text-primary hover:underline">
-                    설정 → 업데이트
-                  </a>
-                </>
-              )}
-            </p>
-          </div>
-        )}
-      </Row>
+      <WebPushRow />
     </Section>
   );
 }

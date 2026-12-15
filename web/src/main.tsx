@@ -26,12 +26,14 @@ import { clearRemoteObjectUrls } from "./app/remoteFiles";
 import { ProfileModal } from "./components/ProfileModal";
 import { ProfileSwitcher } from "./components/ProfileSwitcher";
 import { registerServiceWorker } from "./pwa";
+import { applyPushDeepLink, consumePushDeepLinkFromLocation, type PushDeepLinkMessage } from "./app/push";
 import { startTheme } from "./theme/theme";
 import { Badge, Button, Card, cn } from "./ui";
 import { Login, useProfileSession } from "./views/Lan";
 import { NotionCallback } from "./views/NotionSource";
 
 registerServiceWorker();
+consumePushDeepLinkFromLocation();
 
 function OfflineScreen({
   activeProfile,
@@ -163,6 +165,17 @@ function Gate() {
     setRemoteUnauthorizedHandler(() => session.reload());
     return () => setRemoteUnauthorizedHandler(null);
   }, [session.reload]);
+
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as ({ type?: string } & PushDeepLinkMessage) | null;
+      if (data?.type !== "TP_PUSH_NAVIGATE") return;
+      applyPushDeepLink(data);
+    };
+    navigator.serviceWorker.addEventListener("message", onMessage);
+    return () => navigator.serviceWorker.removeEventListener("message", onMessage);
+  }, []);
 
   useEffect(() => {
     if (session.status === "ready") {

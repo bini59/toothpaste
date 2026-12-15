@@ -30,7 +30,7 @@ class RemotePwaTest(unittest.TestCase):
         self.addCleanup(mock.patch.stopall)
         env_patch = mock.patch.dict(os.environ, {}, clear=False)
         env_patch.start()
-        for k in ("TP_MODE", "TP_ADMINS", "TP_ORG", "TP_PUBLIC_URL", "TP_CORS_ORIGINS"):
+        for k in ("TP_MODE", "TP_ADMINS", "TP_ORG", "TP_PUBLIC_URL", "TP_CORS_ORIGINS", "TP_DOCKER_UPDATE_DIR"):
             os.environ.pop(k, None)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -258,7 +258,7 @@ class RemotePwaTest(unittest.TestCase):
         self.assertEqual(meta["name"], "Owner")
         self.assertEqual(meta["api_version"], 1)
         self.assertEqual(meta["mode"], "host")
-        self.assertEqual(meta["capabilities"], ["bearer_auth", "fetch_sse", "file_token"])
+        self.assertEqual(meta["capabilities"], ["bearer_auth", "fetch_sse", "file_token", "web_push"])
         self.assertIsInstance(meta["version"], str)
 
         # Fallback to hostname when owner_name is default "the user" and instance_name is empty

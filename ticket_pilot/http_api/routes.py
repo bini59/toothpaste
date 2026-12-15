@@ -5,7 +5,7 @@ from enum import Enum, auto
 from functools import partial
 from urllib.parse import urlsplit
 
-from . import agent_mcp, chat, connections, gardener, operations, routines, settings, skills, stream, tickets
+from . import agent_mcp, chat, connections, gardener, operations, push, routines, settings, skills, stream, tickets
 
 
 class Query(Enum):
@@ -37,6 +37,7 @@ SKILLS_ADMIN_403 = "스킬 관리는 이 컴퓨터(127.0.0.1) 또는 Docker 관�
 ROUTES = {
     "GET": {
         "/api/meta": Route(connections.get_meta, public=True),
+        "/api/push/vapid-key": Route(push.get_vapid_key, Query.OPTIONAL),
         "/api/lan/me": Route(connections.get_me, public=True),
         "/api/lan/status": Route(connections.get_lan_status),
         "/api/lan/tunnel": Route(connections.get_tunnel, docker_admin_error="TP_ADMINS의 사람만 볼 수 있어요"),
@@ -138,6 +139,8 @@ ROUTES = {
         "/api/chat/delete": Route(chat.post_delete),
         "/api/notifications/read": Route(chat.post_notifications_read),
         "/api/notifications/read-all": Route(chat.post_notifications_read_all),
+        "/api/push/subscribe": Route(push.post_subscribe),
+        "/api/push/unsubscribe": Route(push.post_unsubscribe),
         "/api/assign": Route(tickets.post_assign),
         "/api/skip": Route(tickets.post_skip),
         "/api/reply": Route(tickets.post_reply),
