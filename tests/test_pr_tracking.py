@@ -516,8 +516,9 @@ class PullRequestTrackingTest(unittest.TestCase):
 
     def test_screenshot_requires_repo_playwright_without_orca_fallback(self):
         tmp_repo = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        tmp_tp_root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         out = tmp_repo / "shot.png"
-        with self.assertRaises(SystemExit) as ctx:
+        with mock.patch.object(review, "ROOT", tmp_tp_root), self.assertRaises(SystemExit) as ctx:
             review.screenshot("http://127.0.0.1:1", str(out), repo=str(tmp_repo))
         self.assertIn("no Playwright in", str(ctx.exception))
         self.assertNotIn("orca", str(ctx.exception).lower())

@@ -180,7 +180,7 @@ def register(sp: Subparsers, ap: argparse.ArgumentParser | None = None) -> None:
     sc.add_argument("--out", required=True)
     sc.add_argument("--wait-ms", type=int, default=3000)
     sc.add_argument("--device", help='Playwright device, e.g. "iPhone 12" (default: desktop)')
-    sc.add_argument("--repo", default=".", help="worktree whose Playwright installation is used")
+    sc.add_argument("--repo", default=".", help="worktree to search for Playwright (root, subdirs, then ticket-pilot fallback)")
     sc.add_argument("--js", help="JS to run before capture, e.g. scroll")
     sc.set_defaults(fn=action(lambda a: review.screenshot(a.url, a.out, a.wait_ms, a.device, a.js, a.repo)))
 

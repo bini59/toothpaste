@@ -122,12 +122,86 @@ def upload_shots(github: str, prefix: str, files: list[str]) -> list[tuple[str, 
     return out
 
 
+_PLAYWRIGHT_SUBDIRS = ("web", "frontend", "app")
+_PLAYWRIGHT_SKIP_DIRS = frozenset({"node_modules", "__pycache__", "dist", "build", "target", "venv"})
+
+
+def _iter_subdirs(base: Path) -> list[Path]:
+    try:
+        entries = sorted(base.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    out: list[Path] = []
+    for entry in entries:
+        if entry.name.startswith(".") or entry.name in _PLAYWRIGHT_SKIP_DIRS:
+            continue
+        try:
+            is_dir = entry.is_dir()
+        except OSError:
+            continue
+        if is_dir:
+            out.append(entry)
+    return out
+
+
+def _find_playwright_node_modules(repo: str | Path) -> tuple[Path | None, list[str]]:
+    """Locate a `node_modules` directory containing `playwright`.
+
+    Search order:
+    1. `<repo>/node_modules/playwright`
+    2. `<repo>` common frontend subdirs (`web/`, `frontend/`, `app/`) and other 1-2 level subdirs
+    3. ticket-pilot's own installation (`ROOT/node_modules`, `ROOT/web/node_modules`)
+    """
+    repo_root = Path(repo).resolve()
+    tp_root = ROOT.resolve()
+    searched: list[str] = []
+    seen_dirs: set[Path] = set()
+
+    def _check(mods: Path, *, record: bool = True) -> bool:
+        if mods in seen_dirs:
+            return False
+        seen_dirs.add(mods)
+        if record:
+            searched.append(str(mods))
+        return (mods / "playwright").is_dir()
+
+    root_mods = repo_root / "node_modules"
+    if _check(root_mods):
+        return root_mods, searched
+
+    for sub in _PLAYWRIGHT_SUBDIRS:
+        sub_mods = repo_root / sub / "node_modules"
+        if _check(sub_mods):
+            return sub_mods, searched
+
+    searched.append(str(repo_root / "*" / "node_modules"))
+    searched.append(str(repo_root / "*" / "*" / "node_modules"))
+    level1 = _iter_subdirs(repo_root) if repo_root.is_dir() else []
+    for d1 in level1:
+        d1_mods = d1 / "node_modules"
+        if _check(d1_mods, record=False):
+            return d1_mods, searched
+    for d1 in level1:
+        for d2 in _iter_subdirs(d1):
+            d2_mods = d2 / "node_modules"
+            if _check(d2_mods, record=False):
+                return d2_mods, searched
+
+    for fallback in (tp_root / "node_modules", tp_root / "web" / "node_modules"):
+        if _check(fallback):
+            return fallback, searched
+
+    return None, searched
+
+
 def screenshot(url: str, out: str, wait_ms: int = 3000, device: str | None = None, js: str | None = None,
                repo: str = "."):
     Path(out).parent.mkdir(parents=True, exist_ok=True)
-    mods = Path(repo).resolve() / "node_modules"
-    if not (mods / "playwright").is_dir():
-        raise SystemExit(f"no Playwright in {mods} (pass --repo <worktree with Playwright installed>)")
+    mods, searched = _find_playwright_node_modules(repo)
+    if mods is None:
+        raise SystemExit(
+            f"no Playwright in {', '.join(searched)} (pass --repo <worktree with Playwright installed>)"
+        )
     p = subprocess.run(["node", str(Path(__file__).with_name("shot.cjs")), url, out, device or "Desktop Chrome HiDPI",
                         str(wait_ms), js or ""],
                        env={**os.environ, "NODE_PATH": str(mods)}, capture_output=True, text=True, timeout=180)
