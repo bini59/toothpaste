@@ -18,13 +18,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use tp_core::{
     CORE_OVERVIEW_SPECS, ChatCompactionRow, CiStats, CompactionPeriod, ConfigHistoryKind,
     ConfigHistoryRow, EventRow, MetricPeriod, MetricSeriesSpec, MetricsDeltaTone, MetricsReport,
-    MetricsToolFilter, MetricsUnit, REVIEW_RUN_SPEC, Review, ServerProfile, SystemJob,
-    SystemJobLog, SystemJobsResponse, TREND_METRIC_SPECS, TickAutomationsResponse, WAIT_TOTAL_SPEC,
-    WORK_RUN_SPEC, bucket_compactions, compute_period_delta, config_actor_label, config_scope_kind,
-    default_day_range, format_byte_size, format_config_value, format_int_commas,
-    format_metric_value, format_signed_int_commas, format_timestamp_value, short_utc_day,
-    slice_metric_buckets, spread_summary_line, summarize_compactions, system_job_source_label,
-    system_job_status_label, verdict_meta,
+    MetricsToolFilter, MetricsUnit, REVIEW_RUN_SPEC, REVIEW_VERDICT_FILTERS, Review, ServerProfile,
+    SystemJob, SystemJobLog, SystemJobsResponse, TREND_METRIC_SPECS, TickAutomationsResponse,
+    WAIT_TOTAL_SPEC, WORK_RUN_SPEC, bucket_compactions, ci_measure_specs_for, compute_period_delta,
+    config_actor_label, config_scope_kind, default_day_range, format_byte_size,
+    format_config_value, format_int_commas, format_metric_value, format_signed_int_commas,
+    format_timestamp_value, pr_number_from_url, short_utc_day, slice_metric_buckets,
+    spread_summary_line, summarize_compactions, system_job_source_label, system_job_status_label,
+    verdict_meta,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -422,9 +423,13 @@ fn render_metrics_section(
                             .label("새로고침")
                             .small()
                             .ghost()
-                            .disabled(st.metrics_loading)
+                            .disabled(st.metrics_loading || st.comparison_loading)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.fetch_metrics_data(cx);
+                                if let Some(mid) = this.monitoring_state.selected_marker_id {
+                                    let days = this.monitoring_state.comparison_days.clamp(1, 90);
+                                    this.fetch_metrics_comparison(mid, days, cx);
+                                }
                             })),
                     )
                     .child(
@@ -639,10 +644,15 @@ fn render_metrics_overview(
             _ => (*base_spec, None),
         };
 
-        let key = spec.key_for_tool(tool.tool_suffix());
-        let val = report.period.value_of(&key);
-        let sample_n = report.period.sample_of(&key);
-        let delta = compute_period_delta(report.all_buckets(), &key, spec.unit, spec.better);
+        let series_list = spec.series_for(tool);
+        let is_multi = series_list.len() > 1;
+        let single_delta = if !is_multi {
+            series_list
+                .first()
+                .and_then(|s| compute_period_delta(report.all_buckets(), &s.key, spec.unit, spec.better))
+        } else {
+            None
+        };
 
         let mut header_row = h_flex()
             .w_full()
@@ -661,7 +671,7 @@ fn render_metrics_overview(
                             .text_color(palette.text_main)
                             .child(spec.label),
                     )
-                    .when_some(delta, |row, d| {
+                    .when_some(single_delta, |row, d| {
                         row.child(pill_badge(d.text, delta_tone_to_pill(d.tone), palette, None))
                     }),
             );
@@ -713,46 +723,82 @@ fn render_metrics_overview(
             );
         }
 
-        let value_block: AnyElement = if tool == MetricsToolFilter::Compare {
+        let value_block: AnyElement = if is_multi {
             let mut row = h_flex().gap_4().flex_wrap();
-            for (t_key, t_label) in [("codex", "Codex"), ("claude", "Claude"), ("agy", "Antigravity")] {
-                let tk = spec.key_for_tool(Some(t_key));
-                let tv = report.period.value_of(&tk);
-                let td = compute_period_delta(report.all_buckets(), &tk, spec.unit, spec.better);
-                row = row.child(
-                    v_flex()
-                        .gap_0p5()
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .child(
+            for s in &series_list {
+                let tv = report.period.value_of(&s.key);
+                let tn = report.period.sample_of(&s.key);
+                let td = compute_period_delta(report.all_buckets(), &s.key, spec.unit, spec.better);
+                let color = tool_series_color(s.tool_suffix, palette);
+                let mut col = v_flex()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(div().size(px(7.0)).rounded_full().bg(color))
+                            .child(
+                                div()
+                                    .text_size(text_badge_size())
+                                    .font_semibold()
+                                    .text_color(palette.text_muted)
+                                    .child(s.label),
+                            )
+                            .when_some(td, |r, d| {
+                                r.child(pill_badge(
+                                    d.text,
+                                    delta_tone_to_pill(d.tone),
+                                    palette,
+                                    None,
+                                ))
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .items_baseline()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_bold()
+                                    .text_color(palette.text_main)
+                                    .child(format_metric_value(tv, spec.unit, false)),
+                            )
+                            .when(spec.unit == MetricsUnit::Tokens && tv.is_some(), |r| {
+                                r.child(
                                     div()
                                         .text_size(text_badge_size())
-                                        .font_semibold()
                                         .text_color(palette.text_muted)
-                                        .child(t_label),
+                                        .child("토큰"),
                                 )
-                                .when_some(td, |r, d| {
-                                    r.child(pill_badge(
-                                        d.text,
-                                        delta_tone_to_pill(d.tone),
-                                        palette,
-                                        None,
-                                    ))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_lg()
-                                .font_bold()
-                                .text_color(palette.text_main)
-                                .child(format_metric_value(tv, spec.unit, false)),
-                        ),
+                            }),
+                    );
+                if let Some(sp) = spec.spread {
+                    col = col.child(
+                        div()
+                            .text_size(text_badge_size())
+                            .text_color(palette.text_muted)
+                            .child(spread_summary_line(
+                                &report.period,
+                                sp,
+                                s.tool_suffix,
+                                spec.unit,
+                            )),
+                    );
+                }
+                col = col.child(
+                    div()
+                        .text_size(text_badge_size())
+                        .text_color(palette.text_muted)
+                        .child(format!("{} {}개", spec.sample_label, format_int_commas(tn))),
                 );
+                row = row.child(col);
             }
             row.into_any_element()
         } else {
+            let s = &series_list[0];
+            let val = report.period.value_of(&s.key);
+            let sample_n = report.period.sample_of(&s.key);
             let mut vb = v_flex().gap_1().child(
                 h_flex()
                     .items_baseline()
@@ -781,7 +827,7 @@ fn render_metrics_overview(
                         .child(spread_summary_line(
                             &report.period,
                             sp,
-                            tool.tool_suffix(),
+                            s.tool_suffix,
                             spec.unit,
                         )),
                 );
@@ -795,10 +841,24 @@ fn render_metrics_overview(
             vb.into_any_element()
         };
 
-        let points: Vec<(String, Option<f64>)> = buckets
-            .iter()
-            .map(|b| (short_utc_day(&b.start), b.value_of(&key)))
-            .collect();
+        let chart_el = if is_multi {
+            let ticks: Vec<String> = buckets.iter().map(|b| short_utc_day(&b.start)).collect();
+            let chart_series: Vec<(&str, Hsla, Vec<Option<f64>>)> = series_list
+                .iter()
+                .map(|s| {
+                    let vals = buckets.iter().map(|b| b.value_of(&s.key)).collect();
+                    (s.label, tool_series_color(s.tool_suffix, palette), vals)
+                })
+                .collect();
+            render_grouped_bar_chart(&ticks, &chart_series, spec.unit, 92.0, palette)
+        } else {
+            let key = &series_list[0].key;
+            let points: Vec<(String, Option<f64>)> = buckets
+                .iter()
+                .map(|b| (short_utc_day(&b.start), b.value_of(key)))
+                .collect();
+            render_bar_chart(&points, spec.unit, palette.primary, 92.0, palette)
+        };
 
         grid = grid.child(
             v_flex()
@@ -813,87 +873,178 @@ fn render_metrics_overview(
                 .gap_3()
                 .child(header_row)
                 .child(value_block)
-                .child(render_bar_chart(
-                    &points,
-                    spec.unit,
-                    palette.primary,
-                    92.0,
-                    palette,
-                )),
+                .child(chart_el),
         );
     }
 
     // System Wait Summary Card
-    let wait_key = WAIT_TOTAL_SPEC.key_for_tool(tool.tool_suffix());
-    let wait_val = report.period.value_of(&wait_key);
-    let wait_delta = compute_period_delta(
-        report.all_buckets(),
-        &wait_key,
-        WAIT_TOTAL_SPEC.unit,
-        WAIT_TOTAL_SPEC.better,
-    );
-    let wait_points: Vec<(String, Option<f64>)> = buckets
-        .iter()
-        .map(|b| (short_utc_day(&b.start), b.value_of(&wait_key)))
-        .collect();
-    let wait_card = v_flex()
-        .w_full()
-        .rounded_xl()
-        .border_1()
-        .border_color(palette.border)
-        .bg(palette.surface)
-        .p_4()
-        .gap_3()
-        .child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_bold()
-                                .text_color(palette.text_main)
-                                .child("비프롬프트 시스템 대기시간 · 평균"),
-                        )
-                        .when_some(wait_delta, |r, d| {
-                            r.child(pill_badge(
-                                d.text,
-                                delta_tone_to_pill(d.tone),
-                                palette,
-                                None,
-                            ))
-                        }),
-                )
-                .child(
-                    div()
-                        .text_lg()
-                        .font_bold()
-                        .text_color(palette.text_main)
-                        .child(format_metric_value(wait_val, WAIT_TOTAL_SPEC.unit, false)),
-                ),
-        )
-        .child(
-            div()
-                .text_size(text_badge_size())
-                .text_color(palette.text_muted)
-                .child(spread_summary_line(
-                    &report.period,
-                    "wait_total",
-                    tool.tool_suffix(),
-                    WAIT_TOTAL_SPEC.unit,
-                )),
-        )
-        .child(render_bar_chart(
-            &wait_points,
+    let wait_series = WAIT_TOTAL_SPEC.series_for(tool);
+    let wait_multi = wait_series.len() > 1;
+    let wait_card = if wait_multi {
+        let mut tool_row = h_flex().gap_6().flex_wrap();
+        for s in &wait_series {
+            let wv = report.period.value_of(&s.key);
+            let wn = report.period.sample_of(&s.key);
+            let wd = compute_period_delta(
+                report.all_buckets(),
+                &s.key,
+                WAIT_TOTAL_SPEC.unit,
+                WAIT_TOTAL_SPEC.better,
+            );
+            let color = tool_series_color(s.tool_suffix, palette);
+            tool_row = tool_row.child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(div().size(px(7.0)).rounded_full().bg(color))
+                            .child(
+                                div()
+                                    .text_size(text_badge_size())
+                                    .font_semibold()
+                                    .text_color(palette.text_muted)
+                                    .child(s.label),
+                            )
+                            .when_some(wd, |r, d| {
+                                r.child(pill_badge(
+                                    d.text,
+                                    delta_tone_to_pill(d.tone),
+                                    palette,
+                                    None,
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_bold()
+                            .text_color(palette.text_main)
+                            .child(format_metric_value(wv, WAIT_TOTAL_SPEC.unit, false)),
+                    )
+                    .child(
+                        div()
+                            .text_size(text_badge_size())
+                            .text_color(palette.text_muted)
+                            .child(spread_summary_line(
+                                &report.period,
+                                "wait_total",
+                                s.tool_suffix,
+                                WAIT_TOTAL_SPEC.unit,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(text_badge_size())
+                            .text_color(palette.text_muted)
+                            .child(format!("티켓 {}개", format_int_commas(wn))),
+                    ),
+            );
+        }
+        let ticks: Vec<String> = buckets.iter().map(|b| short_utc_day(&b.start)).collect();
+        let chart_series: Vec<(&str, Hsla, Vec<Option<f64>>)> = wait_series
+            .iter()
+            .map(|s| {
+                let vals = buckets.iter().map(|b| b.value_of(&s.key)).collect();
+                (s.label, tool_series_color(s.tool_suffix, palette), vals)
+            })
+            .collect();
+        v_flex()
+            .w_full()
+            .rounded_xl()
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.surface)
+            .p_4()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .font_bold()
+                    .text_color(palette.text_main)
+                    .child("비프롬프트 시스템 대기시간 · 평균"),
+            )
+            .child(tool_row)
+            .child(render_grouped_bar_chart(
+                &ticks,
+                &chart_series,
+                WAIT_TOTAL_SPEC.unit,
+                84.0,
+                palette,
+            ))
+    } else {
+        let ws = &wait_series[0];
+        let wait_val = report.period.value_of(&ws.key);
+        let wait_delta = compute_period_delta(
+            report.all_buckets(),
+            &ws.key,
             WAIT_TOTAL_SPEC.unit,
-            palette.info.s500,
-            84.0,
-            palette,
-        ));
+            WAIT_TOTAL_SPEC.better,
+        );
+        let wait_points: Vec<(String, Option<f64>)> = buckets
+            .iter()
+            .map(|b| (short_utc_day(&b.start), b.value_of(&ws.key)))
+            .collect();
+        v_flex()
+            .w_full()
+            .rounded_xl()
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.surface)
+            .p_4()
+            .gap_3()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_bold()
+                                    .text_color(palette.text_main)
+                                    .child("비프롬프트 시스템 대기시간 · 평균"),
+                            )
+                            .when_some(wait_delta, |r, d| {
+                                r.child(pill_badge(
+                                    d.text,
+                                    delta_tone_to_pill(d.tone),
+                                    palette,
+                                    None,
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_bold()
+                            .text_color(palette.text_main)
+                            .child(format_metric_value(wait_val, WAIT_TOTAL_SPEC.unit, false)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(text_badge_size())
+                    .text_color(palette.text_muted)
+                    .child(spread_summary_line(
+                        &report.period,
+                        "wait_total",
+                        ws.tool_suffix,
+                        WAIT_TOTAL_SPEC.unit,
+                    )),
+            )
+            .child(render_bar_chart(
+                &wait_points,
+                WAIT_TOTAL_SPEC.unit,
+                palette.info.s500,
+                84.0,
+                palette,
+            ))
+    };
 
     v_flex()
         .w_full()
@@ -915,7 +1066,8 @@ fn render_metrics_trend(
         .trend_metric_index
         .min(TREND_METRIC_SPECS.len().saturating_sub(1));
     let spec: MetricSeriesSpec = TREND_METRIC_SPECS[idx];
-    let key = spec.key_for_tool(st.metrics_tool.tool_suffix());
+    let series_list = spec.series_for(st.metrics_tool);
+    let is_multi = series_list.len() > 1;
 
     let mut selector = h_flex().w_full().flex_wrap().gap_1p5();
     for (i, item) in TREND_METRIC_SPECS.iter().enumerate() {
@@ -932,46 +1084,163 @@ fn render_metrics_trend(
         );
     }
 
-    let points: Vec<(String, Option<f64>)> = buckets
-        .iter()
-        .map(|b| (short_utc_day(&b.start), b.value_of(&key)))
-        .collect();
+    let chart_el = if is_multi {
+        let ticks: Vec<String> = buckets.iter().map(|b| short_utc_day(&b.start)).collect();
+        let chart_series: Vec<(&str, Hsla, Vec<Option<f64>>)> = series_list
+            .iter()
+            .map(|s| {
+                let vals = buckets.iter().map(|b| b.value_of(&s.key)).collect();
+                (s.label, tool_series_color(s.tool_suffix, palette), vals)
+            })
+            .collect();
+        render_grouped_bar_chart(&ticks, &chart_series, spec.unit, 160.0, palette)
+    } else {
+        let key = &series_list[0].key;
+        let points: Vec<(String, Option<f64>)> = buckets
+            .iter()
+            .map(|b| (short_utc_day(&b.start), b.value_of(key)))
+            .collect();
+        render_bar_chart(&points, spec.unit, palette.primary, 160.0, palette)
+    };
 
     let mut table = v_flex().w_full().gap_1();
-    for b in buckets.iter().rev().take(14) {
-        let v = b.value_of(&key);
-        let n = b.sample_of(&key);
-        table = table.child(
-            h_flex()
+    if is_multi {
+        let mut head = h_flex()
+            .w_full()
+            .justify_between()
+            .py_1()
+            .border_b_1()
+            .border_color(palette.border)
+            .text_size(text_badge_size())
+            .font_semibold()
+            .text_color(palette.text_muted)
+            .child(div().flex_1().child("날짜"));
+        for s in &series_list {
+            head = head.child(div().w(rems(8.5)).text_right().child(s.label));
+        }
+        table = table.child(head);
+        for b in buckets.iter().rev().take(14) {
+            let mut row = h_flex()
                 .w_full()
                 .justify_between()
+                .items_center()
                 .py_1()
                 .border_b_1()
                 .border_color(palette.border)
                 .text_size(text_secondary_size())
                 .child(
                     div()
+                        .flex_1()
                         .text_color(palette.text_muted)
                         .child(b.start.get(..10).unwrap_or(&b.start).to_string()),
-                )
-                .child(
+                );
+            for s in &series_list {
+                let v = b.value_of(&s.key);
+                let n = b.sample_of(&s.key);
+                row = row.child(
                     h_flex()
-                        .gap_3()
+                        .w(rems(8.5))
+                        .justify_end()
+                        .gap_1p5()
                         .child(
                             div()
                                 .font_semibold()
                                 .text_color(palette.text_main)
-                                .child(format_metric_value(v, spec.unit, false)),
+                                .child(format_metric_value(v, spec.unit, spec.unit == MetricsUnit::Tokens)),
                         )
                         .child(
                             div()
                                 .text_size(text_badge_size())
                                 .text_color(palette.text_muted)
-                                .child(format!("n={}", format_int_commas(n))),
+                                .child(format!("({})", format_int_commas(n))),
                         ),
-                ),
-        );
+                );
+            }
+            table = table.child(row);
+        }
+    } else {
+        let key = &series_list[0].key;
+        for b in buckets.iter().rev().take(14) {
+            let v = b.value_of(key);
+            let n = b.sample_of(key);
+            table = table.child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .text_size(text_secondary_size())
+                    .child(
+                        div()
+                            .text_color(palette.text_muted)
+                            .child(b.start.get(..10).unwrap_or(&b.start).to_string()),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_color(palette.text_main)
+                                    .child(format_metric_value(v, spec.unit, false)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(text_badge_size())
+                                    .text_color(palette.text_muted)
+                                    .child(format!("n={}", format_int_commas(n))),
+                            ),
+                    ),
+            );
+        }
     }
+
+    let summary_el: AnyElement = if is_multi {
+        let mut row = h_flex().gap_3().flex_wrap().items_center();
+        for s in &series_list {
+            row = row.child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        div()
+                            .size(px(7.0))
+                            .rounded_full()
+                            .bg(tool_series_color(s.tool_suffix, palette)),
+                    )
+                    .child(
+                        div()
+                            .text_size(text_badge_size())
+                            .text_color(palette.text_muted)
+                            .child(s.label),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(palette.text_main)
+                            .child(format_metric_value(
+                                report.period.value_of(&s.key),
+                                spec.unit,
+                                false,
+                            )),
+                    ),
+            );
+        }
+        row.into_any_element()
+    } else {
+        let key = &series_list[0].key;
+        div()
+            .text_sm()
+            .font_semibold()
+            .text_color(palette.primary)
+            .child(format!(
+                "기간 요약: {}",
+                format_metric_value(report.period.value_of(key), spec.unit, false)
+            ))
+            .into_any_element()
+    };
 
     v_flex()
         .w_full()
@@ -988,37 +1257,24 @@ fn render_metrics_trend(
                 .gap_3()
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .child(
                             div()
                                 .text_base()
                                 .font_bold()
                                 .text_color(palette.text_main)
-                                .child(spec.label),
+                                .child(if spec.total_only && st.metrics_tool != MetricsToolFilter::All {
+                                    format!("{} (전체만)", spec.label)
+                                } else {
+                                    spec.label.to_string()
+                                }),
                         )
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(palette.primary)
-                                .child(format!(
-                                    "기간 요약: {}",
-                                    format_metric_value(
-                                        report.period.value_of(&key),
-                                        spec.unit,
-                                        false
-                                    )
-                                )),
-                        ),
+                        .child(summary_el),
                 )
-                .child(render_bar_chart(
-                    &points,
-                    spec.unit,
-                    palette.primary,
-                    160.0,
-                    palette,
-                ))
+                .child(chart_el)
                 .child(
                     div()
                         .pt_2()
@@ -1198,7 +1454,7 @@ fn render_metrics_comparison(
                 ),
         );
 
-    let tool_suffix = st.metrics_tool.tool_suffix();
+    let tool = st.metrics_tool;
     let mut rows = v_flex()
         .w_full()
         .rounded_xl()
@@ -1221,64 +1477,155 @@ fn render_metrics_comparison(
         );
 
     for spec in TREND_METRIC_SPECS {
-        let key = spec.key_for_tool(tool_suffix);
-        let before_v = cmp.before.value_of(&key);
-        let after_v = cmp.after.value_of(&key);
-        let before_n = cmp.before.sample_of(&key);
-        let after_n = cmp.after.sample_of(&key);
-        rows = rows.child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .px_3()
-                .py_2()
-                .border_t_1()
-                .border_color(palette.border)
-                .text_size(text_secondary_size())
-                .child(div().flex_1().font_medium().text_color(palette.text_main).child(spec.label))
-                .child(
-                    v_flex()
-                        .w(rems(10.0))
-                        .items_end()
+        let series_list = spec.series_for(tool);
+        if series_list.len() > 1 {
+            let mut label_tools = v_flex().gap_0p5().items_end();
+            let mut before_col = v_flex().w(rems(10.0)).gap_0p5().items_end();
+            let mut after_col = v_flex().w(rems(10.0)).gap_0p5().items_end();
+            for s in &series_list {
+                let before_v = cmp.before.value_of(&s.key);
+                let after_v = cmp.after.value_of(&s.key);
+                let before_n = cmp.before.sample_of(&s.key);
+                let after_n = cmp.after.sample_of(&s.key);
+                let compact = spec.unit == MetricsUnit::Tokens;
+                label_tools = label_tools.child(
+                    div()
+                        .text_size(text_badge_size())
+                        .text_color(palette.text_muted)
+                        .child(s.label),
+                );
+                before_col = before_col.child(
+                    h_flex()
+                        .gap_1()
+                        .items_baseline()
                         .child(
                             div()
+                                .text_size(text_badge_size())
                                 .font_semibold()
                                 .text_color(if before_n < 10 && spec.unit != MetricsUnit::Count {
                                     palette.text_muted
                                 } else {
                                     palette.text_main
                                 })
-                                .child(format_metric_value(before_v, spec.unit, false)),
+                                .child(format_metric_value(before_v, spec.unit, compact)),
                         )
                         .child(
                             div()
-                                .text_size(text_badge_size())
+                                .text_size(rems(0.6875))
                                 .text_color(palette.text_muted)
                                 .child(format!("n={before_n}")),
                         ),
-                )
-                .child(
-                    v_flex()
-                        .w(rems(10.0))
-                        .items_end()
+                );
+                after_col = after_col.child(
+                    h_flex()
+                        .gap_1()
+                        .items_baseline()
                         .child(
                             div()
+                                .text_size(text_badge_size())
                                 .font_semibold()
                                 .text_color(if after_n < 10 && spec.unit != MetricsUnit::Count {
                                     palette.text_muted
                                 } else {
                                     palette.text_main
                                 })
-                                .child(format_metric_value(after_v, spec.unit, false)),
+                                .child(format_metric_value(after_v, spec.unit, compact)),
                         )
                         .child(
                             div()
-                                .text_size(text_badge_size())
+                                .text_size(rems(0.6875))
                                 .text_color(palette.text_muted)
                                 .child(format!("n={after_n}")),
                         ),
-                ),
-        );
+                );
+            }
+            rows = rows.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .text_size(text_secondary_size())
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .pr_2()
+                            .child(div().font_medium().text_color(palette.text_main).child(spec.label))
+                            .child(label_tools),
+                    )
+                    .child(before_col)
+                    .child(after_col),
+            );
+        } else {
+            let s = &series_list[0];
+            let before_v = cmp.before.value_of(&s.key);
+            let after_v = cmp.after.value_of(&s.key);
+            let before_n = cmp.before.sample_of(&s.key);
+            let after_n = cmp.after.sample_of(&s.key);
+            let row_label = if spec.total_only && tool != MetricsToolFilter::All {
+                format!("{} (전체만)", spec.label)
+            } else {
+                spec.label.to_string()
+            };
+            rows = rows.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .text_size(text_secondary_size())
+                    .child(div().flex_1().font_medium().text_color(palette.text_main).child(row_label))
+                    .child(
+                        v_flex()
+                            .w(rems(10.0))
+                            .items_end()
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_color(if before_n < 10 && spec.unit != MetricsUnit::Count {
+                                        palette.text_muted
+                                    } else {
+                                        palette.text_main
+                                    })
+                                    .child(format_metric_value(before_v, spec.unit, false)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(text_badge_size())
+                                    .text_color(palette.text_muted)
+                                    .child(format!("n={before_n}")),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w(rems(10.0))
+                            .items_end()
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_color(if after_n < 10 && spec.unit != MetricsUnit::Count {
+                                        palette.text_muted
+                                    } else {
+                                        palette.text_main
+                                    })
+                                    .child(format_metric_value(after_v, spec.unit, false)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(text_badge_size())
+                                    .text_color(palette.text_muted)
+                                    .child(format!("n={after_n}")),
+                            ),
+                    ),
+            );
+        }
     }
 
     col.child(period_cards).child(rows).into_any_element()
@@ -1312,53 +1659,8 @@ fn render_metrics_cicd(
         return status_banner(msg, ci.status == "api", palette);
     }
 
-    let suffix = st.metrics_tool.tool_suffix();
-    let measure_specs: Vec<(&'static str, String, String, MetricsUnit, &'static str)> = vec![
-        (
-            "ci_per_ticket",
-            match suffix {
-                Some(t) => format!("ci_per_ticket_{t}"),
-                None => "ci_per_ticket".to_string(),
-            },
-            "티켓당 CI 시간".to_string(),
-            MetricsUnit::Minutes,
-            "티켓",
-        ),
-        (
-            "ci_queue_per_ticket",
-            match suffix {
-                Some(t) => format!("ci_queue_per_ticket_{t}"),
-                None => "ci_queue_per_ticket".to_string(),
-            },
-            "티켓당 CI 대기열 시간".to_string(),
-            MetricsUnit::QueueMinutes,
-            "티켓",
-        ),
-        (
-            "ci_runs_per_ticket",
-            match suffix {
-                Some(t) => format!("ci_runs_per_ticket_{t}"),
-                None => "ci_runs_per_ticket".to_string(),
-            },
-            "티켓당 CI 실행 횟수".to_string(),
-            MetricsUnit::Rounds,
-            "티켓",
-        ),
-        (
-            "cd_per_release",
-            "cd_per_release".to_string(),
-            "릴리스 PR당 CD 시간".to_string(),
-            MetricsUnit::Minutes,
-            "릴리스 PR",
-        ),
-        (
-            "cd_queue_per_release",
-            "cd_queue_per_release".to_string(),
-            "릴리스 PR당 CD 대기열 시간".to_string(),
-            MetricsUnit::QueueMinutes,
-            "릴리스 PR",
-        ),
-    ];
+    let tool = st.metrics_tool;
+    let measure_specs = ci_measure_specs_for(tool);
 
     let mut table = v_flex()
         .w_full()
@@ -1384,17 +1686,22 @@ fn render_metrics_cicd(
                 .child(div().w(rems(6.0)).text_right().child("표본")),
         );
 
-    for (base_key, key, label, unit, sample_unit) in &measure_specs {
-        let stats = ci.measures.get(key);
-        let selected = st.selected_ci_key == *base_key;
+    let chosen = measure_specs
+        .iter()
+        .find(|spec| spec.id == st.selected_ci_key)
+        .unwrap_or(&measure_specs[0]);
+
+    for spec in &measure_specs {
+        let stats = ci.measures.get(&spec.id);
+        let selected = chosen.id == spec.id;
         table = table.child(ci_stats_row(
-            label,
+            &spec.label,
             stats,
-            *unit,
-            sample_unit,
+            spec.unit,
+            spec.sample_unit,
             selected,
             palette,
-            Some((*base_key).to_string()),
+            Some(spec.id.clone()),
             cx,
         ));
     }
@@ -1414,25 +1721,55 @@ fn render_metrics_cicd(
         ));
     }
 
-    let chosen = measure_specs
-        .iter()
-        .find(|(bk, _, _, _, _)| *bk == st.selected_ci_key)
-        .unwrap_or(&measure_specs[0]);
-    let points: Vec<(String, Option<f64>)> = buckets
-        .iter()
-        .map(|b| {
-            let v = b
-                .ci
-                .as_ref()
-                .and_then(|c| c.measures.get(&chosen.1))
-                .and_then(|s| s.mean);
-            (short_utc_day(&b.start), v)
-        })
-        .collect();
+    let is_compare_base_ci = tool == MetricsToolFilter::Compare
+        && matches!(
+            chosen.id.as_str(),
+            "ci_per_ticket" | "ci_queue_per_ticket" | "ci_runs_per_ticket"
+        );
+    let chart_el = if is_compare_base_ci {
+        let ticks: Vec<String> = buckets.iter().map(|b| short_utc_day(&b.start)).collect();
+        let chart_series: Vec<(&str, Hsla, Vec<Option<f64>>)> = tp_core::METRICS_COMPARE_TOOLS
+            .iter()
+            .map(|&(suffix, label)| {
+                let tool_key = format!("{}_{}", chosen.id, suffix);
+                let vals = buckets
+                    .iter()
+                    .map(|b| {
+                        b.ci.as_ref()
+                            .and_then(|c| c.measures.get(&tool_key))
+                            .and_then(|s| s.mean)
+                    })
+                    .collect();
+                (label, tool_series_color(Some(suffix), palette), vals)
+            })
+            .collect();
+        render_grouped_bar_chart(&ticks, &chart_series, chosen.unit, 120.0, palette)
+    } else {
+        let points: Vec<(String, Option<f64>)> = buckets
+            .iter()
+            .map(|b| {
+                let v = b
+                    .ci
+                    .as_ref()
+                    .and_then(|c| c.measures.get(&chosen.id))
+                    .and_then(|s| s.mean);
+                (short_utc_day(&b.start), v)
+            })
+            .collect();
+        render_bar_chart(&points, chosen.unit, palette.primary, 120.0, palette)
+    };
 
     v_flex()
         .w_full()
         .gap_3()
+        .when(tool != MetricsToolFilter::All, |col| {
+            col.child(
+                div()
+                    .text_size(text_badge_size())
+                    .text_color(palette.text_muted)
+                    .child("CD와 워크플로별 시간은 도구로 나누지 않은 전체 값이에요."),
+            )
+        })
         .when(!ci.failed.is_empty(), |col| {
             col.child(status_banner(
                 format!("최근 수집 실패 레포: {}", ci.failed.join(", ")),
@@ -1455,15 +1792,13 @@ fn render_metrics_cicd(
                         .text_sm()
                         .font_bold()
                         .text_color(palette.text_main)
-                        .child(format!("{} · 일별 평균 추이", chosen.2)),
+                        .child(if is_compare_base_ci {
+                            format!("{} · 도구 비교 일별 평균 추이", chosen.label)
+                        } else {
+                            format!("{} · 일별 평균 추이", chosen.label)
+                        }),
                 )
-                .child(render_bar_chart(
-                    &points,
-                    chosen.3,
-                    palette.primary,
-                    120.0,
-                    palette,
-                )),
+                .child(chart_el),
         )
         .into_any_element()
 }
@@ -1990,6 +2325,140 @@ fn render_mark_modal(
 
 // ------------------------------------------------------------ Bar Chart Helper
 
+fn tool_series_color(tool_suffix: Option<&str>, palette: &TpPalette) -> Hsla {
+    match tool_suffix {
+        Some("codex") => palette.primary,
+        Some("claude") => palette.warning.s500,
+        Some("agy") => palette.info.s500,
+        _ => palette.primary,
+    }
+}
+
+fn render_grouped_bar_chart(
+    ticks: &[String],
+    series: &[(&'static str, Hsla, Vec<Option<f64>>)],
+    unit: MetricsUnit,
+    height_px: f32,
+    palette: &TpPalette,
+) -> AnyElement {
+    let has_any_value = series
+        .iter()
+        .any(|(_, _, vals)| vals.iter().any(Option::is_some));
+    let max_val = series
+        .iter()
+        .flat_map(|(_, _, vals)| vals.iter().filter_map(|v| *v))
+        .map(f64::abs)
+        .fold(0.0_f64, f64::max);
+
+    if ticks.is_empty() || !has_any_value {
+        return div()
+            .w_full()
+            .h(px(height_px))
+            .rounded_lg()
+            .bg(palette.grey.s50)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(text_badge_size())
+            .text_color(palette.text_muted)
+            .child("표시할 추이 데이터가 없어요.")
+            .into_any_element();
+    }
+
+    let scale_max = max_val.max(1e-9);
+    let step = (ticks.len() / 6).max(1);
+    let mut groups = h_flex()
+        .w_full()
+        .h(px(height_px))
+        .items_end()
+        .gap(px(4.0))
+        .px_2()
+        .pt_3()
+        .pb_1()
+        .rounded_lg()
+        .bg(palette.grey.s50);
+
+    for idx in 0..ticks.len() {
+        let mut group = h_flex().flex_1().min_w(px(6.0)).items_end().gap(px(1.0));
+        for (_, color, vals) in series {
+            let value = vals.get(idx).copied().flatten();
+            let frac = value
+                .map(|v| (v.abs() / scale_max).clamp(0.04, 1.0))
+                .unwrap_or(0.0);
+            let h = if value.is_some() {
+                ((height_px - 22.0) * frac as f32).max(4.0)
+            } else {
+                2.0
+            };
+            let fill = if let Some(v) = value {
+                if v < 0.0 {
+                    palette.danger.s500
+                } else {
+                    *color
+                }
+            } else {
+                hsla(0.0, 0.0, 0.5, 0.15)
+            };
+            group = group.child(div().flex_1().min_w(px(2.0)).h(px(h)).rounded_t_sm().bg(fill));
+        }
+        groups = groups.child(group);
+    }
+
+    let mut legend = h_flex().gap_2p5().items_center().flex_wrap();
+    for (label, color, _) in series {
+        legend = legend.child(
+            h_flex()
+                .gap_1()
+                .items_center()
+                .child(div().size(px(7.0)).rounded_full().bg(*color))
+                .child(
+                    div()
+                        .text_size(rems(0.6875))
+                        .text_color(palette.text_muted)
+                        .child(*label),
+                ),
+        );
+    }
+
+    let mut labels = h_flex()
+        .w_full()
+        .justify_between()
+        .px_1()
+        .text_size(rems(0.6875))
+        .text_color(palette.text_muted);
+    for (idx, tick) in ticks.iter().enumerate() {
+        if idx == 0 || idx + 1 == ticks.len() || idx % step == 0 {
+            labels = labels.child(div().child(tick.clone()));
+        }
+    }
+
+    v_flex()
+        .w_full()
+        .gap_1()
+        .child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
+                .child(legend)
+                .child(
+                    div()
+                        .text_size(rems(0.6875))
+                        .text_color(palette.text_muted)
+                        .child(format!(
+                            "최대 {} · {}개 구간",
+                            format_metric_value(Some(max_val), unit, true),
+                            ticks.len()
+                        )),
+                ),
+        )
+        .child(groups)
+        .child(labels)
+        .into_any_element()
+}
+
 fn render_bar_chart(
     points: &[(String, Option<f64>)],
     unit: MetricsUnit,
@@ -2109,15 +2578,9 @@ fn render_reviews_section(
         }
     }
 
-    let filter_chips = [
-        ("", "전체"),
-        ("approve", "괜찮음"),
-        ("request_changes", "수정 필요"),
-        ("block", "막힘"),
-    ];
     let mut filters = h_flex().w_full().flex_wrap().items_center().justify_between().gap_2();
     let mut chip_row = h_flex().gap_1p5();
-    for (key, label) in filter_chips {
+    for &(key, label) in REVIEW_VERDICT_FILTERS {
         let active = st.review_verdict_filter == key;
         let next = key.to_string();
         chip_row = chip_row.child(
@@ -2217,16 +2680,25 @@ fn render_reviews_section(
                         .child(ticket_key.to_string()),
                 )
             })
-            .when_some(pr_info, |r, (num, title)| {
+            .when_some(pr_info, |r, (_, title)| {
+                r.when(!title.is_empty(), |r| {
+                    r.child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.text_main)
+                            .child(title.to_string()),
+                    )
+                })
+            })
+            .when(!pr_url.is_empty(), |r| {
+                let pr_label = pr_info
+                    .map(|(num, _)| num)
+                    .or_else(|| pr_number_from_url(&pr_url))
+                    .map(|num| format!("PR #{num}"))
+                    .unwrap_or_else(|| "PR 열기".to_string());
                 r.child(
-                    div()
-                        .text_sm()
-                        .text_color(palette.text_main)
-                        .child(title.to_string()),
-                )
-                .child(
                     Button::new(("rev-pr", rev.id as usize))
-                        .label(format!("PR #{num}"))
+                        .label(pr_label)
                         .xsmall()
                         .link()
                         .on_click(cx.listener(move |_, _, _, cx| {

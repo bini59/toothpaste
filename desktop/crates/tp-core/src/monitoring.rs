@@ -282,6 +282,139 @@ pub struct MetricSeriesSpec {
     pub spread: Option<&'static str>,
 }
 
+pub const METRICS_COMPARE_TOOLS: &[(&str, &str)] = &[
+    ("codex", "Codex"),
+    ("claude", "Claude"),
+    ("agy", "Antigravity"),
+];
+
+pub const REVIEW_VERDICT_FILTERS: &[(&str, &str)] = &[
+    ("", "전체"),
+    ("approve", "괜찮음"),
+    ("changes", "수정 필요"),
+    ("blocked", "막힘"),
+];
+
+pub fn pr_number_from_url(url: &str) -> Option<i64> {
+    let clean = url.split(['?', '#']).next()?.trim_end_matches('/');
+    let mut parts = clean.rsplit('/');
+    let num_str = parts.next()?;
+    let segment = parts.next()?;
+    if segment == "pull" {
+        num_str.parse::<i64>().ok()
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMetricSeries {
+    pub key: String,
+    pub label: &'static str,
+    pub tool_suffix: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiMeasureRowSpec {
+    pub id: String,
+    pub label: String,
+    pub unit: MetricsUnit,
+    pub sample_unit: &'static str,
+    pub total_only: bool,
+}
+
+pub fn ci_measure_specs_for(tool: MetricsToolFilter) -> Vec<CiMeasureRowSpec> {
+    const CI_BASES: &[(&str, &str, MetricsUnit, &str)] = &[
+        ("ci_per_ticket", "티켓당 CI 시간", MetricsUnit::Minutes, "티켓"),
+        (
+            "ci_queue_per_ticket",
+            "티켓당 CI 대기열 시간",
+            MetricsUnit::QueueMinutes,
+            "티켓",
+        ),
+        (
+            "ci_runs_per_ticket",
+            "티켓당 CI 실행 횟수",
+            MetricsUnit::Rounds,
+            "티켓",
+        ),
+    ];
+    const CD_BASES: &[(&str, &str, MetricsUnit, &str)] = &[
+        (
+            "cd_per_release",
+            "릴리스 PR당 CD 시간",
+            MetricsUnit::Minutes,
+            "릴리스 PR",
+        ),
+        (
+            "cd_queue_per_release",
+            "릴리스 PR당 CD 대기열 시간",
+            MetricsUnit::QueueMinutes,
+            "릴리스 PR",
+        ),
+    ];
+
+    let mut rows = Vec::new();
+    for &(base_key, base_label, unit, sample_unit) in CI_BASES {
+        match tool {
+            MetricsToolFilter::All => {
+                rows.push(CiMeasureRowSpec {
+                    id: base_key.to_string(),
+                    label: base_label.to_string(),
+                    unit,
+                    sample_unit,
+                    total_only: false,
+                });
+            }
+            MetricsToolFilter::Compare => {
+                rows.push(CiMeasureRowSpec {
+                    id: base_key.to_string(),
+                    label: base_label.to_string(),
+                    unit,
+                    sample_unit,
+                    total_only: false,
+                });
+                for &(suffix, tool_label) in METRICS_COMPARE_TOOLS {
+                    rows.push(CiMeasureRowSpec {
+                        id: format!("{base_key}_{suffix}"),
+                        label: format!("{base_label} · {tool_label}"),
+                        unit,
+                        sample_unit,
+                        total_only: false,
+                    });
+                }
+            }
+            MetricsToolFilter::Codex | MetricsToolFilter::Claude | MetricsToolFilter::Agy => {
+                let suffix = tool.tool_suffix().unwrap_or("");
+                rows.push(CiMeasureRowSpec {
+                    id: format!("{base_key}_{suffix}"),
+                    label: format!("{base_label} · {}", tool.label()),
+                    unit,
+                    sample_unit,
+                    total_only: false,
+                });
+            }
+        }
+    }
+
+    for &(base_key, base_label, unit, sample_unit) in CD_BASES {
+        let label = if matches!(tool, MetricsToolFilter::All | MetricsToolFilter::Compare) {
+            base_label.to_string()
+        } else {
+            format!("{base_label} (전체만)")
+        };
+        rows.push(CiMeasureRowSpec {
+            id: base_key.to_string(),
+            label,
+            unit,
+            sample_unit,
+            total_only: true,
+        });
+    }
+
+    rows
+}
+
 impl MetricSeriesSpec {
     pub fn key_for_tool(self, tool: Option<&str>) -> String {
         if self.total_only {
@@ -290,6 +423,31 @@ impl MetricSeriesSpec {
         match tool {
             Some(t) => format!("{}_{}", self.key, t),
             None => self.key.to_string(),
+        }
+    }
+
+    pub fn series_for(self, tool: MetricsToolFilter) -> Vec<ResolvedMetricSeries> {
+        if self.total_only {
+            return vec![ResolvedMetricSeries {
+                key: self.key.to_string(),
+                label: "전체",
+                tool_suffix: None,
+            }];
+        }
+        match tool {
+            MetricsToolFilter::Compare => METRICS_COMPARE_TOOLS
+                .iter()
+                .map(|&(suffix, label)| ResolvedMetricSeries {
+                    key: self.key_for_tool(Some(suffix)),
+                    label,
+                    tool_suffix: Some(suffix),
+                })
+                .collect(),
+            _ => vec![ResolvedMetricSeries {
+                key: self.key_for_tool(tool.tool_suffix()),
+                label: tool.label(),
+                tool_suffix: tool.tool_suffix(),
+            }],
         }
     }
 }

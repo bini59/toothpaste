@@ -3733,3 +3733,91 @@ async fn monitoring_system_jobs_history_and_guide_api_round_trip() {
 
     handle.abort();
 }
+
+#[test]
+fn review_verdict_filters_and_pr_url_parsing_match_backend_contract() {
+    assert_eq!(
+        tp_core::REVIEW_VERDICT_FILTERS,
+        &[
+            ("", "전체"),
+            ("approve", "괜찮음"),
+            ("changes", "수정 필요"),
+            ("blocked", "막힘"),
+        ]
+    );
+    for &(key, label) in tp_core::REVIEW_VERDICT_FILTERS {
+        if key.is_empty() {
+            continue;
+        }
+        let (meta_label, _) = tp_core::verdict_meta(key)
+            .unwrap_or_else(|| panic!("verdict filter key `{key}` must exist in verdict_meta"));
+        assert_eq!(meta_label, label);
+    }
+
+    assert_eq!(
+        tp_core::pr_number_from_url("https://github.com/bini59/toothpaste/pull/428"),
+        Some(428)
+    );
+    assert_eq!(
+        tp_core::pr_number_from_url("https://github.com/bini59/toothpaste/pull/428/?w=1#diff"),
+        Some(428)
+    );
+    assert_eq!(
+        tp_core::pr_number_from_url("https://github.com/bini59/toothpaste/issues/417"),
+        None
+    );
+    assert_eq!(tp_core::pr_number_from_url(""), None);
+}
+
+#[test]
+fn metrics_compare_series_and_ci_measure_specs_expand_per_tool() {
+    let tokens_spec = tp_core::CORE_OVERVIEW_SPECS[1];
+    assert_eq!(tokens_spec.key, "tokens_per_ticket");
+
+    let all_series = tokens_spec.series_for(tp_core::MetricsToolFilter::All);
+    assert_eq!(all_series.len(), 1);
+    assert_eq!(all_series[0].key, "tokens_per_ticket");
+
+    let codex_series = tokens_spec.series_for(tp_core::MetricsToolFilter::Codex);
+    assert_eq!(codex_series.len(), 1);
+    assert_eq!(codex_series[0].key, "tokens_per_ticket_codex");
+
+    let compare_series = tokens_spec.series_for(tp_core::MetricsToolFilter::Compare);
+    let keys: Vec<&str> = compare_series.iter().map(|s| s.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            "tokens_per_ticket_codex",
+            "tokens_per_ticket_claude",
+            "tokens_per_ticket_agy",
+        ]
+    );
+
+    let errors_spec = tp_core::TREND_METRIC_SPECS
+        .iter()
+        .find(|s| s.key == "errors")
+        .expect("errors spec");
+    assert!(errors_spec.total_only);
+    let errors_compare = errors_spec.series_for(tp_core::MetricsToolFilter::Compare);
+    assert_eq!(errors_compare.len(), 1);
+    assert_eq!(errors_compare[0].key, "errors");
+
+    let ci_all = tp_core::ci_measure_specs_for(tp_core::MetricsToolFilter::All);
+    assert_eq!(ci_all.len(), 5);
+    assert_eq!(ci_all[0].id, "ci_per_ticket");
+    assert_eq!(ci_all[3].label, "릴리스 PR당 CD 시간");
+
+    let ci_claude = tp_core::ci_measure_specs_for(tp_core::MetricsToolFilter::Claude);
+    assert_eq!(ci_claude.len(), 5);
+    assert_eq!(ci_claude[0].id, "ci_per_ticket_claude");
+    assert!(ci_claude[3].label.ends_with("(전체만)"));
+
+    let ci_compare = tp_core::ci_measure_specs_for(tp_core::MetricsToolFilter::Compare);
+    assert_eq!(ci_compare.len(), 14);
+    assert_eq!(ci_compare[0].id, "ci_per_ticket");
+    assert_eq!(ci_compare[1].id, "ci_per_ticket_codex");
+    assert_eq!(ci_compare[2].id, "ci_per_ticket_claude");
+    assert_eq!(ci_compare[3].id, "ci_per_ticket_agy");
+    assert_eq!(ci_compare[12].id, "cd_per_release");
+    assert_eq!(ci_compare[13].id, "cd_queue_per_release");
+}
