@@ -1,7 +1,7 @@
 use crate::error::CoreError;
-use crate::types::ServerMeta;
+use crate::types::{Project, ServerMeta};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -469,6 +469,8 @@ struct StoredProfilesDocument {
     profiles: Vec<ServerProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ui_scale_percent: Option<u16>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    starred_projects: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -476,6 +478,7 @@ struct ProfileStoreState {
     profiles: Vec<ServerProfile>,
     active_id: Option<String>,
     ui_scale_percent: Option<u16>,
+    starred_projects: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -738,6 +741,7 @@ impl ProfileStore {
             return Ok(false);
         }
         let _ = self.tokens.delete(id);
+        guard.starred_projects.remove(id);
         if guard.active_id.as_deref() == Some(id) {
             guard.active_id = guard.profiles.first().map(|p| p.id.clone());
         }
@@ -787,6 +791,126 @@ impl ProfileStore {
         }
         Ok(normalized)
     }
+
+    pub fn starred_projects(&self, profile_id: &str) -> Vec<String> {
+        self.state
+            .read()
+            .ok()
+            .and_then(|g| g.starred_projects.get(profile_id).cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn is_project_starred(&self, profile_id: &str, project_id: &str) -> bool {
+        let trimmed = project_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.state
+            .read()
+            .ok()
+            .and_then(|g| g.starred_projects.get(profile_id).map(|v| v.iter().any(|id| id == trimmed)))
+            .unwrap_or(false)
+    }
+
+    pub fn set_starred_projects(
+        &self,
+        profile_id: &str,
+        project_ids: Vec<String>,
+    ) -> Result<Vec<String>, CoreError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| CoreError::Storage("profile store lock poisoned".to_string()))?;
+        if !guard.profiles.iter().any(|p| p.id == profile_id) {
+            return Err(CoreError::ProfileNotFound(profile_id.to_string()));
+        }
+        let normalized = normalize_starred_ids(project_ids);
+        let changed = match guard.starred_projects.get(profile_id) {
+            Some(existing) => existing != &normalized,
+            None => !normalized.is_empty(),
+        };
+        if changed {
+            if normalized.is_empty() {
+                guard.starred_projects.remove(profile_id);
+            } else {
+                guard
+                    .starred_projects
+                    .insert(profile_id.to_string(), normalized.clone());
+            }
+            persist_state(&*self.config, &guard)?;
+        }
+        Ok(normalized)
+    }
+
+    pub fn toggle_starred_project(
+        &self,
+        profile_id: &str,
+        project_id: &str,
+    ) -> Result<bool, CoreError> {
+        let trimmed = project_id.trim();
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| CoreError::Storage("profile store lock poisoned".to_string()))?;
+        if !guard.profiles.iter().any(|p| p.id == profile_id) {
+            return Err(CoreError::ProfileNotFound(profile_id.to_string()));
+        }
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let mut list = guard
+            .starred_projects
+            .get(profile_id)
+            .cloned()
+            .unwrap_or_default();
+        let now_starred = if let Some(pos) = list.iter().position(|id| id == trimmed) {
+            list.remove(pos);
+            false
+        } else {
+            list.push(trimmed.to_string());
+            true
+        };
+        if list.is_empty() {
+            guard.starred_projects.remove(profile_id);
+        } else {
+            guard.starred_projects.insert(profile_id.to_string(), list);
+        }
+        persist_state(&*self.config, &guard)?;
+        Ok(now_starred)
+    }
+}
+
+/// Sort projects for the sidebar: starred projects first, then unstarred projects.
+/// Within each group, projects are ordered by most recent chat activity (`last_at` descending),
+/// preserving original server order for ties.
+pub fn sort_projects_with_stars(projects: &[Project], starred_ids: &[String]) -> Vec<Project> {
+    let starred_set: HashSet<&str> = starred_ids.iter().map(String::as_str).collect();
+    let mut sorted = projects.to_vec();
+    sorted.sort_by(|a, b| {
+        let a_star = starred_set.contains(a.id.as_str());
+        let b_star = starred_set.contains(b.id.as_str());
+        b_star.cmp(&a_star).then_with(|| {
+            let a_ts = a.last_at.as_deref().unwrap_or("");
+            let b_ts = b.last_at.as_deref().unwrap_or("");
+            b_ts.cmp(a_ts)
+        })
+    });
+    sorted
+}
+
+fn normalize_starred_ids(ids: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 fn load_state_from_backend(backend: &dyn ConfigBackend) -> Result<ProfileStoreState, CoreError> {
@@ -830,10 +954,23 @@ fn load_state_from_backend(backend: &dyn ConfigBackend) -> Result<ProfileStoreSt
         .map(normalize_ui_scale_percent)
         .filter(|&v| v != DEFAULT_UI_SCALE_PERCENT);
 
+    let valid_profile_ids: HashSet<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
+    let mut starred_projects = BTreeMap::new();
+    for (profile_id, ids) in doc.starred_projects {
+        if !valid_profile_ids.contains(profile_id.as_str()) {
+            continue;
+        }
+        let cleaned = normalize_starred_ids(ids);
+        if !cleaned.is_empty() {
+            starred_projects.insert(profile_id, cleaned);
+        }
+    }
+
     Ok(ProfileStoreState {
         profiles,
         active_id,
         ui_scale_percent,
+        starred_projects,
     })
 }
 
@@ -843,6 +980,7 @@ fn persist_state(backend: &dyn ConfigBackend, state: &ProfileStoreState) -> Resu
         active_id: state.active_id.clone(),
         profiles: state.profiles.clone(),
         ui_scale_percent: state.ui_scale_percent,
+        starred_projects: state.starred_projects.clone(),
     };
     let raw = serde_json::to_string_pretty(&doc)?;
     backend.save(&raw)

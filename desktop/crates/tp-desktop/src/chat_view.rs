@@ -1,8 +1,6 @@
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
-use crate::ui::{
-    PillTone, format_relative_time, pill_badge, server_color_badge, text_secondary_size,
-};
+use crate::ui::{PillTone, format_relative_time, pill_badge, text_secondary_size};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -131,77 +129,18 @@ pub fn render_chat_view(
     let web_hash = state.current_web_hash();
     let web_url = profile.map(|p| profile_web_url(p, Some(&web_hash)));
 
-    let header = h_flex()
-        .w_full()
-        .flex_wrap()
-        .justify_between()
-        .items_center()
-        .gap_3()
-        .px_6()
-        .py_3p5()
-        .border_b_1()
-        .border_color(palette.border)
-        .bg(palette.surface)
-        .child(
-            h_flex()
-                .gap_2p5()
-                .items_center()
-                .child(
-                    div()
-                        .text_xl()
-                        .font_bold()
-                        .text_color(palette.text_main)
-                        .child("프로젝트 채팅"),
-                )
-                .when_some(profile, |row, p| {
-                    row.child(server_color_badge(p.display_name(), p.color, &palette))
-                }),
-        )
-        .child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    Button::new("chat-refresh")
-                        .secondary()
-                        .icon(IconName::RefreshCw)
-                        .label("새로고침")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_chat_view(cx);
-                        })),
-                )
-                .when_some(web_url.clone(), |row, url| {
-                    row.child(
-                        Button::new("chat-open-web")
-                            .primary()
-                            .icon(IconName::ExternalLink)
-                            .label("웹에서 열기")
-                            .on_click(move |_, _, cx| {
-                                cx.open_url(&url);
-                            }),
-                    )
-                }),
-        );
-
-    // Left pane: project selector + conversation list
+    // Left pane: conversation list for the active project
     let left_pane = render_left_pane(state, &palette, cx);
 
     // Right pane: message timeline + streaming bubble + composer
     let right_pane = render_thread_pane(state, web_url, composer_input, &theme, cx);
 
-    v_flex()
+    h_flex()
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .child(header)
-        .child(
-            h_flex()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .child(left_pane)
-                .child(right_pane),
-        )
+        .child(left_pane)
+        .child(right_pane)
         .into_any_element()
 }
 
@@ -210,47 +149,6 @@ fn render_left_pane(
     palette: &TpPalette,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
-    let mut project_chips = h_flex().flex_wrap().gap_1p5();
-    for (idx, proj) in state.projects.iter().enumerate() {
-        let pid = proj.id.clone();
-        let active = state.selected_project_id.as_deref() == Some(proj.id.as_str());
-        let label = if proj.unread > 0 {
-            format!("{} ({})", proj.name, proj.unread)
-        } else {
-            proj.name.clone()
-        };
-        project_chips = project_chips.child(
-            div()
-                .id(("chat-proj-chip", idx))
-                .cursor_pointer()
-                .rounded_full()
-                .border_1()
-                .border_color(if active {
-                    palette.primary
-                } else {
-                    palette.border
-                })
-                .bg(if active {
-                    palette.primary_scale.s100
-                } else {
-                    palette.surface
-                })
-                .text_color(if active {
-                    palette.primary_scale.s800
-                } else {
-                    palette.text_muted
-                })
-                .px_3()
-                .py_1p5()
-                .text_size(text_secondary_size())
-                .font_semibold()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_chat_project(pid.clone(), None, cx);
-                }))
-                .child(label),
-        );
-    }
-
     let mut conv_list = v_flex()
         .id("chat-conv-list-scroll")
         .flex_1()
@@ -267,7 +165,11 @@ fn render_left_pane(
                 .text_color(palette.text_muted)
                 .child("프로젝트를 불러오는 중…"),
         );
-    } else if let Some(err) = &state.projects_error {
+    } else if let Some(err) = state
+        .projects_error
+        .as_ref()
+        .filter(|_| state.projects.is_empty())
+    {
         conv_list = conv_list.child(
             div()
                 .p_3()
@@ -410,39 +312,34 @@ fn render_left_pane(
         .border_color(palette.border)
         .bg(palette.surface)
         .child(
-            v_flex()
-                .gap_2p5()
+            h_flex()
+                .justify_between()
+                .items_center()
                 .p_3p5()
                 .border_b_1()
                 .border_color(palette.border)
                 .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(text_secondary_size())
-                                .font_semibold()
-                                .text_color(palette.text_muted)
-                                .child("프로젝트"),
-                        )
-                        .child(
-                            Button::new("chat-new-conv")
-                                .secondary()
-                                .small()
-                                .icon(IconName::Plus)
-                                .loading(state.creating_conversation)
-                                .disabled(
-                                    state.creating_conversation
-                                        || state.selected_project_id.is_none(),
-                                )
-                                .label("새 대화")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.create_new_chat_conversation(cx);
-                                })),
-                        ),
+                    div()
+                        .text_size(text_secondary_size())
+                        .font_semibold()
+                        .text_color(palette.text_muted)
+                        .child("대화 목록"),
                 )
-                .child(project_chips),
+                .child(
+                    Button::new("chat-new-conv")
+                        .secondary()
+                        .small()
+                        .icon(IconName::Plus)
+                        .loading(state.creating_conversation)
+                        .disabled(
+                            state.creating_conversation
+                                || state.selected_project_id.is_none(),
+                        )
+                        .label("새 대화")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.create_new_chat_conversation(cx);
+                        })),
+                ),
         )
         .child(conv_list)
         .into_any_element()

@@ -14,8 +14,9 @@ use gpui_kit::{
 };
 use tp_core::{
     BoardColumnData, BoardColumnId, BoardItem, BoardMilestoneGroup, DONE_KEEP_DAYS, DashboardState,
-    ServerProfile, StageTone, Ticket, build_board_snapshot, compute_ticket_card_context,
-    encode_hash_segment, is_overdue, profile_web_url, project_label, stage_meta, verdict_meta,
+    Project, ServerProfile, StageTone, Ticket, build_board_snapshot, build_project_board_snapshot,
+    compute_ticket_card_context, encode_hash_segment, is_overdue, profile_web_url, project_label,
+    stage_meta, verdict_meta,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +82,37 @@ pub fn render_board_view(
     reply_input: &Entity<TextareaState>,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
+    render_board_inner(
+        shell,
+        profile,
+        None,
+        highlight_key,
+        highlight_gid,
+        reply_input,
+        cx,
+    )
+}
+
+pub fn render_project_board_view(
+    shell: &DesktopShell,
+    profile: Option<&ServerProfile>,
+    project: &Project,
+    reply_input: &Entity<TextareaState>,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    render_board_inner(shell, profile, Some(project), None, None, reply_input, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_board_inner(
+    shell: &DesktopShell,
+    profile: Option<&ServerProfile>,
+    scoped_project: Option<&Project>,
+    highlight_key: Option<&str>,
+    highlight_gid: Option<&str>,
+    reply_input: &Entity<TextareaState>,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
     let theme = TpTheme::global(cx).clone();
     let palette = theme.palette;
     let state = &shell.board_state;
@@ -91,56 +123,64 @@ pub fn render_board_view(
         .map(|k| format!("#board/{}", encode_hash_segment(k)))
         .unwrap_or_else(|| "#board".to_string());
     let board_web_url = profile.map(|p| profile_web_url(p, Some(&web_hash)));
-    let milestones_web_url = profile.map(|p| profile_web_url(p, Some("#milestones")));
+    let milestones_web_url = profile.map(|p| {
+        let hash = match scoped_project {
+            Some(proj) => format!("#projects/{}/milestones", encode_hash_segment(&proj.id)),
+            None => "#milestones".to_string(),
+        };
+        profile_web_url(p, Some(&hash))
+    });
 
-    let header = h_flex()
-        .w_full()
-        .flex_wrap()
-        .justify_between()
-        .items_center()
-        .gap_3()
-        .child(
-            h_flex()
-                .gap_2p5()
-                .items_center()
-                .child(
-                    div()
-                        .text_xl()
-                        .font_bold()
-                        .text_color(palette.text_main)
-                        .child("보드"),
-                )
-                .when_some(profile, |row, p| {
-                    row.child(server_color_badge(p.display_name(), p.color, &palette))
-                }),
-        )
-        .child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    Button::new("board-refresh")
-                        .secondary()
-                        .icon(IconName::RefreshCw)
-                        .loading(state.refreshing)
-                        .disabled(state.refreshing)
-                        .label("새로고침")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_board_state(cx);
-                        })),
-                )
-                .when_some(board_web_url, |row, url| {
-                    row.child(
-                        Button::new("board-open-web")
-                            .primary()
-                            .icon(IconName::ExternalLink)
-                            .label("웹에서 열기")
-                            .on_click(move |_, _, cx| {
-                                cx.open_url(&url);
-                            }),
+    let header = scoped_project.is_none().then(|| {
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_2p5()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_bold()
+                            .text_color(palette.text_main)
+                            .child("보드"),
                     )
-                }),
-        );
+                    .when_some(profile, |row, p| {
+                        row.child(server_color_badge(p.display_name(), p.color, &palette))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("board-refresh")
+                            .secondary()
+                            .icon(IconName::RefreshCw)
+                            .loading(state.refreshing)
+                            .disabled(state.refreshing)
+                            .label("새로고침")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_board_state(cx);
+                            })),
+                    )
+                    .when_some(board_web_url, |row, url| {
+                        row.child(
+                            Button::new("board-open-web")
+                                .primary()
+                                .icon(IconName::ExternalLink)
+                                .label("웹에서 열기")
+                                .on_click(move |_, _, cx| {
+                                    cx.open_url(&url);
+                                }),
+                        )
+                    }),
+            )
+    });
 
     let Some(dashboard) = shell.dashboard_state.as_ref() else {
         let (title, detail, is_err) = match &shell.active_status_error {
@@ -161,7 +201,7 @@ pub fn render_board_view(
             .min_h_0()
             .p_6()
             .gap_4()
-            .child(header)
+            .when_some(header, |col, h| col.child(h))
             .when_some(state.action_error.clone(), |col, err| {
                 col.child(
                     div()
@@ -207,35 +247,43 @@ pub fn render_board_view(
     };
 
     let now = Utc::now();
-    let snapshot = build_board_snapshot(dashboard, state.project_filter.as_deref(), now);
+    let snapshot = match scoped_project {
+        Some(project) => build_project_board_snapshot(dashboard, project, now),
+        None => build_board_snapshot(dashboard, state.project_filter.as_deref(), now),
+    };
 
-    // Project filter chips
+    // Project filter chips (global board) or hidden milestone link (project board)
     let mut filter_bar = h_flex().w_full().flex_wrap().items_center().gap_1p5();
-    filter_bar = filter_bar.child(filter_chip(
-        "board-proj-all",
-        "모든 프로젝트",
-        snapshot.selected_project.is_none(),
-        &palette,
-        cx.listener(|this, _, _, cx| {
-            this.set_board_project_filter(None, cx);
-        }),
-    ));
-    for (idx, proj) in snapshot.projects.iter().enumerate() {
-        let proj_name = proj.clone();
-        let active = snapshot.selected_project.as_deref() == Some(proj.as_str());
+    let mut has_filter_bar = false;
+    if scoped_project.is_none() {
+        has_filter_bar = true;
         filter_bar = filter_bar.child(filter_chip(
-            ("board-proj", idx),
-            proj,
-            active,
+            "board-proj-all",
+            "모든 프로젝트",
+            snapshot.selected_project.is_none(),
             &palette,
-            cx.listener(move |this, _, _, cx| {
-                this.set_board_project_filter(Some(proj_name.clone()), cx);
+            cx.listener(|this, _, _, cx| {
+                this.set_board_project_filter(None, cx);
             }),
         ));
+        for (idx, proj) in snapshot.projects.iter().enumerate() {
+            let proj_name = proj.clone();
+            let active = snapshot.selected_project.as_deref() == Some(proj.as_str());
+            filter_bar = filter_bar.child(filter_chip(
+                ("board-proj", idx),
+                proj,
+                active,
+                &palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.set_board_project_filter(Some(proj_name.clone()), cx);
+                }),
+            ));
+        }
     }
     if snapshot.summary.hidden_milestone_subtasks > 0
         && let Some(ms_url) = milestones_web_url
     {
+        has_filter_bar = true;
         let label = format!(
             "마일스톤 하위작업 {}개 (웹에서 열기)",
             snapshot.summary.hidden_milestone_subtasks
@@ -352,12 +400,19 @@ pub fn render_board_view(
         .min_w_0()
         .p_6()
         .gap_4()
-        .child(header)
-        .child(filter_bar)
+        .when_some(header, |col, h| col.child(h))
+        .when(has_filter_bar, |col| col.child(filter_bar))
         .child(summary_bar)
         .when_some(error_banner, |col, b| col.child(b))
         .when_some(notice_banner, |col, b| col.child(b))
         .when(!snapshot.has_any_tracked_tickets, |col| {
+            let empty_msg = match scoped_project {
+                Some(proj) => format!(
+                    "'{}' 프로젝트에 추적 중인 티켓이 아직 없어요.",
+                    proj.name
+                ),
+                None => "아직 작업 대기열에 들어온 티켓이 없어요. 프로젝트의 티켓 출처와 작업 태그를 확인하세요.".to_string(),
+            };
             col.child(
                 div()
                     .rounded_xl()
@@ -367,7 +422,7 @@ pub fn render_board_view(
                     .p_5()
                     .text_sm()
                     .text_color(palette.text_muted)
-                    .child("아직 작업 대기열에 들어온 티켓이 없어요. 프로젝트의 티켓 출처와 작업 태그를 확인하세요."),
+                    .child(empty_msg),
             )
         })
         .child(columns_row)
