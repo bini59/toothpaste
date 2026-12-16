@@ -63,9 +63,9 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tp_core::{
     ActiveProfileSession, ActiveProfileStreamEvent, AgentUsage, ApiClientConfig, AppUpdater,
-    ApproveRequest, CHAT_FALLBACK_POLL_DELAY_MS, COMPOSER_MAX_FILE_BYTES, ChatLiveTurn,
-    ChatMessagesResponse, ChatStreamConnection, ChatStreamEvent, ChatThreadSyncAction,
-    ChatCompactionRow, CompactionPeriod, ConfigHistoryKind, ConfigHistoryRow,
+    ApproveRequest, CHAT_FALLBACK_POLL_DELAY_MS, COMPOSER_MAX_FILE_BYTES, ChatCompactionRow,
+    ChatDraftKey, ChatDraftTarget, ChatLiveTurn, ChatMessagesResponse, ChatStreamConnection,
+    ChatStreamEvent, ChatThreadSyncAction, CompactionPeriod, ConfigHistoryKind, ConfigHistoryRow,
     Conversation, CoreError, DEFAULT_UI_SCALE_PERCENT, DashboardState, DeployRequest, DevCheck,
     DeviceLoginPollResult, DownloadProgress, DownloadedUpdate, DraftAttachment,
     EvaluateCapabilitiesOptions, EventRow, GardenMode, GardenerFindingsResponse,
@@ -366,11 +366,6 @@ pub(crate) enum ShellAsyncEvent {
         profile_id: String,
         conversation_id: String,
         result: Result<ChatMessagesResponse, String>,
-    },
-    ChatConversationCreated {
-        profile_id: String,
-        project_id: String,
-        result: Result<String, String>,
     },
     ChatSendDone {
         profile_id: String,
@@ -1092,12 +1087,18 @@ impl DesktopShell {
         subscriptions.push(cx.subscribe_in(
             &chat_composer_input,
             window,
-            |this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { secondary, shift } = ev
-                    && (*secondary || !*shift)
-                {
+            |this, entity, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { secondary, shift } if *secondary || !*shift => {
                     this.submit_chat_composer(window, cx);
                 }
+                InputEvent::Change
+                    if !this.chat_state.syncing_composer_input
+                        && !this.chat_state.pending_composer_sync =>
+                {
+                    let value = entity.read(cx).value().to_string();
+                    this.save_active_chat_draft_text(value);
+                }
+                _ => {}
             },
         ));
         subscriptions.push(cx.subscribe(&dev_port_input, |this, entity, ev: &InputEvent, cx| {
@@ -1574,12 +1575,17 @@ impl DesktopShell {
                 );
                 match action {
                     ProjectsLoadedAction::Ignore => return,
-                    ProjectsLoadedAction::None | ProjectsLoadedAction::ClearSelection => {}
+                    ProjectsLoadedAction::None => {}
+                    ProjectsLoadedAction::ClearSelection => {
+                        self.sync_active_chat_draft_state(cx);
+                        self.sync_pending_chat_composer(window, cx);
+                    }
                     ProjectsLoadedAction::SelectProject {
                         project_id,
                         target_conversation_id,
                     } => {
                         self.select_chat_project(project_id, target_conversation_id, cx);
+                        self.sync_pending_chat_composer(window, cx);
                     }
                 }
                 if self.blocked_state.selected_gid.is_some()
@@ -1614,10 +1620,14 @@ impl DesktopShell {
                 );
                 match action {
                     ConversationsLoadedAction::Ignore => return,
-                    ConversationsLoadedAction::None
-                    | ConversationsLoadedAction::ClearConversation => {}
+                    ConversationsLoadedAction::None => {}
+                    ConversationsLoadedAction::ClearConversation => {
+                        self.sync_active_chat_draft_state(cx);
+                        self.sync_pending_chat_composer(window, cx);
+                    }
                     ConversationsLoadedAction::SelectConversation(cid) => {
                         self.select_chat_conversation(cid, cx);
+                        self.sync_pending_chat_composer(window, cx);
                     }
                 }
                 cx.notify();
@@ -1740,37 +1750,6 @@ impl DesktopShell {
                 }
                 cx.notify();
             }
-            ShellAsyncEvent::ChatConversationCreated {
-                profile_id,
-                project_id,
-                result,
-            } => {
-                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
-                    return;
-                }
-                self.chat_state.creating_conversation = false;
-                if self.chat_state.selected_project_id.as_deref() != Some(project_id.as_str()) {
-                    cx.notify();
-                    return;
-                }
-                match result {
-                    Ok(new_id) => {
-                        self.chat_state.send_error = None;
-                        self.chat_state.selected_conversation_id = Some(new_id.clone());
-                        self.route = NavRoute::Project {
-                            project_id: project_id.clone(),
-                            tab: ProjectTab::Chat,
-                            conversation_id: Some(new_id.clone()),
-                        };
-                        self.load_chat_conversations(project_id, Some(new_id.clone()), cx);
-                        self.select_chat_conversation(new_id, cx);
-                    }
-                    Err(err) => {
-                        self.chat_state.send_error = Some(err);
-                    }
-                }
-                cx.notify();
-            }
             ShellAsyncEvent::ChatSendDone {
                 profile_id,
                 conversation_id,
@@ -1779,13 +1758,12 @@ impl DesktopShell {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
                     return;
                 }
-                self.chat_state.sending = false;
+                let is_active_conversation = self.chat_state.selected_conversation_id.as_deref()
+                    == Some(conversation_id.as_str());
                 match result {
                     Ok(turn) => {
-                        self.chat_state.send_error = None;
-                        if self.chat_state.selected_conversation_id.as_deref()
-                            == Some(conversation_id.as_str())
-                        {
+                        if is_active_conversation {
+                            self.chat_state.send_error = None;
                             let scroll_action = self.chat_state.scroll_tracker.on_message_sent();
                             self.chat_state.apply_timeline_scroll_action(scroll_action);
                             self.load_chat_thread(conversation_id.clone(), cx);
@@ -1814,7 +1792,9 @@ impl DesktopShell {
                         }
                     }
                     Err(err) => {
-                        self.chat_state.send_error = Some(err);
+                        if is_active_conversation {
+                            self.chat_state.send_error = Some(err);
+                        }
                     }
                 }
                 cx.notify();
@@ -2282,6 +2262,17 @@ impl DesktopShell {
                 if let Some(err) = error {
                     self.chat_state.send_error = Some(format!("대화 삭제 실패: {err}"));
                 } else {
+                    if let Some(pid) = self.chat_state.selected_project_id.as_deref() {
+                        let deleted_key =
+                            ChatDraftKey::conversation(&profile_id, pid, &conversation_id);
+                        self.chat_state.drafts.clear(&deleted_key);
+                        if self.chat_state.active_draft_key.as_ref() == Some(&deleted_key) {
+                            self.chat_state.active_draft_key = None;
+                            self.chat_state.draft_attachments.clear();
+                            self.chat_state.draft_images.clear();
+                            self.chat_state.pending_composer_sync = true;
+                        }
+                    }
                     self.chat_state
                         .conversations
                         .retain(|c| c.id != conversation_id);
@@ -2300,9 +2291,18 @@ impl DesktopShell {
                         if let Some(next) = next_id {
                             self.select_chat_conversation(next, cx);
                         } else {
+                            if let Some(pid) = self.chat_state.selected_project_id.clone() {
+                                self.route = NavRoute::Project {
+                                    project_id: pid,
+                                    tab: ProjectTab::Chat,
+                                    conversation_id: None,
+                                };
+                            }
                             let scroll_action = self.chat_state.scroll_tracker.reset();
                             self.chat_state.apply_timeline_scroll_action(scroll_action);
+                            self.sync_active_chat_draft_state(cx);
                         }
+                        self.sync_pending_chat_composer(window, cx);
                     }
                 }
                 cx.notify();
@@ -3376,7 +3376,17 @@ impl DesktopShell {
         self.blocked_state.reset_for_profile_switch();
         self.palette_state.reset();
         self.usage_state.reset_for_profile_switch();
+        if !self.chat_state.pending_composer_sync
+            && let Some(prev_key) = self.chat_state.active_draft_key.clone()
+        {
+            let text = self.chat_composer_input.read(cx).value().to_string();
+            let attachments = self.chat_state.draft_attachments.clone();
+            self.chat_state
+                .drafts
+                .save_composer(prev_key, text, attachments);
+        }
         self.chat_state.reset_for_profile_switch();
+        self.sync_pending_chat_composer(window, cx);
         self.milestones_state.reset_for_profile_switch();
         self.release_state.reset_for_profile_switch();
         self.automations_state.reset_for_profile_switch();
@@ -4111,6 +4121,7 @@ impl DesktopShell {
         window.focus(&self.focus_handle, cx);
         let prev_active = self.active_profile_id.clone();
         let _ = self.store.delete(&editing_id);
+        self.chat_state.drafts.remove_profile(&editing_id);
         let next_active = self.store.active_profile().map(|p| p.id);
         self.active_profile_id = next_active.clone();
         self.refresh_cached_profile_inputs();
@@ -4977,6 +4988,50 @@ impl DesktopShell {
         cx.notify();
     }
 
+    fn current_chat_draft_key(&self) -> Option<ChatDraftKey> {
+        ChatDraftKey::from_selection(
+            self.active_profile_id.as_deref(),
+            self.chat_state.selected_project_id.as_deref(),
+            self.chat_state.selected_conversation_id.as_deref(),
+        )
+    }
+
+    fn save_active_chat_draft_text(&mut self, text: String) {
+        let Some(key) = self
+            .chat_state
+            .active_draft_key
+            .clone()
+            .or_else(|| self.current_chat_draft_key())
+        else {
+            return;
+        };
+        self.chat_state.active_draft_key = Some(key.clone());
+        self.chat_state.drafts.set_text(key, text);
+    }
+
+    fn sync_active_chat_draft_state(&mut self, cx: &mut Context<Self>) {
+        let current_text = self.chat_composer_input.read(cx).value().to_string();
+        let next_key = self.current_chat_draft_key();
+        self.chat_state
+            .switch_active_draft(next_key, &current_text);
+    }
+
+    pub(crate) fn sync_pending_chat_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.chat_state.pending_composer_sync {
+            return;
+        }
+        self.chat_state.pending_composer_sync = false;
+        let target_text = self.chat_state.active_draft_text();
+        self.chat_state.syncing_composer_input = true;
+        self.chat_composer_input
+            .update(cx, |input, cx| input.set_value(target_text, window, cx));
+        self.chat_state.syncing_composer_input = false;
+    }
+
     pub(crate) fn select_chat_project(
         &mut self,
         project_id: String,
@@ -4992,12 +5047,16 @@ impl DesktopShell {
             self.chat_state.selected_project_id = Some(project_id.clone());
             self.chat_state.conversations.clear();
             self.chat_state.selected_conversation_id = None;
+            self.chat_state.new_draft_mode = false;
             self.chat_state.thread = None;
             self.chat_state.live_turn = None;
             self.chat_state.send_error = None;
             let scroll_action = self.chat_state.scroll_tracker.reset();
             self.chat_state.apply_timeline_scroll_action(scroll_action);
+        } else if target_conversation_id.is_some() {
+            self.chat_state.new_draft_mode = false;
         }
+        self.sync_active_chat_draft_state(cx);
         self.route = NavRoute::Project {
             project_id: project_id.clone(),
             tab: ProjectTab::Chat,
@@ -5054,6 +5113,7 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) {
         self.chat_state.pending_conversation_target = None;
+        self.chat_state.new_draft_mode = false;
         let changed =
             self.chat_state.selected_conversation_id.as_deref() != Some(conversation_id.as_str());
         if changed {
@@ -5064,6 +5124,7 @@ impl DesktopShell {
             self.chat_state.live_turn = None;
             self.chat_state.send_error = None;
         }
+        self.sync_active_chat_draft_state(cx);
         let scroll_action = self
             .chat_state
             .scroll_tracker
@@ -5111,47 +5172,58 @@ impl DesktopShell {
         });
     }
 
-    pub(crate) fn create_new_chat_conversation(&mut self, cx: &mut Context<Self>) {
-        if self.chat_state.creating_conversation {
-            return;
-        }
+    /// Switch into local "새 대화" draft mode without calling `create_conversation`.
+    /// The server conversation is created lazily when the user sends the first message.
+    pub(crate) fn start_new_chat_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project_id) = self.chat_state.selected_project_id.clone() else {
             return;
         };
-        self.spawn_create_conversation(project_id, cx);
-    }
-
-    fn spawn_create_conversation(&mut self, project_id: String, cx: &mut Context<Self>) {
-        let Ok((profile_id, client)) = self.active_client() else {
-            return;
+        self.chat_state.pending_conversation_target = None;
+        self.chat_state.new_draft_mode = true;
+        if self.chat_state.selected_conversation_id.is_some()
+            || self.chat_state.thread.is_some()
+            || self.chat_state.live_turn.is_some()
+        {
+            self.chat_state.abort_stream();
+            self.chat_state.clear_transient_ui();
+            self.chat_state.selected_conversation_id = None;
+            self.chat_state.thread = None;
+            self.chat_state.thread_loading = false;
+            self.chat_state.thread_error = None;
+            self.chat_state.live_turn = None;
+            self.chat_state.send_error = None;
+            let scroll_action = self.chat_state.scroll_tracker.reset();
+            self.chat_state.apply_timeline_scroll_action(scroll_action);
+        }
+        self.route = NavRoute::Project {
+            project_id,
+            tab: ProjectTab::Chat,
+            conversation_id: None,
         };
-        self.chat_state.creating_conversation = true;
-        self.chat_state.send_error = None;
-        let tx = self.event_tx.clone();
-        let pid = project_id.clone();
-        self.runtime.spawn(async move {
-            let result = client
-                .create_conversation(&pid, None)
-                .await
-                .map(|r| r.id)
-                .map_err(|e| e.to_string());
-            let _ = tx.send(ShellAsyncEvent::ChatConversationCreated {
-                profile_id,
-                project_id: pid,
-                result,
-            });
-        });
+        self.sync_active_chat_draft_state(cx);
+        self.sync_pending_chat_composer(window, cx);
         cx.notify();
     }
 
-    pub(crate) fn submit_chat_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chat_state.sending
-            || self.chat_state.creating_conversation
-            || self.chat_state.live_turn.is_some()
+    pub(crate) fn select_new_chat_repo(&mut self, repo: String, cx: &mut Context<Self>) {
+        self.sync_active_chat_draft_state(cx);
+        if let Some(key) = self.current_chat_draft_key()
+            && key.target == ChatDraftTarget::NewDraft
         {
+            self.chat_state.drafts.set_selected_repo(key, Some(repo));
+            self.chat_state.send_error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn submit_chat_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_active_chat_draft_state(cx);
+        self.sync_pending_chat_composer(window, cx);
+        if !self.chat_state.can_send() {
             return;
         }
-        let text = self.chat_composer_input.read(cx).value().trim().to_string();
+        let raw_text = self.chat_composer_input.read(cx).value().to_string();
+        let text = raw_text.trim().to_string();
         if text.is_empty() && self.chat_state.draft_attachments.is_empty() {
             return;
         }
@@ -5171,7 +5243,17 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        self.chat_state.sending = true;
+        let send_key = match self.chat_state.selected_conversation_id.as_deref() {
+            Some(cid) => ChatDraftKey::conversation(&profile_id, &project_id, cid),
+            None => ChatDraftKey::new_draft(&profile_id, &project_id),
+        };
+        self.chat_state.active_draft_key = Some(send_key.clone());
+        self.chat_state.drafts.save_composer(
+            send_key.clone(),
+            raw_text,
+            self.chat_state.draft_attachments.clone(),
+        );
+        self.chat_state.drafts.mark_sending(send_key.clone());
         self.chat_state.send_error = None;
 
         if let Some(cid) = self.chat_state.selected_conversation_id.clone() {
@@ -5190,12 +5272,18 @@ impl DesktopShell {
                     return;
                 };
                 let _ = this.update_in(cx, |shell, window, cx| {
-                    if res.is_ok()
-                        && shell.active_profile_id.as_deref() == Some(profile_id.as_str())
-                    {
+                    let should_clear_active = shell.chat_state.drafts.complete_send(
+                        &send_key,
+                        shell.chat_state.active_draft_key.as_ref(),
+                        res.is_ok(),
+                    );
+                    if should_clear_active {
+                        shell.chat_state.pending_composer_sync = false;
+                        shell.chat_state.syncing_composer_input = true;
                         shell
                             .chat_composer_input
                             .update(cx, |input, cx| input.set_value("", window, cx));
+                        shell.chat_state.syncing_composer_input = false;
                         shell.chat_state.draft_attachments.clear();
                         shell.chat_state.draft_images.clear();
                     }
@@ -5213,12 +5301,15 @@ impl DesktopShell {
             .detach();
             cx.notify();
         } else {
-            self.chat_state.creating_conversation = true;
+            let selected_repo = self.chat_state.active_new_draft_repo();
             let (done_tx, done_rx) =
                 tokio::sync::oneshot::channel::<Result<(String, Result<i64, String>), String>>();
             let pid_req = project_id.clone();
             self.runtime.spawn(async move {
-                let outcome = match client.create_conversation(&pid_req, None).await {
+                let outcome = match client
+                    .create_conversation(&pid_req, selected_repo.as_deref())
+                    .await
+                {
                     Ok(created) => {
                         let send_res = client
                             .send_chat_message(&created.id, &text, &send_files)
@@ -5235,43 +5326,81 @@ impl DesktopShell {
                 let Ok(outcome) = done_rx.await else {
                     return;
                 };
-                let _ = this.update_in(cx, |shell, window, cx| {
-                    if shell.active_profile_id.as_deref() != Some(profile_id.as_str()) {
-                        return;
-                    }
-                    shell.chat_state.creating_conversation = false;
-                    match outcome {
-                        Ok((new_id, send_res)) => {
-                            if send_res.is_ok() {
-                                shell
-                                    .chat_composer_input
-                                    .update(cx, |input, cx| input.set_value("", window, cx));
-                                shell.chat_state.draft_attachments.clear();
-                                shell.chat_state.draft_images.clear();
-                            }
-                            if shell.chat_state.selected_project_id.as_deref()
+                let _ = this.update_in(cx, |shell, window, cx| match outcome {
+                    Ok((new_id, send_res)) => {
+                        let succeeded = send_res.is_ok();
+                        let still_on_send_key =
+                            shell.chat_state.active_draft_key.as_ref() == Some(&send_key);
+                        let should_clear_active = shell.chat_state.drafts.complete_send(
+                            &send_key,
+                            shell.chat_state.active_draft_key.as_ref(),
+                            succeeded,
+                        );
+                        if should_clear_active {
+                            shell.chat_state.pending_composer_sync = false;
+                            shell.chat_state.syncing_composer_input = true;
+                            shell
+                                .chat_composer_input
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            shell.chat_state.syncing_composer_input = false;
+                            shell.chat_state.draft_attachments.clear();
+                            shell.chat_state.draft_images.clear();
+                        } else if !succeeded {
+                            let created_key =
+                                ChatDraftKey::conversation(&profile_id, &project_id, &new_id);
+                            shell
+                                .chat_state
+                                .drafts
+                                .move_composer_draft(&send_key, created_key);
+                        }
+                        if shell.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                            return;
+                        }
+                        if still_on_send_key
+                            && shell.chat_state.selected_project_id.as_deref()
                                 == Some(project_id.as_str())
-                            {
-                                shell.chat_state.selected_conversation_id = Some(new_id.clone());
-                                shell.route = NavRoute::Project {
-                                    project_id: project_id.clone(),
-                                    tab: ProjectTab::Chat,
-                                    conversation_id: Some(new_id.clone()),
-                                };
-                                shell.load_chat_conversations(project_id, Some(new_id.clone()), cx);
-                            }
-                            shell.handle_async_event(
-                                ShellAsyncEvent::ChatSendDone {
-                                    profile_id,
-                                    conversation_id: new_id,
-                                    result: send_res,
-                                },
-                                window,
+                        {
+                            shell.chat_state.new_draft_mode = false;
+                            shell.chat_state.selected_conversation_id = Some(new_id.clone());
+                            shell.chat_state.active_draft_key = Some(ChatDraftKey::conversation(
+                                &profile_id,
+                                &project_id,
+                                &new_id,
+                            ));
+                            shell.route = NavRoute::Project {
+                                project_id: project_id.clone(),
+                                tab: ProjectTab::Chat,
+                                conversation_id: Some(new_id.clone()),
+                            };
+                            shell.load_chat_conversations(
+                                project_id.clone(),
+                                Some(new_id.clone()),
                                 cx,
                             );
+                        } else if shell.chat_state.selected_project_id.as_deref()
+                            == Some(project_id.as_str())
+                        {
+                            shell.load_chat_conversations(project_id.clone(), None, cx);
                         }
-                        Err(err) => {
-                            shell.chat_state.sending = false;
+                        shell.handle_async_event(
+                            ShellAsyncEvent::ChatSendDone {
+                                profile_id,
+                                conversation_id: new_id,
+                                result: send_res,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        let still_on_send_key =
+                            shell.chat_state.active_draft_key.as_ref() == Some(&send_key);
+                        shell.chat_state.drafts.complete_send(
+                            &send_key,
+                            shell.chat_state.active_draft_key.as_ref(),
+                            false,
+                        );
+                        if still_on_send_key {
                             shell.chat_state.send_error = Some(err);
                             cx.notify();
                         }
@@ -6250,6 +6379,8 @@ impl DesktopShell {
     }
 
     pub(crate) fn pick_chat_attachments(&mut self, cx: &mut Context<Self>) {
+        self.sync_active_chat_draft_state(cx);
+        let target_key = self.current_chat_draft_key();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -6261,7 +6392,7 @@ impl DesktopShell {
                 return;
             };
             let _ = this.update(cx, |shell, cx| {
-                shell.add_chat_draft_paths(paths, cx);
+                shell.add_chat_draft_paths_for_key(target_key, paths, cx);
             });
         })
         .detach();
@@ -6317,6 +6448,17 @@ impl DesktopShell {
     }
 
     fn add_chat_draft_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.sync_active_chat_draft_state(cx);
+        let target_key = self.current_chat_draft_key();
+        self.add_chat_draft_paths_for_key(target_key, paths, cx);
+    }
+
+    fn add_chat_draft_paths_for_key(
+        &mut self,
+        target_key: Option<ChatDraftKey>,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         let mut drafts = Vec::new();
         for path in paths {
             let name = path
@@ -6336,19 +6478,38 @@ impl DesktopShell {
                     });
                 }
                 Err(err) => {
-                    self.chat_state.send_error = Some(format!("{name} 읽기 실패: {err}"));
-                    cx.notify();
+                    if target_key == self.chat_state.active_draft_key {
+                        self.chat_state.send_error = Some(format!("{name} 읽기 실패: {err}"));
+                        cx.notify();
+                    }
                     return;
                 }
             }
         }
-        self.append_chat_drafts(drafts, cx);
+        self.append_chat_drafts_for_key(target_key, drafts, cx);
     }
 
     fn append_chat_drafts(&mut self, drafts: Vec<DraftAttachment>, cx: &mut Context<Self>) {
-        let current_sizes: Vec<u64> = self
-            .chat_state
-            .draft_attachments
+        self.sync_active_chat_draft_state(cx);
+        let target_key = self.current_chat_draft_key();
+        self.append_chat_drafts_for_key(target_key, drafts, cx);
+    }
+
+    fn append_chat_drafts_for_key(
+        &mut self,
+        target_key: Option<ChatDraftKey>,
+        drafts: Vec<DraftAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_active = target_key == self.chat_state.active_draft_key;
+        let existing_attachments = if is_active {
+            self.chat_state.draft_attachments.clone()
+        } else if let Some(key) = target_key.as_ref() {
+            self.chat_state.drafts.draft_or_default(key).attachments
+        } else {
+            Vec::new()
+        };
+        let current_sizes: Vec<u64> = existing_attachments
             .iter()
             .map(|d| d.bytes.len() as u64)
             .collect();
@@ -6357,20 +6518,33 @@ impl DesktopShell {
             .map(|d| (d.name.as_str(), d.bytes.len() as u64))
             .collect();
         if let Err(err) = validate_draft_attachments(&current_sizes, &incoming) {
-            self.chat_state.send_error = Some(err);
-            cx.notify();
+            if is_active {
+                self.chat_state.send_error = Some(err);
+                cx.notify();
+            }
             return;
         }
-        self.chat_state.send_error = None;
-        for d in drafts {
-            let preview = if d.is_image {
-                let fmt = image_format_from_mime_or_name(&d.content_type, &d.name);
-                Some(Arc::new(Image::from_bytes(fmt, d.bytes.clone())))
-            } else {
-                None
-            };
-            self.chat_state.draft_images.push(preview);
-            self.chat_state.draft_attachments.push(d);
+        if is_active {
+            self.chat_state.send_error = None;
+            for d in drafts {
+                let preview = if d.is_image {
+                    let fmt = image_format_from_mime_or_name(&d.content_type, &d.name);
+                    Some(Arc::new(Image::from_bytes(fmt, d.bytes.clone())))
+                } else {
+                    None
+                };
+                self.chat_state.draft_images.push(preview);
+                self.chat_state.draft_attachments.push(d);
+            }
+            if let Some(key) = target_key.or_else(|| self.chat_state.active_draft_key.clone()) {
+                self.chat_state
+                    .drafts
+                    .set_attachments(key, self.chat_state.draft_attachments.clone());
+            }
+        } else if let Some(key) = target_key {
+            let mut next = existing_attachments;
+            next.extend(drafts);
+            self.chat_state.drafts.set_attachments(key, next);
         }
         cx.notify();
     }
@@ -6381,6 +6555,16 @@ impl DesktopShell {
         }
         if idx < self.chat_state.draft_images.len() {
             self.chat_state.draft_images.remove(idx);
+        }
+        if let Some(key) = self
+            .chat_state
+            .active_draft_key
+            .clone()
+            .or_else(|| self.current_chat_draft_key())
+        {
+            self.chat_state
+                .drafts
+                .set_attachments(key, self.chat_state.draft_attachments.clone());
         }
         cx.notify();
     }
@@ -7892,6 +8076,7 @@ impl Render for DesktopShell {
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.sync_pending_settings_inputs(window, cx);
+        self.sync_pending_chat_composer(window, cx);
         if matches!(
             self.route,
             NavRoute::Project {

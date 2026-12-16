@@ -1,8 +1,9 @@
 use crate::types::{
     ChatAttachment, ChatBusyProgress, ChatMessagesResponse, ChatSendFile, ChatStreamDone,
-    ChatStreamEvent,
+    ChatStreamEvent, Project,
 };
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
 pub const CHAT_STREAM_TEXT_LIMIT: usize = 200_000;
 pub const CHAT_STREAM_LOG_LIMIT: usize = 4_000;
@@ -616,6 +617,229 @@ pub struct DraftAttachment {
     pub content_type: String,
     pub bytes: Vec<u8>,
     pub is_image: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ChatDraftTarget {
+    Conversation(String),
+    NewDraft,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ChatDraftKey {
+    pub profile_id: String,
+    pub project_id: String,
+    pub target: ChatDraftTarget,
+}
+
+impl ChatDraftKey {
+    pub fn conversation(
+        profile_id: impl Into<String>,
+        project_id: impl Into<String>,
+        conversation_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            profile_id: profile_id.into(),
+            project_id: project_id.into(),
+            target: ChatDraftTarget::Conversation(conversation_id.into()),
+        }
+    }
+
+    pub fn new_draft(profile_id: impl Into<String>, project_id: impl Into<String>) -> Self {
+        Self {
+            profile_id: profile_id.into(),
+            project_id: project_id.into(),
+            target: ChatDraftTarget::NewDraft,
+        }
+    }
+
+    pub fn from_selection(
+        profile_id: Option<&str>,
+        project_id: Option<&str>,
+        conversation_id: Option<&str>,
+    ) -> Option<Self> {
+        let profile_id = profile_id?.trim();
+        let project_id = project_id?.trim();
+        if profile_id.is_empty() || project_id.is_empty() {
+            return None;
+        }
+        let target = match conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cid) => ChatDraftTarget::Conversation(cid.to_string()),
+            None => ChatDraftTarget::NewDraft,
+        };
+        Some(Self {
+            profile_id: profile_id.to_string(),
+            project_id: project_id.to_string(),
+            target,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChatDraft {
+    pub text: String,
+    pub attachments: Vec<DraftAttachment>,
+    pub selected_repo: Option<String>,
+}
+
+impl ChatDraft {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.attachments.is_empty() && self.selected_repo.is_none()
+    }
+}
+
+/// Isolated draft and in-flight send tracker keyed by `(profile_id, project_id, conversation | NewDraft)`.
+#[derive(Debug, Clone, Default)]
+pub struct ChatDraftStore {
+    drafts: HashMap<ChatDraftKey, ChatDraft>,
+    in_flight_sends: HashSet<ChatDraftKey>,
+}
+
+impl ChatDraftStore {
+    pub fn get(&self, key: &ChatDraftKey) -> Option<&ChatDraft> {
+        self.drafts.get(key)
+    }
+
+    pub fn draft_or_default(&self, key: &ChatDraftKey) -> ChatDraft {
+        self.drafts.get(key).cloned().unwrap_or_default()
+    }
+
+    pub fn set_text(&mut self, key: ChatDraftKey, text: String) {
+        let entry = self.drafts.entry(key.clone()).or_default();
+        entry.text = text;
+        if entry.is_empty() {
+            self.drafts.remove(&key);
+        }
+    }
+
+    pub fn set_attachments(&mut self, key: ChatDraftKey, attachments: Vec<DraftAttachment>) {
+        let entry = self.drafts.entry(key.clone()).or_default();
+        entry.attachments = attachments;
+        if entry.is_empty() {
+            self.drafts.remove(&key);
+        }
+    }
+
+    pub fn set_selected_repo(&mut self, key: ChatDraftKey, repo: Option<String>) {
+        let normalized = repo
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+        let entry = self.drafts.entry(key.clone()).or_default();
+        entry.selected_repo = normalized;
+        if entry.is_empty() {
+            self.drafts.remove(&key);
+        }
+    }
+
+    /// Save composer text and attachments for `key`, preserving `selected_repo`.
+    pub fn save_composer(
+        &mut self,
+        key: ChatDraftKey,
+        text: String,
+        attachments: Vec<DraftAttachment>,
+    ) {
+        let entry = self.drafts.entry(key.clone()).or_default();
+        entry.text = text;
+        entry.attachments = attachments;
+        if entry.is_empty() {
+            self.drafts.remove(&key);
+        }
+    }
+
+    pub fn clear(&mut self, key: &ChatDraftKey) -> Option<ChatDraft> {
+        self.drafts.remove(key)
+    }
+
+    /// Move a draft (text + attachments) from `from` to `to`, e.g. when conversation creation
+    /// succeeds but the first message send fails.
+    pub fn move_composer_draft(&mut self, from: &ChatDraftKey, to: ChatDraftKey) {
+        if let Some(mut old) = self.drafts.remove(from) {
+            old.selected_repo = None;
+            if !old.is_empty() {
+                self.drafts.insert(to, old);
+            }
+        }
+    }
+
+    pub fn remove_profile(&mut self, profile_id: &str) {
+        self.drafts.retain(|k, _| k.profile_id != profile_id);
+        self.in_flight_sends.retain(|k| k.profile_id != profile_id);
+    }
+
+    pub fn mark_sending(&mut self, key: ChatDraftKey) {
+        self.in_flight_sends.insert(key);
+    }
+
+    pub fn is_sending(&self, key: &ChatDraftKey) -> bool {
+        self.in_flight_sends.contains(key)
+    }
+
+    /// Complete an in-flight send for `sent_key`.
+    ///
+    /// Returns `true` if and only if the send succeeded AND `active_key` still matches `sent_key`
+    /// (meaning the visible composer belongs to `sent_key` and should also be cleared).
+    /// When `active_key` has moved to a different conversation/project/profile, `sent_key`'s stored
+    /// draft is cleared on success while the active draft is left untouched.
+    pub fn complete_send(
+        &mut self,
+        sent_key: &ChatDraftKey,
+        active_key: Option<&ChatDraftKey>,
+        succeeded: bool,
+    ) -> bool {
+        self.in_flight_sends.remove(sent_key);
+        if succeeded {
+            self.drafts.remove(sent_key);
+            active_key == Some(sent_key)
+        } else {
+            false
+        }
+    }
+}
+
+/// Whether `project` should display the "대화할 레포" picker when composing a new conversation,
+/// matching web `NewThread` (`project.unsorted && project.repos.length > 1`).
+pub fn project_supports_new_chat_repo_picker(project: &Project) -> bool {
+    project.unsorted && project.repos.len() > 1
+}
+
+/// Resolve the repo name to pass to `create_conversation` for a new conversation in `project`.
+/// Returns `None` when the project does not use the multi-repo picker.
+pub fn resolve_new_chat_repo(project: &Project, selected_repo: Option<&str>) -> Option<String> {
+    if !project_supports_new_chat_repo_picker(project) {
+        return None;
+    }
+    if let Some(sel) = selected_repo
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| project.repos.iter().any(|r| r.name == *s))
+    {
+        return Some(sel.to_string());
+    }
+    if let Some(default_repo) = project
+        .repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| project.repos.iter().any(|r| r.name == *s))
+    {
+        return Some(default_repo.to_string());
+    }
+    project
+        .repos
+        .iter()
+        .find(|r| r.default)
+        .or_else(|| project.repos.first())
+        .map(|r| r.name.clone())
+}
+
+/// Whether the effective repo (or project) has a valid working path (`path_ok`) for sending.
+pub fn new_chat_repo_path_ok(project: &Project, selected_repo: Option<&str>) -> bool {
+    if let Some(repo_name) = resolve_new_chat_repo(project, selected_repo)
+        && let Some(r) = project.repos.iter().find(|r| r.name == repo_name)
+    {
+        return r.path_ok;
+    }
+    project.path_ok
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1507,5 +1731,178 @@ mod tests {
         assert_eq!(tracker.reset(), ChatScrollAction::ResetToTop);
         assert!(tracker.is_pinned_to_bottom());
         assert!(!tracker.has_pending_scroll_to_bottom());
+    }
+
+    fn sample_attachment(name: &str, bytes: &[u8]) -> DraftAttachment {
+        DraftAttachment {
+            name: name.to_string(),
+            content_type: infer_content_type(name).to_string(),
+            bytes: bytes.to_vec(),
+            is_image: is_image_filename(name),
+        }
+    }
+
+    #[test]
+    fn draft_store_isolates_text_and_attachments_across_conversations_and_profiles() {
+        let mut store = ChatDraftStore::default();
+        let key_a = ChatDraftKey::conversation("prof-1", "proj-1", "conv-a");
+        let key_b = ChatDraftKey::conversation("prof-1", "proj-1", "conv-b");
+        let key_other_profile = ChatDraftKey::conversation("prof-2", "proj-1", "conv-a");
+        let key_new = ChatDraftKey::new_draft("prof-1", "proj-1");
+
+        store.save_composer(
+            key_a.clone(),
+            "draft for A".to_string(),
+            vec![sample_attachment("a.txt", b"hello-a")],
+        );
+        store.save_composer(
+            key_new.clone(),
+            "new thread draft".to_string(),
+            vec![sample_attachment("shot.png", b"\x89PNG")],
+        );
+
+        // Switching to conv B must not expose conv A's draft text or attachments.
+        let draft_b = store.draft_or_default(&key_b);
+        assert!(draft_b.text.is_empty());
+        assert!(draft_b.attachments.is_empty());
+
+        // Switching to another server profile with the same project/conv ids must stay isolated.
+        let draft_prof2 = store.draft_or_default(&key_other_profile);
+        assert!(draft_prof2.text.is_empty());
+        assert!(draft_prof2.attachments.is_empty());
+
+        // Returning to conv A or NewDraft restores each exact draft.
+        let restored_a = store.draft_or_default(&key_a);
+        assert_eq!(restored_a.text, "draft for A");
+        assert_eq!(restored_a.attachments.len(), 1);
+        assert_eq!(restored_a.attachments[0].name, "a.txt");
+
+        let restored_new = store.draft_or_default(&key_new);
+        assert_eq!(restored_new.text, "new thread draft");
+        assert_eq!(restored_new.attachments.len(), 1);
+        assert_eq!(restored_new.attachments[0].name, "shot.png");
+    }
+
+    #[test]
+    fn delayed_send_completion_preserves_other_conversation_draft() {
+        let mut store = ChatDraftStore::default();
+        let key_a = ChatDraftKey::conversation("prof-1", "proj-1", "conv-a");
+        let key_b = ChatDraftKey::conversation("prof-1", "proj-1", "conv-b");
+
+        store.save_composer(
+            key_a.clone(),
+            "sending A".to_string(),
+            vec![sample_attachment("a.txt", b"payload-a")],
+        );
+        store.mark_sending(key_a.clone());
+        assert!(store.is_sending(&key_a));
+        assert!(!store.is_sending(&key_b));
+
+        // While A is in-flight, user switches to B and composes a draft.
+        store.save_composer(
+            key_b.clone(),
+            "draft for B".to_string(),
+            vec![sample_attachment("b.txt", b"payload-b")],
+        );
+
+        // A's delayed send finishes while B is active -> do NOT clear active composer,
+        // only clear A's stored draft.
+        let should_clear_active = store.complete_send(&key_a, Some(&key_b), true);
+        assert!(!should_clear_active);
+        assert!(!store.is_sending(&key_a));
+        assert!(store.get(&key_a).is_none());
+
+        let draft_b = store.draft_or_default(&key_b);
+        assert_eq!(draft_b.text, "draft for B");
+        assert_eq!(draft_b.attachments.len(), 1);
+        assert_eq!(draft_b.attachments[0].name, "b.txt");
+
+        // When B sends and stays active, complete_send returns true and clears B.
+        store.mark_sending(key_b.clone());
+        assert!(store.complete_send(&key_b, Some(&key_b), true));
+        assert!(store.get(&key_b).is_none());
+    }
+
+    #[test]
+    fn failed_send_keeps_draft_and_move_composer_draft_transfers_new_draft() {
+        let mut store = ChatDraftStore::default();
+        let key_new = ChatDraftKey::new_draft("prof-1", "proj-1");
+        let key_created = ChatDraftKey::conversation("prof-1", "proj-1", "conv-new");
+
+        store.save_composer(
+            key_new.clone(),
+            "first message".to_string(),
+            vec![sample_attachment("doc.txt", b"abc")],
+        );
+        store.set_selected_repo(key_new.clone(), Some("repo-b".to_string()));
+        store.mark_sending(key_new.clone());
+
+        assert!(!store.complete_send(&key_new, Some(&key_new), false));
+        assert_eq!(store.draft_or_default(&key_new).text, "first message");
+
+        store.move_composer_draft(&key_new, key_created.clone());
+        assert!(store.get(&key_new).is_none());
+        let moved = store.draft_or_default(&key_created);
+        assert_eq!(moved.text, "first message");
+        assert_eq!(moved.attachments.len(), 1);
+        assert_eq!(moved.selected_repo, None);
+    }
+
+    #[test]
+    fn new_chat_repo_picker_matches_web_unsorted_multi_repo_rules() {
+        use crate::types::ProjectRepo;
+
+        let unsorted_multi = Project {
+            id: "unsorted".to_string(),
+            unsorted: true,
+            repo: Some("repo-a".to_string()),
+            path_ok: true,
+            repos: vec![
+                ProjectRepo {
+                    name: "repo-a".to_string(),
+                    path_ok: true,
+                    ..ProjectRepo::default()
+                },
+                ProjectRepo {
+                    name: "repo-b".to_string(),
+                    path_ok: false,
+                    ..ProjectRepo::default()
+                },
+            ],
+            ..Project::default()
+        };
+        assert!(project_supports_new_chat_repo_picker(&unsorted_multi));
+        assert_eq!(
+            resolve_new_chat_repo(&unsorted_multi, None).as_deref(),
+            Some("repo-a")
+        );
+        assert_eq!(
+            resolve_new_chat_repo(&unsorted_multi, Some("repo-b")).as_deref(),
+            Some("repo-b")
+        );
+        assert_eq!(
+            resolve_new_chat_repo(&unsorted_multi, Some("unknown")).as_deref(),
+            Some("repo-a")
+        );
+        assert!(new_chat_repo_path_ok(&unsorted_multi, Some("repo-a")));
+        assert!(!new_chat_repo_path_ok(&unsorted_multi, Some("repo-b")));
+
+        let sorted_multi = Project {
+            unsorted: false,
+            ..unsorted_multi.clone()
+        };
+        assert!(!project_supports_new_chat_repo_picker(&sorted_multi));
+        assert_eq!(resolve_new_chat_repo(&sorted_multi, Some("repo-b")), None);
+
+        let unsorted_single = Project {
+            repos: vec![ProjectRepo {
+                name: "only-repo".to_string(),
+                path_ok: true,
+                ..ProjectRepo::default()
+            }],
+            ..unsorted_multi
+        };
+        assert!(!project_supports_new_chat_repo_picker(&unsorted_single));
+        assert_eq!(resolve_new_chat_repo(&unsorted_single, None), None);
     }
 }
