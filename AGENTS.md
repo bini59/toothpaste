@@ -19,7 +19,8 @@ ticket-pilot (`bin/tp`, `web/`): ticket -> worktree + headless agent -> PR -> AI
 | Asana 쓰기 경계·토큰 비노출 / worktree 삭제 allowlist | `tests/test_repo_invariants.py` (`check_asana_*`, `check_worktree_remove_py`) |
 | 테스트 위생(고정 포트·`WITHOUT ROWID`·미해결 `tempfile`·긴 `sleep`) | `tests/test_repo_invariants.py` (`test_test_hygiene_invariants`) |
 | 아키텍처 계층 단방향 import·순환 의존성(SCC>1)·lazy/동적 import 차단 | `tests/test_repo_invariants.py` (`check_architecture_layer_boundaries`, `check_import_graph_acyclic_and_no_lazy_imports`) |
-| `staging-ci` & `test` 워크플로 게이트·OSS·Docker/mode 검증 | `.github/workflows/staging-ci.yml`, `test.yml`, `check_ci_workflows` |
+| `staging-ci` & `test` 워크플로 게이트·OSS·Docker/mode·`tp-desktop` 테스트 검증 | `.github/workflows/staging-ci.yml`, `test.yml`, `check_ci_workflows` |
+| 데스크톱 인박스 네비게이션(`set_route`·조기 반환 금지)·프로필 전환(`activate_profile_session`) 통합 | `tests/test_repo_invariants.py` (`check_desktop_shell_navigation_invariants`), `desktop/crates/tp-desktop/src/shell.rs` |
 | Web 타입·린트·미사용 코드·hermetic 빌드 | `web/tsconfig.json`, `web/biome.json`, `web/knip.json`, `npm run check` |
 
 - **Offline sync test**:
@@ -31,4 +32,5 @@ ticket-pilot (`bin/tp`, `web/`): ticket -> worktree + headless agent -> PR -> AI
   `python3 scripts/run_unit_tests.py --changed` (빠른 증분 테스트)
   `python3 scripts/run_unit_tests.py` (전체 테스트)
   `cd web && npm ci && npm run build && npm run check`
+  `cd desktop && cargo test --workspace`
   `scripts/oss-check.sh`

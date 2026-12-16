@@ -288,7 +288,7 @@ class TestDesktopWindowsPackaging(unittest.TestCase):
         for needle in (
             "staging-desktop-windows:",
             "runs-on: windows-latest",
-            "cargo test -p tp-core",
+            "cargo test --workspace",
             "cargo check --workspace --target x86_64-pc-windows-msvc",
             "desktop/windows/package-windows.ps1",
             "desktop/windows/verify-package.ps1",
