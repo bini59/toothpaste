@@ -728,6 +728,7 @@ pub struct DesktopShell {
     pub(crate) board_override_input: Entity<TextareaState>,
     chat_composer_input: Entity<TextareaState>,
     pub(crate) chat_rename_input: Entity<InputState>,
+    pub(crate) chat_search_input: Entity<InputState>,
     palette_input: Entity<InputState>,
     pub(crate) tickets_search_input: Entity<InputState>,
     dev_port_input: Entity<InputState>,
@@ -953,6 +954,8 @@ impl DesktopShell {
         });
         let chat_rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("대화 제목을 입력하세요"));
+        let chat_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("제목 · 내용 검색"));
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("화면, 프로젝트, 티켓(키·제목), 마일스톤, 서버 프로필 검색…")
@@ -1037,6 +1040,16 @@ impl DesktopShell {
                     }
                     this.monitoring_state.history_date_to = val;
                     this.monitoring_state.history_page = 0;
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &chat_search_input,
+            |this, entity, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.chat_state.conversation_search_query =
+                        entity.read(cx).value().to_string();
                     cx.notify();
                 }
             },
@@ -1246,6 +1259,7 @@ impl DesktopShell {
             board_override_input,
             chat_composer_input,
             chat_rename_input,
+            chat_search_input,
             palette_input,
             tickets_search_input,
             dev_port_input,
@@ -3422,6 +3436,8 @@ impl DesktopShell {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.chat_rename_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.chat_search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         if let Some(handle) = self.dev_poll_abort.take() {
             handle.abort();
         }
@@ -5047,6 +5063,10 @@ impl DesktopShell {
             self.chat_state.selected_project_id = Some(project_id.clone());
             self.chat_state.conversations.clear();
             self.chat_state.selected_conversation_id = None;
+            if !self.chat_state.conversation_search_query.is_empty() {
+                self.chat_state.conversation_search_query.clear();
+                self.chat_state.pending_clear_search_input = true;
+            }
             self.chat_state.new_draft_mode = false;
             self.chat_state.thread = None;
             self.chat_state.live_turn = None;
@@ -6297,6 +6317,14 @@ impl DesktopShell {
                 result,
             });
         });
+        cx.notify();
+    }
+
+    pub(crate) fn clear_chat_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_state.conversation_search_query.clear();
+        self.chat_state.pending_clear_search_input = false;
+        self.chat_search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
     }
 
@@ -8073,6 +8101,11 @@ impl Render for DesktopShell {
         if self.monitoring_state.pending_clear_mark_input {
             self.monitoring_state.pending_clear_mark_input = false;
             self.monitoring_mark_label_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if self.chat_state.pending_clear_search_input {
+            self.chat_state.pending_clear_search_input = false;
+            self.chat_search_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.sync_pending_settings_inputs(window, cx);

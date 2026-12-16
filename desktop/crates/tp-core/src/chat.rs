@@ -1,7 +1,8 @@
 use crate::types::{
     ChatAttachment, ChatBusyProgress, ChatMessagesResponse, ChatSendFile, ChatStreamDone,
-    ChatStreamEvent, Project,
+    ChatStreamEvent, Conversation, Project,
 };
+use chrono::{DateTime, Datelike, Duration, TimeZone};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -840,6 +841,119 @@ pub fn new_chat_repo_path_ok(project: &Project, selected_repo: Option<&str>) -> 
         return r.path_ok;
     }
     project.path_ok
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConversationDateGroup {
+    Today,
+    Yesterday,
+    ThisWeek,
+    Older,
+}
+
+impl ConversationDateGroup {
+    pub const ALL: [Self; 4] = [Self::Today, Self::Yesterday, Self::ThisWeek, Self::Older];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Today => "오늘",
+            Self::Yesterday => "어제",
+            Self::ThisWeek => "이번 주",
+            Self::Older => "이전",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationGroupSection<'a> {
+    pub group: ConversationDateGroup,
+    pub items: Vec<&'a Conversation>,
+}
+
+/// Classify a conversation's RFC3339 timestamp (`updated_at`) into
+/// 오늘 / 어제 / 이번 주 (from Monday) / 이전 using `now`'s timezone,
+/// matching web `ConversationList.tsx`.
+/// Empty or unparseable timestamps fall into `ConversationDateGroup::Older`.
+pub fn classify_conversation_date_group<Tz: TimeZone>(
+    updated_at: &str,
+    now: &DateTime<Tz>,
+) -> ConversationDateGroup {
+    let trimmed = updated_at.trim();
+    if trimmed.is_empty() {
+        return ConversationDateGroup::Older;
+    }
+    let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) else {
+        return ConversationDateGroup::Older;
+    };
+    let conv_date = parsed.with_timezone(&now.timezone()).date_naive();
+    let today = now.date_naive();
+    if conv_date >= today {
+        return ConversationDateGroup::Today;
+    }
+    if let Some(yesterday) = today.pred_opt()
+        && conv_date >= yesterday
+    {
+        return ConversationDateGroup::Yesterday;
+    }
+    let days_from_monday = i64::from(today.weekday().num_days_from_monday());
+    let monday = today - Duration::days(days_from_monday);
+    if conv_date >= monday {
+        ConversationDateGroup::ThisWeek
+    } else {
+        ConversationDateGroup::Older
+    }
+}
+
+/// Whether `conversation` matches `query` by case-insensitive substring match against
+/// `title` or `preview`, matching web `ConversationList.tsx`.
+pub fn conversation_matches_query(conversation: &Conversation, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    if conversation.title.to_lowercase().contains(&q) {
+        return true;
+    }
+    conversation
+        .preview
+        .as_deref()
+        .is_some_and(|p| p.to_lowercase().contains(&q))
+}
+
+/// Filter `conversations` by `query` and group them into non-empty date sections
+/// (오늘 / 어제 / 이번 주 / 이전), preserving relative order within each group.
+pub fn filter_and_group_conversations<'a, Tz: TimeZone>(
+    conversations: &'a [Conversation],
+    query: &str,
+    now: &DateTime<Tz>,
+) -> Vec<ConversationGroupSection<'a>> {
+    let mut today = Vec::new();
+    let mut yesterday = Vec::new();
+    let mut this_week = Vec::new();
+    let mut older = Vec::new();
+
+    for conv in conversations {
+        if !conversation_matches_query(conv, query) {
+            continue;
+        }
+        match classify_conversation_date_group(&conv.updated_at, now) {
+            ConversationDateGroup::Today => today.push(conv),
+            ConversationDateGroup::Yesterday => yesterday.push(conv),
+            ConversationDateGroup::ThisWeek => this_week.push(conv),
+            ConversationDateGroup::Older => older.push(conv),
+        }
+    }
+
+    [
+        (ConversationDateGroup::Today, today),
+        (ConversationDateGroup::Yesterday, yesterday),
+        (ConversationDateGroup::ThisWeek, this_week),
+        (ConversationDateGroup::Older, older),
+    ]
+    .into_iter()
+    .filter(|(_, items)| !items.is_empty())
+    .map(|(group, items)| ConversationGroupSection { group, items })
+    .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1904,5 +2018,160 @@ mod tests {
         };
         assert!(!project_supports_new_chat_repo_picker(&unsorted_single));
         assert_eq!(resolve_new_chat_repo(&unsorted_single, None), None);
+    }
+
+    fn sample_conversation(
+        id: &str,
+        title: &str,
+        preview: Option<&str>,
+        updated_at: &str,
+    ) -> Conversation {
+        Conversation {
+            id: id.to_string(),
+            repo: "toothpaste".to_string(),
+            project_id: Some("proj-1".to_string()),
+            title: title.to_string(),
+            created_at: updated_at.to_string(),
+            updated_at: updated_at.to_string(),
+            preview: preview.map(str::to_string),
+            ..Conversation::default()
+        }
+    }
+
+    #[test]
+    fn classifies_conversation_date_groups_by_local_calendar_and_monday_week_start() {
+        use chrono::FixedOffset;
+
+        // 2026-12-17 is Thursday in KST (+09:00):
+        // Today:     2026-12-17
+        // Yesterday: 2026-12-16 (Wed)
+        // ThisWeek:  2026-12-14 (Mon) .. 2026-12-15 (Tue)
+        // Older:     <= 2026-12-13 (Sun)
+        let kst = FixedOffset::east_opt(9 * 3600).unwrap();
+        let now_thu = kst.with_ymd_and_hms(2026, 12, 17, 10, 30, 0).unwrap();
+
+        // 2026-12-16T15:30:00Z == 2026-12-17T00:30:00+09:00 -> Today in KST
+        assert_eq!(
+            classify_conversation_date_group("2026-12-16T15:30:00Z", &now_thu),
+            ConversationDateGroup::Today
+        );
+        // Future timestamp (clock skew) -> Today
+        assert_eq!(
+            classify_conversation_date_group("2026-12-18T00:00:00+09:00", &now_thu),
+            ConversationDateGroup::Today
+        );
+        // 2026-12-16T14:59:59Z == 2026-12-16T23:59:59+09:00 -> Yesterday in KST
+        assert_eq!(
+            classify_conversation_date_group("2026-12-16T14:59:59Z", &now_thu),
+            ConversationDateGroup::Yesterday
+        );
+        // Monday of the same week -> ThisWeek
+        assert_eq!(
+            classify_conversation_date_group("2026-12-14T00:00:00+09:00", &now_thu),
+            ConversationDateGroup::ThisWeek
+        );
+        // Sunday before Monday -> Older
+        assert_eq!(
+            classify_conversation_date_group("2026-12-13T23:59:59+09:00", &now_thu),
+            ConversationDateGroup::Older
+        );
+        // Empty / invalid -> Older
+        assert_eq!(
+            classify_conversation_date_group("", &now_thu),
+            ConversationDateGroup::Older
+        );
+        assert_eq!(
+            classify_conversation_date_group("not-a-timestamp", &now_thu),
+            ConversationDateGroup::Older
+        );
+
+        // On Monday 2026-12-14, Sunday 2026-12-13 is Yesterday (not Older), and Saturday is Older.
+        let now_mon = kst.with_ymd_and_hms(2026, 12, 14, 9, 0, 0).unwrap();
+        assert_eq!(
+            classify_conversation_date_group("2026-12-13T20:00:00+09:00", &now_mon),
+            ConversationDateGroup::Yesterday
+        );
+        assert_eq!(
+            classify_conversation_date_group("2026-12-12T20:00:00+09:00", &now_mon),
+            ConversationDateGroup::Older
+        );
+    }
+
+    #[test]
+    fn filters_by_title_and_preview_case_insensitively_and_groups_non_empty_sections() {
+        use chrono::Utc;
+
+        // 2026-12-17 (Thursday)
+        let now = Utc.with_ymd_and_hms(2026, 12, 17, 12, 0, 0).unwrap();
+        let conversations = vec![
+            sample_conversation(
+                "c-today-1",
+                "Release Checklist",
+                Some("배포 전 확인 사항 정리"),
+                "2026-12-17T11:00:00Z",
+            ),
+            sample_conversation(
+                "c-today-2",
+                "Desktop Sidebar Polish",
+                Some("Add search input"),
+                "2026-12-17T08:00:00Z",
+            ),
+            sample_conversation(
+                "c-yesterday",
+                "API Latency Spike",
+                Some("Check Redis cache hit rate"),
+                "2026-12-16T18:00:00Z",
+            ),
+            sample_conversation(
+                "c-week",
+                "주간 회고",
+                Some("GPUI scroll performance notes"),
+                "2026-12-14T10:00:00Z",
+            ),
+            sample_conversation(
+                "c-older",
+                "Legacy Migration",
+                None,
+                "2026-12-01T09:00:00Z",
+            ),
+        ];
+
+        // Empty query returns all 4 groups in order and preserves item order within each group.
+        let all = filter_and_group_conversations(&conversations, "   ", &now);
+        let group_labels: Vec<&str> = all.iter().map(|s| s.group.label()).collect();
+        assert_eq!(group_labels, vec!["오늘", "어제", "이번 주", "이전"]);
+        assert_eq!(
+            all[0].items.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["c-today-1", "c-today-2"]
+        );
+        assert_eq!(all[1].items[0].id, "c-yesterday");
+        assert_eq!(all[2].items[0].id, "c-week");
+        assert_eq!(all[3].items[0].id, "c-older");
+
+        // Case-insensitive match against title only -> hides empty groups.
+        let title_match = filter_and_group_conversations(&conversations, "  RELEASE ", &now);
+        assert_eq!(title_match.len(), 1);
+        assert_eq!(title_match[0].group, ConversationDateGroup::Today);
+        assert_eq!(title_match[0].items.len(), 1);
+        assert_eq!(title_match[0].items[0].id, "c-today-1");
+
+        // Case-insensitive match against preview only -> keeps its date group header.
+        let preview_match = filter_and_group_conversations(&conversations, "gpui scroll", &now);
+        assert_eq!(preview_match.len(), 1);
+        assert_eq!(preview_match[0].group, ConversationDateGroup::ThisWeek);
+        assert_eq!(preview_match[0].items.len(), 1);
+        assert_eq!(preview_match[0].items[0].id, "c-week");
+
+        // Match across multiple groups (title in Today + preview in Yesterday).
+        let multi_match = filter_and_group_conversations(&conversations, "check", &now);
+        assert_eq!(multi_match.len(), 2);
+        assert_eq!(multi_match[0].group, ConversationDateGroup::Today);
+        assert_eq!(multi_match[0].items[0].id, "c-today-1");
+        assert_eq!(multi_match[1].group, ConversationDateGroup::Yesterday);
+        assert_eq!(multi_match[1].items[0].id, "c-yesterday");
+
+        // Non-matching query returns empty list.
+        let none = filter_and_group_conversations(&conversations, "does-not-exist", &now);
+        assert!(none.is_empty());
     }
 }
