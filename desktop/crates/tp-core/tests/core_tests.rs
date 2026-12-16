@@ -4041,6 +4041,103 @@ async fn settings_config_fetch_save_and_400_validation_error_mapping() {
 }
 
 #[tokio::test]
+async fn settings_unified_save_flow_validates_preserves_16_diffs_and_commits_verified_payload() {
+    let (base_url, recorded, _handle) = spawn_mock_server(|req| {
+        if req.method == "POST" && req.path == "/api/config" {
+            let body: serde_json::Value =
+                serde_json::from_str(&req.body).unwrap_or(serde_json::Value::Null);
+            let dry_run = body
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let value = body.get("value").cloned().unwrap_or(serde_json::Value::Null);
+            if value.get("max_active_runs") == Some(&serde_json::json!(99)) {
+                return MockReply::json(
+                    400,
+                    serde_json::json!({
+                        "error": "유효하지 않은 설정이 있어요",
+                        "errors": ["global.max_active_runs: 1~10 사이여야 해요"]
+                    }),
+                );
+            }
+            let changes: Vec<serde_json::Value> = (0..16)
+                .map(|i| {
+                    serde_json::json!({
+                        "scope": body.get("scope").and_then(|s| s.as_str()).unwrap_or("global"),
+                        "key": format!("k_{i:02}"),
+                        "old": i,
+                        "new": i + 100
+                    })
+                })
+                .collect();
+            return MockReply::json(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "dry_run": dry_run,
+                    "changes": changes
+                }),
+            );
+        }
+        MockReply::json(404, serde_json::json!({ "error": "not found" }))
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).expect("client");
+    let mut flow = tp_core::ConfigSaveFlow::default();
+
+    // 1. Validation failure clears pending state and blocks commit.
+    let invalid_payload = serde_json::json!({ "max_active_runs": 99 });
+    flow.begin_dry_run();
+    match client
+        .post_config_scoped("global", invalid_payload.clone(), true)
+        .await
+    {
+        Err(CoreError::ConfigValidation { errors, .. }) => flow.fail_validation(errors),
+        other => panic!("expected ConfigValidation, got {other:?}"),
+    }
+    assert!(!flow.is_confirming());
+    assert!(flow.begin_commit("global", &invalid_payload).is_err());
+
+    // 2. Dry-run succeeds with 16 changes: all 16 are preserved for confirmation.
+    let valid_payload = serde_json::json!({ "max_active_runs": 4 });
+    flow.begin_dry_run();
+    let dry_resp = client
+        .post_config_scoped("global", valid_payload.clone(), true)
+        .await
+        .expect("dry_run should succeed");
+    flow.finish_dry_run("global", valid_payload.clone(), dry_resp.changes);
+    let shown = flow
+        .active_pending_changes("global", &valid_payload)
+        .expect("16 diffs should be shown");
+    assert_eq!(shown.len(), 16);
+    assert_eq!(shown[15].key, "k_15");
+
+    // 3. Commit sends dry_run=false with the exact validated payload.
+    let (_tok, scope, payload) = flow
+        .begin_commit("global", &valid_payload)
+        .expect("validated payload should commit");
+    let save_resp = client
+        .post_config_scoped(&scope, payload, false)
+        .await
+        .expect("commit should succeed");
+    assert_eq!(save_resp.changes.len(), 16);
+    flow.finish_commit_ok("saved");
+
+    let reqs = recorded.lock().unwrap();
+    let config_posts: Vec<serde_json::Value> = reqs
+        .iter()
+        .filter(|r| r.method == "POST" && r.path == "/api/config")
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect();
+    assert_eq!(config_posts.len(), 3);
+    assert_eq!(config_posts[0]["dry_run"], serde_json::json!(true));
+    assert_eq!(config_posts[1]["dry_run"], serde_json::json!(true));
+    assert!(config_posts[2].get("dry_run").is_none());
+    assert_eq!(config_posts[2]["value"], valid_payload);
+}
+
+#[tokio::test]
 async fn notion_update_lan_mode_skills_mcp_and_integrations_round_trip() {
     let (base_url, _recorded, _handle) = spawn_mock_server(|req| {
         match (req.method.as_str(), req.path.as_str()) {
@@ -4718,4 +4815,133 @@ fn tray_badge_summary_and_profile_store_tray_notification_preferences() {
             .set_native_notifications_enabled(true)
             .expect("restore notif")
     );
+}
+
+#[tokio::test]
+async fn chat_draft_isolation_and_lazy_new_conversation_with_multi_repo_selection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tp_core::{
+        ChatDraftKey, ChatDraftStore, DraftAttachment, Project, ProjectRepo, build_chat_send_files,
+        infer_content_type, is_image_filename, project_supports_new_chat_repo_picker,
+        resolve_new_chat_repo,
+    };
+
+    let create_calls = Arc::new(AtomicUsize::new(0));
+    let create_calls_h = create_calls.clone();
+
+    let (base, recorded, server_handle) = spawn_mock_server(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/chat/new") => {
+                let n = create_calls_h.fetch_add(1, Ordering::SeqCst) + 1;
+                MockReply::json(200, serde_json::json!({ "id": format!("conv-created-{n}") }))
+            }
+            ("POST", "/api/chat/send") => {
+                MockReply::json(200, serde_json::json!({ "turn": 1 }))
+            }
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base, Some("tok".to_string()))).unwrap();
+
+    // ① Conversation A unsent text + test file -> switch to B -> B must not expose/send A's draft
+    let mut store = ChatDraftStore::default();
+    let key_a = ChatDraftKey::conversation("prof-1", "proj-1", "conv-a");
+    let key_b = ChatDraftKey::conversation("prof-1", "proj-1", "conv-b");
+    let key_prof2_a = ChatDraftKey::conversation("prof-2", "proj-1", "conv-a");
+
+    let att_a = DraftAttachment {
+        name: "spec.txt".to_string(),
+        content_type: infer_content_type("spec.txt").to_string(),
+        bytes: b"draft-a-bytes".to_vec(),
+        is_image: is_image_filename("spec.txt"),
+    };
+    store.save_composer(key_a.clone(), "draft A".to_string(), vec![att_a]);
+
+    let active_b = store.draft_or_default(&key_b);
+    assert!(active_b.text.is_empty());
+    assert!(active_b.attachments.is_empty());
+
+    // ② Delayed send in A while user composes draft in B -> A completes -> B draft preserved
+    store.mark_sending(key_a.clone());
+    store.save_composer(key_b.clone(), "draft B".to_string(), Vec::new());
+    let should_clear_active = store.complete_send(&key_a, Some(&key_b), true);
+    assert!(!should_clear_active);
+    assert!(store.get(&key_a).is_none());
+    assert_eq!(store.draft_or_default(&key_b).text, "draft B");
+
+    // ③ Server profile switch isolates drafts with identical project/conversation ids
+    assert!(store.draft_or_default(&key_prof2_a).text.is_empty());
+
+    // ④ Clicking "새 대화" enters local NewDraft without calling /api/chat/new;
+    //    first send in unsorted multi-repo project calls /api/chat/new with selected repo.
+    let unsorted_project = Project {
+        id: "unsorted".to_string(),
+        name: "미분류".to_string(),
+        unsorted: true,
+        repo: Some("repo-alpha".to_string()),
+        path_ok: true,
+        repos: vec![
+            ProjectRepo {
+                name: "repo-alpha".to_string(),
+                path_ok: true,
+                ..ProjectRepo::default()
+            },
+            ProjectRepo {
+                name: "repo-beta".to_string(),
+                path_ok: true,
+                ..ProjectRepo::default()
+            },
+        ],
+        ..Project::default()
+    };
+    assert!(project_supports_new_chat_repo_picker(&unsorted_project));
+
+    let key_new = ChatDraftKey::new_draft("prof-1", &unsorted_project.id);
+    store.set_selected_repo(key_new.clone(), Some("repo-beta".to_string()));
+    store.set_text(key_new.clone(), "hello beta".to_string());
+
+    // Before first send (e.g. if user cancels/leaves), create_conversation was never called.
+    assert_eq!(create_calls.load(Ordering::SeqCst), 0);
+
+    // Now simulate first send from NewDraft
+    let selected_repo = resolve_new_chat_repo(
+        &unsorted_project,
+        store
+            .get(&key_new)
+            .and_then(|d| d.selected_repo.as_deref()),
+    );
+    assert_eq!(selected_repo.as_deref(), Some("repo-beta"));
+
+    let draft = store.draft_or_default(&key_new);
+    let files = build_chat_send_files(&draft.attachments).unwrap();
+    store.mark_sending(key_new.clone());
+    let created = client
+        .create_conversation(&unsorted_project.id, selected_repo.as_deref())
+        .await
+        .expect("lazy create");
+    assert_eq!(created.id, "conv-created-1");
+    let send_res = client
+        .send_chat_message(&created.id, &draft.text, &files)
+        .await
+        .expect("send first message");
+    assert_eq!(send_res.turn, 1);
+    assert!(store.complete_send(&key_new, Some(&key_new), true));
+    assert!(store.get(&key_new).is_none());
+
+    assert_eq!(create_calls.load(Ordering::SeqCst), 1);
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].path, "/api/chat/new");
+    let create_body: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert_eq!(create_body["project"], "unsorted");
+    assert_eq!(create_body["repo"], "repo-beta");
+
+    assert_eq!(reqs[1].path, "/api/chat/send");
+    let send_body: serde_json::Value = serde_json::from_str(&reqs[1].body).unwrap();
+    assert_eq!(send_body["id"], "conv-created-1");
+    assert_eq!(send_body["text"], "hello beta");
+
+    server_handle.abort();
 }

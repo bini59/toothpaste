@@ -1,4 +1,4 @@
-use crate::shell::{DesktopShell, NavRoute};
+use crate::shell::{DesktopShell, NavRoute, ProjectTab};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{PillTone, format_relative_time, pill_badge, server_color_badge, text_secondary_size};
 use chrono::Utc;
@@ -15,10 +15,10 @@ use gpui_kit::{
 };
 use tp_core::{
     BoardColumnData, BoardColumnId, BoardItem, BoardMilestoneGroup, DONE_KEEP_DAYS, DashboardState,
-    Project, Review, ServerProfile, StageTone, Ticket, build_board_project_lanes,
-    build_board_snapshot, build_project_board_snapshot, compute_ticket_card_context,
-    encode_hash_segment, is_overdue, profile_web_url, project_label, resolve_ticket_project_id,
-    stage_meta, verdict_meta,
+    Project, Review, ServerProfile, StageTone, Ticket, board_hidden_done_link,
+    build_board_project_lanes, build_board_snapshot, build_project_board_snapshot,
+    compute_ticket_card_context, encode_hash_segment, is_overdue, profile_web_url, project_label,
+    resolve_ticket_project_id, stage_meta, ticket_filter_for_project_all_tickets, verdict_meta,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -447,6 +447,7 @@ fn render_board_inner(
                     col,
                     dashboard,
                     &shell.chat_state.projects,
+                    None,
                     profile,
                     state,
                     false,
@@ -502,6 +503,7 @@ fn render_board_inner(
                 col,
                 dashboard,
                 &shell.chat_state.projects,
+                scoped_project,
                 profile,
                 state,
                 snapshot.selected_project.is_none(),
@@ -686,6 +688,7 @@ fn render_board_column(
     col: &BoardColumnData,
     dashboard: &DashboardState,
     projects: &[Project],
+    scoped_project: Option<&Project>,
     profile: Option<&ServerProfile>,
     state: &BoardViewState,
     show_project_badge: bool,
@@ -745,7 +748,44 @@ fn render_board_column(
         }
     }
 
-    if col.hidden_done_count > 0 {
+    if let Some(link) = board_hidden_done_link(col, scoped_project) {
+        let target_project_id = link.project_id;
+        cards = cards.child(
+            h_flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .px_1()
+                .pt_1()
+                .text_size(text_secondary_size())
+                .text_color(palette.text_muted)
+                .child(link.summary_text)
+                .child("·")
+                .child(
+                    div()
+                        .id(("board-hidden-done-tickets", col_idx))
+                        .cursor_pointer()
+                        .font_medium()
+                        .text_color(palette.primary)
+                        .hover(|s| s.text_color(palette.primary_scale.s700).underline())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.tickets_state.filter =
+                                ticket_filter_for_project_all_tickets(&this.tickets_state.filter);
+                            this.tickets_search_input
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            this.set_route(
+                                NavRoute::Project {
+                                    project_id: target_project_id.clone(),
+                                    tab: ProjectTab::Tickets,
+                                    conversation_id: None,
+                                },
+                                cx,
+                            );
+                        }))
+                        .child(link.link_label),
+                ),
+        );
+    } else if col.hidden_done_count > 0 {
         cards = cards.child(
             div()
                 .px_1()
