@@ -4402,12 +4402,7 @@ impl DesktopShell {
                 ..
             } => {
                 self.blocked_state.clear_selection();
-                self.route = NavRoute::Project {
-                    project_id: project_id.clone(),
-                    tab: ProjectTab::Chat,
-                    conversation_id: conversation_id.clone(),
-                };
-                self.ensure_chat_loaded(Some(project_id), conversation_id, cx);
+                self.open_project(project_id, ProjectTab::Chat, conversation_id, cx);
             }
             InboxDestination::WebRoute { tab, sub, hash } => {
                 self.blocked_state.clear_selection();
