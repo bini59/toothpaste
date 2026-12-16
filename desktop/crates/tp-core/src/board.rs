@@ -614,6 +614,33 @@ pub fn build_board_snapshot(
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenDoneTicketsLink {
+    pub project_id: String,
+    pub hidden_count: usize,
+    pub summary_text: String,
+    pub link_label: &'static str,
+}
+
+/// Build the footer link metadata for stale-done tickets hidden in a project board column.
+/// Returns `Some` only when `col.hidden_done_count > 0` and a scoped project with a non-empty id is active.
+pub fn board_hidden_done_link(
+    col: &BoardColumnData,
+    scoped_project: Option<&Project>,
+) -> Option<HiddenDoneTicketsLink> {
+    let project = scoped_project?;
+    let project_id = project.id.trim();
+    if col.hidden_done_count == 0 || project_id.is_empty() {
+        return None;
+    }
+    Some(HiddenDoneTicketsLink {
+        project_id: project_id.to_string(),
+        hidden_count: col.hidden_done_count,
+        summary_text: format!("{DONE_KEEP_DAYS}일 지난 완료 {}개 숨김", col.hidden_done_count),
+        link_label: "전체 티켓에서 보기 →",
+    })
+}
+
 pub fn build_project_board_snapshot(
     state: &DashboardState,
     project: &Project,
@@ -1329,5 +1356,57 @@ mod tests {
             "gh%3Aorg%2Frepo%2312"
         );
         assert_eq!(encode_hash_segment("a b?c"), "a%20b%3Fc");
+    }
+
+    #[test]
+    fn board_hidden_done_link_targets_scoped_project_tickets_only_when_hidden_exist() {
+        let now = DateTime::parse_from_rfc3339("2026-12-15T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let project = Project {
+            id: "toothpaste".to_string(),
+            name: "Toothpaste".to_string(),
+            repos: vec![crate::types::ProjectRepo {
+                name: "toothpaste".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut stale_done = sample_ticket("t-stale", "TP-1", "done");
+        stale_done.repo_override = Some("toothpaste".to_string());
+        stale_done.done_at = Some("2026-12-01T10:00:00Z".to_string());
+        let mut recent_done = sample_ticket("t-recent", "TP-2", "done");
+        recent_done.repo_override = Some("toothpaste".to_string());
+        recent_done.done_at = Some("2026-12-13T10:00:00Z".to_string());
+
+        let state = DashboardState {
+            tickets: vec![stale_done, recent_done],
+            ..Default::default()
+        };
+        let snapshot = build_project_board_snapshot(&state, &project, now);
+        let done_col = snapshot
+            .columns
+            .iter()
+            .find(|c| c.id == BoardColumnId::Done)
+            .expect("done column");
+        assert_eq!(done_col.hidden_done_count, 1);
+
+        // Project board -> link present with target project id and label.
+        let link = board_hidden_done_link(done_col, Some(&project)).expect("hidden done link");
+        assert_eq!(link.project_id, "toothpaste");
+        assert_eq!(link.hidden_count, 1);
+        assert_eq!(link.summary_text, format!("{DONE_KEEP_DAYS}일 지난 완료 1개 숨김"));
+        assert_eq!(link.link_label, "전체 티켓에서 보기 →");
+
+        // Global board (no scoped project) -> no project link.
+        assert!(board_hidden_done_link(done_col, None).is_none());
+
+        // Column without hidden done tickets -> no link.
+        let waiting_col = snapshot
+            .columns
+            .iter()
+            .find(|c| c.id == BoardColumnId::Waiting)
+            .expect("waiting column");
+        assert!(board_hidden_done_link(waiting_col, Some(&project)).is_none());
     }
 }
