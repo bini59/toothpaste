@@ -1113,6 +1113,7 @@ fn render_thread_pane(
         strip
     });
 
+    let shell_weak_for_paste = cx.entity().downgrade();
     let composer = v_flex()
         .flex_shrink_0()
         .gap_2p5()
@@ -1165,7 +1166,19 @@ fn render_thread_pane(
             )
         })
         .when_some(draft_strip, |col, strip| col.child(strip))
-        .child(Textarea::new(composer_input).h(rems(5.5)))
+        .child(
+            Textarea::new(composer_input)
+                .h(rems(5.5))
+                .on_paste(move |item, _window, cx| {
+                    if !crate::shell::clipboard_has_image(item) {
+                        return false;
+                    }
+                    let _ = shell_weak_for_paste.update(cx, |this, cx| {
+                        this.handle_chat_clipboard_image_paste(item, cx);
+                    });
+                    true
+                }),
+        )
         .child(
             h_flex()
                 .justify_between()
@@ -1194,6 +1207,10 @@ fn render_thread_pane(
                                 .icon(IconName::Copy)
                                 .disabled(!can_send)
                                 .label("클립보드 이미지")
+                                .tooltip(format!(
+                                    "{}로 이미지 붙여넣기",
+                                    crate::ui::paste_shortcut_label()
+                                ))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.paste_chat_clipboard_attachments(cx);
                                 })),

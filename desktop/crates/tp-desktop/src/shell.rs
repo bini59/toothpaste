@@ -55,10 +55,10 @@ use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardEntry, Context, Entity, FocusHandle, Image,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathPromptOptions,
-    Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification,
-    Window, div, prelude::FluentBuilder as _, px, rems,
+    AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle,
+    Image, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    PathPromptOptions, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
+    SystemNotification, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -102,7 +102,18 @@ use tp_core::{
     summarize_tray_badge, validate_draft_attachments,
 };
 
-gpui_kit::actions!(tp_desktop, [ZoomIn, ZoomOut, ZoomReset, OpenCommandPalette]);
+gpui_kit::actions!(
+    tp_desktop,
+    [
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        OpenCommandPalette,
+        PasteChatClipboard
+    ]
+);
+
+pub const DESKTOP_SHELL_KEY_CONTEXT: &str = "DesktopShell";
 
 const TITLE_BAR_HEIGHT: Pixels = px(36.);
 
@@ -6464,52 +6475,73 @@ impl DesktopShell {
         .detach();
     }
 
-    pub(crate) fn paste_chat_clipboard_attachments(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = cx.read_from_clipboard() else {
-            self.chat_state.send_error = Some("클립보드가 비어 있어요.".to_string());
-            cx.notify();
-            return;
-        };
-        let mut added_any = false;
-        let mut drafts: Vec<DraftAttachment> = Vec::new();
-        let mut paths: Vec<PathBuf> = Vec::new();
+    fn can_handle_chat_clipboard_paste(&self) -> bool {
+        matches!(self.route, NavRoute::Project { tab: ProjectTab::Chat, .. })
+            && !self.palette_state.open
+            && !self.switcher_open
+            && self.modal.is_none()
+            && !self.compat_modal_open
+            && self.chat_state.image_viewer.is_none()
+            && self.chat_state.can_send()
+    }
 
-        for (idx, entry) in item.entries().iter().enumerate() {
-            match entry {
-                ClipboardEntry::Image(img_data) => {
-                    let ext = img_data.format.extension();
-                    let name = if idx == 0 {
-                        format!("clipboard.{ext}")
-                    } else {
-                        format!("clipboard-{idx}.{ext}")
-                    };
-                    drafts.push(DraftAttachment {
-                        name,
-                        content_type: img_data.format.mime_type().to_string(),
-                        bytes: img_data.bytes.clone(),
-                        is_image: true,
-                    });
-                    added_any = true;
-                }
-                ClipboardEntry::ExternalPaths(ext_paths) => {
-                    paths.extend(ext_paths.paths().iter().cloned());
-                    added_any = true;
-                }
-                ClipboardEntry::String(_) => {}
-            }
-        }
-
-        if !added_any {
-            self.chat_state.send_error =
-                Some("클립보드에 이미지나 파일이 없어요.".to_string());
-            cx.notify();
-            return;
+    fn apply_chat_clipboard_item(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        let (drafts, paths) = extract_chat_clipboard_attachments(item);
+        if drafts.is_empty() && paths.is_empty() {
+            return false;
         }
         if !drafts.is_empty() {
             self.append_chat_drafts(drafts, cx);
         }
         if !paths.is_empty() {
             self.add_chat_draft_paths(paths, cx);
+        }
+        true
+    }
+
+    pub(crate) fn handle_chat_clipboard_image_paste(
+        &mut self,
+        item: &ClipboardItem,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !clipboard_has_image(item) {
+            return false;
+        }
+        if self.can_handle_chat_clipboard_paste() {
+            let _ = self.apply_chat_clipboard_item(item, cx);
+        }
+        true
+    }
+
+    fn on_paste_chat_clipboard(
+        &mut self,
+        _: &PasteChatClipboard,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_handle_chat_clipboard_paste() {
+            cx.propagate();
+            return;
+        }
+        let Some(item) = cx.read_from_clipboard() else {
+            cx.propagate();
+            return;
+        };
+        if !self.handle_chat_clipboard_image_paste(&item, cx) {
+            cx.propagate();
+        }
+    }
+
+    pub(crate) fn paste_chat_clipboard_attachments(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            self.chat_state.send_error = Some("클립보드가 비어 있어요.".to_string());
+            cx.notify();
+            return;
+        };
+        if !self.apply_chat_clipboard_item(&item, cx) {
+            self.chat_state.send_error =
+                Some("클립보드에 이미지나 파일이 없어요.".to_string());
+            cx.notify();
         }
     }
 
@@ -8404,6 +8436,7 @@ impl Render for DesktopShell {
 
         div()
             .id("desktop-shell-root")
+            .key_context(DESKTOP_SHELL_KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_mouse_down(
                 MouseButton::Left,
@@ -8417,6 +8450,7 @@ impl Render for DesktopShell {
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))
             .on_action(cx.listener(Self::on_open_command_palette))
+            .on_action(cx.listener(Self::on_paste_chat_clipboard))
             .relative()
             .size_full()
             .bg(palette.background)
@@ -9867,6 +9901,45 @@ fn blocked_scope_of_route(route: &NavRoute) -> Option<Option<&str>> {
     }
 }
 
+pub(crate) fn clipboard_has_image(item: &ClipboardItem) -> bool {
+    item.entries()
+        .iter()
+        .any(|entry| matches!(entry, ClipboardEntry::Image(_)))
+}
+
+pub(crate) fn extract_chat_clipboard_attachments(
+    item: &ClipboardItem,
+) -> (Vec<DraftAttachment>, Vec<PathBuf>) {
+    let mut drafts: Vec<DraftAttachment> = Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+
+    for entry in item.entries() {
+        match entry {
+            ClipboardEntry::Image(img_data) => {
+                let ext = img_data.format.extension();
+                let img_idx = drafts.len();
+                let name = if img_idx == 0 {
+                    format!("clipboard.{ext}")
+                } else {
+                    format!("clipboard-{img_idx}.{ext}")
+                };
+                drafts.push(DraftAttachment {
+                    name,
+                    content_type: img_data.format.mime_type().to_string(),
+                    bytes: img_data.bytes.clone(),
+                    is_image: true,
+                });
+            }
+            ClipboardEntry::ExternalPaths(ext_paths) => {
+                paths.extend(ext_paths.paths().iter().cloned());
+            }
+            ClipboardEntry::String(_) => {}
+        }
+    }
+
+    (drafts, paths)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10191,5 +10264,74 @@ mod tests {
         // Assistant succeeded with a new draft -> hydrate.
         assert!(should_hydrate_builder_draft(&ok_assistant, Some(&initial), &updated));
         assert!(should_hydrate_builder_draft(&ok_assistant, None, &updated));
+    }
+
+    #[test]
+    fn clipboard_has_image_distinguishes_images_from_text_only() {
+        use gpui_kit::{ClipboardString, ExternalPaths, ImageFormat};
+
+        let empty = ClipboardItem {
+            entries: Vec::new(),
+        };
+        assert!(!clipboard_has_image(&empty));
+
+        let text_only = ClipboardItem::new_string("hello world".to_string());
+        assert!(!clipboard_has_image(&text_only));
+
+        let paths_only = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                [PathBuf::from("/tmp/sample.png")].into_iter().collect(),
+            ))],
+        };
+        assert!(!clipboard_has_image(&paths_only));
+
+        let image_only = ClipboardItem::new_image(&Image::from_bytes(
+            ImageFormat::Png,
+            vec![0x89, b'P', b'N', b'G'],
+        ));
+        assert!(clipboard_has_image(&image_only));
+
+        let text_and_image = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::String(ClipboardString::new("screenshot.png".to_string())),
+                ClipboardEntry::Image(Image::from_bytes(
+                    ImageFormat::Png,
+                    vec![0x89, b'P', b'N', b'G'],
+                )),
+            ],
+        };
+        assert!(clipboard_has_image(&text_and_image));
+    }
+
+    #[test]
+    fn extract_chat_clipboard_attachments_extracts_images_and_ignores_plain_text() {
+        use gpui_kit::{ClipboardString, ExternalPaths, ImageFormat};
+
+        let text_only = ClipboardItem::new_string("just text".to_string());
+        let (drafts, paths) = extract_chat_clipboard_attachments(&text_only);
+        assert!(drafts.is_empty());
+        assert!(paths.is_empty());
+
+        let mixed = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::String(ClipboardString::new("caption".to_string())),
+                ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, vec![1, 2, 3])),
+                ClipboardEntry::Image(Image::from_bytes(ImageFormat::Jpeg, vec![4, 5])),
+                ClipboardEntry::ExternalPaths(ExternalPaths(
+                    [PathBuf::from("/tmp/doc.pdf")].into_iter().collect(),
+                )),
+            ],
+        };
+        let (drafts, paths) = extract_chat_clipboard_attachments(&mixed);
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(drafts[0].name, "clipboard.png");
+        assert_eq!(drafts[0].content_type, "image/png");
+        assert_eq!(drafts[0].bytes, vec![1, 2, 3]);
+        assert!(drafts[0].is_image);
+        assert_eq!(drafts[1].name, "clipboard-1.jpg");
+        assert_eq!(drafts[1].content_type, "image/jpeg");
+        assert_eq!(drafts[1].bytes, vec![4, 5]);
+        assert!(drafts[1].is_image);
+        assert_eq!(paths, vec![PathBuf::from("/tmp/doc.pdf")]);
     }
 }
