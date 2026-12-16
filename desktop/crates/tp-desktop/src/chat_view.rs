@@ -6,21 +6,24 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
-    Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+    Disableable as _, IconName, InteractiveElementExt as _, Sizable as _, StyledExt as _, h_flex,
+    v_flex,
 };
 use gpui_kit::{
     AnyElement, Context, Entity, Image, ImageFormat, InteractiveElement as _, IntoElement,
-    MouseButton, ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, div, hsla, img, prelude::FluentBuilder as _, px, rems,
+    MouseButton, ObjectFit, ParentElement as _, ScrollHandle, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, div, hsla, img, point, prelude::FluentBuilder as _, px,
+    relative, rems,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::task::AbortHandle;
 use tp_core::{
-    ChatAttachment, ChatLiveTurn, ChatMessage, ChatMessagesResponse, ChatStreamConnection,
+    CHAT_BUBBLE_MAX_WIDTH_RATIO, ChatAttachment, ChatBubbleAlignment, ChatLiveTurn, ChatMessage,
+    ChatMessagesResponse, ChatScrollAction, ChatScrollTracker, ChatStreamConnection,
     ChatToolStatus, Conversation, DraftAttachment, HtmlArtifactKind, MarkdownSegment, Project,
-    ServerProfile, encode_hash_segment, format_artifact_size, html_artifact_kind,
-    is_html_artifact_attachment, parse_markdown_segments, profile_web_url,
+    ServerProfile, chat_bubble_alignment, encode_hash_segment, format_artifact_size,
+    html_artifact_kind, is_html_artifact_attachment, parse_markdown_segments, profile_web_url,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +159,10 @@ pub struct ChatViewState {
     pub expanded_artifact_code: HashSet<String>,
     pub image_viewer: Option<ImageViewerModal>,
     pub attachment_notice: Option<String>,
+
+    // Independent timeline scroll state & tail-following tracker
+    pub timeline_scroll_handle: ScrollHandle,
+    pub scroll_tracker: ChatScrollTracker,
 }
 
 impl Drop for ChatViewState {
@@ -165,6 +172,25 @@ impl Drop for ChatViewState {
 }
 
 impl ChatViewState {
+    pub fn timeline_scroll_metrics(&self) -> (f32, f32) {
+        let offset_y: f32 = self.timeline_scroll_handle.offset().y.into();
+        let max_offset_y: f32 = self.timeline_scroll_handle.max_offset().y.into();
+        (offset_y, max_offset_y)
+    }
+
+    pub fn apply_timeline_scroll_action(&mut self, action: ChatScrollAction) {
+        match action {
+            ChatScrollAction::KeepPosition => {}
+            ChatScrollAction::ResetToTop => {
+                self.timeline_scroll_handle
+                    .set_offset(point(px(0.0), px(0.0)));
+            }
+            ChatScrollAction::ScrollToBottom => {
+                self.timeline_scroll_handle.scroll_to_bottom();
+            }
+        }
+    }
+
     pub fn abort_fallback_poll(&mut self) {
         if let Some(handle) = self.fallback_poll_abort.take() {
             handle.abort();
@@ -300,6 +326,8 @@ impl ChatViewState {
                     self.selected_conversation_id = None;
                     self.pending_conversation_target = None;
                     self.thread = None;
+                    let action = self.scroll_tracker.reset();
+                    self.apply_timeline_scroll_action(action);
                     ProjectsLoadedAction::ClearSelection
                 }
             }
@@ -363,6 +391,8 @@ impl ChatViewState {
                     self.selected_conversation_id = None;
                     self.thread = None;
                     self.live_turn = None;
+                    let action = self.scroll_tracker.reset();
+                    self.apply_timeline_scroll_action(action);
                     ConversationsLoadedAction::ClearConversation
                 }
             }
@@ -407,6 +437,8 @@ impl ChatViewState {
         self.expanded_artifact_code.clear();
         self.image_viewer = None;
         self.attachment_notice = None;
+        let action = self.scroll_tracker.reset();
+        self.apply_timeline_scroll_action(action);
     }
 
     pub fn current_web_hash(&self) -> String {
@@ -454,9 +486,12 @@ pub fn render_chat_view(
     );
 
     h_flex()
+        .items_stretch()
         .flex_1()
+        .size_full()
         .min_h_0()
         .min_w_0()
+        .overflow_hidden()
         .child(left_pane)
         .child(right_pane)
         .into_any_element()
@@ -626,11 +661,14 @@ fn render_left_pane(
         .w(rems(19.5))
         .flex_shrink_0()
         .h_full()
+        .min_h_0()
+        .overflow_hidden()
         .border_r_1()
         .border_color(palette.border)
         .bg(palette.surface)
         .child(
             h_flex()
+                .flex_shrink_0()
                 .justify_between()
                 .items_center()
                 .p_3p5()
@@ -690,16 +728,17 @@ fn render_thread_pane(
         .or_else(|| selected_project.map(|p| format!("{} · 새 대화", p.name)))
         .unwrap_or_else(|| "대화를 선택하세요".to_string());
 
-    let mut timeline = v_flex()
-        .id("chat-timeline-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scrollbar()
+    let mut timeline_content = v_flex()
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .h_auto()
+        .min_h_full()
         .p_6()
         .gap_4();
 
     if let Some(err) = &state.thread_error {
-        timeline = timeline.child(
+        timeline_content = timeline_content.child(
             div()
                 .rounded_lg()
                 .border_1()
@@ -713,7 +752,7 @@ fn render_thread_pane(
     }
 
     if state.thread_loading && state.thread.is_none() {
-        timeline = timeline.child(
+        timeline_content = timeline_content.child(
             div()
                 .text_sm()
                 .text_color(palette.text_muted)
@@ -727,7 +766,7 @@ fn render_thread_pane(
             .filter(|msg| should_render_thread_message(msg, has_live_turn))
             .collect();
         if visible_messages.is_empty() && !has_live_turn {
-            timeline = timeline.child(
+            timeline_content = timeline_content.child(
                 div()
                     .rounded_xl()
                     .border_1()
@@ -740,7 +779,7 @@ fn render_thread_pane(
             );
         } else {
             for (msg_idx, msg) in visible_messages.into_iter().enumerate() {
-                timeline = timeline.child(render_chat_message(
+                timeline_content = timeline_content.child(render_chat_message(
                     msg_idx,
                     msg,
                     state,
@@ -751,7 +790,7 @@ fn render_thread_pane(
             }
         }
     } else if state.thread_error.is_none() {
-        timeline = timeline.child(
+        timeline_content = timeline_content.child(
             div()
                 .rounded_xl()
                 .border_1()
@@ -765,7 +804,7 @@ fn render_thread_pane(
     }
 
     if let Some(live) = &state.live_turn {
-        timeline = timeline.child(render_live_turn_bubble(
+        timeline_content = timeline_content.child(render_live_turn_bubble(
             live,
             state.stopping,
             web_url.as_deref(),
@@ -773,6 +812,27 @@ fn render_thread_pane(
             cx,
         ));
     }
+
+    let timeline_scroll_area = div()
+        .id("chat-timeline-scroll")
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_y_scroll()
+        .track_scroll(&state.timeline_scroll_handle)
+        .lock_scroll_axis()
+        .child(timeline_content);
+
+    let timeline = div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(timeline_scroll_area)
+        .vertical_scrollbar(&state.timeline_scroll_handle);
 
     let is_streaming = state.live_turn.is_some();
     let can_send = state.can_send();
@@ -834,6 +894,7 @@ fn render_thread_pane(
     });
 
     let composer = v_flex()
+        .flex_shrink_0()
         .gap_2p5()
         .border_t_1()
         .border_color(palette.border)
@@ -970,6 +1031,7 @@ fn render_thread_pane(
     let current_title_for_rename = thread_title.clone();
 
     let header_bar = v_flex()
+        .flex_shrink_0()
         .border_b_1()
         .border_color(palette.border)
         .bg(palette.surface)
@@ -1134,8 +1196,10 @@ fn render_thread_pane(
 
     v_flex()
         .flex_1()
+        .h_full()
         .min_h_0()
         .min_w_0()
+        .overflow_hidden()
         .bg(palette.background)
         .child(header_bar)
         .child(timeline)
@@ -1162,7 +1226,34 @@ fn render_chat_message(
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
-    let is_user = msg.role == "user";
+    let alignment = chat_bubble_alignment(&msg.role);
+    let is_user = alignment == ChatBubbleAlignment::End;
+    let body_text = msg.text.as_deref().unwrap_or("");
+
+    if alignment == ChatBubbleAlignment::Center && !msg.failed && msg.attachments.is_empty() {
+        let label = if body_text.trim().is_empty() {
+            "대화를 압축하는 중이에요".to_string()
+        } else {
+            body_text.to_string()
+        };
+        return h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .items_center()
+            .gap_3()
+            .py_2()
+            .child(div().flex_1().h(px(1.0)).bg(palette.border))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child(label),
+            )
+            .child(div().flex_1().h(px(1.0)).bg(palette.border))
+            .into_any_element();
+    }
+
     let role_label = if is_user {
         "나".to_string()
     } else if msg.role == "compaction" {
@@ -1175,11 +1266,15 @@ fn render_chat_message(
             .unwrap_or_else(|| "에이전트".to_string())
     };
     let time_label = format_relative_time(&msg.ts);
-    let body_text = msg.text.as_deref().unwrap_or("");
+    let has_artifact = msg
+        .attachments
+        .iter()
+        .any(|a| !a.image && is_html_artifact_attachment(a));
 
     let mut card = v_flex()
-        .w_full()
-        .max_w(rems(58.))
+        .min_w_0()
+        .max_w(relative(CHAT_BUBBLE_MAX_WIDTH_RATIO))
+        .when(has_artifact, |c| c.w_full())
         .gap_2p5()
         .rounded_xl()
         .border_1()
@@ -1391,7 +1486,19 @@ fn render_chat_message(
         }
     }
 
-    card.into_any_element()
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .map(|row| match alignment {
+            ChatBubbleAlignment::End => row.justify_end(),
+            ChatBubbleAlignment::Start => row.justify_start(),
+            ChatBubbleAlignment::Center => row.justify_center(),
+        })
+        .child(card)
+        .into_any_element()
 }
 
 fn render_html_artifact_card(
@@ -1692,8 +1799,8 @@ fn render_live_turn_bubble(
     };
 
     let mut card = v_flex()
-        .w_full()
-        .max_w(rems(58.))
+        .min_w_0()
+        .max_w(relative(CHAT_BUBBLE_MAX_WIDTH_RATIO))
         .gap_2p5()
         .rounded_xl()
         .border_1()
@@ -1795,7 +1902,15 @@ fn render_live_turn_bubble(
         card = render_markdown_body(card, "chat-live", 0, &live.text, web_url, theme);
     }
 
-    card.into_any_element()
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .justify_start()
+        .child(card)
+        .into_any_element()
 }
 
 fn render_markdown_body(
@@ -1817,6 +1932,7 @@ fn render_markdown_body(
             MarkdownSegment::Text(prose) => {
                 container = container.child(
                     div()
+                        .min_w_0()
                         .text_sm()
                         .text_color(palette.text_main)
                         .child(TextView::markdown((id_prefix, elem_idx), prose).selectable(true)),
@@ -1837,6 +1953,7 @@ fn render_markdown_body(
                 let scroll_id: gpui_kit::SharedString = format!("{id_prefix}-code").into();
                 container = container.child(
                     v_flex()
+                        .min_w_0()
                         .rounded_lg()
                         .border_1()
                         .border_color(palette.border)
@@ -2166,5 +2283,37 @@ mod tests {
         assert!(state.image_viewer.is_none());
         assert!(state.attachment_notice.is_none());
         assert!(state.expanded_artifact_code.is_empty());
+    }
+
+    #[test]
+    fn chat_view_state_scroll_actions_update_handle_and_reset_on_profile_switch() {
+        let mut state = ChatViewState::default();
+        let select_action = state.scroll_tracker.on_conversation_selected("conv-long");
+        assert_eq!(select_action, ChatScrollAction::ResetToTop);
+        state.apply_timeline_scroll_action(select_action);
+
+        let load_action = state
+            .scroll_tracker
+            .on_thread_loaded("conv-long", 25, false, 0.0, 0.0);
+        assert_eq!(load_action, ChatScrollAction::ScrollToBottom);
+        state.apply_timeline_scroll_action(load_action);
+        assert!(state.scroll_tracker.take_pending_scroll_to_bottom());
+
+        // Simulate scrolled-up reading position
+        state
+            .timeline_scroll_handle
+            .set_offset(point(px(0.0), px(-400.0)));
+        assert_eq!(state.timeline_scroll_metrics().0, -400.0);
+        assert_eq!(
+            state.scroll_tracker.on_stream_update(-400.0, 5_000.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert!(!state.scroll_tracker.is_pinned_to_bottom());
+
+        // Profile switch resets both scroll tracker and scroll handle offset to top.
+        state.reset_for_profile_switch();
+        assert!(state.scroll_tracker.is_pinned_to_bottom());
+        assert!(!state.scroll_tracker.has_pending_scroll_to_bottom());
+        assert_eq!(state.timeline_scroll_metrics().0, 0.0);
     }
 }
