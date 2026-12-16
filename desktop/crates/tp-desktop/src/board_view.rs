@@ -1,6 +1,6 @@
-use crate::shell::DesktopShell;
+use crate::shell::{DesktopShell, NavRoute};
 use crate::theme::{TpPalette, TpTheme};
-use crate::ui::{PillTone, pill_badge, server_color_badge};
+use crate::ui::{PillTone, format_relative_time, pill_badge, server_color_badge, text_secondary_size};
 use chrono::Utc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
@@ -9,13 +9,16 @@ use gpui_kit::component::{
     Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px, relative,
+    AnyElement, Context, Entity, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, hsla,
+    prelude::FluentBuilder as _, px, relative, rems,
 };
 use tp_core::{
     BoardColumnData, BoardColumnId, BoardItem, BoardMilestoneGroup, DONE_KEEP_DAYS, DashboardState,
-    ServerProfile, StageTone, Ticket, build_board_snapshot, compute_ticket_card_context,
-    encode_hash_segment, is_overdue, profile_web_url, project_label, stage_meta, verdict_meta,
+    Project, Review, ServerProfile, StageTone, Ticket, build_board_project_lanes,
+    build_board_snapshot, build_project_board_snapshot, compute_ticket_card_context,
+    encode_hash_segment, is_overdue, profile_web_url, project_label, resolve_ticket_project_id,
+    stage_meta, verdict_meta,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,9 +27,48 @@ pub enum BoardConfirmAction {
     Drop(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoardOverrideKind {
+    /// Override AI review verdict (`approve_ticket` with `override_review`).
+    ReviewOverride {
+        staging_branch: String,
+        verdict_label: String,
+    },
+    /// Ignore failing check gate and send to AI review (`override_checks`).
+    CheckIgnore { gate: String },
+    /// Approve with check override (`approve_ticket` with `override_checks`).
+    CheckOverrideApprove {
+        staging_branch: String,
+        gate: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardOverrideModal {
+    pub ticket_gid: String,
+    pub ticket_key: String,
+    pub pr_number: Option<i64>,
+    pub head_sha: Option<String>,
+    pub kind: BoardOverrideKind,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoardReviewModal {
+    pub ticket_key: String,
+    pub ticket_name: String,
+    pub pr_number: i64,
+    pub pr_url: String,
+    pub summary: Option<String>,
+    pub reviews: Vec<Review>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BoardViewState {
     pub project_filter: Option<String>,
+    pub split_by_project: bool,
     pub busy_ticket_gid: Option<String>,
     pub refreshing: bool,
     pub action_error: Option<String>,
@@ -34,11 +76,14 @@ pub struct BoardViewState {
     pub confirm_action: Option<BoardConfirmAction>,
     pub replying_ticket_gid: Option<String>,
     pub repo_picker_ticket_gid: Option<String>,
+    pub override_modal: Option<BoardOverrideModal>,
+    pub review_modal: Option<BoardReviewModal>,
 }
 
 impl BoardViewState {
     pub fn reset_for_profile_switch(&mut self) {
         self.project_filter = None;
+        self.split_by_project = false;
         self.busy_ticket_gid = None;
         self.refreshing = false;
         self.action_error = None;
@@ -46,10 +91,12 @@ impl BoardViewState {
         self.confirm_action = None;
         self.replying_ticket_gid = None;
         self.repo_picker_ticket_gid = None;
+        self.override_modal = None;
+        self.review_modal = None;
     }
 }
 
-fn tone_to_pill(tone: StageTone) -> PillTone {
+pub(crate) fn tone_to_pill(tone: StageTone) -> PillTone {
     match tone {
         StageTone::Neutral => PillTone::Neutral,
         StageTone::Primary => PillTone::Primary,
@@ -81,6 +128,37 @@ pub fn render_board_view(
     reply_input: &Entity<TextareaState>,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
+    render_board_inner(
+        shell,
+        profile,
+        None,
+        highlight_key,
+        highlight_gid,
+        reply_input,
+        cx,
+    )
+}
+
+pub fn render_project_board_view(
+    shell: &DesktopShell,
+    profile: Option<&ServerProfile>,
+    project: &Project,
+    reply_input: &Entity<TextareaState>,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    render_board_inner(shell, profile, Some(project), None, None, reply_input, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_board_inner(
+    shell: &DesktopShell,
+    profile: Option<&ServerProfile>,
+    scoped_project: Option<&Project>,
+    highlight_key: Option<&str>,
+    highlight_gid: Option<&str>,
+    reply_input: &Entity<TextareaState>,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
     let theme = TpTheme::global(cx).clone();
     let palette = theme.palette;
     let state = &shell.board_state;
@@ -91,58 +169,57 @@ pub fn render_board_view(
         .map(|k| format!("#board/{}", encode_hash_segment(k)))
         .unwrap_or_else(|| "#board".to_string());
     let board_web_url = profile.map(|p| profile_web_url(p, Some(&web_hash)));
-    let milestones_web_url = profile.map(|p| profile_web_url(p, Some("#milestones")));
 
-    let header = h_flex()
-        .w_full()
-        .flex_wrap()
-        .justify_between()
-        .items_center()
-        .gap_2()
-        .child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_bold()
-                        .text_color(palette.text_main)
-                        .child("보드"),
-                )
-                .when_some(profile, |row, p| {
-                    row.child(server_color_badge(p.display_name(), p.color, &palette))
-                }),
-        )
-        .child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    Button::new("board-refresh")
-                        .secondary()
-                        .small()
-                        .icon(IconName::RefreshCw)
-                        .loading(state.refreshing)
-                        .disabled(state.refreshing)
-                        .label("새로고침")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_board_state(cx);
-                        })),
-                )
-                .when_some(board_web_url, |row, url| {
-                    row.child(
-                        Button::new("board-open-web")
-                            .primary()
-                            .small()
-                            .icon(IconName::ExternalLink)
-                            .label("웹에서 열기")
-                            .on_click(move |_, _, cx| {
-                                cx.open_url(&url);
-                            }),
+    let header = scoped_project.is_none().then(|| {
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_2p5()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_bold()
+                            .text_color(palette.text_main)
+                            .child("보드"),
                     )
-                }),
-        );
+                    .when_some(profile, |row, p| {
+                        row.child(server_color_badge(p.display_name(), p.color, &palette))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("board-refresh")
+                            .secondary()
+                            .icon(IconName::RefreshCw)
+                            .loading(state.refreshing)
+                            .disabled(state.refreshing)
+                            .label("새로고침")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_board_state(cx);
+                            })),
+                    )
+                    .when_some(board_web_url, |row, url| {
+                        row.child(
+                            Button::new("board-open-web")
+                                .primary()
+                                .icon(IconName::ExternalLink)
+                                .label("웹에서 열기")
+                                .on_click(move |_, _, cx| {
+                                    cx.open_url(&url);
+                                }),
+                        )
+                    }),
+            )
+    });
 
     let Some(dashboard) = shell.dashboard_state.as_ref() else {
         let (title, detail, is_err) = match &shell.active_status_error {
@@ -161,9 +238,9 @@ pub fn render_board_view(
         return v_flex()
             .flex_1()
             .min_h_0()
-            .p_5()
+            .p_6()
             .gap_4()
-            .child(header)
+            .when_some(header, |col, h| col.child(h))
             .when_some(state.action_error.clone(), |col, err| {
                 col.child(
                     div()
@@ -171,9 +248,9 @@ pub fn render_board_view(
                         .border_1()
                         .border_color(palette.danger.s200)
                         .bg(palette.danger.s50)
-                        .px_3()
-                        .py_2()
-                        .text_xs()
+                        .px_3p5()
+                        .py_2p5()
+                        .text_size(text_secondary_size())
                         .text_color(palette.danger.s800)
                         .child(err),
                 )
@@ -181,8 +258,8 @@ pub fn render_board_view(
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(640.))
-                    .gap_2()
+                    .max_w(rems(42.))
+                    .gap_2p5()
                     .rounded_xl()
                     .border_1()
                     .border_color(if is_err {
@@ -191,10 +268,10 @@ pub fn render_board_view(
                         palette.border
                     })
                     .bg(palette.surface)
-                    .p_5()
+                    .p_6()
                     .child(
                         div()
-                            .text_sm()
+                            .text_base()
                             .font_semibold()
                             .text_color(if is_err {
                                 palette.danger.s700
@@ -203,54 +280,79 @@ pub fn render_board_view(
                             })
                             .child(title),
                     )
-                    .child(div().text_xs().text_color(palette.text_muted).child(detail)),
+                    .child(div().text_sm().text_color(palette.text_muted).child(detail)),
             )
             .into_any_element();
     };
 
     let now = Utc::now();
-    let snapshot = build_board_snapshot(dashboard, state.project_filter.as_deref(), now);
+    let snapshot = match scoped_project {
+        Some(project) => build_project_board_snapshot(dashboard, project, now),
+        None => build_board_snapshot(dashboard, state.project_filter.as_deref(), now),
+    };
 
-    // Project filter chips
+    // Project filter chips (global board) or hidden milestone link (project board)
     let mut filter_bar = h_flex().w_full().flex_wrap().items_center().gap_1p5();
-    filter_bar = filter_bar.child(filter_chip(
-        "board-proj-all",
-        "모든 프로젝트",
-        snapshot.selected_project.is_none(),
-        &palette,
-        cx.listener(|this, _, _, cx| {
-            this.set_board_project_filter(None, cx);
-        }),
-    ));
-    for (idx, proj) in snapshot.projects.iter().enumerate() {
-        let proj_name = proj.clone();
-        let active = snapshot.selected_project.as_deref() == Some(proj.as_str());
+    let mut has_filter_bar = false;
+    if scoped_project.is_none() {
+        has_filter_bar = true;
         filter_bar = filter_bar.child(filter_chip(
-            ("board-proj", idx),
-            proj,
-            active,
+            "board-proj-all",
+            "모든 프로젝트",
+            snapshot.selected_project.is_none(),
             &palette,
-            cx.listener(move |this, _, _, cx| {
-                this.set_board_project_filter(Some(proj_name.clone()), cx);
+            cx.listener(|this, _, _, cx| {
+                this.set_board_project_filter(None, cx);
             }),
         ));
+        for (idx, proj) in snapshot.projects.iter().enumerate() {
+            let proj_name = proj.clone();
+            let active = snapshot.selected_project.as_deref() == Some(proj.as_str());
+            filter_bar = filter_bar.child(filter_chip(
+                ("board-proj", idx),
+                proj,
+                active,
+                &palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.set_board_project_filter(Some(proj_name.clone()), cx);
+                }),
+            ));
+        }
+        filter_bar = filter_bar.child(
+            Button::new("board-split-toggle")
+                .secondary()
+                .small()
+                .label(if state.split_by_project {
+                    "한 보드로 보기"
+                } else {
+                    "프로젝트별로 나눠 보기"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.board_state.split_by_project = !this.board_state.split_by_project;
+                    cx.notify();
+                })),
+        );
     }
-    if snapshot.summary.hidden_milestone_subtasks > 0
-        && let Some(ms_url) = milestones_web_url
-    {
+    if snapshot.summary.hidden_milestone_subtasks > 0 {
+        has_filter_bar = true;
         let label = format!(
-            "마일스톤 하위작업 {}개 (웹에서 열기)",
+            "마일스톤 하위작업 {}개 보기",
             snapshot.summary.hidden_milestone_subtasks
         );
         filter_bar = filter_bar.child(
             Button::new("board-hidden-ms")
                 .link()
-                .xsmall()
-                .icon(IconName::ExternalLink)
+                .small()
+                .icon(IconName::Network)
                 .label(label)
-                .on_click(move |_, _, cx| {
-                    cx.open_url(&ms_url);
-                }),
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_route(
+                        NavRoute::Milestones {
+                            milestone_gid: None,
+                        },
+                        cx,
+                    );
+                })),
         );
     }
 
@@ -268,19 +370,19 @@ pub fn render_board_view(
             .border_1()
             .border_color(palette.danger.s200)
             .bg(palette.danger.s50)
-            .px_3()
-            .py_2()
+            .px_3p5()
+            .py_2p5()
             .child(
                 div()
                     .flex_1()
-                    .text_xs()
+                    .text_size(text_secondary_size())
                     .text_color(palette.danger.s800)
                     .child(msg.clone()),
             )
             .child(
                 Button::new("board-err-dismiss")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .label("닫기")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.board_state.action_error = None;
@@ -299,19 +401,19 @@ pub fn render_board_view(
             .border_1()
             .border_color(palette.success.s200)
             .bg(palette.success.s50)
-            .px_3()
-            .py_2()
+            .px_3p5()
+            .py_2p5()
             .child(
                 div()
                     .flex_1()
-                    .text_xs()
+                    .text_size(text_secondary_size())
                     .text_color(palette.success.s800)
                     .child(msg.clone()),
             )
             .child(
                 Button::new("board-notice-dismiss")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .label("닫기")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.board_state.action_notice = None;
@@ -320,59 +422,132 @@ pub fn render_board_view(
             )
     });
 
-    // Horizontal scrolling kanban columns
-    let mut columns_row = h_flex()
-        .id("board-columns-scroll")
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .items_start()
-        .gap_3()
-        .pb_3()
-        .overflow_x_scrollbar();
+    // Horizontal scrolling kanban columns (or project-split lanes)
+    let board_content: AnyElement = if scoped_project.is_none() && state.split_by_project {
+        let lanes = build_board_project_lanes(&snapshot);
+        let mut lanes_col = v_flex()
+            .id("board-lanes-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scrollbar()
+            .gap_5()
+            .pb_4();
+        for (lane_idx, lane) in lanes.iter().enumerate() {
+            let mut lane_row = h_flex()
+                .id(("board-lane-cols", lane_idx))
+                .w_full()
+                .items_start()
+                .gap_3p5()
+                .pb_2()
+                .overflow_x_scrollbar();
+            for (col_idx, col) in lane.columns.iter().enumerate() {
+                lane_row = lane_row.child(render_board_column(
+                    lane_idx * 100 + col_idx,
+                    col,
+                    dashboard,
+                    &shell.chat_state.projects,
+                    profile,
+                    state,
+                    false,
+                    highlight_key,
+                    highlight_gid,
+                    reply_input,
+                    now,
+                    &theme,
+                    cx,
+                ));
+            }
+            lanes_col = lanes_col.child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .px_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_bold()
+                                    .text_color(palette.text_main)
+                                    .child(lane.project.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(format!("{}개", lane.total_count)),
+                            ),
+                    )
+                    .child(lane_row),
+            );
+        }
+        lanes_col.into_any_element()
+    } else {
+        let mut columns_row = h_flex()
+            .id("board-columns-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .items_start()
+            .gap_3p5()
+            .pb_3()
+            .overflow_x_scrollbar();
 
-    for (col_idx, col) in snapshot.columns.iter().enumerate() {
-        columns_row = columns_row.child(render_board_column(
-            col_idx,
-            col,
-            dashboard,
-            profile,
-            state,
-            snapshot.selected_project.is_none(),
-            highlight_key,
-            highlight_gid,
-            reply_input,
-            now,
-            &theme,
-            cx,
-        ));
-    }
+        for (col_idx, col) in snapshot.columns.iter().enumerate() {
+            columns_row = columns_row.child(render_board_column(
+                col_idx,
+                col,
+                dashboard,
+                &shell.chat_state.projects,
+                profile,
+                state,
+                snapshot.selected_project.is_none(),
+                highlight_key,
+                highlight_gid,
+                reply_input,
+                now,
+                &theme,
+                cx,
+            ));
+        }
+        columns_row.into_any_element()
+    };
 
     v_flex()
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .p_5()
-        .gap_3()
-        .child(header)
-        .child(filter_bar)
+        .p_6()
+        .gap_4()
+        .when_some(header, |col, h| col.child(h))
+        .when(has_filter_bar, |col| col.child(filter_bar))
         .child(summary_bar)
         .when_some(error_banner, |col, b| col.child(b))
         .when_some(notice_banner, |col, b| col.child(b))
         .when(!snapshot.has_any_tracked_tickets, |col| {
+            let empty_msg = match scoped_project {
+                Some(proj) => format!(
+                    "'{}' 프로젝트에 추적 중인 티켓이 아직 없어요.",
+                    proj.name
+                ),
+                None => "아직 작업 대기열에 들어온 티켓이 없어요. 프로젝트의 티켓 출처와 작업 태그를 확인하세요.".to_string(),
+            };
             col.child(
                 div()
                     .rounded_xl()
                     .border_1()
                     .border_color(palette.border)
                     .bg(palette.surface)
-                    .p_4()
-                    .text_xs()
+                    .p_5()
+                    .text_sm()
                     .text_color(palette.text_muted)
-                    .child("아직 작업 대기열에 들어온 티켓이 없어요. 프로젝트의 티켓 출처와 작업 태그를 확인하세요."),
+                    .child(empty_msg),
             )
         })
-        .child(columns_row)
+        .child(board_content)
         .into_any_element()
 }
 
@@ -383,7 +558,7 @@ fn render_summary_bar(
 ) -> AnyElement {
     let mut bar = h_flex()
         .w_full()
-        .h(px(10.))
+        .h(rems(0.65))
         .rounded_full()
         .bg(palette.grey.s100)
         .overflow_hidden();
@@ -402,10 +577,10 @@ fn render_summary_bar(
         }
     }
 
-    let mut legend = h_flex().flex_wrap().items_center().gap_x_4().gap_y_1();
+    let mut legend = h_flex().flex_wrap().items_center().gap_x_4().gap_y_1p5();
     legend = legend.child(
         div()
-            .text_xs()
+            .text_size(text_secondary_size())
             .font_semibold()
             .text_color(palette.text_main)
             .child(format!("추적 중 {}", summary.tracked_total)),
@@ -415,11 +590,11 @@ fn render_summary_bar(
             h_flex()
                 .gap_1p5()
                 .items_center()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.text_muted)
                 .child(
                     div()
-                        .size(px(8.))
+                        .size(rems(0.55))
                         .rounded_full()
                         .bg(column_bar_color(col.id, palette)),
                 )
@@ -437,16 +612,16 @@ fn render_summary_bar(
         .w_full()
         .flex_wrap()
         .items_center()
-        .gap_5()
+        .gap_6()
         .rounded_xl()
         .border_1()
         .border_color(palette.border)
         .bg(palette.surface)
-        .px_4()
-        .py_3()
+        .px_5()
+        .py_4()
         .child(
             h_flex()
-                .gap_5()
+                .gap_6()
                 .flex_shrink_0()
                 .child(metric_cell(
                     "가져온 미완료 티켓",
@@ -478,8 +653,8 @@ fn render_summary_bar(
         .child(
             v_flex()
                 .flex_1()
-                .min_w(px(260.))
-                .gap_2()
+                .min_w(rems(17.))
+                .gap_2p5()
                 .child(bar)
                 .child(legend),
         )
@@ -488,17 +663,17 @@ fn render_summary_bar(
 
 fn metric_cell(label: &str, value: usize, value_color: Hsla, palette: &TpPalette) -> AnyElement {
     v_flex()
-        .gap_0p5()
+        .gap_1()
         .child(
             div()
-                .text_xl()
+                .text_2xl()
                 .font_bold()
                 .text_color(value_color)
                 .child(value.to_string()),
         )
         .child(
             div()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.text_muted)
                 .child(label.to_string()),
         )
@@ -510,6 +685,7 @@ fn render_board_column(
     col_idx: usize,
     col: &BoardColumnData,
     dashboard: &DashboardState,
+    projects: &[Project],
     profile: Option<&ServerProfile>,
     state: &BoardViewState,
     show_project_badge: bool,
@@ -527,14 +703,14 @@ fn render_board_column(
         .flex_1()
         .min_h_0()
         .overflow_y_scrollbar()
-        .gap_2();
+        .gap_2p5();
 
     if col.items.is_empty() {
         cards = cards.child(
             div()
-                .py_6()
+                .py_8()
                 .text_center()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.text_muted)
                 .child("없음"),
         );
@@ -544,7 +720,7 @@ fn render_board_column(
             match item {
                 BoardItem::Milestone(group) => {
                     cards = cards.child(render_milestone_card(
-                        card_id, group, profile, now, &palette,
+                        card_id, group, now, &palette, cx,
                     ));
                 }
                 BoardItem::Ticket(ticket) => {
@@ -554,6 +730,7 @@ fn render_board_column(
                         card_id,
                         ticket,
                         dashboard,
+                        projects,
                         profile,
                         state,
                         show_project_badge,
@@ -573,7 +750,7 @@ fn render_board_column(
             div()
                 .px_1()
                 .pt_1()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.text_muted)
                 .child(format!(
                     "{DONE_KEEP_DAYS}일 지난 완료 {}개 숨김",
@@ -583,14 +760,14 @@ fn render_board_column(
     }
 
     v_flex()
-        .w(px(286.))
+        .w(rems(20.0))
         .flex_shrink_0()
         .h_full()
         .max_h_full()
         .rounded_xl()
         .bg(palette.grey.s100)
-        .p_3()
-        .gap_2p5()
+        .p_3p5()
+        .gap_3()
         .child(
             h_flex()
                 .justify_between()
@@ -598,17 +775,17 @@ fn render_board_column(
                 .px_1()
                 .child(
                     h_flex()
-                        .gap_1p5()
+                        .gap_2()
                         .items_center()
                         .child(
                             div()
-                                .size(px(8.))
+                                .size(rems(0.55))
                                 .rounded_full()
                                 .bg(column_bar_color(col.id, &palette)),
                         )
                         .child(
                             div()
-                                .text_sm()
+                                .text_base()
                                 .font_semibold()
                                 .text_color(palette.text_main)
                                 .child(col.title),
@@ -616,7 +793,7 @@ fn render_board_column(
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(text_secondary_size())
                         .font_semibold()
                         .text_color(palette.text_muted)
                         .child(col.items.len().to_string()),
@@ -629,16 +806,13 @@ fn render_board_column(
 fn render_milestone_card(
     card_id: usize,
     group: &BoardMilestoneGroup,
-    profile: Option<&ServerProfile>,
     now: chrono::DateTime<Utc>,
     palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let (stage_label, stage_tone) = stage_meta(&group.stage);
     let overdue = is_overdue(group.due_on.as_deref(), now);
-    let ms_hash = format!("#milestones/{}", encode_hash_segment(&group.parent_gid));
-    let web_url = profile
-        .map(|p| profile_web_url(p, Some(&ms_hash)))
-        .or_else(|| group.url.clone());
+    let parent_gid = group.parent_gid.clone();
 
     let mut top_row = h_flex().flex_wrap().items_center().gap_1p5();
     if let Some(ext_url) = group.url.clone() {
@@ -647,7 +821,7 @@ fn render_milestone_card(
             div()
                 .id(("ms-key-link", card_id))
                 .cursor_pointer()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .font_semibold()
                 .text_color(palette.primary)
                 .on_click(move |_, _, cx| {
@@ -658,7 +832,7 @@ fn render_milestone_card(
     } else {
         top_row = top_row.child(
             div()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .font_semibold()
                 .text_color(palette.text_muted)
                 .child(group.key.clone()),
@@ -673,7 +847,7 @@ fn render_milestone_card(
     if let Some(due) = &group.due_on {
         top_row = top_row.child(
             div()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(if overdue {
                     palette.danger.s700
                 } else {
@@ -683,7 +857,7 @@ fn render_milestone_card(
         );
     }
 
-    let mut badges_row = h_flex().flex_wrap().items_center().gap_1();
+    let mut badges_row = h_flex().flex_wrap().items_center().gap_1p5();
     for badge in &group.repo_badges {
         badges_row = badges_row.child(pill_badge(
             badge.label.clone(),
@@ -694,7 +868,7 @@ fn render_milestone_card(
     }
 
     v_flex()
-        .gap_2()
+        .gap_2p5()
         .rounded_xl()
         .border_1()
         .border_color(if group.stage == "ms_hold" {
@@ -703,7 +877,7 @@ fn render_milestone_card(
             palette.primary_scale.s200
         })
         .bg(palette.surface)
-        .p_3()
+        .p_4()
         .child(top_row)
         .child(
             div()
@@ -713,30 +887,34 @@ fn render_milestone_card(
                 .child(group.title.clone()),
         )
         .when(!group.repo_badges.is_empty(), |col| col.child(badges_row))
-        .when_some(web_url, |col, url| {
+        .child({
             let btn = if group.stage == "ms_hold" {
-                Button::new(("ms-open-web", card_id)).primary()
+                Button::new(("ms-open-detail", card_id)).primary()
             } else {
-                Button::new(("ms-open-web", card_id)).secondary()
+                Button::new(("ms-open-detail", card_id)).secondary()
             };
-            col.child(
-                btn.xsmall()
-                    .w_full()
-                    .icon(IconName::ExternalLink)
-                    .label("웹에서 열기")
-                    .on_click(move |_, _, cx| {
-                        cx.open_url(&url);
-                    }),
-            )
+            btn.small()
+                .w_full()
+                .icon(IconName::Network)
+                .label("마일스톤 열기")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_route(
+                        NavRoute::Milestones {
+                            milestone_gid: Some(parent_gid.clone()),
+                        },
+                        cx,
+                    );
+                }))
         })
         .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_ticket_card(
+pub(crate) fn render_ticket_card(
     card_id: usize,
     ticket: &Ticket,
     dashboard: &DashboardState,
+    projects: &[Project],
     profile: Option<&ServerProfile>,
     state: &BoardViewState,
     show_project_badge: bool,
@@ -759,7 +937,7 @@ fn render_ticket_card(
             div()
                 .id(("ticket-key-link", card_id))
                 .cursor_pointer()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .font_semibold()
                 .text_color(palette.primary)
                 .on_click(move |_, _, cx| {
@@ -770,7 +948,7 @@ fn render_ticket_card(
     } else {
         top_row = top_row.child(
             div()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .font_semibold()
                 .text_color(palette.text_muted)
                 .child(ticket.key.clone()),
@@ -785,7 +963,7 @@ fn render_ticket_card(
     if let Some(due) = &ticket.due_on {
         top_row = top_row.child(
             div()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(if overdue {
                     palette.danger.s700
                 } else {
@@ -817,13 +995,13 @@ fn render_ticket_card(
         } else {
             PillTone::Neutral
         };
-        let mut row = h_flex().flex_wrap().items_center().gap_1();
+        let mut row = h_flex().flex_wrap().items_center().gap_1p5();
         row = row
             .child(
                 div()
                     .id(("ticket-pr-link", card_id))
                     .cursor_pointer()
-                    .text_xs()
+                    .text_size(text_secondary_size())
                     .font_medium()
                     .text_color(palette.primary)
                     .on_click(move |_, _, cx| {
@@ -869,7 +1047,59 @@ fn render_ticket_card(
                 None,
             ));
         }
-        row
+
+        let review_summary = pr
+            .latest_review_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let has_review_info =
+            review_summary.is_some() || pr.head_ai_verdict.is_some() || pr.head_verdict.is_some();
+        let pr_url_review = pr.url.clone();
+        let pr_num_review = pr.number;
+        let t_key_review = ticket.key.clone();
+        let t_name_review = ticket.name.clone();
+        let summary_for_modal = review_summary.clone();
+
+        v_flex()
+            .gap_1()
+            .child(row)
+            .when_some(review_summary, |col, summary| {
+                col.child(
+                    div()
+                        .rounded_md()
+                        .bg(palette.grey.s50)
+                        .px_2()
+                        .py_1()
+                        .text_size(rems(0.72))
+                        .text_color(palette.text_muted)
+                        .truncate()
+                        .child(summary),
+                )
+            })
+            .when(has_review_info, |col| {
+                col.child(
+                    div()
+                        .id(("ticket-review-detail", card_id))
+                        .cursor_pointer()
+                        .text_size(rems(0.72))
+                        .font_medium()
+                        .text_color(palette.primary)
+                        .hover(|s| s.underline())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_board_review_modal(
+                                t_key_review.clone(),
+                                t_name_review.clone(),
+                                pr_num_review,
+                                pr_url_review.clone(),
+                                summary_for_modal.clone(),
+                                cx,
+                            );
+                        }))
+                        .child("리뷰 상세 보기"),
+                )
+            })
     });
 
     let block_reason_box = (ctx.is_blocked && ctx.block_reason.is_some()).then(|| {
@@ -878,15 +1108,15 @@ fn render_ticket_card(
             .border_1()
             .border_color(palette.danger.s200)
             .bg(palette.danger.s50)
-            .px_2p5()
-            .py_1p5()
-            .text_xs()
+            .px_3()
+            .py_2()
+            .text_size(text_secondary_size())
             .text_color(palette.danger.s800)
             .child(ctx.block_reason.clone().unwrap_or_default())
     });
 
     // Build actions area
-    let mut actions = v_flex().gap_1p5().pt_1();
+    let mut actions = v_flex().gap_2().pt_1();
 
     // 1. Repo selector (`assign`)
     if !ctx.repo_options.is_empty() {
@@ -900,7 +1130,7 @@ fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-repo-toggle", card_id))
                 .secondary()
-                .xsmall()
+                .small()
                 .w_full()
                 .disabled(is_busy)
                 .label(if picker_open {
@@ -919,14 +1149,14 @@ fn render_ticket_card(
                 .border_1()
                 .border_color(palette.border)
                 .bg(palette.grey.s50)
-                .p_1p5();
+                .p_2();
             for (opt_idx, opt) in ctx.repo_options.iter().enumerate() {
                 let gid_assign = ticket.gid.clone();
                 let repo_val = opt.value.clone();
                 list = list.child(
                     Button::new(("ticket-repo-opt", card_id * 100 + opt_idx))
                         .ghost()
-                        .xsmall()
+                        .small()
                         .w_full()
                         .disabled(is_busy)
                         .label(opt.label.clone())
@@ -951,25 +1181,25 @@ fn render_ticket_card(
             let gid_ok = ticket.gid.clone();
             actions = actions.child(
                 v_flex()
-                    .gap_1p5()
+                    .gap_2()
                     .rounded_lg()
                     .border_1()
                     .border_color(palette.primary_scale.s200)
                     .bg(palette.primary_scale.s50)
-                    .p_2()
+                    .p_2p5()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_secondary_size())
                             .text_color(palette.text_main)
                             .child(format!("{stg} 브랜치로 머지 승인할까요?")),
                     )
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .child(
                                 Button::new(("ticket-approve-confirm", card_id))
                                     .primary()
-                                    .xsmall()
+                                    .small()
                                     .flex_1()
                                     .loading(is_busy)
                                     .disabled(is_busy)
@@ -981,7 +1211,7 @@ fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-approve-cancel-dlg", card_id))
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .label("취소")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.board_state.confirm_action = None;
@@ -995,7 +1225,7 @@ fn render_ticket_card(
             actions = actions.child(
                 Button::new(("ticket-approve", card_id))
                     .primary()
-                    .xsmall()
+                    .small()
                     .w_full()
                     .disabled(is_busy)
                     .icon(IconName::Check)
@@ -1012,7 +1242,7 @@ fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-approve-cancel", card_id))
                 .secondary()
-                .xsmall()
+                .small()
                 .w_full()
                 .loading(is_busy)
                 .disabled(is_busy)
@@ -1021,24 +1251,129 @@ fn render_ticket_card(
                     this.approve_board_ticket(&gid_cancel, true, cx);
                 })),
         );
-    } else if (ctx.can_approve_with_check_override || ctx.can_approve_with_review_override)
-        && let Some(url) = profile.map(|p| profile_web_url(p, Some(&ctx.web_hash)))
+    } else if ctx.can_approve_with_check_override
+        && let Some(stg) = ctx.staging_branch.clone()
+        && let Some(gate) = ctx.check_gate.clone()
     {
-        let note = if let Some(gate) = &ctx.check_gate {
-            format!("검사 게이트({gate}) — 웹에서 예외 승인")
-        } else {
-            "웹에서 예외 승인".to_string()
-        };
+        let gid_ov = ticket.gid.clone();
+        let key_ov = ticket.key.clone();
+        let pr_num = ctx.latest_pr.as_ref().map(|p| p.number);
+        let head_sha = ctx.latest_pr.as_ref().and_then(|p| p.head_sha.clone());
         actions = actions.child(
-            Button::new(("ticket-override-web", card_id))
+            Button::new(("ticket-check-override-approve", card_id))
                 .secondary()
-                .xsmall()
+                .small()
                 .w_full()
-                .icon(IconName::ExternalLink)
-                .label(note)
-                .on_click(move |_, _, cx| {
-                    cx.open_url(&url);
-                }),
+                .disabled(is_busy)
+                .label("사유 적고 예외 승인…")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_board_override_modal(
+                        BoardOverrideModal {
+                            ticket_gid: gid_ov.clone(),
+                            ticket_key: key_ov.clone(),
+                            pr_number: pr_num,
+                            head_sha: head_sha.clone(),
+                            kind: BoardOverrideKind::CheckOverrideApprove {
+                                staging_branch: stg.clone(),
+                                gate: gate.clone(),
+                            },
+                            error: None,
+                        },
+                        window,
+                        cx,
+                    );
+                })),
+        );
+    }
+
+    // 2b. Override AI review verdict ("사유 적고 승인…")
+    if ctx.can_approve_with_review_override
+        && let Some(stg) = ctx.staging_branch.clone()
+    {
+        let verdict_label = ctx
+            .latest_pr
+            .as_ref()
+            .and_then(|p| p.head_ai_verdict.as_deref())
+            .and_then(verdict_meta)
+            .map(|(l, _)| l.to_string())
+            .unwrap_or_else(|| "수정 필요".to_string());
+        let gid_ov = ticket.gid.clone();
+        let key_ov = ticket.key.clone();
+        let pr_num = ctx.latest_pr.as_ref().map(|p| p.number);
+        let head_sha = ctx.latest_pr.as_ref().and_then(|p| p.head_sha.clone());
+        actions = actions.child(
+            Button::new(("ticket-review-override", card_id))
+                .secondary()
+                .small()
+                .w_full()
+                .disabled(is_busy)
+                .label("사유 적고 승인…")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_board_override_modal(
+                        BoardOverrideModal {
+                            ticket_gid: gid_ov.clone(),
+                            ticket_key: key_ov.clone(),
+                            pr_number: pr_num,
+                            head_sha: head_sha.clone(),
+                            kind: BoardOverrideKind::ReviewOverride {
+                                staging_branch: stg.clone(),
+                                verdict_label: verdict_label.clone(),
+                            },
+                            error: None,
+                        },
+                        window,
+                        cx,
+                    );
+                })),
+        );
+    }
+
+    // 2c. Ignore failing check gate ("사유 적고 검사 무시…")
+    if ctx.can_ignore_checks
+        && let Some(gate) = ctx.check_gate.clone()
+    {
+        let gid_ov = ticket.gid.clone();
+        let key_ov = ticket.key.clone();
+        let pr_num = ctx.latest_pr.as_ref().map(|p| p.number);
+        let head_sha = ctx.latest_pr.as_ref().and_then(|p| p.head_sha.clone());
+        actions = actions.child(
+            Button::new(("ticket-check-ignore", card_id))
+                .secondary()
+                .small()
+                .w_full()
+                .disabled(is_busy)
+                .label("사유 적고 검사 무시…")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_board_override_modal(
+                        BoardOverrideModal {
+                            ticket_gid: gid_ov.clone(),
+                            ticket_key: key_ov.clone(),
+                            pr_number: pr_num,
+                            head_sha: head_sha.clone(),
+                            kind: BoardOverrideKind::CheckIgnore { gate: gate.clone() },
+                            error: None,
+                        },
+                        window,
+                        cx,
+                    );
+                })),
+        );
+    }
+
+    // 2d. Open blocked history timeline directly for blocked tickets that map to a project
+    if ctx.is_blocked
+        && let Some(pid_hist) = resolve_ticket_project_id(dashboard, projects, ticket)
+    {
+        let gid_hist = ticket.gid.clone();
+        actions = actions.child(
+            Button::new(("ticket-open-blocked-timeline", card_id))
+                .primary()
+                .small()
+                .w_full()
+                .label("막힘 이력 · 답장 열기")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_blocked_ticket(Some(pid_hist.clone()), gid_hist.clone(), cx);
+                })),
         );
     }
 
@@ -1049,20 +1384,20 @@ fn render_ticket_card(
             let gid_send = ticket.gid.clone();
             actions = actions.child(
                 v_flex()
-                    .gap_1p5()
+                    .gap_2()
                     .rounded_lg()
                     .border_1()
                     .border_color(palette.border)
                     .bg(palette.grey.s50)
-                    .p_2()
-                    .child(Textarea::new(reply_input).h(px(68.)))
+                    .p_2p5()
+                    .child(Textarea::new(reply_input).h(rems(5.)))
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .child(
                                 Button::new(("ticket-reply-send", card_id))
                                     .primary()
-                                    .xsmall()
+                                    .small()
                                     .flex_1()
                                     .loading(is_busy)
                                     .disabled(is_busy)
@@ -1074,7 +1409,7 @@ fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-reply-close", card_id))
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .label("닫기")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.board_state.replying_ticket_gid = None;
@@ -1088,7 +1423,7 @@ fn render_ticket_card(
             actions = actions.child(
                 Button::new(("ticket-reply-open", card_id))
                     .primary()
-                    .xsmall()
+                    .small()
                     .w_full()
                     .disabled(is_busy)
                     .label("막힘 답장 입력")
@@ -1102,14 +1437,14 @@ fn render_ticket_card(
         actions = actions
             .child(
                 div()
-                    .text_xs()
+                    .text_size(text_secondary_size())
                     .text_color(palette.text_muted)
                     .child("답장 보냄 · 재실행 대기"),
             )
             .child(
                 Button::new(("ticket-reply-cancel", card_id))
                     .secondary()
-                    .xsmall()
+                    .small()
                     .w_full()
                     .loading(is_busy)
                     .disabled(is_busy)
@@ -1126,7 +1461,7 @@ fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-skip", card_id))
                 .secondary()
-                .xsmall()
+                .small()
                 .w_full()
                 .loading(is_busy)
                 .disabled(is_busy)
@@ -1140,7 +1475,7 @@ fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-unskip", card_id))
                 .secondary()
-                .xsmall()
+                .small()
                 .w_full()
                 .loading(is_busy)
                 .disabled(is_busy)
@@ -1161,25 +1496,25 @@ fn render_ticket_card(
             let gid_drop = ticket.gid.clone();
             actions = actions.child(
                 v_flex()
-                    .gap_1p5()
+                    .gap_2()
                     .rounded_lg()
                     .border_1()
                     .border_color(palette.danger.s200)
                     .bg(palette.danger.s50)
-                    .p_2()
+                    .p_2p5()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_secondary_size())
                             .text_color(palette.danger.s800)
                             .child("이 작업을 그만두고 건너뜀으로 옮길까요?"),
                     )
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .child(
                                 Button::new(("ticket-drop-confirm", card_id))
                                     .danger()
-                                    .xsmall()
+                                    .small()
                                     .flex_1()
                                     .loading(is_busy)
                                     .disabled(is_busy)
@@ -1191,7 +1526,7 @@ fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-drop-cancel", card_id))
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .label("취소")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.board_state.confirm_action = None;
@@ -1205,7 +1540,7 @@ fn render_ticket_card(
             actions = actions.child(
                 Button::new(("ticket-drop", card_id))
                     .secondary()
-                    .xsmall()
+                    .small()
                     .w_full()
                     .disabled(is_busy)
                     .label("그만두기")
@@ -1228,7 +1563,7 @@ fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-open-web", card_id))
                 .ghost()
-                .xsmall()
+                .small()
                 .w_full()
                 .icon(IconName::ExternalLink)
                 .label(open_label)
@@ -1239,7 +1574,7 @@ fn render_ticket_card(
     }
 
     v_flex()
-        .gap_2()
+        .gap_2p5()
         .rounded_xl()
         .border_1()
         .border_color(if highlighted {
@@ -1248,7 +1583,7 @@ fn render_ticket_card(
             palette.border
         })
         .bg(palette.surface)
-        .p_3()
+        .p_4()
         .child(top_row)
         .child(
             div()
@@ -1263,7 +1598,7 @@ fn render_ticket_card(
         .into_any_element()
 }
 
-fn filter_chip(
+pub(crate) fn filter_chip(
     id: impl Into<gpui_kit::ElementId>,
     label: &str,
     active: bool,
@@ -1290,11 +1625,395 @@ fn filter_chip(
         } else {
             palette.text_muted
         })
-        .px_2p5()
-        .py_1()
-        .text_xs()
+        .px_3()
+        .py_1p5()
+        .text_size(text_secondary_size())
         .font_semibold()
         .on_click(on_click)
         .child(label.to_string())
+        .into_any_element()
+}
+
+pub fn render_board_override_modal(
+    modal: &BoardOverrideModal,
+    reason_input: &Entity<TextareaState>,
+    busy: bool,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let short_sha = modal
+        .head_sha
+        .as_deref()
+        .map(|s| s.chars().take(7).collect::<String>())
+        .unwrap_or_else(|| "HEAD".to_string());
+    let pr_label = modal
+        .pr_number
+        .map(|n| format!("PR #{n}"))
+        .unwrap_or_else(|| modal.ticket_key.clone());
+
+    let (title, badge_text, description, confirm_label) = match &modal.kind {
+        BoardOverrideKind::ReviewOverride {
+            staging_branch,
+            verdict_label,
+        } => (
+            format!("{} 사유 적고 승인", modal.ticket_key),
+            format!("AI 판정: {verdict_label}"),
+            format!(
+                "{pr_label}을 {staging_branch}에 예외 승인할까요? 이 커밋({short_sha})에만 적용되고 PR 코멘트에도 남겨요."
+            ),
+            "예외 승인",
+        ),
+        BoardOverrideKind::CheckIgnore { gate } => (
+            format!("{} 사유 적고 검사 무시", modal.ticket_key),
+            format!("검사 게이트: {gate}"),
+            format!(
+                "이 커밋({short_sha})을 에이전트에게 돌려보내지 않고 AI 리뷰로 넘길까요? 머지는 AI '괜찮음' 판정 뒤 승인 버튼으로 해요."
+            ),
+            "검사 무시",
+        ),
+        BoardOverrideKind::CheckOverrideApprove {
+            staging_branch,
+            gate,
+        } => (
+            format!("{} 사유 적고 예외 승인", modal.ticket_key),
+            format!("검사 게이트: {gate}"),
+            format!(
+                "{pr_label}의 검사 게이트를 무시하고 {staging_branch}에 머지 승인할까요? 이 커밋({short_sha})에만 적용돼요."
+            ),
+            "예외 승인",
+        ),
+    };
+
+    let card = v_flex()
+        .id("board-override-modal-card")
+        .w(rems(32.0))
+        .max_w(px(560.0))
+        .rounded_xl()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .shadow_xl()
+        .p_5()
+        .gap_3()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_base()
+                        .font_bold()
+                        .text_color(palette.text_main)
+                        .child(title),
+                )
+                .child(pill_badge(badge_text, PillTone::Warning, palette, None)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.text_muted)
+                .child(description),
+        )
+        .child(Textarea::new(reason_input).h(rems(5.5)))
+        .when_some(modal.error.clone(), |col, err| {
+            col.child(
+                div()
+                    .text_xs()
+                    .text_color(palette.danger.s700)
+                    .child(err),
+            )
+        })
+        .child(
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("board-override-cancel")
+                        .secondary()
+                        .small()
+                        .disabled(busy)
+                        .label("취소")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.board_state.override_modal = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("board-override-submit")
+                        .primary()
+                        .small()
+                        .loading(busy)
+                        .disabled(busy)
+                        .label(confirm_label)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_board_override_modal(window, cx);
+                        })),
+                ),
+        );
+
+    div()
+        .id("board-override-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_4()
+        .bg(hsla(0.0, 0.0, 0.0, 0.42))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                if this.board_state.busy_ticket_gid.is_none() {
+                    this.board_state.override_modal = None;
+                    cx.notify();
+                }
+            }),
+        )
+        .child(card)
+        .into_any_element()
+}
+
+pub fn render_board_review_modal(
+    modal: &BoardReviewModal,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let pr_url = modal.pr_url.clone();
+
+    let mut body_col = v_flex()
+        .id("board-review-modal-scroll")
+        .flex_1()
+        .min_h_0()
+        .max_h(rems(28.0))
+        .overflow_y_scrollbar()
+        .gap_3();
+
+    if let Some(summary) = modal.summary.as_ref() {
+        body_col = body_col.child(
+            v_flex()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.background)
+                .p_3()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(palette.text_muted)
+                        .child("최신 리뷰 요약"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(palette.text_main)
+                        .child(summary.clone()),
+                ),
+        );
+    }
+
+    if modal.loading {
+        body_col = body_col.child(
+            div()
+                .py_4()
+                .text_sm()
+                .text_color(palette.text_muted)
+                .child("리뷰 이력을 불러오는 중…"),
+        );
+    } else if let Some(err) = modal.error.as_ref() {
+        body_col = body_col.child(
+            div()
+                .text_xs()
+                .text_color(palette.danger.s700)
+                .child(format!("리뷰 목록을 불러오지 못했어요: {err}")),
+        );
+    } else if modal.reviews.is_empty() {
+        body_col = body_col.child(
+            div()
+                .py_4()
+                .text_sm()
+                .text_color(palette.text_muted)
+                .child("저장된 상세 리뷰 기록이 없어요."),
+        );
+    } else {
+        for (idx, rev) in modal.reviews.iter().enumerate() {
+            let v_badge = verdict_meta(&rev.verdict)
+                .map(|(lbl, tone)| pill_badge(lbl, tone_to_pill(tone), palette, None));
+            let comment_url = rev
+                .comment_url
+                .as_ref()
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .cloned();
+            let sha = rev
+                .head_sha
+                .as_deref()
+                .map(|s| s.chars().take(7).collect::<String>());
+            body_col = body_col.child(
+                v_flex()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .p_3()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when_some(v_badge, |row, b| row.child(b))
+                                    .when_some(rev.source.as_ref(), |row, src| {
+                                        row.child(pill_badge(
+                                            src.clone(),
+                                            PillTone::Neutral,
+                                            palette,
+                                            None,
+                                        ))
+                                    })
+                                    .when_some(sha, |row, s| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.text_muted)
+                                                .child(s),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .child(format_relative_time(&rev.created_at)),
+                                    )
+                                    .when_some(comment_url, |row, url| {
+                                        row.child(
+                                            div()
+                                                .id(("review-modal-comment-link", idx))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(palette.primary)
+                                                .hover(|s| s.underline())
+                                                .on_click(move |_, _, cx| cx.open_url(&url))
+                                                .child("코멘트 열기"),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when(!rev.summary.trim().is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .text_color(palette.text_main)
+                                .child(rev.summary.clone()),
+                        )
+                    })
+                    .when(!rev.body.trim().is_empty() && rev.body != rev.summary, |col| {
+                        col.child(
+                            div()
+                                .rounded_md()
+                                .bg(palette.background)
+                                .p_2p5()
+                                .text_xs()
+                                .text_color(palette.text_main)
+                                .child(rev.body.clone()),
+                        )
+                    }),
+            );
+        }
+    }
+
+    let card = v_flex()
+        .id("board-review-modal-card")
+        .w(rems(42.0))
+        .max_w(px(720.0))
+        .rounded_xl()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .shadow_xl()
+        .p_5()
+        .gap_3()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_bold()
+                                .text_color(palette.text_main)
+                                .truncate()
+                                .child(format!("{} · PR #{} 리뷰 상세", modal.ticket_key, modal.pr_number)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .truncate()
+                                .child(modal.ticket_name.clone()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .child(
+                            Button::new("review-modal-open-pr")
+                                .secondary()
+                                .small()
+                                .icon(IconName::ExternalLink)
+                                .label("PR 열기")
+                                .on_click(move |_, _, cx| cx.open_url(&pr_url)),
+                        )
+                        .child(
+                            Button::new("review-modal-close")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.board_state.review_modal = None;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+        .child(body_col);
+
+    div()
+        .id("board-review-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_4()
+        .bg(hsla(0.0, 0.0, 0.0, 0.42))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.board_state.review_modal = None;
+                cx.notify();
+            }),
+        )
+        .child(card)
         .into_any_element()
 }

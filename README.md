@@ -225,15 +225,23 @@ python3 -m ticket_pilot.docker_update_manager install
 
 To mount host agent instructions and skills read-only without leaking credentials, run `bin/tp mode agents --apply` on the host. See [docs/operations.md](docs/operations.md) for host ↔ Docker mode switching (`tp mode`), Cloudflare Tunnel setup, and Linux/macOS details.
 
-### Optional: macOS Native Desktop App (GPUI)
+### Optional: Native Desktop App (macOS & Windows, GPUI)
 
-A native Rust + GPUI desktop client (`desktop/`) connects to one or more local or remote `toothpaste` servers with a unified multi-server inbox, Kanban board, and project chat.
+A native Rust + GPUI desktop client (`desktop/`) connects to one or more local or remote `toothpaste` servers with full dashboard parity, OS native notifications with deep-linking, system tray / macOS menu bar residency, keyboard shortcuts, and in-app auto-updates.
 
 - **Install (macOS Apple Silicon `arm64`)**: Download `toothpaste-<version>-macos-arm64.dmg` from [GitHub Releases](https://github.com/bini59/toothpaste/releases), open the disk image, and drag `toothpaste.app` into `Applications`.
   - Release `.dmg` builds are ad-hoc signed (not Apple notarized yet). On first launch, right-click `toothpaste.app` → **Open** (or run `xattr -dr com.apple.quarantine /Applications/toothpaste.app`).
 - **Install (Windows `x64`)**: Download `toothpaste-<version>-windows-x64.msi` (per-user installer, installs to `%LOCALAPPDATA%\Programs\toothpaste` with a Start Menu shortcut) or the portable `toothpaste-<version>-windows-x64.zip` from [GitHub Releases](https://github.com/bini59/toothpaste/releases).
   - Release binaries are not Authenticode-signed yet. If Windows Defender SmartScreen prompts on first run, click **More info** → **Run anyway**.
   - Profiles are stored in `%APPDATA%\toothpaste\profiles.json` and remote server tokens are stored in Windows Credential Manager.
+- **OS Native Notifications & Tray / Menu Bar Residency**:
+  - Background multi-profile SSE/inbox streams dispatch deduplicated OS native notifications whenever a new alert or unread chat meets each server's `push_min_priority` (default `action`), displaying `[Profile Name] Title` and focusing/deep-linking straight to the matching server profile and view (blocked ticket, chat thread, automation run, etc.) on click.
+  - Closing the window keeps the app resident in the Windows system tray or macOS menu bar by default (toggleable in **Settings → Notifications**), showing urgent/action/chat counts in the tooltip and badge (with an urgent dot indicator) plus a context menu (**Open**, **Check for Updates**, **Quit**).
+- **Keyboard Shortcuts**:
+  - **Command Palette**: `Cmd+K` (macOS) / `Ctrl+K` (Windows) — jump to tickets, projects, views, or server profiles.
+  - **UI Scale (`90%–140%`)**: `Cmd+=` / `Cmd+-` / `Cmd+0` (macOS) or `Ctrl+=` / `Ctrl+-` / `Ctrl+0` (Windows).
+  - **Chat Send**: `Enter` or `Cmd+Enter` / `Ctrl+Enter` to send, `Shift+Enter` for newline.
+- **In-app auto-updates**: On startup (and manually from **Settings → Advanced → App Updates** or the tray **Check for Updates** item), the desktop app checks GitHub Releases for the latest release containing an asset for the current OS/architecture, displays an update banner and sidebar badge when a newer version is available, streams the download with progress, verifies the SHA-256 digest against `desktop-SHA256SUMS.txt`, and performs an OS-specific replacement and relaunch (atomic `.app` swap via `.app.tar.gz` on macOS, `msiexec /i ... /passive` for Windows MSI installs, or PowerShell helper replacement for Windows portable ZIP).
 - **Local build & packaging**:
   - macOS requires Rust stable (`rustup`) and Xcode Command Line Tools (`.icns` icons are generated from `web/public/icon-512.png` using built-in `sips` and `iconutil`).
   - Windows requires Rust stable (`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, and WiX Toolset v3 for `.msi` builds (pass `-SkipMsi` to build portable `.zip` only; `build.rs` embeds the `.ico` icon from `web/public/icon.svg` and executable metadata automatically).
@@ -242,22 +250,25 @@ A native Rust + GPUI desktop client (`desktop/`) connects to one or more local o
 # Run directly in development
 cd desktop && cargo run -p tp-desktop
 
-# macOS: build and package toothpaste.app + toothpaste-<version>-macos-arm64.dmg
+# macOS: build and package toothpaste.app + .app.tar.gz + .dmg
 desktop/macos/package-macos.sh
-desktop/macos/verify-bundle.sh desktop/dist/toothpaste.app desktop/dist/toothpaste-<version>-macos-arm64.dmg --expected-arch arm64
+desktop/macos/verify-bundle.sh desktop/dist/toothpaste.app desktop/dist/toothpaste-<version>-macos-arm64.dmg --tarball desktop/dist/toothpaste-<version>-macos-arm64.app.tar.gz --expected-arch arm64
 
 # Windows (PowerShell): build and package .msi + portable .zip
 pwsh -File desktop/windows/package-windows.ps1
 pwsh -File desktop/windows/verify-package.ps1 -ZipPath desktop/dist/toothpaste-<version>-windows-x64.zip -MsiPath desktop/dist/toothpaste-<version>-windows-x64.msi -ExpectedSubsystem gui
 ```
 
-| Area | GPUI Desktop App (MVP) | Web Dashboard (`web/`) |
+| Area | GPUI Desktop App (`desktop/`) | Web Dashboard (`web/`) |
 |---|---|---|
 | **Multi-server profiles & auth** | Local + remote HTTPS switcher, `/api/meta` compatibility banner, GitHub Device Flow (OS Keychain token storage) | Same (browser `localStorage` + PWA shell) |
-| **Unified Inbox** | All-servers / active-server feed, priority filters, read sync, background SSE + polling | Same + Web Push background notifications |
-| **Kanban Board** | Stage columns, repo assignment, staging approval, blocked-ticket reply | Full board + milestone/deploy/check controls |
-| **Project Chat** | Live SSE streaming with polling fallback, stop turn, read cursor sync | Same + image annotation editor & inline HTML/SVG artifacts |
-| **Milestones, Deploy, Routines, Gardener, Monitoring, Settings** | Opens in browser via **Open in Web** | Full native views |
+| **Unified Inbox & Notifications** | All-servers / active-server feed, priority & kind filters, read sync, background SSE + **OS native notifications with deep-linking**, **tray / macOS menu bar residency** | Same + Web Push notifications when closed |
+| **Kanban Board, Tickets & Blocked** | Stage columns, ticket detail & timeline, repo assignment, staging approval/override, blocked-ticket reply, project board/tickets/blocked, local dev server controls | Full parity |
+| **Milestones & Release** | Milestone Kanban & detail, subtask completion/conflict controls, release candidates, version bumps, diff review, staging/prod deploy | Full parity |
+| **Project Chat** | Starred projects, live SSE streaming with polling fallback, stop turn, file/image attachments & image viewer, read cursor sync | Same + image annotation editor & inline HTML/SVG artifact preview (accessible via **Open in Web**) |
+| **Automations (Routines) & Gardener** | Routine CRUD, AI builder, run monitoring & logs, Gardener overview, proposals, findings, recurrence metrics & logs | Full parity |
+| **Monitoring, Office, Help & Start** | Metrics (overview, trends, comparison, CI/CD, compactions), Reviewers, Logs, System Jobs, Settings History, Office, Help (`/api/guide`), Start onboarding | Full parity |
+| **Settings & Updates** | Full global/project/repo settings, server updates, theme & UI scale (`90%–140%`), **in-app desktop auto-updates** (SHA-256 verified) | Full server settings & server updates |
 
 ### Useful Diagnostics
 

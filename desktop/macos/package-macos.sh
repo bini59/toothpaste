@@ -8,6 +8,7 @@
 #     --binary <path>     Use a prebuilt tp-desktop binary instead of cargo build
 #     --out-dir <dir>     Output directory (default: desktop/dist)
 #     --skip-dmg          Build toothpaste.app only, skip .dmg creation
+#     --skip-tar          Skip .app.tar.gz creation (used for in-app updates)
 #     --skip-sign         Skip ad-hoc codesign
 set -euo pipefail
 
@@ -20,6 +21,7 @@ PROFILE="release"
 BINARY_PATH=""
 OUT_DIR="$ROOT/desktop/dist"
 SKIP_DMG=0
+SKIP_TAR=0
 SKIP_SIGN=0
 
 while [ $# -gt 0 ]; do
@@ -46,6 +48,10 @@ while [ $# -gt 0 ]; do
       ;;
     --skip-dmg)
       SKIP_DMG=1
+      shift
+      ;;
+    --skip-tar)
+      SKIP_TAR=1
       shift
       ;;
     --skip-sign)
@@ -98,7 +104,7 @@ case "$TARGET" in
 esac
 
 if [ -z "$BINARY_PATH" ]; then
-  echo "Building tp-desktop ($PROFILE, target=$TARGET, TP_APP_VERSION=$VERSION)..."
+  echo "Building tp-desktop ($PROFILE, target=$TARGET, TP_RELEASE_VERSION=$VERSION)..."
   CARGO_ARGS=(build --manifest-path "$ROOT/desktop/Cargo.toml" -p tp-desktop --target "$TARGET")
   if [ "$PROFILE" = "release" ]; then
     CARGO_ARGS+=(--release)
@@ -106,7 +112,7 @@ if [ -z "$BINARY_PATH" ]; then
   else
     BIN_SUBDIR="debug"
   fi
-  TP_APP_VERSION="$VERSION" cargo "${CARGO_ARGS[@]}"
+  TP_RELEASE_VERSION="$VERSION" TP_APP_VERSION="$VERSION" cargo "${CARGO_ARGS[@]}"
   BINARY_PATH="$ROOT/desktop/target/$TARGET/$BIN_SUBDIR/tp-desktop"
 fi
 
@@ -141,6 +147,13 @@ if [ "$SKIP_SIGN" -eq 0 ]; then
 fi
 
 echo "Packaged app bundle: $APP_DIR"
+
+if [ "$SKIP_TAR" -eq 0 ]; then
+  TARBALL_PATH="$OUT_DIR/toothpaste-${VERSION}-macos-${ARCH_LABEL}.app.tar.gz"
+  rm -f "$TARBALL_PATH"
+  COPYFILE_DISABLE=1 tar -C "$OUT_DIR" -czf "$TARBALL_PATH" toothpaste.app
+  echo "Packaged app tarball: $TARBALL_PATH"
+fi
 
 if [ "$SKIP_DMG" -eq 0 ]; then
   DMG_PATH="$OUT_DIR/toothpaste-${VERSION}-macos-${ARCH_LABEL}.dmg"

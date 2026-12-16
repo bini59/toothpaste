@@ -5,19 +5,20 @@ use tokio::net::TcpListener;
 use tp_core::{
     ActiveProfileSession, ActiveProfileStreamEvent, ApiClientConfig, ApproveRequest,
     ChatReadAllItem, ChatReadAllRequest, ChatSendFile, ChatStreamEvent, CompatibilityStatus,
-    CoreError, DashboardStreamEvent, DeployRequest, DeviceLoginPollResult,
-    EvaluateCapabilitiesOptions, FileConfigBackend, FileTokenStore, InboxDestination, InboxFilter,
-    InboxNotification, InboxPriorityFilter, InboxResponse, InboxScope, InboxTarget, LanMeOutcome,
+    CoreError, DEFAULT_UI_SCALE_PERCENT, DashboardStreamEvent, DeployRequest,
+    DeviceLoginPollResult, EvaluateCapabilitiesOptions, FileConfigBackend, FileTokenStore,
+    InboxDestination, InboxFilter, InboxNotification, InboxPriorityFilter, InboxResponse,
+    InboxScope, InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT,
     MemoryConfigBackend, MemoryTokenStore, MultiInboxHub, MultiInboxProfileInput,
     NotificationPriority, ProfileColor, ProfileConnectionStatus, ProfileInboxBadge,
     ProfileInboxState, ProfileStore, ReplyRequest, ServerMeta, ServerMetaProbe, ServerProfile,
     SseParser, TokenStore, TpClient, UpsertProfileInput, build_compatibility_dismiss_key,
     compare_versions, evaluate_server_capabilities, is_loopback_url, mark_inbox_target_read,
     mark_multi_profile_all_read, mark_multi_profile_info_read, merge_multi_profile_inbox,
-    merge_scoped_inbox, normalize_profile_url, notification_kind_label, parse_semver,
-    plan_open_inbox_item, profile_web_url, resolve_inbox_destination,
-    resolve_notification_priority, sanitize_inbox_href, summarize_profile_inbox,
-    summarize_profile_switcher,
+    merge_scoped_inbox, normalize_profile_url, normalize_ui_scale_percent, notification_kind_label,
+    parse_semver, plan_open_inbox_item, profile_web_url, resolve_inbox_destination,
+    resolve_notification_priority, sanitize_inbox_href, step_ui_scale_down, step_ui_scale_up,
+    summarize_profile_inbox, summarize_profile_switcher,
 };
 
 #[derive(Debug, Clone)]
@@ -691,6 +692,7 @@ async fn client_meta_device_flow_board_chat_and_sse_streaming() {
             ticket: Some("t1".to_string()),
             repo: None,
             pr_url: None,
+            bump: None,
         })
         .await
         .expect("deploy");
@@ -1823,4 +1825,2897 @@ async fn active_profile_session_isolates_streams_across_switches() {
     assert_eq!(state_b.tickets.len(), 1);
     assert_eq!(state_b.tickets[0].key, "TP-2");
     session.shutdown().await;
+}
+
+#[test]
+fn ui_scale_normalization_stepping_and_persistence() {
+    assert_eq!(normalize_ui_scale_percent(0), MIN_UI_SCALE_PERCENT);
+    assert_eq!(normalize_ui_scale_percent(85), 90);
+    assert_eq!(normalize_ui_scale_percent(90), 90);
+    assert_eq!(normalize_ui_scale_percent(94), 90);
+    assert_eq!(normalize_ui_scale_percent(95), 100);
+    assert_eq!(normalize_ui_scale_percent(100), 100);
+    assert_eq!(normalize_ui_scale_percent(116), 120);
+    assert_eq!(normalize_ui_scale_percent(140), 140);
+    assert_eq!(normalize_ui_scale_percent(250), MAX_UI_SCALE_PERCENT);
+
+    assert_eq!(step_ui_scale_up(90), 100);
+    assert_eq!(step_ui_scale_up(100), 110);
+    assert_eq!(step_ui_scale_up(130), 140);
+    assert_eq!(step_ui_scale_up(140), 140);
+
+    assert_eq!(step_ui_scale_down(140), 130);
+    assert_eq!(step_ui_scale_down(100), 90);
+    assert_eq!(step_ui_scale_down(90), 90);
+
+    let config = Arc::new(MemoryConfigBackend::new());
+    let tokens = Arc::new(MemoryTokenStore::new());
+    let store = ProfileStore::open(config.clone(), tokens.clone()).expect("open");
+    assert_eq!(store.ui_scale_percent(), DEFAULT_UI_SCALE_PERCENT);
+
+    assert_eq!(store.set_ui_scale_percent(120).expect("set 120"), 120);
+    assert_eq!(store.ui_scale_percent(), 120);
+
+    // Reload from same config backend simulates app restart.
+    let reopened = ProfileStore::open(config.clone(), tokens.clone()).expect("reopen");
+    assert_eq!(reopened.ui_scale_percent(), 120);
+
+    // Resetting to 100% persists cleanly and omits the default field.
+    assert_eq!(
+        reopened
+            .set_ui_scale_percent(DEFAULT_UI_SCALE_PERCENT)
+            .expect("reset 100"),
+        100
+    );
+    assert_eq!(reopened.ui_scale_percent(), 100);
+    let json = config.snapshot().expect("persisted json");
+    assert!(!json.contains("ui_scale_percent"));
+
+    let reopened_again = ProfileStore::open(config, tokens).expect("reopen again");
+    assert_eq!(reopened_again.ui_scale_percent(), 100);
+}
+
+#[tokio::test]
+async fn tp_client_sends_origin_header_on_login_requests() {
+    let (base_url, recorded, _handle) = spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/api/lan/login") | ("POST", "/prefix/api/lan/login") => MockReply::json(
+            200,
+            serde_json::json!({
+                "id": "p-origin",
+                "user_code": "WXYZ-1234",
+                "verification_uri": "https://github.com/login/device",
+                "interval": 5,
+                "expires_in": 900
+            }),
+        ),
+        ("POST", "/api/lan/login/poll") | ("POST", "/prefix/api/lan/login/poll") => {
+            MockReply::json(200, serde_json::json!({"pending": true, "interval": 5}))
+        }
+        ("POST", "/api/refresh") => MockReply::json(200, serde_json::json!({"ok": true})),
+        ("GET", "/api/lan/me") => {
+            MockReply::json(200, serde_json::json!({"local": false, "login": null}))
+        }
+        _ => MockReply::json(404, serde_json::json!({"error": "not found"})),
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(&base_url, None)).expect("client");
+    let start = client.login_start().await.expect("login_start");
+    let poll = client.login_poll(&start.id).await.expect("login_poll");
+    assert_eq!(poll, DeviceLoginPollResult::Pending { interval: 5 });
+    let _ = client.lan_me().await.expect("lan_me");
+    let _ = client
+        .with_token(Some("tok-123".to_string()))
+        .refresh()
+        .await
+        .expect("refresh");
+
+    let prefixed_client =
+        TpClient::new(ApiClientConfig::new(format!("{base_url}/prefix"), None)).expect("prefixed");
+    let prefixed_start = prefixed_client
+        .login_start()
+        .await
+        .expect("prefixed login_start");
+    let _ = prefixed_client
+        .login_poll(&prefixed_start.id)
+        .await
+        .expect("prefixed login_poll");
+
+    let reqs = recorded.lock().unwrap();
+    let find = |method: &str, path: &str| {
+        reqs.iter()
+            .find(|r| r.method == method && r.path == path)
+            .unwrap_or_else(|| panic!("missing recorded request {method} {path}"))
+    };
+
+    assert_eq!(
+        find("POST", "/api/lan/login").headers.get("origin").map(String::as_str),
+        Some(base_url.as_str())
+    );
+    assert_eq!(
+        find("POST", "/api/lan/login/poll")
+            .headers
+            .get("origin")
+            .map(String::as_str),
+        Some(base_url.as_str())
+    );
+    assert_eq!(find("GET", "/api/lan/me").headers.get("origin"), None);
+    assert_eq!(find("POST", "/api/refresh").headers.get("origin"), None);
+    assert_eq!(
+        find("POST", "/prefix/api/lan/login")
+            .headers
+            .get("origin")
+            .map(String::as_str),
+        Some(base_url.as_str())
+    );
+    assert_eq!(
+        find("POST", "/prefix/api/lan/login/poll")
+            .headers
+            .get("origin")
+            .map(String::as_str),
+        Some(base_url.as_str())
+    );
+}
+
+#[test]
+fn starred_projects_save_load_toggle_and_profile_isolation() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("tp-core-starred-{nanos}"));
+    let config_path = dir.join("profiles.json");
+    let config = Arc::new(FileConfigBackend::new(&config_path));
+    let tokens = Arc::new(MemoryTokenStore::new());
+    let store = ProfileStore::open(config.clone(), tokens.clone()).expect("open store");
+
+    let prof_a = store
+        .upsert(UpsertProfileInput {
+            id: Some("srv-a".to_string()),
+            name: "Server A".to_string(),
+            url: "https://a.example.com".to_string(),
+            color: ProfileColor::Primary,
+            token: None,
+            login: None,
+            meta: None,
+            meta_legacy: None,
+        })
+        .expect("upsert a");
+    let prof_b = store
+        .upsert(UpsertProfileInput {
+            id: Some("srv-b".to_string()),
+            name: "Server B".to_string(),
+            url: "https://b.example.com".to_string(),
+            color: ProfileColor::Info,
+            token: None,
+            login: None,
+            meta: None,
+            meta_legacy: None,
+        })
+        .expect("upsert b");
+
+    assert!(store.starred_projects(&prof_a.id).is_empty());
+    assert!(!store.is_project_starred(&prof_a.id, "proj-1"));
+
+    // Toggle on
+    assert!(store.toggle_starred_project(&prof_a.id, "proj-1").expect("star 1"));
+    assert!(store.toggle_starred_project(&prof_a.id, "proj-2").expect("star 2"));
+    assert!(store.is_project_starred(&prof_a.id, "proj-1"));
+    assert_eq!(
+        store.starred_projects(&prof_a.id),
+        vec!["proj-1".to_string(), "proj-2".to_string()]
+    );
+    // Profile B is isolated
+    assert!(store.starred_projects(&prof_b.id).is_empty());
+    assert!(!store.is_project_starred(&prof_b.id, "proj-1"));
+
+    // Star a different project in profile B
+    assert!(store.toggle_starred_project(&prof_b.id, "proj-b").expect("star b"));
+    assert_eq!(store.starred_projects(&prof_b.id), vec!["proj-b".to_string()]);
+
+    // Toggle off
+    assert!(!store.toggle_starred_project(&prof_a.id, "proj-1").expect("unstar 1"));
+    assert!(!store.is_project_starred(&prof_a.id, "proj-1"));
+    assert_eq!(store.starred_projects(&prof_a.id), vec!["proj-2".to_string()]);
+
+    // Persistence round-trip via FileConfigBackend
+    let reopened = ProfileStore::open(config.clone(), tokens.clone()).expect("reopen store");
+    assert_eq!(reopened.starred_projects(&prof_a.id), vec!["proj-2".to_string()]);
+    assert_eq!(reopened.starred_projects(&prof_b.id), vec!["proj-b".to_string()]);
+
+    // Normalization on set_starred_projects (trim, dedup, skip empties)
+    let normalized = reopened
+        .set_starred_projects(
+            &prof_a.id,
+            vec![
+                "  ".to_string(),
+                " proj-3 ".to_string(),
+                "proj-2".to_string(),
+                "proj-3".to_string(),
+            ],
+        )
+        .expect("set starred");
+    assert_eq!(normalized, vec!["proj-3".to_string(), "proj-2".to_string()]);
+
+    // Unknown profile returns ProfileNotFound
+    assert!(matches!(
+        reopened.toggle_starred_project("missing", "proj-1"),
+        Err(CoreError::ProfileNotFound(_))
+    ));
+
+    // Deleting a profile removes its starred projects from persistence
+    assert!(reopened.delete(&prof_a.id).expect("delete a"));
+    assert!(reopened.starred_projects(&prof_a.id).is_empty());
+    let after_delete = ProfileStore::open(config, tokens).expect("reopen after delete");
+    assert!(after_delete.starred_projects(&prof_a.id).is_empty());
+    assert_eq!(
+        after_delete.starred_projects(&prof_b.id),
+        vec!["proj-b".to_string()]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sort_projects_with_stars_prioritizes_starred_and_recent_activity() {
+    let make_proj = |id: &str, name: &str, last_at: Option<&str>| tp_core::Project {
+        id: id.to_string(),
+        name: name.to_string(),
+        last_at: last_at.map(str::to_string),
+        ..tp_core::Project::default()
+    };
+    let projects = vec![
+        make_proj("p1", "Alpha", Some("2026-12-10T10:00:00Z")),
+        make_proj("p2", "Beta", Some("2026-12-14T10:00:00Z")),
+        make_proj("p3", "Gamma", None),
+        make_proj("p4", "Delta", Some("2026-12-12T10:00:00Z")),
+    ];
+
+    let sorted = tp_core::sort_projects_with_stars(&projects, &["p3".to_string(), "p1".to_string()]);
+    let ids: Vec<&str> = sorted.iter().map(|p| p.id.as_str()).collect();
+    // Starred first (p1 has newer last_at than p3), then unstarred (p2 newer than p4)
+    assert_eq!(ids, vec!["p1", "p3", "p2", "p4"]);
+}
+
+#[test]
+fn project_board_snapshot_filters_by_project_map_and_repos() {
+    let now = chrono::Utc::now();
+    let project_a = tp_core::Project {
+        id: "proj-a".to_string(),
+        name: "Project A".to_string(),
+        repos: vec![tp_core::ProjectRepo {
+            name: "repo-a".to_string(),
+            ..tp_core::ProjectRepo::default()
+        }],
+        ..tp_core::Project::default()
+    };
+    let project_b = tp_core::Project {
+        id: "proj-b".to_string(),
+        name: "Project B".to_string(),
+        repos: vec![tp_core::ProjectRepo {
+            name: "repo-b".to_string(),
+            ..tp_core::ProjectRepo::default()
+        }],
+        ..tp_core::Project::default()
+    };
+
+    let state = tp_core::DashboardState {
+        project_map: vec![tp_core::ProjectMapRow {
+            project_id: "proj-a".to_string(),
+            project_gid: Some("asana-a".to_string()),
+            project_name: "Asana A".to_string(),
+            repo: Some("repo-a".to_string()),
+            ..tp_core::ProjectMapRow::default()
+        }],
+        tickets: vec![
+            // Mapped to proj-a via project_gid
+            tp_core::Ticket {
+                gid: "t1".to_string(),
+                key: "TP-1".to_string(),
+                name: "Mapped A".to_string(),
+                project_gid: Some("asana-a".to_string()),
+                stage: "in_progress".to_string(),
+                ..tp_core::Ticket::default()
+            },
+            // Unmapped GitHub ticket belonging to repo-a via repo_override
+            tp_core::Ticket {
+                gid: "t2".to_string(),
+                key: "TP-2".to_string(),
+                name: "Repo Override A".to_string(),
+                repo_override: Some("repo-a".to_string()),
+                stage: "queued".to_string(),
+                ..tp_core::Ticket::default()
+            },
+            // Belongs to repo-b via run
+            tp_core::Ticket {
+                gid: "t3".to_string(),
+                key: "TP-3".to_string(),
+                name: "Run B".to_string(),
+                stage: "pr_open".to_string(),
+                ..tp_core::Ticket::default()
+            },
+        ],
+        runs: vec![tp_core::Run {
+            id: 1,
+            ticket_gid: "t3".to_string(),
+            repo: "repo-b".to_string(),
+            ..tp_core::Run::default()
+        }],
+        ..tp_core::DashboardState::default()
+    };
+
+    let snap_a = tp_core::build_project_board_snapshot(&state, &project_a, now);
+    assert!(snap_a.has_any_tracked_tickets);
+    assert_eq!(snap_a.summary.tracked_total, 2);
+
+    let snap_b = tp_core::build_project_board_snapshot(&state, &project_b, now);
+    assert!(snap_b.has_any_tracked_tickets);
+    assert_eq!(snap_b.summary.tracked_total, 1);
+}
+
+#[tokio::test]
+async fn app_updater_checks_releases_streams_download_and_enforces_sha256() {
+    let payload: Vec<u8> = b"toothpaste-desktop-binary-payload-for-sha256-test".repeat(64);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "tp-core-test-sha-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let probe_file = tmp_dir.join("probe.bin");
+    std::fs::write(&probe_file, &payload).expect("write probe");
+    let valid_sha = tp_core::compute_file_sha256(&probe_file).expect("compute sha256");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let payload_for_server = payload.clone();
+    let valid_sums = format!("{valid_sha}  toothpaste-v0.6.2-macos-arm64.app.tar.gz\n");
+    let bad_sums = format!(
+        "{}  toothpaste-v0.6.2-macos-arm64.app.tar.gz\n",
+        "f".repeat(64)
+    );
+
+    let base_url_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_url_for_handler = base_url_slot.clone();
+    let (base_url, recorded, server_handle) = spawn_mock_server(move |req| {
+        let base = base_url_for_handler.lock().unwrap().clone();
+        match req.path.as_str() {
+            "/repos/bini59/toothpaste/releases?per_page=20" => MockReply::json(
+                200,
+                serde_json::json!([
+                    {
+                        "tag_name": "v0.6.3",
+                        "name": "Server only v0.6.3",
+                        "body": "Backend change only",
+                        "html_url": "https://github.com/bini59/toothpaste/releases/tag/v0.6.3",
+                        "draft": false,
+                        "prerelease": false,
+                        "assets": [
+                            {
+                                "name": "web-dist.tar.gz",
+                                "browser_download_url": format!("{base}/dl/web-dist.tar.gz"),
+                                "size": 100
+                            }
+                        ]
+                    },
+                    {
+                        "tag_name": "v0.6.2",
+                        "name": "Desktop v0.6.2",
+                        "body": "## Desktop\n- In-app updater",
+                        "html_url": "https://github.com/bini59/toothpaste/releases/tag/v0.6.2",
+                        "published_at": "2026-12-15T00:00:00Z",
+                        "draft": false,
+                        "prerelease": false,
+                        "assets": [
+                            {
+                                "name": "toothpaste-v0.6.2-macos-arm64.app.tar.gz",
+                                "browser_download_url": format!("{base}/dl/app.tar.gz"),
+                                "size": payload_for_server.len()
+                            },
+                            {
+                                "name": "desktop-SHA256SUMS.txt",
+                                "browser_download_url": format!("{base}/dl/desktop-SHA256SUMS.txt"),
+                                "size": valid_sums.len()
+                            }
+                        ]
+                    }
+                ]),
+            ),
+            "/dl/desktop-SHA256SUMS.txt" => MockReply::Raw {
+                status: 200,
+                content_type: "text/plain".to_string(),
+                chunks: vec![valid_sums.as_bytes().to_vec()],
+            },
+            "/dl/bad-SHA256SUMS.txt" => MockReply::Raw {
+                status: 200,
+                content_type: "text/plain".to_string(),
+                chunks: vec![bad_sums.as_bytes().to_vec()],
+            },
+            "/dl/app.tar.gz" => {
+                let mid = payload_for_server.len() / 2;
+                MockReply::Raw {
+                    status: 200,
+                    content_type: "application/octet-stream".to_string(),
+                    chunks: vec![
+                        payload_for_server[..mid].to_vec(),
+                        payload_for_server[mid..].to_vec(),
+                    ],
+                }
+            }
+            _ => MockReply::json(404, serde_json::json!({"message": "not found"})),
+        }
+    })
+    .await;
+    *base_url_slot.lock().unwrap() = base_url.clone();
+
+    let updater = tp_core::AppUpdater::with_endpoint(
+        reqwest::Client::new(),
+        base_url.clone(),
+        "bini59/toothpaste",
+    );
+
+    let check = updater
+        .check_for_update("v0.6.1", tp_core::DesktopPlatform::MacosArm64)
+        .await
+        .expect("check_for_update");
+    assert!(check.update_available);
+    let release = check.latest.expect("latest desktop release");
+    assert_eq!(release.tag_name, "v0.6.2");
+
+    // Same version -> not available
+    let same = updater
+        .check_for_update("v0.6.2", tp_core::DesktopPlatform::MacosArm64)
+        .await
+        .expect("same version check");
+    assert!(!same.update_available);
+
+    // Valid checksum streaming download
+    let mut progress_points = Vec::new();
+    let downloaded = updater
+        .download_and_verify(&release, |p| progress_points.push(p))
+        .await
+        .expect("valid download");
+    assert!(downloaded.verified);
+    assert_eq!(downloaded.sha256, valid_sha);
+    assert!(downloaded.archive_path.is_file());
+    assert!(progress_points.len() >= 2);
+    assert_eq!(
+        progress_points.last().map(|p| p.downloaded_bytes),
+        Some(payload.len() as u64)
+    );
+    let _ = std::fs::remove_dir_all(&downloaded.temp_dir);
+
+    // Mismatched checksum must fail and clean up
+    let mut tampered_release = release.clone();
+    tampered_release.checksum_asset = Some(tp_core::ReleaseAssetInfo {
+        name: "desktop-SHA256SUMS.txt".to_string(),
+        download_url: format!("{base_url}/dl/bad-SHA256SUMS.txt"),
+        size: 128,
+    });
+    let err = updater
+        .download_and_verify(&tampered_release, |_| {})
+        .await
+        .expect_err("checksum mismatch must fail");
+    assert!(err.to_string().contains("무결성 검증"));
+
+    assert!(!recorded.lock().unwrap().is_empty());
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn dev_server_api_check_start_port_conflict_and_stop() {
+    let (base_url, recorded, handle) = spawn_mock_server(|req| {
+        let body_json: serde_json::Value =
+            serde_json::from_str(&req.body).unwrap_or(serde_json::Value::Null);
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/dev/check") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "path": "/tmp/wt/ms-406",
+                    "repo": "toothpaste",
+                    "notes": ["worktree ready"],
+                    "env": {
+                        "files": [".env"],
+                        "copied": [".env"],
+                        "missing": {},
+                        "warnings": []
+                    },
+                    "cmd": "npm run dev -- --port {port}",
+                    "how": "package.json",
+                    "port": 5173,
+                    "fixed": false,
+                    "busy": [],
+                    "ours": false,
+                    "free": 5174
+                }),
+            ),
+            ("POST", "/api/dev/start") => {
+                let port = body_json.get("port").and_then(|v| v.as_u64()).unwrap_or(5173);
+                let kill = body_json.get("kill").and_then(|v| v.as_bool()).unwrap_or(false);
+                if port == 5173 && !kill {
+                    MockReply::json(
+                        409,
+                        serde_json::json!({
+                            "error": "5173 포트가 이미 열려 있어요",
+                            "conflict": {
+                                "port": 5173,
+                                "busy": [{ "pid": 4242, "cmd": "vite --port 5173", "cwd": "/tmp/other" }],
+                                "free": 5174
+                            }
+                        }),
+                    )
+                } else {
+                    MockReply::json(
+                        200,
+                        serde_json::json!({
+                            "ok": true,
+                            "server": {
+                                "gid": "ms:gh:acme/app#406:app",
+                                "repo": "toothpaste",
+                                "path": "/tmp/wt/ms-406",
+                                "port": port,
+                                "pid": 9001,
+                                "log": "/tmp/dev.log",
+                                "cmd": "npm run dev",
+                                "started": "2026-12-15T12:00:00Z",
+                                "alive": true,
+                                "listening": true,
+                                "tail": "ready"
+                            }
+                        }),
+                    )
+                }
+            }
+            ("POST", "/api/dev/stop") => MockReply::json(200, serde_json::json!({ "ok": true })),
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).unwrap();
+    let gid = "ms:gh:acme/app#406:app";
+
+    let check = client.dev_check(gid).await.expect("dev_check");
+    assert_eq!(check.repo, "toothpaste");
+    assert_eq!(check.port, 5173);
+    assert_eq!(check.free, Some(5174));
+    assert_eq!(check.env.files, vec![".env"]);
+
+    // 409 PortConflict when port 5173 is busy and kill=false
+    let err = client
+        .dev_start(gid, Some(5173), false)
+        .await
+        .expect_err("expected PortConflict");
+    match err {
+        CoreError::PortConflict { message, conflict } => {
+            assert!(message.contains("5173"));
+            assert_eq!(conflict.port, 5173);
+            assert_eq!(conflict.free, 5174);
+            assert_eq!(conflict.busy.len(), 1);
+            assert_eq!(conflict.busy[0].pid, Some(4242));
+        }
+        other => panic!("expected PortConflict, got {other:?}"),
+    }
+
+    // Retry with kill=true succeeds
+    let srv_killed = client
+        .dev_start(gid, Some(5173), true)
+        .await
+        .expect("dev_start kill=true");
+    assert_eq!(srv_killed.port, 5173);
+    assert!(srv_killed.listening);
+
+    // Retry on free port succeeds
+    let srv_alt = client
+        .dev_start(gid, Some(5174), false)
+        .await
+        .expect("dev_start alt port");
+    assert_eq!(srv_alt.port, 5174);
+
+    // Stop succeeds
+    let stopped = client.dev_stop(gid).await.expect("dev_stop");
+    assert!(stopped.ok);
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 5);
+    assert_eq!(reqs[0].path, "/api/dev/check");
+    assert_eq!(reqs[4].path, "/api/dev/stop");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn deploy_bump_serialization_and_milestone_done_conflict_force_cancel() {
+    let (base_url, recorded, handle) = spawn_mock_server(|req| {
+        let body_json: serde_json::Value =
+            serde_json::from_str(&req.body).unwrap_or(serde_json::Value::Null);
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/deploy") => MockReply::json(200, serde_json::json!({ "ok": true })),
+            ("POST", "/api/deploy-cancel") => {
+                MockReply::json(200, serde_json::json!({ "ok": true }))
+            }
+            ("POST", "/api/release-hold") => {
+                MockReply::json(200, serde_json::json!({ "ok": true }))
+            }
+            ("POST", "/api/milestone-done") => {
+                let cancel = body_json.get("cancel").and_then(|v| v.as_bool()).unwrap_or(false);
+                let force = body_json.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !cancel && !force {
+                    MockReply::json(
+                        409,
+                        serde_json::json!({
+                            "error": "다른 담당자 작업 2개 진행 중",
+                            "code": "other_subtasks_in_progress",
+                            "count": 2,
+                            "other_subtasks": [
+                                {
+                                    "gid": "notion:sub-1",
+                                    "key": "SUB-1",
+                                    "title": "결제 화면 연동",
+                                    "url": "https://notion.so/sub-1",
+                                    "status": "In Progress",
+                                    "assignees": ["Alice"]
+                                },
+                                {
+                                    "gid": "notion:sub-2",
+                                    "key": "SUB-2",
+                                    "title": "알림 권한 처리",
+                                    "url": null,
+                                    "status": null,
+                                    "assignees": []
+                                }
+                            ]
+                        }),
+                    )
+                } else {
+                    MockReply::json(200, serde_json::json!({ "ok": true }))
+                }
+            }
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).unwrap();
+
+    // 1. Deploy without bump omits bump field
+    client
+        .deploy(&DeployRequest {
+            mode: "staging".to_string(),
+            ticket: Some("t1".to_string()),
+            repo: None,
+            pr_url: None,
+            bump: None,
+        })
+        .await
+        .expect("deploy staging");
+
+    // 2. Deploy with minor bump serializes "bump":"minor"
+    client
+        .deploy(&DeployRequest {
+            mode: "all".to_string(),
+            ticket: None,
+            repo: Some("toothpaste".to_string()),
+            pr_url: None,
+            bump: Some(tp_core::VersionBump::Minor),
+        })
+        .await
+        .expect("deploy all minor");
+
+    // 3. Deploy promote with major bump
+    client
+        .deploy(&DeployRequest {
+            mode: "promote".to_string(),
+            ticket: Some("t2".to_string()),
+            repo: None,
+            pr_url: Some("https://github.com/org/repo/pull/9".to_string()),
+            bump: Some(tp_core::VersionBump::Major),
+        })
+        .await
+        .expect("deploy promote major");
+
+    client.cancel_deploy(77).await.expect("cancel deploy");
+    client.set_release_hold(true).await.expect("hold true");
+
+    // 4. milestone_done conflict -> force -> cancel
+    let err = client
+        .milestone_done("notion:ms-1", false, false)
+        .await
+        .expect_err("expected OtherSubtasksInProgress");
+    match err {
+        CoreError::OtherSubtasksInProgress {
+            message,
+            count,
+            subtasks,
+        } => {
+            assert!(message.contains("2개"));
+            assert_eq!(count, 2);
+            assert_eq!(subtasks.len(), 2);
+            assert_eq!(subtasks[0].assignees, vec!["Alice"]);
+            assert_eq!(subtasks[1].url, None);
+        }
+        other => panic!("expected OtherSubtasksInProgress, got {other:?}"),
+    }
+
+    client
+        .milestone_done("notion:ms-1", false, true)
+        .await
+        .expect("milestone_done force=true");
+    client
+        .milestone_done("notion:ms-1", true, false)
+        .await
+        .expect("milestone_done cancel=true");
+
+    let reqs = recorded.lock().unwrap();
+    let body0: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert!(body0.get("bump").is_none());
+    let body1: serde_json::Value = serde_json::from_str(&reqs[1].body).unwrap();
+    assert_eq!(body1["mode"], "all");
+    assert_eq!(body1["repo"], "toothpaste");
+    assert_eq!(body1["bump"], "minor");
+    let body2: serde_json::Value = serde_json::from_str(&reqs[2].body).unwrap();
+    assert_eq!(body2["mode"], "promote");
+    assert_eq!(body2["bump"], "major");
+    let body5: serde_json::Value = serde_json::from_str(&reqs[5].body).unwrap();
+    assert!(body5.get("force").is_none());
+    let body6: serde_json::Value = serde_json::from_str(&reqs[6].body).unwrap();
+    assert_eq!(body6["force"], true);
+    let body7: serde_json::Value = serde_json::from_str(&reqs[7].body).unwrap();
+    assert_eq!(body7["cancel"], true);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn fetch_agent_usage_and_attachment_bytes_and_send_files() {
+    let (base_url, recorded, handle) = spawn_mock_server(|req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/agents/usage") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "claude": {
+                        "five_hour": { "utilization": 33.5, "resets_at": "2026-12-15T20:00:00Z" },
+                        "seven_day": { "utilization": 12.0, "resets_at": "2026-12-20T00:00:00Z" },
+                        "fetched_at": "2026-12-15T17:15:00Z",
+                        "checked_at": "2026-12-15T17:15:00Z",
+                        "error": null
+                    },
+                    "codex": {
+                        "buckets": [{
+                            "id": "b1",
+                            "name": "Primary",
+                            "windows": [
+                                { "window": "primary", "windowDurationMins": 300, "remainingPercent": 70.0, "resetAt": 1797364800 }
+                            ]
+                        }],
+                        "fetched_at": "2026-12-15T17:15:00Z",
+                        "checked_at": "2026-12-15T17:15:00Z",
+                        "error": null
+                    }
+                }),
+            ),
+            ("GET", "/api/chat/file?id=c1&name=demo.html") => MockReply::Raw {
+                status: 200,
+                content_type: "text/html".to_string(),
+                chunks: vec![b"<h1>hello</h1>".to_vec()],
+            },
+            ("POST", "/api/chat/send") => MockReply::json(200, serde_json::json!({ "ok": true, "turn": 3 })),
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(&base_url, Some("tok-415".to_string())))
+        .expect("client");
+
+    let usage = client.fetch_agent_usage().await.expect("fetch_agent_usage");
+    let rows = tp_core::build_usage_card_rows(&usage, chrono::Utc::now());
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].name, "Claude");
+    assert_eq!(rows[0].meters[0].used_percent, Some(33.5));
+    assert_eq!(rows[1].name, "Codex");
+    assert_eq!(rows[1].meters[0].used_percent, Some(30.0));
+
+    let bytes = client
+        .fetch_attachment_bytes("/api/chat/file?id=c1&name=demo.html", 1024)
+        .await
+        .expect("fetch_attachment_bytes");
+    assert_eq!(bytes, b"<h1>hello</h1>");
+
+    let too_big = client
+        .fetch_attachment_bytes("/api/chat/file?id=c1&name=demo.html", 4)
+        .await
+        .expect_err("should enforce max_bytes");
+    assert!(too_big.to_string().contains("초과"));
+
+    let drafts = vec![tp_core::DraftAttachment {
+        name: "note.txt".to_string(),
+        content_type: "text/plain".to_string(),
+        bytes: b"hello".to_vec(),
+        is_image: false,
+    }];
+    let send_files = tp_core::build_chat_send_files(&drafts).expect("send files");
+    let sent = client
+        .send_chat_message("c1", "첨부 확인", &send_files)
+        .await
+        .expect("send_chat_message");
+    assert_eq!(sent.turn, 3);
+
+    let reqs = recorded.lock().unwrap();
+    let send_req = reqs
+        .iter()
+        .find(|r| r.path == "/api/chat/send")
+        .expect("send request recorded");
+    let send_body: serde_json::Value = serde_json::from_str(&send_req.body).unwrap();
+    assert_eq!(send_body["files"][0]["name"], "note.txt");
+    assert_eq!(send_body["files"][0]["data"], "aGVsbG8=");
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn routines_and_builder_api_round_trip() {
+    let sample_routine = serde_json::json!({
+        "id": "rt-1",
+        "name": "매일 PR 요약",
+        "description": "열린 PR 점검",
+        "enabled": true,
+        "schedule_kind": "daily",
+        "schedule_spec": { "hour": 9, "minute": 0 },
+        "timezone": "Asia/Seoul",
+        "prompt": "열린 PR을 요약해 줘",
+        "project_id": "proj-1",
+        "repo": "bini59/toothpaste",
+        "agent": { "tool": "claude", "model": "sonnet", "effort": "high" },
+        "timeout_min": 30,
+        "notify_mode": "on_change",
+        "builder_chat_id": "bc-1",
+        "last_run_at": "2026-12-15T00:00:00Z",
+        "next_run_at": "2026-12-16T00:00:00Z",
+        "last_status": "completed",
+        "created_at": "2026-12-01T00:00:00Z",
+        "updated_at": "2026-12-15T00:00:00Z",
+        "running": false
+    });
+    let sample_run = serde_json::json!({
+        "id": 101,
+        "routine_id": "rt-1",
+        "routine_name": "매일 PR 요약",
+        "trigger": "manual",
+        "status": "running",
+        "handle": "h-1",
+        "log_path": "/tmp/run-101.log",
+        "started_at": "2026-12-15T09:00:00Z",
+        "finished_at": null,
+        "duration_s": 12.5,
+        "exit_code": null,
+        "summary": "PR 2건 확인 중",
+        "output": "## 요약\nPR 2건",
+        "error": null,
+        "notify_skipped": false,
+        "tokens": { "input": 100, "output": 50, "total": 150 }
+    });
+    let sample_draft = serde_json::json!({
+        "name": "매일 PR 요약",
+        "description": "열린 PR 점검",
+        "schedule_kind": "weekly",
+        "schedule_spec": { "days": [1, 2, 3, 4, 5], "hour": 9, "minute": 0 },
+        "timezone": "Asia/Seoul",
+        "project_id": "proj-1",
+        "repo": "bini59/toothpaste",
+        "notify_mode": "on_change",
+        "timeout_min": 30,
+        "prompt": "열린 PR을 요약해 줘",
+        "enabled": true
+    });
+
+    let r1 = sample_routine.clone();
+    let r2 = sample_run.clone();
+    let d1 = sample_draft.clone();
+
+    let (base_url, recorded, handle) = spawn_mock_server(move |req| {
+        let path_only = req.path.split('?').next().unwrap_or("");
+        match (req.method.as_str(), path_only) {
+            ("GET", "/api/routines") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "routines": [r1],
+                    "stats": {
+                        "total": 1,
+                        "enabled": 1,
+                        "running": 0,
+                        "recent_24h_completed": 3,
+                        "recent_24h_failed": 0
+                    }
+                }),
+            ),
+            ("GET", "/api/routines/detail") => MockReply::json(
+                200,
+                serde_json::json!({ "routine": r1, "runs": [r2] }),
+            ),
+            ("POST", "/api/routines") => MockReply::json(
+                200,
+                serde_json::json!({ "ok": true, "routine": r1, "run": r2 }),
+            ),
+            ("POST", "/api/routines/update") | ("POST", "/api/routines/toggle") => {
+                MockReply::json(200, serde_json::json!({ "ok": true, "routine": r1 }))
+            }
+            ("POST", "/api/routines/delete") => {
+                MockReply::json(200, serde_json::json!({ "ok": true, "id": "rt-1" }))
+            }
+            ("POST", "/api/routines/run") => MockReply::json(
+                200,
+                serde_json::json!({ "ok": true, "run": r2, "routine": r1 }),
+            ),
+            ("GET", "/api/routines/runs") => MockReply::json(
+                200,
+                serde_json::json!({ "runs": [r2], "total": 1 }),
+            ),
+            ("GET", "/api/routines/run-detail") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "run": r2,
+                    "routine": r1,
+                    "log_tail": {
+                        "run_id": 101,
+                        "log_path": "/tmp/run-101.log",
+                        "stdout": "hello stdout",
+                        "stderr": "",
+                        "truncated": false,
+                        "stdout_truncated": false,
+                        "stderr_truncated": false
+                    }
+                }),
+            ),
+            ("POST", "/api/routines/run-stop") => {
+                MockReply::json(200, serde_json::json!({ "ok": true, "run": r2 }))
+            }
+            ("POST", "/api/routines/builder/create") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "id": "bc-1",
+                    "chat": {
+                        "id": "bc-1",
+                        "routine_id": "rt-1",
+                        "title": "루틴 빌더",
+                        "running": false,
+                        "draft": d1
+                    },
+                    "draft": d1
+                }),
+            ),
+            ("GET", "/api/routines/builder/messages") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "chat": { "id": "bc-1", "routine_id": "rt-1", "title": "루틴 빌더", "running": false },
+                    "messages": [
+                        { "id": 1, "chat_id": "bc-1", "role": "user", "text": "평일 9시", "ts": "2026-12-15T09:00:00Z", "failed": false },
+                        { "id": 2, "chat_id": "bc-1", "role": "assistant", "text": "초안을 만들었어요.", "ts": "2026-12-15T09:00:05Z", "failed": false }
+                    ],
+                    "draft": d1,
+                    "busy": null
+                }),
+            ),
+            ("POST", "/api/routines/builder/send") => MockReply::json(
+                200,
+                serde_json::json!({ "ok": true, "turn": 1, "chat_id": "bc-1" }),
+            ),
+            ("POST", "/api/routines/builder/stop") => MockReply::json(
+                200,
+                serde_json::json!({ "ok": true, "chat": { "id": "bc-1", "running": false } }),
+            ),
+            ("POST", "/api/routines/builder/apply") => MockReply::json(
+                200,
+                serde_json::json!({ "ok": true, "routine": r1, "run": r2 }),
+            ),
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(&base_url, Some("tok-416".to_string())))
+        .expect("client");
+
+    let list = client
+        .fetch_routines(Some(true), Some("proj-1"))
+        .await
+        .expect("fetch_routines");
+    assert_eq!(list.routines.len(), 1);
+    assert_eq!(list.stats.enabled, 1);
+    assert_eq!(list.routines[0].schedule_kind, tp_core::RoutineScheduleKind::Daily);
+
+    let detail = client
+        .fetch_routine_detail("rt-1", Some(10))
+        .await
+        .expect("fetch_routine_detail");
+    assert_eq!(detail.routine.id, "rt-1");
+    assert_eq!(detail.runs.len(), 1);
+
+    let created = client
+        .create_routine(&tp_core::RoutineCreatePayload {
+            name: "매일 PR 요약".to_string(),
+            prompt: "요약".to_string(),
+            schedule_kind: tp_core::RoutineScheduleKind::Daily,
+            schedule_spec: tp_core::RoutineScheduleSpec::daily(9, 0),
+            description: Some("설명".to_string()),
+            enabled: Some(true),
+            timezone: Some("Asia/Seoul".to_string()),
+            project_id: Some(Some("proj-1".to_string())),
+            repo: Some(Some("bini59/toothpaste".to_string())),
+            agent: None,
+            timeout_min: Some(30),
+            notify_mode: Some(tp_core::RoutineNotifyMode::OnChange),
+            builder_chat_id: None,
+            run_now: Some(true),
+        })
+        .await
+        .expect("create_routine");
+    assert!(created.ok);
+    assert!(created.run.is_some());
+
+    let updated = client
+        .update_routine(&tp_core::RoutineUpdatePayload {
+            id: "rt-1".to_string(),
+            name: Some("새 이름".to_string()),
+            description: None,
+            enabled: Some(false),
+            schedule_kind: None,
+            schedule_spec: None,
+            timezone: None,
+            project_id: None,
+            repo: None,
+            agent: None,
+            timeout_min: None,
+            notify_mode: None,
+            prompt: None,
+        })
+        .await
+        .expect("update_routine");
+    assert!(updated.ok);
+
+    assert!(client.toggle_routine("rt-1", Some(false)).await.unwrap().ok);
+    assert_eq!(client.delete_routine("rt-1").await.unwrap().id, "rt-1");
+    assert_eq!(client.run_routine_now("rt-1").await.unwrap().run.id, 101);
+
+    let runs = client
+        .fetch_routine_runs(Some("rt-1"), Some("running"), Some(50), Some(0))
+        .await
+        .expect("fetch_routine_runs");
+    assert_eq!(runs.total, 1);
+
+    let run_detail = client
+        .fetch_routine_run_detail(101, Some(65536))
+        .await
+        .expect("fetch_routine_run_detail");
+    assert_eq!(run_detail.log_tail.stdout, "hello stdout");
+    assert_eq!(run_detail.run.tokens.as_ref().and_then(|t| t.total), Some(150));
+
+    assert!(client.stop_routine_run(101).await.unwrap().ok);
+
+    let b_create = client
+        .create_routine_builder(Some("rt-1"))
+        .await
+        .expect("create_routine_builder");
+    assert_eq!(b_create.id, "bc-1");
+    let b_msgs = client
+        .fetch_routine_builder_messages("bc-1")
+        .await
+        .expect("fetch_routine_builder_messages");
+    assert_eq!(b_msgs.messages.len(), 2);
+    assert_eq!(
+        client
+            .send_routine_builder_message("bc-1", "평일 9시로 바꿔줘")
+            .await
+            .unwrap()
+            .turn,
+        1
+    );
+    assert!(client.stop_routine_builder("bc-1").await.unwrap().ok);
+    let applied = client
+        .apply_routine_builder("bc-1", b_msgs.draft.as_ref(), true)
+        .await
+        .expect("apply_routine_builder");
+    assert!(applied.ok);
+    assert!(applied.run.is_some());
+
+    let reqs = recorded.lock().unwrap();
+    assert!(reqs.iter().any(|r| r.path == "/api/routines?enabled=true&project_id=proj-1"));
+    assert!(reqs.iter().any(|r| r.path == "/api/routines/runs?routine_id=rt-1&status=running&limit=50&offset=0"));
+    assert!(reqs.iter().any(|r| r.path == "/api/routines/run-detail?id=101&tail_bytes=65536"));
+    let stop_req = reqs
+        .iter()
+        .find(|r| r.path == "/api/routines/run-stop")
+        .expect("run-stop request");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&stop_req.body).unwrap()["id"], 101);
+    let apply_req = reqs
+        .iter()
+        .find(|r| r.path == "/api/routines/builder/apply")
+        .expect("builder apply request");
+    let apply_body: serde_json::Value = serde_json::from_str(&apply_req.body).unwrap();
+    assert_eq!(apply_body["id"], "bc-1");
+    assert_eq!(apply_body["run_now"], true);
+    assert_eq!(apply_body["overrides"]["schedule_kind"], "weekly");
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn gardener_api_round_trip() {
+    let sample_run = serde_json::json!({
+        "id": 7,
+        "repo": "bini59/toothpaste",
+        "trigger": "manual",
+        "status": "proposed",
+        "summary": "반복 지적 1건 발견",
+        "note": "",
+        "tickets": ["TOOTHPASTE-416"],
+        "proposal_ids": [12],
+        "started_at": "2026-12-15T08:00:00Z",
+        "duration_s": 42.0,
+        "created_at": "2026-12-15T08:00:00Z"
+    });
+    let sample_proposal = serde_json::json!({
+        "id": 12,
+        "run_id": 7,
+        "repo": "bini59/toothpaste",
+        "title": "미사용 심볼 차단 규칙 추가",
+        "body": "### 배경\n반복 지적됨",
+        "category": "dead-code",
+        "path": "desktop/crates/tp-core",
+        "symbol": "foo",
+        "pr_count": 3,
+        "finding_ids": [101, 102],
+        "evidence": {},
+        "status": "pending",
+        "created_at": "2026-12-15T08:01:00Z"
+    });
+    let sample_finding = serde_json::json!({
+        "id": 101,
+        "review_id": 55,
+        "repo": "bini59/toothpaste",
+        "pr_url": "https://github.com/bini59/toothpaste/pull/416",
+        "head_sha": "abcdef1",
+        "category": "dead-code",
+        "path": "src/a.rs",
+        "symbol": "unused_fn",
+        "summary": "미사용 함수",
+        "rule_candidate": "clippy dead_code",
+        "status": "open",
+        "encoded_by": null,
+        "created_at": "2026-12-14T10:00:00Z"
+    });
+
+    let r1 = sample_run.clone();
+    let p1 = sample_proposal.clone();
+    let f1 = sample_finding.clone();
+
+    let (base_url, recorded, handle) = spawn_mock_server(move |req| {
+        let path_only = req.path.split('?').next().unwrap_or("");
+        match (req.method.as_str(), path_only) {
+            ("GET", "/api/gardener") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "global_enabled": true,
+                    "garden": { "enabled": true },
+                    "eligible_count": 1,
+                    "pending_proposals_count": 1,
+                    "repos": [{
+                        "repo": "bini59/toothpaste",
+                        "eligible": true,
+                        "reasons": [],
+                        "garden": {
+                            "enabled": true,
+                            "mode": "propose",
+                            "interval": "weekly",
+                            "max_prs": 1,
+                            "min_occurrences": 2,
+                            "min_merged_prs": 1,
+                            "scope": ["findings"],
+                            "prose_audit": true
+                        },
+                        "last_run_at": "2026-12-15T08:00:00Z",
+                        "last_result": "proposed",
+                        "last_tickets": [],
+                        "last_run": r1,
+                        "running_run": null,
+                        "merged_prs_since": 4,
+                        "open_findings_count": 2,
+                        "new_open_findings": 1,
+                        "open_gardener_tickets": [],
+                        "open_gardener_prs": [],
+                        "pending_proposals": [p1],
+                        "pending_proposals_count": 1
+                    }],
+                    "proposals": [p1],
+                    "runs": [r1],
+                    "recurrence": {
+                        "window_days": 30,
+                        "summary": {
+                            "completed_tickets": 1,
+                            "before_findings": 4,
+                            "after_findings": 0,
+                            "before_prs": 2,
+                            "after_prs": 0,
+                            "no_recurrence_count": 1,
+                            "improved_count": 1,
+                            "recurred_count": 0,
+                            "change_pct": -100.0
+                        },
+                        "categories": [],
+                        "tickets": []
+                    }
+                }),
+            ),
+            ("GET", "/api/gardener/runs") => MockReply::json(
+                200,
+                serde_json::json!({ "runs": [r1], "total": 1 }),
+            ),
+            ("GET", "/api/gardener/run-log") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "run": r1,
+                    "log_tail": {
+                        "run_id": 7,
+                        "log_path": "/tmp/g-7.log",
+                        "stdout": "gardener out",
+                        "stderr": "",
+                        "truncated": false,
+                        "stdout_truncated": false,
+                        "stderr_truncated": false
+                    }
+                }),
+            ),
+            ("GET", "/api/gardener/findings") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "findings": [f1],
+                    "summary": [{
+                        "category": "dead-code",
+                        "path": "src/a.rs",
+                        "symbol": "unused_fn",
+                        "pr_urls": ["https://github.com/bini59/toothpaste/pull/416"],
+                        "pr_count": 2,
+                        "finding_ids": [101],
+                        "finding_count": 2,
+                        "summaries": ["미사용 함수"],
+                        "rule_candidates": ["clippy dead_code"],
+                        "first_seen": "2026-12-10T00:00:00Z",
+                        "last_seen": "2026-12-14T10:00:00Z"
+                    }],
+                    "counts": { "open": 1, "encoded": 0, "wontfix": 0, "total": 1 }
+                }),
+            ),
+            ("POST", "/api/gardener/findings/update") => {
+                MockReply::json(200, serde_json::json!({ "ok": true, "findings": [f1] }))
+            }
+            ("POST", "/api/gardener/run") => {
+                MockReply::json(200, serde_json::json!({ "ok": true, "run": r1 }))
+            }
+            ("POST", "/api/gardener/prose-audit") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "repo": "bini59/toothpaste",
+                    "project_id": "proj-1",
+                    "ticket": { "key": "TOOTHPASTE-500", "gid": "g-500", "url": "https://github.com/bini59/toothpaste/issues/500", "source": "github" }
+                }),
+            ),
+            ("POST", "/api/gardener/proposals/approve") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "proposal": p1,
+                    "ticket": { "key": "TOOTHPASTE-501", "gid": "g-501", "url": "https://github.com/bini59/toothpaste/issues/501", "source": "github" }
+                }),
+            ),
+            ("POST", "/api/gardener/proposals/dismiss") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "proposal": p1,
+                    "wontfix_finding_ids": [101, 102]
+                }),
+            ),
+            ("GET", "/api/config") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "config": {
+                        "global": { "garden": { "enabled": true } },
+                        "repo": { "bini59/toothpaste": { "path": "/repo/tp", "links": [] } }
+                    }
+                }),
+            ),
+            ("POST", "/api/config") => MockReply::json(200, serde_json::json!({ "ok": true })),
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(&base_url, Some("tok-416".to_string())))
+        .expect("client");
+
+    let ov = client
+        .fetch_gardener_overview(Some("bini59/toothpaste"), Some("pending"), Some(20))
+        .await
+        .expect("fetch_gardener_overview");
+    assert!(ov.global_enabled);
+    assert_eq!(ov.pending_proposals_count, 1);
+    assert_eq!(ov.repos.len(), 1);
+    assert!(ov.repos[0].garden.prose_audit);
+
+    let runs = client
+        .fetch_gardener_runs(Some("bini59/toothpaste"), Some("proposed"), Some(50), Some(0))
+        .await
+        .expect("fetch_gardener_runs");
+    assert_eq!(runs.total, 1);
+
+    let log = client
+        .fetch_gardener_run_log(7, Some(32768))
+        .await
+        .expect("fetch_gardener_run_log");
+    assert_eq!(log.log_tail.stdout, "gardener out");
+
+    let findings = client
+        .fetch_gardener_findings(Some("bini59/toothpaste"), Some("open"), Some("dead-code"), Some(200))
+        .await
+        .expect("fetch_gardener_findings");
+    assert_eq!(findings.counts.open, 1);
+    assert_eq!(findings.findings[0].id, 101);
+
+    let upd = client
+        .update_gardener_findings(&[101], tp_core::ReviewFindingStatus::Wontfix, None)
+        .await
+        .expect("update_gardener_findings");
+    assert!(upd.ok);
+
+    let trig = client
+        .trigger_gardener_run("bini59/toothpaste", true)
+        .await
+        .expect("trigger_gardener_run");
+    assert_eq!(trig.run.id, 7);
+
+    let audit = client
+        .trigger_gardener_prose_audit("bini59/toothpaste", false)
+        .await
+        .expect("trigger_gardener_prose_audit");
+    assert_eq!(audit.ticket.key, "TOOTHPASTE-500");
+
+    let approved = client
+        .approve_gardener_proposal(12)
+        .await
+        .expect("approve_gardener_proposal");
+    assert_eq!(approved.ticket.key, "TOOTHPASTE-501");
+
+    let dismissed = client
+        .dismiss_gardener_proposal(12, "중복 제안", true)
+        .await
+        .expect("dismiss_gardener_proposal");
+    assert_eq!(dismissed.wontfix_finding_ids, vec![101, 102]);
+
+    let cfg = client.fetch_config().await.expect("fetch_config");
+    let patched = tp_core::build_repo_garden_patch(
+        &cfg["config"]["repo"]["bini59/toothpaste"],
+        Some(true),
+        Some(tp_core::GardenMode::AutoTicket),
+    );
+    client
+        .post_config("repo.bini59/toothpaste", patched)
+        .await
+        .expect("post_config");
+
+    let reqs = recorded.lock().unwrap();
+    let dismiss_req = reqs
+        .iter()
+        .find(|r| r.path == "/api/gardener/proposals/dismiss")
+        .expect("dismiss request");
+    let dismiss_body: serde_json::Value = serde_json::from_str(&dismiss_req.body).unwrap();
+    assert_eq!(dismiss_body["id"], 12);
+    assert_eq!(dismiss_body["reason"], "중복 제안");
+    assert_eq!(dismiss_body["mark_findings_wontfix"], true);
+
+    let upd_req = reqs
+        .iter()
+        .find(|r| r.path == "/api/gardener/findings/update")
+        .expect("findings update request");
+    let upd_body: serde_json::Value = serde_json::from_str(&upd_req.body).unwrap();
+    assert_eq!(upd_body["ids"], serde_json::json!([101]));
+    assert_eq!(upd_body["status"], "wontfix");
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn monitoring_system_jobs_history_and_guide_api_round_trip() {
+    let (base_url, recorded, handle) = spawn_mock_server(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", p) if p == "/api/metrics" || p.starts_with("/api/metrics?") => {
+            if p.contains("marker=7") {
+                MockReply::json(
+                    200,
+                    serde_json::json!({
+                        "granularity": "week",
+                        "period": {
+                            "start": "2026-11-15T00:00:00Z",
+                            "end": "2026-12-15T00:00:00Z",
+                            "observed_until": "2026-12-15T00:00:00Z",
+                            "values": {},
+                            "tools": {}
+                        },
+                        "buckets": [],
+                        "markers": [
+                            { "id": 7, "at": "2026-12-01T00:00:00Z", "label": "v0.9.0", "kind": "version" }
+                        ],
+                        "pending": 0,
+                        "initialized": true,
+                        "comparison": {
+                            "complete": false,
+                            "before": {
+                                "start": "2026-11-17T00:00:00Z",
+                                "end": "2026-12-01T00:00:00Z",
+                                "observed_until": "2026-12-01T00:00:00Z",
+                                "values": {
+                                    "intervention_free": { "value": 0.72, "n": 18 }
+                                },
+                                "tools": {}
+                            },
+                            "after": {
+                                "start": "2026-12-01T00:00:00Z",
+                                "end": "2026-12-15T00:00:00Z",
+                                "observed_until": "2026-12-14T12:00:00Z",
+                                "values": {
+                                    "intervention_free": { "value": 0.85, "n": 20 }
+                                },
+                                "tools": {}
+                            }
+                        }
+                    }),
+                )
+            } else {
+                MockReply::json(
+                    200,
+                    serde_json::json!({
+                        "granularity": "day",
+                        "period": {
+                            "start": "2026-11-15T00:00:00Z",
+                            "end": "2026-12-15T00:00:00Z",
+                            "observed_until": "2026-12-15T00:00:00Z",
+                            "token_sources": ["claude", "codex"],
+                            "token_runs": 18,
+                            "linked_runs": 20,
+                            "execution_count": 25,
+                            "work_execution_count": 20,
+                            "values": {
+                                "intervention_free": { "value": 0.8, "n": 15 },
+                                "tokens_per_ticket": { "value": 42500.0, "n": 12 },
+                                "work_minutes_ticket_mean": { "value": 12.5, "n": 15 },
+                                "work_minutes_ticket_p50": { "value": 10.0, "n": 15 },
+                                "work_minutes_ticket_p75": { "value": 15.0, "n": 15 },
+                                "work_minutes_ticket_p99": { "value": 24.0, "n": 15 },
+                                "review_minutes_ticket_mean": { "value": 3.2, "n": 15 }
+                            },
+                            "tools": {
+                                "claude": {
+                                    "token_sources": ["claude"],
+                                    "token_runs": 10,
+                                    "linked_runs": 11,
+                                    "execution_count": 14,
+                                    "work_execution_count": 11
+                                }
+                            },
+                            "ci": {
+                                "status": "ok",
+                                "message": null,
+                                "failed": [],
+                                "measures": {
+                                    "ci_per_ticket": { "mean": 4.5, "p50": 4.0, "p75": 5.5, "p99": 9.0, "n": 12 }
+                                },
+                                "workflows": [
+                                    {
+                                        "repo": "bini59/toothpaste",
+                                        "workflow": "staging-ci",
+                                        "kinds": ["ci"],
+                                        "mean": 3.5,
+                                        "p50": 3.1,
+                                        "p75": 4.0,
+                                        "p99": 6.2,
+                                        "n": 10,
+                                        "queue": { "mean": 0.4, "p50": 0.3, "p75": 0.5, "p99": 1.2, "n": 10 }
+                                    }
+                                ]
+                            }
+                        },
+                        "buckets": [
+                            {
+                                "start": "2026-12-13T00:00:00Z",
+                                "end": "2026-12-14T00:00:00Z",
+                                "observed_until": "2026-12-14T00:00:00Z",
+                                "execution_count": 4,
+                                "values": {
+                                    "intervention_free": { "value": 0.75, "n": 4 },
+                                    "tokens_per_ticket": { "value": 50000.0, "n": 4 }
+                                }
+                            },
+                            {
+                                "start": "2026-12-14T00:00:00Z",
+                                "end": "2026-12-15T00:00:00Z",
+                                "observed_until": "2026-12-15T00:00:00Z",
+                                "execution_count": 5,
+                                "values": {
+                                    "intervention_free": { "value": 0.85, "n": 5 },
+                                    "tokens_per_ticket": { "value": 40000.0, "n": 5 }
+                                }
+                            }
+                        ],
+                        "markers": [
+                            { "id": 7, "at": "2026-12-01T00:00:00Z", "label": "v0.9.0", "kind": "version" }
+                        ],
+                        "pending": 1,
+                        "initialized": true,
+                        "comparison": null
+                    }),
+                )
+            }
+        }
+        ("POST", "/api/metrics/mark") => MockReply::json(
+            201,
+            serde_json::json!({
+                "id": 8,
+                "at": "2026-12-15T10:00:00Z",
+                "label": "GPUI 출시",
+                "kind": "manual"
+            }),
+        ),
+        ("GET", p) if p.starts_with("/api/chat/compactions") => MockReply::json(
+            200,
+            serde_json::json!({
+                "rows": [
+                    {
+                        "id": 1,
+                        "title": "아키텍처 논의",
+                        "finished_at": "2026-12-14T08:30:00Z",
+                        "failed": false,
+                        "continued": true,
+                        "before_context_tokens": 120000,
+                        "first_context_tokens": 25000,
+                        "first_savings_tokens": 95000,
+                        "cost_tokens": 6000,
+                        "net_savings_tokens": 89000,
+                        "turns": 4,
+                        "measured": 4
+                    },
+                    {
+                        "id": 2,
+                        "title": null,
+                        "finished_at": "2026-12-14T12:00:00Z",
+                        "failed": false,
+                        "continued": false,
+                        "cost_tokens": 4000,
+                        "net_savings_tokens": null,
+                        "turns": 0,
+                        "measured": 0
+                    }
+                ]
+            }),
+        ),
+        ("GET", "/api/events") => MockReply::json(
+            200,
+            serde_json::json!({
+                "events": [
+                    {
+                        "id": 401,
+                        "ts": "2026-12-15T09:00:00Z",
+                        "kind": "dispatch",
+                        "ticket_gid": "gh:1",
+                        "actor": "tp",
+                        "message": "dispatched TOOTHPASTE-417"
+                    },
+                    {
+                        "id": 400,
+                        "ts": "2026-12-15T08:50:00Z",
+                        "kind": "error",
+                        "message": "rate limit"
+                    }
+                ]
+            }),
+        ),
+        ("GET", "/api/automations") => MockReply::json(
+            200,
+            serde_json::json!({
+                "captured_at": "2026-12-15T09:01:00Z",
+                "automations": [
+                    {
+                        "id": "dispatch",
+                        "name": "ticket-pilot dispatch",
+                        "rrule": "FREQ=MINUTELY;INTERVAL=1",
+                        "enabled": true,
+                        "nextRunAt": 1765789320000_i64,
+                        "lastRunAt": "2026-12-15T09:00:00Z"
+                    }
+                ],
+                "items": [
+                    {
+                        "automationId": "dispatch",
+                        "usageSummary": {
+                            "lastRunStatus": "completed",
+                            "knownRuns": 42,
+                            "estimatedCostUsd": 1.25
+                        }
+                    }
+                ]
+            }),
+        ),
+        ("GET", "/api/system-automations") => MockReply::json(
+            200,
+            serde_json::json!({
+                "collected_at": "2026-12-15T09:02:00Z",
+                "errors": [],
+                "jobs": [
+                    {
+                        "id": "launchd:com.tp.tick",
+                        "source": "launchd",
+                        "name": "com.tp.tick",
+                        "file": "~/Library/LaunchAgents/com.tp.tick.plist",
+                        "command": "/opt/tp/bin/tp tick",
+                        "schedule": "매 1분",
+                        "status": "running",
+                        "pid": 1234,
+                        "app_item": false,
+                        "logs": [
+                            { "label": "stdout", "path": "/tmp/tick.log", "size": 2048, "mtime": "2026-12-15T09:01:00Z" }
+                        ]
+                    }
+                ]
+            }),
+        ),
+        ("GET", p) if p.starts_with("/api/system-automations/log") => MockReply::json(
+            200,
+            serde_json::json!({
+                "label": "stdout",
+                "path": "/tmp/tick.log",
+                "size": 2048,
+                "mtime": "2026-12-15T09:01:00Z",
+                "log": "tick ok\n",
+                "truncated": false
+            }),
+        ),
+        ("GET", p) if p == "/api/config/history" || p.starts_with("/api/config/history?") => MockReply::json(
+            200,
+            serde_json::json!({
+                "rows": [
+                    {
+                        "id": 10,
+                        "ts": "2026-12-15T08:00:00Z",
+                        "actor": "dashboard",
+                        "scope": "global",
+                        "key": "max_active_runs",
+                        "old": 2,
+                        "new": 4
+                    },
+                    {
+                        "id": 9,
+                        "ts": "2026-12-14T10:00:00Z",
+                        "actor": "cli",
+                        "scope": "project:p1",
+                        "key": "name",
+                        "old": "old",
+                        "new": "new"
+                    }
+                ]
+            }),
+        ),
+        ("GET", "/api/guide") => MockReply::json(
+            200,
+            serde_json::json!({
+                "text": "# toothpaste 설명서\n\n소개 본문\n\n## start · 시작하기\n\n시작 안내\n\n## metrics · 지표\n\n지표 설명\n"
+            }),
+        ),
+        _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).unwrap();
+
+    // 1. Metrics report & delta
+    let report = client
+        .fetch_metrics(Some("day"), None, None)
+        .await
+        .expect("fetch_metrics");
+    assert!(report.initialized);
+    assert_eq!(report.pending, 1);
+    assert_eq!(report.all_buckets().len(), 2);
+    assert_eq!(
+        tp_core::format_metric_value(
+            report.period.value_of("intervention_free"),
+            tp_core::MetricsUnit::Percent,
+            false
+        ),
+        "80%"
+    );
+    assert_eq!(
+        tp_core::format_metric_value(
+            report.period.value_of("tokens_per_ticket"),
+            tp_core::MetricsUnit::Tokens,
+            false
+        ),
+        "42,500"
+    );
+    let delta = tp_core::compute_period_delta(
+        report.all_buckets(),
+        "intervention_free",
+        tp_core::MetricsUnit::Percent,
+        Some(tp_core::MetricsBetter::Up),
+    )
+    .expect("period delta");
+    assert_eq!(delta.text, "+10%p");
+    assert_eq!(delta.tone, tp_core::MetricsDeltaTone::Success);
+
+    let tok_delta = tp_core::compute_period_delta(
+        report.all_buckets(),
+        "tokens_per_ticket",
+        tp_core::MetricsUnit::Tokens,
+        Some(tp_core::MetricsBetter::Down),
+    )
+    .expect("token delta");
+    assert_eq!(tok_delta.text, "-20%");
+    assert_eq!(tok_delta.tone, tp_core::MetricsDeltaTone::Success);
+
+    assert_eq!(
+        tp_core::spread_summary_line(
+            &report.period,
+            "work_minutes_ticket",
+            None,
+            tp_core::MetricsUnit::Minutes
+        ),
+        "p50 10분 · p75 15분 · p99 24분"
+    );
+
+    // 2. Metrics comparison & marker creation
+    let cmp_report = client
+        .fetch_metrics(None, Some(7), Some(14))
+        .await
+        .expect("fetch_metrics comparison");
+    let cmp = cmp_report.comparison.expect("comparison");
+    assert!(!cmp.complete);
+    assert_eq!(cmp.before.value_of("intervention_free"), Some(0.72));
+    assert_eq!(cmp.after.value_of("intervention_free"), Some(0.85));
+
+    let marker = client
+        .create_metric_marker("GPUI 출시")
+        .await
+        .expect("create_metric_marker");
+    assert_eq!(marker.id, 8);
+    assert_eq!(marker.kind, "manual");
+
+    // 3. Chat compactions
+    let compactions = client
+        .fetch_chat_compactions("30")
+        .await
+        .expect("fetch_chat_compactions");
+    assert_eq!(compactions.rows.len(), 2);
+    let csum = tp_core::summarize_compactions(&compactions.rows);
+    assert_eq!(csum.total, 2);
+    assert_eq!(csum.successes, 2);
+    assert_eq!(csum.no_followup, 1);
+    assert_eq!(csum.cost_tokens, Some(10_000));
+    assert_eq!(csum.net_savings_tokens, Some(89_000));
+    let cbuckets = tp_core::bucket_compactions(&compactions.rows, tp_core::CompactionPeriod::Days30);
+    assert_eq!(cbuckets.len(), 1);
+    assert_eq!(cbuckets[0].count, 2);
+
+    // Year-boundary compaction buckets sort chronologically (Dec before Jan) and UTF-8 short_utc_day is panic-free
+    let cross_year = vec![
+        tp_core::ChatCompactionRow {
+            id: 11,
+            finished_at: "2027-01-02T05:00:00Z".to_string(),
+            ..Default::default()
+        },
+        tp_core::ChatCompactionRow {
+            id: 10,
+            finished_at: "2026-12-30T05:00:00Z".to_string(),
+            ..Default::default()
+        },
+    ];
+    let cross_buckets = tp_core::bucket_compactions(&cross_year, tp_core::CompactionPeriod::Days30);
+    assert_eq!(cross_buckets.len(), 2);
+    assert_eq!(cross_buckets[0].label, "12-30");
+    assert_eq!(cross_buckets[1].label, "01-02");
+    assert_eq!(tp_core::short_utc_day("한글문자열테스트입니다"), "한글문자열테스트입니다");
+
+    // 4. Events & tick automations
+    let evs = client.fetch_events().await.expect("fetch_events");
+    assert_eq!(evs.events.len(), 2);
+    assert_eq!(evs.events[0].kind, "dispatch");
+
+    let autos = client
+        .fetch_tick_automations()
+        .await
+        .expect("fetch_tick_automations");
+    assert_eq!(autos.automations.len(), 1);
+    assert_eq!(autos.items[0].automation_id, "dispatch");
+
+    // 5. System automations & log
+    let sys = client
+        .fetch_system_automations()
+        .await
+        .expect("fetch_system_automations");
+    assert_eq!(sys.jobs.len(), 1);
+    assert_eq!(tp_core::format_byte_size(sys.jobs[0].logs[0].size), "2.0 KB");
+    let (status_label, status_tone) = tp_core::system_job_status_label(&sys.jobs[0]);
+    assert_eq!(status_label, "실행 중 · pid 1234");
+    assert_eq!(status_tone, "success");
+
+    let slog = client
+        .fetch_system_automation_log("launchd:com.tp.tick", 0)
+        .await
+        .expect("fetch_system_automation_log");
+    assert_eq!(slog.log, "tick ok\n");
+
+    // 6. Config history
+    let hist = client
+        .fetch_config_history(None, None)
+        .await
+        .expect("fetch_config_history");
+    assert_eq!(hist.rows.len(), 2);
+    assert_eq!(
+        tp_core::config_scope_kind(&hist.rows[0].scope),
+        tp_core::ConfigHistoryKind::Global
+    );
+    assert_eq!(
+        tp_core::config_scope_kind(&hist.rows[1].scope),
+        tp_core::ConfigHistoryKind::Project
+    );
+    assert_eq!(tp_core::config_actor_label(&hist.rows[0].actor), "대시보드");
+    assert_eq!(tp_core::format_config_value(&hist.rows[0].new), "4");
+
+    // 7. Guide & TOC parsing
+    let guide = client.fetch_guide().await.expect("fetch_guide");
+    let sections = tp_core::parse_guide_sections(&guide.text);
+    assert_eq!(sections.len(), 3);
+    assert_eq!(sections[0].slug, "overview");
+    assert_eq!(sections[1].slug, "start");
+    assert_eq!(sections[1].title, "시작하기");
+    assert_eq!(sections[2].slug, "metrics");
+    assert_eq!(sections[2].title, "지표");
+
+    // 8. Office scene builder
+    let state: tp_core::DashboardState = serde_json::from_value(serde_json::json!({
+        "meta": {
+            "release_hold": false,
+            "next_release_at": "2026-12-16T00:00:00Z",
+            "settings": { "max_active_runs": 3 }
+        },
+        "repos": [
+            {
+                "name": "toothpaste",
+                "agent": { "tool": "claude", "model": "sonnet" },
+                "checks": ["ruff"],
+                "ci": true,
+                "deploy": { "train": true },
+                "max_rework": 3
+            }
+        ],
+        "tickets": [
+            { "gid": "t1", "key": "TP-1", "name": "Queued", "stage": "queued" },
+            { "gid": "t2", "key": "TP-2", "name": "Blocked task", "stage": "blocked" },
+            { "gid": "t3", "key": "TP-3", "name": "PR open", "stage": "pr_open" },
+            { "gid": "t4", "key": "TP-4", "name": "Milestone wait", "stage": "milestone" },
+            { "gid": "t5", "key": "TP-5", "name": "Deploying", "stage": "deploying" }
+        ],
+        "runs": [
+            { "id": 1, "ticket_gid": "t2", "repo": "toothpaste", "worktree_name": "tp-2", "state": "active", "ws_comment": "질문 있어요", "created_at": "2026-12-15T08:00:00Z" }
+        ],
+        "prs": [
+            { "id": 10, "ticket_gid": "t3", "repo": "toothpaste", "number": 42, "url": "https://github.com/bini59/toothpaste/pull/42", "checks": { "rows": [{ "name": "ruff", "status": "pass" }] } },
+            { "id": 11, "ticket_gid": "t4", "repo": "toothpaste", "number": 43, "url": "https://github.com/bini59/toothpaste/pull/43" },
+            { "id": 12, "ticket_gid": "t5", "repo": "toothpaste", "number": 44, "url": "https://github.com/bini59/toothpaste/pull/44" }
+        ],
+        "releases": []
+    }))
+    .expect("dashboard state");
+    let scene = tp_core::build_office_scene(&state, Some(&autos));
+    assert_eq!(scene.max_runs, 3);
+    assert_eq!(scene.pending.len(), 1);
+    assert_eq!(scene.active_benches.len(), 1);
+    assert_eq!(scene.attention.len(), 1);
+    assert_eq!(scene.attention[0].reason, "막힘");
+    assert_eq!(scene.repo_lines.len(), 1);
+    assert_eq!(scene.repo_lines[0].working.len(), 1);
+    assert_eq!(scene.repo_lines[0].review.len(), 1);
+    assert_eq!(scene.repo_lines[0].review[0].checks_status, "pass");
+    assert_eq!(scene.repo_lines[0].milestone.len(), 1);
+    assert_eq!(scene.repo_lines[0].deploy.len(), 1);
+    assert_eq!(scene.crew.len(), 5);
+    assert_eq!(scene.crew[0].note, "완료");
+
+    let reqs = recorded.lock().unwrap();
+    assert!(reqs.iter().any(|r| r.path.starts_with("/api/metrics/mark")));
+    assert!(reqs.iter().any(|r| r.path.starts_with("/api/system-automations/log")));
+    assert!(reqs.iter().any(|r| r.path.starts_with("/api/config/history")));
+    assert!(reqs.iter().any(|r| r.path.starts_with("/api/guide")));
+
+    handle.abort();
+}
+
+#[test]
+fn review_verdict_filters_and_pr_url_parsing_match_backend_contract() {
+    assert_eq!(
+        tp_core::REVIEW_VERDICT_FILTERS,
+        &[
+            ("", "전체"),
+            ("approve", "괜찮음"),
+            ("changes", "수정 필요"),
+            ("blocked", "막힘"),
+        ]
+    );
+    for &(key, label) in tp_core::REVIEW_VERDICT_FILTERS {
+        if key.is_empty() {
+            continue;
+        }
+        let (meta_label, _) = tp_core::verdict_meta(key)
+            .unwrap_or_else(|| panic!("verdict filter key `{key}` must exist in verdict_meta"));
+        assert_eq!(meta_label, label);
+    }
+
+    assert_eq!(
+        tp_core::pr_number_from_url("https://github.com/bini59/toothpaste/pull/428"),
+        Some(428)
+    );
+    assert_eq!(
+        tp_core::pr_number_from_url("https://github.com/bini59/toothpaste/pull/428/?w=1#diff"),
+        Some(428)
+    );
+    assert_eq!(
+        tp_core::pr_number_from_url("https://github.com/bini59/toothpaste/issues/417"),
+        None
+    );
+    assert_eq!(tp_core::pr_number_from_url(""), None);
+}
+
+#[test]
+fn metrics_compare_series_and_ci_measure_specs_expand_per_tool() {
+    let tokens_spec = tp_core::CORE_OVERVIEW_SPECS[1];
+    assert_eq!(tokens_spec.key, "tokens_per_ticket");
+
+    let all_series = tokens_spec.series_for(tp_core::MetricsToolFilter::All);
+    assert_eq!(all_series.len(), 1);
+    assert_eq!(all_series[0].key, "tokens_per_ticket");
+
+    let codex_series = tokens_spec.series_for(tp_core::MetricsToolFilter::Codex);
+    assert_eq!(codex_series.len(), 1);
+    assert_eq!(codex_series[0].key, "tokens_per_ticket_codex");
+
+    let compare_series = tokens_spec.series_for(tp_core::MetricsToolFilter::Compare);
+    let keys: Vec<&str> = compare_series.iter().map(|s| s.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            "tokens_per_ticket_codex",
+            "tokens_per_ticket_claude",
+            "tokens_per_ticket_agy",
+        ]
+    );
+
+    let errors_spec = tp_core::TREND_METRIC_SPECS
+        .iter()
+        .find(|s| s.key == "errors")
+        .expect("errors spec");
+    assert!(errors_spec.total_only);
+    let errors_compare = errors_spec.series_for(tp_core::MetricsToolFilter::Compare);
+    assert_eq!(errors_compare.len(), 1);
+    assert_eq!(errors_compare[0].key, "errors");
+
+    let ci_all = tp_core::ci_measure_specs_for(tp_core::MetricsToolFilter::All);
+    assert_eq!(ci_all.len(), 5);
+    assert_eq!(ci_all[0].id, "ci_per_ticket");
+    assert_eq!(ci_all[3].label, "릴리스 PR당 CD 시간");
+
+    let ci_claude = tp_core::ci_measure_specs_for(tp_core::MetricsToolFilter::Claude);
+    assert_eq!(ci_claude.len(), 5);
+    assert_eq!(ci_claude[0].id, "ci_per_ticket_claude");
+    assert!(ci_claude[3].label.ends_with("(전체만)"));
+
+    let ci_compare = tp_core::ci_measure_specs_for(tp_core::MetricsToolFilter::Compare);
+    assert_eq!(ci_compare.len(), 14);
+    assert_eq!(ci_compare[0].id, "ci_per_ticket");
+    assert_eq!(ci_compare[1].id, "ci_per_ticket_codex");
+    assert_eq!(ci_compare[2].id, "ci_per_ticket_claude");
+    assert_eq!(ci_compare[3].id, "ci_per_ticket_agy");
+    assert_eq!(ci_compare[12].id, "cd_per_release");
+    assert_eq!(ci_compare[13].id, "cd_queue_per_release");
+}
+
+#[tokio::test]
+async fn settings_config_fetch_save_and_400_validation_error_mapping() {
+    let (base_url, recorded, _handle) = spawn_mock_server(|req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/config") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "config": {
+                        "global": {
+                            "max_active_runs": 3,
+                            "agent": "codex",
+                            "agents": { "work": { "tool": "claude", "model": "claude-opus-4-6" } },
+                            "agent_instructions": "Be concise",
+                            "git_user": "tp-bot",
+                            "worktree_root": "~/tp-work/worktrees",
+                            "clone_root": "~/tp-work/repos",
+                            "branch_prefix": "tp/",
+                            "agent_max_min": 45,
+                            "agent_max_tool_calls": 200,
+                            "agent_max_tokens": 500000,
+                            "agent_asana_write": true,
+                            "asana_tag": "orca",
+                            "milestone_tag": "milestone",
+                            "owner_name": "Alice",
+                            "theme": "auto",
+                            "review": { "max_rework_rounds": 3, "max_parallel": 2 },
+                            "check": { "timeout_min": 15, "max_parallel": 2 },
+                            "release": {
+                                "weekdays": [1, 3],
+                                "at": "10:00",
+                                "window_min": 60,
+                                "timezone": "Asia/Seoul",
+                                "staging_branch": "staging",
+                                "main_branch": "main"
+                            },
+                            "deploy": { "deploy_timeout_min": 30 },
+                            "update": { "auto": false, "check_min": 360 },
+                            "garden": { "enabled": true },
+                            "notifications": { "push_min_priority": "action" },
+                            "github_issues": { "toothpaste": "TOOTHPASTE" },
+                            "hidden_projects": {},
+                            "cors_origins": ["https://pwa.example.com"]
+                        },
+                        "repo": {
+                            "toothpaste": {
+                                "path": "/repo/toothpaste",
+                                "github": "acme/toothpaste",
+                                "description": "tp",
+                                "checks": [{ "name": "pytest", "cmd": "pytest" }],
+                                "ci": true,
+                                "review": { "max_rework_rounds": 4 },
+                                "deploy": {
+                                    "modes": ["staging", "promote"],
+                                    "merge": "squash",
+                                    "train": true,
+                                    "staging": { "branch": "staging" },
+                                    "prod": { "branch": "main", "release": true }
+                                },
+                                "links": []
+                            }
+                        },
+                        "project": {
+                            "toothpaste": {
+                                "name": "Toothpaste",
+                                "source": "github",
+                                "asana_gid": null,
+                                "repos": [{ "repo": "toothpaste", "role": "app", "default": true }]
+                            }
+                        }
+                    },
+                    "read_only": ["db_path"],
+                    "modes": ["staging", "direct", "promote", "all", "preview"],
+                    "merges": ["merge", "squash"],
+                    "versions": ["package.json"],
+                    "agents": ["codex", "claude", "agy"],
+                    "agent_efforts": { "codex": ["low", "medium", "high"] },
+                    "notification_priorities": ["info", "action", "urgent"],
+                    "check_runs": {},
+                    "projects": { "123": "AsanaProj" },
+                    "imported_at": null,
+                    "backups": { "dir": "/tmp/backups", "count": 2 }
+                }),
+            ),
+            ("POST", "/api/config") => {
+                let body: serde_json::Value =
+                    serde_json::from_str(&req.body).unwrap_or(serde_json::Value::Null);
+                if body.get("value").and_then(|v| v.get("max_active_runs"))
+                    == Some(&serde_json::json!(99))
+                {
+                    MockReply::json(
+                        400,
+                        serde_json::json!({
+                            "error": "유효하지 않은 설정이 있어요",
+                            "errors": [
+                                "global.max_active_runs: 1~10 사이여야 해요",
+                                "global.cors_origins: 올바른 http/https Origin 형식이 아니에요"
+                            ]
+                        }),
+                    )
+                } else {
+                    MockReply::json(
+                        200,
+                        serde_json::json!({
+                            "changes": [{
+                                "scope": "global",
+                                "key": "owner_name",
+                                "old": "Alice",
+                                "new": "Bob"
+                            }]
+                        }),
+                    )
+                }
+            }
+            ("GET", "/api/config/agent-models?refresh=1") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "agent_models": {
+                        "codex": [{ "id": "gpt-5.4", "name": "GPT-5.4", "efforts": ["medium", "high"], "default_effort": "medium" }]
+                    },
+                    "agy_neon_reason": null
+                }),
+            ),
+            ("GET", "/api/config/repo-info?repo=toothpaste") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "repo": "toothpaste",
+                    "path_ok": true,
+                    "review_md": true,
+                    "base_ref": "origin/staging"
+                }),
+            ),
+            ("GET", "/api/agents/accounts?refresh=1") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "docker": false,
+                    "admin": true,
+                    "tools": {
+                        "codex": {
+                            "installed": true,
+                            "version": "0.1.0",
+                            "logged_in": true,
+                            "account": ["alice@example.com"],
+                            "method": "cli",
+                            "saved": null
+                        }
+                    }
+                }),
+            ),
+            ("POST", "/api/agents/codex/login") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "state": "pending",
+                    "url": "https://auth.openai.com/device",
+                    "code": "ABCD-1234",
+                    "expires_in": 900
+                }),
+            ),
+            ("GET", "/api/agents/codex/login") => MockReply::json(
+                200,
+                serde_json::json!({ "state": "done" }),
+            ),
+            ("POST", "/api/agents/codex/logout") => {
+                MockReply::json(200, serde_json::json!({ "ok": true }))
+            }
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).expect("client");
+
+    let cfg = client.fetch_config_state().await.expect("fetch_config_state");
+    assert_eq!(cfg.config.global.owner_name, "Alice");
+    assert_eq!(cfg.config.global.cors_origins, vec!["https://pwa.example.com"]);
+    assert_eq!(cfg.config.repo["toothpaste"].review.max_rework_rounds, Some(4));
+
+    let ok_save = client
+        .post_config_scoped("global", serde_json::json!({ "owner_name": "Bob" }), true)
+        .await
+        .expect("dry_run save");
+    assert_eq!(ok_save.changes.len(), 1);
+    assert_eq!(ok_save.changes[0].key, "owner_name");
+
+    let err = client
+        .post_config_scoped("global", serde_json::json!({ "max_active_runs": 99 }), false)
+        .await
+        .expect_err("400 validation error expected");
+    match err {
+        CoreError::ConfigValidation { message, errors } => {
+            assert_eq!(message, "유효하지 않은 설정이 있어요");
+            assert_eq!(errors.len(), 2);
+            assert!(errors[0].contains("max_active_runs"));
+        }
+        other => panic!("expected ConfigValidation, got {other:?}"),
+    }
+
+    let models = client.fetch_agent_models(true).await.expect("models");
+    assert_eq!(models.agent_models["codex"][0].id, "gpt-5.4");
+
+    let rinfo = client.fetch_repo_info("toothpaste").await.expect("repo_info");
+    assert!(rinfo.path_ok && rinfo.review_md);
+    assert_eq!(rinfo.base_ref.as_deref(), Some("origin/staging"));
+
+    let accounts = client.fetch_agent_accounts(true).await.expect("accounts");
+    assert!(accounts.admin);
+    assert!(accounts.tools["codex"].logged_in);
+
+    let login = client.start_agent_login("codex").await.expect("start_login");
+    assert_eq!(login.state, "pending");
+    assert_eq!(login.code.as_deref(), Some("ABCD-1234"));
+    let poll = client.poll_agent_login("codex").await.expect("poll_login");
+    assert_eq!(poll.state, "done");
+    client.logout_agent("codex").await.expect("logout");
+
+    let reqs = recorded.lock().unwrap();
+    assert!(reqs.iter().any(|r| r.path == "/api/config/agent-models?refresh=1"));
+}
+
+#[tokio::test]
+async fn notion_update_lan_mode_skills_mcp_and_integrations_round_trip() {
+    let (base_url, _recorded, _handle) = spawn_mock_server(|req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/notion/accounts") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "configured": true,
+                    "admin": true,
+                    "connections": [{ "id": "c1", "workspace_name": "Acme", "user_name": "Alice" }]
+                }),
+            ),
+            ("POST", "/api/notion/sources") => MockReply::json(
+                200,
+                serde_json::json!([{ "id": "ds-1", "name": "Tasks DB" }]),
+            ),
+            ("POST", "/api/notion/properties") => MockReply::json(
+                200,
+                serde_json::json!([{
+                    "id": "p-status",
+                    "name": "Status",
+                    "type": "status",
+                    "options": [{ "id": "o1", "name": "In Progress" }],
+                    "data_source_id": null
+                }]),
+            ),
+            ("POST", "/api/notion/preview") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "count": 1,
+                    "tickets": [{ "gid": "n1", "title": "Fix bug", "auto_start": true, "stage": "in_progress" }]
+                }),
+            ),
+            ("GET", "/api/update") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "current": "v0.10.0",
+                    "latest": "v0.11.0",
+                    "checked_at": "2026-12-15T10:00:00Z",
+                    "blocked": null,
+                    "available": true,
+                    "command": null,
+                    "notes": [{ "tag": "v0.11.0", "items": ["Added GPUI settings"] }]
+                }),
+            ),
+            ("POST", "/api/update") => MockReply::json(200, serde_json::json!({ "since": 42 })),
+            ("GET", "/api/update?since=42") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "current": "v0.11.0",
+                    "latest": "v0.11.0",
+                    "checked_at": "2026-12-15T10:01:00Z",
+                    "blocked": null,
+                    "available": false,
+                    "command": null,
+                    "notes": [],
+                    "log": ["2026-12-15T10:01:00Z 완료: v0.10.0 -> v0.11.0"]
+                }),
+            ),
+            ("GET", "/api/lan/status") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "enabled": true,
+                    "docker": false,
+                    "local": true,
+                    "org": "acme",
+                    "address": "http://192.168.0.10:3300",
+                    "sessions": [{
+                        "id": 7,
+                        "login": "octocat",
+                        "ip": "192.168.0.21",
+                        "created_at": "2026-12-15T09:00:00Z",
+                        "last_seen": "2026-12-15T10:00:00Z"
+                    }]
+                }),
+            ),
+            ("POST", "/api/lan/share") => MockReply::json(
+                200,
+                serde_json::json!({ "restart": true, "note": "restarting" }),
+            ),
+            ("POST", "/api/lan/sessions/delete") => {
+                MockReply::json(200, serde_json::json!({ "ok": true }))
+            }
+            ("GET", "/api/lan/tunnel") => MockReply::json(
+                200,
+                serde_json::json!({ "docker": true, "running": true, "connections": 4, "public_url": "https://tp.example.com" }),
+            ),
+            ("GET", "/api/mode") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "current": "macos",
+                    "state": null,
+                    "command": null,
+                    "checks": [{ "id": "docker", "title": "Docker", "ok": true, "detail": "ready", "fix": "" }]
+                }),
+            ),
+            ("POST", "/api/mode/preview") => MockReply::json(
+                200,
+                serde_json::json!({ "ok": true, "text": "will switch to docker" }),
+            ),
+            ("GET", "/api/agents/skills?agent=codex") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "locations": [{ "id": "user", "path": "~/.agents/skills", "shared": true }],
+                    "skills": [{ "location": "user", "name": "review", "enabled": true }]
+                }),
+            ),
+            ("GET", "/api/agents/mcp?tool=codex&repo=&claude_local=0") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "path": "~/.codex/config.toml",
+                    "revision": "rev-1",
+                    "servers": [{ "name": "github", "transport": "http", "enabled": true }]
+                }),
+            ),
+            ("GET", "/api/github/status") => MockReply::json(
+                200,
+                serde_json::json!({ "connected": true, "login": "octocat", "scopes": ["repo"] }),
+            ),
+            ("GET", "/api/asana/status") => MockReply::json(
+                200,
+                serde_json::json!({
+                    "enabled": true,
+                    "connected": true,
+                    "name": "Alice",
+                    "workspace": "w1",
+                    "workspaces": [{ "gid": "w1", "name": "Main" }]
+                }),
+            ),
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).expect("client");
+
+    let na = client.fetch_notion_accounts().await.expect("notion accounts");
+    assert!(na.configured && na.connections.len() == 1);
+    let sources = client.fetch_notion_sources("c1").await.expect("notion sources");
+    assert_eq!(sources[0].id, "ds-1");
+    let props = client.fetch_notion_properties("c1", "ds-1").await.expect("notion props");
+    assert_eq!(props[0].prop_type, "status");
+    let mut filters = tp_core::NotionFilters::empty();
+    filters.connection_id = "c1".into();
+    filters.data_source_id = "ds-1".into();
+    let preview = client
+        .preview_notion_tickets("tp", &filters, &["toothpaste".into()])
+        .await
+        .expect("notion preview");
+    assert_eq!(preview.count, 1);
+    assert!(preview.tickets[0].auto_start);
+
+    let upd = client.fetch_server_update(None).await.expect("update");
+    assert!(upd.available);
+    assert_eq!(upd.latest.as_deref(), Some("v0.11.0"));
+    let start = client.start_server_update().await.expect("start update");
+    assert_eq!(start.since, Some(42));
+    let polled = client.fetch_server_update(Some(42)).await.expect("poll update");
+    assert_eq!(
+        tp_core::parse_update_log_end(polled.log.as_deref().unwrap_or(&[])),
+        Some(tp_core::UpdateLogEnd::Ok)
+    );
+
+    let lan = client.fetch_lan_status().await.expect("lan status");
+    assert!(lan.enabled && lan.sessions.len() == 1);
+    assert_eq!(lan.sessions[0].login, "octocat");
+    let share = client.update_lan_share(true, "acme").await.expect("lan share");
+    assert!(share.restart);
+    client.delete_lan_session(7).await.expect("kick session");
+    let tunnel = client.fetch_lan_tunnel().await.expect("tunnel");
+    assert_eq!(tunnel.connections, 4);
+
+    let mode = client.fetch_mode_info(None).await.expect("mode");
+    assert_eq!(mode.current, "macos");
+    let mp = client.preview_mode_switch("docker", Some("octocat")).await.expect("mode preview");
+    assert!(mp.ok);
+
+    let skills = client.fetch_skills("codex", None).await.expect("skills");
+    assert_eq!(skills.skills[0].name, "review");
+    let mcp = client.fetch_mcp_servers("codex", "", false).await.expect("mcp");
+    assert_eq!(mcp.servers[0].name, "github");
+    let gh = client.fetch_github_status().await.expect("gh");
+    assert_eq!(gh.login.as_deref(), Some("octocat"));
+    let asana = client.fetch_asana_status().await.expect("asana");
+    assert_eq!(asana.workspace.as_deref(), Some("w1"));
+}
+
+#[tokio::test]
+async fn check_log_and_instruction_file_match_backend_contract() {
+    let (base_url, recorded, _handle) = spawn_mock_server(|req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/config/check-log?run=42") => {
+                MockReply::json(200, serde_json::json!({ "log": "run 42 summary" }))
+            }
+            ("GET", "/api/config/check-log?run=42&name=pytest") => {
+                MockReply::json(200, serde_json::json!({ "log": "pytest ok" }))
+            }
+            ("GET", "/api/config/agent-instruction-file?repo=toothpaste") => {
+                MockReply::json(200, serde_json::json!({ "files": ["AGENTS.md", "CLAUDE.md"] }))
+            }
+            ("GET", "/api/config/agent-instruction-file?repo=toothpaste&file=AGENTS.md") => {
+                MockReply::json(
+                    200,
+                    serde_json::json!({
+                        "path": "/repo/toothpaste/AGENTS.md",
+                        "exists": true,
+                        "content": "# Rules\n",
+                        "revision": "rev-1"
+                    }),
+                )
+            }
+            ("POST", "/api/config/agent-instruction-file") => {
+                let body: serde_json::Value =
+                    serde_json::from_str(&req.body).unwrap_or(serde_json::Value::Null);
+                if body.get("file").and_then(|v| v.as_str()) == Some("AGENTS.md")
+                    && body.get("content").and_then(|v| v.as_str()) == Some("# Updated\n")
+                    && body.get("revision").and_then(|v| v.as_str()) == Some("rev-1")
+                    && body.get("repo").and_then(|v| v.as_str()) == Some("toothpaste")
+                {
+                    MockReply::json(
+                        200,
+                        serde_json::json!({
+                            "path": "/repo/toothpaste/AGENTS.md",
+                            "exists": true,
+                            "content": "# Updated\n",
+                            "revision": "rev-2"
+                        }),
+                    )
+                } else {
+                    MockReply::json(400, serde_json::json!({ "error": "지침 파일 요청을 확인해 주세요" }))
+                }
+            }
+            _ => MockReply::json(404, serde_json::json!({ "error": "not found" })),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).expect("client");
+
+    let run_log = client.fetch_repo_check_log(42, None).await.expect("run log");
+    assert_eq!(run_log, "run 42 summary");
+
+    let check_log = client
+        .fetch_repo_check_log(42, Some("pytest"))
+        .await
+        .expect("check log");
+    assert_eq!(check_log, "pytest ok");
+
+    let files = client
+        .fetch_agent_instruction_files(Some("toothpaste"))
+        .await
+        .expect("instruction files");
+    assert_eq!(files, vec!["AGENTS.md", "CLAUDE.md"]);
+
+    let doc = client
+        .fetch_agent_instruction_file(Some("toothpaste"), "AGENTS.md")
+        .await
+        .expect("instruction doc");
+    assert!(doc.exists);
+    assert_eq!(doc.revision.as_deref(), Some("rev-1"));
+
+    let saved = client
+        .save_agent_instruction_file(Some("toothpaste"), "AGENTS.md", "# Updated\n", "rev-1")
+        .await
+        .expect("save instruction doc");
+    assert_eq!(saved.content, "# Updated\n");
+    assert_eq!(saved.revision.as_deref(), Some("rev-2"));
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 5);
+}
+
+#[test]
+fn native_notification_tracker_deduplicates_filters_priority_and_resolves_deeplinks() {
+    use tp_core::{
+        InboxDestination, InboxItem, InboxNotification, InboxResponse, InboxTarget,
+        MultiInboxProfileInput, MultiInboxSnapshot, NativeNotificationTracker,
+        NotificationPriority, ProfileColor, ProfileConnectionStatus, ProfileInboxState,
+        ServerProfile, resolve_notification_deeplink, summarize_profile_inbox,
+    };
+
+    let prod = ServerProfile {
+        id: "prod".into(),
+        name: "운영 서버".into(),
+        url: "https://prod.example.com".into(),
+        color: ProfileColor::Primary,
+        login: Some("dev".into()),
+        meta: None,
+        meta_legacy: false,
+    };
+    let local = ServerProfile {
+        id: "local".into(),
+        name: "로컬 서버".into(),
+        url: "http://127.0.0.1:43032".into(),
+        color: ProfileColor::Success,
+        login: None,
+        meta: None,
+        meta_legacy: false,
+    };
+    let inputs = vec![
+        MultiInboxProfileInput::new(prod.clone(), Some("tok".into())),
+        MultiInboxProfileInput::new(local.clone(), None),
+    ];
+
+    let make_alert =
+        |id: i64, kind: &str, title: &str, body: &str, href: &str, prio: Option<NotificationPriority>| {
+            InboxNotification {
+                id,
+                kind: kind.into(),
+                priority: prio,
+                title: title.into(),
+                body: body.into(),
+                href: href.into(),
+                ticket_gid: Some(format!("gid-{id}")),
+                ticket_key: Some(format!("TP-{id}")),
+                ts: "2026-12-15T10:00:00Z".into(),
+                ..Default::default()
+            }
+        };
+    let make_chat = |id: &str, project_id: &str, project: &str, title: &str, unread: i64, last_id: i64| {
+        InboxItem {
+            id: id.into(),
+            project_id: project_id.into(),
+            project: project.into(),
+            title: title.into(),
+            unread,
+            last_id,
+            preview: format!("메시지 #{last_id}"),
+            failed: false,
+            at: "2026-12-15T10:00:00Z".into(),
+        }
+    };
+    let make_online_state = |profile_id: &str, resp: InboxResponse| {
+        let badge = summarize_profile_inbox(Some(&resp));
+        ProfileInboxState {
+            profile_id: profile_id.into(),
+            status: ProfileConnectionStatus::Online,
+            data: Some(resp),
+            badge,
+            error: String::new(),
+            updated_at_ms: Some(1),
+            stream_connected: true,
+        }
+    };
+
+    let mut tracker = NativeNotificationTracker::new();
+
+    // 1. Initial baseline snapshot seeds existing alerts & chats without firing OS notifications.
+    let mut states = HashMap::new();
+    states.insert(
+        "prod".into(),
+        make_online_state(
+            "prod",
+            InboxResponse {
+                items: vec![make_chat("conv-1", "app", "앱", "질문", 1, 10)],
+                notifications: vec![make_alert(
+                    1,
+                    "blocked",
+                    "기존 막힘",
+                    "답변 필요",
+                    "#projects/app/blocked/gid-1",
+                    Some(NotificationPriority::Urgent),
+                )],
+                notifications_push_min_priority: Some(NotificationPriority::Action),
+                ..Default::default()
+            },
+        ),
+    );
+    states.insert(
+        "local".into(),
+        make_online_state(
+            "local",
+            InboxResponse {
+                items: vec![],
+                notifications: vec![],
+                notifications_push_min_priority: Some(NotificationPriority::Urgent),
+                ..Default::default()
+            },
+        ),
+    );
+    let snap1 = MultiInboxSnapshot {
+        profiles: inputs.clone(),
+        states: states.clone(),
+    };
+    assert!(tracker.ingest_snapshot(&snap1, true).is_empty());
+
+    // 2. Subsequent snapshot with mixed priorities across both profiles:
+    //    - prod (min=Action): Urgent blocked + Action routine_failed/ms_ready + Info deploy_done (filtered out) + new unread chat
+    //    - local (min=Urgent): Action review_approved (filtered out) + Urgent routine_failed + unread chat (filtered out because min=Urgent)
+    states.insert(
+        "prod".into(),
+        make_online_state(
+            "prod",
+            InboxResponse {
+                items: vec![make_chat("conv-1", "app", "앱", "질문", 2, 11)],
+                notifications: vec![
+                    make_alert(
+                        1,
+                        "blocked",
+                        "기존 막힘",
+                        "답변 필요",
+                        "#projects/app/blocked/gid-1",
+                        Some(NotificationPriority::Urgent),
+                    ),
+                    make_alert(
+                        2,
+                        "blocked",
+                        "TP-2 답변 필요",
+                        "DB 스키마 확인",
+                        "#projects/app/blocked/gid-2",
+                        Some(NotificationPriority::Urgent),
+                    ),
+                    make_alert(
+                        3,
+                        "ms_ready",
+                        "마일스톤 완료 대기",
+                        "모든 하위 티켓 완료",
+                        "#milestones/ms-42",
+                        Some(NotificationPriority::Action),
+                    ),
+                    make_alert(
+                        4,
+                        "deploy_done",
+                        "배포 완료",
+                        "staging 배포 완료",
+                        "#release",
+                        Some(NotificationPriority::Info),
+                    ),
+                ],
+                notifications_push_min_priority: Some(NotificationPriority::Action),
+                ..Default::default()
+            },
+        ),
+    );
+    states.insert(
+        "local".into(),
+        make_online_state(
+            "local",
+            InboxResponse {
+                items: vec![make_chat("conv-2", "core", "코어", "채팅", 1, 5)],
+                notifications: vec![
+                    make_alert(
+                        10,
+                        "review_approved",
+                        "리뷰 승인",
+                        "PR #10 승인",
+                        "#board/TP-10",
+                        Some(NotificationPriority::Action),
+                    ),
+                    make_alert(
+                        11,
+                        "routine_failed",
+                        "자동화 실패",
+                        "야간 점검 실패",
+                        "#automations/rt-1/runs/99",
+                        Some(NotificationPriority::Urgent),
+                    ),
+                ],
+                notifications_push_min_priority: Some(NotificationPriority::Urgent),
+                ..Default::default()
+            },
+        ),
+    );
+    let snap2 = MultiInboxSnapshot {
+        profiles: inputs.clone(),
+        states: states.clone(),
+    };
+    let emitted = tracker.ingest_snapshot(&snap2, true);
+    assert_eq!(emitted.len(), 4);
+
+    // Urgent items come first, titles include server profile name.
+    assert_eq!(emitted[0].priority, NotificationPriority::Urgent);
+    assert_eq!(emitted[1].priority, NotificationPriority::Urgent);
+    assert!(emitted.iter().any(|n| n.title == "[운영 서버] TP-2 답변 필요"));
+    assert!(emitted.iter().any(|n| n.title == "[로컬 서버] 자동화 실패"));
+    assert!(emitted.iter().any(|n| n.title == "[운영 서버] 마일스톤 완료 대기"));
+    assert!(emitted.iter().any(|n| n.title == "[운영 서버] 앱 · 질문"));
+    // Info alert on prod, Action alert & chat on local (min=Urgent) must be filtered out.
+    assert!(!emitted.iter().any(|n| n.tag == "tp:alert:prod:4"));
+    assert!(!emitted.iter().any(|n| n.tag == "tp:alert:local:10"));
+    assert!(!emitted.iter().any(|n| n.tag.starts_with("tp:chat:local:")));
+
+    // 3. Re-ingesting the same snapshot emits nothing (deduplication).
+    assert!(tracker.ingest_snapshot(&snap2, true).is_empty());
+
+    // 4. Temporary offline -> online reconnect does not re-emit previously seen notifications.
+    let mut offline_states = states.clone();
+    offline_states.insert(
+        "prod".into(),
+        ProfileInboxState::empty("prod", ProfileConnectionStatus::Offline, "timeout"),
+    );
+    let snap_offline = MultiInboxSnapshot {
+        profiles: inputs.clone(),
+        states: offline_states,
+    };
+    assert!(tracker.ingest_snapshot(&snap_offline, true).is_empty());
+    assert!(tracker.ingest_snapshot(&snap2, true).is_empty());
+
+    // 5. Deep-link resolution from clicked notification tags.
+    let profiles = vec![prod.clone(), local.clone()];
+    let blocked_target = tracker
+        .resolve_click_target("tp:alert:prod:2")
+        .expect("blocked target");
+    let blocked_plan = resolve_notification_deeplink(&blocked_target, Some("local"), &profiles);
+    assert!(blocked_plan.switched_profile);
+    assert_eq!(blocked_plan.target_profile_id, "prod");
+    assert_eq!(
+        blocked_plan.destination,
+        InboxDestination::BoardTicket {
+            ticket_gid: Some("gid-2".into()),
+            ticket_key: Some("TP-2".into()),
+            project_id: Some("app".into()),
+            hash: "#projects/app/blocked/gid-2".into(),
+        }
+    );
+
+    let auto_target = tracker
+        .resolve_click_target("tp:alert:local:11")
+        .expect("automation target");
+    let auto_plan = resolve_notification_deeplink(&auto_target, Some("prod"), &profiles);
+    assert!(auto_plan.switched_profile);
+    assert_eq!(auto_plan.target_profile_id, "local");
+    assert_eq!(
+        auto_plan.destination,
+        InboxDestination::WebRoute {
+            tab: "automations".into(),
+            sub: "rt-1/runs/99".into(),
+            hash: "#automations/rt-1/runs/99".into(),
+        }
+    );
+
+    let chat_target = tracker
+        .resolve_click_target("tp:chat:prod:conv-1:11")
+        .expect("chat target");
+    assert!(matches!(chat_target, InboxTarget::Chat { last_id: 11, .. }));
+    let chat_plan = resolve_notification_deeplink(&chat_target, Some("prod"), &profiles);
+    assert!(!chat_plan.switched_profile);
+    assert_eq!(
+        chat_plan.destination,
+        InboxDestination::Chat {
+            project_id: "app".into(),
+            conversation_id: Some("conv-1".into()),
+            hash: "#projects/app/chat/conv-1".into(),
+        }
+    );
+
+    // 6. Disabling notifications suppresses emission while advancing cursors so re-enabling won't replay.
+    states.insert(
+        "prod".into(),
+        make_online_state(
+            "prod",
+            InboxResponse {
+                items: vec![],
+                notifications: vec![make_alert(
+                    5,
+                    "blocked",
+                    "무음 중 막힘",
+                    "body",
+                    "#board/TP-5",
+                    Some(NotificationPriority::Urgent),
+                )],
+                notifications_push_min_priority: Some(NotificationPriority::Action),
+                ..Default::default()
+            },
+        ),
+    );
+    let snap3 = MultiInboxSnapshot {
+        profiles: inputs,
+        states,
+    };
+    assert!(tracker.ingest_snapshot(&snap3, false).is_empty());
+    assert!(tracker.ingest_snapshot(&snap3, true).is_empty());
+}
+
+#[test]
+fn tray_badge_summary_and_profile_store_tray_notification_preferences() {
+    use tp_core::{
+        MemoryConfigBackend, MemoryTokenStore, MultiInboxProfileInput, MultiInboxSnapshot,
+        ProfileColor, ProfileConnectionStatus, ProfileInboxBadge, ProfileInboxState, ProfileStore,
+        ServerProfile, summarize_tray_badge,
+    };
+
+    let p1 = ServerProfile {
+        id: "p1".into(),
+        name: "A".into(),
+        url: "https://a.example.com".into(),
+        color: ProfileColor::Primary,
+        login: None,
+        meta: None,
+        meta_legacy: false,
+    };
+    let p2 = ServerProfile {
+        id: "p2".into(),
+        name: "B".into(),
+        url: "https://b.example.com".into(),
+        color: ProfileColor::Info,
+        login: None,
+        meta: None,
+        meta_legacy: false,
+    };
+    let mut states = HashMap::new();
+    states.insert(
+        "p1".into(),
+        ProfileInboxState {
+            profile_id: "p1".into(),
+            status: ProfileConnectionStatus::Online,
+            data: None,
+            badge: ProfileInboxBadge {
+                urgent: 2,
+                action: 1,
+                info: 5,
+                actionable: 3,
+                chat_unread: 4,
+                chat_threads: 1,
+                total_badge_count: 7,
+            },
+            error: String::new(),
+            updated_at_ms: Some(1),
+            stream_connected: true,
+        },
+    );
+    states.insert(
+        "p2".into(),
+        ProfileInboxState {
+            profile_id: "p2".into(),
+            status: ProfileConnectionStatus::Offline,
+            data: None,
+            badge: ProfileInboxBadge {
+                urgent: 9,
+                action: 9,
+                info: 0,
+                actionable: 18,
+                chat_unread: 9,
+                chat_threads: 1,
+                total_badge_count: 27,
+            },
+            error: "down".into(),
+            updated_at_ms: None,
+            stream_connected: false,
+        },
+    );
+    let snap = MultiInboxSnapshot {
+        profiles: vec![
+            MultiInboxProfileInput::new(p1, Some("t1".into())),
+            MultiInboxProfileInput::new(p2, Some("t2".into())),
+        ],
+        states,
+    };
+    let summary = summarize_tray_badge(&snap);
+    assert_eq!(summary.urgent, 2);
+    assert_eq!(summary.action, 1);
+    assert_eq!(summary.chat_unread, 4);
+    assert_eq!(summary.total_attention, 7);
+    assert_eq!(summary.badge_text.as_deref(), Some("7"));
+    assert_eq!(summary.tooltip, "toothpaste — 긴급 2 · 조치 1 · 채팅 4");
+
+    // ProfileStore persistence for minimize_to_tray & native_notifications_enabled (defaults true)
+    let cfg = Arc::new(MemoryConfigBackend::new());
+    let toks = Arc::new(MemoryTokenStore::new());
+    let store = ProfileStore::open(cfg.clone(), toks.clone()).expect("open");
+    assert!(store.minimize_to_tray());
+    assert!(store.native_notifications_enabled());
+    assert!(!store.set_minimize_to_tray(false).expect("set tray"));
+    assert!(
+        !store
+            .set_native_notifications_enabled(false)
+            .expect("set notif")
+    );
+
+    let reloaded = ProfileStore::open(cfg, toks).expect("reload");
+    assert!(!reloaded.minimize_to_tray());
+    assert!(!reloaded.native_notifications_enabled());
+    assert!(reloaded.set_minimize_to_tray(true).expect("restore tray"));
+    assert!(
+        reloaded
+            .set_native_notifications_enabled(true)
+            .expect("restore notif")
+    );
 }

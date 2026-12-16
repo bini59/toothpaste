@@ -252,6 +252,51 @@ class RemotePwaTest(unittest.TestCase):
         self.assertEqual(code, 403)
         self.assertIsNone(hdrs.get("Access-Control-Allow-Origin"))
 
+    def test_public_post_login_allows_native_without_origin_and_blocks_disallowed_origin(self):
+        def form(url, _data):
+            if url.endswith("/device/code"):
+                return {"device_code": "dev-secret", "user_code": "ABCD-1234", "interval": 5, "expires_in": 900}
+            return {"access_token": "gho_user"}
+
+        def api(path, _tok):
+            if path == "/user":
+                return {"login": "alice"}
+            return {"state": "active", "role": "member"}
+
+        mock.patch.object(github_oauth, "_github_form", side_effect=form).start()
+        mock.patch.object(L, "_api", side_effect=api).start()
+
+        # Native client without Origin header is allowed for PUBLIC_POST_PATHS
+        code, start, _ = self.call("POST", "/api/lan/login", {}, origin=None)
+        self.assertEqual(code, 200, start)
+        code, poll, _ = self.call("POST", "/api/lan/login/poll", {"id": start["id"], "return_token": True}, origin=None)
+        self.assertEqual(code, 200, poll)
+        self.assertEqual(poll["login"], "alice")
+        self.assertTrue(isinstance(poll.get("token"), str) and len(poll["token"]) > 10)
+
+        # Browser requests with disallowed (or explicitly empty) Origin are still blocked with 403
+        for bad_origin in ("https://evil.example", "null", ""):
+            self.assertEqual(self.call("POST", "/api/lan/login", {}, origin=bad_origin)[0], 403, bad_origin)
+            self.assertEqual(
+                self.call("POST", "/api/lan/login/poll", {"id": start["id"]}, origin=bad_origin)[0],
+                403,
+                bad_origin,
+            )
+
+        # Docker mode with TP_PUBLIC_URL: native (no Origin) and matching public Origin pass, evil Origin blocked
+        pub = "https://toothpaste.example.dev"
+        with mock.patch.dict(os.environ, {"TP_MODE": "docker", "TP_ADMINS": "alice", "TP_ORG": "", "TP_PUBLIC_URL": pub}):
+            L._hits.clear()
+            code, doc_start, _ = self.call("POST", "/api/lan/login", {}, origin=None)
+            self.assertEqual(code, 200, doc_start)
+            code, doc_start_pub, _ = self.call("POST", "/api/lan/login", {}, origin=pub)
+            self.assertEqual(code, 200, doc_start_pub)
+            self.assertEqual(self.call("POST", "/api/lan/login", {}, origin="https://evil.example")[0], 403)
+            self.assertEqual(
+                self.call("POST", "/api/lan/login/poll", {"id": doc_start["id"]}, origin="https://evil.example")[0],
+                403,
+            )
+
     def test_get_meta_response_and_name_fallbacks(self):
         # Owner_name was seeded as "Owner" in _fast_db.seed_lan_db
         code, meta, hdrs = self.call("GET", "/api/meta", origin="http://127.0.0.1:43032")

@@ -1,4 +1,4 @@
-use crate::types::ExternalMilestoneSubtask;
+use crate::types::{DevConflict, ExternalMilestoneSubtask};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
@@ -20,6 +20,12 @@ pub enum CoreError {
     #[error("api error ({status}): {message}")]
     Api { status: u16, message: String },
 
+    #[error("{message}")]
+    ConfigValidation {
+        message: String,
+        errors: Vec<String>,
+    },
+
     #[error("unauthorized: {message}")]
     Unauthorized { message: String },
 
@@ -30,6 +36,12 @@ pub enum CoreError {
         subtasks: Vec<ExternalMilestoneSubtask>,
     },
 
+    #[error("{message}")]
+    PortConflict {
+        message: String,
+        conflict: DevConflict,
+    },
+
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
 
@@ -38,6 +50,9 @@ pub enum CoreError {
 
     #[error("login error: {0}")]
     Login(String),
+
+    #[error("update error: {0}")]
+    Update(String),
 
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

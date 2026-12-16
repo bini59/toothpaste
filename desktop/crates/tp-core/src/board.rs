@@ -1,7 +1,7 @@
-use crate::types::{DashboardState, PullRequest, Run, Ticket};
+use crate::types::{DashboardState, Project, PullRequest, Run, Ticket};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Percent-encode a single path segment for web hash routes (mirrors JS `encodeURIComponent`).
 pub fn encode_hash_segment(segment: &str) -> String {
@@ -15,6 +15,35 @@ pub fn encode_hash_segment(segment: &str) -> String {
         }
     }
     out
+}
+
+/// Percent-decode a single path segment from web hash routes (mirrors JS `decodeURIComponent`).
+pub fn decode_hash_segment(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| segment.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 pub const DONE_KEEP_DAYS: i64 = 7;
@@ -475,6 +504,90 @@ fn sort_priority(stage: &str) -> u8 {
     }
 }
 
+pub fn ticket_repos(state: &DashboardState, ticket: &Ticket) -> Vec<String> {
+    if let Some(ov) = ticket
+        .repo_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return vec![ov.to_string()];
+    }
+    let mapped: Vec<String> = ticket
+        .project_gid
+        .as_deref()
+        .filter(|g| !g.is_empty())
+        .map(|pgid| {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for m in &state.project_map {
+                if m.project_gid.as_deref() == Some(pgid)
+                    && let Some(repo) = m.repo.as_deref().filter(|r| !r.is_empty())
+                    && seen.insert(repo.to_string())
+                {
+                    out.push(repo.to_string());
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+    if mapped.len() == 1 || ticket.stage == "needs_repo" {
+        return mapped;
+    }
+    let mut used_seen = HashSet::new();
+    let mut used = Vec::new();
+    for run in &state.runs {
+        if run.ticket_gid == ticket.gid
+            && !run.repo.is_empty()
+            && used_seen.insert(run.repo.clone())
+        {
+            used.push(run.repo.clone());
+        }
+    }
+    for pr in &state.prs {
+        if pr.ticket_gid == ticket.gid && !pr.repo.is_empty() && used_seen.insert(pr.repo.clone()) {
+            used.push(pr.repo.clone());
+        }
+    }
+    if !used.is_empty() {
+        return used;
+    }
+    if !mapped.is_empty() {
+        return mapped;
+    }
+    if is_milestone_ticket(&ticket.gid) {
+        let r = milestone_repo(&ticket.gid);
+        if !r.is_empty() {
+            return vec![r.to_string()];
+        }
+    }
+    Vec::new()
+}
+
+/// Mirror of web `inProject(s, I, t, p)`:
+/// a ticket whose `project_gid` is mapped in `project_map` belongs only to those mapped project IDs;
+/// otherwise it belongs to any project containing one of the ticket's repos.
+pub fn ticket_in_project(state: &DashboardState, ticket: &Ticket, project: &Project) -> bool {
+    if let Some(pgid) = ticket.project_gid.as_deref().filter(|g| !g.is_empty()) {
+        let owners: Vec<&str> = state
+            .project_map
+            .iter()
+            .filter(|m| m.project_gid.as_deref() == Some(pgid))
+            .map(|m| m.project_id.as_str())
+            .collect();
+        if !owners.is_empty() {
+            return owners.contains(&project.id.as_str());
+        }
+    }
+    let project_repos: HashSet<&str> = project.repos.iter().map(|r| r.name.as_str()).collect();
+    if project_repos.is_empty() {
+        return false;
+    }
+    ticket_repos(state, ticket)
+        .iter()
+        .any(|r| project_repos.contains(r.as_str()))
+}
+
 pub fn build_board_snapshot(
     state: &DashboardState,
     project_filter: Option<&str>,
@@ -486,12 +599,51 @@ pub fn build_board_snapshot(
         .filter(|p| !p.is_empty() && projects.iter().any(|cand| cand == p))
         .map(str::to_string);
 
-    let matches_project = |t: &Ticket| -> bool {
-        match selected_project.as_deref() {
+    let sel_ref = selected_project.clone();
+    let has_any_tracked_tickets = state.tickets.iter().any(|t| t.stage != "open");
+    build_board_snapshot_inner(
+        state,
+        projects,
+        selected_project,
+        has_any_tracked_tickets,
+        now,
+        |t| match sel_ref.as_deref() {
             None => true,
             Some(sel) => project_label(t.project_name.as_deref()) == sel,
-        }
-    };
+        },
+    )
+}
+
+pub fn build_project_board_snapshot(
+    state: &DashboardState,
+    project: &Project,
+    now: DateTime<Utc>,
+) -> BoardSnapshot {
+    let has_any_tracked_tickets = state
+        .tickets
+        .iter()
+        .any(|t| ticket_in_project(state, t, project) && t.stage != "open");
+    build_board_snapshot_inner(
+        state,
+        Vec::new(),
+        Some(project.name.clone()),
+        has_any_tracked_tickets,
+        now,
+        |t| ticket_in_project(state, t, project),
+    )
+}
+
+fn build_board_snapshot_inner<F>(
+    state: &DashboardState,
+    projects: Vec<String>,
+    selected_project: Option<String>,
+    has_any_tracked_tickets: bool,
+    now: DateTime<Utc>,
+    matches_project: F,
+) -> BoardSnapshot
+where
+    F: Fn(&Ticket) -> bool,
+{
 
     let board_tickets: Vec<&Ticket> = state
         .tickets
@@ -580,8 +732,6 @@ pub fn build_board_snapshot(
         .map(|c| c.summary_count)
         .unwrap_or(0);
 
-    let has_any_tracked_tickets = state.tickets.iter().any(|t| t.stage != "open");
-
     BoardSnapshot {
         projects,
         selected_project,
@@ -595,6 +745,63 @@ pub fn build_board_snapshot(
         columns,
         has_any_tracked_tickets,
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoardProjectLane {
+    pub project: String,
+    pub total_count: usize,
+    pub columns: Vec<BoardColumnData>,
+}
+
+/// Partition a `BoardSnapshot`'s columns by project name (for "프로젝트별로 나눠 보기").
+pub fn build_board_project_lanes(snapshot: &BoardSnapshot) -> Vec<BoardProjectLane> {
+    let item_project = |it: &BoardItem| -> String {
+        match it {
+            BoardItem::Ticket(t) => project_label(t.project_name.as_deref()),
+            BoardItem::Milestone(g) => project_label(g.project_name.as_deref()),
+        }
+    };
+
+    let mut lane_names = BTreeSet::new();
+    for col in &snapshot.columns {
+        for it in &col.items {
+            lane_names.insert(item_project(it));
+        }
+    }
+
+    lane_names
+        .into_iter()
+        .map(|project| {
+            let mut total_count = 0usize;
+            let columns = snapshot
+                .columns
+                .iter()
+                .map(|col| {
+                    let items: Vec<BoardItem> = col
+                        .items
+                        .iter()
+                        .filter(|it| item_project(it) == project)
+                        .cloned()
+                        .collect();
+                    let count = items.len();
+                    total_count += count;
+                    BoardColumnData {
+                        id: col.id,
+                        title: col.title,
+                        items,
+                        summary_count: count,
+                        hidden_done_count: 0,
+                    }
+                })
+                .collect();
+            BoardProjectLane {
+                project,
+                total_count,
+                columns,
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -614,6 +821,7 @@ pub struct TicketCardContext {
     pub can_approve: bool,
     pub can_approve_with_check_override: bool,
     pub can_approve_with_review_override: bool,
+    pub can_ignore_checks: bool,
     pub can_cancel_approve: bool,
     pub is_blocked: bool,
     pub block_reason: Option<String>,
@@ -772,6 +980,16 @@ pub fn compute_ticket_card_context(state: &DashboardState, ticket: &Ticket) -> T
             || (ticket.stage == "blocked" && !ws_comment.starts_with("BLOCKED: 규칙 위반")))
         && matches!(verdict, Some("blocked") | Some("changes"));
 
+    let checks_state = latest_pr
+        .as_ref()
+        .and_then(|pr| pr.checks.as_ref())
+        .map(|c| c.state.as_str());
+    let can_ignore_checks = check_gate.is_some()
+        && pr_open
+        && !approval_shown
+        && ticket.stage != "approving"
+        && matches!(checks_state, Some("fail") | Some("error"));
+
     let can_cancel_approve = ticket.stage == "approving";
 
     let is_blocked = BLOCKED_STAGES.contains(&ticket.stage.as_str());
@@ -820,6 +1038,7 @@ pub fn compute_ticket_card_context(state: &DashboardState, ticket: &Ticket) -> T
         can_approve,
         can_approve_with_check_override,
         can_approve_with_review_override,
+        can_ignore_checks,
         can_cancel_approve,
         is_blocked,
         block_reason,
