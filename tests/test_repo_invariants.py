@@ -956,11 +956,12 @@ def _parse_workflow_jobs(yml_text: str) -> dict[str, dict[str, object]]:
             continue
         if indent == 2 and stripped.endswith(":"):
             cur_job = stripped[:-1].strip()
-            jobs[cur_job] = {"needs": [], "os_matrix": []}
+            jobs[cur_job] = {"needs": [], "os_matrix": [], "body": []}
             in_needs_block = False
             continue
         if cur_job is None:
             continue
+        jobs[cur_job]["body"].append(raw)  # type: ignore[union-attr]
         if indent == 4:
             in_needs_block = False
             if stripped.startswith("needs:"):
@@ -1062,6 +1063,136 @@ def check_ci_workflows(test_yml: str, staging_yml: str) -> list[str]:
         errors.append("staging-ci.yml: oss-check job must run scripts/oss-check.sh")
     if "ticket_pilot/mode\\.py" not in staging_yml or "docker/" not in staging_yml or "^desktop/" not in staging_yml:
         errors.append("staging-ci.yml: changes job must path-filter docker/, ticket_pilot/mode.py, and ^desktop/")
+
+    for desktop_job in ("staging-desktop-ubuntu", "staging-desktop-windows"):
+        job_info = staging_jobs.get(desktop_job)
+        if not job_info:
+            continue
+        job_body = "\n".join(job_info.get("body", []))  # type: ignore[arg-type]
+        runs_workspace = bool(re.search(r"\bcargo\s+test\b[^\n]*--workspace\b", job_body))
+        runs_tp_desktop = bool(re.search(r"\bcargo\s+test\b[^\n]*(?:-p|--package)\s+tp-desktop\b", job_body))
+        if not (runs_workspace or runs_tp_desktop):
+            errors.append(
+                f"staging-ci.yml: {desktop_job} must run tp-desktop tests (cargo test --workspace or cargo test -p tp-desktop)"
+            )
+
+    return errors
+
+
+def _extract_rust_fn_body(source: str, fn_name: str) -> str | None:
+    """Extract the brace-balanced body of `fn <fn_name>(...) { ... }` from Rust source."""
+    m = re.search(rf"\bfn\s+{re.escape(fn_name)}\s*\(", source)
+    if not m:
+        return None
+    brace_start = source.find("{", m.end())
+    if brace_start == -1:
+        return None
+    depth = 0
+    i = brace_start
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            nl = source.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                    continue
+                if source[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[brace_start + 1 : i]
+        i += 1
+    return None
+
+
+def _strip_rust_line_comments(text: str) -> str:
+    return "\n".join(re.sub(r"//.*$", "", line) for line in text.splitlines())
+
+
+def check_desktop_shell_navigation_invariants(shell_rs: str) -> list[str]:
+    """Enforce unified route/profile transition paths in desktop/crates/tp-desktop/src/shell.rs."""
+    errors: list[str] = []
+
+    open_inbox = _extract_rust_fn_body(shell_rs, "open_inbox_item")
+    if open_inbox is None:
+        errors.append("desktop/crates/tp-desktop/src/shell.rs: missing fn open_inbox_item")
+    else:
+        code = _strip_rust_line_comments(open_inbox)
+        if re.search(r"\bself\.route\s*=", code):
+            errors.append(
+                "shell.rs open_inbox_item: direct `self.route =` assignment bypasses set_route/sync_dev_server_poll"
+            )
+        if re.search(r"\bself\.gardener_state\.selected_repo\s*=", code):
+            errors.append(
+                "shell.rs open_inbox_item: direct `self.gardener_state.selected_repo =` bypasses apply_gardener_repo_selection"
+            )
+        read_idx = code.find("mark_inbox_target_read")
+        if read_idx == -1:
+            errors.append("shell.rs open_inbox_item: missing mark_inbox_target_read call")
+        elif re.search(r"\breturn\b", code[:read_idx]):
+            errors.append(
+                "shell.rs open_inbox_item: early `return` before mark_inbox_target_read skips read-marking and cx.notify()"
+            )
+
+    apply_inbox = _extract_rust_fn_body(shell_rs, "apply_inbox_navigation")
+    if apply_inbox is not None:
+        code = _strip_rust_line_comments(apply_inbox)
+        if re.search(r"\bself\.route\s*=", code):
+            errors.append(
+                "shell.rs apply_inbox_navigation: direct `self.route =` assignment bypasses set_route/sync_dev_server_poll"
+            )
+        if re.search(r"\bself\.gardener_state\.selected_repo\s*=", code):
+            errors.append(
+                "shell.rs apply_inbox_navigation: direct `self.gardener_state.selected_repo =` bypasses apply_gardener_repo_selection"
+            )
+
+    for fn_name in ("select_profile", "finish_save_modal_profile", "delete_modal_profile"):
+        body = _extract_rust_fn_body(shell_rs, fn_name)
+        if body is None:
+            errors.append(f"desktop/crates/tp-desktop/src/shell.rs: missing fn {fn_name}")
+            continue
+        code = _strip_rust_line_comments(body)
+        if re.search(r"\bself\.switch_active_session_to\s*\(", code):
+            errors.append(
+                f"shell.rs {fn_name}: must call shared activate_profile_session() instead of switch_active_session_to() directly"
+            )
+        if fn_name in ("finish_save_modal_profile", "delete_modal_profile") and "activate_profile_session(" not in code:
+            errors.append(
+                f"shell.rs {fn_name}: must delegate profile activation and active-route reload to activate_profile_session()"
+            )
+        if fn_name == "delete_modal_profile":
+            remove_idx = code.find("remove_profile(")
+            activate_idx = code.find("activate_profile_session(")
+            switch_idx = code.find("switch_active_session_to(")
+            session_idx = activate_idx if activate_idx != -1 else switch_idx
+            if remove_idx != -1 and session_idx != -1 and remove_idx < session_idx:
+                errors.append(
+                    "shell.rs delete_modal_profile: remove_profile() called before session switch can re-save deleted profile drafts"
+                )
+
+    select_with_reload = _extract_rust_fn_body(shell_rs, "select_profile_with_reload")
+    if select_with_reload is not None:
+        code = _strip_rust_line_comments(select_with_reload)
+        if re.search(r"\bself\.switch_active_session_to\s*\(", code):
+            errors.append(
+                "shell.rs select_profile_with_reload: must call shared activate_profile_session() instead of switch_active_session_to() directly"
+            )
+        if "activate_profile_session(" not in code:
+            errors.append(
+                "shell.rs select_profile_with_reload: must delegate profile activation and active-route reload to activate_profile_session()"
+            )
 
     return errors
 
@@ -2127,6 +2258,47 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace("scripts/oss-check.sh", "true")))
         self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace("ticket_pilot/mode\\.py", "ticket_pilot/other\\.py")))
         self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace("^desktop/", "^other/")))
+        self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace("cargo test --workspace", "cargo test -p tp-core", 1)))
+        self.assertTrue(check_ci_workflows(test_yml, staging_yml.replace("cargo test --workspace", "cargo test -p tp-core")))
+
+    def test_desktop_shell_navigation_invariants(self):
+        shell_rs = (ROOT / "desktop" / "crates" / "tp-desktop" / "src" / "shell.rs").read_text(encoding="utf-8")
+        self.assertEqual(check_desktop_shell_navigation_invariants(shell_rs), [])
+
+        bad_direct_route = """
+        fn open_inbox_item(&mut self) {
+            self.route = NavRoute::Milestones { milestone_gid: None };
+            mark_inbox_target_read();
+        }
+        fn select_profile(&mut self) { self.activate_profile_session(); }
+        fn finish_save_modal_profile(&mut self) { self.activate_profile_session(); }
+        fn delete_modal_profile(&mut self) { self.activate_profile_session(); }
+        """
+        self.assertTrue(any("self.route =" in e for e in check_desktop_shell_navigation_invariants(bad_direct_route)))
+
+        bad_early_return = """
+        fn open_inbox_item(&mut self) {
+            if is_settings { self.open_settings(cx); return; }
+            mark_inbox_target_read();
+        }
+        fn select_profile(&mut self) { self.activate_profile_session(); }
+        fn finish_save_modal_profile(&mut self) { self.activate_profile_session(); }
+        fn delete_modal_profile(&mut self) { self.activate_profile_session(); }
+        """
+        self.assertTrue(any("early `return`" in e for e in check_desktop_shell_navigation_invariants(bad_early_return)))
+
+        bad_profile_switch = """
+        fn open_inbox_item(&mut self) { mark_inbox_target_read(); }
+        fn select_profile(&mut self) { self.activate_profile_session(); }
+        fn finish_save_modal_profile(&mut self) { self.switch_active_session_to(); }
+        fn delete_modal_profile(&mut self) {
+            self.chat_state.drafts.remove_profile(&id);
+            self.activate_profile_session();
+        }
+        """
+        errs = check_desktop_shell_navigation_invariants(bad_profile_switch)
+        self.assertTrue(any("finish_save_modal_profile" in e for e in errs))
+        self.assertTrue(any("remove_profile()" in e for e in errs))
 
     def test_guide_sync_with_stages_cli_and_navigation(self):
         guide_text = (ROOT / "docs" / "guide.md").read_text(encoding="utf-8")

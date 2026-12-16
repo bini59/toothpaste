@@ -3379,6 +3379,7 @@ impl DesktopShell {
     fn switch_active_session_to(
         &mut self,
         profile_id: Option<&str>,
+        deleted_profile_id: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3390,16 +3391,12 @@ impl DesktopShell {
         self.blocked_state.reset_for_profile_switch();
         self.palette_state.reset();
         self.usage_state.reset_for_profile_switch();
-        if !self.chat_state.pending_composer_sync
-            && let Some(prev_key) = self.chat_state.active_draft_key.clone()
-        {
-            let text = self.chat_composer_input.read(cx).value().to_string();
-            let attachments = self.chat_state.draft_attachments.clone();
-            self.chat_state
-                .drafts
-                .save_composer(prev_key, text, attachments);
-        }
-        self.chat_state.reset_for_profile_switch();
+        let composer_text = self.chat_composer_input.read(cx).value().to_string();
+        finalize_chat_drafts_for_session_switch(
+            &mut self.chat_state,
+            &composer_text,
+            deleted_profile_id,
+        );
         self.sync_pending_chat_composer(window, cx);
         self.milestones_state.reset_for_profile_switch();
         self.release_state.reset_for_profile_switch();
@@ -3490,9 +3487,57 @@ impl DesktopShell {
         }
     }
 
+    fn reload_active_route_data(&mut self, cx: &mut Context<Self>) {
+        match active_route_reload_plan(&self.route) {
+            ActiveRouteReload::None => {}
+            ActiveRouteReload::Automations => self.fetch_routines_list(cx),
+            ActiveRouteReload::Gardener => self.refresh_gardener_all(cx),
+            ActiveRouteReload::Monitoring(sec) => self.load_monitoring_section(sec, cx),
+            ActiveRouteReload::Office => self.fetch_office_automations(cx),
+            ActiveRouteReload::Help => self.fetch_help_guide_data(cx),
+            ActiveRouteReload::Settings => {
+                let sec = self.global_settings_state.section;
+                self.select_global_settings_section(sec, cx);
+            }
+            ActiveRouteReload::Start => self.open_start(cx),
+            ActiveRouteReload::Update => self.open_server_update(cx),
+        }
+    }
+
+    fn activate_profile_session(
+        &mut self,
+        profile_id: Option<&str>,
+        reset_scoped_route_params: bool,
+        deleted_profile_id: Option<&str>,
+        reload_active_route: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.compat_modal_open = false;
+        self.switch_active_session_to(profile_id, deleted_profile_id, window, cx);
+        self.route = sanitize_route_for_profile_switch(&self.route, reset_scoped_route_params);
+        self.sync_dev_server_poll();
+        if profile_id.is_some() {
+            self.load_projects(None, None, false, cx);
+            if reload_active_route {
+                self.reload_active_route_data(cx);
+            }
+        }
+    }
+
     pub(crate) fn select_profile(
         &mut self,
         id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_profile_with_reload(id, true, window, cx);
+    }
+
+    fn select_profile_with_reload(
+        &mut self,
+        id: &str,
+        reload_active_route: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3503,52 +3548,14 @@ impl DesktopShell {
         }
         if let Ok(profile) = self.store.set_active(id) {
             self.active_profile_id = Some(profile.id.clone());
-            self.compat_modal_open = false;
-            self.switch_active_session_to(Some(&profile.id), window, cx);
-            match &mut self.route {
-                NavRoute::Board {
-                    ticket_key,
-                    ticket_gid,
-                    project_id,
-                } => {
-                    *ticket_key = None;
-                    *ticket_gid = None;
-                    *project_id = None;
-                }
-                NavRoute::Milestones { milestone_gid } => {
-                    *milestone_gid = None;
-                }
-                NavRoute::Blocked {
-                    project_id,
-                    ticket_gid,
-                } => {
-                    *project_id = None;
-                    *ticket_gid = None;
-                }
-                NavRoute::Project { .. } => {
-                    self.route = NavRoute::Inbox;
-                }
-                _ => {}
-            }
-            self.load_projects(None, None, false, cx);
-            if matches!(self.route, NavRoute::Automations) {
-                self.fetch_routines_list(cx);
-            } else if matches!(self.route, NavRoute::Gardener) {
-                self.refresh_gardener_all(cx);
-            } else if let NavRoute::Monitoring(sec) = self.route {
-                self.load_monitoring_section(sec, cx);
-            } else if matches!(self.route, NavRoute::Office) {
-                self.fetch_office_automations(cx);
-            } else if matches!(self.route, NavRoute::Help) {
-                self.fetch_help_guide_data(cx);
-            } else if matches!(self.route, NavRoute::Settings) {
-                let sec = self.global_settings_state.section;
-                self.select_global_settings_section(sec, cx);
-            } else if matches!(self.route, NavRoute::Start) {
-                self.open_start(cx);
-            } else if matches!(self.route, NavRoute::Update) {
-                self.open_server_update(cx);
-            }
+            self.activate_profile_session(
+                Some(&profile.id),
+                true,
+                None,
+                reload_active_route,
+                window,
+                cx,
+            );
             cx.notify();
         }
     }
@@ -4099,15 +4106,16 @@ impl DesktopShell {
                 let _ = self.store.set_active(&saved.id);
                 let changed_profile = self.active_profile_id.as_deref() != Some(saved.id.as_str());
                 self.active_profile_id = Some(saved.id.clone());
-                self.compat_modal_open = false;
                 self.refresh_cached_profile_inputs();
                 self.sync_hub_profiles();
-                self.switch_active_session_to(Some(&saved.id), window, cx);
-                if (changed_profile || url_changed) && matches!(self.route, NavRoute::Project { .. })
-                {
-                    self.route = NavRoute::Inbox;
-                }
-                self.load_projects(None, None, false, cx);
+                self.activate_profile_session(
+                    Some(&saved.id),
+                    changed_profile || url_changed,
+                    None,
+                    true,
+                    window,
+                    cx,
+                );
                 window.focus(&self.focus_handle, cx);
             }
             Err(err) => {
@@ -4137,20 +4145,21 @@ impl DesktopShell {
         window.focus(&self.focus_handle, cx);
         let prev_active = self.active_profile_id.clone();
         let _ = self.store.delete(&editing_id);
-        self.chat_state.drafts.remove_profile(&editing_id);
         let next_active = self.store.active_profile().map(|p| p.id);
         self.active_profile_id = next_active.clone();
         self.refresh_cached_profile_inputs();
         self.sync_hub_profiles();
         if prev_active != next_active {
-            self.compat_modal_open = false;
-            self.switch_active_session_to(next_active.as_deref(), window, cx);
-            if matches!(self.route, NavRoute::Project { .. }) {
-                self.route = NavRoute::Inbox;
-            }
-            if next_active.is_some() {
-                self.load_projects(None, None, false, cx);
-            }
+            self.activate_profile_session(
+                next_active.as_deref(),
+                true,
+                Some(&editing_id),
+                true,
+                window,
+                cx,
+            );
+        } else {
+            self.chat_state.drafts.remove_profile(&editing_id);
         }
         cx.notify();
     }
@@ -4337,6 +4346,74 @@ impl DesktopShell {
         cx.notify();
     }
 
+    fn apply_inbox_navigation(
+        &mut self,
+        transition: InboxNavigationTransition,
+        cx: &mut Context<Self>,
+    ) {
+        match transition {
+            InboxNavigationTransition::ExternalUrl(url) => {
+                cx.open_url(&url);
+            }
+            InboxNavigationTransition::Route(plan) => match plan.effect {
+                InboxRouteEffect::None => {
+                    self.set_route(plan.route, cx);
+                }
+                InboxRouteEffect::ClearBoardProjectFilter => {
+                    self.board_state.project_filter = None;
+                    self.set_route(plan.route, cx);
+                }
+                InboxRouteEffect::Settings => {
+                    self.open_settings(cx);
+                }
+                InboxRouteEffect::Start => {
+                    self.open_start(cx);
+                }
+                InboxRouteEffect::Update => {
+                    self.open_server_update(cx);
+                }
+                InboxRouteEffect::Automations(target) => match target {
+                    InboxAutomationsTarget::List => self.open_automations_list(cx),
+                    InboxAutomationsTarget::Runs => self.open_automations_runs(cx),
+                    InboxAutomationsTarget::Detail { routine_id } => {
+                        self.open_routine_detail(routine_id, cx);
+                    }
+                    InboxAutomationsTarget::RunDetail { routine_id, run_id } => {
+                        self.open_routine_run_detail(routine_id, run_id, cx);
+                    }
+                },
+                InboxRouteEffect::Gardener { repo } => {
+                    apply_gardener_repo_selection(&mut self.gardener_state, repo);
+                    self.open_gardener(cx);
+                }
+                InboxRouteEffect::MonitoringMetrics(metrics_tab) => {
+                    self.monitoring_state.metrics_tab = metrics_tab;
+                    self.open_monitoring(MonitoringSection::Metrics, cx);
+                }
+                InboxRouteEffect::MonitoringHistory { scope } => {
+                    if scope.is_empty() {
+                        self.monitoring_state.history_scope.clear();
+                        self.monitoring_state.history_kind = ConfigHistoryKind::All;
+                    } else {
+                        self.monitoring_state.history_kind = config_scope_kind(&scope);
+                        self.monitoring_state.history_scope = scope;
+                    }
+                    self.monitoring_state.history_page = 0;
+                    self.open_monitoring(MonitoringSection::SettingsHistory, cx);
+                }
+                InboxRouteEffect::Monitoring(section) => {
+                    self.open_monitoring(section, cx);
+                }
+                InboxRouteEffect::Office => {
+                    self.open_office(cx);
+                }
+                InboxRouteEffect::Help => {
+                    self.open_help(cx);
+                }
+            },
+        }
+    }
+
     pub(crate) fn open_inbox_item(
         &mut self,
         target: InboxTarget,
@@ -4346,184 +4423,20 @@ impl DesktopShell {
         let profiles = self.store.profiles();
         let plan = plan_open_inbox_item(&target, self.active_profile_id.as_deref(), &profiles);
 
+        let transition = plan_inbox_route_transition(plan.destination);
+
         if plan.switched_profile {
-            // Avoid triggering a stale intermediate chat load for the old route before setting the target route.
-            if !matches!(plan.destination, InboxDestination::Chat { .. }) {
-                self.route = NavRoute::Inbox;
-            }
-            self.select_profile(&plan.target_profile_id, window, cx);
+            let reload_active_route =
+                matches!(transition, InboxNavigationTransition::ExternalUrl(_));
+            self.select_profile_with_reload(
+                &plan.target_profile_id,
+                reload_active_route,
+                window,
+                cx,
+            );
         }
 
-        match plan.destination {
-            InboxDestination::ExternalUrl(url) => {
-                cx.open_url(&url);
-            }
-            InboxDestination::BoardTicket {
-                ticket_key,
-                ticket_gid,
-                project_id,
-                ..
-            } => {
-                self.blocked_state.clear_selection();
-                self.chat_state.abort_stream();
-                self.chat_state.live_turn = None;
-                self.chat_state.clear_pending_navigation();
-                self.chat_state.clear_transient_ui();
-                self.board_state.project_filter = None;
-                self.route = NavRoute::Board {
-                    ticket_key,
-                    ticket_gid,
-                    project_id,
-                };
-            }
-            InboxDestination::Chat {
-                project_id,
-                conversation_id,
-                ..
-            } => {
-                self.blocked_state.clear_selection();
-                self.route = NavRoute::Project {
-                    project_id: project_id.clone(),
-                    tab: ProjectTab::Chat,
-                    conversation_id: conversation_id.clone(),
-                };
-                self.ensure_chat_loaded(Some(project_id), conversation_id, cx);
-            }
-            InboxDestination::WebRoute { tab, sub, hash } => {
-                self.blocked_state.clear_selection();
-                self.chat_state.abort_stream();
-                self.chat_state.live_turn = None;
-                self.chat_state.clear_pending_navigation();
-                self.chat_state.clear_transient_ui();
-                if tab == "settings" || hash == "#settings" || hash.starts_with("#settings/") {
-                    self.open_settings(cx);
-                } else if tab == "start" || hash == "#start" {
-                    self.open_start(cx);
-                } else if tab == "update" || hash == "#update" {
-                    self.open_server_update(cx);
-                } else {
-                    self.route = if tab == "milestones" || hash == "#milestones" || hash.starts_with("#milestones/") {
-                        let decoded = decode_hash_segment(sub.trim());
-                        let gid = (!decoded.is_empty()).then_some(decoded);
-                        NavRoute::Milestones { milestone_gid: gid }
-                    } else if tab == "release" || hash == "#release" {
-                        NavRoute::Release
-                    } else if tab == "automations" || hash == "#automations" || hash.starts_with("#automations/") {
-                        let segs: Vec<String> = sub
-                            .split('/')
-                            .filter(|s| !s.is_empty())
-                            .map(decode_hash_segment)
-                            .collect();
-                        match segs.as_slice() {
-                            [first] if first == "runs" => {
-                                self.automations_state.sub_view = AutomationsSubView::Runs;
-                                if !self.automations_state.routines_loaded {
-                                    self.fetch_routines_list(cx);
-                                }
-                                self.fetch_routine_runs_list(cx);
-                            }
-                            [rid, second, run_str] if second == "runs" => {
-                                if let Ok(run_id) = run_str.parse::<i64>() {
-                                    self.automations_state.sub_view = AutomationsSubView::RunDetail {
-                                        routine_id: rid.clone(),
-                                        run_id,
-                                    };
-                                    self.automations_state.run_detail = None;
-                                    self.automations_state.run_detail_error = None;
-                                    self.automations_state.run_log_open = false;
-                                    self.fetch_routine_run_detail_data(run_id, cx);
-                                } else {
-                                    let same = self
-                                        .automations_state
-                                        .detail_routine
-                                        .as_ref()
-                                        .is_some_and(|r| r.id == *rid);
-                                    if !same {
-                                        self.automations_state.detail_routine = None;
-                                        self.automations_state.detail_runs.clear();
-                                    }
-                                    self.automations_state.sub_view = AutomationsSubView::Detail {
-                                        routine_id: rid.clone(),
-                                    };
-                                    self.automations_state.confirm_delete_id = None;
-                                    self.automations_state.detail_error = None;
-                                    self.fetch_routine_detail_data(rid.clone(), cx);
-                                }
-                            }
-                            [rid] if rid != "new" && rid != "system" => {
-                                let same = self
-                                    .automations_state
-                                    .detail_routine
-                                    .as_ref()
-                                    .is_some_and(|r| r.id == *rid);
-                                if !same {
-                                    self.automations_state.detail_routine = None;
-                                    self.automations_state.detail_runs.clear();
-                                }
-                                self.automations_state.sub_view = AutomationsSubView::Detail {
-                                    routine_id: rid.clone(),
-                                };
-                                self.automations_state.confirm_delete_id = None;
-                                self.automations_state.detail_error = None;
-                                self.fetch_routine_detail_data(rid.clone(), cx);
-                            }
-                            _ => {
-                                self.automations_state.sub_view = AutomationsSubView::List;
-                                self.automations_state.confirm_delete_id = None;
-                                self.fetch_routines_list(cx);
-                            }
-                        }
-                        NavRoute::Automations
-                    } else if tab == "gardener" || hash == "#gardener" || hash.starts_with("#gardener/") {
-                        let repo = decode_hash_segment(sub.trim());
-                        apply_gardener_repo_selection(&mut self.gardener_state, repo);
-                        self.refresh_gardener_all(cx);
-                        NavRoute::Gardener
-                    } else if tab == "monitoring" || hash == "#monitoring" {
-                        NavRoute::Monitoring(MonitoringSection::Hub)
-                    } else if tab == "metrics" || hash == "#metrics" || hash.starts_with("#metrics/") {
-                        self.monitoring_state.metrics_tab = match sub.trim() {
-                            "weekly" => MetricsSubTab::Trend,
-                            "comparison" => MetricsSubTab::Comparison,
-                            "ci-cd" => MetricsSubTab::CiCd,
-                            "chat-compactions" => MetricsSubTab::ChatCompactions,
-                            _ => MetricsSubTab::Overview,
-                        };
-                        self.load_monitoring_section(MonitoringSection::Metrics, cx);
-                        NavRoute::Monitoring(MonitoringSection::Metrics)
-                    } else if tab == "reviews" || hash == "#reviews" {
-                        self.load_monitoring_section(MonitoringSection::Reviews, cx);
-                        NavRoute::Monitoring(MonitoringSection::Reviews)
-                    } else if tab == "log" || hash == "#log" {
-                        self.load_monitoring_section(MonitoringSection::Log, cx);
-                        NavRoute::Monitoring(MonitoringSection::Log)
-                    } else if tab == "jobs" || tab == "system-jobs" || hash == "#jobs" || hash.starts_with("#jobs/") {
-                        self.load_monitoring_section(MonitoringSection::SystemJobs, cx);
-                        NavRoute::Monitoring(MonitoringSection::SystemJobs)
-                    } else if tab == "history" || hash == "#history" || hash.starts_with("#history/") {
-                        let scope = decode_hash_segment(sub.trim());
-                        if scope.is_empty() {
-                            self.monitoring_state.history_scope.clear();
-                            self.monitoring_state.history_kind = ConfigHistoryKind::All;
-                        } else {
-                            self.monitoring_state.history_kind = config_scope_kind(&scope);
-                            self.monitoring_state.history_scope = scope;
-                        }
-                        self.monitoring_state.history_page = 0;
-                        self.load_monitoring_section(MonitoringSection::SettingsHistory, cx);
-                        NavRoute::Monitoring(MonitoringSection::SettingsHistory)
-                    } else if tab == "office" || hash == "#office" {
-                        self.fetch_office_automations(cx);
-                        NavRoute::Office
-                    } else if tab == "help" || hash == "#help" {
-                        self.fetch_help_guide_data(cx);
-                        NavRoute::Help
-                    } else {
-                        NavRoute::WebRoute { label: tab, hash }
-                    };
-                }
-            }
-        }
+        self.apply_inbox_navigation(transition, cx);
 
         if let Ok(cfg) = self.store.client_config(target.profile_id()) {
             let http = self.http.clone();
@@ -9896,6 +9809,265 @@ async fn probe_server_async(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InboxAutomationsTarget {
+    List,
+    Runs,
+    Detail { routine_id: String },
+    RunDetail { routine_id: String, run_id: i64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InboxRouteEffect {
+    None,
+    ClearBoardProjectFilter,
+    Settings,
+    Start,
+    Update,
+    Automations(InboxAutomationsTarget),
+    Gardener { repo: String },
+    MonitoringMetrics(MetricsSubTab),
+    MonitoringHistory { scope: String },
+    Monitoring(MonitoringSection),
+    Office,
+    Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InboxRoutePlan {
+    route: NavRoute,
+    effect: InboxRouteEffect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InboxNavigationTransition {
+    ExternalUrl(String),
+    Route(InboxRoutePlan),
+}
+
+fn plan_inbox_route_transition(destination: InboxDestination) -> InboxNavigationTransition {
+    match destination {
+        InboxDestination::ExternalUrl(url) => InboxNavigationTransition::ExternalUrl(url),
+        InboxDestination::BoardTicket {
+            ticket_key,
+            ticket_gid,
+            project_id,
+            ..
+        } => InboxNavigationTransition::Route(InboxRoutePlan {
+            route: NavRoute::Board {
+                ticket_key,
+                ticket_gid,
+                project_id,
+            },
+            effect: InboxRouteEffect::ClearBoardProjectFilter,
+        }),
+        InboxDestination::Chat {
+            project_id,
+            conversation_id,
+            ..
+        } => InboxNavigationTransition::Route(InboxRoutePlan {
+            route: NavRoute::Project {
+                project_id,
+                tab: ProjectTab::Chat,
+                conversation_id,
+            },
+            effect: InboxRouteEffect::None,
+        }),
+        InboxDestination::WebRoute { tab, sub, hash } => {
+            let (route, effect) =
+                if tab == "settings" || hash == "#settings" || hash.starts_with("#settings/") {
+                    (NavRoute::Settings, InboxRouteEffect::Settings)
+                } else if tab == "start" || hash == "#start" {
+                    (NavRoute::Start, InboxRouteEffect::Start)
+                } else if tab == "update" || hash == "#update" {
+                    (NavRoute::Update, InboxRouteEffect::Update)
+                } else if tab == "milestones"
+                    || hash == "#milestones"
+                    || hash.starts_with("#milestones/")
+                {
+                    let decoded = decode_hash_segment(sub.trim());
+                    let gid = (!decoded.is_empty()).then_some(decoded);
+                    (NavRoute::Milestones { milestone_gid: gid }, InboxRouteEffect::None)
+                } else if tab == "release" || hash == "#release" {
+                    (NavRoute::Release, InboxRouteEffect::None)
+                } else if tab == "automations"
+                    || hash == "#automations"
+                    || hash.starts_with("#automations/")
+                {
+                    let segs: Vec<String> = sub
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .map(decode_hash_segment)
+                        .collect();
+                    let target = match segs.as_slice() {
+                        [first] if first == "runs" => InboxAutomationsTarget::Runs,
+                        [rid, second, run_str] if second == "runs" => {
+                            if let Ok(run_id) = run_str.parse::<i64>() {
+                                InboxAutomationsTarget::RunDetail {
+                                    routine_id: rid.clone(),
+                                    run_id,
+                                }
+                            } else {
+                                InboxAutomationsTarget::Detail {
+                                    routine_id: rid.clone(),
+                                }
+                            }
+                        }
+                        [rid] if rid != "new" && rid != "system" => {
+                            InboxAutomationsTarget::Detail {
+                                routine_id: rid.clone(),
+                            }
+                        }
+                        _ => InboxAutomationsTarget::List,
+                    };
+                    (NavRoute::Automations, InboxRouteEffect::Automations(target))
+                } else if tab == "gardener"
+                    || hash == "#gardener"
+                    || hash.starts_with("#gardener/")
+                {
+                    let repo = decode_hash_segment(sub.trim());
+                    (NavRoute::Gardener, InboxRouteEffect::Gardener { repo })
+                } else if tab == "monitoring" || hash == "#monitoring" {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::Hub),
+                        InboxRouteEffect::None,
+                    )
+                } else if tab == "metrics" || hash == "#metrics" || hash.starts_with("#metrics/") {
+                    let metrics_tab = match sub.trim() {
+                        "weekly" => MetricsSubTab::Trend,
+                        "comparison" => MetricsSubTab::Comparison,
+                        "ci-cd" => MetricsSubTab::CiCd,
+                        "chat-compactions" => MetricsSubTab::ChatCompactions,
+                        _ => MetricsSubTab::Overview,
+                    };
+                    (
+                        NavRoute::Monitoring(MonitoringSection::Metrics),
+                        InboxRouteEffect::MonitoringMetrics(metrics_tab),
+                    )
+                } else if tab == "reviews" || hash == "#reviews" {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::Reviews),
+                        InboxRouteEffect::Monitoring(MonitoringSection::Reviews),
+                    )
+                } else if tab == "log" || hash == "#log" {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::Log),
+                        InboxRouteEffect::Monitoring(MonitoringSection::Log),
+                    )
+                } else if tab == "jobs"
+                    || tab == "system-jobs"
+                    || hash == "#jobs"
+                    || hash.starts_with("#jobs/")
+                {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::SystemJobs),
+                        InboxRouteEffect::Monitoring(MonitoringSection::SystemJobs),
+                    )
+                } else if tab == "history" || hash == "#history" || hash.starts_with("#history/") {
+                    let scope = decode_hash_segment(sub.trim());
+                    (
+                        NavRoute::Monitoring(MonitoringSection::SettingsHistory),
+                        InboxRouteEffect::MonitoringHistory { scope },
+                    )
+                } else if tab == "office" || hash == "#office" {
+                    (NavRoute::Office, InboxRouteEffect::Office)
+                } else if tab == "help" || hash == "#help" {
+                    (NavRoute::Help, InboxRouteEffect::Help)
+                } else {
+                    (NavRoute::WebRoute { label: tab, hash }, InboxRouteEffect::None)
+                };
+            InboxNavigationTransition::Route(InboxRoutePlan { route, effect })
+        }
+    }
+}
+
+fn sanitize_route_for_profile_switch(route: &NavRoute, reset_scoped_params: bool) -> NavRoute {
+    if !reset_scoped_params {
+        return route.clone();
+    }
+    match route {
+        NavRoute::Board { .. } => NavRoute::Board {
+            ticket_key: None,
+            ticket_gid: None,
+            project_id: None,
+        },
+        NavRoute::Milestones { .. } => NavRoute::Milestones {
+            milestone_gid: None,
+        },
+        NavRoute::Blocked { .. } => NavRoute::Blocked {
+            project_id: None,
+            ticket_gid: None,
+        },
+        NavRoute::Project { .. } => NavRoute::Inbox,
+        NavRoute::Inbox
+        | NavRoute::Tickets
+        | NavRoute::Release
+        | NavRoute::Office
+        | NavRoute::Automations
+        | NavRoute::Gardener
+        | NavRoute::Monitoring(_)
+        | NavRoute::Help
+        | NavRoute::Start
+        | NavRoute::Update
+        | NavRoute::Settings
+        | NavRoute::WebRoute { .. } => route.clone(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveRouteReload {
+    None,
+    Automations,
+    Gardener,
+    Monitoring(MonitoringSection),
+    Office,
+    Help,
+    Settings,
+    Start,
+    Update,
+}
+
+fn active_route_reload_plan(route: &NavRoute) -> ActiveRouteReload {
+    match route {
+        NavRoute::Automations => ActiveRouteReload::Automations,
+        NavRoute::Gardener => ActiveRouteReload::Gardener,
+        NavRoute::Monitoring(sec) => ActiveRouteReload::Monitoring(*sec),
+        NavRoute::Office => ActiveRouteReload::Office,
+        NavRoute::Help => ActiveRouteReload::Help,
+        NavRoute::Settings => ActiveRouteReload::Settings,
+        NavRoute::Start => ActiveRouteReload::Start,
+        NavRoute::Update => ActiveRouteReload::Update,
+        NavRoute::Inbox
+        | NavRoute::Board { .. }
+        | NavRoute::Tickets
+        | NavRoute::Blocked { .. }
+        | NavRoute::Milestones { .. }
+        | NavRoute::Release
+        | NavRoute::Project { .. }
+        | NavRoute::WebRoute { .. } => ActiveRouteReload::None,
+    }
+}
+
+fn finalize_chat_drafts_for_session_switch(
+    chat_state: &mut ChatViewState,
+    composer_text: &str,
+    deleted_profile_id: Option<&str>,
+) {
+    if !chat_state.pending_composer_sync
+        && let Some(prev_key) = chat_state.active_draft_key.clone()
+        && deleted_profile_id != Some(prev_key.profile_id.as_str())
+    {
+        let attachments = chat_state.draft_attachments.clone();
+        chat_state
+            .drafts
+            .save_composer(prev_key, composer_text.to_string(), attachments);
+    }
+    chat_state.reset_for_profile_switch();
+    if let Some(deleted_id) = deleted_profile_id {
+        chat_state.drafts.remove_profile(deleted_id);
+    }
+}
+
 fn apply_gardener_repo_selection(state: &mut GardenerViewState, repo: String) {
     state.selected_repo = repo;
     state.runs.clear();
@@ -10250,5 +10422,308 @@ mod tests {
         // Assistant succeeded with a new draft -> hydrate.
         assert!(should_hydrate_builder_draft(&ok_assistant, Some(&initial), &updated));
         assert!(should_hydrate_builder_draft(&ok_assistant, None, &updated));
+    }
+
+    #[test]
+    fn plan_inbox_route_transition_covers_deep_links_and_effects() {
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::ExternalUrl(
+                "https://example.com".to_string()
+            )),
+            InboxNavigationTransition::ExternalUrl("https://example.com".to_string())
+        );
+
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::BoardTicket {
+                ticket_key: Some("TOOTHPASTE-452".to_string()),
+                ticket_gid: Some("452".to_string()),
+                project_id: Some("tp".to_string()),
+                hash: "#board/TOOTHPASTE-452".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Board {
+                    ticket_key: Some("TOOTHPASTE-452".to_string()),
+                    ticket_gid: Some("452".to_string()),
+                    project_id: Some("tp".to_string()),
+                },
+                effect: InboxRouteEffect::ClearBoardProjectFilter,
+            })
+        );
+
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::Chat {
+                project_id: "tp".to_string(),
+                conversation_id: Some("c1".to_string()),
+                hash: "#projects/tp/chat/c1".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Project {
+                    project_id: "tp".to_string(),
+                    tab: ProjectTab::Chat,
+                    conversation_id: Some("c1".to_string()),
+                },
+                effect: InboxRouteEffect::None,
+            })
+        );
+
+        // PR #425: Milestones deep-link resolves to NavRoute::Milestones (routed via set_route).
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "milestones".to_string(),
+                sub: "gh%3Aacme%2Fapp%23406".to_string(),
+                hash: "#milestones/gh%3Aacme%2Fapp%23406".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Milestones {
+                    milestone_gid: Some("gh:acme/app#406".to_string()),
+                },
+                effect: InboxRouteEffect::None,
+            })
+        );
+
+        // PR #427: Gardener deep-link extracts decoded repo for shared repo-selection + refresh.
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "gardener".to_string(),
+                sub: "toothpaste".to_string(),
+                hash: "#gardener/toothpaste".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Gardener,
+                effect: InboxRouteEffect::Gardener {
+                    repo: "toothpaste".to_string(),
+                },
+            })
+        );
+
+        // PR #429: Settings, Start, and Update resolve to Route plans (no early return before read-marking).
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "settings".to_string(),
+                sub: String::new(),
+                hash: "#settings".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Settings,
+                effect: InboxRouteEffect::Settings,
+            })
+        );
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "start".to_string(),
+                sub: String::new(),
+                hash: "#start".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Start,
+                effect: InboxRouteEffect::Start,
+            })
+        );
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "update".to_string(),
+                sub: String::new(),
+                hash: "#update".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Update,
+                effect: InboxRouteEffect::Update,
+            })
+        );
+
+        // Automations sub-routes map to the shared open_automations_* targets.
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "automations".to_string(),
+                sub: "runs".to_string(),
+                hash: "#automations/runs".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Automations,
+                effect: InboxRouteEffect::Automations(InboxAutomationsTarget::Runs),
+            })
+        );
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "automations".to_string(),
+                sub: "r1/runs/42".to_string(),
+                hash: "#automations/r1/runs/42".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Automations,
+                effect: InboxRouteEffect::Automations(InboxAutomationsTarget::RunDetail {
+                    routine_id: "r1".to_string(),
+                    run_id: 42,
+                }),
+            })
+        );
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "automations".to_string(),
+                sub: "r1".to_string(),
+                hash: "#automations/r1".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Automations,
+                effect: InboxRouteEffect::Automations(InboxAutomationsTarget::Detail {
+                    routine_id: "r1".to_string(),
+                }),
+            })
+        );
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "metrics".to_string(),
+                sub: "ci-cd".to_string(),
+                hash: "#metrics/ci-cd".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Monitoring(MonitoringSection::Metrics),
+                effect: InboxRouteEffect::MonitoringMetrics(MetricsSubTab::CiCd),
+            })
+        );
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "history".to_string(),
+                sub: "repo%3Atoothpaste".to_string(),
+                hash: "#history/repo%3Atoothpaste".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Monitoring(MonitoringSection::SettingsHistory),
+                effect: InboxRouteEffect::MonitoringHistory {
+                    scope: "repo:toothpaste".to_string(),
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn sanitize_route_and_reload_plan_handle_profile_switches() {
+        let project_route = NavRoute::Project {
+            project_id: "tp".to_string(),
+            tab: ProjectTab::Chat,
+            conversation_id: Some("c1".to_string()),
+        };
+        assert_eq!(
+            sanitize_route_for_profile_switch(&project_route, true),
+            NavRoute::Inbox
+        );
+        assert_eq!(
+            sanitize_route_for_profile_switch(&project_route, false),
+            project_route
+        );
+
+        assert_eq!(
+            sanitize_route_for_profile_switch(
+                &NavRoute::Board {
+                    ticket_key: Some("TP-1".to_string()),
+                    ticket_gid: Some("1".to_string()),
+                    project_id: Some("tp".to_string()),
+                },
+                true,
+            ),
+            NavRoute::Board {
+                ticket_key: None,
+                ticket_gid: None,
+                project_id: None,
+            }
+        );
+        assert_eq!(
+            sanitize_route_for_profile_switch(
+                &NavRoute::Milestones {
+                    milestone_gid: Some("m1".to_string()),
+                },
+                true,
+            ),
+            NavRoute::Milestones {
+                milestone_gid: None,
+            }
+        );
+        assert_eq!(
+            sanitize_route_for_profile_switch(
+                &NavRoute::Blocked {
+                    project_id: Some("tp".to_string()),
+                    ticket_gid: Some("1".to_string()),
+                },
+                true,
+            ),
+            NavRoute::Blocked {
+                project_id: None,
+                ticket_gid: None,
+            }
+        );
+
+        // PR #432: Active route reload plan covers all non-SSE routes consistently.
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Automations),
+            ActiveRouteReload::Automations
+        );
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Gardener),
+            ActiveRouteReload::Gardener
+        );
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Monitoring(MonitoringSection::Metrics)),
+            ActiveRouteReload::Monitoring(MonitoringSection::Metrics)
+        );
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Office),
+            ActiveRouteReload::Office
+        );
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Help),
+            ActiveRouteReload::Help
+        );
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Settings),
+            ActiveRouteReload::Settings
+        );
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Start),
+            ActiveRouteReload::Start
+        );
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Update),
+            ActiveRouteReload::Update
+        );
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Inbox),
+            ActiveRouteReload::None
+        );
+    }
+
+    #[test]
+    fn finalize_chat_drafts_for_session_switch_does_not_resave_deleted_profile() {
+        let p1_key = ChatDraftKey::new_draft("p1", "proj-1");
+        let p2_key = ChatDraftKey::new_draft("p2", "proj-2");
+
+        // Normal switch preserves p1's composer draft.
+        let mut state = ChatViewState::default();
+        state.active_draft_key = Some(p1_key.clone());
+        state.pending_composer_sync = false;
+        state
+            .drafts
+            .save_composer(p2_key.clone(), "keep p2".to_string(), Vec::new());
+
+        finalize_chat_drafts_for_session_switch(&mut state, "unsent p1 draft", None);
+        assert_eq!(
+            state.drafts.get(&p1_key).map(|d| d.text.as_str()),
+            Some("unsent p1 draft")
+        );
+        assert_eq!(
+            state.drafts.get(&p2_key).map(|d| d.text.as_str()),
+            Some("keep p2")
+        );
+        assert!(state.active_draft_key.is_none());
+
+        // PR #444: Deleting active profile p1 must not re-save p1's composer text and must drop all p1 drafts.
+        state.active_draft_key = Some(p1_key.clone());
+        state.pending_composer_sync = false;
+        finalize_chat_drafts_for_session_switch(&mut state, "deleted p1 draft", Some("p1"));
+        assert!(state.drafts.get(&p1_key).is_none());
+        assert_eq!(
+            state.drafts.get(&p2_key).map(|d| d.text.as_str()),
+            Some("keep p2")
+        );
+        assert!(state.active_draft_key.is_none());
     }
 }
