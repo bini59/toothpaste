@@ -384,9 +384,9 @@ mod tests {
         let profiles = vec![ServerProfile {
             id: "prof-1".to_string(),
             name: "Oracle Prod".to_string(),
-            url: "https://tp.bini59.dev".to_string(),
+            url: "https://tp.example.dev".to_string(),
             color: ProfileColor::Info,
-            login: Some("bini59".to_string()),
+            login: Some("alice".to_string()),
             meta: None,
             meta_legacy: false,
         }];
@@ -434,7 +434,7 @@ mod tests {
         let by_bare = filter_palette_items(&items, "tooth", 20);
         assert_eq!(by_bare[0].id, "project:p1");
 
-        let by_host = filter_palette_items(&items, "bini59.dev", 20);
+        let by_host = filter_palette_items(&items, "example.dev", 20);
         assert_eq!(by_host.len(), 1);
         assert_eq!(by_host[0].kind, PaletteKind::Profile);
 

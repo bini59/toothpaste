@@ -284,7 +284,7 @@ class RemotePwaTest(unittest.TestCase):
             )
 
         # Docker mode with TP_PUBLIC_URL: native (no Origin) and matching public Origin pass, evil Origin blocked
-        pub = "https://toothpaste.bini59.dev"
+        pub = "https://toothpaste.example.dev"
         with mock.patch.dict(os.environ, {"TP_MODE": "docker", "TP_ADMINS": "alice", "TP_ORG": "", "TP_PUBLIC_URL": pub}):
             L._hits.clear()
             code, doc_start, _ = self.call("POST", "/api/lan/login", {}, origin=None)

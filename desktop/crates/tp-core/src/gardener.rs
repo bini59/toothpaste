@@ -830,7 +830,7 @@ mod tests {
     fn build_repo_garden_patch_preserves_other_fields_and_strips_links() {
         let conf = json!({
             "path": "/repo/app",
-            "github": "bini59/app",
+            "github": "acme/app",
             "links": [{"project_id": "p1"}],
             "garden": {"enabled": false, "mode": "propose", "interval": "daily", "prose_audit": true}
         });

@@ -90,8 +90,8 @@ pub struct TrayController {
 impl TrayController {
     pub fn new(visible: bool, event_tx: mpsc::UnboundedSender<ShellAsyncEvent>) -> Self {
         let menu_tx = event_tx.clone();
-        tray_icon::menu::MenuEvent::set_event_handler(Some(
-            move |event: tray_icon::menu::MenuEvent| {
+        let menu_handler: std::sync::Arc<dyn Fn(tray_icon::menu::MenuEvent) + Send + Sync> =
+            std::sync::Arc::new(move |event: tray_icon::menu::MenuEvent| {
                 let action = match event.id().as_ref() {
                     MENU_OPEN_ID => Some(TrayAction::Open),
                     MENU_CHECK_UPDATE_ID => Some(TrayAction::CheckUpdate),
@@ -101,8 +101,8 @@ impl TrayController {
                 if let Some(action) = action {
                     let _ = menu_tx.send(ShellAsyncEvent::TrayAction(action));
                 }
-            },
-        ));
+            });
+        tray_icon::menu::MenuEvent::set_event_handler(Some(menu_handler));
 
         let click_tx = event_tx;
         tray_icon::TrayIconEvent::set_event_handler(Some(
