@@ -39,6 +39,55 @@ pub struct ActiveConnectionIndicator {
     pub tooltip: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarMoreIndicator {
+    pub active: bool,
+    pub open: bool,
+    pub gardener_pending: usize,
+    pub server_update_version: Option<String>,
+    pub active_label: Option<String>,
+}
+
+impl SidebarMoreIndicator {
+    pub fn badge_tone(&self) -> Option<PillTone> {
+        if self.gardener_pending > 0 {
+            Some(PillTone::Warning)
+        } else if self
+            .server_update_version
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            Some(PillTone::Info)
+        } else {
+            None
+        }
+    }
+
+    pub fn tooltip(&self) -> String {
+        let mut parts = vec!["더보기".to_string()];
+        if let Some(label) = self
+            .active_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(label.to_string());
+        }
+        if self.gardener_pending > 0 {
+            parts.push(format!("정원사 제안 {}건", self.gardener_pending));
+        }
+        if let Some(ver) = self
+            .server_update_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("서버 업데이트 {ver}"));
+        }
+        parts.join(" · ")
+    }
+}
+
 /// Compact top padding for the sidebar switcher header directly below the custom titlebar.
 fn sidebar_header_top_padding() -> Pixels {
     px(12.)
@@ -46,6 +95,10 @@ fn sidebar_header_top_padding() -> Pixels {
 
 fn switcher_dropdown_top_offset(rem_size: Pixels) -> Pixels {
     sidebar_header_top_padding() + rems(4.75).to_pixels(rem_size)
+}
+
+pub fn more_menu_bottom_offset(rem_size: Pixels) -> Pixels {
+    rems(3.25).to_pixels(rem_size)
 }
 
 pub fn render_switcher_trigger(
@@ -523,13 +576,14 @@ pub fn format_profile_dot_tooltip(entry: &ProfileSwitcherEntry, index: usize) ->
 }
 
 /// Arc-style compact single-row sidebar footer:
-/// - Left: Settings icon button
+/// - Left: Settings icon button + More (`…`) menu button
 /// - Center: Server profile switcher dots
 /// - Right: Add profile (`+`) icon button
 pub fn render_sidebar_footer(
     summary: &ProfileSwitcherSummary,
     settings_active: bool,
     update_available: bool,
+    more: &SidebarMoreIndicator,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let theme = TpTheme::global(cx).clone();
@@ -540,6 +594,12 @@ pub fn render_sidebar_footer(
     } else {
         "설정".to_string()
     };
+    let more_highlighted = more.active || more.open;
+    let more_tooltip = more.tooltip();
+    let more_dot_color = more.badge_tone().map(|tone| match tone {
+        PillTone::Warning => palette.warning.s500,
+        _ => palette.info.s500,
+    });
 
     let dots: Vec<AnyElement> = summary
         .entries
@@ -620,48 +680,102 @@ pub fn render_sidebar_footer(
         .px_3()
         .py_2()
         .child(
-            div()
-                .id("sidebar-footer-settings")
-                .cursor_pointer()
-                .relative()
+            h_flex()
                 .flex_shrink_0()
-                .rounded_lg()
-                .p_1p5()
-                .bg(if settings_active {
-                    palette.primary_scale.s50
-                } else {
-                    gpui_kit::transparent_black()
-                })
-                .text_color(if settings_active {
-                    palette.primary
-                } else {
-                    palette.text_muted
-                })
-                .hover(|s| {
-                    if settings_active {
-                        s
-                    } else {
-                        s.bg(palette.grey.s100).text_color(palette.text_main)
-                    }
-                })
-                .tooltip(move |window, cx| Tooltip::new(settings_tooltip.clone()).build(window, cx))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_settings(cx);
-                }))
-                .child(Icon::new(IconName::Settings).size(rems(1.0)))
-                .when(update_available, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top(px(2.))
-                            .right(px(2.))
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(palette.info.s500)
-                            .border_1()
-                            .border_color(palette.surface),
-                    )
-                }),
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .id("sidebar-footer-settings")
+                        .cursor_pointer()
+                        .relative()
+                        .flex_shrink_0()
+                        .rounded_lg()
+                        .p_1p5()
+                        .bg(if settings_active {
+                            palette.primary_scale.s50
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .text_color(if settings_active {
+                            palette.primary
+                        } else {
+                            palette.text_muted
+                        })
+                        .hover(|s| {
+                            if settings_active {
+                                s
+                            } else {
+                                s.bg(palette.grey.s100).text_color(palette.text_main)
+                            }
+                        })
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(settings_tooltip.clone()).build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_settings(cx);
+                        }))
+                        .child(Icon::new(IconName::Settings).size(rems(1.0)))
+                        .when(update_available, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top(px(2.))
+                                    .right(px(2.))
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(palette.info.s500)
+                                    .border_1()
+                                    .border_color(palette.surface),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("sidebar-footer-more")
+                        .cursor_pointer()
+                        .relative()
+                        .flex_shrink_0()
+                        .rounded_lg()
+                        .p_1p5()
+                        .bg(if more_highlighted {
+                            palette.primary_scale.s50
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .text_color(if more_highlighted {
+                            palette.primary
+                        } else {
+                            palette.text_muted
+                        })
+                        .hover(|s| {
+                            if more_highlighted {
+                                s
+                            } else {
+                                s.bg(palette.grey.s100).text_color(palette.text_main)
+                            }
+                        })
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(more_tooltip.clone()).build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_more_menu(window, cx);
+                        }))
+                        .child(Icon::new(IconName::Ellipsis).size(rems(1.0)))
+                        .when_some(more_dot_color, |el, color| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top(px(2.))
+                                    .right(px(2.))
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(color)
+                                    .border_1()
+                                    .border_color(palette.surface),
+                            )
+                        }),
+                ),
         )
         .child(
             h_flex()
@@ -742,6 +856,47 @@ mod tests {
     fn switcher_dropdown_clears_trigger_below_titlebar() {
         let offset = switcher_dropdown_top_offset(px(16.));
         assert_eq!(offset, px(12.) + px(76.));
+    }
+
+    #[test]
+    fn more_menu_bottom_offset_clears_sidebar_footer() {
+        assert_eq!(more_menu_bottom_offset(px(16.)), px(52.));
+    }
+
+    #[test]
+    fn sidebar_more_indicator_summarizes_badges_and_tooltips() {
+        let idle = SidebarMoreIndicator {
+            active: false,
+            open: false,
+            gardener_pending: 0,
+            server_update_version: None,
+            active_label: None,
+        };
+        assert_eq!(idle.badge_tone(), None);
+        assert_eq!(idle.tooltip(), "더보기");
+
+        let gardener = SidebarMoreIndicator {
+            active: true,
+            open: false,
+            gardener_pending: 3,
+            server_update_version: Some("v1.2.3".to_string()),
+            active_label: Some("정원사".to_string()),
+        };
+        assert_eq!(gardener.badge_tone(), Some(PillTone::Warning));
+        assert_eq!(
+            gardener.tooltip(),
+            "더보기 · 정원사 · 정원사 제안 3건 · 서버 업데이트 v1.2.3"
+        );
+
+        let update_only = SidebarMoreIndicator {
+            active: false,
+            open: false,
+            gardener_pending: 0,
+            server_update_version: Some("v2.0.0".to_string()),
+            active_label: None,
+        };
+        assert_eq!(update_only.badge_tone(), Some(PillTone::Info));
+        assert_eq!(update_only.tooltip(), "더보기 · 서버 업데이트 v2.0.0");
     }
 
     #[test]
