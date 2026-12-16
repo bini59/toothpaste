@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Generate macOS AppIcon.icns from web/public/icon.svg.
-# Usage: desktop/macos/build-icon.sh [input.svg] [output.icns]
+# Generate macOS AppIcon.icns from a PNG source (default: web/public/icon-512.png)
+# using built-in macOS tools (sips and iconutil) without external rasterizers.
+# Usage: desktop/macos/build-icon.sh [input.png] [output.icns]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-SVG_PATH="${1:-$ROOT/web/public/icon.svg}"
+PNG_PATH="${1:-$ROOT/web/public/icon-512.png}"
 OUT_ICNS="${2:-$ROOT/desktop/dist/AppIcon.icns}"
 
 if [ "$(uname -s)" != "Darwin" ]; then
@@ -14,8 +15,8 @@ if [ "$(uname -s)" != "Darwin" ]; then
   exit 1
 fi
 
-if [ ! -f "$SVG_PATH" ]; then
-  echo "SVG icon not found: $SVG_PATH" >&2
+if [ ! -f "$PNG_PATH" ]; then
+  echo "PNG icon not found: $PNG_PATH" >&2
   exit 1
 fi
 
@@ -29,38 +30,13 @@ done
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tp-icon.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-BASE_PNG="$TMP_DIR/icon-1024.png"
 ICONSET_DIR="$TMP_DIR/AppIcon.iconset"
 mkdir -p "$ICONSET_DIR" "$(dirname "$OUT_ICNS")"
-
-if command -v rsvg-convert >/dev/null 2>&1; then
-  rsvg-convert -w 1024 -h 1024 "$SVG_PATH" -o "$BASE_PNG"
-elif command -v resvg >/dev/null 2>&1; then
-  resvg -w 1024 -h 1024 "$SVG_PATH" "$BASE_PNG"
-elif command -v magick >/dev/null 2>&1; then
-  magick -background none -density 1024 "$SVG_PATH" -resize 1024x1024 "$BASE_PNG"
-elif command -v qlmanage >/dev/null 2>&1; then
-  qlmanage -t -s 1024 -o "$TMP_DIR" "$SVG_PATH" >/dev/null 2>&1
-  QL_PNG="$TMP_DIR/$(basename "$SVG_PATH").png"
-  if [ ! -f "$QL_PNG" ]; then
-    echo "qlmanage did not produce a PNG for $SVG_PATH; install librsvg (brew install librsvg)." >&2
-    exit 1
-  fi
-  cp "$QL_PNG" "$BASE_PNG"
-else
-  echo "No SVG rasterizer found. Install librsvg (brew install librsvg) or resvg." >&2
-  exit 1
-fi
-
-if [ ! -s "$BASE_PNG" ]; then
-  echo "Failed to rasterize $SVG_PATH to PNG." >&2
-  exit 1
-fi
 
 resize_icon() {
   local px="$1"
   local name="$2"
-  sips -z "$px" "$px" "$BASE_PNG" --out "$ICONSET_DIR/$name" >/dev/null
+  sips -s format png -z "$px" "$px" "$PNG_PATH" --out "$ICONSET_DIR/$name" >/dev/null
 }
 
 resize_icon 16   "icon_16x16.png"

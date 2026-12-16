@@ -243,7 +243,7 @@ A native Rust + GPUI desktop client (`desktop/`) connects to one or more local o
   - **Chat Send**: `Enter` or `Cmd+Enter` / `Ctrl+Enter` to send, `Shift+Enter` for newline.
 - **In-app auto-updates**: On startup (and manually from **Settings → Advanced → App Updates** or the tray **Check for Updates** item), the desktop app checks GitHub Releases for the latest release containing an asset for the current OS/architecture, displays an update banner and sidebar badge when a newer version is available, streams the download with progress, verifies the SHA-256 digest against `desktop-SHA256SUMS.txt`, and performs an OS-specific replacement and relaunch (atomic `.app` swap via `.app.tar.gz` on macOS, `msiexec /i ... /passive` for Windows MSI installs, or PowerShell helper replacement for Windows portable ZIP).
 - **Local build & packaging**:
-  - macOS requires Rust stable (`rustup`), Xcode Command Line Tools, and `librsvg` (`brew install librsvg` for `.icns` icon generation from `web/public/icon.svg`).
+  - macOS requires Rust stable (`rustup`) and Xcode Command Line Tools (`.icns` icons are generated from `web/public/icon-512.png` using built-in `sips` and `iconutil`).
   - Windows requires Rust stable (`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, and WiX Toolset v3 for `.msi` builds (pass `-SkipMsi` to build portable `.zip` only; `build.rs` embeds the `.ico` icon from `web/public/icon.svg` and executable metadata automatically).
 
 ```bash

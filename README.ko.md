@@ -240,7 +240,7 @@ Rust + GPUI 기반 네이티브 데스크톱 클라이언트(`desktop/`)로 로�
 - **단축키**: 명령 팔레트(`Cmd+K` / `Ctrl+K`), UI 배율 조절(`Cmd/Ctrl` + `=`/`-`/`0`, `90%~140%`), 채팅 전송(`Enter` 또는 `Cmd/Ctrl+Enter`, 줄바꿈 `Shift+Enter`).
 - **인앱 자동 업데이트**: 시작 시 또는 **설정 → 고급 → 앱 업데이트**(트레이 **업데이트 확인**)에서 최신 데스크톱 릴리즈를 확인하고, `desktop-SHA256SUMS.txt` SHA-256 검증 후 OS별 자동 교체·재실행을 수행합니다.
 - **로컬 빌드 및 패키징**:
-  - macOS: Rust stable(`rustup`), Xcode Command Line Tools, `librsvg`(`brew install librsvg`, `web/public/icon.svg` 기반 `.icns` 생성용) 필요.
+  - macOS: Rust stable(`rustup`), Xcode Command Line Tools 필요(`web/public/icon-512.png`와 macOS 내장 `sips` + `iconutil`로 `.icns` 자동 생성).
   - Windows: Rust stable(`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, WiX Toolset v3(`.msi` 생성용; 포터블 `.zip`만 만들 때는 `-SkipMsi` 사용) 필요. `.ico` 아이콘과 실행 파일 버전 정보는 `build.rs`가 `web/public/icon.svg`에서 자동 임베드합니다.
 
 ```bash

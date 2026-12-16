@@ -5,7 +5,9 @@ import os
 import plistlib
 import shutil
 import stat
+import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -44,6 +46,8 @@ class TestDesktopMacosPackaging(unittest.TestCase):
 
     def test_staging_ci_packages_and_verifies_macos_bundle(self):
         staging_yml = (ROOT / ".github" / "workflows" / "staging-ci.yml").read_text(encoding="utf-8")
+        self.assertNotIn("librsvg", staging_yml)
+        self.assertNotIn("rsvg-convert", staging_yml)
         for needle in (
             "staging-desktop-macos:",
             "desktop/macos/package-macos.sh",
@@ -51,6 +55,71 @@ class TestDesktopMacosPackaging(unittest.TestCase):
             "staging-desktop-macos-dmg",
         ):
             self.assertIn(needle, staging_yml)
+
+    def test_macos_icon_script_uses_png_asset_with_sips_and_iconutil_only(self):
+        icon_png = ROOT / "web" / "public" / "icon-512.png"
+        self.assertTrue(icon_png.is_file(), "web/public/icon-512.png must exist")
+        header = icon_png.read_bytes()[:24]
+        self.assertEqual(header[:8], b"\x89PNG\r\n\x1a\n")
+        width, height = struct.unpack(">II", header[16:24])
+        self.assertEqual((width, height), (512, 512))
+
+        build_icon = (MACOS_DIR / "build-icon.sh").read_text(encoding="utf-8")
+        package_macos = (MACOS_DIR / "package-macos.sh").read_text(encoding="utf-8")
+        self.assertIn("web/public/icon-512.png", package_macos)
+        self.assertIn("web/public/icon-512.png", build_icon)
+        self.assertIn("sips", build_icon)
+        self.assertIn("iconutil", build_icon)
+        for forbidden in ("rsvg-convert", "librsvg", "resvg", "qlmanage"):
+            self.assertNotIn(forbidden, build_icon)
+            self.assertNotIn(forbidden, package_macos)
+
+    @unittest.skipUnless(sys.platform == "darwin", "sips, iconutil, and hdiutil require macOS")
+    def test_package_macos_builds_valid_icns_app_and_dmg_without_rsvg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            dummy_bin = root / "tp-desktop"
+            dummy_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+            os.chmod(dummy_bin, 0o755)
+            out_dir = root / "dist"
+            env = {
+                **os.environ,
+                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            }
+            pkg = subprocess.run(
+                [
+                    str(MACOS_DIR / "package-macos.sh"),
+                    "--version",
+                    "v0.1.0",
+                    "--binary",
+                    str(dummy_bin),
+                    "--out-dir",
+                    str(out_dir),
+                    "--skip-sign",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(pkg.returncode, 0, f"package-macos.sh failed: {pkg.stdout}\n{pkg.stderr}")
+            app = out_dir / "toothpaste.app"
+            dmg = out_dir / "toothpaste-v0.1.0-macos-arm64.dmg"
+            verify = subprocess.run(
+                [
+                    str(MACOS_DIR / "verify-bundle.sh"),
+                    str(app),
+                    str(dmg),
+                    "--expected-version",
+                    "v0.1.0",
+                    "--structure-only",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(verify.returncode, 0, f"verify-bundle.sh failed: {verify.stdout}\n{verify.stderr}")
 
     def test_verify_bundle_validates_structure_and_rejects_broken_bundles(self):
         verify = str(MACOS_DIR / "verify-bundle.sh")

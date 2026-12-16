@@ -27,3 +27,7 @@ hex = "0.4"
 
 [workspace.lints.clippy]
 all = "warn"
+
+[profile.release]
+lto = "thin"
+strip = true

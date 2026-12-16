@@ -129,7 +129,7 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BINARY_PATH" "$APP_DIR/Contents/MacOS/tp-desktop"
 chmod 0755 "$APP_DIR/Contents/MacOS/tp-desktop"
 
-"$SCRIPT_DIR/build-icon.sh" "$ROOT/web/public/icon.svg" "$APP_DIR/Contents/Resources/AppIcon.icns"
+"$SCRIPT_DIR/build-icon.sh" "$ROOT/web/public/icon-512.png" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
 python3 - "$SCRIPT_DIR/Info.plist" "$APP_DIR/Contents/Info.plist" "$BUNDLE_VERSION" <<'PY'
 import plistlib, sys
