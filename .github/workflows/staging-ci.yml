@@ -270,9 +270,9 @@ jobs:
           workspaces: "desktop -> target"
           shared-key: "desktop-ubuntu"
           cache-on-failure: true
-      - name: Run tp-core tests
+      - name: Run desktop workspace tests
         working-directory: desktop
-        run: cargo test -p tp-core
+        run: cargo test --workspace
       - name: Run Rust clippy
         working-directory: desktop
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -370,9 +370,9 @@ jobs:
           workspaces: "desktop -> target"
           shared-key: "desktop-windows"
           cache-on-failure: true
-      - name: Run tp-core tests on Windows
+      - name: Run desktop workspace tests on Windows
         working-directory: desktop
-        run: cargo test -p tp-core
+        run: cargo test --workspace
       - name: Check desktop workspace on Windows
         working-directory: desktop
         run: cargo check --workspace --target x86_64-pc-windows-msvc
