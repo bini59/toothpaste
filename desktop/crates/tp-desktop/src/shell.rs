@@ -40,8 +40,8 @@ use crate::settings_view::{
 };
 use crate::start_update_view::{render_server_update_view, render_start_view};
 use crate::switcher::{
-    ActiveConnectionIndicator, ConnectionDotTone, render_sidebar_footer, render_switcher_dropdown,
-    render_switcher_trigger,
+    ActiveConnectionIndicator, ConnectionDotTone, SidebarMoreIndicator, more_menu_bottom_offset,
+    render_sidebar_footer, render_switcher_dropdown, render_switcher_trigger,
 };
 use crate::theme::{ThemePreference, TpTheme, apply_tp_theme, profile_color_tokens};
 use crate::tickets_view::{TicketsViewState, render_tickets_view};
@@ -56,7 +56,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle,
-    Image, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Image, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _,
     PathPromptOptions, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
     SystemNotification, Window, div, prelude::FluentBuilder as _, px, rems,
 };
@@ -338,6 +338,31 @@ impl NavRoute {
             Self::Settings => "설정".to_string(),
             Self::WebRoute { label, .. } => label.clone(),
         }
+    }
+
+    pub fn more_menu_active_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Gardener => Some("정원사"),
+            Self::Office => Some("작업실"),
+            Self::Monitoring(_) => Some("모니터링"),
+            Self::Help => Some("도움말"),
+            Self::Start => Some("시작하기"),
+            Self::Update => Some("업데이트"),
+            Self::Inbox
+            | Self::Board { .. }
+            | Self::Tickets
+            | Self::Blocked { .. }
+            | Self::Milestones { .. }
+            | Self::Release
+            | Self::Automations
+            | Self::Project { .. }
+            | Self::Settings
+            | Self::WebRoute { .. } => None,
+        }
+    }
+
+    pub fn is_more_menu_route(&self) -> bool {
+        self.more_menu_active_label().is_some()
     }
 }
 
@@ -833,6 +858,7 @@ pub struct DesktopShell {
     focus_handle: FocusHandle,
     sidebar_collapsed: bool,
     switcher_open: bool,
+    more_menu_open: bool,
     compat_modal_open: bool,
     dismissed_compat_keys: HashSet<String>,
     pub(crate) update_state: AppUpdateState,
@@ -1366,6 +1392,7 @@ impl DesktopShell {
             focus_handle,
             sidebar_collapsed: false,
             switcher_open: false,
+            more_menu_open: false,
             compat_modal_open: false,
             dismissed_compat_keys: HashSet::new(),
             update_state: AppUpdateState::new(),
@@ -3644,18 +3671,38 @@ impl DesktopShell {
         self.sidebar_collapsed = !self.sidebar_collapsed;
         if self.sidebar_collapsed {
             self.switcher_open = false;
+            self.more_menu_open = false;
         }
         cx.notify();
     }
 
     pub(crate) fn toggle_switcher(&mut self, cx: &mut Context<Self>) {
         self.switcher_open = !self.switcher_open;
+        if self.switcher_open {
+            self.more_menu_open = false;
+        }
         cx.notify();
     }
 
     pub(crate) fn close_switcher(&mut self, cx: &mut Context<Self>) {
         if self.switcher_open {
             self.switcher_open = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_more_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.more_menu_open = !self.more_menu_open;
+        if self.more_menu_open {
+            self.switcher_open = false;
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_more_menu(&mut self, cx: &mut Context<Self>) {
+        if self.more_menu_open {
+            self.more_menu_open = false;
             cx.notify();
         }
     }
@@ -3723,6 +3770,7 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) {
         self.switcher_open = false;
+        self.more_menu_open = false;
         if self.active_profile_id.as_deref() == Some(id) {
             cx.notify();
             return;
@@ -3866,6 +3914,7 @@ impl DesktopShell {
 
     fn apply_route(&mut self, route: NavRoute, record_history: bool, cx: &mut Context<Self>) {
         self.switcher_open = false;
+        self.more_menu_open = false;
         if record_history {
             self.route_history.push(&self.route, &route);
         }
@@ -4062,6 +4111,7 @@ impl DesktopShell {
 
     pub(crate) fn open_add_profile_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.switcher_open = false;
+        self.more_menu_open = false;
         self.next_modal_id = self.next_modal_id.wrapping_add(1);
         let state = ProfileModalState::new_add(self.next_modal_id);
         self.url_input
@@ -4079,6 +4129,7 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) {
         self.switcher_open = false;
+        self.more_menu_open = false;
         self.next_modal_id = self.next_modal_id.wrapping_add(1);
         let token_res = self.store.token(&profile.id).map_err(|e| e.to_string());
         let state = ProfileModalState::new_edit(self.next_modal_id, profile.clone(), token_res);
@@ -6238,6 +6289,7 @@ impl DesktopShell {
         self.palette_state.query.clear();
         self.palette_state.selected_index = 0;
         self.switcher_open = false;
+        self.more_menu_open = false;
         self.palette_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.focus(window, cx);
@@ -6772,6 +6824,7 @@ impl DesktopShell {
         matches!(self.route, NavRoute::Project { tab: ProjectTab::Chat, .. })
             && !self.palette_state.open
             && !self.switcher_open
+            && !self.more_menu_open
             && self.modal.is_none()
             && !self.compat_modal_open
             && self.chat_state.image_viewer.is_none()
@@ -8740,6 +8793,17 @@ impl Render for DesktopShell {
                     }
                 }),
             )
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key.as_str() == "escape" {
+                    if this.more_menu_open {
+                        this.close_more_menu(cx);
+                        cx.stop_propagation();
+                    } else if this.switcher_open {
+                        this.close_switcher(cx);
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))
@@ -8787,6 +8851,9 @@ impl Render for DesktopShell {
                                     rem_size,
                                     cx,
                                 ))
+                            })
+                            .when(self.more_menu_open && !self.sidebar_collapsed, |body| {
+                                body.child(self.render_sidebar_more_menu(&theme, rem_size, cx))
                             })
                             .when_some(compat_modal_overlay, |body, ov| body.child(ov))
                             .when_some(other_subtasks_modal_overlay, |body, ov| body.child(ov))
@@ -9313,53 +9380,6 @@ impl DesktopShell {
                         }),
                     ))
                     .child(sidebar_nav_item(
-                        "nav-tickets",
-                        IconName::Info,
-                        "전체 티켓",
-                        matches!(self.route, NavRoute::Tickets),
-                        None,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.set_route(NavRoute::Tickets, cx);
-                        }),
-                    ))
-                    .child({
-                        let blocked_count = self
-                            .dashboard_state
-                            .as_ref()
-                            .map(|d| tp_core::blocked_tickets_for_scope(d, None).len())
-                            .unwrap_or(0);
-                        sidebar_nav_item(
-                            "nav-blocked",
-                            IconName::TriangleAlert,
-                            "막힘 티켓",
-                            matches!(self.route, NavRoute::Blocked { .. }),
-                            (blocked_count > 0).then(|| {
-                                pill_badge(
-                                    blocked_count.to_string(),
-                                    PillTone::Danger,
-                                    &palette,
-                                    None,
-                                )
-                            }),
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.open_blocked_ticket(None, None, cx);
-                            }),
-                        )
-                    })
-                    .child(projects_section)
-                    .child(
-                        div()
-                            .pt_4()
-                            .pb_1p5()
-                            .px_3()
-                            .text_size(text_secondary_size())
-                            .font_semibold()
-                            .text_color(palette.text_muted)
-                            .child("바로가기"),
-                    )
-                    .child(sidebar_nav_item(
                         "nav-milestones",
                         IconName::Network,
                         "마일스톤",
@@ -9404,27 +9424,108 @@ impl DesktopShell {
                             this.open_automations_list(cx);
                         }),
                     ))
-                    .child({
-                        let pending = self.gardener_state.pending_proposals_count();
-                        sidebar_nav_item(
-                            "nav-gardener",
-                            IconName::CircleCheck,
-                            "정원사",
-                            matches!(self.route, NavRoute::Gardener),
-                            (pending > 0).then(|| {
-                                pill_badge(
-                                    format!("· {pending}"),
-                                    PillTone::Warning,
-                                    &palette,
-                                    None,
-                                )
-                            }),
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.open_gardener(cx);
-                            }),
-                        )
+                    .child(projects_section),
+            )
+            .when_some(
+                self.usage_state
+                    .usage
+                    .as_ref()
+                    .and_then(|u| render_usage_card(u, &palette)),
+                |col, card| col.child(card),
+            )
+            .child({
+                let server_update_version = self
+                    .dashboard_state
+                    .as_ref()
+                    .and_then(|s| s.meta.version.update.clone())
+                    .filter(|v| !v.trim().is_empty());
+                let more_indicator = SidebarMoreIndicator {
+                    active: self.route.is_more_menu_route(),
+                    open: self.more_menu_open,
+                    gardener_pending: self.gardener_state.pending_proposals_count(),
+                    server_update_version,
+                    active_label: self.route.more_menu_active_label().map(str::to_string),
+                };
+                render_sidebar_footer(
+                    switcher_summary,
+                    matches!(self.route, NavRoute::Settings),
+                    self.update_state.update_available,
+                    &more_indicator,
+                    cx,
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_sidebar_more_menu(
+        &self,
+        theme: &TpTheme,
+        rem_size: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = theme.palette;
+        let pending = self.gardener_state.pending_proposals_count();
+        let show_start = (!self.chat_state.projects_loading && self.chat_state.projects.is_empty())
+            || matches!(self.route, NavRoute::Start);
+        let server_update_ver = self
+            .dashboard_state
+            .as_ref()
+            .and_then(|s| s.meta.version.update.clone())
+            .filter(|v| !v.trim().is_empty());
+        let show_update =
+            server_update_ver.is_some() || matches!(self.route, NavRoute::Update);
+
+        div()
+            .id("sidebar-more-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_more_menu(cx);
+            }))
+            .child(
+                v_flex()
+                    .id("sidebar-more-menu")
+                    .absolute()
+                    .bottom(more_menu_bottom_offset(rem_size))
+                    .left(rems(0.75))
+                    .w(rems(15.5))
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .shadow_lg()
+                    .p_2()
+                    .gap_1()
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
                     })
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .text_size(text_secondary_size())
+                            .font_semibold()
+                            .text_color(palette.text_muted)
+                            .child("더보기"),
+                    )
+                    .child(sidebar_nav_item(
+                        "nav-gardener",
+                        IconName::CircleCheck,
+                        "정원사",
+                        matches!(self.route, NavRoute::Gardener),
+                        (pending > 0).then(|| {
+                            pill_badge(
+                                format!("· {pending}"),
+                                PillTone::Warning,
+                                &palette,
+                                None,
+                            )
+                        }),
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_gardener(cx);
+                        }),
+                    ))
                     .child(sidebar_nav_item(
                         "nav-office",
                         IconName::LayoutDashboard,
@@ -9458,66 +9559,39 @@ impl DesktopShell {
                             this.open_help(cx);
                         }),
                     ))
-                    .when(
-                        (!self.chat_state.projects_loading && self.chat_state.projects.is_empty())
-                            || matches!(self.route, NavRoute::Start),
-                        |col| {
-                            col.child(sidebar_nav_item(
-                                "nav-start",
-                                IconName::Star,
-                                "시작하기",
-                                matches!(self.route, NavRoute::Start),
-                                None,
-                                theme,
-                                cx.listener(|this, _, _, cx| {
-                                    this.open_start(cx);
-                                }),
-                            ))
-                        },
-                    )
-                    .when(
-                        self.dashboard_state
-                            .as_ref()
-                            .and_then(|s| s.meta.version.update.as_deref())
-                            .is_some_and(|v| !v.is_empty())
-                            || matches!(self.route, NavRoute::Update),
-                        |col| {
-                            let ver = self
-                                .dashboard_state
-                                .as_ref()
-                                .and_then(|s| s.meta.version.update.clone())
-                                .filter(|v| !v.is_empty());
-                            let label = match &ver {
-                                Some(v) => format!("업데이트 {v}"),
-                                None => "업데이트".to_string(),
-                            };
-                            col.child(sidebar_nav_item(
-                                "nav-server-update",
-                                IconName::ArrowUp,
-                                &label,
-                                matches!(self.route, NavRoute::Update),
-                                ver.map(|_| pill_badge("새 버전", PillTone::Info, &palette, None)),
-                                theme,
-                                cx.listener(|this, _, _, cx| {
-                                    this.open_server_update(cx);
-                                }),
-                            ))
-                        },
-                    ),
+                    .when(show_start, |col| {
+                        col.child(sidebar_nav_item(
+                            "nav-start",
+                            IconName::Star,
+                            "시작하기",
+                            matches!(self.route, NavRoute::Start),
+                            None,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.open_start(cx);
+                            }),
+                        ))
+                    })
+                    .when(show_update, |col| {
+                        let label = match &server_update_ver {
+                            Some(v) => format!("업데이트 {v}"),
+                            None => "업데이트".to_string(),
+                        };
+                        col.child(sidebar_nav_item(
+                            "nav-server-update",
+                            IconName::ArrowUp,
+                            &label,
+                            matches!(self.route, NavRoute::Update),
+                            server_update_ver
+                                .clone()
+                                .map(|_| pill_badge("새 버전", PillTone::Info, &palette, None)),
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.open_server_update(cx);
+                            }),
+                        ))
+                    }),
             )
-            .when_some(
-                self.usage_state
-                    .usage
-                    .as_ref()
-                    .and_then(|u| render_usage_card(u, &palette)),
-                |col, card| col.child(card),
-            )
-            .child(render_sidebar_footer(
-                switcher_summary,
-                matches!(self.route, NavRoute::Settings),
-                self.update_state.update_available,
-                cx,
-            ))
             .into_any_element()
     }
 
@@ -11070,5 +11144,50 @@ mod tests {
         assert_eq!(target, ms_list);
         assert!(!used_fallback);
         assert_eq!(from_list.forward_stack, vec![ms_detail]);
+    }
+
+    #[test]
+    fn nav_route_more_menu_classification_matches_secondary_destinations() {
+        assert!(!NavRoute::Inbox.is_more_menu_route());
+        assert!(!NavRoute::Board {
+            ticket_key: None,
+            ticket_gid: None,
+            project_id: None,
+        }
+        .is_more_menu_route());
+        assert!(!NavRoute::Tickets.is_more_menu_route());
+        assert!(!NavRoute::Blocked {
+            project_id: None,
+            ticket_gid: None,
+        }
+        .is_more_menu_route());
+        assert!(!NavRoute::Milestones {
+            milestone_gid: None,
+        }
+        .is_more_menu_route());
+        assert!(!NavRoute::Release.is_more_menu_route());
+        assert!(!NavRoute::Automations.is_more_menu_route());
+        assert!(!NavRoute::Project {
+            project_id: "p1".to_string(),
+            tab: ProjectTab::Chat,
+            conversation_id: None,
+        }
+        .is_more_menu_route());
+        assert!(!NavRoute::Settings.is_more_menu_route());
+
+        assert_eq!(NavRoute::Gardener.more_menu_active_label(), Some("정원사"));
+        assert!(NavRoute::Gardener.is_more_menu_route());
+        assert_eq!(NavRoute::Office.more_menu_active_label(), Some("작업실"));
+        assert_eq!(
+            NavRoute::Monitoring(MonitoringSection::Hub).more_menu_active_label(),
+            Some("모니터링")
+        );
+        assert_eq!(
+            NavRoute::Monitoring(MonitoringSection::Metrics).more_menu_active_label(),
+            Some("모니터링")
+        );
+        assert_eq!(NavRoute::Help.more_menu_active_label(), Some("도움말"));
+        assert_eq!(NavRoute::Start.more_menu_active_label(), Some("시작하기"));
+        assert_eq!(NavRoute::Update.more_menu_active_label(), Some("업데이트"));
     }
 }
