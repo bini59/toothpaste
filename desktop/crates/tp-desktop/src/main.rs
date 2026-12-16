@@ -29,9 +29,9 @@ mod ui;
 mod usage_card;
 
 use crate::shell::{
-    DesktopShell, OpenCommandPalette, SwitchProfile1, SwitchProfile2, SwitchProfile3,
-    SwitchProfile4, SwitchProfile5, SwitchProfile6, SwitchProfile7, SwitchProfile8,
-    SwitchProfile9, ZoomIn, ZoomOut, ZoomReset,
+    DESKTOP_SHELL_KEY_CONTEXT, DesktopShell, OpenCommandPalette, PasteChatClipboard,
+    SwitchProfile1, SwitchProfile2, SwitchProfile3, SwitchProfile4, SwitchProfile5,
+    SwitchProfile6, SwitchProfile7, SwitchProfile8, SwitchProfile9, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::theme::{ThemePreference, apply_tp_theme};
 use gpui_kit::component::TitleBar;
@@ -92,6 +92,25 @@ fn command_palette_key_bindings() -> Vec<KeyBinding> {
     }
 }
 
+fn chat_paste_key_bindings() -> Vec<KeyBinding> {
+    #[cfg(target_os = "macos")]
+    {
+        vec![KeyBinding::new(
+            "cmd-v",
+            PasteChatClipboard,
+            Some(DESKTOP_SHELL_KEY_CONTEXT),
+        )]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![KeyBinding::new(
+            "ctrl-v",
+            PasteChatClipboard,
+            Some(DESKTOP_SHELL_KEY_CONTEXT),
+        )]
+    }
+}
+
 fn profile_switch_key_bindings() -> Vec<KeyBinding> {
     #[cfg(target_os = "macos")]
     {
@@ -138,6 +157,7 @@ fn main() {
         cx.set_app_identity("dev.toothpaste.desktop", "toothpaste");
         cx.bind_keys(zoom_key_bindings());
         cx.bind_keys(command_palette_key_bindings());
+        cx.bind_keys(chat_paste_key_bindings());
         cx.bind_keys(profile_switch_key_bindings());
         apply_tp_theme(ThemePreference::System, DEFAULT_UI_SCALE_PERCENT, None, cx);
 
@@ -160,8 +180,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        command_palette_key_bindings, main_window_options, profile_switch_key_bindings,
-        zoom_key_bindings,
+        chat_paste_key_bindings, command_palette_key_bindings, main_window_options,
+        profile_switch_key_bindings, zoom_key_bindings,
     };
     use gpui_kit::{Bounds, point, px, size};
 
@@ -171,6 +191,8 @@ mod tests {
         assert_eq!(bindings.len(), 5);
         let palette_bindings = command_palette_key_bindings();
         assert_eq!(palette_bindings.len(), 1);
+        let paste_bindings = chat_paste_key_bindings();
+        assert_eq!(paste_bindings.len(), 1);
     }
 
     #[test]
