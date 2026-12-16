@@ -110,6 +110,8 @@ gpui_kit::actions!(
         ZoomReset,
         OpenCommandPalette,
         PasteChatClipboard,
+        NavigateBack,
+        NavigateForward,
         SwitchProfile1,
         SwitchProfile2,
         SwitchProfile3,
@@ -335,6 +337,93 @@ impl NavRoute {
             }
             Self::Settings => "설정".to_string(),
             Self::WebRoute { label, .. } => label.clone(),
+        }
+    }
+}
+
+const MAX_ROUTE_HISTORY: usize = 100;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RouteHistory {
+    pub(crate) back_stack: Vec<NavRoute>,
+    pub(crate) forward_stack: Vec<NavRoute>,
+}
+
+impl RouteHistory {
+    pub(crate) fn push(&mut self, current: &NavRoute, next: &NavRoute) {
+        if current == next {
+            return;
+        }
+        if self.back_stack.last() != Some(current) {
+            self.back_stack.push(current.clone());
+            if self.back_stack.len() > MAX_ROUTE_HISTORY {
+                self.back_stack.remove(0);
+            }
+        }
+        self.forward_stack.clear();
+    }
+
+    pub(crate) fn go_back(&mut self, current: &NavRoute) -> Option<NavRoute> {
+        let prev = self.back_stack.pop()?;
+        if self.forward_stack.last() != Some(current) {
+            self.forward_stack.push(current.clone());
+            if self.forward_stack.len() > MAX_ROUTE_HISTORY {
+                self.forward_stack.remove(0);
+            }
+        }
+        Some(prev)
+    }
+
+    pub(crate) fn go_forward(&mut self, current: &NavRoute) -> Option<NavRoute> {
+        let next = self.forward_stack.pop()?;
+        if self.back_stack.last() != Some(current) {
+            self.back_stack.push(current.clone());
+            if self.back_stack.len() > MAX_ROUTE_HISTORY {
+                self.back_stack.remove(0);
+            }
+        }
+        Some(next)
+    }
+
+    pub(crate) fn can_go_back(&self) -> bool {
+        !self.back_stack.is_empty()
+    }
+
+    pub(crate) fn can_go_forward(&self) -> bool {
+        !self.forward_stack.is_empty()
+    }
+
+    pub(crate) fn last_back(&self) -> Option<&NavRoute> {
+        self.back_stack.last()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.back_stack.clear();
+        self.forward_stack.clear();
+    }
+
+    pub(crate) fn milestone_detail_back_label(&self) -> &'static str {
+        match self.last_back() {
+            None
+            | Some(NavRoute::Milestones {
+                milestone_gid: None,
+            }) => "← 마일스톤 목록",
+            Some(_) => "← 돌아가기",
+        }
+    }
+
+    pub(crate) fn navigate_back_from_milestone_detail(
+        &mut self,
+        current: &NavRoute,
+    ) -> (NavRoute, bool) {
+        if let Some(prev) = self.go_back(current) {
+            (prev, false)
+        } else {
+            let fallback = NavRoute::Milestones {
+                milestone_gid: None,
+            };
+            self.push(current, &fallback);
+            (fallback, true)
         }
     }
 }
@@ -733,6 +822,7 @@ pub struct DesktopShell {
     pub(crate) active_status_error: Option<(ProfileConnectionStatus, String)>,
 
     route: NavRoute,
+    route_history: RouteHistory,
     pub(crate) theme_preference: ThemePreference,
     pub(crate) ui_scale_percent: u16,
     pub(crate) minimize_to_tray: bool,
@@ -1265,6 +1355,7 @@ impl DesktopShell {
             active_stream_connected: false,
             active_status_error: None,
             route: NavRoute::Inbox,
+            route_history: RouteHistory::default(),
             theme_preference: ThemePreference::System,
             ui_scale_percent,
             minimize_to_tray,
@@ -3639,6 +3730,7 @@ impl DesktopShell {
         if let Ok(profile) = self.store.set_active(id) {
             self.active_profile_id = Some(profile.id.clone());
             self.compat_modal_open = false;
+            self.route_history.clear();
             self.switch_active_session_to(Some(&profile.id), window, cx);
             match &mut self.route {
                 NavRoute::Board {
@@ -3714,8 +3806,69 @@ impl DesktopShell {
         );
     }
 
+    pub(crate) fn can_navigate_back(&self) -> bool {
+        self.route_history.can_go_back()
+    }
+
+    pub(crate) fn can_navigate_forward(&self) -> bool {
+        self.route_history.can_go_forward()
+    }
+
+    pub(crate) fn milestone_detail_back_label(&self) -> &'static str {
+        self.route_history.milestone_detail_back_label()
+    }
+
+    pub(crate) fn navigate_back(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(prev) = self.route_history.go_back(&self.route) else {
+            return false;
+        };
+        self.apply_route(prev, false, cx);
+        true
+    }
+
+    pub(crate) fn navigate_forward(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(next) = self.route_history.go_forward(&self.route) else {
+            return false;
+        };
+        self.apply_route(next, false, cx);
+        true
+    }
+
+    pub(crate) fn navigate_back_from_milestone_detail(&mut self, cx: &mut Context<Self>) {
+        let (target, _) = self
+            .route_history
+            .navigate_back_from_milestone_detail(&self.route);
+        self.apply_route(target, false, cx);
+    }
+
+    fn on_navigate_back(&mut self, _: &NavigateBack, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_state.open {
+            self.close_command_palette(window, cx);
+        }
+        self.navigate_back(cx);
+    }
+
+    fn on_navigate_forward(
+        &mut self,
+        _: &NavigateForward,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.palette_state.open {
+            self.close_command_palette(window, cx);
+        }
+        self.navigate_forward(cx);
+    }
+
     pub(crate) fn set_route(&mut self, route: NavRoute, cx: &mut Context<Self>) {
+        self.apply_route(route, true, cx);
+    }
+
+    fn apply_route(&mut self, route: NavRoute, record_history: bool, cx: &mut Context<Self>) {
         self.switcher_open = false;
+        if record_history {
+            self.route_history.push(&self.route, &route);
+        }
         if blocked_scope_of_route(&self.route) != blocked_scope_of_route(&route) {
             self.blocked_state.clear_selection();
         }
@@ -4246,6 +4399,9 @@ impl DesktopShell {
                 self.refresh_cached_profile_inputs();
                 self.sync_hub_profiles();
                 self.switch_active_session_to(Some(&saved.id), window, cx);
+                if changed_profile || url_changed {
+                    self.route_history.clear();
+                }
                 if (changed_profile || url_changed) && matches!(self.route, NavRoute::Project { .. })
                 {
                     self.route = NavRoute::Inbox;
@@ -4287,6 +4443,7 @@ impl DesktopShell {
         self.sync_hub_profiles();
         if prev_active != next_active {
             self.compat_modal_open = false;
+            self.route_history.clear();
             self.switch_active_session_to(next_active.as_deref(), window, cx);
             if matches!(self.route, NavRoute::Project { .. }) {
                 self.route = NavRoute::Inbox;
@@ -4517,11 +4674,13 @@ impl DesktopShell {
                 self.chat_state.clear_pending_navigation();
                 self.chat_state.clear_transient_ui();
                 self.board_state.project_filter = None;
-                self.route = NavRoute::Board {
+                let next_route = NavRoute::Board {
                     ticket_key,
                     ticket_gid,
                     project_id,
                 };
+                self.route_history.push(&self.route, &next_route);
+                self.route = next_route;
             }
             InboxDestination::Chat {
                 project_id,
@@ -4544,7 +4703,7 @@ impl DesktopShell {
                 } else if tab == "update" || hash == "#update" {
                     self.open_server_update(cx);
                 } else {
-                    self.route = if tab == "milestones" || hash == "#milestones" || hash.starts_with("#milestones/") {
+                    let next_route = if tab == "milestones" || hash == "#milestones" || hash.starts_with("#milestones/") {
                         let decoded = decode_hash_segment(sub.trim());
                         let gid = (!decoded.is_empty()).then_some(decoded);
                         NavRoute::Milestones { milestone_gid: gid }
@@ -4663,8 +4822,16 @@ impl DesktopShell {
                     } else {
                         NavRoute::WebRoute { label: tab, hash }
                     };
+                    self.route_history.push(&self.route, &next_route);
+                    self.route = next_route;
+                    self.sync_dev_server_poll();
                 }
             }
+        }
+
+        if plan.switched_profile {
+            // Ensure routes from the previous profile never leak into the newly selected profile's history.
+            self.route_history.clear();
         }
 
         if let Ok(cfg) = self.store.client_config(target.profile_id()) {
@@ -8578,6 +8745,8 @@ impl Render for DesktopShell {
             .on_action(cx.listener(Self::on_zoom_reset))
             .on_action(cx.listener(Self::on_open_command_palette))
             .on_action(cx.listener(Self::on_paste_chat_clipboard))
+            .on_action(cx.listener(Self::on_navigate_back))
+            .on_action(cx.listener(Self::on_navigate_forward))
             .on_action(cx.listener(Self::on_switch_profile_1))
             .on_action(cx.listener(Self::on_switch_profile_2))
             .on_action(cx.listener(Self::on_switch_profile_3))
@@ -8651,6 +8820,18 @@ impl DesktopShell {
         } else {
             "사이드바 접기"
         };
+        let can_back = self.can_navigate_back();
+        let can_forward = self.can_navigate_forward();
+        let back_tooltip = if is_macos {
+            "뒤로가기 (⌘[)"
+        } else {
+            "뒤로가기 (Alt+←)"
+        };
+        let forward_tooltip = if is_macos {
+            "앞으로가기 (⌘])"
+        } else {
+            "앞으로가기 (Alt+→)"
+        };
 
         let left = h_flex()
             .items_center()
@@ -8681,6 +8862,30 @@ impl DesktopShell {
                     .tooltip(sidebar_tooltip)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_sidebar(cx);
+                    })),
+            )
+            .child(
+                Button::new("titlebar-nav-back")
+                    .occlude()
+                    .ghost()
+                    .small()
+                    .icon(IconName::ArrowLeft)
+                    .disabled(!can_back)
+                    .tooltip(back_tooltip)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate_back(cx);
+                    })),
+            )
+            .child(
+                Button::new("titlebar-nav-forward")
+                    .occlude()
+                    .ghost()
+                    .small()
+                    .icon(IconName::ArrowRight)
+                    .disabled(!can_forward)
+                    .tooltip(forward_tooltip)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate_forward(cx);
                     })),
             );
 
@@ -8763,7 +8968,7 @@ impl DesktopShell {
             .text_color(palette.text_main)
             .child(left)
             .child(center)
-            .when(is_macos, |bar| bar.child(div().w(px(104.)).flex_shrink_0()))
+            .when(is_macos, |bar| bar.child(div().w(px(164.)).flex_shrink_0()))
             .into_any_element()
     }
 
@@ -10740,5 +10945,130 @@ mod tests {
         assert!(!store.get("p-a").expect("p-a").meta_legacy);
         assert_eq!(store.get("p-b").expect("p-b").meta, Some(meta_b));
         assert!(!store.get("p-b").expect("p-b").meta_legacy);
+    }
+
+    #[test]
+    fn route_history_push_back_forward_and_deduplication() {
+        let mut history = RouteHistory::default();
+        assert!(!history.can_go_back());
+        assert!(!history.can_go_forward());
+
+        let inbox = NavRoute::Inbox;
+        let board = NavRoute::Board {
+            ticket_key: None,
+            ticket_gid: None,
+            project_id: None,
+        };
+        let ms_detail = NavRoute::Milestones {
+            milestone_gid: Some("ms-1".to_string()),
+        };
+
+        // Pushing the same route is a no-op (no consecutive duplicates).
+        history.push(&inbox, &inbox);
+        assert!(!history.can_go_back());
+        assert!(!history.can_go_forward());
+
+        // Navigate Inbox -> Board -> Milestones(ms-1).
+        history.push(&inbox, &board);
+        history.push(&board, &ms_detail);
+        assert!(history.can_go_back());
+        assert!(!history.can_go_forward());
+        assert_eq!(history.back_stack, vec![inbox.clone(), board.clone()]);
+
+        // Back to Board, then back to Inbox.
+        assert_eq!(history.go_back(&ms_detail), Some(board.clone()));
+        assert!(history.can_go_back());
+        assert!(history.can_go_forward());
+        assert_eq!(history.forward_stack, vec![ms_detail.clone()]);
+
+        assert_eq!(history.go_back(&board), Some(inbox.clone()));
+        assert!(!history.can_go_back());
+        assert!(history.can_go_forward());
+        assert_eq!(history.go_back(&inbox), None);
+
+        // Forward to Board, then forward to Milestones(ms-1).
+        assert_eq!(history.go_forward(&inbox), Some(board.clone()));
+        assert_eq!(history.go_forward(&board), Some(ms_detail.clone()));
+        assert!(!history.can_go_forward());
+        assert_eq!(history.go_forward(&ms_detail), None);
+        assert_eq!(history.back_stack, vec![inbox, board]);
+    }
+
+    #[test]
+    fn route_history_new_navigation_clears_forward_and_profile_clear_resets_both() {
+        let mut history = RouteHistory::default();
+        let inbox = NavRoute::Inbox;
+        let board = NavRoute::Board {
+            ticket_key: None,
+            ticket_gid: None,
+            project_id: None,
+        };
+        let release = NavRoute::Release;
+        let settings = NavRoute::Settings;
+
+        history.push(&inbox, &board);
+        history.push(&board, &release);
+        assert_eq!(history.go_back(&release), Some(board.clone()));
+        assert!(history.can_go_forward());
+
+        // Navigating to a new route clears forward_stack.
+        history.push(&board, &settings);
+        assert!(!history.can_go_forward());
+        assert!(history.forward_stack.is_empty());
+        assert_eq!(history.back_stack, vec![inbox, board]);
+
+        // Clearing on profile switch empties both stacks.
+        assert_eq!(history.go_back(&settings), Some(NavRoute::Board {
+            ticket_key: None,
+            ticket_gid: None,
+            project_id: None,
+        }));
+        assert!(history.can_go_back());
+        assert!(history.can_go_forward());
+        history.clear();
+        assert!(!history.can_go_back());
+        assert!(!history.can_go_forward());
+    }
+
+    #[test]
+    fn route_history_milestone_detail_back_uses_previous_route_or_falls_back_to_list() {
+        let board = NavRoute::Board {
+            ticket_key: None,
+            ticket_gid: None,
+            project_id: None,
+        };
+        let ms_list = NavRoute::Milestones {
+            milestone_gid: None,
+        };
+        let ms_detail = NavRoute::Milestones {
+            milestone_gid: Some("ms-42".to_string()),
+        };
+
+        // 1. Direct entry (empty back_stack) -> label is "← 마일스톤 목록" and falls back to list.
+        let mut direct_history = RouteHistory::default();
+        assert_eq!(direct_history.milestone_detail_back_label(), "← 마일스톤 목록");
+        let (target, used_fallback) =
+            direct_history.navigate_back_from_milestone_detail(&ms_detail);
+        assert_eq!(target, ms_list);
+        assert!(used_fallback);
+        assert_eq!(direct_history.back_stack, vec![ms_detail.clone()]);
+
+        // 2. Entered from Board -> label is "← 돌아가기" and pops back to Board.
+        let mut from_board = RouteHistory::default();
+        from_board.push(&board, &ms_detail);
+        assert_eq!(from_board.milestone_detail_back_label(), "← 돌아가기");
+        let (target, used_fallback) = from_board.navigate_back_from_milestone_detail(&ms_detail);
+        assert_eq!(target, board);
+        assert!(!used_fallback);
+        assert_eq!(from_board.forward_stack, vec![ms_detail.clone()]);
+
+        // 3. Entered from Milestones list -> label is "← 마일스톤 목록" and pops back to list.
+        let mut from_list = RouteHistory::default();
+        from_list.push(&ms_list, &ms_detail);
+        assert_eq!(from_list.milestone_detail_back_label(), "← 마일스톤 목록");
+        let (target, used_fallback) = from_list.navigate_back_from_milestone_detail(&ms_detail);
+        assert_eq!(target, ms_list);
+        assert!(!used_fallback);
+        assert_eq!(from_list.forward_stack, vec![ms_detail]);
     }
 }

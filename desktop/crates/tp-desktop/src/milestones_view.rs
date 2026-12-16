@@ -490,14 +490,9 @@ fn render_milestone_detail(
                     Button::new("ms-back-list")
                         .ghost()
                         .small()
-                        .label("← 마일스톤 목록")
+                        .label(shell.milestone_detail_back_label())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_route(
-                                NavRoute::Milestones {
-                                    milestone_gid: None,
-                                },
-                                cx,
-                            );
+                            this.navigate_back_from_milestone_detail(cx);
                         })),
                 )
                 .when_some(profile, |row, p| {
