@@ -1003,6 +1003,284 @@ pub fn normalize_cors_origin_input(raw: &str) -> Result<String, String> {
     Ok(origin)
 }
 
+// ---------------------------------------------------------------------------
+// Unified config save flow (validate -> confirm full diff -> commit / cancel)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingConfigSave {
+    pub scope: String,
+    pub payload: Value,
+    pub changes: Vec<ConfigChange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConfigSavePhase {
+    #[default]
+    Idle,
+    /// Server dry-run validation and diff calculation in progress.
+    Validating,
+    /// Dry-run passed; full diff is shown for explicit user confirmation.
+    Confirming,
+    /// Confirmed diff is being saved (`dry_run: false`).
+    Saving,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConfigSaveFlow {
+    pub phase: ConfigSavePhase,
+    pub errors: Vec<String>,
+    pub notice: Option<String>,
+    /// True when `notice` is a dry-run "no changes" message that should remain visible while
+    /// `dirty` is still true; false for post-commit success notices that hide once the user edits
+    /// again.
+    pub notice_while_dirty: bool,
+    pub pending: Option<PendingConfigSave>,
+    generation: u64,
+}
+
+impl ConfigSaveFlow {
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.phase,
+            ConfigSavePhase::Validating | ConfigSavePhase::Saving
+        )
+    }
+
+    pub fn is_validating(&self) -> bool {
+        self.phase == ConfigSavePhase::Validating
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.phase == ConfigSavePhase::Saving
+    }
+
+    pub fn is_confirming(&self) -> bool {
+        self.phase == ConfigSavePhase::Confirming && self.pending.is_some()
+    }
+
+    pub fn has_active_pending(&self) -> bool {
+        matches!(
+            self.phase,
+            ConfigSavePhase::Confirming | ConfigSavePhase::Saving
+        ) && self.pending.is_some()
+    }
+
+    pub fn is_current(&self, token: u64) -> bool {
+        self.generation == token
+    }
+
+    pub fn pending_changes(&self) -> Option<&[ConfigChange]> {
+        self.pending.as_ref().map(|p| p.changes.as_slice())
+    }
+
+    pub fn matches_pending(&self, scope: &str, current_payload: &Value) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.scope == scope && &p.payload == current_payload)
+    }
+
+    /// Returns the validated diff when the confirmation panel is active (either awaiting
+    /// confirmation or currently committing) and the current draft still matches the validated
+    /// payload.
+    pub fn active_pending_changes(
+        &self,
+        scope: &str,
+        current_payload: &Value,
+    ) -> Option<&[ConfigChange]> {
+        if self.has_active_pending() && self.matches_pending(scope, current_payload) {
+            self.pending_changes()
+        } else {
+            None
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.phase = ConfigSavePhase::Idle;
+        self.errors.clear();
+        self.notice = None;
+        self.notice_while_dirty = false;
+        self.pending = None;
+    }
+
+    pub fn cancel_confirm(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.phase = ConfigSavePhase::Idle;
+        self.errors.clear();
+        self.pending = None;
+    }
+
+    pub fn begin_dry_run(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.phase = ConfigSavePhase::Validating;
+        self.errors.clear();
+        self.notice = None;
+        self.notice_while_dirty = false;
+        self.pending = None;
+        self.generation
+    }
+
+    pub fn finish_dry_run(
+        &mut self,
+        scope: impl Into<String>,
+        payload: Value,
+        changes: Vec<ConfigChange>,
+    ) {
+        self.errors.clear();
+        if changes.is_empty() {
+            self.phase = ConfigSavePhase::Idle;
+            self.pending = None;
+            self.notice = Some("바뀐 값이 없어요.".to_string());
+            self.notice_while_dirty = true;
+        } else {
+            self.phase = ConfigSavePhase::Confirming;
+            self.notice = None;
+            self.notice_while_dirty = false;
+            self.pending = Some(PendingConfigSave {
+                scope: scope.into(),
+                payload,
+                changes,
+            });
+        }
+    }
+
+    pub fn fail_validation(&mut self, errors: Vec<String>) {
+        self.phase = ConfigSavePhase::Idle;
+        self.pending = None;
+        self.notice = None;
+        self.notice_while_dirty = false;
+        self.errors = if errors.is_empty() {
+            vec!["설정을 검증하지 못했어요.".to_string()]
+        } else {
+            errors
+        };
+    }
+
+    /// Begin final save (`dry_run: false`) strictly for the previously validated `(scope, payload)`.
+    /// Blocks commit if dry-run has not passed, if validation failed, or if the draft changed since
+    /// validation.
+    pub fn begin_commit(
+        &mut self,
+        expected_scope: &str,
+        current_payload: &Value,
+    ) -> Result<(u64, String, Value), &'static str> {
+        if self.phase != ConfigSavePhase::Confirming || !self.errors.is_empty() {
+            return Err("먼저 변경 내용을 확인해 주세요.");
+        }
+        let Some(pending) = &self.pending else {
+            self.phase = ConfigSavePhase::Idle;
+            return Err("먼저 변경 내용을 확인해 주세요.");
+        };
+        if pending.scope != expected_scope || &pending.payload != current_payload {
+            self.pending = None;
+            self.phase = ConfigSavePhase::Idle;
+            return Err("확인 이후 설정이 바뀌었어요. 다시 변경 내용을 확인해 주세요.");
+        }
+        let scope = pending.scope.clone();
+        let payload = pending.payload.clone();
+        self.generation = self.generation.wrapping_add(1);
+        self.phase = ConfigSavePhase::Saving;
+        self.errors.clear();
+        self.notice = None;
+        self.notice_while_dirty = false;
+        Ok((self.generation, scope, payload))
+    }
+
+    pub fn finish_commit_ok(&mut self, notice: impl Into<String>) {
+        self.phase = ConfigSavePhase::Idle;
+        self.pending = None;
+        self.errors.clear();
+        self.notice = Some(notice.into());
+        self.notice_while_dirty = false;
+    }
+
+    pub fn finish_commit_err(&mut self, errors: Vec<String>) {
+        self.phase = ConfigSavePhase::Idle;
+        self.pending = None;
+        self.notice = None;
+        self.notice_while_dirty = false;
+        self.errors = if errors.is_empty() {
+            vec!["설정을 저장하지 못했어요.".to_string()]
+        } else {
+            errors
+        };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unbounded, searchable settings candidate helpers
+// ---------------------------------------------------------------------------
+
+/// Return all eligible `depends_on` candidate repos for `selected_repo`, sorted deterministically
+/// and filtered case-insensitively by `query` without any fixed item cap.
+pub fn repo_dependency_candidates<'a>(
+    all_repos: impl IntoIterator<Item = &'a str>,
+    selected_repo: &str,
+    existing_deps: &[String],
+    query: &str,
+) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    let mut out: Vec<String> = all_repos
+        .into_iter()
+        .filter(|name| {
+            *name != selected_repo
+                && !existing_deps.iter().any(|d| d == name)
+                && (q.is_empty() || name.to_lowercase().contains(&q))
+        })
+        .map(str::to_string)
+        .collect();
+    out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+    out
+}
+
+/// Return all registered repos not yet linked to the project, sorted deterministically and
+/// filtered case-insensitively by `query` without any fixed item cap.
+pub fn project_repo_add_candidates<'a>(
+    all_repos: impl IntoIterator<Item = &'a str>,
+    linked_repos: &[ProjectRepoEntry],
+    query: &str,
+) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    let mut out: Vec<String> = all_repos
+        .into_iter()
+        .filter(|name| {
+            !linked_repos.iter().any(|r| r.repo == *name)
+                && (q.is_empty() || name.to_lowercase().contains(&q))
+        })
+        .map(str::to_string)
+        .collect();
+    out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+    out
+}
+
+/// Return all non-hidden Asana projects `(gid, name)` sorted deterministically and filtered
+/// case-insensitively by `query` (matching either name or gid) without any fixed item cap.
+pub fn hideable_project_candidates(
+    all_projects: &HashMap<String, String>,
+    hidden_projects: &HashMap<String, String>,
+    query: &str,
+) -> Vec<(String, String)> {
+    let q = query.trim().to_lowercase();
+    let mut out: Vec<(String, String)> = all_projects
+        .iter()
+        .filter(|(gid, name)| {
+            !hidden_projects.contains_key(*gid)
+                && (q.is_empty()
+                    || name.to_lowercase().contains(&q)
+                    || gid.to_lowercase().contains(&q))
+        })
+        .map(|(gid, name)| (gid.clone(), name.clone()))
+        .collect();
+    out.sort_by(|(ga, na), (gb, nb)| {
+        na.to_lowercase()
+            .cmp(&nb.to_lowercase())
+            .then_with(|| na.cmp(nb))
+            .then_with(|| ga.cmp(gb))
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1126,5 +1404,179 @@ mod tests {
             ..AsanaStatus::default()
         };
         assert!(disabled.is_ready());
+    }
+
+    #[test]
+    fn config_save_flow_preserves_all_15_plus_diffs_and_blocks_unvalidated_commit() {
+        let mut flow = ConfigSaveFlow::default();
+        let payload = json!({"max_active_runs": 4, "agent": "claude"});
+
+        // Cannot commit before dry-run validation.
+        assert!(flow.begin_commit("global", &payload).is_err());
+
+        // Validation failure blocks commit and clears pending state.
+        flow.begin_dry_run();
+        assert!(flow.is_busy());
+        assert!(flow.is_validating());
+        flow.fail_validation(vec!["global.max_active_runs: 1~10".to_string()]);
+        assert!(!flow.is_busy());
+        assert!(!flow.is_confirming());
+        assert_eq!(flow.errors, vec!["global.max_active_runs: 1~10"]);
+        assert!(flow.begin_commit("global", &payload).is_err());
+
+        // Successful dry-run with 18 diffs preserves every single change without truncation.
+        let changes: Vec<ConfigChange> = (0..18)
+            .map(|i| ConfigChange {
+                scope: "global".to_string(),
+                key: format!("field_{i:02}"),
+                old: json!(i),
+                new: json!(i + 100),
+            })
+            .collect();
+        flow.begin_dry_run();
+        flow.finish_dry_run("global", payload.clone(), changes.clone());
+        assert!(flow.is_confirming());
+        assert!(flow.errors.is_empty());
+        let shown = flow
+            .active_pending_changes("global", &payload)
+            .expect("all validated diffs should be visible");
+        assert_eq!(shown.len(), 18);
+        assert_eq!(shown[0].key, "field_00");
+        assert_eq!(shown[12].key, "field_12");
+        assert_eq!(shown[17].key, "field_17");
+
+        // Editing the draft after validation hides stale diff and blocks commit of unvalidated draft.
+        let drifted_payload = json!({"max_active_runs": 5, "agent": "claude"});
+        assert!(flow.active_pending_changes("global", &drifted_payload).is_none());
+        assert!(flow.begin_commit("global", &drifted_payload).is_err());
+        assert!(!flow.is_confirming());
+
+        // Re-validating and committing returns only the exact validated scope & payload,
+        // and keeps the diff visible while Saving is in flight.
+        let tok_dry = flow.begin_dry_run();
+        assert!(flow.is_current(tok_dry));
+        flow.finish_dry_run("global", drifted_payload.clone(), changes);
+        let (tok_commit, commit_scope, commit_payload) = flow
+            .begin_commit("global", &drifted_payload)
+            .expect("validated payload should commit");
+        assert!(!flow.is_current(tok_dry));
+        assert!(flow.is_current(tok_commit));
+        assert_eq!(commit_scope, "global");
+        assert_eq!(commit_payload, drifted_payload);
+        assert!(flow.is_saving());
+        assert_eq!(
+            flow.active_pending_changes("global", &drifted_payload)
+                .map(|c| c.len()),
+            Some(18)
+        );
+
+        flow.finish_commit_ok("18개 항목을 저장했어요.");
+        assert_eq!(flow.phase, ConfigSavePhase::Idle);
+        assert!(flow.pending.is_none());
+        assert_eq!(flow.notice.as_deref(), Some("18개 항목을 저장했어요."));
+        assert!(!flow.notice_while_dirty);
+
+        // Reset invalidates any prior in-flight generation token.
+        let stale_tok = flow.begin_dry_run();
+        flow.reset();
+        assert!(!flow.is_current(stale_tok));
+    }
+
+    #[test]
+    fn config_save_flow_handles_empty_diff_and_cancel() {
+        let mut flow = ConfigSaveFlow::default();
+        let payload = json!({});
+
+        flow.begin_dry_run();
+        flow.finish_dry_run("project.demo", payload.clone(), Vec::new());
+        assert!(!flow.is_confirming());
+        assert_eq!(flow.notice.as_deref(), Some("바뀐 값이 없어요."));
+        assert!(flow.begin_commit("project.demo", &payload).is_err());
+
+        let one_change = vec![ConfigChange {
+            scope: "project.demo".to_string(),
+            key: "name".to_string(),
+            old: json!("Old"),
+            new: json!("New"),
+        }];
+        flow.begin_dry_run();
+        flow.finish_dry_run("project.demo", json!({"name": "New"}), one_change);
+        assert!(flow.is_confirming());
+
+        flow.cancel_confirm();
+        assert!(!flow.is_confirming());
+        assert!(flow.pending.is_none());
+        assert!(flow.errors.is_empty());
+        assert!(flow.begin_commit("project.demo", &json!({"name": "New"})).is_err());
+    }
+
+    #[test]
+    fn repo_dependency_candidates_exposes_all_15_plus_and_filters() {
+        let mut all_repos: Vec<String> = (1..=16).map(|i| format!("service-{i:02}")).collect();
+        all_repos.push("core-self".to_string());
+        all_repos.push("already-dep".to_string());
+        let existing_deps = vec!["already-dep".to_string()];
+
+        let refs: Vec<&str> = all_repos.iter().map(String::as_str).collect();
+        let all = repo_dependency_candidates(refs.iter().copied(), "core-self", &existing_deps, "");
+        assert_eq!(all.len(), 16);
+        assert_eq!(all.first().map(String::as_str), Some("service-01"));
+        assert_eq!(all.last().map(String::as_str), Some("service-16"));
+        assert!(!all.iter().any(|r| r == "core-self" || r == "already-dep"));
+
+        let filtered =
+            repo_dependency_candidates(refs.iter().copied(), "core-self", &existing_deps, "15");
+        assert_eq!(filtered, vec!["service-15".to_string()]);
+    }
+
+    #[test]
+    fn project_repo_add_candidates_exposes_all_20_plus_and_filters() {
+        let mut all_repos: Vec<String> = (1..=20).map(|i| format!("repo-{i:02}")).collect();
+        all_repos.push("linked-a".to_string());
+        all_repos.push("linked-b".to_string());
+        let linked = vec![
+            ProjectRepoEntry {
+                repo: "linked-a".to_string(),
+                role: Some("app".to_string()),
+                default: Some(true),
+            },
+            ProjectRepoEntry {
+                repo: "linked-b".to_string(),
+                role: Some("lib".to_string()),
+                default: None,
+            },
+        ];
+
+        let refs: Vec<&str> = all_repos.iter().map(String::as_str).collect();
+        let all = project_repo_add_candidates(refs.iter().copied(), &linked, "");
+        assert_eq!(all.len(), 20);
+        assert_eq!(all.first().map(String::as_str), Some("repo-01"));
+        assert_eq!(all.last().map(String::as_str), Some("repo-20"));
+
+        let filtered = project_repo_add_candidates(refs.iter().copied(), &linked, "REPO-19");
+        assert_eq!(filtered, vec!["repo-19".to_string()]);
+    }
+
+    #[test]
+    fn hideable_project_candidates_exposes_all_15_plus_and_filters_by_name_or_gid() {
+        let mut all_projects = HashMap::new();
+        for i in 1..=15 {
+            all_projects.insert(format!("gid-{i:02}"), format!("Project {i:02}"));
+        }
+        all_projects.insert("gid-hidden".to_string(), "Hidden Project".to_string());
+
+        let mut hidden = HashMap::new();
+        hidden.insert("gid-hidden".to_string(), "Hidden Project".to_string());
+
+        let all = hideable_project_candidates(&all_projects, &hidden, "");
+        assert_eq!(all.len(), 15);
+        assert_eq!(all[0], ("gid-01".to_string(), "Project 01".to_string()));
+        assert_eq!(all[14], ("gid-15".to_string(), "Project 15".to_string()));
+
+        let by_name = hideable_project_candidates(&all_projects, &hidden, "project 14");
+        assert_eq!(by_name, vec![("gid-14".to_string(), "Project 14".to_string())]);
+
+        let by_gid = hideable_project_candidates(&all_projects, &hidden, "GID-13");
+        assert_eq!(by_gid, vec![("gid-13".to_string(), "Project 13".to_string())]);
     }
 }

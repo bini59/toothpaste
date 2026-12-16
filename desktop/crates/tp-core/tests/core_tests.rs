@@ -4041,6 +4041,103 @@ async fn settings_config_fetch_save_and_400_validation_error_mapping() {
 }
 
 #[tokio::test]
+async fn settings_unified_save_flow_validates_preserves_16_diffs_and_commits_verified_payload() {
+    let (base_url, recorded, _handle) = spawn_mock_server(|req| {
+        if req.method == "POST" && req.path == "/api/config" {
+            let body: serde_json::Value =
+                serde_json::from_str(&req.body).unwrap_or(serde_json::Value::Null);
+            let dry_run = body
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let value = body.get("value").cloned().unwrap_or(serde_json::Value::Null);
+            if value.get("max_active_runs") == Some(&serde_json::json!(99)) {
+                return MockReply::json(
+                    400,
+                    serde_json::json!({
+                        "error": "유효하지 않은 설정이 있어요",
+                        "errors": ["global.max_active_runs: 1~10 사이여야 해요"]
+                    }),
+                );
+            }
+            let changes: Vec<serde_json::Value> = (0..16)
+                .map(|i| {
+                    serde_json::json!({
+                        "scope": body.get("scope").and_then(|s| s.as_str()).unwrap_or("global"),
+                        "key": format!("k_{i:02}"),
+                        "old": i,
+                        "new": i + 100
+                    })
+                })
+                .collect();
+            return MockReply::json(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "dry_run": dry_run,
+                    "changes": changes
+                }),
+            );
+        }
+        MockReply::json(404, serde_json::json!({ "error": "not found" }))
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, Some("tok".into()))).expect("client");
+    let mut flow = tp_core::ConfigSaveFlow::default();
+
+    // 1. Validation failure clears pending state and blocks commit.
+    let invalid_payload = serde_json::json!({ "max_active_runs": 99 });
+    flow.begin_dry_run();
+    match client
+        .post_config_scoped("global", invalid_payload.clone(), true)
+        .await
+    {
+        Err(CoreError::ConfigValidation { errors, .. }) => flow.fail_validation(errors),
+        other => panic!("expected ConfigValidation, got {other:?}"),
+    }
+    assert!(!flow.is_confirming());
+    assert!(flow.begin_commit("global", &invalid_payload).is_err());
+
+    // 2. Dry-run succeeds with 16 changes: all 16 are preserved for confirmation.
+    let valid_payload = serde_json::json!({ "max_active_runs": 4 });
+    flow.begin_dry_run();
+    let dry_resp = client
+        .post_config_scoped("global", valid_payload.clone(), true)
+        .await
+        .expect("dry_run should succeed");
+    flow.finish_dry_run("global", valid_payload.clone(), dry_resp.changes);
+    let shown = flow
+        .active_pending_changes("global", &valid_payload)
+        .expect("16 diffs should be shown");
+    assert_eq!(shown.len(), 16);
+    assert_eq!(shown[15].key, "k_15");
+
+    // 3. Commit sends dry_run=false with the exact validated payload.
+    let (_tok, scope, payload) = flow
+        .begin_commit("global", &valid_payload)
+        .expect("validated payload should commit");
+    let save_resp = client
+        .post_config_scoped(&scope, payload, false)
+        .await
+        .expect("commit should succeed");
+    assert_eq!(save_resp.changes.len(), 16);
+    flow.finish_commit_ok("saved");
+
+    let reqs = recorded.lock().unwrap();
+    let config_posts: Vec<serde_json::Value> = reqs
+        .iter()
+        .filter(|r| r.method == "POST" && r.path == "/api/config")
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect();
+    assert_eq!(config_posts.len(), 3);
+    assert_eq!(config_posts[0]["dry_run"], serde_json::json!(true));
+    assert_eq!(config_posts[1]["dry_run"], serde_json::json!(true));
+    assert!(config_posts[2].get("dry_run").is_none());
+    assert_eq!(config_posts[2]["value"], valid_payload);
+}
+
+#[tokio::test]
 async fn notion_update_lan_mode_skills_mcp_and_integrations_round_trip() {
     let (base_url, _recorded, _handle) = spawn_mock_server(|req| {
         match (req.method.as_str(), req.path.as_str()) {
