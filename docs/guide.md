@@ -723,7 +723,7 @@ Rust + GPUI 네이티브 macOS·Windows 앱(`desktop/`)의 설치, 로컬 빌드
   4. 설정 파일은 `%APPDATA%\toothpaste\profiles.json`에 저장되고, 원격 서버 Bearer 토큰은 Windows 자격 증명 관리자(Windows Credential Manager)에 안전하게 저장됩니다.
 - **로컬 빌드 및 패키징**:
   - 개발 실행(공통): `cd desktop && cargo run -p tp-desktop`
-  - **macOS (`.app` / `.dmg`)**: Rust stable(`rustup`), macOS Xcode Command Line Tools, `librsvg`(`brew install librsvg`, `web/public/icon.svg` 기반 `.icns` 생성용) 필요.
+  - **macOS (`.app` / `.dmg`)**: Rust stable(`rustup`), macOS Xcode Command Line Tools 필요(`web/public/icon-512.png`와 macOS 내장 `sips` + `iconutil`로 `.icns` 자동 생성).
     - 패키징: `desktop/macos/package-macos.sh` (기본 출력: `desktop/dist/toothpaste.app`, `desktop/dist/toothpaste-<버전>-macos-arm64.dmg`; `--version vX.Y.Z`, `--profile dev|release`, `--skip-dmg` 옵션 지원).
     - 번들 구조 검증: `desktop/macos/verify-bundle.sh desktop/dist/toothpaste.app desktop/dist/toothpaste-<버전>-macos-arm64.dmg --expected-arch arm64`
   - **Windows (`.msi` / `.zip`)**: Rust stable(`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, WiX Toolset v3(`.msi` 생성 시; 포터블 `.zip`만 만들 때는 `-SkipMsi` 사용) 필요. `.ico` 아이콘과 실행 파일 버전 정보는 `build.rs`가 `web/public/icon.svg`에서 자동 생성·임베드합니다.

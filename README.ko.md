@@ -235,7 +235,7 @@ Rust + GPUI 기반 네이티브 데스크톱 클라이언트(`desktop/`)로 로�
   - 릴리즈 바이너리는 Authenticode 코드 서명이 아직 적용되지 않았으므로, 처음 실행 시 Windows Defender SmartScreen 경고가 뜨면 **추가 정보** → **실행**을 누르세요.
   - 프로필 설정은 `%APPDATA%\toothpaste\profiles.json`에, 원격 서버 토큰은 Windows 자격 증명 관리자(Windows Credential Manager)에 저장됩니다.
 - **로컬 빌드 및 패키징**:
-  - macOS: Rust stable(`rustup`), Xcode Command Line Tools, `librsvg`(`brew install librsvg`, `web/public/icon.svg` 기반 `.icns` 생성용) 필요.
+  - macOS: Rust stable(`rustup`), Xcode Command Line Tools 필요(`web/public/icon-512.png`와 macOS 내장 `sips` + `iconutil`로 `.icns` 자동 생성).
   - Windows: Rust stable(`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, WiX Toolset v3(`.msi` 생성용; 포터블 `.zip`만 만들 때는 `-SkipMsi` 사용) 필요. `.ico` 아이콘과 실행 파일 버전 정보는 `build.rs`가 `web/public/icon.svg`에서 자동 임베드합니다.
 
 ```bash

@@ -10,6 +10,11 @@ on:
         description: "vX.Y.Z (empty = bump the last tag by the merged PR's label)"
         required: false
         default: ""
+      build_desktop:
+        description: "Force building desktop packages even when desktop/ did not change"
+        type: boolean
+        required: false
+        default: false
 permissions: {}
 concurrency:
   group: >-
@@ -67,12 +72,14 @@ jobs:
       pull-requests: read  # release-tag reads the merged PR's labels
     outputs:
       tag: ${{ steps.version.outputs.tag }}
+      build_desktop: ${{ steps.desktop_changes.outputs.build_desktop }}
     env:
       SHA: ${{ needs.verify.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SHA }}
+          fetch-depth: 0
           persist-credentials: false
       - name: resolve release version
         id: version
@@ -82,6 +89,30 @@ jobs:
         run: |
           tag=$(bin/tp release-tag --sha "$SHA" --repo "$GITHUB_REPOSITORY" --print-version ${VERSION:+--version "$VERSION"})
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: detect desktop changes since previous release tag
+        id: desktop_changes
+        env:
+          FORCE_BUILD_DESKTOP: ${{ inputs.build_desktop }}
+        run: |
+          if [ "$FORCE_BUILD_DESKTOP" = "true" ]; then
+            echo "build_desktop=true (forced via workflow_dispatch input)"
+            echo "build_desktop=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          prev_tag=$(git tag --merged "${SHA}^" --list 'v*' --sort=-v:refname 2>/dev/null | awk 'NR == 1 { print }' || true)
+          if [ -z "$prev_tag" ]; then
+            echo "build_desktop=true (no previous v* release tag found)"
+            echo "build_desktop=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "${prev_tag}..${SHA}")
+          if printf '%s\n' "$changed" | grep -qE '^desktop/|^web/public/icon(-[0-9]+)?\.(svg|png)$'; then
+            echo "build_desktop=true (desktop changes detected since $prev_tag)"
+            echo "build_desktop=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_desktop=false (no desktop changes since $prev_tag)"
+            echo "build_desktop=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -176,7 +207,7 @@ jobs:
 
   build-desktop-macos:
     needs: [verify, prepare]
-    if: needs.verify.outputs.sha != '' && needs.prepare.outputs.tag != ''
+    if: needs.verify.outputs.sha != '' && needs.prepare.outputs.tag != '' && needs.prepare.outputs.build_desktop == 'true'
     runs-on: macos-latest
     timeout-minutes: 30
     permissions:
@@ -184,6 +215,9 @@ jobs:
     env:
       SHA: ${{ needs.verify.outputs.sha }}
       VERSION: ${{ needs.prepare.outputs.tag }}
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -192,14 +226,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
+      - name: Set up sccache
+        id: sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "desktop -> target"
-      - name: install SVG rasterizer for macOS app icon
-        run: |
-          if ! command -v rsvg-convert >/dev/null 2>&1; then
-            brew install librsvg
-          fi
+          shared-key: "desktop-macos"
+          cache-on-failure: true
       - name: build and package macOS arm64 .app and .dmg
         run: |
           desktop/macos/package-macos.sh \
@@ -220,10 +254,13 @@ jobs:
           path: ${{ runner.temp }}/desktop-macos/toothpaste-${{ env.VERSION }}-macos-arm64.dmg
           retention-days: 1
           if-no-files-found: error
+      - name: Show sccache stats
+        if: always() && steps.sccache.outcome == 'success'
+        run: sccache --show-stats
 
   build-desktop-windows:
     needs: [verify, prepare]
-    if: needs.verify.outputs.sha != '' && needs.prepare.outputs.tag != ''
+    if: needs.verify.outputs.sha != '' && needs.prepare.outputs.tag != '' && needs.prepare.outputs.build_desktop == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -231,7 +268,23 @@ jobs:
     env:
       SHA: ${{ needs.verify.outputs.sha }}
       VERSION: ${{ needs.prepare.outputs.tag }}
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_INCREMENTAL: "0"
     steps:
+      - name: Exclude Cargo and workspace paths from Windows Defender
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $paths = @($cargoHome, $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP) | Where-Object { $_ } | Select-Object -Unique
+          foreach ($p in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Excluded from Windows Defender: $p"
+            } catch {
+              Write-Warning "Failed to add Windows Defender exclusion for '$p': $_"
+            }
+          }
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SHA }}
@@ -239,9 +292,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+      - name: Set up sccache
+        id: sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "desktop -> target"
+          shared-key: "desktop-windows"
+          cache-on-failure: true
       - name: build and package Windows x64 .msi and .zip
         shell: pwsh
         run: |
@@ -266,10 +324,21 @@ jobs:
             ${{ runner.temp }}/desktop-windows/toothpaste-${{ env.VERSION }}-windows-x64.zip
           retention-days: 1
           if-no-files-found: error
+      - name: Show sccache stats
+        if: always() && steps.sccache.outcome == 'success'
+        run: sccache --show-stats
 
   release:
     needs: [verify, prepare, build-image, build-desktop-macos, build-desktop-windows]
-    if: needs.verify.outputs.sha != '' && needs.prepare.outputs.tag != ''
+    if: >-
+      !cancelled() &&
+      needs.verify.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      needs.build-image.result == 'success' &&
+      (needs.build-desktop-macos.result == 'success' || needs.build-desktop-macos.result == 'skipped') &&
+      (needs.build-desktop-windows.result == 'success' || needs.build-desktop-windows.result == 'skipped') &&
+      needs.verify.outputs.sha != '' &&
+      needs.prepare.outputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -296,11 +365,13 @@ jobs:
           path: ${{ runner.temp }}/digests
           merge-multiple: true
       - name: download macOS desktop DMG artifact
+        if: needs.build-desktop-macos.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: desktop-macos-arm64-dmg
           path: ${{ runner.temp }}/desktop-macos
       - name: download Windows desktop package artifacts
+        if: needs.build-desktop-windows.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: desktop-windows-x64-packages
@@ -334,6 +405,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bin/tp release-tag --sha "$SHA" --repo "$GITHUB_REPOSITORY" --version "$VERSION"
       - name: attach macOS desktop DMG to release
+        if: needs.build-desktop-macos.result == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -341,6 +413,7 @@ jobs:
           test -s "$dmg"
           gh release upload "$VERSION" "$dmg" --repo "$GITHUB_REPOSITORY" --clobber
       - name: attach Windows desktop MSI and ZIP to release
+        if: needs.build-desktop-windows.result == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
