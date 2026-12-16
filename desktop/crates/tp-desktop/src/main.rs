@@ -29,8 +29,9 @@ mod ui;
 mod usage_card;
 
 use crate::shell::{
-    DESKTOP_SHELL_KEY_CONTEXT, DesktopShell, OpenCommandPalette, PasteChatClipboard, ZoomIn,
-    ZoomOut, ZoomReset,
+    DESKTOP_SHELL_KEY_CONTEXT, DesktopShell, OpenCommandPalette, PasteChatClipboard,
+    SwitchProfile1, SwitchProfile2, SwitchProfile3, SwitchProfile4, SwitchProfile5,
+    SwitchProfile6, SwitchProfile7, SwitchProfile8, SwitchProfile9, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::theme::{ThemePreference, apply_tp_theme};
 use gpui_kit::component::TitleBar;
@@ -110,6 +111,37 @@ fn chat_paste_key_bindings() -> Vec<KeyBinding> {
     }
 }
 
+fn profile_switch_key_bindings() -> Vec<KeyBinding> {
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            KeyBinding::new("cmd-1", SwitchProfile1, None),
+            KeyBinding::new("cmd-2", SwitchProfile2, None),
+            KeyBinding::new("cmd-3", SwitchProfile3, None),
+            KeyBinding::new("cmd-4", SwitchProfile4, None),
+            KeyBinding::new("cmd-5", SwitchProfile5, None),
+            KeyBinding::new("cmd-6", SwitchProfile6, None),
+            KeyBinding::new("cmd-7", SwitchProfile7, None),
+            KeyBinding::new("cmd-8", SwitchProfile8, None),
+            KeyBinding::new("cmd-9", SwitchProfile9, None),
+        ]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![
+            KeyBinding::new("ctrl-1", SwitchProfile1, None),
+            KeyBinding::new("ctrl-2", SwitchProfile2, None),
+            KeyBinding::new("ctrl-3", SwitchProfile3, None),
+            KeyBinding::new("ctrl-4", SwitchProfile4, None),
+            KeyBinding::new("ctrl-5", SwitchProfile5, None),
+            KeyBinding::new("ctrl-6", SwitchProfile6, None),
+            KeyBinding::new("ctrl-7", SwitchProfile7, None),
+            KeyBinding::new("ctrl-8", SwitchProfile8, None),
+            KeyBinding::new("ctrl-9", SwitchProfile9, None),
+        ]
+    }
+}
+
 fn main() {
     let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
     app.on_reopen(|cx| {
@@ -126,6 +158,7 @@ fn main() {
         cx.bind_keys(zoom_key_bindings());
         cx.bind_keys(command_palette_key_bindings());
         cx.bind_keys(chat_paste_key_bindings());
+        cx.bind_keys(profile_switch_key_bindings());
         apply_tp_theme(ThemePreference::System, DEFAULT_UI_SCALE_PERCENT, None, cx);
 
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
@@ -148,7 +181,7 @@ fn main() {
 mod tests {
     use super::{
         chat_paste_key_bindings, command_palette_key_bindings, main_window_options,
-        zoom_key_bindings,
+        profile_switch_key_bindings, zoom_key_bindings,
     };
     use gpui_kit::{Bounds, point, px, size};
 
@@ -160,6 +193,12 @@ mod tests {
         assert_eq!(palette_bindings.len(), 1);
         let paste_bindings = chat_paste_key_bindings();
         assert_eq!(paste_bindings.len(), 1);
+    }
+
+    #[test]
+    fn profile_switch_key_bindings_parse_all_nine_slots_without_panicking() {
+        let bindings = profile_switch_key_bindings();
+        assert_eq!(bindings.len(), 9);
     }
 
     #[test]
