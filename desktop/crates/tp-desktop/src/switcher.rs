@@ -467,7 +467,22 @@ fn render_switcher_row(
         .into_any_element()
 }
 
-pub fn format_profile_dot_tooltip(entry: &ProfileSwitcherEntry) -> String {
+pub fn profile_shortcut_hint(index: usize) -> Option<String> {
+    let slot = index.checked_add(1)?;
+    if !(1..=9).contains(&slot) {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(format!("⌘{slot}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some(format!("Ctrl+{slot}"))
+    }
+}
+
+pub fn format_profile_dot_tooltip(entry: &ProfileSwitcherEntry, index: usize) -> String {
     let title = entry.profile.display_name();
     let status_text = match entry.status {
         ProfileConnectionStatus::Offline => "오프라인".to_string(),
@@ -496,10 +511,14 @@ pub fn format_profile_dot_tooltip(entry: &ProfileSwitcherEntry) -> String {
         ProfileConnectionStatus::Loading => "연결 중…".to_string(),
         ProfileConnectionStatus::Idle => "대기".to_string(),
     };
-    if entry.is_active {
+    let base = if entry.is_active {
         format!("{title} (현재) · {status_text}")
     } else {
         format!("{title} · {status_text}")
+    };
+    match profile_shortcut_hint(index) {
+        Some(shortcut) => format!("{base} · {shortcut}"),
+        None => base,
     }
 }
 
@@ -529,7 +548,7 @@ pub fn render_sidebar_footer(
         .map(|(idx, entry)| {
             let tokens = profile_color_tokens(&palette, entry.profile.color);
             let profile_id = entry.profile.id.clone();
-            let tooltip = format_profile_dot_tooltip(entry);
+            let tooltip = format_profile_dot_tooltip(entry, idx);
             let is_active = entry.is_active;
 
             let alert_dot_color: Option<Hsla> = match entry.status {
@@ -726,26 +745,54 @@ mod tests {
     }
 
     #[test]
-    fn format_profile_dot_tooltip_covers_statuses_and_badges() {
+    fn profile_shortcut_hint_formats_first_nine_and_omits_tenth() {
+        let expected_first = if cfg!(target_os = "macos") {
+            "⌘1"
+        } else {
+            "Ctrl+1"
+        };
+        let expected_ninth = if cfg!(target_os = "macos") {
+            "⌘9"
+        } else {
+            "Ctrl+9"
+        };
+        assert_eq!(profile_shortcut_hint(0).as_deref(), Some(expected_first));
+        assert_eq!(profile_shortcut_hint(8).as_deref(), Some(expected_ninth));
+        assert_eq!(profile_shortcut_hint(9), None);
+    }
+
+    #[test]
+    fn format_profile_dot_tooltip_covers_statuses_badges_and_shortcuts() {
+        let hint = |slot: usize| {
+            if cfg!(target_os = "macos") {
+                format!("⌘{slot}")
+            } else {
+                format!("Ctrl+{slot}")
+            }
+        };
+
         let active_online = make_entry("프로덕션", true, ProfileConnectionStatus::Online, 0, 0, 0);
         assert_eq!(
-            format_profile_dot_tooltip(&active_online),
-            "프로덕션 (현재) · 온라인"
+            format_profile_dot_tooltip(&active_online, 0),
+            format!("프로덕션 (현재) · 온라인 · {}", hint(1))
         );
 
         let urgent_entry = make_entry("스테이징", false, ProfileConnectionStatus::Online, 2, 1, 3);
         assert_eq!(
-            format_profile_dot_tooltip(&urgent_entry),
-            "스테이징 · 긴급 2 · 조치 필요 1 · 미읽음 채팅 3"
+            format_profile_dot_tooltip(&urgent_entry, 1),
+            format!("스테이징 · 긴급 2 · 조치 필요 1 · 미읽음 채팅 3 · {}", hint(2))
         );
 
         let offline_entry = make_entry("로컬", false, ProfileConnectionStatus::Offline, 0, 0, 0);
-        assert_eq!(format_profile_dot_tooltip(&offline_entry), "로컬 · 오프라인");
+        assert_eq!(
+            format_profile_dot_tooltip(&offline_entry, 2),
+            format!("로컬 · 오프라인 · {}", hint(3))
+        );
 
         let unauth_entry =
             make_entry("원격", false, ProfileConnectionStatus::Unauthorized, 0, 0, 0);
         assert_eq!(
-            format_profile_dot_tooltip(&unauth_entry),
+            format_profile_dot_tooltip(&unauth_entry, 9),
             "원격 · 로그인 필요"
         );
     }

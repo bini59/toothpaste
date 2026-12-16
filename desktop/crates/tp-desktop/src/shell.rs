@@ -102,7 +102,24 @@ use tp_core::{
     summarize_tray_badge, validate_draft_attachments,
 };
 
-gpui_kit::actions!(tp_desktop, [ZoomIn, ZoomOut, ZoomReset, OpenCommandPalette]);
+gpui_kit::actions!(
+    tp_desktop,
+    [
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        OpenCommandPalette,
+        SwitchProfile1,
+        SwitchProfile2,
+        SwitchProfile3,
+        SwitchProfile4,
+        SwitchProfile5,
+        SwitchProfile6,
+        SwitchProfile7,
+        SwitchProfile8,
+        SwitchProfile9,
+    ]
+);
 
 const TITLE_BAR_HEIGHT: Pixels = px(36.);
 
@@ -3492,6 +3509,62 @@ impl DesktopShell {
             self.switcher_open = false;
             cx.notify();
         }
+    }
+
+    fn switch_profile_by_shortcut(
+        &mut self,
+        one_based_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_id) = resolve_profile_id_by_shortcut(
+            self.profile_inputs(),
+            self.active_profile_id.as_deref(),
+            one_based_index,
+        )
+        .map(str::to_string) else {
+            return;
+        };
+        if self.palette_state.open {
+            self.close_command_palette(window, cx);
+        }
+        self.select_profile(&target_id, window, cx);
+    }
+
+    fn on_switch_profile_1(&mut self, _: &SwitchProfile1, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(1, window, cx);
+    }
+
+    fn on_switch_profile_2(&mut self, _: &SwitchProfile2, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(2, window, cx);
+    }
+
+    fn on_switch_profile_3(&mut self, _: &SwitchProfile3, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(3, window, cx);
+    }
+
+    fn on_switch_profile_4(&mut self, _: &SwitchProfile4, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(4, window, cx);
+    }
+
+    fn on_switch_profile_5(&mut self, _: &SwitchProfile5, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(5, window, cx);
+    }
+
+    fn on_switch_profile_6(&mut self, _: &SwitchProfile6, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(6, window, cx);
+    }
+
+    fn on_switch_profile_7(&mut self, _: &SwitchProfile7, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(7, window, cx);
+    }
+
+    fn on_switch_profile_8(&mut self, _: &SwitchProfile8, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(8, window, cx);
+    }
+
+    fn on_switch_profile_9(&mut self, _: &SwitchProfile9, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(9, window, cx);
     }
 
     pub(crate) fn select_profile(
@@ -8417,6 +8490,15 @@ impl Render for DesktopShell {
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))
             .on_action(cx.listener(Self::on_open_command_palette))
+            .on_action(cx.listener(Self::on_switch_profile_1))
+            .on_action(cx.listener(Self::on_switch_profile_2))
+            .on_action(cx.listener(Self::on_switch_profile_3))
+            .on_action(cx.listener(Self::on_switch_profile_4))
+            .on_action(cx.listener(Self::on_switch_profile_5))
+            .on_action(cx.listener(Self::on_switch_profile_6))
+            .on_action(cx.listener(Self::on_switch_profile_7))
+            .on_action(cx.listener(Self::on_switch_profile_8))
+            .on_action(cx.listener(Self::on_switch_profile_9))
             .relative()
             .size_full()
             .bg(palette.background)
@@ -9867,6 +9949,23 @@ fn blocked_scope_of_route(route: &NavRoute) -> Option<Option<&str>> {
     }
 }
 
+/// Resolve a 1-based profile shortcut (`Cmd+1`..`Cmd+9` / `Ctrl+1`..`Ctrl+9`) to a target
+/// profile ID. Returns `None` when out of range or when the target profile is already active.
+pub(crate) fn resolve_profile_id_by_shortcut<'a>(
+    profiles: &'a [MultiInboxProfileInput],
+    active_profile_id: Option<&str>,
+    one_based_index: usize,
+) -> Option<&'a str> {
+    if !(1..=9).contains(&one_based_index) {
+        return None;
+    }
+    let target = profiles.get(one_based_index - 1)?;
+    if active_profile_id == Some(target.profile.id.as_str()) {
+        return None;
+    }
+    Some(target.profile.id.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10191,5 +10290,57 @@ mod tests {
         // Assistant succeeded with a new draft -> hydrate.
         assert!(should_hydrate_builder_draft(&ok_assistant, Some(&initial), &updated));
         assert!(should_hydrate_builder_draft(&ok_assistant, None, &updated));
+    }
+
+    #[test]
+    fn resolve_profile_id_by_shortcut_handles_valid_out_of_range_and_active_noop() {
+        use tp_core::ProfileColor;
+
+        let make_input = |id: &str| {
+            MultiInboxProfileInput::new(
+                ServerProfile {
+                    id: id.to_string(),
+                    name: format!("Server {id}"),
+                    url: format!("https://{id}.example.com"),
+                    color: ProfileColor::Primary,
+                    login: None,
+                    meta: None,
+                    meta_legacy: false,
+                },
+                None,
+            )
+        };
+
+        let empty: Vec<MultiInboxProfileInput> = Vec::new();
+        assert_eq!(resolve_profile_id_by_shortcut(&empty, None, 1), None);
+
+        let profiles = vec![make_input("p1"), make_input("p2"), make_input("p3")];
+
+        // Valid inactive indices select the matching 1-based profile.
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, Some("p1"), 2), Some("p2"));
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, Some("p1"), 3), Some("p3"));
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, None, 1), Some("p1"));
+
+        // Already active profile -> no-op.
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, Some("p1"), 1), None);
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, Some("p2"), 2), None);
+
+        // Out-of-range indices -> no-op.
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, Some("p1"), 0), None);
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, Some("p1"), 4), None);
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, Some("p1"), 9), None);
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, Some("p1"), 10), None);
+
+        // With 10 profiles, slots 1..=9 work and slot 10 is ignored.
+        let ten_profiles: Vec<MultiInboxProfileInput> =
+            (1..=10).map(|i| make_input(&format!("p{i}"))).collect();
+        assert_eq!(
+            resolve_profile_id_by_shortcut(&ten_profiles, Some("p1"), 9),
+            Some("p9")
+        );
+        assert_eq!(
+            resolve_profile_id_by_shortcut(&ten_profiles, Some("p1"), 10),
+            None
+        );
     }
 }
