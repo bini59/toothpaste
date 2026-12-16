@@ -25,3 +25,7 @@ keyring = "4.2"
 
 [workspace.lints.clippy]
 all = "warn"
+
+[profile.release]
+lto = "thin"
+strip = true
