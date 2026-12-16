@@ -632,8 +632,12 @@ pub fn render_project_settings_view(
     };
 
     let mut left_nav = v_flex()
+        .id("project-settings-left-nav")
         .w(px(200.0))
+        .h_full()
+        .min_h_0()
         .flex_shrink_0()
+        .overflow_y_scrollbar()
         .border_r_1()
         .border_color(palette.border)
         .bg(palette.surface)
@@ -1041,17 +1045,26 @@ pub fn render_project_settings_view(
 
     v_flex()
         .flex_1()
+        .size_full()
         .min_h_0()
+        .min_w_0()
+        .overflow_hidden()
         .child(
             h_flex()
+                .items_stretch()
                 .flex_1()
+                .size_full()
                 .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
                 .child(left_nav)
                 .child(
                     v_flex()
                         .id("project-settings-scroll")
                         .flex_1()
+                        .h_full()
                         .min_h_0()
+                        .min_w_0()
                         .overflow_y_scrollbar()
                         .p_6()
                         .child(v_flex().w_full().max_w(rems(52.)).mx_auto().child(content)),

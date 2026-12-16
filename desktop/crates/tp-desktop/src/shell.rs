@@ -8542,7 +8542,11 @@ impl Render for DesktopShell {
                             .w_full()
                             .child(
                                 h_flex()
+                                    .items_stretch()
                                     .size_full()
+                                    .min_h_0()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .when_some(sidebar, |row, sb| row.child(sb))
                                     .child(main_area),
                             )
