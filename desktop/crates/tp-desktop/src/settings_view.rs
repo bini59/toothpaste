@@ -2624,8 +2624,12 @@ pub fn render_settings_view(
     let dirty = st.is_dirty(cx);
 
     let left_nav = v_flex()
+        .id("global-settings-left-nav")
         .w(px(190.0))
+        .h_full()
+        .min_h_0()
         .flex_shrink_0()
+        .overflow_y_scrollbar()
         .border_r_1()
         .border_color(palette.border)
         .bg(palette.surface)
@@ -3825,7 +3829,10 @@ pub fn render_settings_view(
 
     v_flex()
         .flex_1()
+        .size_full()
         .min_h_0()
+        .min_w_0()
+        .overflow_hidden()
         .child(
             h_flex()
                 .flex_shrink_0()
@@ -3878,14 +3885,20 @@ pub fn render_settings_view(
         )
         .child(
             h_flex()
+                .items_stretch()
                 .flex_1()
+                .size_full()
                 .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
                 .child(left_nav)
                 .child(
                     v_flex()
                         .id("settings-view-scroll")
                         .flex_1()
+                        .h_full()
                         .min_h_0()
+                        .min_w_0()
                         .overflow_y_scrollbar()
                         .p_6()
                         .child(v_flex().w_full().max_w(rems(52.)).mx_auto().child(section_body)),
