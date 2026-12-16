@@ -1,8 +1,10 @@
 use crate::types::{
     ChatAttachment, ChatBusyProgress, ChatMessagesResponse, ChatSendFile, ChatStreamDone,
-    ChatStreamEvent,
+    ChatStreamEvent, Conversation, Project,
 };
+use chrono::{DateTime, Datelike, Duration, TimeZone};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
 pub const CHAT_STREAM_TEXT_LIMIT: usize = 200_000;
 pub const CHAT_STREAM_LOG_LIMIT: usize = 4_000;
@@ -618,6 +620,342 @@ pub struct DraftAttachment {
     pub is_image: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ChatDraftTarget {
+    Conversation(String),
+    NewDraft,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ChatDraftKey {
+    pub profile_id: String,
+    pub project_id: String,
+    pub target: ChatDraftTarget,
+}
+
+impl ChatDraftKey {
+    pub fn conversation(
+        profile_id: impl Into<String>,
+        project_id: impl Into<String>,
+        conversation_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            profile_id: profile_id.into(),
+            project_id: project_id.into(),
+            target: ChatDraftTarget::Conversation(conversation_id.into()),
+        }
+    }
+
+    pub fn new_draft(profile_id: impl Into<String>, project_id: impl Into<String>) -> Self {
+        Self {
+            profile_id: profile_id.into(),
+            project_id: project_id.into(),
+            target: ChatDraftTarget::NewDraft,
+        }
+    }
+
+    pub fn from_selection(
+        profile_id: Option<&str>,
+        project_id: Option<&str>,
+        conversation_id: Option<&str>,
+    ) -> Option<Self> {
+        let profile_id = profile_id?.trim();
+        let project_id = project_id?.trim();
+        if profile_id.is_empty() || project_id.is_empty() {
+            return None;
+        }
+        let target = match conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cid) => ChatDraftTarget::Conversation(cid.to_string()),
+            None => ChatDraftTarget::NewDraft,
+        };
+        Some(Self {
+            profile_id: profile_id.to_string(),
+            project_id: project_id.to_string(),
+            target,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChatDraft {
+    pub text: String,
+    pub attachments: Vec<DraftAttachment>,
+    pub selected_repo: Option<String>,
+}
+
+impl ChatDraft {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.attachments.is_empty() && self.selected_repo.is_none()
+    }
+}
+
+/// Isolated draft and in-flight send tracker keyed by `(profile_id, project_id, conversation | NewDraft)`.
+#[derive(Debug, Clone, Default)]
+pub struct ChatDraftStore {
+    drafts: HashMap<ChatDraftKey, ChatDraft>,
+    in_flight_sends: HashSet<ChatDraftKey>,
+}
+
+impl ChatDraftStore {
+    pub fn get(&self, key: &ChatDraftKey) -> Option<&ChatDraft> {
+        self.drafts.get(key)
+    }
+
+    pub fn draft_or_default(&self, key: &ChatDraftKey) -> ChatDraft {
+        self.drafts.get(key).cloned().unwrap_or_default()
+    }
+
+    pub fn set_text(&mut self, key: ChatDraftKey, text: String) {
+        let entry = self.drafts.entry(key.clone()).or_default();
+        entry.text = text;
+        if entry.is_empty() {
+            self.drafts.remove(&key);
+        }
+    }
+
+    pub fn set_attachments(&mut self, key: ChatDraftKey, attachments: Vec<DraftAttachment>) {
+        let entry = self.drafts.entry(key.clone()).or_default();
+        entry.attachments = attachments;
+        if entry.is_empty() {
+            self.drafts.remove(&key);
+        }
+    }
+
+    pub fn set_selected_repo(&mut self, key: ChatDraftKey, repo: Option<String>) {
+        let normalized = repo
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+        let entry = self.drafts.entry(key.clone()).or_default();
+        entry.selected_repo = normalized;
+        if entry.is_empty() {
+            self.drafts.remove(&key);
+        }
+    }
+
+    /// Save composer text and attachments for `key`, preserving `selected_repo`.
+    pub fn save_composer(
+        &mut self,
+        key: ChatDraftKey,
+        text: String,
+        attachments: Vec<DraftAttachment>,
+    ) {
+        let entry = self.drafts.entry(key.clone()).or_default();
+        entry.text = text;
+        entry.attachments = attachments;
+        if entry.is_empty() {
+            self.drafts.remove(&key);
+        }
+    }
+
+    pub fn clear(&mut self, key: &ChatDraftKey) -> Option<ChatDraft> {
+        self.drafts.remove(key)
+    }
+
+    /// Move a draft (text + attachments) from `from` to `to`, e.g. when conversation creation
+    /// succeeds but the first message send fails.
+    pub fn move_composer_draft(&mut self, from: &ChatDraftKey, to: ChatDraftKey) {
+        if let Some(mut old) = self.drafts.remove(from) {
+            old.selected_repo = None;
+            if !old.is_empty() {
+                self.drafts.insert(to, old);
+            }
+        }
+    }
+
+    pub fn remove_profile(&mut self, profile_id: &str) {
+        self.drafts.retain(|k, _| k.profile_id != profile_id);
+        self.in_flight_sends.retain(|k| k.profile_id != profile_id);
+    }
+
+    pub fn mark_sending(&mut self, key: ChatDraftKey) {
+        self.in_flight_sends.insert(key);
+    }
+
+    pub fn is_sending(&self, key: &ChatDraftKey) -> bool {
+        self.in_flight_sends.contains(key)
+    }
+
+    /// Complete an in-flight send for `sent_key`.
+    ///
+    /// Returns `true` if and only if the send succeeded AND `active_key` still matches `sent_key`
+    /// (meaning the visible composer belongs to `sent_key` and should also be cleared).
+    /// When `active_key` has moved to a different conversation/project/profile, `sent_key`'s stored
+    /// draft is cleared on success while the active draft is left untouched.
+    pub fn complete_send(
+        &mut self,
+        sent_key: &ChatDraftKey,
+        active_key: Option<&ChatDraftKey>,
+        succeeded: bool,
+    ) -> bool {
+        self.in_flight_sends.remove(sent_key);
+        if succeeded {
+            self.drafts.remove(sent_key);
+            active_key == Some(sent_key)
+        } else {
+            false
+        }
+    }
+}
+
+/// Whether `project` should display the "대화할 레포" picker when composing a new conversation,
+/// matching web `NewThread` (`project.unsorted && project.repos.length > 1`).
+pub fn project_supports_new_chat_repo_picker(project: &Project) -> bool {
+    project.unsorted && project.repos.len() > 1
+}
+
+/// Resolve the repo name to pass to `create_conversation` for a new conversation in `project`.
+/// Returns `None` when the project does not use the multi-repo picker.
+pub fn resolve_new_chat_repo(project: &Project, selected_repo: Option<&str>) -> Option<String> {
+    if !project_supports_new_chat_repo_picker(project) {
+        return None;
+    }
+    if let Some(sel) = selected_repo
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| project.repos.iter().any(|r| r.name == *s))
+    {
+        return Some(sel.to_string());
+    }
+    if let Some(default_repo) = project
+        .repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| project.repos.iter().any(|r| r.name == *s))
+    {
+        return Some(default_repo.to_string());
+    }
+    project
+        .repos
+        .iter()
+        .find(|r| r.default)
+        .or_else(|| project.repos.first())
+        .map(|r| r.name.clone())
+}
+
+/// Whether the effective repo (or project) has a valid working path (`path_ok`) for sending.
+pub fn new_chat_repo_path_ok(project: &Project, selected_repo: Option<&str>) -> bool {
+    if let Some(repo_name) = resolve_new_chat_repo(project, selected_repo)
+        && let Some(r) = project.repos.iter().find(|r| r.name == repo_name)
+    {
+        return r.path_ok;
+    }
+    project.path_ok
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConversationDateGroup {
+    Today,
+    Yesterday,
+    ThisWeek,
+    Older,
+}
+
+impl ConversationDateGroup {
+    pub const ALL: [Self; 4] = [Self::Today, Self::Yesterday, Self::ThisWeek, Self::Older];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Today => "오늘",
+            Self::Yesterday => "어제",
+            Self::ThisWeek => "이번 주",
+            Self::Older => "이전",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationGroupSection<'a> {
+    pub group: ConversationDateGroup,
+    pub items: Vec<&'a Conversation>,
+}
+
+/// Classify a conversation's RFC3339 timestamp (`updated_at`) into
+/// 오늘 / 어제 / 이번 주 (from Monday) / 이전 using `now`'s timezone,
+/// matching web `ConversationList.tsx`.
+/// Empty or unparseable timestamps fall into `ConversationDateGroup::Older`.
+pub fn classify_conversation_date_group<Tz: TimeZone>(
+    updated_at: &str,
+    now: &DateTime<Tz>,
+) -> ConversationDateGroup {
+    let trimmed = updated_at.trim();
+    if trimmed.is_empty() {
+        return ConversationDateGroup::Older;
+    }
+    let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) else {
+        return ConversationDateGroup::Older;
+    };
+    let conv_date = parsed.with_timezone(&now.timezone()).date_naive();
+    let today = now.date_naive();
+    if conv_date >= today {
+        return ConversationDateGroup::Today;
+    }
+    if let Some(yesterday) = today.pred_opt()
+        && conv_date >= yesterday
+    {
+        return ConversationDateGroup::Yesterday;
+    }
+    let days_from_monday = i64::from(today.weekday().num_days_from_monday());
+    let monday = today - Duration::days(days_from_monday);
+    if conv_date >= monday {
+        ConversationDateGroup::ThisWeek
+    } else {
+        ConversationDateGroup::Older
+    }
+}
+
+/// Whether `conversation` matches `query` by case-insensitive substring match against
+/// `title` or `preview`, matching web `ConversationList.tsx`.
+pub fn conversation_matches_query(conversation: &Conversation, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    if conversation.title.to_lowercase().contains(&q) {
+        return true;
+    }
+    conversation
+        .preview
+        .as_deref()
+        .is_some_and(|p| p.to_lowercase().contains(&q))
+}
+
+/// Filter `conversations` by `query` and group them into non-empty date sections
+/// (오늘 / 어제 / 이번 주 / 이전), preserving relative order within each group.
+pub fn filter_and_group_conversations<'a, Tz: TimeZone>(
+    conversations: &'a [Conversation],
+    query: &str,
+    now: &DateTime<Tz>,
+) -> Vec<ConversationGroupSection<'a>> {
+    let mut today = Vec::new();
+    let mut yesterday = Vec::new();
+    let mut this_week = Vec::new();
+    let mut older = Vec::new();
+
+    for conv in conversations {
+        if !conversation_matches_query(conv, query) {
+            continue;
+        }
+        match classify_conversation_date_group(&conv.updated_at, now) {
+            ConversationDateGroup::Today => today.push(conv),
+            ConversationDateGroup::Yesterday => yesterday.push(conv),
+            ConversationDateGroup::ThisWeek => this_week.push(conv),
+            ConversationDateGroup::Older => older.push(conv),
+        }
+    }
+
+    [
+        (ConversationDateGroup::Today, today),
+        (ConversationDateGroup::Yesterday, yesterday),
+        (ConversationDateGroup::ThisWeek, this_week),
+        (ConversationDateGroup::Older, older),
+    ]
+    .into_iter()
+    .filter(|(_, items)| !items.is_empty())
+    .map(|(group, items)| ConversationGroupSection { group, items })
+    .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HtmlArtifactKind {
     Html,
@@ -787,6 +1125,211 @@ pub fn build_artifact_preview_html(source: &str, kind: HtmlArtifactKind) -> Stri
         HtmlArtifactKind::Svg => format!(
             "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;padding:12px;box-sizing:border-box;width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:white;overflow:auto;}}svg{{max-width:100%;max-height:100%;height:auto;}}</style></head><body>{source}</body></html>"
         ),
+    }
+}
+
+/// Maximum bubble width relative to the timeline viewport, matching web `Messages.tsx` (`max-w-[85%]`).
+pub const CHAT_BUBBLE_MAX_WIDTH_RATIO: f32 = 0.85;
+
+/// Distance from the bottom (in logical pixels) within which the timeline stays pinned
+/// to the latest message during streaming, matching web `Messages.tsx` (`< 64`).
+pub const CHAT_SCROLL_PIN_THRESHOLD_PX: f32 = 64.0;
+
+/// Horizontal alignment of a chat message row in the timeline, matching web `Messages.tsx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatBubbleAlignment {
+    /// Right-aligned (`justify-end`): user messages.
+    End,
+    /// Left-aligned (`justify-start`): assistant and live streaming messages.
+    Start,
+    /// Centered full-width divider: compaction status messages.
+    Center,
+}
+
+pub fn chat_bubble_alignment(role: &str) -> ChatBubbleAlignment {
+    match role {
+        "user" => ChatBubbleAlignment::End,
+        "compaction" => ChatBubbleAlignment::Center,
+        _ => ChatBubbleAlignment::Start,
+    }
+}
+
+/// Return whether the GPUI scroll container (`offset_y <= 0`, `max_offset_y >= 0`) is
+/// within [`CHAT_SCROLL_PIN_THRESHOLD_PX`] of the bottom.
+pub fn is_timeline_near_bottom(offset_y: f32, max_offset_y: f32) -> bool {
+    if !offset_y.is_finite() || !max_offset_y.is_finite() || max_offset_y <= 0.0 {
+        return true;
+    }
+    let distance_from_bottom = (max_offset_y + offset_y).max(0.0);
+    distance_from_bottom < CHAT_SCROLL_PIN_THRESHOLD_PX
+}
+
+/// Scroll action emitted by [`ChatScrollTracker`] for the desktop timeline container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatScrollAction {
+    /// Leave the current scroll offset untouched (e.g. user scrolled up to read).
+    KeepPosition,
+    /// Reset scroll offset to `(0, 0)` when switching or clearing conversations.
+    ResetToTop,
+    /// Scroll to the bottom of the timeline on the next prepaint.
+    ScrollToBottom,
+}
+
+/// Tracks auto-scroll pinning for the project chat timeline across initial loads,
+/// live streaming updates, fallback polling, and short↔long conversation switches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatScrollTracker {
+    conversation_id: Option<String>,
+    pinned_to_bottom: bool,
+    awaiting_initial_load: bool,
+    pending_scroll_to_bottom: bool,
+    last_message_count: usize,
+    last_live_active: bool,
+}
+
+impl Default for ChatScrollTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChatScrollTracker {
+    pub fn new() -> Self {
+        Self {
+            conversation_id: None,
+            pinned_to_bottom: true,
+            awaiting_initial_load: false,
+            pending_scroll_to_bottom: false,
+            last_message_count: 0,
+            last_live_active: false,
+        }
+    }
+
+    pub fn is_pinned_to_bottom(&self) -> bool {
+        self.pinned_to_bottom
+    }
+
+    pub fn has_pending_scroll_to_bottom(&self) -> bool {
+        self.pending_scroll_to_bottom
+    }
+
+    /// Consume the pending bottom-scroll flag when scheduling `ScrollHandle::scroll_to_bottom()`
+    /// during render.
+    pub fn take_pending_scroll_to_bottom(&mut self) -> bool {
+        std::mem::take(&mut self.pending_scroll_to_bottom)
+    }
+
+    fn sync_pin_from_scroll(&mut self, offset_y: f32, max_offset_y: f32) {
+        if self.pending_scroll_to_bottom {
+            return;
+        }
+        self.pinned_to_bottom = is_timeline_near_bottom(offset_y, max_offset_y);
+    }
+
+    /// Record that a conversation was selected. If the conversation changed, reset
+    /// scroll position to top and arm initial bottom-scroll once its thread loads.
+    pub fn on_conversation_selected(&mut self, conversation_id: &str) -> ChatScrollAction {
+        if self.conversation_id.as_deref() == Some(conversation_id) {
+            return ChatScrollAction::KeepPosition;
+        }
+        self.conversation_id = Some(conversation_id.to_string());
+        self.pinned_to_bottom = true;
+        self.awaiting_initial_load = true;
+        self.pending_scroll_to_bottom = false;
+        self.last_message_count = 0;
+        self.last_live_active = false;
+        ChatScrollAction::ResetToTop
+    }
+
+    /// Record that `GET /api/chat/messages` resolved for `conversation_id`.
+    pub fn on_thread_loaded(
+        &mut self,
+        conversation_id: &str,
+        message_count: usize,
+        is_busy: bool,
+        offset_y: f32,
+        max_offset_y: f32,
+    ) -> ChatScrollAction {
+        let switched = self.conversation_id.as_deref() != Some(conversation_id);
+        if switched || self.awaiting_initial_load {
+            self.conversation_id = Some(conversation_id.to_string());
+            self.awaiting_initial_load = false;
+            self.pinned_to_bottom = true;
+            self.pending_scroll_to_bottom = true;
+            self.last_message_count = message_count;
+            self.last_live_active = is_busy;
+            return ChatScrollAction::ScrollToBottom;
+        }
+
+        self.sync_pin_from_scroll(offset_y, max_offset_y);
+        let content_changed = message_count != self.last_message_count
+            || is_busy
+            || self.last_live_active != is_busy;
+        self.last_message_count = message_count;
+        self.last_live_active = is_busy;
+
+        if self.pinned_to_bottom && content_changed {
+            self.pending_scroll_to_bottom = true;
+            ChatScrollAction::ScrollToBottom
+        } else {
+            ChatScrollAction::KeepPosition
+        }
+    }
+
+    /// Record that the user sent a new message; always re-pin and scroll to bottom.
+    pub fn on_message_sent(&mut self) -> ChatScrollAction {
+        self.pinned_to_bottom = true;
+        self.pending_scroll_to_bottom = true;
+        ChatScrollAction::ScrollToBottom
+    }
+
+    /// Record an incremental streaming event (delta, tool status, status phase, log).
+    /// Keeps position if the user scrolled up; follows tail if near the bottom.
+    pub fn on_stream_update(&mut self, offset_y: f32, max_offset_y: f32) -> ChatScrollAction {
+        self.sync_pin_from_scroll(offset_y, max_offset_y);
+        self.last_live_active = true;
+        if self.pinned_to_bottom {
+            self.pending_scroll_to_bottom = true;
+            ChatScrollAction::ScrollToBottom
+        } else {
+            ChatScrollAction::KeepPosition
+        }
+    }
+
+    /// Record an async content height change (e.g. an inline image attachment finishing load).
+    /// Keeps the timeline anchored to the bottom only if already pinned.
+    pub fn on_content_resized(&mut self, offset_y: f32, max_offset_y: f32) -> ChatScrollAction {
+        self.sync_pin_from_scroll(offset_y, max_offset_y);
+        if self.pinned_to_bottom {
+            self.pending_scroll_to_bottom = true;
+            ChatScrollAction::ScrollToBottom
+        } else {
+            ChatScrollAction::KeepPosition
+        }
+    }
+
+    /// Record that the active stream finished (`ChatStreamEvent::Done`).
+    pub fn on_stream_done(
+        &mut self,
+        message_count: usize,
+        offset_y: f32,
+        max_offset_y: f32,
+    ) -> ChatScrollAction {
+        self.sync_pin_from_scroll(offset_y, max_offset_y);
+        self.last_message_count = message_count;
+        self.last_live_active = false;
+        if self.pinned_to_bottom {
+            self.pending_scroll_to_bottom = true;
+            ChatScrollAction::ScrollToBottom
+        } else {
+            ChatScrollAction::KeepPosition
+        }
+    }
+
+    /// Reset scroll tracking state (profile switch or conversation cleared).
+    pub fn reset(&mut self) -> ChatScrollAction {
+        *self = Self::new();
+        ChatScrollAction::ResetToTop
     }
 }
 
@@ -1144,5 +1687,491 @@ mod tests {
             url: "/api/chat/file?id=c1&name=photo.png".to_string(),
         };
         assert_eq!(html_artifact_kind(&png_att), None);
+    }
+
+    #[test]
+    fn bubble_alignment_matches_web_layout_rules() {
+        assert_eq!(chat_bubble_alignment("user"), ChatBubbleAlignment::End);
+        assert_eq!(chat_bubble_alignment("assistant"), ChatBubbleAlignment::Start);
+        assert_eq!(
+            chat_bubble_alignment("compaction"),
+            ChatBubbleAlignment::Center
+        );
+        assert_eq!(chat_bubble_alignment("system"), ChatBubbleAlignment::Start);
+        assert!((CHAT_BUBBLE_MAX_WIDTH_RATIO - 0.85).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn timeline_near_bottom_threshold_handles_overflow_and_overscroll() {
+        // Short conversation without overflow
+        assert!(is_timeline_near_bottom(0.0, 0.0));
+        // Long conversation (~18,000px content, ~1,050px viewport -> max_offset ~16,950px)
+        assert!(is_timeline_near_bottom(-16_950.0, 16_950.0));
+        assert!(is_timeline_near_bottom(-16_887.0, 16_950.0)); // 63px above bottom
+        assert!(!is_timeline_near_bottom(-16_886.0, 16_950.0)); // 64px above bottom
+        assert!(!is_timeline_near_bottom(-10_000.0, 16_950.0)); // reading mid-thread
+        assert!(!is_timeline_near_bottom(0.0, 16_950.0)); // scrolled to very top
+        // macOS rubber-band overscroll past bottom
+        assert!(is_timeline_near_bottom(-16_980.0, 16_950.0));
+        // Non-finite fallback
+        assert!(is_timeline_near_bottom(f32::NAN, 16_950.0));
+    }
+
+    #[test]
+    fn scroll_tracker_follows_tail_when_pinned_and_holds_position_when_reading_up() {
+        let mut tracker = ChatScrollTracker::new();
+
+        // 1. Open long conversation -> reset to top while loading, then scroll to bottom on load.
+        assert_eq!(
+            tracker.on_conversation_selected("conv-long"),
+            ChatScrollAction::ResetToTop
+        );
+        assert_eq!(
+            tracker.on_thread_loaded("conv-long", 40, true, 0.0, 0.0),
+            ChatScrollAction::ScrollToBottom
+        );
+        assert!(tracker.take_pending_scroll_to_bottom());
+        assert!(!tracker.take_pending_scroll_to_bottom());
+
+        // 2. Streaming chunk arrives while pinned at bottom -> keeps auto-following.
+        assert_eq!(
+            tracker.on_stream_update(-16_940.0, 16_950.0),
+            ChatScrollAction::ScrollToBottom
+        );
+        assert!(tracker.is_pinned_to_bottom());
+        assert!(tracker.take_pending_scroll_to_bottom());
+
+        // 3. User scrolls up to read earlier table/answer -> streaming MUST NOT jump to bottom.
+        assert_eq!(
+            tracker.on_stream_update(-8_000.0, 16_950.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert!(!tracker.is_pinned_to_bottom());
+        assert!(!tracker.take_pending_scroll_to_bottom());
+
+        // 4. Fallback poll (`ChatThreadLoaded`) while user is still scrolled up -> keep position.
+        assert_eq!(
+            tracker.on_thread_loaded("conv-long", 40, true, -8_000.0, 17_400.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert!(!tracker.is_pinned_to_bottom());
+
+        // 5. Stream finishes while user is still scrolled up -> keep position.
+        assert_eq!(
+            tracker.on_stream_done(41, -8_000.0, 17_800.0),
+            ChatScrollAction::KeepPosition
+        );
+
+        // 6. User scrolls back down near bottom -> next stream update resumes auto-tracking.
+        assert_eq!(
+            tracker.on_stream_update(-17_770.0, 17_800.0),
+            ChatScrollAction::ScrollToBottom
+        );
+        assert!(tracker.is_pinned_to_bottom());
+        assert!(tracker.take_pending_scroll_to_bottom());
+
+        // 7. Async image attachment load while pinned -> keeps anchored to bottom;
+        //    while scrolled up -> holds reading position.
+        assert_eq!(
+            tracker.on_content_resized(-17_790.0, 17_800.0),
+            ChatScrollAction::ScrollToBottom
+        );
+        assert!(tracker.take_pending_scroll_to_bottom());
+        assert_eq!(
+            tracker.on_content_resized(-5_000.0, 17_950.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert!(!tracker.is_pinned_to_bottom());
+    }
+
+    #[test]
+    fn scroll_tracker_handles_short_and_long_conversation_switching_and_send() {
+        let mut tracker = ChatScrollTracker::new();
+
+        // Start in a long conversation and scroll up.
+        assert_eq!(
+            tracker.on_conversation_selected("conv-long"),
+            ChatScrollAction::ResetToTop
+        );
+        assert_eq!(
+            tracker.on_thread_loaded("conv-long", 30, false, 0.0, 0.0),
+            ChatScrollAction::ScrollToBottom
+        );
+        assert!(tracker.take_pending_scroll_to_bottom());
+        assert_eq!(
+            tracker.on_stream_update(-2_000.0, 15_000.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert!(!tracker.is_pinned_to_bottom());
+
+        // Switch to a short conversation -> resets to top, then scrolls to bottom on load.
+        assert_eq!(
+            tracker.on_conversation_selected("conv-short"),
+            ChatScrollAction::ResetToTop
+        );
+        assert!(tracker.is_pinned_to_bottom());
+        assert_eq!(
+            tracker.on_thread_loaded("conv-short", 2, false, 0.0, 0.0),
+            ChatScrollAction::ScrollToBottom
+        );
+        assert!(tracker.take_pending_scroll_to_bottom());
+
+        // Switch back to the long conversation -> resets and jumps to latest message on load.
+        assert_eq!(
+            tracker.on_conversation_selected("conv-long"),
+            ChatScrollAction::ResetToTop
+        );
+        assert_eq!(
+            tracker.on_thread_loaded("conv-long", 30, false, 0.0, 0.0),
+            ChatScrollAction::ScrollToBottom
+        );
+        assert!(tracker.take_pending_scroll_to_bottom());
+
+        // Scroll up, then send a new message -> forces scroll-to-bottom and stays pinned
+        // even if a stream event arrives before the next frame consumes pending_scroll_to_bottom.
+        assert_eq!(
+            tracker.on_stream_update(-1_000.0, 15_000.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert_eq!(tracker.on_message_sent(), ChatScrollAction::ScrollToBottom);
+        assert!(tracker.has_pending_scroll_to_bottom());
+        assert_eq!(
+            tracker.on_stream_update(-1_000.0, 15_000.0),
+            ChatScrollAction::ScrollToBottom
+        );
+        assert!(tracker.take_pending_scroll_to_bottom());
+
+        // Reset on profile switch.
+        assert_eq!(tracker.reset(), ChatScrollAction::ResetToTop);
+        assert!(tracker.is_pinned_to_bottom());
+        assert!(!tracker.has_pending_scroll_to_bottom());
+    }
+
+    fn sample_attachment(name: &str, bytes: &[u8]) -> DraftAttachment {
+        DraftAttachment {
+            name: name.to_string(),
+            content_type: infer_content_type(name).to_string(),
+            bytes: bytes.to_vec(),
+            is_image: is_image_filename(name),
+        }
+    }
+
+    #[test]
+    fn draft_store_isolates_text_and_attachments_across_conversations_and_profiles() {
+        let mut store = ChatDraftStore::default();
+        let key_a = ChatDraftKey::conversation("prof-1", "proj-1", "conv-a");
+        let key_b = ChatDraftKey::conversation("prof-1", "proj-1", "conv-b");
+        let key_other_profile = ChatDraftKey::conversation("prof-2", "proj-1", "conv-a");
+        let key_new = ChatDraftKey::new_draft("prof-1", "proj-1");
+
+        store.save_composer(
+            key_a.clone(),
+            "draft for A".to_string(),
+            vec![sample_attachment("a.txt", b"hello-a")],
+        );
+        store.save_composer(
+            key_new.clone(),
+            "new thread draft".to_string(),
+            vec![sample_attachment("shot.png", b"\x89PNG")],
+        );
+
+        // Switching to conv B must not expose conv A's draft text or attachments.
+        let draft_b = store.draft_or_default(&key_b);
+        assert!(draft_b.text.is_empty());
+        assert!(draft_b.attachments.is_empty());
+
+        // Switching to another server profile with the same project/conv ids must stay isolated.
+        let draft_prof2 = store.draft_or_default(&key_other_profile);
+        assert!(draft_prof2.text.is_empty());
+        assert!(draft_prof2.attachments.is_empty());
+
+        // Returning to conv A or NewDraft restores each exact draft.
+        let restored_a = store.draft_or_default(&key_a);
+        assert_eq!(restored_a.text, "draft for A");
+        assert_eq!(restored_a.attachments.len(), 1);
+        assert_eq!(restored_a.attachments[0].name, "a.txt");
+
+        let restored_new = store.draft_or_default(&key_new);
+        assert_eq!(restored_new.text, "new thread draft");
+        assert_eq!(restored_new.attachments.len(), 1);
+        assert_eq!(restored_new.attachments[0].name, "shot.png");
+    }
+
+    #[test]
+    fn delayed_send_completion_preserves_other_conversation_draft() {
+        let mut store = ChatDraftStore::default();
+        let key_a = ChatDraftKey::conversation("prof-1", "proj-1", "conv-a");
+        let key_b = ChatDraftKey::conversation("prof-1", "proj-1", "conv-b");
+
+        store.save_composer(
+            key_a.clone(),
+            "sending A".to_string(),
+            vec![sample_attachment("a.txt", b"payload-a")],
+        );
+        store.mark_sending(key_a.clone());
+        assert!(store.is_sending(&key_a));
+        assert!(!store.is_sending(&key_b));
+
+        // While A is in-flight, user switches to B and composes a draft.
+        store.save_composer(
+            key_b.clone(),
+            "draft for B".to_string(),
+            vec![sample_attachment("b.txt", b"payload-b")],
+        );
+
+        // A's delayed send finishes while B is active -> do NOT clear active composer,
+        // only clear A's stored draft.
+        let should_clear_active = store.complete_send(&key_a, Some(&key_b), true);
+        assert!(!should_clear_active);
+        assert!(!store.is_sending(&key_a));
+        assert!(store.get(&key_a).is_none());
+
+        let draft_b = store.draft_or_default(&key_b);
+        assert_eq!(draft_b.text, "draft for B");
+        assert_eq!(draft_b.attachments.len(), 1);
+        assert_eq!(draft_b.attachments[0].name, "b.txt");
+
+        // When B sends and stays active, complete_send returns true and clears B.
+        store.mark_sending(key_b.clone());
+        assert!(store.complete_send(&key_b, Some(&key_b), true));
+        assert!(store.get(&key_b).is_none());
+    }
+
+    #[test]
+    fn failed_send_keeps_draft_and_move_composer_draft_transfers_new_draft() {
+        let mut store = ChatDraftStore::default();
+        let key_new = ChatDraftKey::new_draft("prof-1", "proj-1");
+        let key_created = ChatDraftKey::conversation("prof-1", "proj-1", "conv-new");
+
+        store.save_composer(
+            key_new.clone(),
+            "first message".to_string(),
+            vec![sample_attachment("doc.txt", b"abc")],
+        );
+        store.set_selected_repo(key_new.clone(), Some("repo-b".to_string()));
+        store.mark_sending(key_new.clone());
+
+        assert!(!store.complete_send(&key_new, Some(&key_new), false));
+        assert_eq!(store.draft_or_default(&key_new).text, "first message");
+
+        store.move_composer_draft(&key_new, key_created.clone());
+        assert!(store.get(&key_new).is_none());
+        let moved = store.draft_or_default(&key_created);
+        assert_eq!(moved.text, "first message");
+        assert_eq!(moved.attachments.len(), 1);
+        assert_eq!(moved.selected_repo, None);
+    }
+
+    #[test]
+    fn new_chat_repo_picker_matches_web_unsorted_multi_repo_rules() {
+        use crate::types::ProjectRepo;
+
+        let unsorted_multi = Project {
+            id: "unsorted".to_string(),
+            unsorted: true,
+            repo: Some("repo-a".to_string()),
+            path_ok: true,
+            repos: vec![
+                ProjectRepo {
+                    name: "repo-a".to_string(),
+                    path_ok: true,
+                    ..ProjectRepo::default()
+                },
+                ProjectRepo {
+                    name: "repo-b".to_string(),
+                    path_ok: false,
+                    ..ProjectRepo::default()
+                },
+            ],
+            ..Project::default()
+        };
+        assert!(project_supports_new_chat_repo_picker(&unsorted_multi));
+        assert_eq!(
+            resolve_new_chat_repo(&unsorted_multi, None).as_deref(),
+            Some("repo-a")
+        );
+        assert_eq!(
+            resolve_new_chat_repo(&unsorted_multi, Some("repo-b")).as_deref(),
+            Some("repo-b")
+        );
+        assert_eq!(
+            resolve_new_chat_repo(&unsorted_multi, Some("unknown")).as_deref(),
+            Some("repo-a")
+        );
+        assert!(new_chat_repo_path_ok(&unsorted_multi, Some("repo-a")));
+        assert!(!new_chat_repo_path_ok(&unsorted_multi, Some("repo-b")));
+
+        let sorted_multi = Project {
+            unsorted: false,
+            ..unsorted_multi.clone()
+        };
+        assert!(!project_supports_new_chat_repo_picker(&sorted_multi));
+        assert_eq!(resolve_new_chat_repo(&sorted_multi, Some("repo-b")), None);
+
+        let unsorted_single = Project {
+            repos: vec![ProjectRepo {
+                name: "only-repo".to_string(),
+                path_ok: true,
+                ..ProjectRepo::default()
+            }],
+            ..unsorted_multi
+        };
+        assert!(!project_supports_new_chat_repo_picker(&unsorted_single));
+        assert_eq!(resolve_new_chat_repo(&unsorted_single, None), None);
+    }
+
+    fn sample_conversation(
+        id: &str,
+        title: &str,
+        preview: Option<&str>,
+        updated_at: &str,
+    ) -> Conversation {
+        Conversation {
+            id: id.to_string(),
+            repo: "toothpaste".to_string(),
+            project_id: Some("proj-1".to_string()),
+            title: title.to_string(),
+            created_at: updated_at.to_string(),
+            updated_at: updated_at.to_string(),
+            preview: preview.map(str::to_string),
+            ..Conversation::default()
+        }
+    }
+
+    #[test]
+    fn classifies_conversation_date_groups_by_local_calendar_and_monday_week_start() {
+        use chrono::FixedOffset;
+
+        // 2026-12-17 is Thursday in KST (+09:00):
+        // Today:     2026-12-17
+        // Yesterday: 2026-12-16 (Wed)
+        // ThisWeek:  2026-12-14 (Mon) .. 2026-12-15 (Tue)
+        // Older:     <= 2026-12-13 (Sun)
+        let kst = FixedOffset::east_opt(9 * 3600).unwrap();
+        let now_thu = kst.with_ymd_and_hms(2026, 12, 17, 10, 30, 0).unwrap();
+
+        // 2026-12-16T15:30:00Z == 2026-12-17T00:30:00+09:00 -> Today in KST
+        assert_eq!(
+            classify_conversation_date_group("2026-12-16T15:30:00Z", &now_thu),
+            ConversationDateGroup::Today
+        );
+        // Future timestamp (clock skew) -> Today
+        assert_eq!(
+            classify_conversation_date_group("2026-12-18T00:00:00+09:00", &now_thu),
+            ConversationDateGroup::Today
+        );
+        // 2026-12-16T14:59:59Z == 2026-12-16T23:59:59+09:00 -> Yesterday in KST
+        assert_eq!(
+            classify_conversation_date_group("2026-12-16T14:59:59Z", &now_thu),
+            ConversationDateGroup::Yesterday
+        );
+        // Monday of the same week -> ThisWeek
+        assert_eq!(
+            classify_conversation_date_group("2026-12-14T00:00:00+09:00", &now_thu),
+            ConversationDateGroup::ThisWeek
+        );
+        // Sunday before Monday -> Older
+        assert_eq!(
+            classify_conversation_date_group("2026-12-13T23:59:59+09:00", &now_thu),
+            ConversationDateGroup::Older
+        );
+        // Empty / invalid -> Older
+        assert_eq!(
+            classify_conversation_date_group("", &now_thu),
+            ConversationDateGroup::Older
+        );
+        assert_eq!(
+            classify_conversation_date_group("not-a-timestamp", &now_thu),
+            ConversationDateGroup::Older
+        );
+
+        // On Monday 2026-12-14, Sunday 2026-12-13 is Yesterday (not Older), and Saturday is Older.
+        let now_mon = kst.with_ymd_and_hms(2026, 12, 14, 9, 0, 0).unwrap();
+        assert_eq!(
+            classify_conversation_date_group("2026-12-13T20:00:00+09:00", &now_mon),
+            ConversationDateGroup::Yesterday
+        );
+        assert_eq!(
+            classify_conversation_date_group("2026-12-12T20:00:00+09:00", &now_mon),
+            ConversationDateGroup::Older
+        );
+    }
+
+    #[test]
+    fn filters_by_title_and_preview_case_insensitively_and_groups_non_empty_sections() {
+        use chrono::Utc;
+
+        // 2026-12-17 (Thursday)
+        let now = Utc.with_ymd_and_hms(2026, 12, 17, 12, 0, 0).unwrap();
+        let conversations = vec![
+            sample_conversation(
+                "c-today-1",
+                "Release Checklist",
+                Some("배포 전 확인 사항 정리"),
+                "2026-12-17T11:00:00Z",
+            ),
+            sample_conversation(
+                "c-today-2",
+                "Desktop Sidebar Polish",
+                Some("Add search input"),
+                "2026-12-17T08:00:00Z",
+            ),
+            sample_conversation(
+                "c-yesterday",
+                "API Latency Spike",
+                Some("Check Redis cache hit rate"),
+                "2026-12-16T18:00:00Z",
+            ),
+            sample_conversation(
+                "c-week",
+                "주간 회고",
+                Some("GPUI scroll performance notes"),
+                "2026-12-14T10:00:00Z",
+            ),
+            sample_conversation(
+                "c-older",
+                "Legacy Migration",
+                None,
+                "2026-12-01T09:00:00Z",
+            ),
+        ];
+
+        // Empty query returns all 4 groups in order and preserves item order within each group.
+        let all = filter_and_group_conversations(&conversations, "   ", &now);
+        let group_labels: Vec<&str> = all.iter().map(|s| s.group.label()).collect();
+        assert_eq!(group_labels, vec!["오늘", "어제", "이번 주", "이전"]);
+        assert_eq!(
+            all[0].items.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["c-today-1", "c-today-2"]
+        );
+        assert_eq!(all[1].items[0].id, "c-yesterday");
+        assert_eq!(all[2].items[0].id, "c-week");
+        assert_eq!(all[3].items[0].id, "c-older");
+
+        // Case-insensitive match against title only -> hides empty groups.
+        let title_match = filter_and_group_conversations(&conversations, "  RELEASE ", &now);
+        assert_eq!(title_match.len(), 1);
+        assert_eq!(title_match[0].group, ConversationDateGroup::Today);
+        assert_eq!(title_match[0].items.len(), 1);
+        assert_eq!(title_match[0].items[0].id, "c-today-1");
+
+        // Case-insensitive match against preview only -> keeps its date group header.
+        let preview_match = filter_and_group_conversations(&conversations, "gpui scroll", &now);
+        assert_eq!(preview_match.len(), 1);
+        assert_eq!(preview_match[0].group, ConversationDateGroup::ThisWeek);
+        assert_eq!(preview_match[0].items.len(), 1);
+        assert_eq!(preview_match[0].items[0].id, "c-week");
+
+        // Match across multiple groups (title in Today + preview in Yesterday).
+        let multi_match = filter_and_group_conversations(&conversations, "check", &now);
+        assert_eq!(multi_match.len(), 2);
+        assert_eq!(multi_match[0].group, ConversationDateGroup::Today);
+        assert_eq!(multi_match[0].items[0].id, "c-today-1");
+        assert_eq!(multi_match[1].group, ConversationDateGroup::Yesterday);
+        assert_eq!(multi_match[1].items[0].id, "c-yesterday");
+
+        // Non-matching query returns empty list.
+        let none = filter_and_group_conversations(&conversations, "does-not-exist", &now);
+        assert!(none.is_empty());
     }
 }

@@ -1,10 +1,10 @@
 use crate::board::{PENDING_STAGES, ticket_repos};
 use crate::release::{LIVE_RELEASE_STATUSES, latest_pr_for_ticket};
 use crate::types::{CheckRow, DashboardState, Ticket};
-use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 // ------------------------------------------------------------ Metrics API
 
@@ -1251,6 +1251,214 @@ pub fn config_actor_label(actor: &str) -> &str {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HistoryDateRange {
+    #[default]
+    All,
+    Days7,
+    Days30,
+    Days90,
+}
+
+impl HistoryDateRange {
+    pub const ALL: &'static [Self] = &[Self::All, Self::Days7, Self::Days30, Self::Days90];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "전체 기간",
+            Self::Days7 => "최근 7일",
+            Self::Days30 => "최근 30일",
+            Self::Days90 => "최근 90일",
+        }
+    }
+
+    pub const fn days(self) -> Option<i64> {
+        match self {
+            Self::All => None,
+            Self::Days7 => Some(7),
+            Self::Days30 => Some(30),
+            Self::Days90 => Some(90),
+        }
+    }
+}
+
+pub const CONFIG_HISTORY_PAGE_SIZE: usize = 50;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConfigHistoryFilter {
+    pub kind: ConfigHistoryKind,
+    pub scope: String,
+    pub actor: String,
+    pub date_range: HistoryDateRange,
+    /// Inclusive start date (`YYYY-MM-DD`). Empty means unbounded.
+    pub date_from: String,
+    /// Inclusive end date (`YYYY-MM-DD`). Empty means unbounded.
+    pub date_to: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigHistoryPage<'a> {
+    pub rows: &'a [&'a ConfigHistoryRow],
+    pub page: usize,
+    pub page_size: usize,
+    pub total_rows: usize,
+    pub total_pages: usize,
+    pub start_index: usize,
+    pub end_index: usize,
+}
+
+impl ConfigHistoryPage<'_> {
+    pub fn has_prev(&self) -> bool {
+        self.page > 0
+    }
+
+    pub fn has_next(&self) -> bool {
+        self.page + 1 < self.total_pages
+    }
+}
+
+pub fn parse_history_date_ymd(raw: &str) -> Option<NaiveDate> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").ok()
+}
+
+pub fn config_history_row_day(ts: &str) -> Option<NaiveDate> {
+    let trimmed = ts.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc).date_naive());
+    }
+    if let Some(prefix) = trimmed.get(..10)
+        && let Ok(date) = NaiveDate::parse_from_str(prefix, "%Y-%m-%d")
+    {
+        return Some(date);
+    }
+    None
+}
+
+/// Return all unique scopes for the given `kind` (without artificial truncation),
+/// preserving `selected_scope` when non-empty and optionally filtering by `query`.
+pub fn available_config_history_scopes(
+    rows: &[ConfigHistoryRow],
+    kind: ConfigHistoryKind,
+    selected_scope: &str,
+    query: &str,
+) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for r in rows {
+        if kind == ConfigHistoryKind::All || config_scope_kind(&r.scope) == kind {
+            set.insert(r.scope.clone());
+        }
+    }
+    if !selected_scope.trim().is_empty() {
+        set.insert(selected_scope.trim().to_string());
+    }
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        set.into_iter().collect()
+    } else {
+        set.into_iter()
+            .filter(|s| s.to_lowercase().contains(&q))
+            .collect()
+    }
+}
+
+pub fn available_config_history_actors(rows: &[ConfigHistoryRow]) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for r in rows {
+        if !r.actor.is_empty() {
+            set.insert(r.actor.clone());
+        }
+    }
+    set.into_iter().collect()
+}
+
+pub fn filter_config_history<'a>(
+    rows: &'a [ConfigHistoryRow],
+    filter: &ConfigHistoryFilter,
+    now: DateTime<Utc>,
+) -> Vec<&'a ConfigHistoryRow> {
+    let cutoff = filter.date_range.days().map(|d| now - Duration::days(d));
+    let from_date = parse_history_date_ymd(&filter.date_from);
+    let to_date = parse_history_date_ymd(&filter.date_to);
+
+    rows.iter()
+        .filter(|r| {
+            if filter.kind != ConfigHistoryKind::All
+                && config_scope_kind(&r.scope) != filter.kind
+            {
+                return false;
+            }
+            if !filter.scope.is_empty() && r.scope != filter.scope {
+                return false;
+            }
+            if !filter.actor.is_empty() && r.actor != filter.actor {
+                return false;
+            }
+            if let Some(cut) = cutoff
+                && let Ok(dt) = DateTime::parse_from_rfc3339(&r.ts)
+                && dt.with_timezone(&Utc) < cut
+            {
+                return false;
+            }
+            if from_date.is_some() || to_date.is_some() {
+                let Some(row_day) = config_history_row_day(&r.ts) else {
+                    return false;
+                };
+                if let Some(from) = from_date
+                    && row_day < from
+                {
+                    return false;
+                }
+                if let Some(to) = to_date
+                    && row_day > to
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+pub fn paginate_config_history<'a>(
+    rows: &'a [&'a ConfigHistoryRow],
+    page: usize,
+    page_size: usize,
+) -> ConfigHistoryPage<'a> {
+    let effective_page_size = page_size.max(1);
+    let total_rows = rows.len();
+    if total_rows == 0 {
+        return ConfigHistoryPage {
+            rows: &[],
+            page: 0,
+            page_size: effective_page_size,
+            total_rows: 0,
+            total_pages: 1,
+            start_index: 0,
+            end_index: 0,
+        };
+    }
+    let total_pages = total_rows.div_ceil(effective_page_size);
+    let clamped_page = page.min(total_pages - 1);
+    let start_index = clamped_page * effective_page_size;
+    let end_index = (start_index + effective_page_size).min(total_rows);
+    ConfigHistoryPage {
+        rows: &rows[start_index..end_index],
+        page: clamped_page,
+        page_size: effective_page_size,
+        total_rows,
+        total_pages,
+        start_index,
+        end_index,
+    }
+}
+
 pub fn format_config_value(val: &Value) -> String {
     match val {
         Value::Null => "(없음)".to_string(),
@@ -1804,5 +2012,112 @@ pub fn build_office_scene(
         stray,
         attention,
         crew,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn synthetic_history_rows(scope_count: usize, total_rows: usize) -> Vec<ConfigHistoryRow> {
+        let base = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+        let scopes: Vec<String> = (0..scope_count)
+            .map(|i| match i {
+                0 => "global".to_string(),
+                n if n <= 12 => format!("repo-{n:02}"),
+                n => format!("project:proj-{n:02}"),
+            })
+            .collect();
+        (0..total_rows)
+            .map(|idx| {
+                let ts = (base - Duration::days(idx as i64)).to_rfc3339();
+                ConfigHistoryRow {
+                    id: (total_rows - idx) as i64,
+                    ts,
+                    actor: if idx % 2 == 0 {
+                        "dashboard".to_string()
+                    } else {
+                        "cli".to_string()
+                    },
+                    scope: scopes[idx % scope_count].clone(),
+                    key: format!("key_{idx:03}"),
+                    old: json!(idx),
+                    new: json!(idx + 1),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn config_history_supports_all_25_scopes_300_rows_pagination_and_custom_date_range() {
+        let rows = synthetic_history_rows(25, 300);
+        let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+
+        // 1. All 25 scopes are accessible without the old 12-scope cap.
+        let all_scopes = available_config_history_scopes(&rows, ConfigHistoryKind::All, "", "");
+        assert_eq!(all_scopes.len(), 25);
+        assert!(all_scopes.contains(&"project:proj-24".to_string()));
+
+        // Scope search narrows scopes cleanly while preserving case-insensitive matching.
+        let searched =
+            available_config_history_scopes(&rows, ConfigHistoryKind::All, "", "PROJ-24");
+        assert_eq!(searched, vec!["project:proj-24".to_string()]);
+
+        // Selecting the 25th scope filters rows accurately.
+        let scope_filtered = filter_config_history(
+            &rows,
+            &ConfigHistoryFilter {
+                scope: "project:proj-24".to_string(),
+                ..Default::default()
+            },
+            now,
+        );
+        assert_eq!(scope_filtered.len(), 12);
+        assert!(scope_filtered.iter().all(|r| r.scope == "project:proj-24"));
+
+        // 2. All 300 rows (including >200 historical rows) are reachable via pagination.
+        let all_shown = filter_config_history(&rows, &ConfigHistoryFilter::default(), now);
+        assert_eq!(all_shown.len(), 300);
+        let page5 = paginate_config_history(&all_shown, 4, CONFIG_HISTORY_PAGE_SIZE);
+        assert_eq!(page5.total_pages, 6);
+        assert_eq!(page5.start_index, 200);
+        assert_eq!(page5.end_index, 250);
+        assert_eq!(page5.rows[0].key, "key_200");
+        assert!(page5.has_prev());
+        assert!(page5.has_next());
+
+        let last_page = paginate_config_history(&all_shown, 99, CONFIG_HISTORY_PAGE_SIZE);
+        assert_eq!(last_page.page, 5);
+        assert_eq!(last_page.start_index, 250);
+        assert_eq!(last_page.end_index, 300);
+        assert_eq!(last_page.rows.last().unwrap().key, "key_299");
+        assert!(!last_page.has_next());
+
+        // 3. Inclusive YYYY-MM-DD start/end date range filter.
+        // Row idx 10 -> 2026-12-05, idx 20 -> 2026-11-25 (11 rows inclusive: idx 10..=20).
+        let date_filtered = filter_config_history(
+            &rows,
+            &ConfigHistoryFilter {
+                date_from: "2026-11-25".to_string(),
+                date_to: "2026-12-05".to_string(),
+                ..Default::default()
+            },
+            now,
+        );
+        assert_eq!(date_filtered.len(), 11);
+        assert_eq!(date_filtered.first().unwrap().key, "key_010");
+        assert_eq!(date_filtered.last().unwrap().key, "key_020");
+
+        // Partial/invalid date input is ignored gracefully rather than dropping all rows.
+        let partial_date = filter_config_history(
+            &rows,
+            &ConfigHistoryFilter {
+                date_from: "2026-11".to_string(),
+                ..Default::default()
+            },
+            now,
+        );
+        assert_eq!(partial_date.len(), 300);
     }
 }

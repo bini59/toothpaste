@@ -16,14 +16,17 @@ use gpui_kit::{
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use tp_core::{
-    CORE_OVERVIEW_SPECS, ChatCompactionRow, CiStats, CompactionPeriod, ConfigHistoryKind,
-    ConfigHistoryRow, EventRow, MetricPeriod, MetricSeriesSpec, MetricsDeltaTone, MetricsReport,
-    MetricsToolFilter, MetricsUnit, REVIEW_RUN_SPEC, REVIEW_VERDICT_FILTERS, Review, ServerProfile,
-    SystemJob, SystemJobLog, SystemJobsResponse, TREND_METRIC_SPECS, TickAutomationsResponse,
-    WAIT_TOTAL_SPEC, WORK_RUN_SPEC, bucket_compactions, ci_measure_specs_for, compute_period_delta,
-    config_actor_label, config_scope_kind, default_day_range, format_byte_size,
-    format_config_value, format_int_commas, format_metric_value, format_signed_int_commas,
-    format_timestamp_value, pr_number_from_url, short_utc_day, slice_metric_buckets,
+    CONFIG_HISTORY_PAGE_SIZE, CORE_OVERVIEW_SPECS, ChatCompactionRow, CiStats, CompactionPeriod,
+    ConfigHistoryFilter, ConfigHistoryKind, ConfigHistoryRow, EventRow, HistoryDateRange,
+    MetricPeriod, MetricSeriesSpec, MetricsDeltaTone, MetricsReport, MetricsToolFilter,
+    MetricsUnit, REVIEW_RUN_SPEC, REVIEW_VERDICT_FILTERS, Review, ServerProfile, SystemJob,
+    SystemJobLog, SystemJobsResponse, TREND_METRIC_SPECS, TickAutomationsResponse,
+    WAIT_TOTAL_SPEC, WORK_RUN_SPEC, available_config_history_actors,
+    available_config_history_scopes, bucket_compactions, ci_measure_specs_for,
+    compute_period_delta, config_actor_label, default_day_range, filter_config_history,
+    format_byte_size, format_config_value, format_int_commas, format_metric_value,
+    format_signed_int_commas, format_timestamp_value, paginate_config_history,
+    parse_history_date_ymd, pr_number_from_url, short_utc_day, slice_metric_buckets,
     spread_summary_line, summarize_compactions, system_job_source_label, system_job_status_label,
     verdict_meta,
 };
@@ -70,37 +73,6 @@ pub enum CompactionsViewMode {
     #[default]
     Trends,
     Records,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HistoryDateRange {
-    #[default]
-    All,
-    Days7,
-    Days30,
-    Days90,
-}
-
-impl HistoryDateRange {
-    pub const ALL: &'static [Self] = &[Self::All, Self::Days7, Self::Days30, Self::Days90];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::All => "전체 기간",
-            Self::Days7 => "최근 7일",
-            Self::Days30 => "최근 30일",
-            Self::Days90 => "최근 90일",
-        }
-    }
-
-    pub const fn days(self) -> Option<i64> {
-        match self {
-            Self::All => None,
-            Self::Days7 => Some(7),
-            Self::Days30 => Some(30),
-            Self::Days90 => Some(90),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -179,8 +151,12 @@ pub struct MonitoringViewState {
     pub history_error: Option<String>,
     pub history_kind: ConfigHistoryKind,
     pub history_scope: String,
+    pub history_scope_search: String,
     pub history_actor: String,
     pub history_date_range: HistoryDateRange,
+    pub history_date_from: String,
+    pub history_date_to: String,
+    pub history_page: usize,
 }
 
 impl MonitoringViewState {
@@ -199,12 +175,16 @@ impl MonitoringViewState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_monitoring_view(
     shell: &DesktopShell,
     _profile: Option<&ServerProfile>,
     section: MonitoringSection,
     log_search_input: &Entity<InputState>,
     mark_label_input: &Entity<InputState>,
+    history_scope_search_input: &Entity<InputState>,
+    history_date_from_input: &Entity<InputState>,
+    history_date_to_input: &Entity<InputState>,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let theme = TpTheme::global(cx).clone();
@@ -216,7 +196,14 @@ pub fn render_monitoring_view(
         MonitoringSection::Reviews => render_reviews_section(shell, &palette, cx),
         MonitoringSection::Log => render_log_section(shell, &palette, log_search_input, cx),
         MonitoringSection::SystemJobs => render_system_jobs_section(shell, &palette, cx),
-        MonitoringSection::SettingsHistory => render_history_section(shell, &palette, cx),
+        MonitoringSection::SettingsHistory => render_history_section(
+            shell,
+            &palette,
+            history_scope_search_input,
+            history_date_from_input,
+            history_date_to_input,
+            cx,
+        ),
     };
 
     let nav_tabs = [
@@ -3555,60 +3542,48 @@ fn render_system_job_log_panel(
 fn render_history_section(
     shell: &DesktopShell,
     palette: &TpPalette,
+    scope_search_input: &Entity<InputState>,
+    date_from_input: &Entity<InputState>,
+    date_to_input: &Entity<InputState>,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let st = &shell.monitoring_state;
 
-    let scopes: Vec<String> = {
-        let mut set = BTreeSet::new();
-        for r in &st.history_rows {
-            if st.history_kind == ConfigHistoryKind::All
-                || config_scope_kind(&r.scope) == st.history_kind
-            {
-                set.insert(r.scope.clone());
-            }
-        }
-        set.into_iter().collect()
-    };
-    let actors: Vec<String> = {
-        let mut set = BTreeSet::new();
-        for r in &st.history_rows {
-            if !r.actor.is_empty() {
-                set.insert(r.actor.clone());
-            }
-        }
-        set.into_iter().collect()
-    };
+    let all_scopes = available_config_history_scopes(
+        &st.history_rows,
+        st.history_kind,
+        &st.history_scope,
+        "",
+    );
+    let scopes = available_config_history_scopes(
+        &st.history_rows,
+        st.history_kind,
+        &st.history_scope,
+        &st.history_scope_search,
+    );
+    let actors = available_config_history_actors(&st.history_rows);
 
-    let cutoff = st
-        .history_date_range
-        .days()
-        .map(|d| chrono::Utc::now() - chrono::Duration::days(d));
+    let filter = ConfigHistoryFilter {
+        kind: st.history_kind,
+        scope: st.history_scope.clone(),
+        actor: st.history_actor.clone(),
+        date_range: st.history_date_range,
+        date_from: st.history_date_from.clone(),
+        date_to: st.history_date_to.clone(),
+    };
+    let shown = filter_config_history(&st.history_rows, &filter, chrono::Utc::now());
+    let page = paginate_config_history(&shown, st.history_page, CONFIG_HISTORY_PAGE_SIZE);
 
-    let shown: Vec<&ConfigHistoryRow> = st
-        .history_rows
-        .iter()
-        .filter(|r| {
-            if st.history_kind != ConfigHistoryKind::All
-                && config_scope_kind(&r.scope) != st.history_kind
-            {
-                return false;
-            }
-            if !st.history_scope.is_empty() && r.scope != st.history_scope {
-                return false;
-            }
-            if !st.history_actor.is_empty() && r.actor != st.history_actor {
-                return false;
-            }
-            if let Some(cut) = cutoff
-                && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&r.ts)
-                && dt.with_timezone(&chrono::Utc) < cut
-            {
-                return false;
-            }
-            true
-        })
-        .collect();
+    let has_custom_dates =
+        !st.history_date_from.trim().is_empty() || !st.history_date_to.trim().is_empty();
+    let parsed_date_from = parse_history_date_ymd(&st.history_date_from);
+    let parsed_date_to = parse_history_date_ymd(&st.history_date_to);
+    let date_from_invalid = !st.history_date_from.trim().is_empty() && parsed_date_from.is_none();
+    let date_to_invalid = !st.history_date_to.trim().is_empty() && parsed_date_to.is_none();
+    let date_range_inverted = matches!(
+        (parsed_date_from, parsed_date_to),
+        (Some(from), Some(to)) if from > to
+    );
 
     let mut kind_row = h_flex().gap_1();
     for k in ConfigHistoryKind::ALL {
@@ -3622,26 +3597,105 @@ fn render_history_section(
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.monitoring_state.history_kind = next;
                     this.monitoring_state.history_scope.clear();
+                    this.monitoring_state.history_page = 0;
                     cx.notify();
                 })),
         );
     }
 
-    let mut date_row = h_flex().gap_1();
+    let mut date_row = h_flex().flex_wrap().items_center().gap_1();
     for dr in HistoryDateRange::ALL {
-        let active = *dr == st.history_date_range;
+        let active = *dr == st.history_date_range && !has_custom_dates;
         let next = *dr;
         date_row = date_row.child(
             Button::new(("hist-date", next as usize))
                 .label(next.label())
                 .xsmall()
                 .map(|b| if active { b.primary() } else { b.outline() })
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.monitoring_state.history_date_range = next;
+                    this.monitoring_state.history_date_from.clear();
+                    this.monitoring_state.history_date_to.clear();
+                    this.monitoring_state.history_page = 0;
+                    this.monitoring_history_date_from_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    this.monitoring_history_date_to_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
                     cx.notify();
                 })),
         );
     }
+
+    let custom_date_row = h_flex()
+        .w_full()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .text_size(text_badge_size())
+                .font_medium()
+                .text_color(palette.text_muted)
+                .child("기간 직접 지정:"),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(text_badge_size())
+                        .text_color(palette.text_muted)
+                        .child("부터"),
+                )
+                .child(div().w(rems(8.5)).child(Input::new(date_from_input))),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(text_badge_size())
+                        .text_color(palette.text_muted)
+                        .child("까지"),
+                )
+                .child(div().w(rems(8.5)).child(Input::new(date_to_input))),
+        )
+        .when(has_custom_dates, |row| {
+            row.child(
+                Button::new("hist-date-clear")
+                    .label("기간 초기화")
+                    .xsmall()
+                    .ghost()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.monitoring_state.history_date_from.clear();
+                        this.monitoring_state.history_date_to.clear();
+                        this.monitoring_state.history_page = 0;
+                        this.monitoring_history_date_from_input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        this.monitoring_history_date_to_input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        cx.notify();
+                    })),
+            )
+        })
+        .when(date_from_invalid || date_to_invalid, |row| {
+            row.child(
+                div()
+                    .text_size(text_badge_size())
+                    .text_color(palette.warning.s700)
+                    .child("YYYY-MM-DD 형식으로 입력하세요"),
+            )
+        })
+        .when(date_range_inverted, |row| {
+            row.child(
+                div()
+                    .text_size(text_badge_size())
+                    .text_color(palette.warning.s700)
+                    .child("시작일이 종료일보다 늦어요"),
+            )
+        });
 
     let mut actor_row = h_flex().flex_wrap().gap_1().child(
         Button::new("hist-actor-all")
@@ -3656,26 +3710,56 @@ fn render_history_section(
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.monitoring_state.history_actor.clear();
+                this.monitoring_state.history_page = 0;
                 cx.notify();
             })),
     );
-    for a in actors {
+    for (idx, a) in actors.into_iter().enumerate() {
         let active = st.history_actor == a;
         let label = config_actor_label(&a).to_string();
         let next = a.clone();
         actor_row = actor_row.child(
-            Button::new(SharedString::from(format!("hist-actor-{a}")))
+            Button::new(("hist-actor", idx))
                 .label(label)
                 .xsmall()
                 .map(|b| if active { b.primary() } else { b.outline() })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.monitoring_state.history_actor = next.clone();
+                    this.monitoring_state.history_page = 0;
                     cx.notify();
                 })),
         );
     }
 
-    let mut scope_row = h_flex().flex_wrap().gap_1().child(
+    let scope_count_label = if st.history_scope_search.trim().is_empty() {
+        format!("대상 ({}개)", all_scopes.len())
+    } else {
+        format!("대상 ({} / {}개)", scopes.len(), all_scopes.len())
+    };
+    let scope_header = h_flex()
+        .w_full()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .text_size(text_badge_size())
+                .font_medium()
+                .text_color(palette.text_muted)
+                .child(scope_count_label),
+        )
+        .child(div().w(rems(13.0)).child(Input::new(scope_search_input)))
+        .when(!st.history_scope.is_empty(), |row| {
+            row.child(
+                div()
+                    .text_size(text_badge_size())
+                    .font_medium()
+                    .text_color(palette.primary_scale.s700)
+                    .child(format!("선택됨: {}", st.history_scope)),
+            )
+        });
+
+    let mut scope_chips = h_flex().flex_wrap().gap_1().child(
         Button::new("hist-scope-all")
             .label("전체 대상")
             .xsmall()
@@ -3688,23 +3772,37 @@ fn render_history_section(
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.monitoring_state.history_scope.clear();
+                this.monitoring_state.history_page = 0;
                 cx.notify();
             })),
     );
-    for s in scopes.into_iter().take(12) {
+    for (idx, s) in scopes.into_iter().enumerate() {
         let active = st.history_scope == s;
         let next = s.clone();
-        scope_row = scope_row.child(
-            Button::new(SharedString::from(format!("hist-scope-{s}")))
+        scope_chips = scope_chips.child(
+            Button::new(("hist-scope", idx))
                 .label(s)
                 .xsmall()
                 .map(|b| if active { b.primary() } else { b.outline() })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.monitoring_state.history_scope = next.clone();
+                    this.monitoring_state.history_page = 0;
                     cx.notify();
                 })),
         );
     }
+    let scope_section = v_flex()
+        .w_full()
+        .gap_1p5()
+        .child(scope_header)
+        .child(
+            div()
+                .id("hist-scope-scroll")
+                .w_full()
+                .max_h(rems(8.5))
+                .overflow_y_scrollbar()
+                .child(scope_chips),
+        );
 
     let mut col = v_flex()
         .w_full()
@@ -3768,8 +3866,9 @@ fn render_history_section(
                                 .child(format!("{} / {}개", shown.len(), st.history_rows.len())),
                         ),
                 )
+                .child(custom_date_row)
                 .child(actor_row)
-                .child(scope_row),
+                .child(scope_section),
         );
 
     if let Some(err) = &st.history_error {
@@ -3811,7 +3910,7 @@ fn render_history_section(
                 .child(div().flex_1().child("이전 → 새 값")),
         );
 
-    for row in shown.into_iter().take(200) {
+    for row in page.rows {
         table = table.child(
             h_flex()
                 .w_full()
@@ -3869,7 +3968,87 @@ fn render_history_section(
         );
     }
 
-    col.child(table).into_any_element()
+    let current_page = page.page;
+    let last_page = page.total_pages.saturating_sub(1);
+    let pagination_bar = (page.total_pages > 1).then(|| {
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .rounded_xl()
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.surface)
+            .px_3()
+            .py_2()
+            .child(
+                div()
+                    .text_size(text_badge_size())
+                    .text_color(palette.text_muted)
+                    .child(format!(
+                        "{}–{} / {}개 · {} / {} 페이지",
+                        page.start_index + 1,
+                        page.end_index,
+                        page.total_rows,
+                        page.page + 1,
+                        page.total_pages
+                    )),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("hist-page-first")
+                            .label("처음")
+                            .xsmall()
+                            .outline()
+                            .disabled(!page.has_prev())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.monitoring_state.history_page = 0;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("hist-page-prev")
+                            .label("이전")
+                            .xsmall()
+                            .outline()
+                            .disabled(!page.has_prev())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.monitoring_state.history_page = current_page.saturating_sub(1);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("hist-page-next")
+                            .label("다음")
+                            .xsmall()
+                            .outline()
+                            .disabled(!page.has_next())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.monitoring_state.history_page =
+                                    (current_page + 1).min(last_page);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("hist-page-last")
+                            .label("끝")
+                            .xsmall()
+                            .outline()
+                            .disabled(!page.has_next())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.monitoring_state.history_page = last_page;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    });
+
+    col.child(table)
+        .when_some(pagination_bar, |c, bar| c.child(bar))
+        .into_any_element()
 }
 
 // ------------------------------------------------------------ Shared UI Helpers

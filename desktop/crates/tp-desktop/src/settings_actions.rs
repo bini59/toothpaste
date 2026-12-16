@@ -189,9 +189,7 @@ impl DesktopShell {
             self.project_settings_state.project_id = project_id.to_string();
             self.project_settings_state.project_synced = false;
             self.project_settings_state.repo_synced = false;
-            self.project_settings_state.save_errors.clear();
-            self.project_settings_state.save_notice = None;
-            self.project_settings_state.dry_run_changes = None;
+            self.project_settings_state.save_flow.reset();
             self.project_settings_state.confirm_delete = false;
             self.project_settings_state.delete_error = None;
             self.project_settings_state.notion_preview = None;
@@ -227,9 +225,7 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) {
         self.project_settings_state.section = sec;
-        self.project_settings_state.save_errors.clear();
-        self.project_settings_state.save_notice = None;
-        self.project_settings_state.dry_run_changes = None;
+        self.project_settings_state.save_flow.reset();
         match sec {
             ProjectSettingsSection::Source => {
                 if self.global_settings_state.notion_accounts.is_none() {
@@ -274,9 +270,11 @@ impl DesktopShell {
             self.project_settings_state.selected_repo = repo.to_string();
             self.project_settings_state.repo_synced = false;
             self.project_settings_state.repo_info = None;
-            self.project_settings_state.save_errors.clear();
-            self.project_settings_state.save_notice = None;
-            self.project_settings_state.dry_run_changes = None;
+            self.project_settings_state.save_flow.reset();
+            self.project_settings_state
+                .inputs
+                .repo_dep_filter
+                .update(cx, |s, cx| s.set_value("", _window, cx));
             if !self.project_settings_state.section.is_repo_section() {
                 self.project_settings_state.section = ProjectSettingsSection::RepoBasics;
             }
@@ -333,13 +331,20 @@ impl DesktopShell {
                 .sync_from_global(&draft, window, cx);
             self.global_settings_state.inputs_synced = true;
         }
-        self.global_settings_state.save_errors.clear();
-        self.global_settings_state.save_notice = None;
-        self.global_settings_state.dry_run_changes = None;
+        self.global_settings_state
+            .inputs
+            .hide_project_filter
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.global_settings_state.save_flow.reset();
         cx.notify();
     }
 
-    pub(crate) fn save_global_settings(&mut self, dry_run: bool, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_global_settings_confirm(&mut self, cx: &mut Context<Self>) {
+        self.global_settings_state.save_flow.cancel_confirm();
+        cx.notify();
+    }
+
+    pub(crate) fn validate_global_settings(&mut self, cx: &mut Context<Self>) {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
@@ -348,7 +353,7 @@ impl DesktopShell {
         };
         let num_errs = self.global_settings_state.inputs.validate_numeric_inputs(cx);
         if !num_errs.is_empty() {
-            self.global_settings_state.save_errors = num_errs;
+            self.global_settings_state.save_flow.fail_validation(num_errs);
             cx.notify();
             return;
         }
@@ -357,36 +362,97 @@ impl DesktopShell {
         let o_val = serde_json::to_value(&cfg.config.global).unwrap_or_default();
         let diff = diff_json_object(&d_val, &o_val);
 
-        self.global_settings_state.saving = true;
-        self.global_settings_state.save_errors.clear();
-        self.global_settings_state.save_notice = None;
+        let token = self.global_settings_state.save_flow.begin_dry_run();
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
-            let res = client.post_config_scoped("global", diff, dry_run).await;
+            let res = client.post_config_scoped("global", diff.clone(), true).await;
             let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(Box::new(move |this, cx| {
-                if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                if this.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || !this.global_settings_state.save_flow.is_current(token)
+                {
                     return;
                 }
-                this.global_settings_state.saving = false;
                 match res {
                     Ok(resp) => {
-                        if dry_run {
-                            this.global_settings_state.dry_run_changes = Some(resp.changes);
-                        } else {
-                            this.global_settings_state.dry_run_changes = None;
-                            this.global_settings_state.save_notice = Some(format!(
-                                "저장했어요 ({}개 항목 변경).",
-                                resp.changes.len()
-                            ));
-                            this.load_global_config(cx);
-                            this.refresh_board_state(cx);
-                        }
+                        this.global_settings_state
+                            .save_flow
+                            .finish_dry_run("global", diff, resp.changes);
                     }
                     Err(CoreError::ConfigValidation { errors, .. }) => {
-                        this.global_settings_state.save_errors = errors;
+                        this.global_settings_state.save_flow.fail_validation(errors);
                     }
                     Err(e) => {
-                        this.global_settings_state.save_errors = vec![e.to_string()];
+                        this.global_settings_state
+                            .save_flow
+                            .fail_validation(vec![e.to_string()]);
+                    }
+                }
+                cx.notify();
+            }))));
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_save_global_settings(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let Some(cfg) = &self.global_settings_state.config else {
+            return;
+        };
+        let num_errs = self.global_settings_state.inputs.validate_numeric_inputs(cx);
+        if !num_errs.is_empty() {
+            self.global_settings_state.save_flow.fail_validation(num_errs);
+            cx.notify();
+            return;
+        }
+        let draft = self.global_settings_state.effective_draft(cx);
+        let d_val = serde_json::to_value(&draft).unwrap_or_default();
+        let o_val = serde_json::to_value(&cfg.config.global).unwrap_or_default();
+        let diff = diff_json_object(&d_val, &o_val);
+
+        let (token, scope, payload) = match self
+            .global_settings_state
+            .save_flow
+            .begin_commit("global", &diff)
+        {
+            Ok(v) => v,
+            Err(msg) => {
+                self.global_settings_state
+                    .save_flow
+                    .fail_validation(vec![msg.to_string()]);
+                cx.notify();
+                return;
+            }
+        };
+
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.post_config_scoped(&scope, payload, false).await;
+            let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(Box::new(move |this, cx| {
+                if this.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || !this.global_settings_state.save_flow.is_current(token)
+                {
+                    return;
+                }
+                match res {
+                    Ok(resp) => {
+                        this.global_settings_state.save_flow.finish_commit_ok(format!(
+                            "{}개 항목을 저장했어요 · 이력과 백업에 남았고, 다음 tick부터 적용돼요.",
+                            resp.changes.len()
+                        ));
+                        this.load_global_config(cx);
+                        this.refresh_board_state(cx);
+                    }
+                    Err(CoreError::ConfigValidation { errors, .. }) => {
+                        this.global_settings_state
+                            .save_flow
+                            .finish_commit_err(errors);
+                    }
+                    Err(e) => {
+                        this.global_settings_state
+                            .save_flow
+                            .finish_commit_err(vec![e.to_string()]);
                     }
                 }
                 cx.notify();
@@ -459,13 +525,27 @@ impl DesktopShell {
                 self.project_settings_state.project_synced = true;
             }
         }
-        self.project_settings_state.save_errors.clear();
-        self.project_settings_state.save_notice = None;
-        self.project_settings_state.dry_run_changes = None;
+        if is_repo {
+            self.project_settings_state
+                .inputs
+                .repo_dep_filter
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        } else {
+            self.project_settings_state
+                .inputs
+                .project_repo_filter
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.project_settings_state.save_flow.reset();
         cx.notify();
     }
 
-    pub(crate) fn save_project_settings(&mut self, dry_run: bool, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_project_or_repo_confirm(&mut self, cx: &mut Context<Self>) {
+        self.project_settings_state.save_flow.cancel_confirm();
+        cx.notify();
+    }
+
+    pub(crate) fn validate_project_settings(&mut self, cx: &mut Context<Self>) {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
@@ -476,41 +556,37 @@ impl DesktopShell {
                 draft.notion.as_ref().unwrap_or(&NotionFilters::empty()),
             )
         {
-            self.project_settings_state.save_errors = vec![err.to_string()];
+            self.project_settings_state
+                .save_flow
+                .fail_validation(vec![err.to_string()]);
             cx.notify();
             return;
         }
+        let scope = format!("project.{pid}");
         let val = serde_json::to_value(&draft).unwrap_or_default();
-        self.project_settings_state.saving = true;
-        self.project_settings_state.save_errors.clear();
-        self.project_settings_state.save_notice = None;
+        let token = self.project_settings_state.save_flow.begin_dry_run();
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
-            let res = client
-                .post_config_scoped(&format!("project.{pid}"), val, dry_run)
-                .await;
+            let res = client.post_config_scoped(&scope, val.clone(), true).await;
             let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(Box::new(move |this, cx| {
-                if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                if this.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || !this.project_settings_state.save_flow.is_current(token)
+                {
                     return;
                 }
-                this.project_settings_state.saving = false;
                 match res {
                     Ok(resp) => {
-                        if dry_run {
-                            this.project_settings_state.dry_run_changes = Some(resp.changes);
-                        } else {
-                            this.project_settings_state.dry_run_changes = None;
-                            this.project_settings_state.save_notice =
-                                Some("프로젝트 설정을 저장했어요.".to_string());
-                            this.load_global_config(cx);
-                            this.refresh_sidebar_projects(cx);
-                        }
+                        this.project_settings_state
+                            .save_flow
+                            .finish_dry_run(scope, val, resp.changes);
                     }
                     Err(CoreError::ConfigValidation { errors, .. }) => {
-                        this.project_settings_state.save_errors = errors;
+                        this.project_settings_state.save_flow.fail_validation(errors);
                     }
                     Err(e) => {
-                        this.project_settings_state.save_errors = vec![e.to_string()];
+                        this.project_settings_state
+                            .save_flow
+                            .fail_validation(vec![e.to_string()]);
                     }
                 }
                 cx.notify();
@@ -519,48 +595,166 @@ impl DesktopShell {
         cx.notify();
     }
 
-    pub(crate) fn save_repo_settings(
-        &mut self,
-        repo: &str,
-        dry_run: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn confirm_save_project_settings(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let pid = self.project_settings_state.project_id.clone();
+        let draft = self.project_settings_state.effective_project_draft(cx);
+        if draft.source == "notion"
+            && let Some(err) = validate_notion_filters(
+                draft.notion.as_ref().unwrap_or(&NotionFilters::empty()),
+            )
+        {
+            self.project_settings_state
+                .save_flow
+                .fail_validation(vec![err.to_string()]);
+            cx.notify();
+            return;
+        }
+        let expected_scope = format!("project.{pid}");
+        let val = serde_json::to_value(&draft).unwrap_or_default();
+        let (token, scope, payload) = match self
+            .project_settings_state
+            .save_flow
+            .begin_commit(&expected_scope, &val)
+        {
+            Ok(v) => v,
+            Err(msg) => {
+                self.project_settings_state
+                    .save_flow
+                    .fail_validation(vec![msg.to_string()]);
+                cx.notify();
+                return;
+            }
+        };
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.post_config_scoped(&scope, payload, false).await;
+            let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(Box::new(move |this, cx| {
+                if this.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || !this.project_settings_state.save_flow.is_current(token)
+                {
+                    return;
+                }
+                match res {
+                    Ok(resp) => {
+                        this.project_settings_state
+                            .save_flow
+                            .finish_commit_ok(format!(
+                                "프로젝트 설정 {}개 항목을 저장했어요 · 이력과 백업에 남았고, 다음 tick부터 적용돼요.",
+                                resp.changes.len()
+                            ));
+                        this.load_global_config(cx);
+                        this.refresh_sidebar_projects(cx);
+                    }
+                    Err(CoreError::ConfigValidation { errors, .. }) => {
+                        this.project_settings_state
+                            .save_flow
+                            .finish_commit_err(errors);
+                    }
+                    Err(e) => {
+                        this.project_settings_state
+                            .save_flow
+                            .finish_commit_err(vec![e.to_string()]);
+                    }
+                }
+                cx.notify();
+            }))));
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn validate_repo_settings(&mut self, repo: &str, cx: &mut Context<Self>) {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
         let repo_name = repo.to_string();
+        let scope = format!("repo.{repo_name}");
         let draft = self.project_settings_state.effective_repo_draft(cx);
         let val = serialize_repo_draft(&draft);
-        self.project_settings_state.saving = true;
-        self.project_settings_state.save_errors.clear();
-        self.project_settings_state.save_notice = None;
+        let token = self.project_settings_state.save_flow.begin_dry_run();
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
-            let res = client
-                .post_config_scoped(&format!("repo.{repo_name}"), val, dry_run)
-                .await;
+            let res = client.post_config_scoped(&scope, val.clone(), true).await;
             let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(Box::new(move |this, cx| {
-                if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                if this.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || !this.project_settings_state.save_flow.is_current(token)
+                {
                     return;
                 }
-                this.project_settings_state.saving = false;
                 match res {
                     Ok(resp) => {
-                        if dry_run {
-                            this.project_settings_state.dry_run_changes = Some(resp.changes);
-                        } else {
-                            this.project_settings_state.dry_run_changes = None;
-                            this.project_settings_state.save_notice =
-                                Some(format!("{repo_name} 레포 설정을 저장했어요."));
-                            this.load_global_config(cx);
-                            this.load_repo_info(&repo_name, cx);
-                        }
+                        this.project_settings_state
+                            .save_flow
+                            .finish_dry_run(scope, val, resp.changes);
                     }
                     Err(CoreError::ConfigValidation { errors, .. }) => {
-                        this.project_settings_state.save_errors = errors;
+                        this.project_settings_state.save_flow.fail_validation(errors);
                     }
                     Err(e) => {
-                        this.project_settings_state.save_errors = vec![e.to_string()];
+                        this.project_settings_state
+                            .save_flow
+                            .fail_validation(vec![e.to_string()]);
+                    }
+                }
+                cx.notify();
+            }))));
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_save_repo_settings(&mut self, repo: &str, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let repo_name = repo.to_string();
+        let expected_scope = format!("repo.{repo_name}");
+        let draft = self.project_settings_state.effective_repo_draft(cx);
+        let val = serialize_repo_draft(&draft);
+        let (token, scope, payload) = match self
+            .project_settings_state
+            .save_flow
+            .begin_commit(&expected_scope, &val)
+        {
+            Ok(v) => v,
+            Err(msg) => {
+                self.project_settings_state
+                    .save_flow
+                    .fail_validation(vec![msg.to_string()]);
+                cx.notify();
+                return;
+            }
+        };
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.post_config_scoped(&scope, payload, false).await;
+            let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(Box::new(move |this, cx| {
+                if this.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || !this.project_settings_state.save_flow.is_current(token)
+                {
+                    return;
+                }
+                match res {
+                    Ok(resp) => {
+                        this.project_settings_state
+                            .save_flow
+                            .finish_commit_ok(format!(
+                                "{repo_name} 레포 설정 {}개 항목을 저장했어요 · 이력과 백업에 남았고, 다음 tick부터 적용돼요.",
+                                resp.changes.len()
+                            ));
+                        this.load_global_config(cx);
+                        this.load_repo_info(&repo_name, cx);
+                    }
+                    Err(CoreError::ConfigValidation { errors, .. }) => {
+                        this.project_settings_state
+                            .save_flow
+                            .finish_commit_err(errors);
+                    }
+                    Err(e) => {
+                        this.project_settings_state
+                            .save_flow
+                            .finish_commit_err(vec![e.to_string()]);
                     }
                 }
                 cx.notify();

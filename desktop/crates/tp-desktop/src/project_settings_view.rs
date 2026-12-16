@@ -16,10 +16,11 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, rems,
 };
 use tp_core::{
-    AgentConf, CheckCmd, ConfigChange, ConfigRepoInfo, ConfigState, GardenInterval, GardenMode,
+    AgentConf, CheckCmd, ConfigRepoInfo, ConfigSaveFlow, ConfigState, GardenInterval, GardenMode,
     NotionChoice, NotionFilters, NotionPreview, NotionProperty, Project, ProjectConf,
     ProjectRepoEntry, RepoConf, RepoDeployProd, RepoDeployRule, RepoDeployStaging, RepoDevConf,
-    RepoGardenConf, serialize_repo_draft, validate_notion_filters,
+    RepoGardenConf, project_repo_add_candidates, repo_dependency_candidates, serialize_repo_draft,
+    validate_notion_filters,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -121,6 +122,8 @@ pub struct ProjectSettingsInputs {
     pub garden_max_prs: Entity<InputState>,
     pub garden_min_occ: Entity<InputState>,
     pub garden_min_merged: Entity<InputState>,
+    pub project_repo_filter: Entity<InputState>,
+    pub repo_dep_filter: Entity<InputState>,
 }
 
 impl ProjectSettingsInputs {
@@ -162,6 +165,10 @@ impl ProjectSettingsInputs {
             garden_max_prs: cx.new(|cx| InputState::new(window, cx).placeholder("1")),
             garden_min_occ: cx.new(|cx| InputState::new(window, cx).placeholder("2")),
             garden_min_merged: cx.new(|cx| InputState::new(window, cx).placeholder("1")),
+            project_repo_filter: cx
+                .new(|cx| InputState::new(window, cx).placeholder("추가할 레포 검색...")),
+            repo_dep_filter: cx
+                .new(|cx| InputState::new(window, cx).placeholder("의존 레포 검색...")),
         }
     }
 
@@ -175,6 +182,8 @@ impl ProjectSettingsInputs {
             .unwrap_or_default();
         self.notion_contains_text
             .update(cx, |s, cx| s.set_value(contains, window, cx));
+        self.project_repo_filter
+            .update(cx, |s, cx| s.set_value("", window, cx));
     }
 
     pub fn sync_from_repo(&self, r: &RepoConf, window: &mut Window, cx: &mut App) {
@@ -228,6 +237,8 @@ impl ProjectSettingsInputs {
                 cx,
             )
         });
+        self.repo_dep_filter
+            .update(cx, |s, cx| s.set_value("", window, cx));
         if let Some(dep) = &r.deploy {
             self.deploy_staging_branch.update(cx, |s, cx| {
                 s.set_value(
@@ -417,6 +428,8 @@ impl ProjectSettingsInputs {
             &self.garden_max_prs,
             &self.garden_min_occ,
             &self.garden_min_merged,
+            &self.project_repo_filter,
+            &self.repo_dep_filter,
         ]
     }
 }
@@ -432,10 +445,7 @@ pub struct ProjectSettingsState {
     pub repo_info: Option<ConfigRepoInfo>,
     pub repo_info_loading: bool,
 
-    pub saving: bool,
-    pub save_errors: Vec<String>,
-    pub save_notice: Option<String>,
-    pub dry_run_changes: Option<Vec<ConfigChange>>,
+    pub save_flow: ConfigSaveFlow,
     pub confirm_delete: bool,
     pub delete_error: Option<String>,
 
@@ -466,10 +476,7 @@ impl ProjectSettingsState {
             repo_synced: false,
             repo_info: None,
             repo_info_loading: false,
-            saving: false,
-            save_errors: Vec::new(),
-            save_notice: None,
-            dry_run_changes: None,
+            save_flow: ConfigSaveFlow::default(),
             confirm_delete: false,
             delete_error: None,
             notion_sources: Vec::new(),
@@ -491,10 +498,7 @@ impl ProjectSettingsState {
         self.selected_repo.clear();
         self.repo_synced = false;
         self.repo_info = None;
-        self.saving = false;
-        self.save_errors.clear();
-        self.save_notice = None;
-        self.dry_run_changes = None;
+        self.save_flow.reset();
         self.confirm_delete = false;
         self.delete_error = None;
         self.notion_sources.clear();
@@ -730,14 +734,18 @@ pub fn render_project_settings_view(
             ))
             .into_any_element(),
         ProjectSettingsSection::Repos => {
-            let mut free_repos: Vec<String> = cfg
-                .config
-                .repo
-                .keys()
-                .filter(|name| !ps.project_draft.repos.iter().any(|r| &r.repo == *name))
-                .cloned()
-                .collect();
-            free_repos.sort();
+            let repo_query = ps.inputs.project_repo_filter.read(cx).value().to_string();
+            let total_free_repos = project_repo_add_candidates(
+                cfg.config.repo.keys().map(String::as_str),
+                &ps.project_draft.repos,
+                "",
+            )
+            .len();
+            let free_repos = project_repo_add_candidates(
+                cfg.config.repo.keys().map(String::as_str),
+                &ps.project_draft.repos,
+                &repo_query,
+            );
 
             let mut card = section_card(
                 "연결 레포",
@@ -832,38 +840,62 @@ pub fn render_project_settings_view(
                     }),
                 ));
             }
-            if !free_repos.is_empty() {
+            if total_free_repos > 0 {
+                let shown_count = free_repos.len();
                 card = card.child(setting_row(
                     "등록된 레포 추가",
-                    None,
-                    h_flex()
-                        .gap_1p5()
-                        .flex_wrap()
-                        .children(free_repos.into_iter().take(12).enumerate().map(|(i, name)| {
-                            let n_add = name.clone();
-                            Button::new(format!("proj-repo-add-{i}"))
-                                .secondary()
-                                .small()
-                                .icon(IconName::Plus)
-                                .label(name)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let has_def = this
-                                        .project_settings_state
-                                        .project_draft
-                                        .repos
-                                        .iter()
-                                        .any(|r| r.default.unwrap_or(false));
-                                    this.project_settings_state
-                                        .project_draft
-                                        .repos
-                                        .push(ProjectRepoEntry {
-                                            repo: n_add.clone(),
-                                            role: Some("app".to_string()),
-                                            default: if has_def { None } else { Some(true) },
-                                        });
-                                    cx.notify();
-                                }))
-                        }))
+                    Some(format!("표시 {shown_count} / 전체 {total_free_repos}개")),
+                    v_flex()
+                        .gap_2()
+                        .child(Input::new(&ps.inputs.project_repo_filter))
+                        .child(if free_repos.is_empty() {
+                            div()
+                                .text_size(text_secondary_size())
+                                .text_color(palette.text_muted)
+                                .child("검색 결과가 없어요.")
+                                .into_any_element()
+                        } else {
+                            v_flex()
+                                .id("project-repo-add-candidates-scroll")
+                                .max_h(px(180.0))
+                                .overflow_y_scrollbar()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.grey.s50)
+                                .p_2()
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .flex_wrap()
+                                        .children(free_repos.into_iter().enumerate().map(|(i, name)| {
+                                            let n_add = name.clone();
+                                            Button::new(format!("proj-repo-add-{i}"))
+                                                .secondary()
+                                                .small()
+                                                .icon(IconName::Plus)
+                                                .label(name)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let has_def = this
+                                                        .project_settings_state
+                                                        .project_draft
+                                                        .repos
+                                                        .iter()
+                                                        .any(|r| r.default.unwrap_or(false));
+                                                    this.project_settings_state
+                                                        .project_draft
+                                                        .repos
+                                                        .push(ProjectRepoEntry {
+                                                            repo: n_add.clone(),
+                                                            role: Some("app".to_string()),
+                                                            default: if has_def { None } else { Some(true) },
+                                                        });
+                                                    cx.notify();
+                                                }))
+                                        })),
+                                )
+                                .into_any_element()
+                        })
                         .into_any_element(),
                     palette,
                 ));
@@ -959,9 +991,25 @@ pub fn render_project_settings_view(
         ps.is_project_dirty(cfg, cx)
     };
 
+    let active_pending = if show_save && ps.save_flow.has_active_pending() {
+        if is_repo {
+            let scope = format!("repo.{selected_repo}");
+            let draft = ps.effective_repo_draft(cx);
+            let val = serialize_repo_draft(&draft);
+            ps.save_flow.active_pending_changes(&scope, &val)
+        } else {
+            let scope = format!("project.{}", ps.project_id);
+            let draft = ps.effective_project_draft(cx);
+            let val = serde_json::to_value(&draft).unwrap_or_default();
+            ps.save_flow.active_pending_changes(&scope, &val)
+        }
+    } else {
+        None
+    };
+
     let save_bar = if show_save {
-        let repo_for_save = selected_repo.clone();
-        let repo_for_prev = selected_repo.clone();
+        let repo_for_validate = selected_repo.clone();
+        let repo_for_confirm = selected_repo.clone();
         render_save_bar(
             if is_repo {
                 "repo-settings"
@@ -969,26 +1017,26 @@ pub fn render_project_settings_view(
                 "project-settings"
             },
             dirty,
-            ps.saving,
-            &ps.save_errors,
-            ps.save_notice.as_deref(),
-            ps.dry_run_changes.as_deref(),
+            &ps.save_flow,
+            active_pending,
             palette,
+            theme.typography.mono_family.as_ref(),
             move |this, window, cx| this.reset_project_or_repo_draft(is_repo, window, cx),
             move |this, _, cx| {
                 if is_repo {
-                    this.save_repo_settings(&repo_for_prev, true, cx);
+                    this.validate_repo_settings(&repo_for_validate, cx);
                 } else {
-                    this.save_project_settings(true, cx);
+                    this.validate_project_settings(cx);
                 }
             },
             move |this, _, cx| {
                 if is_repo {
-                    this.save_repo_settings(&repo_for_save, false, cx);
+                    this.confirm_save_repo_settings(&repo_for_confirm, cx);
                 } else {
-                    this.save_project_settings(false, cx);
+                    this.confirm_save_project_settings(cx);
                 }
             },
+            |this, _, cx| this.cancel_project_or_repo_confirm(cx),
             cx,
         )
     } else {
@@ -1706,13 +1754,20 @@ fn render_repo_basics_section(
     let ps = &shell.project_settings_state;
     let auto_setup = ps.repo_draft.auto_setup.unwrap_or(true);
     let deps = ps.repo_draft.depends_on.clone().unwrap_or_default();
-    let others: Vec<String> = cfg
-        .config
-        .repo
-        .keys()
-        .filter(|n| n.as_str() != selected_repo && !deps.contains(*n))
-        .cloned()
-        .collect();
+    let dep_query = ps.inputs.repo_dep_filter.read(cx).value().to_string();
+    let total_others = repo_dependency_candidates(
+        cfg.config.repo.keys().map(String::as_str),
+        selected_repo,
+        &deps,
+        "",
+    )
+    .len();
+    let others = repo_dependency_candidates(
+        cfg.config.repo.keys().map(String::as_str),
+        selected_repo,
+        &deps,
+        &dep_query,
+    );
 
     section_card(
         format!("기본 · {selected_repo}"),
@@ -1814,24 +1869,61 @@ fn render_repo_basics_section(
                     }),
                 ))
             })
-            .when(!others.is_empty(), |col| {
-                col.child(h_flex().gap_1p5().flex_wrap().children(
-                    others.into_iter().take(8).enumerate().map(|(i, name)| {
-                        let n_add = name.clone();
-                        Button::new(format!("repo-dep-add-{i}"))
-                            .secondary()
-                            .small()
-                            .label(format!("+ {name}"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.project_settings_state
-                                    .repo_draft
-                                    .depends_on
-                                    .get_or_insert_with(Vec::new)
-                                    .push(n_add.clone());
-                                cx.notify();
-                            }))
-                    }),
-                ))
+            .when(total_others > 0, |col| {
+                let shown_count = others.len();
+                col.child(
+                    v_flex()
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().flex_1().child(Input::new(&ps.inputs.repo_dep_filter)))
+                                .child(
+                                    div()
+                                        .text_size(text_secondary_size())
+                                        .text_color(palette.text_muted)
+                                        .child(format!("{shown_count} / {total_others}")),
+                                ),
+                        )
+                        .child(if others.is_empty() {
+                            div()
+                                .text_size(text_secondary_size())
+                                .text_color(palette.text_muted)
+                                .child("검색 결과가 없어요.")
+                                .into_any_element()
+                        } else {
+                            v_flex()
+                                .id("repo-dep-candidates-scroll")
+                                .max_h(px(160.0))
+                                .overflow_y_scrollbar()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.grey.s50)
+                                .p_2()
+                                .child(
+                                    h_flex().gap_1p5().flex_wrap().children(
+                                        others.into_iter().enumerate().map(|(i, name)| {
+                                            let n_add = name.clone();
+                                            Button::new(format!("repo-dep-add-{i}"))
+                                                .secondary()
+                                                .small()
+                                                .label(format!("+ {name}"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.project_settings_state
+                                                        .repo_draft
+                                                        .depends_on
+                                                        .get_or_insert_with(Vec::new)
+                                                        .push(n_add.clone());
+                                                    cx.notify();
+                                                }))
+                                        }),
+                                    ),
+                                )
+                                .into_any_element()
+                        }),
+                )
             })
             .into_any_element(),
         palette,

@@ -1,6 +1,6 @@
 use crate::board::{BLOCKED_STAGES, is_overdue, on_board, project_label, ticket_in_project, ticket_repos};
 use crate::types::{DashboardState, Project, PullRequest, Ticket, TicketHistoryDetail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -53,12 +53,47 @@ pub struct TicketTableRow {
     pub repos: Vec<String>,
     pub latest_pr: Option<PullRequest>,
     pub latest_changed: Option<String>,
+    pub done_date: Option<String>,
     pub overdue: bool,
     pub is_done: bool,
 }
 
 pub fn is_ticket_done(ticket: &Ticket) -> bool {
     ticket.stage == "done" || ticket.stage == "closed"
+}
+
+/// Extract a `YYYY-MM-DD` date string from a ticket's `done_at` timestamp (matching web's `done_at.slice(0, 10)`).
+pub fn extract_ticket_done_date(done_at: Option<&str>) -> Option<String> {
+    let trimmed = done_at?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(prefix) = trimmed.get(..10)
+        && NaiveDate::parse_from_str(prefix, "%Y-%m-%d").is_ok()
+    {
+        return Some(prefix.to_string());
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.format("%Y-%m-%d").to_string());
+    }
+    Some(trimmed.to_string())
+}
+
+/// Format a ticket's `done_at` timestamp for table display (`YYYY-MM-DD` or `"-"`).
+pub fn format_ticket_done_date(done_at: Option<&str>) -> String {
+    extract_ticket_done_date(done_at).unwrap_or_else(|| "-".to_string())
+}
+
+/// Prepare a `TicketTableFilter` when navigating from a project board's hidden-done footer link
+/// so that hidden done tickets in the target project are immediately visible.
+pub fn ticket_filter_for_project_all_tickets(base: &TicketTableFilter) -> TicketTableFilter {
+    let mut next = base.clone();
+    next.query.clear();
+    next.project = None;
+    next.repo = None;
+    next.stage = None;
+    next.include_done = true;
+    next
 }
 
 fn stage_sort_rank(stage: &str) -> u8 {
@@ -205,12 +240,14 @@ pub fn build_ticket_table_rows(
                 .max_by_key(|p| p.number)
                 .cloned();
             let latest_changed = latest_changed_at(state, t);
+            let done_date = extract_ticket_done_date(t.done_at.as_deref());
             let overdue = !done && is_overdue(t.due_on.as_deref(), now);
             Some(TicketTableRow {
                 ticket: t.clone(),
                 repos,
                 latest_pr,
                 latest_changed,
+                done_date,
                 overdue,
                 is_done: done,
             })
@@ -581,5 +618,87 @@ mod tests {
         assert_eq!(parsed.ticket.key, "TP-99");
         assert_eq!(parsed.timeline.len(), 2);
         assert_eq!(pending_reply_record_id(&parsed).as_deref(), Some("event:42"));
+    }
+
+    #[test]
+    fn project_all_tickets_filter_includes_stale_done_and_formats_done_at() {
+        let now = DateTime::parse_from_rfc3339("2026-12-15T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let project = Project {
+            id: "toothpaste".to_string(),
+            name: "Toothpaste".to_string(),
+            repos: vec![crate::types::ProjectRepo {
+                name: "toothpaste".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let state = DashboardState {
+            tickets: vec![
+                Ticket {
+                    gid: "t-done".to_string(),
+                    key: "TP-100".to_string(),
+                    name: "Completed long ago".to_string(),
+                    stage: "done".to_string(),
+                    done_at: Some("2026-12-01T14:30:00Z".to_string()),
+                    repo_override: Some("toothpaste".to_string()),
+                    ..Default::default()
+                },
+                Ticket {
+                    gid: "t-open".to_string(),
+                    key: "TP-101".to_string(),
+                    name: "Active ticket".to_string(),
+                    stage: "in_progress".to_string(),
+                    done_at: None,
+                    repo_override: Some("toothpaste".to_string()),
+                    ..Default::default()
+                },
+                Ticket {
+                    gid: "t-other".to_string(),
+                    key: "OTHER-1".to_string(),
+                    name: "Other project done".to_string(),
+                    stage: "done".to_string(),
+                    done_at: Some("2026-12-02T09:00:00Z".to_string()),
+                    repo_override: Some("other-repo".to_string()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Starting from a restrictive filter (include_done = false, stage = Some("blocked")),
+        // navigating via the hidden-done link resets stage/project and enables include_done.
+        let prev_filter = TicketTableFilter {
+            query: "stale-query".to_string(),
+            stage: Some("blocked".to_string()),
+            project: Some("Other".to_string()),
+            repo: Some("other-repo".to_string()),
+            include_done: false,
+            ..Default::default()
+        };
+        let next_filter = ticket_filter_for_project_all_tickets(&prev_filter);
+        assert!(next_filter.include_done);
+        assert!(next_filter.query.is_empty());
+        assert!(next_filter.stage.is_none());
+        assert!(next_filter.project.is_none());
+        assert!(next_filter.repo.is_none());
+
+        let rows = build_ticket_table_rows(&state, Some(&project), &next_filter, now);
+        assert_eq!(rows.len(), 2);
+        let open_row = rows.iter().find(|r| r.ticket.key == "TP-101").unwrap();
+        let done_row = rows.iter().find(|r| r.ticket.key == "TP-100").unwrap();
+        assert_eq!(open_row.done_date, None);
+        assert_eq!(format_ticket_done_date(open_row.done_date.as_deref()), "-");
+        assert_eq!(done_row.done_date.as_deref(), Some("2026-12-01"));
+        assert_eq!(
+            format_ticket_done_date(done_row.done_date.as_deref()),
+            "2026-12-01"
+        );
+        assert_eq!(
+            format_ticket_done_date(Some("2026-12-03T23:59:59+09:00")),
+            "2026-12-03"
+        );
+        assert_eq!(format_ticket_done_date(Some("")), "-");
     }
 }
