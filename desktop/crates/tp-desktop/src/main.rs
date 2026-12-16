@@ -29,9 +29,10 @@ mod ui;
 mod usage_card;
 
 use crate::shell::{
-    DESKTOP_SHELL_KEY_CONTEXT, DesktopShell, OpenCommandPalette, PasteChatClipboard,
-    SwitchProfile1, SwitchProfile2, SwitchProfile3, SwitchProfile4, SwitchProfile5,
-    SwitchProfile6, SwitchProfile7, SwitchProfile8, SwitchProfile9, ZoomIn, ZoomOut, ZoomReset,
+    DESKTOP_SHELL_KEY_CONTEXT, DesktopShell, NavigateBack, NavigateForward, OpenCommandPalette,
+    PasteChatClipboard, SwitchProfile1, SwitchProfile2, SwitchProfile3, SwitchProfile4,
+    SwitchProfile5, SwitchProfile6, SwitchProfile7, SwitchProfile8, SwitchProfile9, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 use crate::theme::{ThemePreference, apply_tp_theme};
 use gpui_kit::component::TitleBar;
@@ -111,6 +112,23 @@ fn chat_paste_key_bindings() -> Vec<KeyBinding> {
     }
 }
 
+fn navigation_history_key_bindings() -> Vec<KeyBinding> {
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            KeyBinding::new("cmd-[", NavigateBack, None),
+            KeyBinding::new("cmd-]", NavigateForward, None),
+        ]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![
+            KeyBinding::new("alt-left", NavigateBack, None),
+            KeyBinding::new("alt-right", NavigateForward, None),
+        ]
+    }
+}
+
 fn profile_switch_key_bindings() -> Vec<KeyBinding> {
     #[cfg(target_os = "macos")]
     {
@@ -158,6 +176,7 @@ fn main() {
         cx.bind_keys(zoom_key_bindings());
         cx.bind_keys(command_palette_key_bindings());
         cx.bind_keys(chat_paste_key_bindings());
+        cx.bind_keys(navigation_history_key_bindings());
         cx.bind_keys(profile_switch_key_bindings());
         apply_tp_theme(ThemePreference::System, DEFAULT_UI_SCALE_PERCENT, None, cx);
 
@@ -181,7 +200,7 @@ fn main() {
 mod tests {
     use super::{
         chat_paste_key_bindings, command_palette_key_bindings, main_window_options,
-        profile_switch_key_bindings, zoom_key_bindings,
+        navigation_history_key_bindings, profile_switch_key_bindings, zoom_key_bindings,
     };
     use gpui_kit::{Bounds, point, px, size};
 
@@ -199,6 +218,12 @@ mod tests {
     fn profile_switch_key_bindings_parse_all_nine_slots_without_panicking() {
         let bindings = profile_switch_key_bindings();
         assert_eq!(bindings.len(), 9);
+    }
+
+    #[test]
+    fn navigation_history_key_bindings_parse_without_panicking() {
+        let bindings = navigation_history_key_bindings();
+        assert_eq!(bindings.len(), 2);
     }
 
     #[test]

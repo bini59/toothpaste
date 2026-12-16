@@ -170,7 +170,7 @@ export default function App({
     [closeMobile, onSelectProfile],
   );
   const { projects, projectsError, nAlerts, notificationSummary, loadProjects } = useDashboardProjects();
-  const { tab, sub } = useHashNavigation(projects, closeMobile);
+  const { tab, sub, canGoBack } = useHashNavigation(projects, closeMobile);
   const proj = parseProjectSub(sub);
   const auto = tab === "automations" ? parseAutomationSub(sub) : null;
   const blockedView = tab === "projects" && proj.section === "blocked";
@@ -448,7 +448,7 @@ export default function App({
           ) : tab === "board" ? (
             <Board s={s} I={I} projects={projects} {...actions} />
           ) : tab === "milestones" ? (
-            <Milestones s={s} I={I} projects={projects} sub={sub} {...actions} onMilestoneDone={onMilestoneDone} onReload={load} />
+            <Milestones s={s} I={I} projects={projects} sub={sub} canGoBack={canGoBack} {...actions} onMilestoneDone={onMilestoneDone} onReload={load} />
           ) : tab === "office" ? (
             <Office s={s} />
           ) : tab === "release" ? (
