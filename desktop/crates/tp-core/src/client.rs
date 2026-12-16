@@ -1,18 +1,46 @@
+use crate::automations::{
+    RoutineBuilderApplyResponse, RoutineBuilderCreateResponse, RoutineBuilderMessagesResponse,
+    RoutineBuilderSendResponse, RoutineBuilderStopResponse, RoutineCreatePayload,
+    RoutineCreateResponse, RoutineDeleteResponse, RoutineDetailResponse, RoutineDraft,
+    RoutineMutationResponse, RoutineRunDetailResponse, RoutineRunNowResponse,
+    RoutineRunStopResponse, RoutineRunsResponse, RoutineUpdatePayload, RoutinesResponse,
+};
 use crate::capabilities::{
     CapabilityReport, EvaluateCapabilitiesOptions, evaluate_server_capabilities,
 };
 use crate::error::CoreError;
+use crate::gardener::{
+    GardenerFindingsResponse, GardenerFindingsUpdateResponse, GardenerOverviewResponse,
+    GardenerProposalApproveResponse, GardenerProposalDismissResponse, GardenerProseAuditResponse,
+    GardenerRunLogResponse, GardenerRunTriggerResponse, GardenerRunsResponse, ReviewFindingStatus,
+};
+use crate::monitoring::{
+    ChatCompactionsResponse, ConfigHistoryResponse, EventsResponse, GuideResponse,
+    MetricMarkRequest, MetricMarker, MetricsReport, SystemJobLog, SystemJobsResponse,
+    TickAutomationsResponse,
+};
 use crate::profile::{ApiClientConfig, is_loopback_url, normalize_profile_url};
+use crate::settings::{
+    AgentAccounts, AgentInstructionFileResponse, AgentLoginState, AgentModelsState, AsanaStatus,
+    ConfigRepoInfo, ConfigSaveResponse, ConfigState, GitHubDevice, GitHubDevicePollResult,
+    GitHubStatus, LanShareResponse, LanStatus, McpMutationRequest, McpServerList, ModeInfo,
+    ModePreviewResponse, ModeStartResponse, NotionAccounts, NotionChoice, NotionConnectResponse,
+    NotionFilters, NotionPreview, NotionProperty, ServerUpdateInfo, ServerUpdateStartResponse,
+    SkillActionRequest, SkillDetail, SkillsInventory, TunnelStatus,
+    extract_config_validation_errors,
+};
 use crate::sse::{ChatStream, DashboardStream, SseStream};
 use crate::types::{
     ApproveRequest, AssignRequest, ChatMessagesResponse, ChatNewResponse, ChatReadAllRequest,
     ChatSendFile, ChatSendResponse, CheckOverrideRequest, ConversationsResponse, DashboardState,
-    DeployRequest, DeviceLoginPollResult, DeviceLoginStart, DropRequest, ExternalMilestoneSubtask,
+    DeployRequest, DevCheck, DevConflict, DevServer, DevStartRequest, DevStartResponse,
+    DeviceLoginPollResult, DeviceLoginStart, DropRequest, ExternalMilestoneSubtask,
     FileTokenResponse, InboxResponse, LanMe, LanMeOutcome, MilestoneDoneRequest,
     NotificationPriority, OkResponse, ProjectsResponse, ReplyRequest, ReviewsResponse, ServerMeta,
     ServerMetaProbe, SkipRequest, TicketHistoryDetail,
 };
-use reqwest::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, HeaderMap, HeaderValue};
+use crate::usage::AgentUsage;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, HeaderMap, HeaderValue, ORIGIN};
 use reqwest::{Method, Response, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -116,6 +144,20 @@ impl TpClient {
         self.send_json(req).await
     }
 
+    async fn post_json_with_origin<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, CoreError> {
+        let mut req = self.build_request(Method::POST, path)?;
+        if let Some(origin) = extract_origin(&self.resolve_url(path))
+            && let Ok(value) = HeaderValue::from_str(&origin)
+        {
+            req = req.header(ORIGIN, value);
+        }
+        self.send_json(req.json(body)).await
+    }
+
     // ------------------------------------------------------------ Meta & Auth
 
     /// Probe `GET /api/meta`; returns `ServerMetaProbe::Legacy` when the server returns HTTP 404.
@@ -176,12 +218,12 @@ impl TpClient {
     }
 
     pub async fn login_start(&self) -> Result<DeviceLoginStart, CoreError> {
-        self.post_json("/api/lan/login", &json!({})).await
+        self.post_json_with_origin("/api/lan/login", &json!({})).await
     }
 
     pub async fn login_poll(&self, pending_id: &str) -> Result<DeviceLoginPollResult, CoreError> {
         let value: Value = self
-            .post_json(
+            .post_json_with_origin(
                 "/api/lan/login/poll",
                 &json!({ "id": pending_id, "return_token": true }),
             )
@@ -348,8 +390,93 @@ impl TpClient {
             .await
     }
 
+    pub async fn dev_check(&self, gid: &str) -> Result<DevCheck, CoreError> {
+        self.post_json("/api/dev/check", &json!({ "gid": gid }))
+            .await
+    }
+
+    pub async fn dev_start(
+        &self,
+        gid: &str,
+        port: Option<u16>,
+        kill: bool,
+    ) -> Result<DevServer, CoreError> {
+        let req = DevStartRequest {
+            gid: gid.to_string(),
+            port,
+            kill,
+        };
+        let resp = self
+            .build_request(Method::POST, "/api/dev/start")?
+            .timeout(Duration::from_secs(30))
+            .json(&req)
+            .send()
+            .await?;
+        let status = resp.status();
+        let body_text = resp.text().await.unwrap_or_default();
+        if status.is_success() {
+            let parsed: DevStartResponse = serde_json::from_str(&body_text)?;
+            return Ok(parsed.server);
+        }
+        if status == StatusCode::CONFLICT
+            && let Ok(val) = serde_json::from_str::<Value>(&body_text)
+            && let Some(conflict_val) = val.get("conflict")
+            && let Ok(conflict) = serde_json::from_value::<DevConflict>(conflict_val.clone())
+        {
+            let message = val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("포트가 이미 사용 중이에요.")
+                .to_string();
+            return Err(CoreError::PortConflict { message, conflict });
+        }
+        Err(api_error_from_body(status, &body_text))
+    }
+
+    pub async fn dev_stop(&self, gid: &str) -> Result<OkResponse, CoreError> {
+        self.post_json("/api/dev/stop", &json!({ "gid": gid }))
+            .await
+    }
+
     pub async fn refresh(&self) -> Result<OkResponse, CoreError> {
         self.post_json("/api/refresh", &json!({})).await
+    }
+
+    pub async fn fetch_agent_usage(&self) -> Result<AgentUsage, CoreError> {
+        self.get_json("/api/agents/usage").await
+    }
+
+    pub async fn fetch_attachment_bytes(
+        &self,
+        url_or_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, CoreError> {
+        let resp = self
+            .build_request(Method::GET, url_or_path)?
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(api_error_from_body(status, &body));
+        }
+        if let Some(len) = resp.content_length()
+            && len as usize > max_bytes
+        {
+            return Err(CoreError::Api {
+                status: status.as_u16(),
+                message: format!("파일 크기가 제한({max_bytes}B)을 초과했어요."),
+            });
+        }
+        let bytes = resp.bytes().await?;
+        if bytes.len() > max_bytes {
+            return Err(CoreError::Api {
+                status: status.as_u16(),
+                message: format!("파일 크기가 제한({max_bytes}B)을 초과했어요."),
+            });
+        }
+        Ok(bytes.to_vec())
     }
 
     // ------------------------------------------------------------ Chat & Inbox
@@ -502,6 +629,776 @@ impl TpClient {
         .await
     }
 
+    async fn post_config_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, CoreError> {
+        let req = self.build_request(Method::POST, path)?.json(body);
+        let resp = req.timeout(Duration::from_secs(30)).send().await?;
+        let status = resp.status();
+        if status == StatusCode::BAD_REQUEST {
+            let text = resp.text().await.unwrap_or_default();
+            let (message, errors) = extract_config_validation_errors(&text);
+            return Err(CoreError::ConfigValidation { message, errors });
+        }
+        parse_json_response(resp).await
+    }
+
+    // ------------------------------------------------------------ Config (/api/config)
+
+    pub async fn fetch_config(&self) -> Result<Value, CoreError> {
+        self.get_json("/api/config").await
+    }
+
+    pub async fn fetch_config_state(&self) -> Result<ConfigState, CoreError> {
+        self.get_json("/api/config").await
+    }
+
+    pub async fn post_config(&self, scope: &str, value: Value) -> Result<Value, CoreError> {
+        self.post_config_json("/api/config", &json!({ "scope": scope, "value": value }))
+            .await
+    }
+
+    pub async fn post_config_scoped(
+        &self,
+        scope: &str,
+        value: Value,
+        dry_run: bool,
+    ) -> Result<ConfigSaveResponse, CoreError> {
+        let body = if dry_run {
+            json!({ "scope": scope, "value": value, "dry_run": true })
+        } else {
+            json!({ "scope": scope, "value": value })
+        };
+        self.post_config_json("/api/config", &body).await
+    }
+
+    pub async fn export_config(&self) -> Result<Value, CoreError> {
+        self.get_json("/api/config/export").await
+    }
+
+    pub async fn import_config(
+        &self,
+        doc: Value,
+        dry_run: bool,
+    ) -> Result<ConfigSaveResponse, CoreError> {
+        let body = if dry_run {
+            json!({ "doc": doc, "dry_run": true })
+        } else {
+            json!({ "doc": doc })
+        };
+        self.post_config_json("/api/config/import", &body).await
+    }
+
+    pub async fn fetch_agent_models(&self, refresh: bool) -> Result<AgentModelsState, CoreError> {
+        let path = if refresh {
+            "/api/config/agent-models?refresh=1"
+        } else {
+            "/api/config/agent-models"
+        };
+        self.get_json(path).await
+    }
+
+    pub async fn fetch_repo_info(&self, repo: &str) -> Result<ConfigRepoInfo, CoreError> {
+        let path = format_query_path("/api/config/repo-info", &[("repo", repo)])?;
+        self.get_json(&path).await
+    }
+
+    pub async fn start_repo_check_run(&self, repo: &str) -> Result<Value, CoreError> {
+        self.post_config_json("/api/config/check-run", &json!({ "repo": repo }))
+            .await
+    }
+
+    pub async fn fetch_repo_check_log(
+        &self,
+        run_id: i64,
+        name: Option<&str>,
+    ) -> Result<String, CoreError> {
+        let run_str = run_id.to_string();
+        let mut params = vec![("run", run_str.as_str())];
+        if let Some(check_name) = name.filter(|s| !s.is_empty()) {
+            params.push(("name", check_name));
+        }
+        let path = format_query_path("/api/config/check-log", &params)?;
+        let val: Value = self.get_json(&path).await?;
+        Ok(val
+            .get("log")
+            .and_then(Value::as_str)
+            .unwrap_or("(로그 없음)")
+            .to_string())
+    }
+
+    pub async fn fetch_agent_instruction_files(
+        &self,
+        repo: Option<&str>,
+    ) -> Result<Vec<String>, CoreError> {
+        let path = match repo.filter(|r| !r.is_empty()) {
+            Some(r) => format_query_path("/api/config/agent-instruction-file", &[("repo", r)])?,
+            None => "/api/config/agent-instruction-file".to_string(),
+        };
+        let val: Value = self.get_json(&path).await?;
+        Ok(val
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    pub async fn fetch_agent_instruction_file(
+        &self,
+        repo: Option<&str>,
+        file: &str,
+    ) -> Result<AgentInstructionFileResponse, CoreError> {
+        let mut params = Vec::new();
+        if let Some(r) = repo.filter(|r| !r.is_empty()) {
+            params.push(("repo", r));
+        }
+        params.push(("file", file));
+        let path = format_query_path("/api/config/agent-instruction-file", &params)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn save_agent_instruction_file(
+        &self,
+        repo: Option<&str>,
+        file: &str,
+        content: &str,
+        revision: &str,
+    ) -> Result<AgentInstructionFileResponse, CoreError> {
+        let mut body = json!({
+            "file": file,
+            "content": content,
+            "revision": revision,
+        });
+        if let Some(r) = repo.filter(|r| !r.is_empty()) {
+            body["repo"] = json!(r);
+        }
+        self.post_config_json("/api/config/agent-instruction-file", &body)
+            .await
+    }
+
+    pub async fn set_gardener_global_enabled(&self, enabled: bool) -> Result<Value, CoreError> {
+        self.post_config("global", json!({ "garden": { "enabled": enabled } }))
+            .await
+    }
+
+    // ------------------------------------------------------------ Agent Accounts, Skills & MCP
+
+    pub async fn fetch_agent_accounts(&self, refresh: bool) -> Result<AgentAccounts, CoreError> {
+        let path = if refresh {
+            "/api/agents/accounts?refresh=1"
+        } else {
+            "/api/agents/accounts"
+        };
+        self.get_json(path).await
+    }
+
+    pub async fn start_agent_login(&self, tool: &str) -> Result<AgentLoginState, CoreError> {
+        self.post_json(&format!("/api/agents/{tool}/login"), &json!({}))
+            .await
+    }
+
+    pub async fn poll_agent_login(&self, tool: &str) -> Result<AgentLoginState, CoreError> {
+        self.get_json(&format!("/api/agents/{tool}/login")).await
+    }
+
+    pub async fn cancel_agent_login(&self, tool: &str) -> Result<OkResponse, CoreError> {
+        self.post_json(&format!("/api/agents/{tool}/login/cancel"), &json!({}))
+            .await
+    }
+
+    pub async fn submit_agent_login_code(
+        &self,
+        tool: &str,
+        code: &str,
+    ) -> Result<OkResponse, CoreError> {
+        self.post_json(
+            &format!("/api/agents/{tool}/login/code"),
+            &json!({ "code": code }),
+        )
+        .await
+    }
+
+    pub async fn save_agent_token(&self, tool: &str, token: &str) -> Result<OkResponse, CoreError> {
+        self.post_json(
+            &format!("/api/agents/{tool}/token"),
+            &json!({ "token": token }),
+        )
+        .await
+    }
+
+    pub async fn save_agent_apikey(&self, tool: &str, key: &str) -> Result<OkResponse, CoreError> {
+        self.post_json(
+            &format!("/api/agents/{tool}/apikey"),
+            &json!({ "key": key }),
+        )
+        .await
+    }
+
+    pub async fn logout_agent(&self, tool: &str) -> Result<OkResponse, CoreError> {
+        self.post_json(&format!("/api/agents/{tool}/logout"), &json!({}))
+            .await
+    }
+
+    pub async fn fetch_skills(
+        &self,
+        agent: &str,
+        repo: Option<&str>,
+    ) -> Result<SkillsInventory, CoreError> {
+        let mut params = vec![("agent", agent)];
+        if let Some(r) = repo.filter(|r| !r.is_empty()) {
+            params.push(("repo", r));
+        }
+        let path = format_query_path("/api/agents/skills", &params)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_skill_detail(
+        &self,
+        agent: &str,
+        repo: Option<&str>,
+        location: &str,
+        name: &str,
+        enabled: bool,
+    ) -> Result<SkillDetail, CoreError> {
+        let enabled_str = enabled.to_string();
+        let mut params = vec![
+            ("agent", agent),
+            ("location", location),
+            ("name", name),
+            ("enabled", enabled_str.as_str()),
+        ];
+        if let Some(r) = repo.filter(|r| !r.is_empty()) {
+            params.push(("repo", r));
+        }
+        let path = format_query_path("/api/agents/skills", &params)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn mutate_skill(&self, req: &SkillActionRequest) -> Result<Value, CoreError> {
+        self.post_json("/api/agents/skills", req).await
+    }
+
+    pub async fn fetch_mcp_servers(
+        &self,
+        tool: &str,
+        repo: &str,
+        claude_local: bool,
+    ) -> Result<McpServerList, CoreError> {
+        let cl = if claude_local { "1" } else { "0" };
+        let path = format_query_path(
+            "/api/agents/mcp",
+            &[("tool", tool), ("repo", repo), ("claude_local", cl)],
+        )?;
+        self.get_json(&path).await
+    }
+
+    pub async fn mutate_mcp_server(
+        &self,
+        req: &McpMutationRequest,
+    ) -> Result<McpServerList, CoreError> {
+        self.post_json("/api/agents/mcp", req).await
+    }
+
+    // ------------------------------------------------------------ GitHub / Asana / Notion
+
+    pub async fn fetch_github_status(&self) -> Result<GitHubStatus, CoreError> {
+        self.get_json("/api/github/status").await
+    }
+
+    pub async fn start_github_device(&self) -> Result<GitHubDevice, CoreError> {
+        self.post_json("/api/github/device", &json!({})).await
+    }
+
+    pub async fn poll_github_device(&self) -> Result<GitHubDevicePollResult, CoreError> {
+        self.post_json("/api/github/device/poll", &json!({})).await
+    }
+
+    pub async fn disconnect_github(&self) -> Result<OkResponse, CoreError> {
+        self.post_json("/api/github/disconnect", &json!({})).await
+    }
+
+    pub async fn fetch_asana_status(&self) -> Result<AsanaStatus, CoreError> {
+        self.get_json("/api/asana/status").await
+    }
+
+    pub async fn save_asana_token(&self, token: &str) -> Result<OkResponse, CoreError> {
+        self.post_json("/api/asana/token", &json!({ "token": token }))
+            .await
+    }
+
+    pub async fn disconnect_asana(&self) -> Result<OkResponse, CoreError> {
+        self.post_json("/api/asana/disconnect", &json!({})).await
+    }
+
+    pub async fn fetch_notion_accounts(&self) -> Result<NotionAccounts, CoreError> {
+        self.post_json("/api/notion/accounts", &json!({})).await
+    }
+
+    pub async fn start_notion_connect(&self) -> Result<NotionConnectResponse, CoreError> {
+        self.post_json("/api/notion/connect", &json!({})).await
+    }
+
+    pub async fn fetch_notion_sources(
+        &self,
+        connection_id: &str,
+    ) -> Result<Vec<NotionChoice>, CoreError> {
+        self.post_json(
+            "/api/notion/sources",
+            &json!({ "connection_id": connection_id }),
+        )
+        .await
+    }
+
+    pub async fn fetch_notion_people(
+        &self,
+        connection_id: &str,
+    ) -> Result<Vec<NotionChoice>, CoreError> {
+        self.post_json(
+            "/api/notion/people",
+            &json!({ "connection_id": connection_id }),
+        )
+        .await
+    }
+
+    pub async fn fetch_notion_properties(
+        &self,
+        connection_id: &str,
+        data_source_id: &str,
+    ) -> Result<Vec<NotionProperty>, CoreError> {
+        self.post_json(
+            "/api/notion/properties",
+            &json!({ "connection_id": connection_id, "data_source_id": data_source_id }),
+        )
+        .await
+    }
+
+    pub async fn fetch_notion_rows(
+        &self,
+        connection_id: &str,
+        data_source_id: &str,
+    ) -> Result<Vec<NotionChoice>, CoreError> {
+        self.post_json(
+            "/api/notion/rows",
+            &json!({ "connection_id": connection_id, "data_source_id": data_source_id }),
+        )
+        .await
+    }
+
+    pub async fn preview_notion_tickets(
+        &self,
+        project_id: &str,
+        notion: &NotionFilters,
+        repos: &[String],
+    ) -> Result<NotionPreview, CoreError> {
+        self.post_json(
+            "/api/notion/preview",
+            &json!({ "project_id": project_id, "notion": notion, "repos": repos }),
+        )
+        .await
+    }
+
+    // ------------------------------------------------------------ Server Update / LAN / Mode
+
+    pub async fn fetch_server_update(
+        &self,
+        since: Option<u64>,
+    ) -> Result<ServerUpdateInfo, CoreError> {
+        let path = match since {
+            Some(s) => {
+                let s_str = s.to_string();
+                format_query_path("/api/update", &[("since", s_str.as_str())])?
+            }
+            None => "/api/update".to_string(),
+        };
+        self.get_json(&path).await
+    }
+
+    pub async fn check_server_update(&self) -> Result<ServerUpdateInfo, CoreError> {
+        self.post_json("/api/update/check", &json!({})).await
+    }
+
+    pub async fn start_server_update(&self) -> Result<ServerUpdateStartResponse, CoreError> {
+        self.post_json("/api/update", &json!({})).await
+    }
+
+    pub async fn fetch_lan_status(&self) -> Result<LanStatus, CoreError> {
+        self.get_json("/api/lan/status").await
+    }
+
+    pub async fn update_lan_share(
+        &self,
+        enabled: bool,
+        org: &str,
+    ) -> Result<LanShareResponse, CoreError> {
+        self.post_json("/api/lan/share", &json!({ "enabled": enabled, "org": org }))
+            .await
+    }
+
+    pub async fn delete_lan_session(&self, id: i64) -> Result<OkResponse, CoreError> {
+        self.post_json("/api/lan/sessions/delete", &json!({ "id": id }))
+            .await
+    }
+
+    pub async fn fetch_lan_tunnel(&self) -> Result<TunnelStatus, CoreError> {
+        self.get_json("/api/lan/tunnel").await
+    }
+
+    pub async fn fetch_mode_info(&self, since: Option<u64>) -> Result<ModeInfo, CoreError> {
+        let path = match since {
+            Some(s) => {
+                let s_str = s.to_string();
+                format_query_path("/api/mode", &[("since", s_str.as_str())])?
+            }
+            None => "/api/mode".to_string(),
+        };
+        self.get_json(&path).await
+    }
+
+    pub async fn preview_mode_switch(
+        &self,
+        to: &str,
+        admins: Option<&str>,
+    ) -> Result<ModePreviewResponse, CoreError> {
+        let mut body = json!({ "to": to });
+        if let Some(a) = admins.map(str::trim).filter(|s| !s.is_empty()) {
+            body["admins"] = json!(a);
+        }
+        self.post_json("/api/mode/preview", &body).await
+    }
+
+    pub async fn start_mode_switch(
+        &self,
+        to: &str,
+        admins: Option<&str>,
+    ) -> Result<ModeStartResponse, CoreError> {
+        let mut body = json!({ "to": to });
+        if let Some(a) = admins.map(str::trim).filter(|s| !s.is_empty()) {
+            body["admins"] = json!(a);
+        }
+        self.post_json("/api/mode", &body).await
+    }
+
+    // ------------------------------------------------------------ Automations / Routines
+
+    pub async fn fetch_routines(
+        &self,
+        enabled: Option<bool>,
+        project_id: Option<&str>,
+    ) -> Result<RoutinesResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(en) = enabled {
+            params.push(("enabled", en.to_string()));
+        }
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("project_id", pid.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/routines", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_routine_detail(
+        &self,
+        id: &str,
+        limit: Option<u32>,
+    ) -> Result<RoutineDetailResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = vec![("id", id.to_string())];
+        if let Some(lim) = limit {
+            params.push(("limit", lim.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/routines/detail", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn create_routine(
+        &self,
+        payload: &RoutineCreatePayload,
+    ) -> Result<RoutineCreateResponse, CoreError> {
+        self.post_json("/api/routines", payload).await
+    }
+
+    pub async fn update_routine(
+        &self,
+        payload: &RoutineUpdatePayload,
+    ) -> Result<RoutineMutationResponse, CoreError> {
+        self.post_json("/api/routines/update", payload).await
+    }
+
+    pub async fn toggle_routine(
+        &self,
+        id: &str,
+        enabled: Option<bool>,
+    ) -> Result<RoutineMutationResponse, CoreError> {
+        let body = match enabled {
+            Some(en) => json!({ "id": id, "enabled": en }),
+            None => json!({ "id": id }),
+        };
+        self.post_json("/api/routines/toggle", &body).await
+    }
+
+    pub async fn delete_routine(&self, id: &str) -> Result<RoutineDeleteResponse, CoreError> {
+        self.post_json("/api/routines/delete", &json!({ "id": id }))
+            .await
+    }
+
+    pub async fn run_routine_now(&self, id: &str) -> Result<RoutineRunNowResponse, CoreError> {
+        self.post_json("/api/routines/run", &json!({ "id": id }))
+            .await
+    }
+
+    pub async fn fetch_routine_runs(
+        &self,
+        routine_id: Option<&str>,
+        status: Option<&str>,
+        limit: Option<u32>,
+        offset: Option<u32>,
+    ) -> Result<RoutineRunsResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(rid) = routine_id.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("routine_id", rid.to_string()));
+        }
+        if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("status", st.to_string()));
+        }
+        if let Some(lim) = limit {
+            params.push(("limit", lim.to_string()));
+        }
+        if let Some(off) = offset {
+            params.push(("offset", off.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/routines/runs", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_routine_run_detail(
+        &self,
+        id: i64,
+        tail_bytes: Option<u64>,
+    ) -> Result<RoutineRunDetailResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = vec![("id", id.to_string())];
+        if let Some(tb) = tail_bytes {
+            params.push(("tail_bytes", tb.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/routines/run-detail", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn stop_routine_run(&self, id: i64) -> Result<RoutineRunStopResponse, CoreError> {
+        self.post_json("/api/routines/run-stop", &json!({ "id": id }))
+            .await
+    }
+
+    pub async fn create_routine_builder(
+        &self,
+        routine_id: Option<&str>,
+    ) -> Result<RoutineBuilderCreateResponse, CoreError> {
+        let body = match routine_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(rid) => json!({ "routine_id": rid }),
+            None => json!({}),
+        };
+        self.post_json("/api/routines/builder/create", &body).await
+    }
+
+    pub async fn fetch_routine_builder_messages(
+        &self,
+        id: &str,
+    ) -> Result<RoutineBuilderMessagesResponse, CoreError> {
+        let path = format_query_path("/api/routines/builder/messages", &[("id", id)])?;
+        self.get_json(&path).await
+    }
+
+    pub async fn send_routine_builder_message(
+        &self,
+        id: &str,
+        text: &str,
+    ) -> Result<RoutineBuilderSendResponse, CoreError> {
+        self.post_json("/api/routines/builder/send", &json!({ "id": id, "text": text }))
+            .await
+    }
+
+    pub async fn stop_routine_builder(
+        &self,
+        id: &str,
+    ) -> Result<RoutineBuilderStopResponse, CoreError> {
+        self.post_json("/api/routines/builder/stop", &json!({ "id": id }))
+            .await
+    }
+
+    pub async fn apply_routine_builder(
+        &self,
+        id: &str,
+        overrides: Option<&RoutineDraft>,
+        run_now: bool,
+    ) -> Result<RoutineBuilderApplyResponse, CoreError> {
+        let mut body = serde_json::Map::new();
+        body.insert("id".to_string(), json!(id));
+        body.insert("run_now".to_string(), json!(run_now));
+        if let Some(ov) = overrides {
+            body.insert("overrides".to_string(), serde_json::to_value(ov)?);
+        }
+        self.post_json("/api/routines/builder/apply", &Value::Object(body))
+            .await
+    }
+
+    // ------------------------------------------------------------ Codebase Gardener
+
+    pub async fn fetch_gardener_overview(
+        &self,
+        repo: Option<&str>,
+        status: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<GardenerOverviewResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(r) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("repo", r.to_string()));
+        }
+        if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("status", st.to_string()));
+        }
+        if let Some(lim) = limit {
+            params.push(("limit", lim.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/gardener", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_gardener_runs(
+        &self,
+        repo: Option<&str>,
+        status: Option<&str>,
+        limit: Option<u32>,
+        offset: Option<u32>,
+    ) -> Result<GardenerRunsResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(r) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("repo", r.to_string()));
+        }
+        if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("status", st.to_string()));
+        }
+        if let Some(lim) = limit {
+            params.push(("limit", lim.to_string()));
+        }
+        if let Some(off) = offset {
+            params.push(("offset", off.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/gardener/runs", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_gardener_run_log(
+        &self,
+        id: i64,
+        tail_bytes: Option<u64>,
+    ) -> Result<GardenerRunLogResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = vec![("id", id.to_string())];
+        if let Some(tb) = tail_bytes {
+            params.push(("tail_bytes", tb.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/gardener/run-log", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_gardener_findings(
+        &self,
+        repo: Option<&str>,
+        status: Option<&str>,
+        category: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<GardenerFindingsResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(r) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("repo", r.to_string()));
+        }
+        if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("status", st.to_string()));
+        }
+        if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("category", cat.to_string()));
+        }
+        if let Some(lim) = limit {
+            params.push(("limit", lim.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/gardener/findings", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn update_gardener_findings(
+        &self,
+        ids: &[i64],
+        status: ReviewFindingStatus,
+        encoded_by: Option<&str>,
+    ) -> Result<GardenerFindingsUpdateResponse, CoreError> {
+        let mut body = serde_json::Map::new();
+        body.insert("ids".to_string(), json!(ids));
+        body.insert("status".to_string(), json!(status.as_str()));
+        if let Some(enc) = encoded_by {
+            body.insert("encoded_by".to_string(), json!(enc));
+        }
+        self.post_json("/api/gardener/findings/update", &Value::Object(body))
+            .await
+    }
+
+    pub async fn trigger_gardener_run(
+        &self,
+        repo: &str,
+        force: bool,
+    ) -> Result<GardenerRunTriggerResponse, CoreError> {
+        self.post_json("/api/gardener/run", &json!({ "repo": repo, "force": force }))
+            .await
+    }
+
+    pub async fn trigger_gardener_prose_audit(
+        &self,
+        repo: &str,
+        force: bool,
+    ) -> Result<GardenerProseAuditResponse, CoreError> {
+        let body = if force {
+            json!({ "repo": repo, "force": true })
+        } else {
+            json!({ "repo": repo })
+        };
+        self.post_json("/api/gardener/prose-audit", &body).await
+    }
+
+    pub async fn approve_gardener_proposal(
+        &self,
+        id: i64,
+    ) -> Result<GardenerProposalApproveResponse, CoreError> {
+        self.post_json("/api/gardener/proposals/approve", &json!({ "id": id }))
+            .await
+    }
+
+    pub async fn dismiss_gardener_proposal(
+        &self,
+        id: i64,
+        reason: &str,
+        mark_findings_wontfix: bool,
+    ) -> Result<GardenerProposalDismissResponse, CoreError> {
+        let mut body = serde_json::Map::new();
+        body.insert("id".to_string(), json!(id));
+        body.insert("reason".to_string(), json!(reason));
+        if mark_findings_wontfix {
+            body.insert("mark_findings_wontfix".to_string(), json!(true));
+        }
+        self.post_json("/api/gardener/proposals/dismiss", &Value::Object(body))
+            .await
+    }
+
     // ------------------------------------------------------------ SSE Streams
 
     async fn open_sse(&self, path: &str) -> Result<SseStream, CoreError> {
@@ -517,6 +1414,87 @@ impl TpClient {
             return Err(api_error_from_body(status, &body));
         }
         Ok(SseStream::from_response(resp))
+    }
+
+    // ------------------------------------------------------------ Monitoring, Office & Help
+
+    pub async fn fetch_metrics(
+        &self,
+        granularity: Option<&str>,
+        marker: Option<i64>,
+        days: Option<i64>,
+    ) -> Result<MetricsReport, CoreError> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(g) = granularity.filter(|s| !s.is_empty()) {
+            params.push(("granularity", g.to_string()));
+        }
+        if let Some(m) = marker {
+            params.push(("marker", m.to_string()));
+        }
+        if let Some(d) = days {
+            params.push(("days", d.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/metrics", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn create_metric_marker(&self, label: &str) -> Result<MetricMarker, CoreError> {
+        let req = MetricMarkRequest {
+            label: label.to_string(),
+        };
+        self.post_json("/api/metrics/mark", &req).await
+    }
+
+    pub async fn fetch_chat_compactions(
+        &self,
+        days: &str,
+    ) -> Result<ChatCompactionsResponse, CoreError> {
+        let path = format_query_path("/api/chat/compactions", &[("days", days)])?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_events(&self) -> Result<EventsResponse, CoreError> {
+        self.get_json("/api/events").await
+    }
+
+    pub async fn fetch_tick_automations(&self) -> Result<TickAutomationsResponse, CoreError> {
+        self.get_json("/api/automations").await
+    }
+
+    pub async fn fetch_system_automations(&self) -> Result<SystemJobsResponse, CoreError> {
+        self.get_json("/api/system-automations").await
+    }
+
+    pub async fn fetch_system_automation_log(
+        &self,
+        id: &str,
+        index: usize,
+    ) -> Result<SystemJobLog, CoreError> {
+        let idx = index.to_string();
+        let path = format_query_path("/api/system-automations/log", &[("id", id), ("i", &idx)])?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_config_history(
+        &self,
+        scope: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<ConfigHistoryResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(s) = scope.filter(|s| !s.is_empty()) {
+            params.push(("scope", s.to_string()));
+        }
+        if let Some(l) = limit {
+            params.push(("limit", l.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/config/history", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_guide(&self) -> Result<GuideResponse, CoreError> {
+        self.get_json("/api/guide").await
     }
 
     pub async fn connect_dashboard_stream(&self) -> Result<DashboardStream, CoreError> {
@@ -535,6 +1513,16 @@ impl TpClient {
         let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let path = format_query_path("/api/chat/stream", &pairs)?;
         Ok(ChatStream::new(self.open_sse(&path).await?))
+    }
+}
+
+fn extract_origin(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url).ok()?;
+    let origin = parsed.origin();
+    if origin.is_tuple() {
+        Some(origin.ascii_serialization())
+    } else {
+        None
     }
 }
 

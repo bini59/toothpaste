@@ -1,33 +1,126 @@
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
-use crate::ui::{PillTone, format_relative_time, pill_badge, server_color_badge};
+use crate::ui::{PillTone, format_relative_time, pill_badge, text_secondary_size};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
     Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    AnyElement, Context, Entity, Image, ImageFormat, InteractiveElement as _, IntoElement,
+    MouseButton, ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, div, hsla, img, prelude::FluentBuilder as _, px, rems,
 };
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use tokio::task::AbortHandle;
 use tp_core::{
-    ChatLiveTurn, ChatMessage, ChatMessagesResponse, ChatStreamConnection, ChatToolStatus,
-    Conversation, MarkdownSegment, Project, ServerProfile, encode_hash_segment,
-    has_web_only_features, parse_markdown_segments, profile_web_url,
+    ChatAttachment, ChatLiveTurn, ChatMessage, ChatMessagesResponse, ChatStreamConnection,
+    ChatToolStatus, Conversation, DraftAttachment, HtmlArtifactKind, MarkdownSegment, Project,
+    ServerProfile, encode_hash_segment, format_artifact_size, html_artifact_kind,
+    is_html_artifact_attachment, parse_markdown_segments, profile_web_url,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingProjectsTarget {
+    pub project_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub select_for_chat: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectsLoadedAction {
+    Ignore,
+    None,
+    SelectProject {
+        project_id: String,
+        target_conversation_id: Option<String>,
+    },
+    ClearSelection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConversationsLoadedAction {
+    Ignore,
+    None,
+    SelectConversation(String),
+    ClearConversation,
+}
+
+#[derive(Debug, Clone)]
+pub enum CachedAttachmentImage {
+    Loading,
+    Ready {
+        image: Arc<Image>,
+        bytes: Vec<u8>,
+    },
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum CachedArtifactSource {
+    Loading,
+    Ready(String),
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageViewerEntry {
+    pub name: String,
+    pub image: Arc<Image>,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageViewerModal {
+    pub items: Vec<ImageViewerEntry>,
+    pub index: usize,
+}
+
+pub fn image_format_from_mime_or_name(content_type: &str, name: &str) -> ImageFormat {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match mime.as_str() {
+        "image/png" => return ImageFormat::Png,
+        "image/jpeg" | "image/jpg" => return ImageFormat::Jpeg,
+        "image/webp" => return ImageFormat::Webp,
+        "image/gif" => return ImageFormat::Gif,
+        "image/bmp" => return ImageFormat::Bmp,
+        "image/tiff" => return ImageFormat::Tiff,
+        _ => {}
+    }
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        ImageFormat::Jpeg
+    } else if lower.ends_with(".webp") {
+        ImageFormat::Webp
+    } else if lower.ends_with(".gif") {
+        ImageFormat::Gif
+    } else if lower.ends_with(".bmp") {
+        ImageFormat::Bmp
+    } else {
+        ImageFormat::Png
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct ChatViewState {
     pub loaded_profile_id: Option<String>,
     pub projects_req_seq: u64,
+    pub pending_projects_target: Option<PendingProjectsTarget>,
     pub projects: Vec<Project>,
     pub projects_loading: bool,
     pub projects_error: Option<String>,
     pub selected_project_id: Option<String>,
 
+    pub conversations_req_seq: u64,
+    pub pending_conversation_target: Option<String>,
     pub conversations: Vec<Conversation>,
     pub conversations_loading: bool,
     pub conversations_error: Option<String>,
@@ -46,6 +139,23 @@ pub struct ChatViewState {
     pub send_error: Option<String>,
     pub creating_conversation: bool,
     pub stopping: bool,
+
+    // Conversation management (rename / delete)
+    pub renaming_conversation_id: Option<String>,
+    pub rename_busy: bool,
+    pub confirm_delete_conversation_id: Option<String>,
+    pub delete_busy: bool,
+
+    // Draft attachments & preview images
+    pub draft_attachments: Vec<DraftAttachment>,
+    pub draft_images: Vec<Option<Arc<Image>>>,
+
+    // Remote attachment caches & modals
+    pub cached_images: HashMap<String, CachedAttachmentImage>,
+    pub cached_artifacts: HashMap<String, CachedArtifactSource>,
+    pub expanded_artifact_code: HashSet<String>,
+    pub image_viewer: Option<ImageViewerModal>,
+    pub attachment_notice: Option<String>,
 }
 
 impl Drop for ChatViewState {
@@ -76,14 +186,204 @@ impl ChatViewState {
             && self.live_turn.is_none()
     }
 
+    pub fn clear_pending_navigation(&mut self) {
+        self.pending_projects_target = None;
+        self.pending_conversation_target = None;
+    }
+
+    pub fn clear_transient_ui(&mut self) {
+        self.renaming_conversation_id = None;
+        self.rename_busy = false;
+        self.confirm_delete_conversation_id = None;
+        self.delete_busy = false;
+        self.image_viewer = None;
+        self.attachment_notice = None;
+        self.expanded_artifact_code.clear();
+    }
+
+    pub fn begin_projects_load(
+        &mut self,
+        target_project_id: Option<String>,
+        target_conversation_id: Option<String>,
+        select_for_chat: bool,
+    ) -> u64 {
+        if select_for_chat || target_project_id.is_some() || target_conversation_id.is_some() {
+            self.pending_projects_target = Some(PendingProjectsTarget {
+                project_id: target_project_id,
+                conversation_id: target_conversation_id,
+                select_for_chat,
+            });
+        }
+        self.projects_req_seq = self.projects_req_seq.wrapping_add(1);
+        self.projects_loading = true;
+        self.projects_error = None;
+        self.projects_req_seq
+    }
+
+    pub fn resolve_projects_loaded(
+        &mut self,
+        active_profile_id: Option<&str>,
+        event_profile_id: &str,
+        req_seq: u64,
+        route_chat_target: Option<(&str, Option<&str>)>,
+        result: Result<Vec<Project>, String>,
+    ) -> ProjectsLoadedAction {
+        if active_profile_id != Some(event_profile_id) || self.projects_req_seq != req_seq {
+            return ProjectsLoadedAction::Ignore;
+        }
+        self.projects_loading = false;
+        match result {
+            Ok(projects) => {
+                self.loaded_profile_id = Some(event_profile_id.to_string());
+                self.projects_error = None;
+                let pending = self.pending_projects_target.take();
+                let select_for_chat = pending.as_ref().is_some_and(|p| p.select_for_chat);
+                let pending_pid = pending.as_ref().and_then(|p| p.project_id.clone());
+                let pending_cid = pending.and_then(|p| p.conversation_id);
+                let active_chat_route_pid = route_chat_target.map(|(pid, _)| pid.to_string());
+                let active_chat_route_cid =
+                    route_chat_target.and_then(|(_, cid)| cid.map(str::to_string));
+                let should_select = select_for_chat || active_chat_route_pid.is_some();
+                let chosen = pending_pid
+                    .clone()
+                    .filter(|pid| projects.iter().any(|p| p.id == *pid))
+                    .or_else(|| {
+                        active_chat_route_pid
+                            .clone()
+                            .filter(|pid| projects.iter().any(|p| p.id == *pid))
+                    })
+                    .or_else(|| {
+                        self.selected_project_id
+                            .clone()
+                            .filter(|pid| projects.iter().any(|p| p.id == *pid))
+                    });
+                self.projects = projects;
+                if !should_select {
+                    return ProjectsLoadedAction::None;
+                }
+                if let Some(pid) = chosen {
+                    let pending_cid_for_chosen =
+                        if pending_pid.is_none() || pending_pid.as_deref() == Some(pid.as_str()) {
+                            pending_cid
+                        } else {
+                            None
+                        };
+                    let target_conversation_id = pending_cid_for_chosen.or_else(|| {
+                        if active_chat_route_pid.as_deref() == Some(pid.as_str()) {
+                            active_chat_route_cid
+                        } else {
+                            None
+                        }
+                    });
+                    let target_already_active_or_loading = match target_conversation_id.as_deref() {
+                        None => true,
+                        Some(cid) => {
+                            self.selected_conversation_id.as_deref() == Some(cid)
+                                || self.pending_conversation_target.as_deref() == Some(cid)
+                        }
+                    };
+                    let already_loaded_same = self.selected_project_id.as_deref()
+                        == Some(pid.as_str())
+                        && target_already_active_or_loading
+                        && !select_for_chat;
+                    if already_loaded_same {
+                        ProjectsLoadedAction::None
+                    } else {
+                        ProjectsLoadedAction::SelectProject {
+                            project_id: pid,
+                            target_conversation_id,
+                        }
+                    }
+                } else {
+                    self.selected_project_id = None;
+                    self.conversations.clear();
+                    self.selected_conversation_id = None;
+                    self.pending_conversation_target = None;
+                    self.thread = None;
+                    ProjectsLoadedAction::ClearSelection
+                }
+            }
+            Err(err) => {
+                self.projects_error = Some(err);
+                ProjectsLoadedAction::None
+            }
+        }
+    }
+
+    pub fn begin_conversations_load(&mut self, target_conversation_id: Option<String>) -> u64 {
+        if target_conversation_id.is_some() {
+            self.pending_conversation_target = target_conversation_id;
+        }
+        self.conversations_req_seq = self.conversations_req_seq.wrapping_add(1);
+        self.conversations_loading = true;
+        self.conversations_error = None;
+        self.conversations_req_seq
+    }
+
+    pub fn resolve_conversations_loaded(
+        &mut self,
+        active_profile_id: Option<&str>,
+        event_profile_id: &str,
+        project_id: &str,
+        req_seq: u64,
+        on_project_chat: bool,
+        result: Result<Vec<Conversation>, String>,
+    ) -> ConversationsLoadedAction {
+        if active_profile_id != Some(event_profile_id)
+            || self.selected_project_id.as_deref() != Some(project_id)
+            || self.conversations_req_seq != req_seq
+        {
+            return ConversationsLoadedAction::Ignore;
+        }
+        self.conversations_loading = false;
+        match result {
+            Ok(convs) => {
+                self.conversations_error = None;
+                let target_conversation_id = self.pending_conversation_target.take();
+                let chosen = target_conversation_id
+                    .filter(|cid| convs.iter().any(|c| c.id == *cid))
+                    .or_else(|| {
+                        self.selected_conversation_id
+                            .clone()
+                            .filter(|cid| convs.iter().any(|c| c.id == *cid))
+                    })
+                    .or_else(|| convs.first().map(|c| c.id.clone()));
+                self.conversations = convs;
+                if let Some(cid) = chosen {
+                    let needs_load = self.selected_conversation_id.as_deref()
+                        != Some(cid.as_str())
+                        || self.thread.is_none();
+                    if needs_load && on_project_chat {
+                        ConversationsLoadedAction::SelectConversation(cid)
+                    } else {
+                        ConversationsLoadedAction::None
+                    }
+                } else {
+                    self.abort_stream();
+                    self.selected_conversation_id = None;
+                    self.thread = None;
+                    self.live_turn = None;
+                    ConversationsLoadedAction::ClearConversation
+                }
+            }
+            Err(err) => {
+                self.conversations_error = Some(err);
+                ConversationsLoadedAction::None
+            }
+        }
+    }
+
     pub fn reset_for_profile_switch(&mut self) {
         self.abort_stream();
         self.loaded_profile_id = None;
         self.projects_req_seq = self.projects_req_seq.wrapping_add(1);
+        self.pending_projects_target = None;
         self.projects.clear();
         self.projects_loading = false;
         self.projects_error = None;
         self.selected_project_id = None;
+        self.conversations_req_seq = self.conversations_req_seq.wrapping_add(1);
+        self.pending_conversation_target = None;
         self.conversations.clear();
         self.conversations_loading = false;
         self.conversations_error = None;
@@ -96,6 +396,17 @@ impl ChatViewState {
         self.send_error = None;
         self.creating_conversation = false;
         self.stopping = false;
+        self.renaming_conversation_id = None;
+        self.rename_busy = false;
+        self.confirm_delete_conversation_id = None;
+        self.delete_busy = false;
+        self.draft_attachments.clear();
+        self.draft_images.clear();
+        self.cached_images.clear();
+        self.cached_artifacts.clear();
+        self.expanded_artifact_code.clear();
+        self.image_viewer = None;
+        self.attachment_notice = None;
     }
 
     pub fn current_web_hash(&self) -> String {
@@ -129,79 +440,25 @@ pub fn render_chat_view(
     let web_hash = state.current_web_hash();
     let web_url = profile.map(|p| profile_web_url(p, Some(&web_hash)));
 
-    let header = h_flex()
-        .w_full()
-        .flex_wrap()
-        .justify_between()
-        .items_center()
-        .gap_2()
-        .px_5()
-        .py_3()
-        .border_b_1()
-        .border_color(palette.border)
-        .bg(palette.surface)
-        .child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_bold()
-                        .text_color(palette.text_main)
-                        .child("프로젝트 채팅"),
-                )
-                .when_some(profile, |row, p| {
-                    row.child(server_color_badge(p.display_name(), p.color, &palette))
-                }),
-        )
-        .child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    Button::new("chat-refresh")
-                        .secondary()
-                        .small()
-                        .icon(IconName::RefreshCw)
-                        .label("새로고침")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_chat_view(cx);
-                        })),
-                )
-                .when_some(web_url.clone(), |row, url| {
-                    row.child(
-                        Button::new("chat-open-web")
-                            .primary()
-                            .small()
-                            .icon(IconName::ExternalLink)
-                            .label("웹에서 열기")
-                            .on_click(move |_, _, cx| {
-                                cx.open_url(&url);
-                            }),
-                    )
-                }),
-        );
-
-    // Left pane: project selector + conversation list
+    // Left pane: conversation list for the active project
     let left_pane = render_left_pane(state, &palette, cx);
 
     // Right pane: message timeline + streaming bubble + composer
-    let right_pane = render_thread_pane(state, web_url, composer_input, &theme, cx);
+    let right_pane = render_thread_pane(
+        state,
+        web_url,
+        composer_input,
+        &shell.chat_rename_input,
+        &theme,
+        cx,
+    );
 
-    v_flex()
+    h_flex()
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .child(header)
-        .child(
-            h_flex()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .child(left_pane)
-                .child(right_pane),
-        )
+        .child(left_pane)
+        .child(right_pane)
         .into_any_element()
 }
 
@@ -210,68 +467,31 @@ fn render_left_pane(
     palette: &TpPalette,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
-    let mut project_chips = h_flex().flex_wrap().gap_1p5();
-    for (idx, proj) in state.projects.iter().enumerate() {
-        let pid = proj.id.clone();
-        let active = state.selected_project_id.as_deref() == Some(proj.id.as_str());
-        let label = if proj.unread > 0 {
-            format!("{} ({})", proj.name, proj.unread)
-        } else {
-            proj.name.clone()
-        };
-        project_chips = project_chips.child(
-            div()
-                .id(("chat-proj-chip", idx))
-                .cursor_pointer()
-                .rounded_full()
-                .border_1()
-                .border_color(if active {
-                    palette.primary
-                } else {
-                    palette.border
-                })
-                .bg(if active {
-                    palette.primary_scale.s100
-                } else {
-                    palette.surface
-                })
-                .text_color(if active {
-                    palette.primary_scale.s800
-                } else {
-                    palette.text_muted
-                })
-                .px_2p5()
-                .py_1()
-                .text_xs()
-                .font_semibold()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_chat_project(pid.clone(), None, cx);
-                }))
-                .child(label),
-        );
-    }
-
     let mut conv_list = v_flex()
         .id("chat-conv-list-scroll")
         .flex_1()
         .min_h_0()
         .overflow_y_scrollbar()
-        .p_2()
-        .gap_1();
+        .p_2p5()
+        .gap_1p5();
 
     if state.projects_loading && state.projects.is_empty() {
         conv_list = conv_list.child(
             div()
                 .p_3()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.text_muted)
                 .child("프로젝트를 불러오는 중…"),
         );
-    } else if let Some(err) = &state.projects_error {
+    } else if let Some(err) = state
+        .projects_error
+        .as_ref()
+        .filter(|_| state.projects.is_empty())
+    {
         conv_list = conv_list.child(
             div()
                 .p_3()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.danger.s700)
                 .child(err.clone()),
         );
@@ -279,7 +499,7 @@ fn render_left_pane(
         conv_list = conv_list.child(
             div()
                 .p_3()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.text_muted)
                 .child("등록된 프로젝트가 없어요."),
         );
@@ -287,7 +507,7 @@ fn render_left_pane(
         conv_list = conv_list.child(
             div()
                 .p_3()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.text_muted)
                 .child("대화 목록을 불러오는 중…"),
         );
@@ -295,14 +515,18 @@ fn render_left_pane(
         conv_list = conv_list.child(
             div()
                 .p_3()
-                .text_xs()
+                .text_size(text_secondary_size())
                 .text_color(palette.danger.s700)
                 .child(err.clone()),
         );
     } else if state.conversations.is_empty() {
-        conv_list = conv_list.child(div().p_3().text_xs().text_color(palette.text_muted).child(
-            "아직 대화가 없어요. 아래 입력창에서 새 대화를 시작하거나 '새 대화'를 누르세요.",
-        ));
+        conv_list = conv_list.child(
+            div()
+                .p_3()
+                .text_size(text_secondary_size())
+                .text_color(palette.text_muted)
+                .child("아직 대화가 없어요. 아래 입력창에서 새 대화를 시작하거나 '새 대화'를 누르세요."),
+        );
     } else {
         for (idx, conv) in state.conversations.iter().enumerate() {
             let cid = conv.id.clone();
@@ -320,7 +544,7 @@ fn render_left_pane(
                 v_flex()
                     .id(("chat-conv-item", idx))
                     .cursor_pointer()
-                    .gap_1()
+                    .gap_1p5()
                     .rounded_lg()
                     .border_1()
                     .border_color(if active {
@@ -334,8 +558,8 @@ fn render_left_pane(
                         gpui_kit::transparent_black()
                     })
                     .hover(|s| if active { s } else { s.bg(palette.grey.s50) })
-                    .px_2p5()
-                    .py_2()
+                    .px_3()
+                    .py_2p5()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_chat_conversation(cid.clone(), cx);
                     }))
@@ -343,13 +567,13 @@ fn render_left_pane(
                         h_flex()
                             .justify_between()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_xs()
+                                    .text_sm()
                                     .font_semibold()
                                     .text_color(if active {
                                         palette.primary
@@ -379,7 +603,7 @@ fn render_left_pane(
                             col.child(
                                 div()
                                     .truncate()
-                                    .text_xs()
+                                    .text_size(text_secondary_size())
                                     .text_color(palette.text_muted)
                                     .child(prev.to_string()),
                             )
@@ -389,7 +613,7 @@ fn render_left_pane(
                         h_flex()
                             .justify_between()
                             .items_center()
-                            .text_xs()
+                            .text_size(text_secondary_size())
                             .text_color(palette.text_muted)
                             .child(conv.repo.clone())
                             .child(time_label),
@@ -399,46 +623,41 @@ fn render_left_pane(
     }
 
     v_flex()
-        .w(px(280.))
+        .w(rems(19.5))
         .flex_shrink_0()
         .h_full()
         .border_r_1()
         .border_color(palette.border)
         .bg(palette.surface)
         .child(
-            v_flex()
-                .gap_2()
-                .p_3()
+            h_flex()
+                .justify_between()
+                .items_center()
+                .p_3p5()
                 .border_b_1()
                 .border_color(palette.border)
                 .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(palette.text_muted)
-                                .child("프로젝트"),
-                        )
-                        .child(
-                            Button::new("chat-new-conv")
-                                .secondary()
-                                .xsmall()
-                                .icon(IconName::Plus)
-                                .loading(state.creating_conversation)
-                                .disabled(
-                                    state.creating_conversation
-                                        || state.selected_project_id.is_none(),
-                                )
-                                .label("새 대화")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.create_new_chat_conversation(cx);
-                                })),
-                        ),
+                    div()
+                        .text_size(text_secondary_size())
+                        .font_semibold()
+                        .text_color(palette.text_muted)
+                        .child("대화 목록"),
                 )
-                .child(project_chips),
+                .child(
+                    Button::new("chat-new-conv")
+                        .secondary()
+                        .small()
+                        .icon(IconName::Plus)
+                        .loading(state.creating_conversation)
+                        .disabled(
+                            state.creating_conversation
+                                || state.selected_project_id.is_none(),
+                        )
+                        .label("새 대화")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.create_new_chat_conversation(cx);
+                        })),
+                ),
         )
         .child(conv_list)
         .into_any_element()
@@ -448,6 +667,7 @@ fn render_thread_pane(
     state: &ChatViewState,
     web_url: Option<String>,
     composer_input: &Entity<TextareaState>,
+    rename_input: &Entity<InputState>,
     theme: &TpTheme,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
@@ -475,8 +695,8 @@ fn render_thread_pane(
         .flex_1()
         .min_h_0()
         .overflow_y_scrollbar()
-        .p_5()
-        .gap_3();
+        .p_6()
+        .gap_4();
 
     if let Some(err) = &state.thread_error {
         timeline = timeline.child(
@@ -485,8 +705,8 @@ fn render_thread_pane(
                 .border_1()
                 .border_color(palette.danger.s200)
                 .bg(palette.danger.s50)
-                .p_3()
-                .text_xs()
+                .p_3p5()
+                .text_size(text_secondary_size())
                 .text_color(palette.danger.s800)
                 .child(err.clone()),
         );
@@ -495,7 +715,7 @@ fn render_thread_pane(
     if state.thread_loading && state.thread.is_none() {
         timeline = timeline.child(
             div()
-                .text_xs()
+                .text_sm()
                 .text_color(palette.text_muted)
                 .child("메시지를 불러오는 중…"),
         );
@@ -513,15 +733,21 @@ fn render_thread_pane(
                     .border_1()
                     .border_color(palette.border)
                     .bg(palette.surface)
-                    .p_4()
-                    .text_xs()
+                    .p_5()
+                    .text_sm()
                     .text_color(palette.text_muted)
                     .child("아직 메시지가 없어요. 아래에서 첫 메시지를 보내 보세요."),
             );
         } else {
             for (msg_idx, msg) in visible_messages.into_iter().enumerate() {
-                timeline =
-                    timeline.child(render_chat_message(msg_idx, msg, web_url.as_deref(), theme));
+                timeline = timeline.child(render_chat_message(
+                    msg_idx,
+                    msg,
+                    state,
+                    web_url.as_deref(),
+                    theme,
+                    cx,
+                ));
             }
         }
     } else if state.thread_error.is_none() {
@@ -531,8 +757,8 @@ fn render_thread_pane(
                 .border_1()
                 .border_color(palette.border)
                 .bg(palette.surface)
-                .p_4()
-                .text_xs()
+                .p_5()
+                .text_sm()
                 .text_color(palette.text_muted)
                 .child("왼쪽에서 대화를 선택하거나, 아래 입력창에 메시지를 입력해 새 대화를 시작하세요."),
         );
@@ -551,13 +777,69 @@ fn render_thread_pane(
     let is_streaming = state.live_turn.is_some();
     let can_send = state.can_send();
 
+    let draft_strip = (!state.draft_attachments.is_empty()).then(|| {
+        let mut strip = h_flex().w_full().flex_wrap().items_center().gap_2();
+        for (idx, draft) in state.draft_attachments.iter().enumerate() {
+            let thumb = state.draft_images.get(idx).and_then(|o| o.clone());
+            strip = strip.child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.background)
+                    .px_2()
+                    .py_1()
+                    .when_some(thumb, |chip, image| {
+                        chip.child(
+                            img(image)
+                                .w(px(36.0))
+                                .h(px(36.0))
+                                .rounded_md()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .max_w(rems(11.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(palette.text_main)
+                                    .truncate()
+                                    .child(draft.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(0.68))
+                                    .text_color(palette.text_muted)
+                                    .child(format_artifact_size(draft.bytes.len() as u64)),
+                            ),
+                    )
+                    .child(
+                        Button::new(("chat-draft-remove", idx))
+                            .ghost()
+                            .small()
+                            .icon(IconName::Close)
+                            .disabled(state.sending)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_chat_draft_attachment(idx, cx);
+                            })),
+                    ),
+            );
+        }
+        strip
+    });
+
     let composer = v_flex()
-        .gap_2()
+        .gap_2p5()
         .border_t_1()
         .border_color(palette.border)
         .bg(palette.surface)
-        .px_4()
-        .py_3()
+        .px_5()
+        .py_4()
         .when_some(state.send_error.clone(), |col, err| {
             col.child(
                 div()
@@ -565,41 +847,98 @@ fn render_thread_pane(
                     .border_1()
                     .border_color(palette.danger.s200)
                     .bg(palette.danger.s50)
-                    .px_3()
-                    .py_1p5()
-                    .text_xs()
+                    .px_3p5()
+                    .py_2()
+                    .text_size(text_secondary_size())
                     .text_color(palette.danger.s800)
                     .child(err),
             )
         })
-        .child(Textarea::new(composer_input).h(px(76.)))
+        .when_some(state.attachment_notice.clone(), |col, notice| {
+            col.child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.info.s200)
+                    .bg(palette.info.s50)
+                    .px_3()
+                    .py_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.info.s800)
+                            .child(notice),
+                    )
+                    .child(
+                        Button::new("chat-notice-close")
+                            .ghost()
+                            .small()
+                            .label("닫기")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.chat_state.attachment_notice = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+        })
+        .when_some(draft_strip, |col, strip| col.child(strip))
+        .child(Textarea::new(composer_input).h(rems(5.5)))
         .child(
             h_flex()
                 .justify_between()
                 .items_center()
+                .flex_wrap()
                 .gap_2()
                 .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child(format!(
-                            "Enter 또는 {}로 전송 · Shift+Enter 줄바꿈 · 이미지 주석·HTML 아티팩트는 웹에서 열기",
-                            crate::ui::send_shortcut_label()
-                        )),
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Button::new("chat-attach-file")
+                                .secondary()
+                                .small()
+                                .icon(IconName::Plus)
+                                .disabled(!can_send)
+                                .label("파일 첨부")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pick_chat_attachments(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("chat-paste-clipboard")
+                                .secondary()
+                                .small()
+                                .icon(IconName::Copy)
+                                .disabled(!can_send)
+                                .label("클립보드 이미지")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.paste_chat_clipboard_attachments(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .text_color(palette.text_muted)
+                                .child(format!(
+                                    "Enter / {} 전송 · Shift+Enter 줄바꿈",
+                                    crate::ui::send_shortcut_label()
+                                )),
+                        ),
                 )
                 .child(
                     h_flex()
-                        .gap_1p5()
+                        .gap_2()
                         .items_center()
                         .when(is_streaming, |row| {
                             row.child(
                                 Button::new("chat-stop-btn")
                                     .danger()
                                     .outline()
-                                    .small()
                                     .loading(state.stopping)
                                     .disabled(state.stopping)
-                                    .label("중지")
+                                    .label("응답 중지")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stop_active_chat_turn(cx);
                                     })),
@@ -608,7 +947,6 @@ fn render_thread_pane(
                         .child(
                             Button::new("chat-send-btn")
                                 .primary()
-                                .small()
                                 .loading(state.sending)
                                 .disabled(!can_send)
                                 .label("전송")
@@ -619,49 +957,187 @@ fn render_thread_pane(
                 ),
         );
 
+    let active_conv_id = state.selected_conversation_id.clone();
+    let is_renaming = active_conv_id
+        .as_deref()
+        .is_some_and(|cid| state.renaming_conversation_id.as_deref() == Some(cid));
+    let is_confirming_delete = active_conv_id
+        .as_deref()
+        .is_some_and(|cid| state.confirm_delete_conversation_id.as_deref() == Some(cid));
+    let cid_for_rename = active_conv_id.clone();
+    let cid_for_delete = active_conv_id.clone();
+    let cid_for_delete_confirm = active_conv_id.clone();
+    let current_title_for_rename = thread_title.clone();
+
+    let header_bar = v_flex()
+        .border_b_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .px_6()
+                .py_3()
+                .child(if is_renaming {
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(rems(20.0)).child(Input::new(rename_input)))
+                        .child(
+                            Button::new("chat-rename-save")
+                                .primary()
+                                .small()
+                                .loading(state.rename_busy)
+                                .disabled(state.rename_busy)
+                                .label("저장")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_chat_rename(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("chat-rename-cancel")
+                                .secondary()
+                                .small()
+                                .disabled(state.rename_busy)
+                                .label("취소")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.chat_state.renaming_conversation_id = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element()
+                } else {
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .truncate()
+                                .child(thread_title),
+                        )
+                        .when_some(selected_project, |row, p| {
+                            row.child(pill_badge(p.name.clone(), PillTone::Info, &palette, None))
+                        })
+                        .into_any_element()
+                })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when_some(
+                            cid_for_rename.filter(|_| !is_renaming),
+                            |row, cid| {
+                                let title_copy = current_title_for_rename.clone();
+                                row.child(
+                                    Button::new("chat-conv-rename-btn")
+                                        .ghost()
+                                        .small()
+                                        .label("이름 변경")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.start_chat_rename(
+                                                cid.clone(),
+                                                title_copy.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            },
+                        )
+                        .when_some(
+                            cid_for_delete.filter(|_| !is_confirming_delete),
+                            |row, cid| {
+                                row.child(
+                                    Button::new("chat-conv-delete-btn")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Delete)
+                                        .label("삭제")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.chat_state.confirm_delete_conversation_id =
+                                                Some(cid.clone());
+                                            cx.notify();
+                                        })),
+                                )
+                            },
+                        )
+                        .when_some(web_url, |row, url| {
+                            row.child(
+                                Button::new("chat-thread-web-link")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .label("웹에서 열기")
+                                    .on_click(move |_, _, cx| {
+                                        cx.open_url(&url);
+                                    }),
+                            )
+                        }),
+                ),
+        )
+        .when(is_confirming_delete, |col| {
+            let cid = cid_for_delete_confirm.clone().unwrap_or_default();
+            col.child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(palette.danger.s200)
+                    .bg(palette.danger.s50)
+                    .px_6()
+                    .py_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.danger.s800)
+                            .child("이 대화를 삭제할까요? 메시지 기록이 함께 지워져요."),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new("chat-delete-confirm")
+                                    .danger()
+                                    .small()
+                                    .loading(state.delete_busy)
+                                    .disabled(state.delete_busy)
+                                    .label("대화 삭제")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_chat_conversation(cid.clone(), cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("chat-delete-cancel")
+                                    .secondary()
+                                    .small()
+                                    .disabled(state.delete_busy)
+                                    .label("취소")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.chat_state.confirm_delete_conversation_id = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+        });
+
     v_flex()
         .flex_1()
         .min_h_0()
         .min_w_0()
         .bg(palette.background)
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .px_5()
-                .py_2p5()
-                .border_b_1()
-                .border_color(palette.border)
-                .bg(palette.surface)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(palette.text_main)
-                                .child(thread_title),
-                        )
-                        .when_some(selected_project, |row, p| {
-                            row.child(pill_badge(p.name.clone(), PillTone::Info, &palette, None))
-                        }),
-                )
-                .when_some(web_url, |row, url| {
-                    row.child(
-                        Button::new("chat-thread-web-link")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::ExternalLink)
-                            .label("웹에서 고급 기능 열기")
-                            .on_click(move |_, _, cx| {
-                                cx.open_url(&url);
-                            }),
-                    )
-                }),
-        )
+        .child(header_bar)
         .child(timeline)
         .child(composer)
         .into_any_element()
@@ -680,8 +1156,10 @@ pub(crate) fn should_render_thread_message(msg: &ChatMessage, has_live_turn: boo
 fn render_chat_message(
     msg_idx: usize,
     msg: &ChatMessage,
+    state: &ChatViewState,
     web_url: Option<&str>,
     theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
     let is_user = msg.role == "user";
@@ -698,12 +1176,11 @@ fn render_chat_message(
     };
     let time_label = format_relative_time(&msg.ts);
     let body_text = msg.text.as_deref().unwrap_or("");
-    let web_only = has_web_only_features(msg.text.as_deref(), &msg.attachments);
 
     let mut card = v_flex()
         .w_full()
-        .max_w(px(860.))
-        .gap_2()
+        .max_w(rems(58.))
+        .gap_2p5()
         .rounded_xl()
         .border_1()
         .border_color(if msg.failed {
@@ -718,7 +1195,7 @@ fn render_chat_message(
         } else {
             palette.surface
         })
-        .p_3p5()
+        .p_4()
         .child(
             h_flex()
                 .justify_between()
@@ -744,7 +1221,7 @@ fn render_chat_message(
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(text_secondary_size())
                         .text_color(palette.text_muted)
                         .child(time_label),
                 ),
@@ -753,52 +1230,451 @@ fn render_chat_message(
     card = render_markdown_body(card, "chat-msg", msg_idx * 1000, body_text, web_url, theme);
 
     if !msg.attachments.is_empty() {
-        let mut att_row = h_flex().flex_wrap().gap_1p5().pt_1();
-        for att in &msg.attachments {
-            att_row = att_row.child(pill_badge(
-                format!("{} ({}B)", att.name, att.size),
-                if att.image {
-                    PillTone::Info
-                } else {
-                    PillTone::Neutral
-                },
-                &palette,
-                None,
-            ));
-        }
-        card = card.child(att_row);
-    }
+        let image_atts: Vec<&ChatAttachment> = msg.attachments.iter().filter(|a| a.image).collect();
+        let artifact_atts: Vec<&ChatAttachment> = msg
+            .attachments
+            .iter()
+            .filter(|a| !a.image && is_html_artifact_attachment(a))
+            .collect();
+        let other_atts: Vec<&ChatAttachment> = msg
+            .attachments
+            .iter()
+            .filter(|a| !a.image && !is_html_artifact_attachment(a))
+            .collect();
 
-    if web_only && let Some(url) = web_url.map(str::to_string) {
-        card =
-            card.child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(palette.info.s200)
-                    .bg(palette.info.s50)
-                    .px_2p5()
-                    .py_1p5()
-                    .child(div().text_xs().text_color(palette.info.s800).child(
-                        "HTML 아티팩트 미리보기 및 이미지 주석 편집은 웹에서 사용할 수 있어요.",
-                    ))
-                    .child(
-                        Button::new(("msg-open-web", msg_idx))
-                            .secondary()
-                            .xsmall()
-                            .icon(IconName::ExternalLink)
-                            .label("웹에서 열기")
-                            .on_click(move |_, _, cx| {
-                                cx.open_url(&url);
-                            }),
-                    ),
-            );
+        // 1. Inline image thumbnails (click to expand in ImageViewerModal)
+        if !image_atts.is_empty() {
+            let mut img_row = h_flex().flex_wrap().items_start().gap_2().pt_1();
+            for (img_idx, att) in image_atts.iter().enumerate() {
+                let att_url = att.url.clone();
+                let att_name = att.name.clone();
+                let cached = state.cached_images.get(&att.url);
+                let id_key = msg_idx * 1000 + img_idx;
+                let tile: AnyElement = match cached {
+                    Some(CachedAttachmentImage::Ready { image, .. }) => {
+                        let open_url = att_url.clone();
+                        v_flex()
+                            .id(("chat-img-thumb", id_key))
+                            .cursor_pointer()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.background)
+                            .overflow_hidden()
+                            .hover(|s| s.border_color(palette.primary))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_chat_image_viewer(&open_url, cx);
+                            }))
+                            .child(
+                                img(image.clone())
+                                    .h(px(120.0))
+                                    .max_w(px(220.0))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .max_w(px(220.0))
+                                    .text_size(rems(0.7))
+                                    .text_color(palette.text_muted)
+                                    .truncate()
+                                    .child(att_name),
+                            )
+                            .into_any_element()
+                    }
+                    Some(CachedAttachmentImage::Error(err)) => v_flex()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.danger.s200)
+                        .bg(palette.danger.s50)
+                        .p_2()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.danger.s700)
+                                .child(format!("{att_name}: {err}")),
+                        )
+                        .child(
+                            Button::new(("chat-img-retry", id_key))
+                                .secondary()
+                                .small()
+                                .label("다시 불러오기")
+                                .on_click(cx.listener({
+                                    let att_ct = att.content_type.clone();
+                                    move |this, _, _, cx| {
+                                        this.fetch_chat_image_attachment(
+                                            att_url.clone(),
+                                            att_name.clone(),
+                                            att_ct.clone(),
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                        .into_any_element(),
+                    _ => div()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.background)
+                        .px_3()
+                        .py_4()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(format!("{att_name} 불러오는 중…"))
+                        .into_any_element(),
+                };
+                img_row = img_row.child(tile);
+            }
+            card = card.child(img_row);
+        }
+
+        // 2. HTML / SVG artifact cards
+        for (art_idx, att) in artifact_atts.iter().enumerate() {
+            if let Some(kind) = html_artifact_kind(att) {
+                card = card.child(render_html_artifact_card(
+                    msg_idx * 1000 + art_idx,
+                    att,
+                    kind,
+                    state,
+                    theme,
+                    cx,
+                ));
+            }
+        }
+
+        // 3. Other file attachments with download action
+        if !other_atts.is_empty() {
+            let mut file_row = h_flex().flex_wrap().gap_1p5().pt_1();
+            for (f_idx, att) in other_atts.iter().enumerate() {
+                let dl_url = att.url.clone();
+                let dl_name = att.name.clone();
+                file_row = file_row.child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.background)
+                        .px_2p5()
+                        .py_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(palette.text_main)
+                                .child(format!(
+                                    "{} ({})",
+                                    att.name,
+                                    format_artifact_size(att.size)
+                                )),
+                        )
+                        .child(
+                            Button::new(("chat-file-dl", msg_idx * 1000 + f_idx))
+                                .ghost()
+                                .small()
+                                .label("다운로드")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.download_chat_attachment(
+                                        dl_url.clone(),
+                                        dl_name.clone(),
+                                        cx,
+                                    );
+                                })),
+                        ),
+                );
+            }
+            card = card.child(file_row);
+        }
     }
 
     card.into_any_element()
+}
+
+fn render_html_artifact_card(
+    id_key: usize,
+    att: &ChatAttachment,
+    kind: HtmlArtifactKind,
+    state: &ChatViewState,
+    theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = theme.palette;
+    let expanded = state.expanded_artifact_code.contains(&att.url);
+    let cached = state.cached_artifacts.get(&att.url);
+
+    let url_toggle = att.url.clone();
+    let url_dl = att.url.clone();
+    let name_dl = att.name.clone();
+    let url_preview = att.url.clone();
+    let name_preview = att.name.clone();
+
+    v_flex()
+        .w_full()
+        .rounded_lg()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(palette.border)
+                .bg(palette.grey.s50)
+                .px_3()
+                .py_2()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .truncate()
+                                .child(att.name.clone()),
+                        )
+                        .child(pill_badge(kind.badge(), PillTone::Info, &palette, None))
+                        .child(
+                            div()
+                                .text_size(rems(0.7))
+                                .text_color(palette.text_muted)
+                                .child(format_artifact_size(att.size)),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Button::new(("artifact-code-toggle", id_key))
+                                .secondary()
+                                .small()
+                                .label(if expanded { "코드 숨기기" } else { "코드 보기" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_chat_artifact_code(url_toggle.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("artifact-download", id_key))
+                                .secondary()
+                                .small()
+                                .label("다운로드")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.download_chat_attachment(
+                                        url_dl.clone(),
+                                        name_dl.clone(),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(("artifact-preview", id_key))
+                                .primary()
+                                .small()
+                                .icon(IconName::ExternalLink)
+                                .label("브라우저 미리보기")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.preview_chat_artifact_in_browser(
+                                        url_preview.clone(),
+                                        name_preview.clone(),
+                                        kind,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                ),
+        )
+        .when(expanded, |col| {
+            let body: AnyElement = match cached {
+                Some(CachedArtifactSource::Ready(source)) => div()
+                    .id(("artifact-code-body", id_key))
+                    .max_h(rems(20.0))
+                    .overflow_y_scrollbar()
+                    .bg(palette.background)
+                    .p_3()
+                    .font_family(theme.typography.mono_family.clone())
+                    .text_size(theme.typography.mono)
+                    .text_color(palette.text_main)
+                    .child(source.clone())
+                    .into_any_element(),
+                Some(CachedArtifactSource::Error(err)) => div()
+                    .p_3()
+                    .text_xs()
+                    .text_color(palette.danger.s700)
+                    .child(format!("원본 코드를 불러오지 못했어요: {err}"))
+                    .into_any_element(),
+                _ => div()
+                    .p_3()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child("원본 코드를 불러오는 중…")
+                    .into_any_element(),
+            };
+            col.child(body)
+        })
+        .into_any_element()
+}
+
+pub fn render_image_viewer_modal(
+    modal: &ImageViewerModal,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let total = modal.items.len();
+    let idx = modal.index.min(total.saturating_sub(1));
+    let Some(entry) = modal.items.get(idx) else {
+        return div().into_any_element();
+    };
+    let dl_name = entry.name.clone();
+    let dl_bytes = entry.bytes.clone();
+
+    let card = v_flex()
+        .id("chat-image-viewer-card")
+        .w(rems(56.0))
+        .max_w(px(960.0))
+        .max_h(px(760.0))
+        .rounded_xl()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .shadow_xl()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(palette.border)
+                .px_4()
+                .py_2p5()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .truncate()
+                                .child(entry.name.clone()),
+                        )
+                        .when(total > 1, |row| {
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(format!("{} / {}", idx + 1, total)),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when(total > 1, |row| {
+                            row.child(
+                                Button::new("img-viewer-prev")
+                                    .secondary()
+                                    .small()
+                                    .label("이전")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(v) = this.chat_state.image_viewer.as_mut()
+                                            && !v.items.is_empty()
+                                        {
+                                            v.index = (v.index + v.items.len() - 1) % v.items.len();
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("img-viewer-next")
+                                    .secondary()
+                                    .small()
+                                    .label("다음")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(v) = this.chat_state.image_viewer.as_mut()
+                                            && !v.items.is_empty()
+                                        {
+                                            v.index = (v.index + 1) % v.items.len();
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("img-viewer-download")
+                                .secondary()
+                                .small()
+                                .label("다운로드")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.save_bytes_with_prompt(
+                                        dl_name.clone(),
+                                        dl_bytes.clone(),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("img-viewer-close")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.chat_state.image_viewer = None;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(palette.background)
+                .p_4()
+                .child(
+                    img(entry.image.clone())
+                        .max_w(px(900.0))
+                        .max_h(px(640.0))
+                        .object_fit(ObjectFit::Contain),
+                ),
+        );
+
+    div()
+        .id("chat-image-viewer-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .bg(hsla(0.0, 0.0, 0.0, 0.65))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.chat_state.image_viewer = None;
+                cx.notify();
+            }),
+        )
+        .child(card)
+        .into_any_element()
 }
 
 fn render_live_turn_bubble(
@@ -817,13 +1693,13 @@ fn render_live_turn_bubble(
 
     let mut card = v_flex()
         .w_full()
-        .max_w(px(860.))
-        .gap_2()
+        .max_w(rems(58.))
+        .gap_2p5()
         .rounded_xl()
         .border_1()
         .border_color(palette.primary_scale.s300)
         .bg(palette.surface)
-        .p_3p5()
+        .p_4()
         .child(
             h_flex()
                 .justify_between()
@@ -862,7 +1738,7 @@ fn render_live_turn_bubble(
                     Button::new("live-turn-stop")
                         .danger()
                         .outline()
-                        .xsmall()
+                        .small()
                         .loading(stopping)
                         .disabled(stopping)
                         .label("중지")
@@ -873,7 +1749,7 @@ fn render_live_turn_bubble(
         );
 
     if !live.tools.is_empty() {
-        let mut tools_col = v_flex().gap_1();
+        let mut tools_col = v_flex().gap_1p5();
         for tool in live.tools.iter().rev().take(6).rev() {
             let tone = match tool.status {
                 ChatToolStatus::Running => PillTone::Info,
@@ -884,7 +1760,7 @@ fn render_live_turn_bubble(
                 h_flex()
                     .gap_1p5()
                     .items_center()
-                    .text_xs()
+                    .text_size(text_secondary_size())
                     .child(pill_badge(tool.status.label(), tone, &palette, None))
                     .child(
                         div()
@@ -911,7 +1787,7 @@ fn render_live_turn_bubble(
     if live.text.trim().is_empty() {
         card = card.child(
             div()
-                .text_xs()
+                .text_sm()
                 .text_color(palette.text_muted)
                 .child("응답을 생성하고 있어요…"),
         );
@@ -970,15 +1846,15 @@ fn render_markdown_body(
                             h_flex()
                                 .justify_between()
                                 .items_center()
-                                .px_3()
-                                .py_1()
+                                .px_3p5()
+                                .py_1p5()
                                 .border_b_1()
                                 .border_color(palette.border)
                                 .bg(palette.grey.s50)
                                 .child(
                                     div()
                                         .font_family(theme.typography.mono_family.clone())
-                                        .text_xs()
+                                        .text_size(text_secondary_size())
                                         .font_semibold()
                                         .text_color(palette.text_muted)
                                         .child(lang_label),
@@ -987,7 +1863,7 @@ fn render_markdown_body(
                                     row.child(
                                         Button::new((html_id.clone(), elem_idx))
                                             .link()
-                                            .xsmall()
+                                            .small()
                                             .icon(IconName::ExternalLink)
                                             .label("HTML 아티팩트 · 웹에서 열기")
                                             .on_click(move |_, _, cx| {
@@ -999,10 +1875,10 @@ fn render_markdown_body(
                         .child(
                             div()
                                 .id((scroll_id, elem_idx))
-                                .p_3()
+                                .p_3p5()
                                 .overflow_x_scrollbar()
                                 .font_family(theme.typography.mono_family.clone())
-                                .text_xs()
+                                .text_size(text_secondary_size())
                                 .text_color(palette.text_main)
                                 .child(code),
                         ),
@@ -1098,5 +1974,197 @@ mod tests {
         state.sending = false;
         state.creating_conversation = true;
         assert!(!state.can_send());
+    }
+
+    fn make_project(id: &str) -> Project {
+        Project {
+            id: id.to_string(),
+            name: id.to_string(),
+            ..Project::default()
+        }
+    }
+
+    fn make_conversation(id: &str, project_id: &str) -> Conversation {
+        Conversation {
+            id: id.to_string(),
+            project_id: Some(project_id.to_string()),
+            ..Conversation::default()
+        }
+    }
+
+    #[test]
+    fn background_projects_refresh_preserves_pending_target_conversation() {
+        let mut state = ChatViewState::default();
+        // 1. User opens inbox chat item (proj-a, conv-2) while projects list is empty.
+        let req1 = state.begin_projects_load(
+            Some("proj-a".to_string()),
+            Some("conv-2".to_string()),
+            true,
+        );
+        // 2. TargetReadDone / TopicsUpdated / InboxBatchReadDone triggers background refresh.
+        let req2 = state.begin_projects_load(None, None, false);
+
+        // 3. Stale first response is ignored without losing pending target.
+        let stale = state.resolve_projects_loaded(
+            Some("prof-1"),
+            "prof-1",
+            req1,
+            Some(("proj-a", Some("conv-2"))),
+            Ok(vec![make_project("proj-a")]),
+        );
+        assert_eq!(stale, ProjectsLoadedAction::Ignore);
+        assert!(state.pending_projects_target.is_some());
+
+        // 4. Background response arrives and still selects the pending target conversation.
+        let action = state.resolve_projects_loaded(
+            Some("prof-1"),
+            "prof-1",
+            req2,
+            Some(("proj-a", Some("conv-2"))),
+            Ok(vec![make_project("proj-a"), make_project("proj-b")]),
+        );
+        assert_eq!(
+            action,
+            ProjectsLoadedAction::SelectProject {
+                project_id: "proj-a".to_string(),
+                target_conversation_id: Some("conv-2".to_string()),
+            }
+        );
+        assert!(state.pending_projects_target.is_none());
+    }
+
+    #[test]
+    fn background_projects_refresh_does_not_skip_when_same_project_has_new_target_conversation() {
+        let mut state = ChatViewState::default();
+        state.selected_project_id = Some("proj-a".to_string());
+        state.selected_conversation_id = Some("conv-1".to_string());
+
+        let _req1 = state.begin_projects_load(
+            Some("proj-a".to_string()),
+            Some("conv-2".to_string()),
+            true,
+        );
+        let req2 = state.begin_projects_load(None, None, false);
+
+        let action = state.resolve_projects_loaded(
+            Some("prof-1"),
+            "prof-1",
+            req2,
+            Some(("proj-a", Some("conv-2"))),
+            Ok(vec![make_project("proj-a")]),
+        );
+        assert_eq!(
+            action,
+            ProjectsLoadedAction::SelectProject {
+                project_id: "proj-a".to_string(),
+                target_conversation_id: Some("conv-2".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn background_projects_refresh_is_noop_when_same_project_and_conversation_already_loaded() {
+        let mut state = ChatViewState::default();
+        state.selected_project_id = Some("proj-a".to_string());
+        state.selected_conversation_id = Some("conv-1".to_string());
+
+        let req = state.begin_projects_load(None, None, false);
+        let action = state.resolve_projects_loaded(
+            Some("prof-1"),
+            "prof-1",
+            req,
+            Some(("proj-a", Some("conv-1"))),
+            Ok(vec![make_project("proj-a")]),
+        );
+        assert_eq!(action, ProjectsLoadedAction::None);
+    }
+
+    #[test]
+    fn leaving_chat_clears_pending_navigation_so_projects_load_does_not_reselect() {
+        let mut state = ChatViewState::default();
+        let req = state.begin_projects_load(
+            Some("proj-a".to_string()),
+            Some("conv-2".to_string()),
+            true,
+        );
+        state.clear_pending_navigation();
+
+        let action = state.resolve_projects_loaded(
+            Some("prof-1"),
+            "prof-1",
+            req,
+            None,
+            Ok(vec![make_project("proj-a")]),
+        );
+        assert_eq!(action, ProjectsLoadedAction::None);
+        assert_eq!(state.projects.len(), 1);
+    }
+
+    #[test]
+    fn background_conversations_refresh_preserves_pending_conversation_target() {
+        let mut state = ChatViewState::default();
+        state.selected_project_id = Some("proj-a".to_string());
+        state.selected_conversation_id = Some("conv-1".to_string());
+
+        // 1. Navigating to conv-2 within proj-a.
+        let req1 = state.begin_conversations_load(Some("conv-2".to_string()));
+        // 2. TopicsUpdated triggers background conversations refresh without target.
+        let req2 = state.begin_conversations_load(None);
+
+        // 3. Stale first response is ignored.
+        let stale = state.resolve_conversations_loaded(
+            Some("prof-1"),
+            "prof-1",
+            "proj-a",
+            req1,
+            true,
+            Ok(vec![
+                make_conversation("conv-1", "proj-a"),
+                make_conversation("conv-2", "proj-a"),
+            ]),
+        );
+        assert_eq!(stale, ConversationsLoadedAction::Ignore);
+
+        // 4. Latest response still selects conv-2 instead of falling back to conv-1.
+        let action = state.resolve_conversations_loaded(
+            Some("prof-1"),
+            "prof-1",
+            "proj-a",
+            req2,
+            true,
+            Ok(vec![
+                make_conversation("conv-1", "proj-a"),
+                make_conversation("conv-2", "proj-a"),
+            ]),
+        );
+        assert_eq!(
+            action,
+            ConversationsLoadedAction::SelectConversation("conv-2".to_string())
+        );
+        assert!(state.pending_conversation_target.is_none());
+    }
+
+    #[test]
+    fn clear_transient_ui_resets_modals_and_conversation_actions() {
+        let mut state = ChatViewState::default();
+        state.renaming_conversation_id = Some("conv-1".to_string());
+        state.rename_busy = true;
+        state.confirm_delete_conversation_id = Some("conv-1".to_string());
+        state.delete_busy = true;
+        state.image_viewer = Some(ImageViewerModal {
+            items: Vec::new(),
+            index: 0,
+        });
+        state.attachment_notice = Some("notice".to_string());
+        state.expanded_artifact_code.insert("art-1".to_string());
+        state.clear_transient_ui();
+
+        assert!(state.renaming_conversation_id.is_none());
+        assert!(!state.rename_busy);
+        assert!(state.confirm_delete_conversation_id.is_none());
+        assert!(!state.delete_busy);
+        assert!(state.image_viewer.is_none());
+        assert!(state.attachment_notice.is_none());
+        assert!(state.expanded_artifact_code.is_empty());
     }
 }

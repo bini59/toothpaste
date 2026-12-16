@@ -1,5 +1,6 @@
 use crate::types::{
-    ChatAttachment, ChatBusyProgress, ChatMessagesResponse, ChatStreamDone, ChatStreamEvent,
+    ChatAttachment, ChatBusyProgress, ChatMessagesResponse, ChatSendFile, ChatStreamDone,
+    ChatStreamEvent,
 };
 use serde_json::Value;
 
@@ -604,6 +605,191 @@ pub fn has_web_only_features(text: Option<&str>, attachments: &[ChatAttachment])
     })
 }
 
+pub const COMPOSER_MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+pub const COMPOSER_MAX_FILES: usize = 10;
+pub const COMPOSER_MAX_TOTAL_BYTES: u64 = 45 * 1024 * 1024;
+pub const HTML_ARTIFACT_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftAttachment {
+    pub name: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+    pub is_image: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HtmlArtifactKind {
+    Html,
+    Svg,
+}
+
+impl HtmlArtifactKind {
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Html => "HTML",
+            Self::Svg => "SVG",
+        }
+    }
+}
+
+pub fn infer_content_type(name: &str) -> &'static str {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".bmp") {
+        "image/bmp"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else if lower.ends_with(".txt") || lower.ends_with(".md") || lower.ends_with(".log") {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+pub fn is_image_filename(name: &str) -> bool {
+    let mime = infer_content_type(name);
+    mime.starts_with("image/") && mime != "image/svg+xml"
+}
+
+pub fn validate_draft_attachments(
+    current_sizes: &[u64],
+    added: &[(&str, u64)],
+) -> Result<(), String> {
+    for (name, size) in added {
+        if *size > COMPOSER_MAX_FILE_BYTES {
+            return Err(format!("{name}: 파일이 너무 커요 (파일당 20MB까지)"));
+        }
+    }
+    if current_sizes.len() + added.len() > COMPOSER_MAX_FILES {
+        return Err(format!("첨부는 한 번에 {COMPOSER_MAX_FILES}개까지예요"));
+    }
+    let current_total: u64 = current_sizes.iter().copied().sum();
+    let added_total: u64 = added.iter().map(|(_, s)| *s).sum();
+    if current_total.saturating_add(added_total) > COMPOSER_MAX_TOTAL_BYTES {
+        return Err("첨부가 너무 커요 (한 메시지에 45MB까지)".to_string());
+    }
+    Ok(())
+}
+
+/// Standard RFC 4648 base64 encoder (zero extra dependencies).
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    match rem.len() {
+        1 => {
+            let n = (rem[0] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn build_chat_send_files(drafts: &[DraftAttachment]) -> Result<Vec<ChatSendFile>, String> {
+    let added: Vec<(&str, u64)> = drafts
+        .iter()
+        .map(|d| (d.name.as_str(), d.bytes.len() as u64))
+        .collect();
+    validate_draft_attachments(&[], &added)?;
+    Ok(drafts
+        .iter()
+        .map(|d| ChatSendFile {
+            name: if d.name.trim().is_empty() {
+                "file".to_string()
+            } else {
+                d.name.clone()
+            },
+            data: encode_base64(&d.bytes),
+        })
+        .collect())
+}
+
+pub fn html_artifact_kind(att: &ChatAttachment) -> Option<HtmlArtifactKind> {
+    if att.image {
+        return None;
+    }
+    let lower = att.name.trim().to_ascii_lowercase();
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
+        return Some(HtmlArtifactKind::Html);
+    }
+    if lower.ends_with(".svg") {
+        return Some(HtmlArtifactKind::Svg);
+    }
+    let mime = att
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime == "text/html" || mime == "application/xhtml+xml" {
+        return Some(HtmlArtifactKind::Html);
+    }
+    if mime == "image/svg+xml" {
+        return Some(HtmlArtifactKind::Svg);
+    }
+    None
+}
+
+pub fn is_html_artifact_attachment(att: &ChatAttachment) -> bool {
+    html_artifact_kind(att).is_some()
+}
+
+pub fn format_artifact_size(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0B".to_string();
+    }
+    if bytes < 1024 {
+        return format!("{bytes}B");
+    }
+    if bytes < 1024 * 1024 {
+        let kb = ((bytes as f64) / 1024.0).round().max(1.0) as u64;
+        return format!("{kb}KB");
+    }
+    format!("{:.1}MB", (bytes as f64) / (1024.0 * 1024.0))
+}
+
+pub fn build_artifact_preview_html(source: &str, kind: HtmlArtifactKind) -> String {
+    match kind {
+        HtmlArtifactKind::Html => source.to_string(),
+        HtmlArtifactKind::Svg => format!(
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;padding:12px;box-sizing:border-box;width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:white;overflow:auto;}}svg{{max-width:100%;max-height:100%;height:auto;}}</style></head><body>{source}</body></html>"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -884,5 +1070,79 @@ mod tests {
             ..ChatMessagesResponse::default()
         };
         assert_eq!(active_turn_role(&thread), "compaction");
+    }
+
+    #[test]
+    fn encodes_base64_and_validates_draft_attachments() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"hello world"), "aGVsbG8gd29ybGQ=");
+
+        let drafts = vec![DraftAttachment {
+            name: "screenshot.png".to_string(),
+            content_type: "image/png".to_string(),
+            bytes: vec![0x89, b'P', b'N', b'G'],
+            is_image: true,
+        }];
+        let files = build_chat_send_files(&drafts).expect("valid payload");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "screenshot.png");
+        assert_eq!(files[0].data, "iVBORw==");
+
+        // Oversized single file
+        let err = validate_draft_attachments(&[], &[("huge.bin", COMPOSER_MAX_FILE_BYTES + 1)])
+            .expect_err("should reject oversized file");
+        assert!(err.contains("20MB"));
+
+        // Too many files
+        let existing = vec![100u64; COMPOSER_MAX_FILES];
+        let err = validate_draft_attachments(&existing, &[("extra.txt", 10)])
+            .expect_err("should reject too many files");
+        assert!(err.contains("10개"));
+
+        // Total size exceeded
+        let err = validate_draft_attachments(
+            &[COMPOSER_MAX_FILE_BYTES, COMPOSER_MAX_FILE_BYTES],
+            &[("third.bin", 10 * 1024 * 1024)],
+        )
+        .expect_err("should reject oversized total");
+        assert!(err.contains("45MB"));
+    }
+
+    #[test]
+    fn detects_html_and_svg_artifacts_and_wraps_svg_preview() {
+        let html_att = ChatAttachment {
+            name: "report.html".to_string(),
+            size: 2048,
+            content_type: "text/html".to_string(),
+            image: false,
+            url: "/api/chat/file?id=c1&name=report.html".to_string(),
+        };
+        assert_eq!(html_artifact_kind(&html_att), Some(HtmlArtifactKind::Html));
+        assert!(is_html_artifact_attachment(&html_att));
+        assert_eq!(format_artifact_size(2048), "2KB");
+
+        let svg_att = ChatAttachment {
+            name: "diagram.svg".to_string(),
+            size: 512,
+            content_type: "image/svg+xml".to_string(),
+            image: false,
+            url: "/api/chat/file?id=c1&name=diagram.svg".to_string(),
+        };
+        assert_eq!(html_artifact_kind(&svg_att), Some(HtmlArtifactKind::Svg));
+        let wrapped = build_artifact_preview_html("<svg></svg>", HtmlArtifactKind::Svg);
+        assert!(wrapped.contains("<!DOCTYPE html>"));
+        assert!(wrapped.contains("<svg></svg>"));
+
+        let png_att = ChatAttachment {
+            name: "photo.png".to_string(),
+            size: 1024,
+            content_type: "image/png".to_string(),
+            image: true,
+            url: "/api/chat/file?id=c1&name=photo.png".to_string(),
+        };
+        assert_eq!(html_artifact_kind(&png_att), None);
     }
 }

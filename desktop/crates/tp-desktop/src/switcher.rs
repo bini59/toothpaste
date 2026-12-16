@@ -1,16 +1,25 @@
 use crate::shell::DesktopShell;
 use crate::theme::{TpTheme, profile_color_tokens};
-use crate::ui::{PillTone, pill_badge};
+use crate::ui::{PillTone, pill_badge, text_secondary_size};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px, rems,
 };
 use tp_core::{
     CompatibilityStatus, ProfileConnectionStatus, ProfileSwitcherEntry, ProfileSwitcherSummary,
 };
+
+/// Compact top padding for the sidebar switcher header directly below the custom titlebar.
+fn sidebar_header_top_padding() -> Pixels {
+    px(12.)
+}
+
+fn switcher_dropdown_top_offset(rem_size: Pixels) -> Pixels {
+    sidebar_header_top_padding() + rems(4.75).to_pixels(rem_size)
+}
 
 pub fn render_switcher_trigger(
     summary: &ProfileSwitcherSummary,
@@ -28,13 +37,15 @@ pub fn render_switcher_trigger(
 
     let Some(active) = active_entry else {
         return div()
-            .p_2()
+            .flex_shrink_0()
+            .pt(sidebar_header_top_padding())
+            .px_3()
+            .pb_3()
             .border_b_1()
             .border_color(palette.border)
             .child(
                 Button::new("switcher-add-first")
                     .primary()
-                    .small()
                     .icon(IconName::Plus)
                     .label("서버 프로필 추가")
                     .w_full()
@@ -66,13 +77,14 @@ pub fn render_switcher_trigger(
 
     let avatar = div()
         .relative()
-        .size(px(26.))
-        .rounded_md()
+        .size(rems(2.0))
+        .flex_shrink_0()
+        .rounded_lg()
         .bg(tokens.dot)
         .flex()
         .items_center()
         .justify_center()
-        .text_xs()
+        .text_sm()
         .font_bold()
         .text_color(palette.white)
         .child(initial)
@@ -82,7 +94,7 @@ pub fn render_switcher_trigger(
                     .absolute()
                     .top(px(-2.))
                     .right(px(-2.))
-                    .size(px(8.))
+                    .size(rems(0.6))
                     .rounded_full()
                     .bg(palette.danger.s500)
                     .border_1()
@@ -100,7 +112,10 @@ pub fn render_switcher_trigger(
     });
 
     div()
-        .p_2()
+        .flex_shrink_0()
+        .pt(sidebar_header_top_padding())
+        .px_3()
+        .pb_3()
         .border_b_1()
         .border_color(palette.border)
         .child(
@@ -108,7 +123,7 @@ pub fn render_switcher_trigger(
                 .id("profile-switcher-trigger")
                 .cursor_pointer()
                 .w_full()
-                .gap_2()
+                .gap_2p5()
                 .items_center()
                 .rounded_lg()
                 .border_1()
@@ -119,8 +134,8 @@ pub fn render_switcher_trigger(
                 })
                 .bg(palette.grey.s50)
                 .hover(|s| s.bg(palette.grey.s100))
-                .px_2p5()
-                .py_2()
+                .px_3()
+                .py_2p5()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_switcher(cx);
                 }))
@@ -132,12 +147,12 @@ pub fn render_switcher_trigger(
                         .gap_0p5()
                         .child(
                             h_flex()
-                                .gap_1()
+                                .gap_1p5()
                                 .items_center()
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_sm()
                                         .font_semibold()
                                         .text_color(palette.text_main)
                                         .truncate()
@@ -155,7 +170,7 @@ pub fn render_switcher_trigger(
                         .child(
                             div()
                                 .font_family(theme.typography.mono_family.clone())
-                                .text_xs()
+                                .text_size(text_secondary_size())
                                 .text_color(palette.text_muted)
                                 .truncate()
                                 .child(host),
@@ -165,7 +180,7 @@ pub fn render_switcher_trigger(
                 .child(
                     div()
                         .text_color(palette.text_muted)
-                        .child(IconName::ChevronsUpDown),
+                        .child(Icon::new(IconName::ChevronsUpDown).size(rems(1.0))),
                 ),
         )
         .into_any_element()
@@ -173,6 +188,7 @@ pub fn render_switcher_trigger(
 
 pub fn render_switcher_dropdown(
     summary: &ProfileSwitcherSummary,
+    rem_size: Pixels,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let theme = TpTheme::global(cx).clone();
@@ -196,24 +212,24 @@ pub fn render_switcher_dropdown(
             v_flex()
                 .id("profile-switcher-menu")
                 .absolute()
-                .top(px(62.))
-                .left(px(10.))
-                .w(px(300.))
+                .top(switcher_dropdown_top_offset(rem_size))
+                .left(rems(0.75))
+                .w(rems(21.0))
                 .rounded_xl()
                 .border_1()
                 .border_color(palette.border)
                 .bg(palette.surface)
                 .shadow_lg()
-                .p_1p5()
-                .gap_1()
+                .p_2()
+                .gap_1p5()
                 .on_click(|_, _, cx| {
                     cx.stop_propagation();
                 })
                 .child(
                     div()
-                        .px_2()
+                        .px_2p5()
                         .py_1()
-                        .text_xs()
+                        .text_size(text_secondary_size())
                         .font_semibold()
                         .text_color(palette.text_muted)
                         .child("연결할 서버"),
@@ -221,21 +237,20 @@ pub fn render_switcher_dropdown(
                 .child(
                     v_flex()
                         .id("profile-switcher-scroll")
-                        .max_h(px(300.))
+                        .max_h(rems(22.0))
                         .overflow_y_scrollbar()
-                        .gap_0p5()
+                        .gap_1()
                         .children(rows),
                 )
                 .child(
                     div()
-                        .pt_1()
+                        .pt_1p5()
                         .mt_0p5()
                         .border_t_1()
                         .border_color(palette.border)
                         .child(
                             Button::new("switcher-add-server")
                                 .ghost()
-                                .small()
                                 .icon(IconName::Plus)
                                 .label("서버 추가")
                                 .w_full()
@@ -343,14 +358,20 @@ fn render_switcher_row(
                 .flex_1()
                 .min_w_0()
                 .cursor_pointer()
-                .gap_2()
+                .gap_2p5()
                 .items_center()
-                .px_1()
-                .py_0p5()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_profile(&profile_id, cx);
+                .px_1p5()
+                .py_1()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_profile(&profile_id, window, cx);
                 }))
-                .child(div().size(px(9.)).rounded_full().bg(tokens.dot))
+                .child(
+                    div()
+                        .size(rems(0.6))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(tokens.dot),
+                )
                 .child(
                     v_flex()
                         .flex_1()
@@ -358,12 +379,12 @@ fn render_switcher_row(
                         .gap_0p5()
                         .child(
                             h_flex()
-                                .gap_1()
+                                .gap_1p5()
                                 .items_center()
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_sm()
                                         .font_semibold()
                                         .text_color(palette.text_main)
                                         .truncate()
@@ -376,7 +397,7 @@ fn render_switcher_row(
                         .child(
                             div()
                                 .font_family(theme.typography.mono_family.clone())
-                                .text_xs()
+                                .text_size(text_secondary_size())
                                 .text_color(palette.text_muted)
                                 .truncate()
                                 .child(host_line),
@@ -384,17 +405,32 @@ fn render_switcher_row(
                 )
                 .when_some(status_el, |row, st| row.child(st))
                 .when(entry.is_active, |row| {
-                    row.child(div().text_color(palette.primary).child(IconName::Check))
+                    row.child(
+                        div()
+                            .text_color(palette.primary)
+                            .child(Icon::new(IconName::Check).size(rems(1.0))),
+                    )
                 }),
         )
         .child(
             Button::new(("switcher-edit", idx))
                 .ghost()
-                .xsmall()
+                .small()
                 .icon(IconName::Settings2)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_edit_profile_modal(edit_profile.clone(), window, cx);
                 })),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switcher_dropdown_clears_trigger_below_titlebar() {
+        let offset = switcher_dropdown_top_offset(px(16.));
+        assert_eq!(offset, px(12.) + px(76.));
+    }
 }

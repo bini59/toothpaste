@@ -1,0 +1,2318 @@
+use crate::board_view::tone_to_pill;
+use crate::shell::DesktopShell;
+use crate::theme::{TpPalette, TpTheme};
+use crate::ui::{
+    PillTone, format_relative_time, pill_badge, server_color_badge, text_badge_size,
+    text_secondary_size,
+};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{
+    Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
+use gpui_kit::{
+    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px, rems,
+};
+use std::collections::{HashMap, HashSet};
+use tp_core::{
+    FINDING_CATEGORIES, GardenMode, GardenerFindingsResponse, GardenerOverviewResponse,
+    GardenerProposalStatus, GardenerRun, GardenerRunLogResponse, GardenerRunStatus,
+    ReviewFindingStatus, ServerProfile, finding_category_label, format_duration_korean,
+    format_gardener_target, format_pr_label, format_recurrence_change, format_recurrence_rate,
+    summarize_recurrence,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GardenerTab {
+    #[default]
+    Overview,
+    Findings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProposalFilter {
+    #[default]
+    Pending,
+    Approved,
+    Dismissed,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FindingFilter {
+    #[default]
+    Open,
+    Encoded,
+    Wontfix,
+    All,
+}
+
+impl FindingFilter {
+    pub const fn as_query_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Encoded => "encoded",
+            Self::Wontfix => "wontfix",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RepoErrorState {
+    pub message: String,
+    pub can_force_run: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GardenerViewState {
+    pub tab: GardenerTab,
+    pub selected_repo: String,
+
+    pub overview: Option<GardenerOverviewResponse>,
+    pub overview_loading: bool,
+    pub overview_error: Option<String>,
+    pub global_busy: bool,
+    pub busy_repos: HashSet<String>,
+    pub repo_errors: HashMap<String, RepoErrorState>,
+    pub confirm_prose_audit_repo: Option<String>,
+    pub confirm_force_run_repo: Option<String>,
+
+    // Banner / feedback
+    pub notice: Option<String>,
+    pub notice_ticket_key: Option<String>,
+    pub notice_ticket_url: Option<String>,
+    pub action_error: Option<String>,
+
+    // Proposals
+    pub proposal_filter: ProposalFilter,
+    pub expanded_proposals: HashSet<i64>,
+    pub confirm_approve_id: Option<i64>,
+    pub dismiss_open_id: Option<i64>,
+    pub dismiss_wontfix: bool,
+    pub busy_proposal_id: Option<i64>,
+    pub proposal_errors: HashMap<i64, String>,
+
+    // Runs history & log
+    pub runs_status_filter: Option<GardenerRunStatus>,
+    pub runs: Vec<GardenerRun>,
+    pub runs_total: usize,
+    pub runs_loading: bool,
+    pub runs_error: Option<String>,
+    pub selected_run_log_id: Option<i64>,
+    pub run_log: Option<GardenerRunLogResponse>,
+    pub run_log_loading: bool,
+    pub run_log_error: Option<String>,
+
+    // Findings
+    pub finding_status_filter: FindingFilter,
+    pub finding_category_filter: String,
+    pub findings_data: Option<GardenerFindingsResponse>,
+    pub findings_loading: bool,
+    pub findings_error: Option<String>,
+    pub busy_finding_id: Option<i64>,
+}
+
+impl GardenerViewState {
+    pub fn reset_for_profile_switch(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn pending_proposals_count(&self) -> usize {
+        self.overview
+            .as_ref()
+            .map(|o| o.pending_proposals_count)
+            .unwrap_or(0)
+    }
+}
+
+pub fn create_gardener_dismiss_input(
+    window: &mut Window,
+    cx: &mut Context<DesktopShell>,
+) -> Entity<InputState> {
+    cx.new(|cx| InputState::new(window, cx).placeholder("기각 사유 (선택)"))
+}
+
+fn summary_card(
+    label: &str,
+    value: String,
+    sub: Option<String>,
+    value_color: gpui_kit::Hsla,
+    palette: &TpPalette,
+) -> AnyElement {
+    v_flex()
+        .flex_1()
+        .min_w(px(140.0))
+        .gap_1()
+        .rounded_lg()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .p_3p5()
+        .child(
+            div()
+                .text_size(text_secondary_size())
+                .text_color(palette.text_muted)
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .text_size(rems(1.35))
+                .font_bold()
+                .text_color(value_color)
+                .child(value),
+        )
+        .when_some(sub, |col, s| {
+            col.child(
+                div()
+                    .text_size(text_badge_size())
+                    .text_color(palette.text_muted)
+                    .child(s),
+            )
+        })
+        .into_any_element()
+}
+
+pub fn render_gardener_view(
+    shell: &DesktopShell,
+    active_profile: Option<&ServerProfile>,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = TpTheme::global(cx).palette;
+    let state = &shell.gardener_state;
+    let data = state.overview.as_ref();
+
+    let global_enabled = data.is_some_and(|d| d.global_enabled);
+    let all_repos = data.map(|d| d.repos.as_slice()).unwrap_or(&[]);
+    let repo_names: Vec<String> = all_repos.iter().map(|r| r.repo.clone()).collect();
+    let active_repo_count = all_repos.iter().filter(|r| r.garden.enabled).count();
+    let total_open_findings: usize = all_repos.iter().map(|r| r.open_findings_count).sum();
+    let running_count = all_repos.iter().filter(|r| r.running_run.is_some()).count();
+    let pending_count = data.map(|d| d.pending_proposals_count).unwrap_or(0);
+    let eligible_count = data.map(|d| d.eligible_count).unwrap_or(0);
+    let runs_count = data.map(|d| d.runs.len()).unwrap_or(0);
+
+    let header = h_flex()
+        .justify_between()
+        .items_start()
+        .flex_wrap()
+        .gap_3()
+        .child(
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .text_size(rems(1.25))
+                                .font_bold()
+                                .text_color(palette.text_main)
+                                .child("정원사"),
+                        )
+                        .when_some(active_profile, |row, p| {
+                            row.child(server_color_badge(&p.name, p.color, &palette))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(text_secondary_size())
+                        .text_color(palette.text_muted)
+                        .child("레포별 반복 실수 분석, 제안 승인 게이트, 실행 기록, 리뷰 지적 현황을 한곳에서 관리해요."),
+                ),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    Button::new("garden-global-toggle")
+                        .small()
+                        .when(global_enabled, |b| b.primary())
+                        .disabled(data.is_none() || state.global_busy)
+                        .label(if global_enabled {
+                            "전역 정원사 ON"
+                        } else {
+                            "전역 정원사 OFF"
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_gardener_global(!global_enabled, cx);
+                        })),
+                )
+                .child(
+                    Button::new("garden-refresh-btn")
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .disabled(state.overview_loading)
+                        .label("새로고침")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_gardener_all(cx);
+                        })),
+                ),
+        );
+
+    let summary_cards = h_flex()
+        .gap_3()
+        .flex_wrap()
+        .child(summary_card(
+            "승인 대기 제안",
+            data.map(|_| pending_count.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            Some(
+                if pending_count > 0 {
+                    "검토 후 티켓 발행 필요"
+                } else {
+                    "대기 제안 없음"
+                }
+                .to_string(),
+            ),
+            if pending_count > 0 {
+                palette.warning.s700
+            } else {
+                palette.text_main
+            },
+            &palette,
+        ))
+        .child(summary_card(
+            "활성 레포",
+            data.map(|_| format!("{active_repo_count} / {}", all_repos.len()))
+                .unwrap_or_else(|| "-".to_string()),
+            data.map(|_| format!("즉시 분석 조건 충족 {eligible_count}개")),
+            if active_repo_count > 0 {
+                palette.primary
+            } else {
+                palette.text_main
+            },
+            &palette,
+        ))
+        .child(summary_card(
+            "열린 리뷰 지적",
+            data.map(|_| total_open_findings.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            Some("review_findings (open)".to_string()),
+            if total_open_findings > 0 {
+                palette.info.s700
+            } else {
+                palette.text_main
+            },
+            &palette,
+        ))
+        .child(summary_card(
+            "실행 중",
+            data.map(|_| running_count.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            data.map(|_| format!("최근 기록 {runs_count}건")),
+            if running_count > 0 {
+                palette.info.s700
+            } else {
+                palette.text_main
+            },
+            &palette,
+        ));
+
+    let tabs = h_flex()
+        .gap_2()
+        .border_b_1()
+        .border_color(palette.border)
+        .pb_2()
+        .child(
+            Button::new("garden-tab-overview")
+                .small()
+                .when(state.tab == GardenerTab::Overview, |b| b.primary())
+                .label("정원사 현황")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.gardener_state.tab = GardenerTab::Overview;
+                    cx.notify();
+                })),
+        )
+        .child(
+            Button::new("garden-tab-findings")
+                .small()
+                .when(state.tab == GardenerTab::Findings, |b| b.primary())
+                .label(if data.is_some() {
+                    format!("리뷰 지적 현황 ({total_open_findings})")
+                } else {
+                    "리뷰 지적 현황".to_string()
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.gardener_state.tab = GardenerTab::Findings;
+                    this.fetch_gardener_findings_list(cx);
+                    cx.notify();
+                })),
+        );
+
+    let body: AnyElement = if state.overview_loading && data.is_none() {
+        div()
+            .p_6()
+            .text_size(text_secondary_size())
+            .text_color(palette.text_muted)
+            .child("정원사 상태를 불러오는 중…")
+            .into_any_element()
+    } else if state.tab == GardenerTab::Findings {
+        render_gardener_findings(shell, &repo_names, &palette, cx)
+    } else {
+        v_flex()
+            .gap_5()
+            .child(render_repo_controls(shell, &palette, cx))
+            .child(render_proposals_section(shell, &repo_names, &palette, cx))
+            .child(render_recurrence_section(shell, &palette))
+            .child(render_history_section(shell, &repo_names, &palette, cx))
+            .into_any_element()
+    };
+
+    v_flex()
+        .id("gardener-scroll-root")
+        .size_full()
+        .overflow_y_scrollbar()
+        .p_5()
+        .gap_4()
+        .child(header)
+        .when(data.is_some() && !global_enabled, |col| {
+            col.child(
+                div()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.warning.s200)
+                    .bg(palette.warning.s50)
+                    .px_4()
+                    .py_2p5()
+                    .text_size(text_badge_size())
+                    .text_color(palette.warning.s800)
+                    .child("전역 정원사(global.garden.enabled)가 꺼져 있어 정기 자동 분석은 돌지 않아요. 수동 분석 실행과 제안 승인/기각은 언제든 사용할 수 있어요."),
+            )
+        })
+        .when_some(state.notice.as_ref(), |col, msg| {
+            let ticket_key = state.notice_ticket_key.clone();
+            let ticket_url = state.notice_ticket_url.clone();
+            col.child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.success.s200)
+                    .bg(palette.success.s50)
+                    .px_3p5()
+                    .py_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(text_secondary_size())
+                                    .text_color(palette.success.s800)
+                                    .child(msg.clone()),
+                            )
+                            .when_some(ticket_key, |row, key| {
+                                if let Some(url) = ticket_url {
+                                    row.child(
+                                        Button::new("garden-notice-ticket")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::ExternalLink)
+                                            .label(key)
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.open_url(&url);
+                                            })),
+                                    )
+                                } else {
+                                    row.child(pill_badge(key, PillTone::Success, &palette, None))
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("garden-notice-close")
+                            .xsmall()
+                            .ghost()
+                            .label("닫기")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.gardener_state.notice = None;
+                                this.gardener_state.notice_ticket_key = None;
+                                this.gardener_state.notice_ticket_url = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+        })
+        .when_some(
+            state
+                .action_error
+                .as_ref()
+                .or(state.overview_error.as_ref()),
+            |col, err| {
+                col.child(
+                    div()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.danger.s200)
+                        .bg(palette.danger.s50)
+                        .px_3p5()
+                        .py_2()
+                        .text_size(text_secondary_size())
+                        .text_color(palette.danger.s800)
+                        .child(err.clone()),
+                )
+            },
+        )
+        .child(summary_cards)
+        .child(tabs)
+        .child(body)
+        .into_any_element()
+}
+
+fn render_repo_controls(
+    shell: &DesktopShell,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let state = &shell.gardener_state;
+    let all_repos = state
+        .overview
+        .as_ref()
+        .map(|d| d.repos.as_slice())
+        .unwrap_or(&[]);
+    let visible: Vec<_> = if state.selected_repo.is_empty() {
+        all_repos.iter().collect()
+    } else {
+        all_repos
+            .iter()
+            .filter(|r| r.repo == state.selected_repo)
+            .collect()
+    };
+
+    let mut section = v_flex().gap_3().child(
+        h_flex()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_size(rems(1.0))
+                            .font_bold()
+                            .text_color(palette.text_main)
+                            .child("레포별 상태 · 제어"),
+                    )
+                    .child(
+                        div()
+                            .text_size(text_badge_size())
+                            .text_color(palette.text_muted)
+                            .child("레포별로 정원사를 켜거나 발행 모드를 바꾸고, 지금 분석 실행이나 /no-prose 감사를 시작할 수 있어요."),
+                    ),
+            )
+            .when(!state.selected_repo.is_empty(), |row| {
+                row.child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(pill_badge(
+                            format!("필터: {}", state.selected_repo),
+                            PillTone::Info,
+                            palette,
+                            None,
+                        ))
+                        .child(
+                            Button::new("garden-clear-repo-filter")
+                                .xsmall()
+                                .label("전체 레포 보기")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_gardener_repo_filter(String::new(), cx);
+                                })),
+                        ),
+                )
+            }),
+    );
+
+    if visible.is_empty() {
+        section = section.child(
+            div()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .p_5()
+                .text_size(text_secondary_size())
+                .text_color(palette.text_muted)
+                .child("등록된 레포가 없어요."),
+        );
+        return section.into_any_element();
+    }
+
+    for item in visible {
+        let repo = item.repo.clone();
+        let busy = state.busy_repos.contains(&repo);
+        let running = item.running_run.is_some();
+        let enabled = item.garden.enabled;
+        let next_mode = match item.garden.mode {
+            GardenMode::Propose => GardenMode::AutoTicket,
+            GardenMode::AutoTicket => GardenMode::Propose,
+        };
+        let last_status = item
+            .last_run
+            .as_ref()
+            .map(|r| r.status)
+            .or(item.last_result);
+        let err_state = state.repo_errors.get(&repo);
+        let confirming_audit = state.confirm_prose_audit_repo.as_deref() == Some(repo.as_str());
+        let confirming_force = state.confirm_force_run_repo.as_deref() == Some(repo.as_str());
+
+        let card = v_flex()
+            .gap_2p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.surface)
+            .p_4()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_start()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(260.0))
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id(gpui_kit::SharedString::from(format!(
+                                                "g-repo-name-{repo}"
+                                            )))
+                                            .cursor_pointer()
+                                            .text_size(rems(0.95))
+                                            .font_bold()
+                                            .text_color(palette.text_main)
+                                            .hover(|s| s.text_color(palette.primary))
+                                            .on_click(cx.listener({
+                                                let r = repo.clone();
+                                                move |this, _, _, cx| {
+                                                    this.set_gardener_repo_filter(r.clone(), cx);
+                                                }
+                                            }))
+                                            .child(repo.clone()),
+                                    )
+                                    .child(pill_badge(
+                                        if enabled { "켜짐" } else { "꺼짐" },
+                                        if enabled {
+                                            PillTone::Success
+                                        } else {
+                                            PillTone::Neutral
+                                        },
+                                        palette,
+                                        None,
+                                    ))
+                                    .child(pill_badge(
+                                        item.garden.mode.label(),
+                                        tone_to_pill(item.garden.mode.tone()),
+                                        palette,
+                                        None,
+                                    ))
+                                    .when_some(item.running_run.as_ref(), |row, run| {
+                                        row.child(pill_badge(
+                                            format!("실행 중 #{}", run.id),
+                                            PillTone::Info,
+                                            palette,
+                                            None,
+                                        ))
+                                    })
+                                    .when(item.pending_proposals_count > 0, |row| {
+                                        row.child(pill_badge(
+                                            format!("대기 제안 {}건", item.pending_proposals_count),
+                                            PillTone::Warning,
+                                            palette,
+                                            None,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_x_4()
+                                    .gap_y_1()
+                                    .text_size(text_badge_size())
+                                    .text_color(palette.text_muted)
+                                    .child(format!("주기 {}", item.garden.interval.label()))
+                                    .child(format!(
+                                        "최소 반복 {} PR",
+                                        item.garden.min_occurrences_num()
+                                    ))
+                                    .child(format!(
+                                        "최소 머지 {}건",
+                                        item.garden.min_merged_prs_num()
+                                    ))
+                                    .child(format!("회당 최대 {}건", item.garden.max_prs_num())),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_x_4()
+                                    .gap_y_1()
+                                    .text_size(text_badge_size())
+                                    .text_color(palette.text_muted)
+                                    .child(
+                                        Button::new(gpui_kit::SharedString::from(format!(
+                                            "g-open-findings-{repo}"
+                                        )))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(format!(
+                                            "열린 리뷰 지적 {}건",
+                                            item.open_findings_count
+                                        ))
+                                        .on_click(cx.listener({
+                                            let r = repo.clone();
+                                            move |this, _, _, cx| {
+                                                this.gardener_state.tab = GardenerTab::Findings;
+                                                this.set_gardener_repo_filter(r.clone(), cx);
+                                            }
+                                        })),
+                                    )
+                                    .child(format!("최근 머지 PR {}건", item.merged_prs_since))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child("마지막 실행:")
+                                            .when_some(last_status, |r2, st| {
+                                                r2.child(pill_badge(
+                                                    st.label(),
+                                                    tone_to_pill(st.tone()),
+                                                    palette,
+                                                    None,
+                                                ))
+                                                .when_some(item.last_run_at.as_deref(), |r3, ts| {
+                                                    r3.child(format_relative_time(ts))
+                                                })
+                                            })
+                                            .when(last_status.is_none(), |r2| r2.child("기록 없음")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(
+                                Button::new(gpui_kit::SharedString::from(format!(
+                                    "g-toggle-{repo}"
+                                )))
+                                .xsmall()
+                                .when(enabled, |b| b.primary())
+                                .disabled(busy)
+                                .label(if enabled { "ON" } else { "OFF" })
+                                .on_click(cx.listener({
+                                    let r = repo.clone();
+                                    move |this, _, _, cx| {
+                                        this.patch_gardener_repo_config(
+                                            r.clone(),
+                                            Some(!enabled),
+                                            None,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                            )
+                            .child(
+                                Button::new(gpui_kit::SharedString::from(format!(
+                                    "g-mode-{repo}"
+                                )))
+                                .xsmall()
+                                .disabled(busy)
+                                .label(format!("모드: {}", item.garden.mode.label()))
+                                .on_click(cx.listener({
+                                    let r = repo.clone();
+                                    move |this, _, _, cx| {
+                                        this.patch_gardener_repo_config(
+                                            r.clone(),
+                                            None,
+                                            Some(next_mode),
+                                            cx,
+                                        );
+                                    }
+                                })),
+                            )
+                            .child(
+                                Button::new(gpui_kit::SharedString::from(format!(
+                                    "g-run-{repo}"
+                                )))
+                                .xsmall()
+                                .primary()
+                                .disabled(busy || running)
+                                .label("지금 분석 실행")
+                                .on_click(cx.listener({
+                                    let r = repo.clone();
+                                    move |this, _, _, cx| {
+                                        this.trigger_gardener_manual_run(r.clone(), false, cx);
+                                    }
+                                })),
+                            )
+                            .child(if confirming_audit {
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new(gpui_kit::SharedString::from(format!(
+                                            "g-audit-ok-{repo}"
+                                        )))
+                                        .xsmall()
+                                        .primary()
+                                        .disabled(busy)
+                                        .label("감사 티켓 발행")
+                                        .on_click(cx.listener({
+                                            let r = repo.clone();
+                                            move |this, _, _, cx| {
+                                                this.trigger_gardener_prose_audit_run(
+                                                    r.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                    )
+                                    .child(
+                                        Button::new(gpui_kit::SharedString::from(format!(
+                                            "g-audit-cancel-{repo}"
+                                        )))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("취소")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.gardener_state.confirm_prose_audit_repo = None;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                Button::new(gpui_kit::SharedString::from(format!(
+                                    "g-audit-{repo}"
+                                )))
+                                .xsmall()
+                                .disabled(busy || !item.garden.prose_audit)
+                                .label("/no-prose 감사")
+                                .on_click(cx.listener({
+                                    let r = repo.clone();
+                                    move |this, _, _, cx| {
+                                        this.gardener_state.confirm_prose_audit_repo =
+                                            Some(r.clone());
+                                        cx.notify();
+                                    }
+                                }))
+                                .into_any_element()
+                            }),
+                    ),
+            )
+            .when_some(err_state, |col, err| {
+                col.child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(palette.danger.s200)
+                        .bg(palette.danger.s50)
+                        .px_3()
+                        .py_2()
+                        .child(
+                            div()
+                                .text_size(text_badge_size())
+                                .text_color(palette.danger.s800)
+                                .child(err.message.clone()),
+                        )
+                        .when(err.can_force_run, |row| {
+                            if confirming_force {
+                                row.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new(gpui_kit::SharedString::from(format!(
+                                                "g-force-ok-{repo}"
+                                            )))
+                                            .xsmall()
+                                            .danger()
+                                            .disabled(busy || running)
+                                            .label("강제 실행 확인")
+                                            .on_click(cx.listener({
+                                                let r = repo.clone();
+                                                move |this, _, _, cx| {
+                                                    this.trigger_gardener_manual_run(
+                                                        r.clone(),
+                                                        true,
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(gpui_kit::SharedString::from(format!(
+                                                "g-force-cancel-{repo}"
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("취소")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.gardener_state.confirm_force_run_repo = None;
+                                                cx.notify();
+                                            })),
+                                        ),
+                                )
+                            } else {
+                                row.child(
+                                    Button::new(gpui_kit::SharedString::from(format!(
+                                        "g-force-{repo}"
+                                    )))
+                                    .xsmall()
+                                    .disabled(busy || running)
+                                    .label("강제 실행")
+                                    .on_click(cx.listener({
+                                        let r = repo.clone();
+                                        move |this, _, _, cx| {
+                                            this.gardener_state.confirm_force_run_repo =
+                                                Some(r.clone());
+                                            cx.notify();
+                                        }
+                                    })),
+                                )
+                            }
+                        }),
+                )
+            });
+
+        section = section.child(card);
+    }
+
+    section.into_any_element()
+}
+
+fn render_proposals_section(
+    shell: &DesktopShell,
+    repo_names: &[String],
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let state = &shell.gardener_state;
+    let all_proposals = state
+        .overview
+        .as_ref()
+        .map(|d| d.proposals.as_slice())
+        .unwrap_or(&[]);
+    let repo_matched: Vec<_> = if state.selected_repo.is_empty() {
+        all_proposals.iter().collect()
+    } else {
+        all_proposals
+            .iter()
+            .filter(|p| p.repo == state.selected_repo)
+            .collect()
+    };
+
+    let c_pending = repo_matched
+        .iter()
+        .filter(|p| p.status == GardenerProposalStatus::Pending)
+        .count();
+    let c_approved = repo_matched
+        .iter()
+        .filter(|p| p.status == GardenerProposalStatus::Approved)
+        .count();
+    let c_dismissed = repo_matched
+        .iter()
+        .filter(|p| p.status == GardenerProposalStatus::Dismissed)
+        .count();
+    let c_all = repo_matched.len();
+
+    let visible: Vec<_> = match state.proposal_filter {
+        ProposalFilter::Pending => repo_matched
+            .into_iter()
+            .filter(|p| p.status == GardenerProposalStatus::Pending)
+            .collect(),
+        ProposalFilter::Approved => repo_matched
+            .into_iter()
+            .filter(|p| p.status == GardenerProposalStatus::Approved)
+            .collect(),
+        ProposalFilter::Dismissed => repo_matched
+            .into_iter()
+            .filter(|p| p.status == GardenerProposalStatus::Dismissed)
+            .collect(),
+        ProposalFilter::All => repo_matched,
+    };
+
+    let filter_bar = h_flex()
+        .flex_wrap()
+        .gap_1p5()
+        .child(
+            Button::new("gp-filter-pending")
+                .xsmall()
+                .when(state.proposal_filter == ProposalFilter::Pending, |b| {
+                    b.primary()
+                })
+                .label(format!("승인 대기 {c_pending}"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.gardener_state.proposal_filter = ProposalFilter::Pending;
+                    cx.notify();
+                })),
+        )
+        .child(
+            Button::new("gp-filter-approved")
+                .xsmall()
+                .when(state.proposal_filter == ProposalFilter::Approved, |b| {
+                    b.primary()
+                })
+                .label(format!("발행됨 {c_approved}"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.gardener_state.proposal_filter = ProposalFilter::Approved;
+                    cx.notify();
+                })),
+        )
+        .child(
+            Button::new("gp-filter-dismissed")
+                .xsmall()
+                .when(state.proposal_filter == ProposalFilter::Dismissed, |b| {
+                    b.primary()
+                })
+                .label(format!("기각됨 {c_dismissed}"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.gardener_state.proposal_filter = ProposalFilter::Dismissed;
+                    cx.notify();
+                })),
+        )
+        .child(
+            Button::new("gp-filter-all")
+                .xsmall()
+                .when(state.proposal_filter == ProposalFilter::All, |b| {
+                    b.primary()
+                })
+                .label(format!("전체 {c_all}"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.gardener_state.proposal_filter = ProposalFilter::All;
+                    cx.notify();
+                })),
+        );
+
+    let mut section = v_flex().gap_3().child(
+        h_flex()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_size(rems(1.0))
+                            .font_bold()
+                            .text_color(palette.text_main)
+                            .child("승인 대기 제안"),
+                    )
+                    .child(
+                        div()
+                            .text_size(text_badge_size())
+                            .text_color(palette.text_muted)
+                            .child("propose 모드에서 정원사가 등록한 구조적 강제 장치 제안이에요. 승인하면 티켓이 발행됩니다."),
+                    ),
+            )
+            .child(filter_bar),
+    );
+
+    if repo_names.len() > 1 {
+        let mut r_chips = h_flex().flex_wrap().gap_1p5().child(
+            Button::new("gp-repo-all")
+                .xsmall()
+                .when(state.selected_repo.is_empty(), |b| b.primary())
+                .label("전체 레포")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_gardener_repo_filter(String::new(), cx);
+                })),
+        );
+        for (idx, r) in repo_names.iter().enumerate() {
+            let repo = r.clone();
+            r_chips = r_chips.child(
+                Button::new(gpui_kit::SharedString::from(format!("gp-repo-{idx}")))
+                    .xsmall()
+                    .when(state.selected_repo == *r, |b| b.primary())
+                    .label(r.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_gardener_repo_filter(repo.clone(), cx);
+                    })),
+            );
+        }
+        section = section.child(r_chips);
+    }
+
+    if visible.is_empty() {
+        section = section.child(
+            div()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .p_5()
+                .text_size(text_secondary_size())
+                .text_color(palette.text_muted)
+                .child(if state.proposal_filter == ProposalFilter::Pending {
+                    "승인 대기 중인 정원사 제안이 없어요."
+                } else {
+                    "조건에 맞는 정원사 제안이 없어요."
+                }),
+        );
+        return section.into_any_element();
+    }
+
+    for p in visible {
+        let pid = p.id;
+        let busy = state.busy_proposal_id == Some(pid);
+        let expanded = state.expanded_proposals.contains(&pid);
+        let is_long = p.body.chars().count() > 360 || p.body.lines().count() > 7;
+        let preview_body = if is_long && !expanded {
+            let lines: Vec<&str> = p.body.lines().take(7).collect();
+            let joined = lines.join("\n");
+            let truncated: String = joined.chars().take(360).collect();
+            format!("{truncated}…")
+        } else {
+            p.body.clone()
+        };
+        let target = format_gardener_target(&p.path, &p.symbol);
+        let confirming_approve = state.confirm_approve_id == Some(pid);
+        let dismiss_open = state.dismiss_open_id == Some(pid);
+        let finding_count = p.finding_ids.len();
+        let card_err = state.proposal_errors.get(&pid);
+
+        let card = v_flex()
+            .gap_2p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.surface)
+            .p_4()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_start()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(280.0))
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_size(text_badge_size())
+                                            .font_semibold()
+                                            .text_color(palette.text_muted)
+                                            .child(format!("#{pid}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(text_badge_size())
+                                            .font_semibold()
+                                            .text_color(palette.primary)
+                                            .child(p.repo.clone()),
+                                    )
+                                    .child(pill_badge(
+                                        p.status.label(),
+                                        tone_to_pill(p.status.tone()),
+                                        palette,
+                                        None,
+                                    ))
+                                    .when(!p.category.is_empty(), |row| {
+                                        row.child(pill_badge(
+                                            finding_category_label(&p.category),
+                                            PillTone::Neutral,
+                                            palette,
+                                            None,
+                                        ))
+                                    })
+                                    .when(p.pr_count > 0, |row| {
+                                        row.child(pill_badge(
+                                            format!("근거 PR {}건", p.pr_count),
+                                            PillTone::Info,
+                                            palette,
+                                            None,
+                                        ))
+                                    })
+                                    .when(finding_count > 0, |row| {
+                                        row.child(pill_badge(
+                                            format!("지적 {finding_count}건"),
+                                            PillTone::Neutral,
+                                            palette,
+                                            None,
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(text_badge_size())
+                                            .text_color(palette.text_muted)
+                                            .child(format_relative_time(&p.created_at)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(0.95))
+                                    .font_bold()
+                                    .text_color(palette.text_main)
+                                    .child(p.title.clone()),
+                            )
+                            .when(target != "-", |col| {
+                                col.child(
+                                    div()
+                                        .text_size(text_badge_size())
+                                        .text_color(palette.text_muted)
+                                        .child(format!("대상: {target}")),
+                                )
+                            })
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .bg(palette.grey.s50)
+                                    .p_3()
+                                    .child(
+                                        div()
+                                            .text_size(text_badge_size())
+                                            .text_color(palette.text_main)
+                                            .child(preview_body),
+                                    )
+                                    .when(is_long, |c| {
+                                        c.child(
+                                            Button::new(gpui_kit::SharedString::from(format!(
+                                                "gp-expand-{pid}"
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .label(if expanded {
+                                                "본문 접기"
+                                            } else {
+                                                "본문 전체 보기"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !this.gardener_state.expanded_proposals.remove(&pid)
+                                                {
+                                                    this.gardener_state
+                                                        .expanded_proposals
+                                                        .insert(pid);
+                                                }
+                                                cx.notify();
+                                            })),
+                                        )
+                                    }),
+                            )
+                            .when(p.status == GardenerProposalStatus::Approved, |col| {
+                                if let Some(url) = p.ticket_url.clone().filter(|u| !u.is_empty()) {
+                                    let label = p
+                                        .ticket_key
+                                        .clone()
+                                        .unwrap_or_else(|| url.clone());
+                                    col.child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_size(text_badge_size())
+                                            .text_color(palette.success.s700)
+                                            .child("발행된 티켓:")
+                                            .child(
+                                                Button::new(gpui_kit::SharedString::from(format!(
+                                                    "gp-ticket-{pid}"
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::ExternalLink)
+                                                .label(label)
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.open_url(&url);
+                                                })),
+                                            ),
+                                    )
+                                } else {
+                                    col
+                                }
+                            })
+                            .when(p.status == GardenerProposalStatus::Dismissed, |col| {
+                                col.child(
+                                    div()
+                                        .text_size(text_badge_size())
+                                        .text_color(palette.text_muted)
+                                        .child(match p.dismiss_reason.as_deref() {
+                                            Some(r) if !r.trim().is_empty() => {
+                                                format!("기각됨: {r}")
+                                            }
+                                            _ => "기각됨".to_string(),
+                                        }),
+                                )
+                            }),
+                    )
+                    .when(p.status == GardenerProposalStatus::Pending, |row| {
+                        row.child(
+                            v_flex()
+                                .gap_2()
+                                .min_w(px(210.0))
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .child(if confirming_approve {
+                                            h_flex()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new(gpui_kit::SharedString::from(
+                                                        format!("gp-approve-ok-{pid}"),
+                                                    ))
+                                                    .xsmall()
+                                                    .primary()
+                                                    .disabled(busy)
+                                                    .label("발행 확인")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.approve_gardener_proposal_id(
+                                                                pid, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    Button::new(gpui_kit::SharedString::from(
+                                                        format!("gp-approve-cancel-{pid}"),
+                                                    ))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("취소")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.gardener_state.confirm_approve_id =
+                                                            None;
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            Button::new(gpui_kit::SharedString::from(format!(
+                                                "gp-approve-{pid}"
+                                            )))
+                                            .xsmall()
+                                            .primary()
+                                            .disabled(busy)
+                                            .label("티켓 발행")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.gardener_state.confirm_approve_id = Some(pid);
+                                                this.gardener_state.dismiss_open_id = None;
+                                                cx.notify();
+                                            }))
+                                            .into_any_element()
+                                        })
+                                        .child(
+                                            Button::new(gpui_kit::SharedString::from(format!(
+                                                "gp-dismiss-{pid}"
+                                            )))
+                                            .xsmall()
+                                            .disabled(busy)
+                                            .label("기각")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if this.gardener_state.dismiss_open_id == Some(pid)
+                                                {
+                                                    this.gardener_state.dismiss_open_id = None;
+                                                } else {
+                                                    this.gardener_state.dismiss_open_id = Some(pid);
+                                                    this.gardener_state.confirm_approve_id = None;
+                                                    this.gardener_state.dismiss_wontfix = false;
+                                                    this.gardener_dismiss_input.update(
+                                                        cx,
+                                                        |s, cx| s.set_value("", window, cx),
+                                                    );
+                                                }
+                                                cx.notify();
+                                            })),
+                                        ),
+                                )
+                                .when(dismiss_open, |col| {
+                                    col.child(
+                                        v_flex()
+                                            .gap_2()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .bg(palette.grey.s50)
+                                            .p_2p5()
+                                            .child(Input::new(&shell.gardener_dismiss_input))
+                                            .when(finding_count > 0, |c| {
+                                                c.child(
+                                                    Button::new(gpui_kit::SharedString::from(
+                                                        format!("gp-wontfix-{pid}"),
+                                                    ))
+                                                    .xsmall()
+                                                    .when(state.dismiss_wontfix, |b| b.primary())
+                                                    .label(format!(
+                                                        "{} 연결 지적 {finding_count}건도 wontfix",
+                                                        if state.dismiss_wontfix {
+                                                            "☑"
+                                                        } else {
+                                                            "☐"
+                                                        }
+                                                    ))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.gardener_state.dismiss_wontfix =
+                                                            !this.gardener_state.dismiss_wontfix;
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        Button::new(gpui_kit::SharedString::from(
+                                                            format!("gp-dismiss-ok-{pid}"),
+                                                        ))
+                                                        .xsmall()
+                                                        .danger()
+                                                        .disabled(busy)
+                                                        .label("기각 확인")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                let reason = this
+                                                                    .gardener_dismiss_input
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .trim()
+                                                                    .to_string();
+                                                                let wontfix = finding_count > 0
+                                                                    && this
+                                                                        .gardener_state
+                                                                        .dismiss_wontfix;
+                                                                this.dismiss_gardener_proposal_id(
+                                                                    pid, reason, wontfix, window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        Button::new(gpui_kit::SharedString::from(
+                                                            format!("gp-dismiss-cancel-{pid}"),
+                                                        ))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("취소")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.gardener_state.dismiss_open_id =
+                                                                None;
+                                                            cx.notify();
+                                                        })),
+                                                    ),
+                                            ),
+                                    )
+                                }),
+                        )
+                    }),
+            )
+            .when_some(card_err, |col, err| {
+                col.child(
+                    div()
+                        .text_size(text_badge_size())
+                        .text_color(palette.danger.s700)
+                        .child(err.clone()),
+                )
+            });
+
+        section = section.child(card);
+    }
+
+    section.into_any_element()
+}
+
+fn render_recurrence_section(shell: &DesktopShell, palette: &TpPalette) -> AnyElement {
+    let state = &shell.gardener_state;
+    let raw_rec = state.overview.as_ref().and_then(|d| d.recurrence.as_ref());
+    let window_days = raw_rec.map(|r| r.window_days).unwrap_or(30);
+    let view = if state.selected_repo.is_empty() {
+        raw_rec
+            .cloned()
+            .unwrap_or_else(|| summarize_recurrence(Vec::new(), window_days))
+    } else {
+        let filtered = raw_rec
+            .map(|r| {
+                r.tickets
+                    .iter()
+                    .filter(|t| t.repo == state.selected_repo)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        summarize_recurrence(filtered, window_days)
+    };
+
+    let mut section = v_flex().gap_3().child(
+        v_flex()
+            .gap_0p5()
+            .child(
+                div()
+                    .text_size(rems(1.0))
+                    .font_bold()
+                    .text_color(palette.text_main)
+                    .child("재발률 추적"),
+            )
+            .child(
+                div()
+                    .text_size(text_badge_size())
+                    .text_color(palette.text_muted)
+                    .child(format!(
+                        "승인 후 완료된 정원사 티켓 기준으로 완료 전후 {window_days}일간 같은 유형(category)의 review_findings 재발 추이를 집계해요."
+                    )),
+            ),
+    );
+
+    if view.tickets.is_empty() {
+        return section
+            .child(
+                div()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .p_5()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.text_muted)
+                    .child("아직 완료된 승인 정원사 티켓이 없어 전후 재발 비교를 계산할 수 없어요."),
+            )
+            .into_any_element();
+    }
+
+    let s = &view.summary;
+    let change_color = match s.change_pct {
+        Some(v) if v < 0.0 => palette.success.s700,
+        Some(v) if v > 0.0 => palette.danger.s700,
+        _ => palette.text_main,
+    };
+
+    section = section.child(
+        h_flex()
+            .gap_3()
+            .flex_wrap()
+            .child(summary_card(
+                "완료된 정원사 티켓",
+                format!("{}건", s.completed_tickets),
+                Some(format!(
+                    "재발 없음 {} · 개선 {}",
+                    s.no_recurrence_count, s.improved_count
+                )),
+                palette.text_main,
+                palette,
+            ))
+            .child(summary_card(
+                &format!("완료 전 지적 ({window_days}일)"),
+                format!("{}건", s.before_findings),
+                Some(format!("PR {}개", s.before_prs)),
+                palette.text_main,
+                palette,
+            ))
+            .child(summary_card(
+                &format!("완료 후 지적 ({window_days}일)"),
+                format!("{}건", s.after_findings),
+                Some(format!("PR {}개 · 재발 티켓 {}건", s.after_prs, s.recurred_count)),
+                palette.text_main,
+                palette,
+            ))
+            .child(summary_card(
+                "지적 변화율",
+                format_recurrence_change(s.change_pct),
+                Some(format!("{} → {}건", s.before_findings, s.after_findings)),
+                change_color,
+                palette,
+            )),
+    );
+
+    if !view.categories.is_empty() {
+        let mut cat_row = h_flex().flex_wrap().gap_2();
+        for cat in &view.categories {
+            let tone = if cat.after_findings == 0
+                || cat.change_pct.is_some_and(|v| v < 0.0)
+            {
+                PillTone::Success
+            } else if cat.change_pct.is_some_and(|v| v > 0.0) {
+                PillTone::Danger
+            } else {
+                PillTone::Warning
+            };
+            cat_row = cat_row.child(pill_badge(
+                format!(
+                    "{} {}→{} ({})",
+                    finding_category_label(&cat.category),
+                    cat.before_findings,
+                    cat.after_findings,
+                    format_recurrence_change(cat.change_pct)
+                ),
+                tone,
+                palette,
+                None,
+            ));
+        }
+        section = section.child(
+            v_flex()
+                .gap_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .p_3()
+                .child(
+                    div()
+                        .text_size(text_badge_size())
+                        .font_semibold()
+                        .text_color(palette.text_main)
+                        .child("카테고리별 재발 요약"),
+                )
+                .child(cat_row),
+        );
+    }
+
+    let mut rows = v_flex().gap_2();
+    for item in &view.tickets {
+        let key_label = item
+            .ticket_key
+            .clone()
+            .unwrap_or_else(|| format!("제안 #{}", item.proposal_id));
+        rows = rows.child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .flex_wrap()
+                .gap_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .px_3p5()
+                .py_2p5()
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(text_badge_size())
+                                        .font_bold()
+                                        .text_color(palette.primary)
+                                        .child(key_label),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(text_secondary_size())
+                                        .font_semibold()
+                                        .text_color(palette.text_main)
+                                        .child(item.title.clone()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .text_size(text_badge_size())
+                                .text_color(palette.text_muted)
+                                .child(item.repo.clone())
+                                .child(finding_category_label(&item.category).to_string())
+                                .child(format!(
+                                    "관찰 {}일/{}일",
+                                    item.observed_after_days, item.window_days
+                                )),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_3()
+                        .text_size(text_badge_size())
+                        .child(format!(
+                            "전 {}건 ({}) → 후 {}건 ({})",
+                            item.before_findings,
+                            format_recurrence_rate(item.before_rate),
+                            item.after_findings,
+                            format_recurrence_rate(item.after_rate),
+                        ))
+                        .child(pill_badge(
+                            format!(
+                                "{} · {}",
+                                item.status.label(),
+                                format_recurrence_change(item.change_pct)
+                            ),
+                            tone_to_pill(item.status.tone()),
+                            palette,
+                            None,
+                        )),
+                ),
+        );
+    }
+
+    section.child(rows).into_any_element()
+}
+
+fn render_history_section(
+    shell: &DesktopShell,
+    _repo_names: &[String],
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let state = &shell.gardener_state;
+    let fallback_runs: Vec<GardenerRun> = if state.runs_status_filter.is_none() {
+        state
+            .overview
+            .as_ref()
+            .map(|d| {
+                d.runs
+                    .iter()
+                    .filter(|r| state.selected_repo.is_empty() || r.repo == state.selected_repo)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let runs: &[GardenerRun] = if !state.runs.is_empty() || state.runs_status_filter.is_some() {
+        &state.runs
+    } else {
+        &fallback_runs
+    };
+
+    let mut status_row = h_flex().flex_wrap().gap_1p5().child(
+        Button::new("gh-st-all")
+            .xsmall()
+            .when(state.runs_status_filter.is_none(), |b| b.primary())
+            .label("전체 상태")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.gardener_state.runs_status_filter = None;
+                this.fetch_gardener_runs_list(cx);
+            })),
+    );
+    for st in GardenerRunStatus::ALL {
+        status_row = status_row.child(
+            Button::new(gpui_kit::SharedString::from(format!("gh-st-{}", st.as_str())))
+                .xsmall()
+                .when(state.runs_status_filter == Some(st), |b| b.primary())
+                .label(st.label())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.gardener_state.runs_status_filter = Some(st);
+                    this.fetch_gardener_runs_list(cx);
+                })),
+        );
+    }
+
+    let mut section = v_flex().gap_3().child(
+        h_flex()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_size(rems(1.0))
+                            .font_bold()
+                            .text_color(palette.text_main)
+                            .child("레포별 실행 기록"),
+                    )
+                    .child(
+                        div()
+                            .text_size(text_badge_size())
+                            .text_color(palette.text_muted)
+                            .child("정기 및 수동 정원사 분석 결과와 실행 로그를 확인해요."),
+                    ),
+            )
+            .child(status_row),
+    );
+
+    if let Some(err) = &state.runs_error {
+        section = section.child(
+            div()
+                .text_size(text_badge_size())
+                .text_color(palette.danger.s700)
+                .child(err.clone()),
+        );
+    }
+
+    if runs.is_empty() {
+        section = section.child(
+            div()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .p_5()
+                .text_size(text_secondary_size())
+                .text_color(palette.text_muted)
+                .child("조건에 맞는 정원사 실행 기록이 없어요."),
+        );
+    } else {
+        let mut list = v_flex().gap_2();
+        for run in runs {
+            let run_id = run.id;
+            let selected = state.selected_run_log_id == Some(run_id);
+            let summary = if !run.summary.is_empty() {
+                run.summary.clone()
+            } else if let Some(err) = &run.error {
+                err.clone()
+            } else {
+                "-".to_string()
+            };
+            list = list.child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .px_3p5()
+                    .py_2p5()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(text_badge_size())
+                                    .font_semibold()
+                                    .text_color(palette.text_main)
+                                    .child(format!("#{run_id} · {}", format_relative_time(&run.started_at))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(text_badge_size())
+                                    .font_semibold()
+                                    .text_color(palette.primary)
+                                    .child(run.repo.clone()),
+                            )
+                            .child(pill_badge(
+                                run.trigger.label(),
+                                PillTone::Neutral,
+                                palette,
+                                None,
+                            ))
+                            .child(pill_badge(
+                                run.status.label(),
+                                tone_to_pill(run.status.tone()),
+                                palette,
+                                None,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(text_badge_size())
+                                    .text_color(palette.text_muted)
+                                    .child(format_duration_korean(run.duration_s)),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(340.0))
+                                    .truncate()
+                                    .text_size(text_badge_size())
+                                    .text_color(palette.text_main)
+                                    .child(summary),
+                            ),
+                    )
+                    .child(
+                        Button::new(gpui_kit::SharedString::from(format!("gh-log-{run_id}")))
+                            .xsmall()
+                            .when(selected, |b| b.primary())
+                            .label(if selected { "로그 닫기" } else { "로그" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.gardener_state.selected_run_log_id == Some(run_id) {
+                                    this.gardener_state.selected_run_log_id = None;
+                                    this.gardener_state.run_log = None;
+                                    cx.notify();
+                                } else {
+                                    this.open_gardener_run_log(run_id, cx);
+                                }
+                            })),
+                    ),
+            );
+        }
+        section = section.child(list);
+    }
+
+    if let Some(sel_id) = state.selected_run_log_id {
+        let log_panel = v_flex()
+            .gap_2p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.surface)
+            .p_4()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(rems(0.9))
+                                    .font_bold()
+                                    .text_color(palette.text_main)
+                                    .child(format!("실행 #{sel_id} 로그")),
+                            )
+                            .when_some(
+                                state.run_log.as_ref().filter(|l| l.log_tail.truncated),
+                                |row, _| {
+                                    row.child(pill_badge(
+                                        "마지막 일부 표시",
+                                        PillTone::Warning,
+                                        palette,
+                                        None,
+                                    ))
+                                },
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new("gh-log-refresh")
+                                    .xsmall()
+                                    .disabled(state.run_log_loading)
+                                    .label("새로고침")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_gardener_run_log(sel_id, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("gh-log-close")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("닫기")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.gardener_state.selected_run_log_id = None;
+                                        this.gardener_state.run_log = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(if state.run_log_loading && state.run_log.is_none() {
+                div()
+                    .text_size(text_badge_size())
+                    .text_color(palette.text_muted)
+                    .child("실행 로그를 불러오는 중…")
+                    .into_any_element()
+            } else if let Some(err) = &state.run_log_error {
+                div()
+                    .text_size(text_badge_size())
+                    .text_color(palette.danger.s700)
+                    .child(err.clone())
+                    .into_any_element()
+            } else if let Some(log) = &state.run_log {
+                let tail = &log.log_tail;
+                if tail.stdout.is_empty() && tail.stderr.is_empty() {
+                    div()
+                        .text_size(text_badge_size())
+                        .text_color(palette.text_muted)
+                        .child("기록된 실행 로그가 없어요.")
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .gap_2()
+                        .when(!tail.stdout.is_empty(), |col| {
+                            col.child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(text_badge_size())
+                                            .font_semibold()
+                                            .text_color(palette.text_muted)
+                                            .child("stdout"),
+                                    )
+                                    .child(
+                                        div()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .bg(palette.grey.s50)
+                                            .p_3()
+                                            .text_size(text_badge_size())
+                                            .text_color(palette.text_main)
+                                            .child(tail.stdout.clone()),
+                                    ),
+                            )
+                        })
+                        .when(!tail.stderr.is_empty(), |col| {
+                            col.child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(text_badge_size())
+                                            .font_semibold()
+                                            .text_color(palette.danger.s700)
+                                            .child("stderr"),
+                                    )
+                                    .child(
+                                        div()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(palette.danger.s200)
+                                            .bg(palette.danger.s50)
+                                            .p_3()
+                                            .text_size(text_badge_size())
+                                            .text_color(palette.danger.s800)
+                                            .child(tail.stderr.clone()),
+                                    ),
+                            )
+                        })
+                        .into_any_element()
+                }
+            } else {
+                div().into_any_element()
+            });
+        section = section.child(log_panel);
+    }
+
+    section.into_any_element()
+}
+
+fn render_gardener_findings(
+    shell: &DesktopShell,
+    repo_names: &[String],
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let state = &shell.gardener_state;
+    let data = state.findings_data.as_ref();
+    let counts = data.map(|d| &d.counts);
+    let findings = data.map(|d| d.findings.as_slice()).unwrap_or(&[]);
+    let recurring: Vec<_> = if state.finding_status_filter == FindingFilter::Open {
+        data.map(|d| {
+            d.summary
+                .iter()
+                .filter(|s| s.pr_count >= 2)
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let status_bar = h_flex()
+        .flex_wrap()
+        .gap_1p5()
+        .child(
+            Button::new("gf-st-open")
+                .xsmall()
+                .when(state.finding_status_filter == FindingFilter::Open, |b| {
+                    b.primary()
+                })
+                .label(format!("열림 {}", counts.map(|c| c.open).unwrap_or(0)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.gardener_state.finding_status_filter = FindingFilter::Open;
+                    this.fetch_gardener_findings_list(cx);
+                })),
+        )
+        .child(
+            Button::new("gf-st-encoded")
+                .xsmall()
+                .when(state.finding_status_filter == FindingFilter::Encoded, |b| {
+                    b.primary()
+                })
+                .label(format!("강제됨 {}", counts.map(|c| c.encoded).unwrap_or(0)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.gardener_state.finding_status_filter = FindingFilter::Encoded;
+                    this.fetch_gardener_findings_list(cx);
+                })),
+        )
+        .child(
+            Button::new("gf-st-wontfix")
+                .xsmall()
+                .when(state.finding_status_filter == FindingFilter::Wontfix, |b| {
+                    b.primary()
+                })
+                .label(format!("무시 {}", counts.map(|c| c.wontfix).unwrap_or(0)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.gardener_state.finding_status_filter = FindingFilter::Wontfix;
+                    this.fetch_gardener_findings_list(cx);
+                })),
+        )
+        .child(
+            Button::new("gf-st-all")
+                .xsmall()
+                .when(state.finding_status_filter == FindingFilter::All, |b| {
+                    b.primary()
+                })
+                .label(format!("전체 {}", counts.map(|c| c.total).unwrap_or(0)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.gardener_state.finding_status_filter = FindingFilter::All;
+                    this.fetch_gardener_findings_list(cx);
+                })),
+        );
+
+    let mut cat_bar = h_flex().flex_wrap().gap_1p5().child(
+        Button::new("gf-cat-all")
+            .xsmall()
+            .when(state.finding_category_filter.is_empty(), |b| b.primary())
+            .label("전체 유형")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.gardener_state.finding_category_filter.clear();
+                this.fetch_gardener_findings_list(cx);
+            })),
+    );
+    for (key, label) in FINDING_CATEGORIES {
+        let k = (*key).to_string();
+        cat_bar = cat_bar.child(
+            Button::new(gpui_kit::SharedString::from(format!("gf-cat-{key}")))
+                .xsmall()
+                .when(state.finding_category_filter == *key, |b| b.primary())
+                .label(*label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.gardener_state.finding_category_filter = k.clone();
+                    this.fetch_gardener_findings_list(cx);
+                })),
+        );
+    }
+
+    let mut repo_bar = h_flex().flex_wrap().gap_1p5().child(
+        Button::new("gf-repo-all")
+            .xsmall()
+            .when(state.selected_repo.is_empty(), |b| b.primary())
+            .label("전체 레포")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.set_gardener_repo_filter(String::new(), cx);
+            })),
+    );
+    for (idx, r) in repo_names.iter().enumerate() {
+        let repo = r.clone();
+        repo_bar = repo_bar.child(
+            Button::new(gpui_kit::SharedString::from(format!("gf-repo-{idx}")))
+                .xsmall()
+                .when(state.selected_repo == *r, |b| b.primary())
+                .label(r.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_gardener_repo_filter(repo.clone(), cx);
+                })),
+        );
+    }
+
+    let mut root = v_flex()
+        .gap_3()
+        .child(status_bar)
+        .when(repo_names.len() > 1, |col| col.child(repo_bar))
+        .child(cat_bar);
+
+    if let Some(err) = &state.findings_error {
+        root = root.child(
+            div()
+                .text_size(text_secondary_size())
+                .text_color(palette.danger.s700)
+                .child(err.clone()),
+        );
+    }
+
+    if !recurring.is_empty() {
+        let mut chips = h_flex().flex_wrap().gap_2();
+        for item in recurring {
+            chips = chips.child(pill_badge(
+                format!(
+                    "{} · {} (PR {}건)",
+                    finding_category_label(&item.category),
+                    format_gardener_target(&item.path, &item.symbol),
+                    item.pr_count
+                ),
+                PillTone::Warning,
+                palette,
+                None,
+            ));
+        }
+        root = root.child(
+            v_flex()
+                .gap_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .p_3()
+                .child(
+                    div()
+                        .text_size(text_badge_size())
+                        .font_semibold()
+                        .text_color(palette.text_main)
+                        .child("반복 지적 후보 (서로 다른 PR 2건 이상)"),
+                )
+                .child(chips),
+        );
+    }
+
+    if state.findings_loading && data.is_none() {
+        return root
+            .child(
+                div()
+                    .p_6()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.text_muted)
+                    .child("리뷰 지적 목록을 불러오는 중…"),
+            )
+            .into_any_element();
+    }
+
+    if findings.is_empty() {
+        return root
+            .child(
+                div()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .p_5()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.text_muted)
+                    .child("조건에 맞는 리뷰 지적이 없어요."),
+            )
+            .into_any_element();
+    }
+
+    let mut list = v_flex().gap_2();
+    for f in findings {
+        let fid = f.id;
+        let busy = state.busy_finding_id == Some(fid);
+        let pr_url = f.pr_url.clone();
+        let next_status = if f.status == ReviewFindingStatus::Open {
+            ReviewFindingStatus::Wontfix
+        } else {
+            ReviewFindingStatus::Open
+        };
+        let btn_label = if f.status == ReviewFindingStatus::Open {
+            "무시 (wontfix)"
+        } else {
+            "다시 open"
+        };
+
+        list = list.child(
+            h_flex()
+                .justify_between()
+                .items_start()
+                .flex_wrap()
+                .gap_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .p_3p5()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(280.0))
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_size(text_badge_size())
+                                        .font_semibold()
+                                        .text_color(palette.text_muted)
+                                        .child(format!("#{fid}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(text_badge_size())
+                                        .font_semibold()
+                                        .text_color(palette.primary)
+                                        .child(f.repo.clone()),
+                                )
+                                .child(pill_badge(
+                                    finding_category_label(&f.category),
+                                    PillTone::Neutral,
+                                    palette,
+                                    None,
+                                ))
+                                .child(pill_badge(
+                                    f.status.label(),
+                                    tone_to_pill(f.status.tone()),
+                                    palette,
+                                    None,
+                                ))
+                                .when(!pr_url.is_empty(), |row| {
+                                    let url = pr_url.clone();
+                                    row.child(
+                                        Button::new(gpui_kit::SharedString::from(format!(
+                                            "gf-pr-{fid}"
+                                        )))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::ExternalLink)
+                                        .label(format_pr_label(&url))
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.open_url(&url);
+                                        })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_size(text_badge_size())
+                                        .text_color(palette.text_muted)
+                                        .child(format_relative_time(&f.created_at)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(text_badge_size())
+                                .text_color(palette.text_muted)
+                                .child(format_gardener_target(&f.path, &f.symbol)),
+                        )
+                        .child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .text_color(palette.text_main)
+                                .child(f.summary.clone()),
+                        )
+                        .when(!f.rule_candidate.trim().is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(text_badge_size())
+                                    .text_color(palette.text_muted)
+                                    .child(format!("규칙 후보: {}", f.rule_candidate)),
+                            )
+                        }),
+                )
+                .child(
+                    Button::new(gpui_kit::SharedString::from(format!("gf-act-{fid}")))
+                        .xsmall()
+                        .disabled(busy || state.busy_finding_id.is_some())
+                        .label(btn_label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_gardener_finding_status(fid, next_status, cx);
+                        })),
+                ),
+        );
+    }
+
+    root.child(list).into_any_element()
+}

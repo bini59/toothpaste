@@ -723,20 +723,35 @@ Rust + GPUI 네이티브 macOS·Windows 앱(`desktop/`)의 설치, 로컬 빌드
   4. 설정 파일은 `%APPDATA%\toothpaste\profiles.json`에 저장되고, 원격 서버 Bearer 토큰은 Windows 자격 증명 관리자(Windows Credential Manager)에 안전하게 저장됩니다.
 - **로컬 빌드 및 패키징**:
   - 개발 실행(공통): `cd desktop && cargo run -p tp-desktop`
-  - **macOS (`.app` / `.dmg`)**: Rust stable(`rustup`), macOS Xcode Command Line Tools 필요(`web/public/icon-512.png`와 macOS 내장 `sips` + `iconutil`로 `.icns` 자동 생성).
-    - 패키징: `desktop/macos/package-macos.sh` (기본 출력: `desktop/dist/toothpaste.app`, `desktop/dist/toothpaste-<버전>-macos-arm64.dmg`; `--version vX.Y.Z`, `--profile dev|release`, `--skip-dmg` 옵션 지원).
-    - 번들 구조 검증: `desktop/macos/verify-bundle.sh desktop/dist/toothpaste.app desktop/dist/toothpaste-<버전>-macos-arm64.dmg --expected-arch arm64`
+  - **macOS (`.app` / `.app.tar.gz` / `.dmg`)**: Rust stable(`rustup`), macOS Xcode Command Line Tools 필요(`web/public/icon-512.png`와 macOS 내장 `sips` + `iconutil`로 `.icns` 자동 생성).
+    - 패키징: `desktop/macos/package-macos.sh` (기본 출력: `desktop/dist/toothpaste.app`, `desktop/dist/toothpaste-<버전>-macos-arm64.app.tar.gz`, `desktop/dist/toothpaste-<버전>-macos-arm64.dmg`; `--version vX.Y.Z`, `--profile dev|release`, `--skip-dmg`, `--skip-tar` 옵션 지원).
+    - 번들 구조 검증: `desktop/macos/verify-bundle.sh desktop/dist/toothpaste.app desktop/dist/toothpaste-<버전>-macos-arm64.dmg --tarball desktop/dist/toothpaste-<버전>-macos-arm64.app.tar.gz --expected-arch arm64`
   - **Windows (`.msi` / `.zip`)**: Rust stable(`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, WiX Toolset v3(`.msi` 생성 시; 포터블 `.zip`만 만들 때는 `-SkipMsi` 사용) 필요. `.ico` 아이콘과 실행 파일 버전 정보는 `build.rs`가 `web/public/icon.svg`에서 자동 생성·임베드합니다.
     - 패키징: `pwsh -File desktop/windows/package-windows.ps1` (기본 출력: `desktop/dist/toothpaste-<버전>-windows-x64.msi`, `desktop/dist/toothpaste-<버전>-windows-x64.zip`; `-Version vX.Y.Z`, `-Profile dev|release`, `-SkipMsi`, `-SkipZip` 옵션 지원).
     - 패키지 검증: `pwsh -File desktop/windows/verify-package.ps1 -ZipPath desktop/dist/toothpaste-<버전>-windows-x64.zip -MsiPath desktop/dist/toothpaste-<버전>-windows-x64.msi -ExpectedSubsystem gui`
-- **웹 대시보드 대비 지원 기능 (1차 MVP)**:
+- **인앱 업데이트 (설정 → 고급 → 앱 업데이트)**:
+  - 앱 시작 시 GitHub Releases에서 현재 OS·아키텍처용 데스크톱 에셋이 포함된 최신 릴리즈를 백그라운드로 자동 확인해요(`desktop/` 변경이 없는 서버 전용 릴리즈는 건너뛰고 최신 데스크톱 빌드를 찾습니다).
+  - 새 버전이 있으면 상단 업데이트 배너와 사이드바 **설정** 메뉴에 알림 배지가 표시되며, **설정 → 고급 → 앱 업데이트** 카드(또는 트레이/메뉴바 **업데이트 확인**)에서 현재/최신 버전과 릴리즈 노트 요약을 확인하고 **업데이트 확인** 또는 **다운로드 및 업데이트**를 실행할 수 있어요.
+  - 다운로드 시 릴리즈의 `desktop-SHA256SUMS.txt`로 SHA-256 무결성을 검증하며, 해시가 일치하지 않으면 설치를 즉시 중단해요.
+  - **macOS**: `toothpaste-<버전>-macos-arm64.app.tar.gz`를 임시 폴더에 압축 해제한 뒤, 분리 헬퍼가 앱 종료를 기다려 기존 `.app`을 백업 후 원자적으로 교체(실패 시 롤백)하고 자동 재실행해요(앱 내부 다운로드라 `com.apple.quarantine`이 붙지 않아요). 설치 폴더에 쓰기 권한이 없으면 안내와 함께 수동 다운로드 링크를 표시해요.
+  - **Windows**: MSI 설치판(`%LOCALAPPDATA%\Programs\toothpaste`)은 새 `.msi`를 검증한 뒤 `msiexec /i <경로> /passive`를 실행하고 앱을 종료해 `<MajorUpgrade>`로 교체하며, 포터블 ZIP 실행 시에는 임시 폴더에 압축 해제한 뒤 분리 PowerShell 헬퍼가 `tp-desktop.exe`를 교체하고 자동 재실행해요.
+- **OS 네이티브 알림 · 시스템 트레이 / macOS 메뉴바 상주**:
+  - **OS 네이티브 알림 (딥링크)**: 백그라운드 멀티 프로필 SSE/수신함 스트림에서 새 알림(막힘 답변 필요, 리뷰 승인, 마일스톤 완료 대기, 배포·자동화 실패, 미읽음 채팅 등)이 각 서버의 `push_min_priority`(기본 `action`) 이상으로 들어오면 중복 없이 `[서버 프로필 이름] 제목` 형식으로 OS 네이티브 알림을 발송해요. 알림을 클릭하면 앱 창이 포커스되고 해당 서버 프로필로 전환한 뒤 대상 화면(티켓 막힘·채팅·자동화 실행 등)으로 바로 이동해요(**설정 → 알림**에서 ON/OFF).
+  - **시스템 트레이 / macOS 메뉴바 상주**: 창 닫기 버튼을 눌러도 앱을 완전히 종료하지 않고 트레이(Windows) 또는 상단 메뉴바(macOS)에 상주하며 백그라운드 알림을 계속 받아요(기본 ON, **설정 → 알림**에서 ON/OFF). 트레이/메뉴바 아이콘은 긴급·조치 필요·미읽음 채팅 카운트를 툴팁과 배지(긴급 알림 시 빨간 점)로 표시하며, 컨텍스트 메뉴(**열기**, **업데이트 확인**, **종료**)를 제공해요.
+- **단축키**:
+  - **명령 팔레트**: macOS `Cmd+K` / Windows `Ctrl+K` — 티켓·프로젝트·화면·서버 프로필 빠른 검색 및 전환.
+  - **UI 배율 조절 (`90%~140%`)**: macOS `Cmd+=` · `Cmd+-` · `Cmd+0` / Windows `Ctrl+=` · `Ctrl+-` · `Ctrl+0`.
+  - **프로젝트 채팅 전송**: `Enter` 또는 macOS `Cmd+Enter` / Windows `Ctrl+Enter` 전송, `Shift+Enter` 줄바꿈.
+- **웹 대시보드 대비 전체 기능 지원 현황**:
   - **멀티 서버 프로필 및 인증**: 로컬·원격 HTTPS 서버 추가/편집/삭제/전환, `/api/meta` 버전·기능 호환성 배너, 원격 GitHub Device Flow 로그인(Bearer 토큰은 OS 키체인 `toothpaste.desktop.profile-token` — macOS Keychain / Windows Credential Manager에 저장).
-  - **통합 수신함**: 현재 서버 / 전체 서버 전환, 중요도 필터(`긴급` / `조치 필요` / `참고`), 개별·참고·모두 읽음 처리, 백그라운드 SSE·폴링 구독 및 오프라인/401 서버 격리 표시.
-  - **보드**: 단계별 열, 티켓 상세, 레포 선택, staging 머지 승인, 막힘 답장, 마일스톤 요약 카드.
-  - **프로젝트 채팅**: 프로젝트·대화 선택, 새 대화 시작, 실시간 SSE 응답 스트리밍(연결 끊김 시 폴링 자동 폴백), 진행 중인 턴 중지, 읽음 커서 동기화, 단축키 전송(macOS `Cmd+Enter` / Windows `Ctrl+Enter`, `Shift+Enter` 줄바꿈).
-  - **테마**: 시스템 / 라이트 / 다크 테마 전환.
-- **웹 대시보드 대비 제한 사항 (웹에서 열기)**:
-  - **보조 화면**: 마일스톤 상세, 작업실, 배포, 자동화(루틴), 정원사, 모니터링/지표, 설정, 도움말은 데스크톱 네이티브 화면 대신 **웹에서 열기** 버튼으로 기본 브라우저에서 열려요.
-  - **채팅 리치 첨부**: 이미지 주석 편집기(펜·화살표·텍스트)와 인라인 HTML/SVG 아티팩트 미리보기는 웹 대시보드 전용이며, 데스크톱에서는 **웹에서 열기**로 연결돼요.
-  - **백그라운드 푸시**: 앱이 닫혀 있을 때 받는 Web Push 알림은 웹/PWA 전용이에요(데스크톱은 앱이 켜져 있는 동안 SSE·폴링으로 알림을 갱신해요).
+  - **통합 수신함**: 현재 서버 / 전체 서버 전환, 중요도·종류 필터(`긴급` / `조치 필요` / `참고` / `채팅`), 개별·참고·모두 읽음 처리, 백그라운드 SSE·폴링 구독 및 오프라인/401 서버 격리 표시.
+  - **보드 · 전체 티켓 · 막힘 티켓**: 칸반 열, 티켓 상세·이력 타임라인, 레포 선택, staging 머지 승인·예외 승인, 막힘 답장, 프로젝트별 보드/티켓/막힘 보기, 로컬 dev 서버 실행/중지.
+  - **마일스톤 · 배포**: 마일스톤 칸반·상세·하위 티켓 완료/취소/충돌 처리, 배포 후보·버전 범프·diff 리뷰·staging/prod 배포.
+  - **프로젝트 채팅**: 프로젝트 즐겨찾기, 대화 생성·이름 변경·삭제, 실시간 SSE 응답 스트리밍(연결 끊김 시 폴링 자동 폴백), 진행 중인 턴 중지, 파일/이미지 첨부 및 이미지 뷰어, 읽음 커서 동기화.
+  - **자동화 (루틴) · 정원사**: 루틴 목록·상세·AI 빌더·실행 모니터링/로그, 정원사 개요·제안 승인/무시·리뷰 발견 사항·재발 지표·실행 로그.
+  - **모니터링 · 작업실 · 도움말 · 시작하기**: 허브, 지표(개요·추이·시점 비교·CI / CD·채팅 압축, 도구별 필터/비교·시점 기록), 리뷰어(판정 필터·리뷰 본문·PR/코멘트 링크), 전체 로그, 시스템 자동화(주기 작업·호스트 잡 로그), 설정 이력, 작업실, 도움말(`/api/guide`), 시작하기 온보딩.
+  - **전역·프로젝트·레포 설정 & 서버/앱 업데이트**: 에이전트·스킬·MCP·Git/GitHub·Asana·Notion·배포 열차·정원사·알림·테마/배율·고급(LAN/모드/백업 내보내기), 프로젝트·레포 설정, 서버 업데이트, 인앱 데스크톱 자동 업데이트.
+- **웹 대시보드 전용 기능**:
+  - **채팅 리치 첨부**: 이미지 주석 편집기(펜·화살표·텍스트)와 인라인 HTML/SVG 아티팩트 실행 미리보기는 웹 대시보드 전용이며, 데스크톱에서는 **웹에서 열기**로 연결돼요.
+  - **Web Push (완전 종료 상태)**: 앱 프로세스를 완전히 종료한 뒤 받는 VAPID Web Push는 웹/PWA 전용이에요(데스크톱은 트레이/메뉴바 상주 상태에서 백그라운드 OS 네이티브 알림을 제공해요).
   - **지원 플랫폼**: 공식 릴리즈 패키지는 macOS Apple Silicon(`arm64`, `.dmg`)과 Windows 64비트(`x64`, `.msi`/`.zip`)를 제공해요.

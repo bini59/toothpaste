@@ -139,9 +139,25 @@ class TestDesktopMacosPackaging(unittest.TestCase):
             icns.write_bytes(b"icns\x00\x00\x00\x08")
             dmg = root / "toothpaste-0.1.0-macos-arm64.dmg"
             dmg.write_bytes(b"dummy-dmg-content")
+            tarball = root / "toothpaste-0.1.0-macos-arm64.app.tar.gz"
+            subprocess.run(
+                ["tar", "-C", str(root), "-czf", str(tarball), "toothpaste.app"],
+                check=True,
+                capture_output=True,
+                timeout=30,
+            )
 
             ok = subprocess.run(
-                [verify, str(app), str(dmg), "--expected-version", "v0.1.0", "--structure-only"],
+                [
+                    verify,
+                    str(app),
+                    str(dmg),
+                    "--tarball",
+                    str(tarball),
+                    "--expected-version",
+                    "v0.1.0",
+                    "--structure-only",
+                ],
                 capture_output=True,
                 text=True,
                 timeout=30,

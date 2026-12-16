@@ -225,15 +225,20 @@ python3 -m ticket_pilot.docker_update_manager install
 
 호스트의 에이전트 지침·스킬만 자격 증명 없이 읽기 전용으로 연결하려면 호스트에서 `bin/tp mode agents --apply`를 실행하세요. 호스트 ↔ Docker 전환(`tp mode`), Cloudflare Tunnel, macOS/Linux 세부 설정은 [docs/operations.md](docs/operations.md)를 참고하세요.
 
-### 선택 사항: macOS 네이티브 데스크톱 앱 (GPUI)
+### 선택 사항: 네이티브 데스크톱 앱 (macOS · Windows, GPUI)
 
-Rust + GPUI 기반 네이티브 데스크톱 클라이언트(`desktop/`)로 로컬·원격 `toothpaste` 서버 여러 대에 연결해 통합 수신함, 보드, 프로젝트 채팅을 한 창에서 사용할 수 있습니다.
+Rust + GPUI 기반 네이티브 데스크톱 클라이언트(`desktop/`)로 로컬·원격 `toothpaste` 서버 여러 대에 연결해 웹 대시보드의 거의 모든 화면을 한 창에서 사용할 수 있으며, OS 네이티브 알림(딥링크), 시스템 트레이·macOS 메뉴바 상주, 단축키, 인앱 자동 업데이트를 제공합니다.
 
 - **설치 (macOS Apple Silicon `arm64`)**: [GitHub Releases](https://github.com/bini59/toothpaste/releases)에서 `toothpaste-<버전>-macos-arm64.dmg`를 내려받아 `toothpaste.app`을 `Applications`로 드래그합니다.
   - 릴리즈 `.dmg`는 ad-hoc 서명(Apple 미공증) 상태이므로 처음 실행 시 앱을 우클릭 → **열기**하거나 `xattr -dr com.apple.quarantine /Applications/toothpaste.app`을 실행하세요.
 - **설치 (Windows `x64`)**: [GitHub Releases](https://github.com/bini59/toothpaste/releases)에서 `toothpaste-<버전>-windows-x64.msi`(관리자 권한 없이 `%LOCALAPPDATA%\Programs\toothpaste`에 설치 + 시작 메뉴 바로가기 생성) 또는 포터블 `toothpaste-<버전>-windows-x64.zip`을 내려받습니다.
   - 릴리즈 바이너리는 Authenticode 코드 서명이 아직 적용되지 않았으므로, 처음 실행 시 Windows Defender SmartScreen 경고가 뜨면 **추가 정보** → **실행**을 누르세요.
   - 프로필 설정은 `%APPDATA%\toothpaste\profiles.json`에, 원격 서버 토큰은 Windows 자격 증명 관리자(Windows Credential Manager)에 저장됩니다.
+- **OS 네이티브 알림 · 트레이/메뉴바 상주**:
+  - 백그라운드 멀티 프로필 SSE/수신함 스트림에서 각 서버의 `push_min_priority`(기본 `action`) 이상 새 알림과 미읽음 채팅이 도착하면 중복 없이 `[서버 프로필 이름] 제목`으로 OS 네이티브 알림을 발송하고, 클릭 시 앱 창 포커스 및 해당 프로필·화면으로 바로 이동합니다.
+  - 창을 닫아도 기본으로 트레이(Windows) / 상단 메뉴바(macOS)에 상주하며(**설정 → 알림**에서 ON/OFF), 긴급·조치 필요·채팅 카운트 툴팁/배지 및 컨텍스트 메뉴(**열기**, **업데이트 확인**, **종료**)를 제공합니다.
+- **단축키**: 명령 팔레트(`Cmd+K` / `Ctrl+K`), UI 배율 조절(`Cmd/Ctrl` + `=`/`-`/`0`, `90%~140%`), 채팅 전송(`Enter` 또는 `Cmd/Ctrl+Enter`, 줄바꿈 `Shift+Enter`).
+- **인앱 자동 업데이트**: 시작 시 또는 **설정 → 고급 → 앱 업데이트**(트레이 **업데이트 확인**)에서 최신 데스크톱 릴리즈를 확인하고, `desktop-SHA256SUMS.txt` SHA-256 검증 후 OS별 자동 교체·재실행을 수행합니다.
 - **로컬 빌드 및 패키징**:
   - macOS: Rust stable(`rustup`), Xcode Command Line Tools 필요(`web/public/icon-512.png`와 macOS 내장 `sips` + `iconutil`로 `.icns` 자동 생성).
   - Windows: Rust stable(`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, WiX Toolset v3(`.msi` 생성용; 포터블 `.zip`만 만들 때는 `-SkipMsi` 사용) 필요. `.ico` 아이콘과 실행 파일 버전 정보는 `build.rs`가 `web/public/icon.svg`에서 자동 임베드합니다.
@@ -242,22 +247,25 @@ Rust + GPUI 기반 네이티브 데스크톱 클라이언트(`desktop/`)로 로�
 # 개발 모드로 바로 실행
 cd desktop && cargo run -p tp-desktop
 
-# macOS: toothpaste.app 및 toothpaste-<버전>-macos-arm64.dmg 패키징 + 검증
+# macOS: toothpaste.app, .app.tar.gz 및 .dmg 패키징 + 검증
 desktop/macos/package-macos.sh
-desktop/macos/verify-bundle.sh desktop/dist/toothpaste.app desktop/dist/toothpaste-<버전>-macos-arm64.dmg --expected-arch arm64
+desktop/macos/verify-bundle.sh desktop/dist/toothpaste.app desktop/dist/toothpaste-<버전>-macos-arm64.dmg --tarball desktop/dist/toothpaste-<버전>-macos-arm64.app.tar.gz --expected-arch arm64
 
 # Windows (PowerShell): .msi 및 포터블 .zip 패키징 + 검증
 pwsh -File desktop/windows/package-windows.ps1
 pwsh -File desktop/windows/verify-package.ps1 -ZipPath desktop/dist/toothpaste-<버전>-windows-x64.zip -MsiPath desktop/dist/toothpaste-<버전>-windows-x64.msi -ExpectedSubsystem gui
 ```
 
-| 영역 | GPUI 데스크톱 앱 (1차 MVP) | 웹 대시보드 (`web/`) |
+| 영역 | GPUI 데스크톱 앱 (`desktop/`) | 웹 대시보드 (`web/`) |
 |---|---|---|
 | **멀티 서버 프로필 · 인증** | 로컬·원격 HTTPS 스위처, `/api/meta` 호환성 배너, GitHub Device Flow(OS 키체인 토큰 저장) | 동일(브라우저 `localStorage` + PWA 셸) |
-| **통합 수신함** | 전체/현재 서버 전환, 중요도 필터, 읽음 동기화, 백그라운드 SSE·폴링 | 동일 + Web Push 백그라운드 푸시 |
-| **칸반 보드** | 단계별 열, 레포 선택, staging 머지 승인, 막힘 답장 | 전체 보드 + 마일스톤·배포·검사 제어 |
-| **프로젝트 채팅** | 실시간 SSE 스트리밍·폴링 폴백, 턴 중지, 읽음 커서 동기화 | 동일 + 이미지 주석 편집기·인라인 HTML/SVG 아티팩트 |
-| **마일스톤·배포·자동화·정원사·모니터링·설정** | **웹에서 열기**로 기본 브라우저 연동 | 전체 화면 지원 |
+| **통합 수신함 · 알림** | 전체/현재 서버 전환, 중요도·종류 필터, 읽음 동기화, 백그라운드 SSE + **OS 네이티브 알림(딥링크)**, **트레이·메뉴바 상주** | 동일 + 완전 종료 시 Web Push 푸시 |
+| **칸반 보드 · 티켓 · 막힘** | 단계별 열, 티켓 상세·이력, 레포 선택, staging 승인·예외, 막힘 답장, 프로젝트별 보드/티켓/막힘, 로컬 dev 서버 제어 | 동일 지원 |
+| **마일스톤 · 배포** | 마일스톤 칸반·상세·하위 티켓 완료/충돌 제어, 배포 후보·버전 범프·diff 리뷰·staging/prod 배포 | 동일 지원 |
+| **프로젝트 채팅** | 프로젝트 즐겨찾기, 실시간 SSE 스트리밍·폴링 폴백, 턴 중지, 파일/이미지 첨부·뷰어, 읽음 커서 동기화 | 동일 + 이미지 주석 편집기·인라인 HTML/SVG 아티팩트(**웹에서 열기** 연동) |
+| **자동화(루틴) · 정원사** | 루틴 CRUD·AI 빌더·실행 모니터링/로그, 정원사 개요·제안·발견 사항·재발 지표·실행 로그 | 동일 지원 |
+| **모니터링 · 작업실 · 도움말 · 시작하기** | 지표(개요·추이·비교·CI/CD·압축), 리뷰어, 전체 로그, 시스템 자동화, 설정 이력, 작업실, 도움말, 시작하기 온보딩 | 동일 지원 |
+| **설정 · 업데이트** | 전역·프로젝트·레포 설정, 서버 업데이트, 테마·UI 배율(`90%~140%`), **인앱 데스크톱 자동 업데이트**(SHA-256 검증) | 서버 설정·서버 업데이트 지원 |
 
 ### 주요 진단 명령
 

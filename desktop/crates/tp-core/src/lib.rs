@@ -1,23 +1,51 @@
+pub mod automations;
 pub mod board;
 pub mod capabilities;
 pub mod chat;
 pub mod client;
 pub mod error;
+pub mod gardener;
 pub mod inbox;
+pub mod milestone;
+pub mod monitoring;
+pub mod notifications;
+pub mod palette;
 pub mod profile;
+pub mod release;
 pub mod session;
+pub mod settings;
 pub mod sse;
+pub mod tickets;
 pub mod types;
+pub mod updater;
+pub mod usage;
 
 pub const TP_CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub use automations::{
+    AgentConf, BUILDER_CREATE_EXAMPLES, BUILDER_EDIT_EXAMPLES, DEFAULT_ROUTINE_TIMEOUT_MIN,
+    DEFAULT_ROUTINE_TIMEZONE, MAX_ROUTINE_DESC_LEN, MAX_ROUTINE_INTERVAL_MIN, MAX_ROUTINE_NAME_LEN,
+    MAX_ROUTINE_PROMPT_LEN, Routine, RoutineBuilderApplyResponse, RoutineBuilderBusy,
+    RoutineBuilderChat, RoutineBuilderCreateResponse, RoutineBuilderMessage,
+    RoutineBuilderMessagesResponse, RoutineBuilderSendResponse, RoutineBuilderStopResponse,
+    RoutineCreatePayload, RoutineCreateResponse, RoutineDeleteResponse, RoutineDetailResponse,
+    RoutineDraft, RoutineMutationResponse, RoutineNotifyMode, RoutineRun, RoutineRunDetailResponse,
+    RoutineRunLogTail, RoutineRunNowResponse, RoutineRunStatus, RoutineRunStopResponse,
+    RoutineRunTokens, RoutineRunTrigger, RoutineRunsResponse, RoutineScheduleKind,
+    RoutineScheduleSpec, RoutineStats, RoutineUpdatePayload, RoutinesResponse, WEEKDAY_LABELS,
+    describe_cron_korean, format_duration_korean, format_routine_schedule,
+    format_routine_schedule_preview, parse_hhmm, routine_target_label, strip_routine_draft_fences,
+    validate_cron_expr, validate_routine_draft,
+};
 pub use board::{
     BLOCKED_STAGES, BOARD_COLUMNS, BoardColumnData, BoardColumnId, BoardColumnSpec, BoardItem,
-    BoardMilestoneGroup, BoardSnapshot, BoardSummary, DONE_KEEP_DAYS, DROPPABLE_STAGES,
-    PENDING_STAGES, RepoBadge, RepoOption, StageTone, TicketCardContext, available_board_projects,
-    build_board_snapshot, compute_ticket_card_context, encode_hash_segment, format_repo_badges,
-    group_board_tickets, is_milestone_ticket, is_overdue, is_stale_done, milestone_repo, on_board,
-    project_label, stage_meta, verdict_meta,
+    BoardMilestoneGroup, BoardProjectLane, BoardSnapshot, BoardSummary, DONE_KEEP_DAYS,
+    DROPPABLE_STAGES, PENDING_STAGES, RepoBadge, RepoOption, StageTone, TicketCardContext,
+    available_board_projects, build_board_project_lanes, build_board_snapshot,
+    build_project_board_snapshot, compute_ticket_card_context, decode_hash_segment,
+    encode_hash_segment, format_repo_badges, group_board_tickets, is_milestone_ticket, is_overdue,
+    is_stale_done, milestone_repo, on_board, project_label, stage_meta, ticket_in_project,
+    ticket_repos, verdict_meta,
 };
 pub use capabilities::{
     CapabilityReport, CompatibilityStatus, EXPECTED_API_VERSION, EvaluateCapabilitiesOptions,
@@ -27,14 +55,30 @@ pub use capabilities::{
 };
 pub use chat::{
     CHAT_FALLBACK_POLL_DELAY_MS, CHAT_RECONNECT_DELAY_MS, CHAT_STREAM_LOG_LIMIT,
-    CHAT_STREAM_MAX_TOOLS, CHAT_STREAM_TEXT_LIMIT, ChatLiveStatus, ChatLiveTurn,
-    ChatStreamConnection, ChatStreamPhase, ChatStreamTool, ChatThreadSyncAction, ChatToolStatus,
-    MarkdownSegment, active_turn_role, apply_done_to_thread, has_web_only_features,
-    is_html_artifact_code, latest_readable_assistant_message_id, parse_markdown_segments,
-    plan_chat_thread_sync,
+    CHAT_STREAM_MAX_TOOLS, CHAT_STREAM_TEXT_LIMIT, COMPOSER_MAX_FILE_BYTES, COMPOSER_MAX_FILES,
+    COMPOSER_MAX_TOTAL_BYTES, ChatLiveStatus, ChatLiveTurn, ChatStreamConnection, ChatStreamPhase,
+    ChatStreamTool, ChatThreadSyncAction, ChatToolStatus, DraftAttachment, HTML_ARTIFACT_MAX_BYTES,
+    HtmlArtifactKind, MarkdownSegment, active_turn_role, apply_done_to_thread,
+    build_artifact_preview_html, build_chat_send_files, encode_base64, format_artifact_size,
+    has_web_only_features, html_artifact_kind, infer_content_type, is_html_artifact_attachment,
+    is_html_artifact_code, is_image_filename, latest_readable_assistant_message_id,
+    parse_markdown_segments, plan_chat_thread_sync, validate_draft_attachments,
 };
 pub use client::TpClient;
 pub use error::CoreError;
+pub use gardener::{
+    FINDING_CATEGORIES, GardenGlobalConf, GardenInterval, GardenMode, GardenerFindingsCounts,
+    GardenerFindingsResponse, GardenerFindingsUpdateResponse, GardenerOpenPr, GardenerOpenTicket,
+    GardenerOverviewResponse, GardenerProposal, GardenerProposalApproveResponse,
+    GardenerProposalDismissResponse, GardenerProposalStatus, GardenerProseAuditResponse,
+    GardenerRecurrenceCategory, GardenerRecurrenceMetrics, GardenerRecurrenceStatus,
+    GardenerRecurrenceSummary, GardenerRecurrenceTicket, GardenerRepoStatus, GardenerRun,
+    GardenerRunLogResponse, GardenerRunLogTail, GardenerRunStatus, GardenerRunTrigger,
+    GardenerRunTriggerResponse, GardenerRunsResponse, GardenerTicketRef, RepoGardenConf,
+    ReviewFinding, ReviewFindingStatus, ReviewFindingSummary, build_repo_garden_patch,
+    finding_category_label, format_gardener_target, format_pr_label, format_recurrence_change,
+    format_recurrence_rate, summarize_recurrence,
+};
 pub use inbox::{
     InboxDestination, InboxFilter, InboxKindChip, InboxPriorityFilter, InboxScope, InboxTarget,
     MergedMultiInbox, MultiInboxHub, MultiInboxProfileInput, MultiInboxSnapshot,
@@ -48,14 +92,96 @@ pub use inbox::{
     resolve_notification_priority, sanitize_inbox_href, summarize_profile_inbox,
     summarize_profile_switcher,
 };
+pub use milestone::{
+    MILESTONE_COLUMNS, MilestoneColumnId, MilestoneColumnSpec, MilestoneData, MilestonesSnapshot,
+    build_milestones_snapshot, dev_server_url_for_base, extract_milestones, find_milestone,
+    milestone_branch, milestone_column_index, milestone_column_tone, milestone_tag_from_state,
+    short_milestone_repo,
+};
+pub use monitoring::{
+    CORE_OVERVIEW_SPECS, ChatCompactionRow, ChatCompactionsResponse, CiMeasureRowSpec, CiPeriod,
+    CiStats, CiWorkflow, CompactionBucket, CompactionPeriod, CompactionSummary, ConfigHistoryKind,
+    ConfigHistoryResponse, ConfigHistoryRow, EventRow, EventsResponse, GuideResponse, GuideSection,
+    METRICS_COMPARE_TOOLS, MetricComparison, MetricCounts, MetricMarkRequest, MetricMarker,
+    MetricPeriod, MetricSeriesSpec, MetricValue, MetricsBetter, MetricsDayRange, MetricsDelta,
+    MetricsDeltaTone, MetricsReport, MetricsToolFilter, MetricsUnit, OfficeAttentionFlag,
+    OfficeCrewStatus, OfficeRepoLine, OfficeScene, OfficeStageBucket, OfficeTicketItem,
+    REVIEW_RUN_SPEC, REVIEW_VERDICT_FILTERS, ResolvedMetricSeries, SystemJob, SystemJobFile,
+    SystemJobLog, SystemJobsResponse, TREND_METRIC_SPECS, TickAutomation, TickAutomationItem,
+    TickAutomationUsage, TickAutomationsResponse, WAIT_TOTAL_SPEC, WORK_RUN_SPEC,
+    bucket_compactions, build_office_scene, ci_measure_specs_for, compute_period_delta,
+    config_actor_label, config_scope_kind, default_day_range, format_byte_size,
+    format_config_value, format_int_commas, format_metric_value, format_signed_int_commas,
+    format_timestamp_value, parse_guide_sections, pr_number_from_url, short_utc_day,
+    slice_metric_buckets, spread_summary_line, summarize_compactions, system_job_source_label,
+    system_job_status_label,
+};
+pub use notifications::{
+    NativeNotificationTracker, PendingNativeNotification, TrayBadgeSummary,
+    resolve_notification_deeplink, summarize_tray_badge,
+};
+pub use palette::{
+    PaletteInput, PaletteItem, PaletteKind, PaletteTarget, build_palette_items,
+    filter_palette_items,
+};
+pub use tickets::{
+    ParsedCurrentBlock, ParsedTicketHistory, ParsedTicketSummary, TicketSortMode,
+    TicketTableFilter, TicketTableRow, TimelineEntry, TimelineEntryData,
+    available_ticket_projects, available_ticket_repos, available_ticket_stages,
+    blocked_tickets_for_scope, build_ticket_table_rows, is_ticket_done, parse_ticket_history,
+    pending_reply_record_id, resolve_ticket_project_id, timeline_kind_label,
+};
+pub use usage::{
+    AgentUsage, AntigravityGroup, AntigravityLimit, AntigravityUsage, ClaudeUsage, CodexBucket,
+    CodexUsage, CodexWindow, UsageMeterTone, UsageMeterView, UsageRowView, UsageWindow,
+    build_usage_card_rows, usage_error_reason,
+};
+pub use release::{
+    DeployRule, LIVE_RELEASE_STATUSES, ReleaseCandidate, RuleProd, RuleStaging,
+    build_release_candidates, bump_tone, diff_verdict_meta, is_live_release,
+    latest_pr_for_ticket, live_release_of, note_level_meta, parse_deploy_rules, parse_diff_items,
+    parse_release_prs, pending_diff_items, preview_next_version, release_at_from_state,
+    release_bump, release_status_meta,
+};
 pub use profile::{
-    ApiClientConfig, ConfigBackend, DEFAULT_KEYRING_SERVICE, FileConfigBackend, FileTokenStore,
-    KeyringTokenStore, MemoryConfigBackend, MemoryTokenStore, ProfileColor, ProfileStore,
-    ServerProfile, TokenStore, UpsertProfileInput, format_profile_host, is_loopback_url,
-    normalize_profile_url,
+    ApiClientConfig, ConfigBackend, DEFAULT_KEYRING_SERVICE, DEFAULT_MINIMIZE_TO_TRAY,
+    DEFAULT_NATIVE_NOTIFICATIONS_ENABLED, DEFAULT_UI_SCALE_PERCENT, FileConfigBackend,
+    FileTokenStore, KeyringTokenStore, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT,
+    MemoryConfigBackend, MemoryTokenStore, ProfileColor, ProfileStore, ServerProfile, TokenStore,
+    UI_SCALE_STEP_PERCENT, UpsertProfileInput, format_profile_host, is_loopback_url,
+    normalize_profile_url, normalize_ui_scale_percent, sort_projects_with_stars,
+    step_ui_scale_down, step_ui_scale_up,
 };
 pub use session::{ActiveProfileSession, ActiveProfileStreamEvent};
+pub use settings::{
+    AgentAccount, AgentAccounts, AgentInstructionFileResponse, AgentLoginState, AgentModel,
+    AgentModelsState, AsanaStatus, AsanaWorkspace, BackupInfo, CheckCmd, ConfigBundle,
+    ConfigChange, ConfigRepoInfo, ConfigSaveResponse, ConfigState, DEFAULT_OWNER_NAME,
+    DockerUpdateState, GitHubDevice, GitHubDevicePollResult, GitHubStatus, GlobalCheckConf,
+    GlobalConf, GlobalDeployConf, GlobalReleaseConf, GlobalReviewConf, GlobalUpdateConf,
+    LanSession, LanShareResponse, LanStatus, McpMutationRequest, McpServer, McpServerList,
+    ModeCheck, ModeInfo, ModePreviewResponse, ModeStartResponse, ModeState, NotionAccounts,
+    NotionChoice, NotionConnectResponse, NotionConnection, NotionFilters, NotionPreview,
+    NotionPreviewTicket, NotionProperty, NotificationsGlobalConf, ProjectConf, ProjectRepoEntry,
+    RepoConf, RepoDeployEcs, RepoDeployProd, RepoDeployRule, RepoDeployStaging, RepoDevConf,
+    RepoReviewConf, ServerUpdateInfo, ServerUpdateJobRef, ServerUpdateStartResponse,
+    SkillActionRequest, SkillDetail, SkillEntry, SkillLocation, SkillsInventory, TrialResult,
+    TrialRun, TunnelStatus, UpdateLogEnd, UpdateReleaseNote, diff_json_object,
+    extract_config_validation_errors, normalize_cors_origin_input, parse_mode_log_end,
+    parse_update_log_end, serialize_repo_draft, validate_notion_filters,
+};
 pub use sse::{
     ChatStream, DashboardStream, SseParser, SseStream, parse_chat_event, parse_dashboard_event,
 };
 pub use types::*;
+pub use updater::{
+    AppUpdater, DEFAULT_GITHUB_API_BASE, DEFAULT_RELEASES_PER_PAGE, DEFAULT_RELEASES_REPO,
+    DESKTOP_CHECKSUM_ASSET_NAMES, DesktopPlatform, DesktopUpdateRelease, DownloadProgress,
+    DownloadedUpdate, GitHubRelease, GitHubReleaseAsset, ReleaseAssetInfo, UpdateCheckResult,
+    UpdateInstallPlan, apply_downloaded_update, build_macos_replace_script,
+    build_windows_portable_replace_script, check_dir_writable, compute_file_sha256,
+    expected_sha256_for_asset, is_newer_version, is_windows_msi_install_path,
+    locate_macos_app_bundle, parse_sha256_sums, plan_macos_app_replace, plan_windows_msi_install,
+    plan_windows_portable_replace, preflight_update_install, select_latest_desktop_release,
+    summarize_release_notes, verify_file_sha256,
+};
