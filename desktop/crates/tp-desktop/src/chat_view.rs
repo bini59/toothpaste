@@ -1373,19 +1373,7 @@ fn render_thread_pane(
                                         })),
                                 )
                             },
-                        )
-                        .when_some(web_url, |row, url| {
-                            row.child(
-                                Button::new("chat-thread-web-link")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::ExternalLink)
-                                    .label("웹에서 열기")
-                                    .on_click(move |_, _, cx| {
-                                        cx.open_url(&url);
-                                    }),
-                            )
-                        }),
+                        ),
                 ),
         )
         .when_some(

@@ -21,7 +21,7 @@ use tp_core::{
     GitHubStatus, GlobalConf, LanStatus, McpServerList,
     ModeInfo, ModePreviewResponse, NotionAccounts, NotificationPriority, ServerProfile,
     ServerUpdateInfo, SkillDetail, SkillEntry, SkillsInventory, TunnelStatus, diff_json_object,
-    format_config_value, hideable_project_candidates, profile_web_url, summarize_release_notes,
+    format_config_value, hideable_project_candidates, summarize_release_notes,
 };
 
 const RELEASES_FALLBACK_URL: &str = "https://github.com/bini59/toothpaste/releases";
@@ -3825,8 +3825,6 @@ pub fn render_settings_view(
         cx,
     );
 
-    let web_settings_url = profile.map(|p| profile_web_url(p, Some("#settings")));
-
     v_flex()
         .flex_1()
         .size_full()
@@ -3869,18 +3867,7 @@ pub fn render_settings_view(
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.open_start(cx);
                                 })),
-                        )
-                        .when_some(web_settings_url, |row, url| {
-                            row.child(
-                                Button::new("settings-open-web")
-                                    .secondary()
-                                    .icon(IconName::ExternalLink)
-                                    .label("웹에서 열기")
-                                    .on_click(move |_, _, cx| {
-                                        cx.open_url(&url);
-                                    }),
-                            )
-                        }),
+                        ),
                 ),
         )
         .child(

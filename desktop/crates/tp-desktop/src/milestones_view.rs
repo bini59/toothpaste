@@ -21,8 +21,8 @@ use std::collections::HashMap;
 use tp_core::{
     DashboardState, DevCheck, DevConflict, DevServer, ExternalMilestoneSubtask, MILESTONE_COLUMNS,
     MilestoneData, Project, ServerProfile, Ticket, build_milestones_snapshot,
-    dev_server_url_for_base, encode_hash_segment, find_milestone, milestone_column_tone,
-    profile_web_url, short_milestone_repo, stage_meta,
+    dev_server_url_for_base, find_milestone, milestone_column_tone,
+    short_milestone_repo, stage_meta,
 };
 
 #[derive(Debug, Clone)]
@@ -94,12 +94,6 @@ pub fn render_milestones_view(
         );
     }
 
-    let ms_hash = match scoped_project {
-        Some(p) => format!("#projects/{}/milestones", encode_hash_segment(&p.id)),
-        None => "#milestones".to_string(),
-    };
-    let web_url = profile.map(|p| profile_web_url(p, Some(&ms_hash)));
-
     let header = scoped_project.is_none().then(|| {
         h_flex()
             .w_full()
@@ -136,18 +130,7 @@ pub fn render_milestones_view(
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_board_state(cx);
                             })),
-                    )
-                    .when_some(web_url, |row, url| {
-                        row.child(
-                            Button::new("ms-open-web")
-                                .primary()
-                                .icon(IconName::ExternalLink)
-                                .label("웹에서 열기")
-                                .on_click(move |_, _, cx| {
-                                    cx.open_url(&url);
-                                }),
-                        )
-                    }),
+                    ),
             )
     });
 
@@ -473,8 +456,6 @@ fn render_milestone_detail(
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
-    let ms_hash = format!("#milestones/{}", encode_hash_segment(milestone_gid));
-    let web_url = profile.map(|p| profile_web_url(p, Some(&ms_hash)));
 
     let top_bar = h_flex()
         .w_full()
@@ -513,18 +494,7 @@ fn render_milestone_detail(
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.refresh_board_state(cx);
                         })),
-                )
-                .when_some(web_url, |row, url| {
-                    row.child(
-                        Button::new("ms-detail-web")
-                            .primary()
-                            .icon(IconName::ExternalLink)
-                            .label("웹에서 열기")
-                            .on_click(move |_, _, cx| {
-                                cx.open_url(&url);
-                            }),
-                    )
-                }),
+                ),
         );
 
     let Some(dashboard) = shell.dashboard_state.as_ref() else {
@@ -636,7 +606,6 @@ fn render_milestone_detail(
                         t,
                         dashboard,
                         &shell.chat_state.projects,
-                        profile,
                         &shell.board_state,
                         false,
                         false,
@@ -735,7 +704,6 @@ fn render_milestone_detail(
                     ticket,
                     dashboard,
                     &shell.chat_state.projects,
-                    profile,
                     &shell.board_state,
                     false,
                     false,

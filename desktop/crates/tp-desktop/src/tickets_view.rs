@@ -16,7 +16,7 @@ use gpui_kit::{
 use tp_core::{
     BLOCKED_STAGES, Project, ServerProfile, TicketSortMode, TicketTableFilter, TicketTableRow,
     available_ticket_projects, available_ticket_repos, available_ticket_stages,
-    build_ticket_table_rows, format_ticket_done_date, profile_web_url, resolve_ticket_project_id,
+    build_ticket_table_rows, format_ticket_done_date, resolve_ticket_project_id,
     stage_meta,
 };
 
@@ -41,8 +41,6 @@ pub fn render_tickets_view(
     let theme = TpTheme::global(cx).clone();
     let palette = theme.palette;
     let state = &shell.tickets_state;
-
-    let web_url = profile.map(|p| profile_web_url(p, Some("#tickets")));
 
     let header = scoped_project.is_none().then(|| {
         h_flex()
@@ -80,18 +78,7 @@ pub fn render_tickets_view(
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_board_state(cx);
                             })),
-                    )
-                    .when_some(web_url, |row, url| {
-                        row.child(
-                            Button::new("tickets-open-web")
-                                .primary()
-                                .icon(IconName::ExternalLink)
-                                .label("웹에서 열기")
-                                .on_click(move |_, _, cx| {
-                                    cx.open_url(&url);
-                                }),
-                        )
-                    }),
+                    ),
             )
     });
 
