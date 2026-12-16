@@ -77,7 +77,7 @@ const DEFAULT_SCREENS: &[(&str, &str, &str)] = &[
     ("system-jobs", "시스템 자동화", "launchd · cron · Codex 앱 로그"),
     ("history", "설정 이력", "전역 · 저장소 · 프로젝트 변경 내역"),
     ("help", "도움말", "사용 설명서 · 목차 · 마크다운"),
-    ("settings", "설정", "프로필 · 화면 배율 · 앱 업데이트"),
+    ("settings", "설정", "프로필 · 테마 · 앱 업데이트"),
 ];
 
 fn bare_name(name: &str) -> String {

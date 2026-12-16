@@ -497,7 +497,6 @@ pub fn render_profile_modal(
                             .child(
                                 Button::new("device-code-copy")
                                     .secondary()
-                                    .small()
                                     .icon(IconName::Copy)
                                     .label(if *copied {
                                         "복사됨"
@@ -514,7 +513,6 @@ pub fn render_profile_modal(
                             .child(
                                 Button::new("device-code-open")
                                     .secondary()
-                                    .small()
                                     .icon(IconName::ExternalLink)
                                     .label("GitHub에서 입력")
                                     .on_click(move |_, _, cx| {
@@ -575,14 +573,13 @@ pub fn render_profile_modal(
                 )
                 .child(
                     h_flex()
-                        .flex_shrink_0()
+                        .flex_wrap()
                         .gap_2()
                         .items_center()
                         .when(!state.token.is_empty(), |row| {
                             row.child(
                                 Button::new("profile-clear-token")
                                     .secondary()
-                                    .small()
                                     .label("토큰 지우기")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.clear_modal_token(cx);
@@ -592,7 +589,6 @@ pub fn render_profile_modal(
                         .child(
                             Button::new("profile-device-login")
                                 .secondary()
-                                .small()
                                 .icon(IconName::Github)
                                 .loading(matches!(state.device, DeviceFlowState::Starting))
                                 .disabled(

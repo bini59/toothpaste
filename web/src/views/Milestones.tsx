@@ -14,6 +14,7 @@ interface Props {
   I: Index;
   projects: Project[] | null;
   sub: string;
+  canGoBack?: boolean;
   onAssign: (gid: string, repo: string) => void;
   onSkip: (gid: string, skip: boolean) => void;
   onApprove: (gid: string, cancel: boolean, override?: string, overrideReview?: string) => void;
@@ -268,8 +269,30 @@ function DoneButton({ m, I, onMilestoneDone }: { m: Milestone; I: Index; onMiles
   );
 }
 
+/** @testonly */
+export function milestoneBackLabel(canGoBack: boolean): string {
+  return canGoBack ? "← 돌아가기" : "← 마일스톤 목록";
+}
+
+/** @testonly */
+export function navigateMilestoneBack(
+  canGoBack: boolean,
+  goBack: () => void = () => window.history.back(),
+  goToList: () => void = () => {
+    location.hash = "#milestones";
+  },
+): "back" | "list" {
+  if (canGoBack) {
+    goBack();
+    return "back";
+  }
+  goToList();
+  return "list";
+}
+
 function Detail({ m, ...p }: Props & { m: Milestone }) {
   const { s, I } = p;
+  const canGoBack = Boolean(p.canGoBack);
   const branch = "milestone/" + (m.gid.startsWith("gh:") ? m.gid.replace(/[:/#]/g, "-").replaceAll("..", "+") : m.gid.replace(/^notion:/, ""));
   const card = (t: Milestone["subtasks"][number]) => (
     <TicketCard key={t.gid} t={t} s={s} I={I} projects={p.projects} onAssign={p.onAssign} onSkip={p.onSkip} onApprove={p.onApprove}
@@ -277,7 +300,19 @@ function Detail({ m, ...p }: Props & { m: Milestone }) {
   );
   return (
     <>
-      <a href="#milestones" className="text-sm font-medium text-primary hover:text-primary-700 hover:underline">← 마일스톤 목록</a>
+      {canGoBack ? (
+        <button
+          type="button"
+          onClick={() => navigateMilestoneBack(true)}
+          className="cursor-pointer text-sm font-medium text-primary hover:text-primary-700 hover:underline"
+        >
+          {milestoneBackLabel(true)}
+        </button>
+      ) : (
+        <a href="#milestones" className="text-sm font-medium text-primary hover:text-primary-700 hover:underline">
+          {milestoneBackLabel(false)}
+        </a>
+      )}
       <Card className="my-4 p-5">
         <div className="text-xs font-medium text-text-muted">
           {m.project || "-"} · <code>{branch}</code>
@@ -340,11 +375,26 @@ function Detail({ m, ...p }: Props & { m: Milestone }) {
 export function Milestones(p: Props) {
   if (!p.sub) return <List s={p.s} />;
   const m = milestones(p.s).find((x) => x.gid === p.sub);
-  if (!m)
+  if (!m) {
+    const canGoBack = Boolean(p.canGoBack);
     return (
       <p className="p-5 text-center text-sm text-text-muted">
-        이 마일스톤을 찾지 못했어요. <a href="#milestones" className="text-primary hover:underline">목록으로</a>
+        이 마일스톤을 찾지 못했어요.{" "}
+        {canGoBack ? (
+          <button
+            type="button"
+            onClick={() => navigateMilestoneBack(true)}
+            className="cursor-pointer text-primary hover:underline"
+          >
+            돌아가기
+          </button>
+        ) : (
+          <a href="#milestones" className="text-primary hover:underline">
+            목록으로
+          </a>
+        )}
       </p>
     );
+  }
   return <Detail m={m} {...p} />;
 }

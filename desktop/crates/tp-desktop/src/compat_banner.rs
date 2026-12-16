@@ -139,7 +139,6 @@ pub fn render_compatibility_banner(
                                     row.child(
                                         Button::new("compat-open-app-update")
                                             .primary()
-                                            .small()
                                             .icon(IconName::Settings)
                                             .label("앱 업데이트")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -150,7 +149,6 @@ pub fn render_compatibility_banner(
                                 .child(
                                     Button::new("compat-open-details")
                                         .secondary()
-                                        .small()
                                         .icon(IconName::Info)
                                         .label(details_label)
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -160,7 +158,6 @@ pub fn render_compatibility_banner(
                                 .child(
                                     Button::new("compat-open-web")
                                         .primary()
-                                        .small()
                                         .icon(IconName::ExternalLink)
                                         .label("웹에서 열기")
                                         .on_click(move |_, _, cx| {
@@ -233,7 +230,6 @@ pub fn render_app_update_banner(
                 .child(
                     Button::new("app-update-banner-open")
                         .primary()
-                        .small()
                         .icon(IconName::Settings)
                         .label("설정 → 앱 업데이트")
                         .on_click(cx.listener(|this, _, _, cx| {

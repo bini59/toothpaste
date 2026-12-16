@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use tp_core::{
     DROPPABLE_STAGES, DashboardState, ParsedTicketHistory, Project, ServerProfile, Ticket,
-    TimelineEntry, blocked_tickets_for_scope, pending_reply_record_id, profile_web_url,
+    TimelineEntry, blocked_tickets_for_scope, pending_reply_record_id,
     resolve_ticket_project_id, stage_meta, ticket_in_project, timeline_kind_label, verdict_meta,
 };
 
@@ -86,7 +86,6 @@ pub fn render_blocked_view(
     let state = &shell.blocked_state;
 
     let header = scoped_project.is_none().then(|| {
-        let web_url = profile.map(|p| profile_web_url(p, Some("#board")));
         h_flex()
             .w_full()
             .flex_shrink_0()
@@ -129,16 +128,7 @@ pub fn render_blocked_view(
                                 this.refresh_board_state(cx);
                                 this.reload_selected_blocked_history(cx);
                             })),
-                    )
-                    .when_some(web_url, |row, url| {
-                        row.child(
-                            Button::new("blocked-open-web")
-                                .ghost()
-                                .icon(IconName::ExternalLink)
-                                .label("웹에서 열기")
-                                .on_click(move |_, _, cx| cx.open_url(&url)),
-                        )
-                    }),
+                    ),
             )
     });
 
@@ -166,6 +156,7 @@ pub fn render_blocked_view(
         .w(rems(18.0))
         .flex_shrink_0()
         .h_full()
+        .min_h_0()
         .border_r_1()
         .border_color(palette.border)
         .bg(palette.surface)
@@ -262,14 +253,19 @@ pub fn render_blocked_view(
 
     v_flex()
         .flex_1()
+        .size_full()
         .min_h_0()
-        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .when_some(header, |col, h| col.child(h))
         .child(
             h_flex()
+                .items_stretch()
                 .flex_1()
+                .size_full()
                 .min_h_0()
-                .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .child(left_list)
                 .child(right_pane),
         )
@@ -414,7 +410,6 @@ fn render_history_pane(
                             row.child(
                                 Button::new("blocked-drop-ask")
                                     .secondary()
-                                    .small()
                                     .disabled(state.action_busy)
                                     .label("그만두기")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -465,7 +460,6 @@ fn render_history_pane(
                             .child(
                                 Button::new("blocked-drop-confirm")
                                     .danger()
-                                    .small()
                                     .loading(state.action_busy)
                                     .disabled(state.action_busy)
                                     .label("그만두기 확인")
@@ -476,7 +470,6 @@ fn render_history_pane(
                             .child(
                                 Button::new("blocked-drop-cancel")
                                     .secondary()
-                                    .small()
                                     .label("취소")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.blocked_state.confirm_drop_gid = None;
@@ -590,7 +583,6 @@ fn render_history_pane(
                     .child(
                         Button::new("blocked-reply-cancel")
                             .secondary()
-                            .small()
                             .loading(state.action_busy)
                             .disabled(state.action_busy)
                             .label("답장 취소")
@@ -618,7 +610,6 @@ fn render_history_pane(
                             .child(
                                 Button::new("blocked-reply-send")
                                     .primary()
-                                    .small()
                                     .loading(state.action_busy)
                                     .disabled(state.action_busy)
                                     .label("답장하고 재실행")
@@ -653,7 +644,9 @@ fn render_history_pane(
     v_flex()
         .flex_1()
         .min_w_0()
+        .min_h_0()
         .h_full()
+        .overflow_hidden()
         .child(detail_header)
         .child(timeline_col)
         .when_some(reply_footer, |col, f| col.child(f))
@@ -930,7 +923,6 @@ fn render_fallback_blocked_pane(
                 col.child(
                     Button::new("blocked-history-retry")
                         .secondary()
-                        .small()
                         .label("다시 시도")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.reload_selected_blocked_history(cx);
@@ -999,7 +991,6 @@ fn render_fallback_blocked_pane(
                             row.child(
                                 Button::new("blocked-fallback-drop-ask")
                                     .secondary()
-                                    .small()
                                     .disabled(state.action_busy)
                                     .label("그만두기")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1052,7 +1043,6 @@ fn render_fallback_blocked_pane(
                             .child(
                                 Button::new("blocked-fallback-drop-confirm")
                                     .danger()
-                                    .small()
                                     .loading(state.action_busy)
                                     .disabled(state.action_busy)
                                     .label("그만두기 확인")
@@ -1063,7 +1053,6 @@ fn render_fallback_blocked_pane(
                             .child(
                                 Button::new("blocked-fallback-drop-cancel")
                                     .secondary()
-                                    .small()
                                     .label("취소")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.blocked_state.confirm_drop_gid = None;
@@ -1122,7 +1111,6 @@ fn render_fallback_blocked_pane(
                     h_flex().child(
                         Button::new("blocked-history-retry")
                             .secondary()
-                            .small()
                             .label("다시 시도")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.reload_selected_blocked_history(cx);
@@ -1216,7 +1204,6 @@ fn render_fallback_blocked_pane(
                     .child(
                         Button::new("blocked-fallback-reply-cancel")
                             .secondary()
-                            .small()
                             .loading(state.action_busy)
                             .disabled(state.action_busy)
                             .label("답장 취소")
@@ -1244,7 +1231,6 @@ fn render_fallback_blocked_pane(
                             .child(
                                 Button::new("blocked-fallback-reply-send")
                                     .primary()
-                                    .small()
                                     .loading(state.action_busy)
                                     .disabled(state.action_busy)
                                     .label("답장하고 재실행")
@@ -1279,7 +1265,9 @@ fn render_fallback_blocked_pane(
     v_flex()
         .flex_1()
         .min_w_0()
+        .min_h_0()
         .h_full()
+        .overflow_hidden()
         .child(detail_header)
         .child(body)
         .when_some(reply_footer, |col, f| col.child(f))

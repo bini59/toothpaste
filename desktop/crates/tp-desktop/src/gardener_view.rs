@@ -232,7 +232,6 @@ pub fn render_gardener_view(
                 .gap_2()
                 .child(
                     Button::new("garden-global-toggle")
-                        .small()
                         .when(global_enabled, |b| b.primary())
                         .disabled(data.is_none() || state.global_busy)
                         .label(if global_enabled {
@@ -246,7 +245,6 @@ pub fn render_gardener_view(
                 )
                 .child(
                     Button::new("garden-refresh-btn")
-                        .small()
                         .icon(IconName::RefreshCw)
                         .disabled(state.overview_loading)
                         .label("새로고침")
@@ -316,13 +314,13 @@ pub fn render_gardener_view(
         ));
 
     let tabs = h_flex()
+        .flex_wrap()
         .gap_2()
         .border_b_1()
         .border_color(palette.border)
         .pb_2()
         .child(
             Button::new("garden-tab-overview")
-                .small()
                 .when(state.tab == GardenerTab::Overview, |b| b.primary())
                 .label("정원사 현황")
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -332,7 +330,6 @@ pub fn render_gardener_view(
         )
         .child(
             Button::new("garden-tab-findings")
-                .small()
                 .when(state.tab == GardenerTab::Findings, |b| b.primary())
                 .label(if data.is_some() {
                     format!("리뷰 지적 현황 ({total_open_findings})")
@@ -357,6 +354,8 @@ pub fn render_gardener_view(
         render_gardener_findings(shell, &repo_names, &palette, cx)
     } else {
         v_flex()
+            .w_full()
+            .min_w_0()
             .gap_5()
             .child(render_repo_controls(shell, &palette, cx))
             .child(render_proposals_section(shell, &repo_names, &palette, cx))
@@ -415,7 +414,7 @@ pub fn render_gardener_view(
                                 if let Some(url) = ticket_url {
                                     row.child(
                                         Button::new("garden-notice-ticket")
-                                            .xsmall()
+                                            .small()
                                             .ghost()
                                             .icon(IconName::ExternalLink)
                                             .label(key)
@@ -430,7 +429,7 @@ pub fn render_gardener_view(
                     )
                     .child(
                         Button::new("garden-notice-close")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .label("닫기")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -524,7 +523,7 @@ fn render_repo_controls(
                         ))
                         .child(
                             Button::new("garden-clear-repo-filter")
-                                .xsmall()
+                                .small()
                                 .label("전체 레포 보기")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.set_gardener_repo_filter(String::new(), cx);
@@ -568,6 +567,8 @@ fn render_repo_controls(
         let confirming_force = state.confirm_force_run_repo.as_deref() == Some(repo.as_str());
 
         let card = v_flex()
+            .w_full()
+            .min_w_0()
             .gap_2p5()
             .rounded_lg()
             .border_1()
@@ -576,6 +577,8 @@ fn render_repo_controls(
             .p_4()
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .justify_between()
                     .items_start()
                     .flex_wrap()
@@ -584,6 +587,7 @@ fn render_repo_controls(
                         v_flex()
                             .flex_1()
                             .min_w(px(260.0))
+                            .max_w_full()
                             .gap_1p5()
                             .child(
                                 h_flex()
@@ -671,7 +675,7 @@ fn render_repo_controls(
                                         Button::new(gpui_kit::SharedString::from(format!(
                                             "g-open-findings-{repo}"
                                         )))
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .label(format!(
                                             "열린 리뷰 지적 {}건",
@@ -710,12 +714,13 @@ fn render_repo_controls(
                         h_flex()
                             .items_center()
                             .flex_wrap()
-                            .gap_1p5()
+                            .gap_2()
+                            .max_w_full()
+                            .min_w_0()
                             .child(
                                 Button::new(gpui_kit::SharedString::from(format!(
                                     "g-toggle-{repo}"
                                 )))
-                                .xsmall()
                                 .when(enabled, |b| b.primary())
                                 .disabled(busy)
                                 .label(if enabled { "ON" } else { "OFF" })
@@ -735,7 +740,6 @@ fn render_repo_controls(
                                 Button::new(gpui_kit::SharedString::from(format!(
                                     "g-mode-{repo}"
                                 )))
-                                .xsmall()
                                 .disabled(busy)
                                 .label(format!("모드: {}", item.garden.mode.label()))
                                 .on_click(cx.listener({
@@ -754,7 +758,6 @@ fn render_repo_controls(
                                 Button::new(gpui_kit::SharedString::from(format!(
                                     "g-run-{repo}"
                                 )))
-                                .xsmall()
                                 .primary()
                                 .disabled(busy || running)
                                 .label("지금 분석 실행")
@@ -767,12 +770,12 @@ fn render_repo_controls(
                             )
                             .child(if confirming_audit {
                                 h_flex()
-                                    .gap_1()
+                                    .flex_wrap()
+                                    .gap_2()
                                     .child(
                                         Button::new(gpui_kit::SharedString::from(format!(
                                             "g-audit-ok-{repo}"
                                         )))
-                                        .xsmall()
                                         .primary()
                                         .disabled(busy)
                                         .label("감사 티켓 발행")
@@ -790,7 +793,6 @@ fn render_repo_controls(
                                         Button::new(gpui_kit::SharedString::from(format!(
                                             "g-audit-cancel-{repo}"
                                         )))
-                                        .xsmall()
                                         .ghost()
                                         .label("취소")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -803,7 +805,6 @@ fn render_repo_controls(
                                 Button::new(gpui_kit::SharedString::from(format!(
                                     "g-audit-{repo}"
                                 )))
-                                .xsmall()
                                 .disabled(busy || !item.garden.prose_audit)
                                 .label("/no-prose 감사")
                                 .on_click(cx.listener({
@@ -841,12 +842,12 @@ fn render_repo_controls(
                             if confirming_force {
                                 row.child(
                                     h_flex()
-                                        .gap_1()
+                                        .flex_wrap()
+                                        .gap_2()
                                         .child(
                                             Button::new(gpui_kit::SharedString::from(format!(
                                                 "g-force-ok-{repo}"
                                             )))
-                                            .xsmall()
                                             .danger()
                                             .disabled(busy || running)
                                             .label("강제 실행 확인")
@@ -865,7 +866,6 @@ fn render_repo_controls(
                                             Button::new(gpui_kit::SharedString::from(format!(
                                                 "g-force-cancel-{repo}"
                                             )))
-                                            .xsmall()
                                             .ghost()
                                             .label("취소")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -879,7 +879,6 @@ fn render_repo_controls(
                                     Button::new(gpui_kit::SharedString::from(format!(
                                         "g-force-{repo}"
                                     )))
-                                    .xsmall()
                                     .disabled(busy || running)
                                     .label("강제 실행")
                                     .on_click(cx.listener({
@@ -955,10 +954,10 @@ fn render_proposals_section(
 
     let filter_bar = h_flex()
         .flex_wrap()
-        .gap_1p5()
+        .gap_2()
         .child(
             Button::new("gp-filter-pending")
-                .xsmall()
+                .small()
                 .when(state.proposal_filter == ProposalFilter::Pending, |b| {
                     b.primary()
                 })
@@ -970,7 +969,7 @@ fn render_proposals_section(
         )
         .child(
             Button::new("gp-filter-approved")
-                .xsmall()
+                .small()
                 .when(state.proposal_filter == ProposalFilter::Approved, |b| {
                     b.primary()
                 })
@@ -982,7 +981,7 @@ fn render_proposals_section(
         )
         .child(
             Button::new("gp-filter-dismissed")
-                .xsmall()
+                .small()
                 .when(state.proposal_filter == ProposalFilter::Dismissed, |b| {
                     b.primary()
                 })
@@ -994,7 +993,7 @@ fn render_proposals_section(
         )
         .child(
             Button::new("gp-filter-all")
-                .xsmall()
+                .small()
                 .when(state.proposal_filter == ProposalFilter::All, |b| {
                     b.primary()
                 })
@@ -1032,9 +1031,9 @@ fn render_proposals_section(
     );
 
     if repo_names.len() > 1 {
-        let mut r_chips = h_flex().flex_wrap().gap_1p5().child(
+        let mut r_chips = h_flex().flex_wrap().gap_2().child(
             Button::new("gp-repo-all")
-                .xsmall()
+                .small()
                 .when(state.selected_repo.is_empty(), |b| b.primary())
                 .label("전체 레포")
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1045,7 +1044,7 @@ fn render_proposals_section(
             let repo = r.clone();
             r_chips = r_chips.child(
                 Button::new(gpui_kit::SharedString::from(format!("gp-repo-{idx}")))
-                    .xsmall()
+                    .small()
                     .when(state.selected_repo == *r, |b| b.primary())
                     .label(r.clone())
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1202,7 +1201,7 @@ fn render_proposals_section(
                                             Button::new(gpui_kit::SharedString::from(format!(
                                                 "gp-expand-{pid}"
                                             )))
-                                            .xsmall()
+                                            .small()
                                             .ghost()
                                             .label(if expanded {
                                                 "본문 접기"
@@ -1238,7 +1237,7 @@ fn render_proposals_section(
                                                 Button::new(gpui_kit::SharedString::from(format!(
                                                     "gp-ticket-{pid}"
                                                 )))
-                                                .xsmall()
+                                                .small()
                                                 .ghost()
                                                 .icon(IconName::ExternalLink)
                                                 .label(label)
@@ -1272,15 +1271,16 @@ fn render_proposals_section(
                                 .min_w(px(210.0))
                                 .child(
                                     h_flex()
-                                        .gap_1p5()
+                                        .flex_wrap()
+                                        .gap_2()
                                         .child(if confirming_approve {
                                             h_flex()
-                                                .gap_1()
+                                                .flex_wrap()
+                                                .gap_2()
                                                 .child(
                                                     Button::new(gpui_kit::SharedString::from(
                                                         format!("gp-approve-ok-{pid}"),
                                                     ))
-                                                    .xsmall()
                                                     .primary()
                                                     .disabled(busy)
                                                     .label("발행 확인")
@@ -1296,7 +1296,6 @@ fn render_proposals_section(
                                                     Button::new(gpui_kit::SharedString::from(
                                                         format!("gp-approve-cancel-{pid}"),
                                                     ))
-                                                    .xsmall()
                                                     .ghost()
                                                     .label("취소")
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1310,7 +1309,6 @@ fn render_proposals_section(
                                             Button::new(gpui_kit::SharedString::from(format!(
                                                 "gp-approve-{pid}"
                                             )))
-                                            .xsmall()
                                             .primary()
                                             .disabled(busy)
                                             .label("티켓 발행")
@@ -1325,7 +1323,6 @@ fn render_proposals_section(
                                             Button::new(gpui_kit::SharedString::from(format!(
                                                 "gp-dismiss-{pid}"
                                             )))
-                                            .xsmall()
                                             .disabled(busy)
                                             .label("기각")
                                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1360,7 +1357,7 @@ fn render_proposals_section(
                                                     Button::new(gpui_kit::SharedString::from(
                                                         format!("gp-wontfix-{pid}"),
                                                     ))
-                                                    .xsmall()
+                                                    .small()
                                                     .when(state.dismiss_wontfix, |b| b.primary())
                                                     .label(format!(
                                                         "{} 연결 지적 {finding_count}건도 wontfix",
@@ -1379,12 +1376,12 @@ fn render_proposals_section(
                                             })
                                             .child(
                                                 h_flex()
-                                                    .gap_1p5()
+                                                    .flex_wrap()
+                                                    .gap_2()
                                                     .child(
                                                         Button::new(gpui_kit::SharedString::from(
                                                             format!("gp-dismiss-ok-{pid}"),
                                                         ))
-                                                        .xsmall()
                                                         .danger()
                                                         .disabled(busy)
                                                         .label("기각 확인")
@@ -1411,7 +1408,6 @@ fn render_proposals_section(
                                                         Button::new(gpui_kit::SharedString::from(
                                                             format!("gp-dismiss-cancel-{pid}"),
                                                         ))
-                                                        .xsmall()
                                                         .ghost()
                                                         .label("취소")
                                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1696,9 +1692,9 @@ fn render_history_section(
         &fallback_runs
     };
 
-    let mut status_row = h_flex().flex_wrap().gap_1p5().child(
+    let mut status_row = h_flex().flex_wrap().gap_2().child(
         Button::new("gh-st-all")
-            .xsmall()
+            .small()
             .when(state.runs_status_filter.is_none(), |b| b.primary())
             .label("전체 상태")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -1709,7 +1705,7 @@ fn render_history_section(
     for st in GardenerRunStatus::ALL {
         status_row = status_row.child(
             Button::new(gpui_kit::SharedString::from(format!("gh-st-{}", st.as_str())))
-                .xsmall()
+                .small()
                 .when(state.runs_status_filter == Some(st), |b| b.primary())
                 .label(st.label())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1838,7 +1834,7 @@ fn render_history_section(
                     )
                     .child(
                         Button::new(gpui_kit::SharedString::from(format!("gh-log-{run_id}")))
-                            .xsmall()
+                            .small()
                             .when(selected, |b| b.primary())
                             .label(if selected { "로그 닫기" } else { "로그" })
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1868,6 +1864,8 @@ fn render_history_section(
                 h_flex()
                     .justify_between()
                     .items_center()
+                    .flex_wrap()
+                    .gap_2()
                     .child(
                         h_flex()
                             .items_center()
@@ -1893,10 +1891,10 @@ fn render_history_section(
                     )
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .flex_wrap()
+                            .gap_2()
                             .child(
                                 Button::new("gh-log-refresh")
-                                    .xsmall()
                                     .disabled(state.run_log_loading)
                                     .label("새로고침")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1905,7 +1903,6 @@ fn render_history_section(
                             )
                             .child(
                                 Button::new("gh-log-close")
-                                    .xsmall()
                                     .ghost()
                                     .label("닫기")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2023,10 +2020,10 @@ fn render_gardener_findings(
 
     let status_bar = h_flex()
         .flex_wrap()
-        .gap_1p5()
+        .gap_2()
         .child(
             Button::new("gf-st-open")
-                .xsmall()
+                .small()
                 .when(state.finding_status_filter == FindingFilter::Open, |b| {
                     b.primary()
                 })
@@ -2038,7 +2035,7 @@ fn render_gardener_findings(
         )
         .child(
             Button::new("gf-st-encoded")
-                .xsmall()
+                .small()
                 .when(state.finding_status_filter == FindingFilter::Encoded, |b| {
                     b.primary()
                 })
@@ -2050,7 +2047,7 @@ fn render_gardener_findings(
         )
         .child(
             Button::new("gf-st-wontfix")
-                .xsmall()
+                .small()
                 .when(state.finding_status_filter == FindingFilter::Wontfix, |b| {
                     b.primary()
                 })
@@ -2062,7 +2059,7 @@ fn render_gardener_findings(
         )
         .child(
             Button::new("gf-st-all")
-                .xsmall()
+                .small()
                 .when(state.finding_status_filter == FindingFilter::All, |b| {
                     b.primary()
                 })
@@ -2073,9 +2070,9 @@ fn render_gardener_findings(
                 })),
         );
 
-    let mut cat_bar = h_flex().flex_wrap().gap_1p5().child(
+    let mut cat_bar = h_flex().flex_wrap().gap_2().child(
         Button::new("gf-cat-all")
-            .xsmall()
+            .small()
             .when(state.finding_category_filter.is_empty(), |b| b.primary())
             .label("전체 유형")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -2087,7 +2084,7 @@ fn render_gardener_findings(
         let k = (*key).to_string();
         cat_bar = cat_bar.child(
             Button::new(gpui_kit::SharedString::from(format!("gf-cat-{key}")))
-                .xsmall()
+                .small()
                 .when(state.finding_category_filter == *key, |b| b.primary())
                 .label(*label)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2097,9 +2094,9 @@ fn render_gardener_findings(
         );
     }
 
-    let mut repo_bar = h_flex().flex_wrap().gap_1p5().child(
+    let mut repo_bar = h_flex().flex_wrap().gap_2().child(
         Button::new("gf-repo-all")
-            .xsmall()
+            .small()
             .when(state.selected_repo.is_empty(), |b| b.primary())
             .label("전체 레포")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -2110,7 +2107,7 @@ fn render_gardener_findings(
         let repo = r.clone();
         repo_bar = repo_bar.child(
             Button::new(gpui_kit::SharedString::from(format!("gf-repo-{idx}")))
-                .xsmall()
+                .small()
                 .when(state.selected_repo == *r, |b| b.primary())
                 .label(r.clone())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2265,7 +2262,7 @@ fn render_gardener_findings(
                                         Button::new(gpui_kit::SharedString::from(format!(
                                             "gf-pr-{fid}"
                                         )))
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .icon(IconName::ExternalLink)
                                         .label(format_pr_label(&url))
@@ -2304,7 +2301,6 @@ fn render_gardener_findings(
                 )
                 .child(
                     Button::new(gpui_kit::SharedString::from(format!("gf-act-{fid}")))
-                        .xsmall()
                         .disabled(busy || state.busy_finding_id.is_some())
                         .label(btn_label)
                         .on_click(cx.listener(move |this, _, _, cx| {
