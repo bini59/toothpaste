@@ -39,7 +39,10 @@ use crate::settings_view::{
     render_settings_view,
 };
 use crate::start_update_view::{render_server_update_view, render_start_view};
-use crate::switcher::{render_switcher_dropdown, render_switcher_trigger};
+use crate::switcher::{
+    ActiveConnectionIndicator, ConnectionDotTone, render_sidebar_footer, render_switcher_dropdown,
+    render_switcher_trigger,
+};
 use crate::theme::{ThemePreference, TpTheme, apply_tp_theme, profile_color_tokens};
 use crate::tickets_view::{TicketsViewState, render_tickets_view};
 use crate::tray::{TrayAction, TrayController};
@@ -74,7 +77,7 @@ use tp_core::{
     GardenerRunLogResponse, GardenerRunStatus, GardenerRunTriggerResponse,
     GardenerRunsResponse,
     HTML_ARTIFACT_MAX_BYTES, HtmlArtifactKind, InboxDestination, InboxPriorityFilter, InboxScope,
-    InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, MetricMarker,
+    InboxTarget, LanMeOutcome, MetricMarker,
     MetricsReport, MultiInboxHub,
     MultiInboxProfileInput, MultiInboxSnapshot, NativeNotificationTracker, PaletteTarget,
     ProfileConnectionStatus,
@@ -3651,17 +3654,6 @@ impl DesktopShell {
             }
         });
         self.dev_poll_abort = Some(handle.abort_handle());
-    }
-
-    pub(crate) fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.theme_preference = self.theme_preference.next();
-        apply_tp_theme(
-            self.theme_preference,
-            self.ui_scale_percent,
-            Some(window),
-            cx,
-        );
-        cx.notify();
     }
 
     pub(crate) fn set_ui_scale(
@@ -8565,32 +8557,37 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = theme.palette;
-        let current_hash = self.route.hash();
 
-        let status_label = match &self.active_status_error {
-            Some((ProfileConnectionStatus::Unauthorized, msg)) => {
-                (msg.clone(), palette.warning.s500)
-            }
-            Some((ProfileConnectionStatus::Offline, _)) => {
-                ("오프라인".to_string(), palette.danger.s500)
-            }
-            _ if active_profile.is_none() => ("미연결".to_string(), palette.grey.s400),
-            _ if self.active_stream_connected => {
-                ("실시간 SSE 연결됨".to_string(), palette.success.s500)
-            }
-            _ if self.dashboard_state.is_none() => ("연결 중…".to_string(), palette.info.s500),
-            _ => ("폴링 연결됨".to_string(), palette.info.s500),
+        let connection_indicator = match &self.active_status_error {
+            Some((ProfileConnectionStatus::Unauthorized, msg)) => ActiveConnectionIndicator {
+                tone: ConnectionDotTone::Disconnected,
+                tooltip: if msg.trim().is_empty() {
+                    "인증 오류".to_string()
+                } else {
+                    msg.clone()
+                },
+            },
+            Some((ProfileConnectionStatus::Offline, _)) => ActiveConnectionIndicator {
+                tone: ConnectionDotTone::Disconnected,
+                tooltip: "연결 끊김 · 오프라인".to_string(),
+            },
+            _ if active_profile.is_none() => ActiveConnectionIndicator {
+                tone: ConnectionDotTone::Disconnected,
+                tooltip: "미연결".to_string(),
+            },
+            _ if self.active_stream_connected => ActiveConnectionIndicator {
+                tone: ConnectionDotTone::Connected,
+                tooltip: "실시간 SSE 연결됨".to_string(),
+            },
+            _ if self.dashboard_state.is_none() => ActiveConnectionIndicator {
+                tone: ConnectionDotTone::Reconnecting,
+                tooltip: "재연결 중…".to_string(),
+            },
+            _ => ActiveConnectionIndicator {
+                tone: ConnectionDotTone::Reconnecting,
+                tooltip: "재연결 중 · 폴링 대체".to_string(),
+            },
         };
-
-        let theme_icon = if palette.is_dark {
-            IconName::Moon
-        } else {
-            IconName::Sun
-        };
-
-        let scale_percent = self.ui_scale_percent;
-        let can_zoom_out = scale_percent > MIN_UI_SCALE_PERCENT;
-        let can_zoom_in = scale_percent < MAX_UI_SCALE_PERCENT;
 
         let starred_ids: Vec<String> = active_profile
             .map(|p| self.store.starred_projects(&p.id))
@@ -8799,6 +8796,7 @@ impl DesktopShell {
             .child(render_switcher_trigger(
                 switcher_summary,
                 self.switcher_open,
+                Some(&connection_indicator),
                 cx,
             ))
             .child(
@@ -9080,20 +9078,7 @@ impl DesktopShell {
                                 }),
                             ))
                         },
-                    )
-                    .child(sidebar_nav_item(
-                        "nav-settings",
-                        IconName::Settings,
-                        "설정",
-                        matches!(self.route, NavRoute::Settings),
-                        self.update_state
-                            .update_available
-                            .then(|| pill_badge("업데이트", PillTone::Info, &palette, None)),
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.open_settings(cx);
-                        }),
-                    )),
+                    ),
             )
             .when_some(
                 self.usage_state
@@ -9102,102 +9087,12 @@ impl DesktopShell {
                     .and_then(|u| render_usage_card(u, &palette)),
                 |col, card| col.child(card),
             )
-            .child(
-                v_flex()
-                    .flex_shrink_0()
-                    .gap_2p5()
-                    .border_t_1()
-                    .border_color(palette.border)
-                    .px_3p5()
-                    .py_3()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().size(rems(0.55)).rounded_full().bg(status_label.1))
-                            .child(
-                                div()
-                                    .text_size(text_secondary_size())
-                                    .text_color(palette.text_muted)
-                                    .truncate()
-                                    .child(status_label.0),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(text_secondary_size())
-                                    .text_color(palette.text_muted)
-                                    .child("화면 배율"),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(
-                                        Button::new("sidebar-zoom-out")
-                                            .secondary()
-                                            .small()
-                                            .disabled(!can_zoom_out)
-                                            .label("-")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.zoom_out(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("sidebar-zoom-reset")
-                                            .ghost()
-                                            .small()
-                                            .label(format!("{scale_percent}%"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.zoom_reset(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("sidebar-zoom-in")
-                                            .secondary()
-                                            .small()
-                                            .disabled(!can_zoom_in)
-                                            .label("+")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.zoom_in(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Button::new("sidebar-theme-toggle")
-                                    .secondary()
-                                    .small()
-                                    .icon(theme_icon)
-                                    .label(self.theme_preference.label())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.cycle_theme(window, cx);
-                                    })),
-                            )
-                            .when_some(active_profile, |row, profile| {
-                                let url = profile_web_url(profile, Some(&current_hash));
-                                row.child(
-                                    Button::new("sidebar-open-web")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::ExternalLink)
-                                        .label("웹")
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_url(&url);
-                                        }),
-                                )
-                            }),
-                    ),
-            )
+            .child(render_sidebar_footer(
+                switcher_summary,
+                matches!(self.route, NavRoute::Settings),
+                self.update_state.update_available,
+                cx,
+            ))
             .into_any_element()
     }
 

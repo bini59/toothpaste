@@ -55,10 +55,10 @@ function Group({ group }: { group: SidebarGroup }) {
  * Fixed sidebar on desktop (the logo button collapses it to an icon rail), overlay drawer on mobile.
  * The rail lists groups flat. The whole sidebar scrolls if the navigation and footer cannot fit.
  */
-export function Sidebar({ serviceName, version, logo, topSlot, items, pinnedItems, collapsed, onCollapsedChange, mobileOpen, onMobileClose, className, footer }: {
+export function Sidebar({ serviceName, version, logo, topSlot, items, pinnedItems, collapsed, onCollapsedChange, mobileOpen, onMobileClose, className, footer, bottomBar }: {
   serviceName: string; version: string; logo: React.ReactNode; topSlot?: React.ReactNode; items: SidebarEntry[]; pinnedItems?: SidebarItem[];
   collapsed: boolean; onCollapsedChange: (collapsed: boolean) => void;
-  mobileOpen: boolean; onMobileClose: () => void; className?: string; footer?: React.ReactNode;
+  mobileOpen: boolean; onMobileClose: () => void; className?: string; footer?: React.ReactNode; bottomBar?: React.ReactNode;
 }) {
   const flat = items.flatMap((e) => (isGroup(e) ? e.items : [e]));
   return (
@@ -97,6 +97,7 @@ export function Sidebar({ serviceName, version, logo, topSlot, items, pinnedItem
             </ul>
           </nav>
         ) : null}
+        {bottomBar}
       </aside>
     </>
   );

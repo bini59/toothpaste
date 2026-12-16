@@ -13,13 +13,13 @@ export interface ServerMeta {
 export const PROFILE_COLORS = ["primary", "info", "success", "warning", "secondary", "danger"] as const;
 export type ProfileColor = (typeof PROFILE_COLORS)[number];
 
-export const PROFILE_COLOR_STYLES: Record<ProfileColor, { label: string; dot: string; badge: string; ring: string }> = {
-  primary: { label: "인디고", dot: "bg-primary", badge: "bg-primary-100 text-primary-800", ring: "ring-primary-300" },
-  info: { label: "스카이", dot: "bg-info-500", badge: "bg-info-100 text-info-800", ring: "ring-info-300" },
-  success: { label: "에메랄드", dot: "bg-success-500", badge: "bg-success-100 text-success-800", ring: "ring-success-300" },
-  warning: { label: "앰버", dot: "bg-warning-500", badge: "bg-warning-100 text-warning-800", ring: "ring-warning-300" },
-  secondary: { label: "플럼", dot: "bg-secondary", badge: "bg-secondary-100 text-secondary-800", ring: "ring-secondary-300" },
-  danger: { label: "코랄", dot: "bg-danger-500", badge: "bg-danger-100 text-danger-800", ring: "ring-danger-300" },
+export const PROFILE_COLOR_STYLES: Record<ProfileColor, { label: string; dot: string; dotMuted: string; badge: string; ring: string }> = {
+  primary: { label: "인디고", dot: "bg-primary", dotMuted: "bg-primary-200", badge: "bg-primary-100 text-primary-800", ring: "ring-primary-300" },
+  info: { label: "스카이", dot: "bg-info-500", dotMuted: "bg-info-200", badge: "bg-info-100 text-info-800", ring: "ring-info-300" },
+  success: { label: "에메랄드", dot: "bg-success-500", dotMuted: "bg-success-200", badge: "bg-success-100 text-success-800", ring: "ring-success-300" },
+  warning: { label: "앰버", dot: "bg-warning-500", dotMuted: "bg-warning-200", badge: "bg-warning-100 text-warning-800", ring: "ring-warning-300" },
+  secondary: { label: "플럼", dot: "bg-secondary", dotMuted: "bg-secondary-200", badge: "bg-secondary-100 text-secondary-800", ring: "ring-secondary-300" },
+  danger: { label: "코랄", dot: "bg-danger-500", dotMuted: "bg-danger-200", badge: "bg-danger-100 text-danger-800", ring: "ring-danger-300" },
 };
 
 export interface ServerProfile {
