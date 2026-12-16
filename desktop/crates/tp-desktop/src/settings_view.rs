@@ -16,12 +16,12 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, relative, rems,
 };
 use tp_core::{
-    AgentAccounts, AgentLoginState, AgentModelsState, AsanaStatus, ConfigChange,
+    AgentAccounts, AgentLoginState, AgentModelsState, AsanaStatus, ConfigChange, ConfigSaveFlow,
     ConfigState, DesktopPlatform, DesktopUpdateRelease, DownloadProgress, GitHubDevice,
     GitHubStatus, GlobalConf, LanStatus, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, McpServerList,
     ModeInfo, ModePreviewResponse, NotionAccounts, NotificationPriority, ServerProfile,
     ServerUpdateInfo, SkillDetail, SkillEntry, SkillsInventory, TunnelStatus, diff_json_object,
-    profile_web_url, summarize_release_notes,
+    format_config_value, hideable_project_candidates, profile_web_url, summarize_release_notes,
 };
 
 const RELEASES_FALLBACK_URL: &str = "https://github.com/bini59/toothpaste/releases";
@@ -179,6 +179,7 @@ pub struct GlobalSettingsInputs {
     pub lan_org: Entity<InputState>,
     pub mode_admins: Entity<InputState>,
     pub start_owner_name: Entity<InputState>,
+    pub hide_project_filter: Entity<InputState>,
 }
 
 impl GlobalSettingsInputs {
@@ -230,6 +231,8 @@ impl GlobalSettingsInputs {
             mode_admins: cx
                 .new(|cx| InputState::new(window, cx).placeholder("비우면 연결된 GitHub 계정")),
             start_owner_name: cx.new(|cx| InputState::new(window, cx).placeholder("예: the owner")),
+            hide_project_filter: cx
+                .new(|cx| InputState::new(window, cx).placeholder("숨길 프로젝트 검색 (이름 또는 GID)...")),
         }
     }
 
@@ -454,6 +457,7 @@ impl GlobalSettingsInputs {
             &self.lan_org,
             &self.mode_admins,
             &self.start_owner_name,
+            &self.hide_project_filter,
         ]
     }
 }
@@ -465,10 +469,7 @@ pub struct GlobalSettingsState {
     pub error: Option<String>,
     pub draft: GlobalConf,
     pub inputs_synced: bool,
-    pub saving: bool,
-    pub save_errors: Vec<String>,
-    pub save_notice: Option<String>,
-    pub dry_run_changes: Option<Vec<ConfigChange>>,
+    pub save_flow: ConfigSaveFlow,
 
     // Agent accounts & models
     pub accounts: Option<AgentAccounts>,
@@ -565,10 +566,7 @@ impl GlobalSettingsState {
             error: None,
             draft: GlobalConf::default(),
             inputs_synced: false,
-            saving: false,
-            save_errors: Vec::new(),
-            save_notice: None,
-            dry_run_changes: None,
+            save_flow: ConfigSaveFlow::default(),
             accounts: None,
             accounts_loading: false,
             accounts_error: None,
@@ -646,10 +644,7 @@ impl GlobalSettingsState {
         self.error = None;
         self.draft = GlobalConf::default();
         self.inputs_synced = false;
-        self.saving = false;
-        self.save_errors.clear();
-        self.save_notice = None;
-        self.dry_run_changes = None;
+        self.save_flow.reset();
         self.accounts = None;
         self.accounts_loading = false;
         self.accounts_error = None;
@@ -808,19 +803,35 @@ pub fn setting_row(
 pub fn render_save_bar(
     id_prefix: &'static str,
     dirty: bool,
-    saving: bool,
-    errors: &[String],
-    notice: Option<&str>,
-    dry_run_changes: Option<&[ConfigChange]>,
+    save_flow: &ConfigSaveFlow,
+    active_pending_changes: Option<&[ConfigChange]>,
     palette: &TpPalette,
+    mono_family: &str,
     on_reset: impl Fn(&mut DesktopShell, &mut Window, &mut Context<DesktopShell>) + 'static,
-    on_preview: impl Fn(&mut DesktopShell, &mut Window, &mut Context<DesktopShell>) + 'static,
-    on_save: impl Fn(&mut DesktopShell, &mut Window, &mut Context<DesktopShell>) + 'static,
+    on_validate: impl Fn(&mut DesktopShell, &mut Window, &mut Context<DesktopShell>) + 'static,
+    on_confirm_save: impl Fn(&mut DesktopShell, &mut Window, &mut Context<DesktopShell>) + 'static,
+    on_cancel_confirm: impl Fn(&mut DesktopShell, &mut Window, &mut Context<DesktopShell>) + 'static,
     cx: &mut Context<DesktopShell>,
 ) -> Option<AnyElement> {
-    if !dirty && errors.is_empty() && notice.is_none() && dry_run_changes.is_none() {
+    let errors: &[String] = if dirty { &save_flow.errors } else { &[] };
+    let notice = if !dirty || save_flow.notice_while_dirty {
+        save_flow.notice.as_deref()
+    } else {
+        None
+    };
+    let changes = if dirty {
+        active_pending_changes.filter(|c| !c.is_empty())
+    } else {
+        None
+    };
+    if !dirty && errors.is_empty() && notice.is_none() && changes.is_none() {
         return None;
     }
+    let busy = save_flow.is_busy();
+    let validating = save_flow.is_validating();
+    let committing = save_flow.is_saving();
+    let mono = mono_family.to_string();
+
     Some(
         v_flex()
             .flex_shrink_0()
@@ -840,6 +851,13 @@ pub fn render_save_bar(
                         .bg(palette.danger.s50)
                         .px_3()
                         .py_2()
+                        .child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .font_semibold()
+                                .text_color(palette.danger.s700)
+                                .child("저장하지 않았어요. 아래를 고쳐 주세요."),
+                        )
                         .children(errors.iter().map(|e| {
                             div()
                                 .text_size(text_secondary_size())
@@ -848,53 +866,113 @@ pub fn render_save_bar(
                         })),
                 )
             })
-            .when_some(notice, |col, msg| {
-                col.child(
-                    div()
-                        .text_size(text_secondary_size())
-                        .font_medium()
-                        .text_color(palette.success.s700)
-                        .child(msg.to_string()),
-                )
-            })
-            .when_some(dry_run_changes, |col, changes| {
-                if changes.is_empty() {
+            .when_some(
+                if changes.is_none() { notice } else { None },
+                |col, msg| {
                     col.child(
                         div()
                             .text_size(text_secondary_size())
-                            .text_color(palette.text_muted)
-                            .child("바뀌는 항목이 없어요."),
+                            .font_medium()
+                            .text_color(palette.success.s700)
+                            .child(msg.to_string()),
                     )
-                } else {
-                    col.child(
-                        v_flex()
-                            .gap_1()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.grey.s50)
-                            .px_3()
-                            .py_2()
-                            .child(
-                                div()
-                                    .text_size(text_secondary_size())
-                                    .font_semibold()
-                                    .text_color(palette.text_main)
-                                    .child(format!("변경 미리보기 ({}개 항목)", changes.len())),
-                            )
-                            .children(changes.iter().take(12).map(|ch| {
-                                div()
-                                    .text_size(text_secondary_size())
-                                    .text_color(palette.text_muted)
-                                    .child(format!(
-                                        "{}.{} : {} → {}",
-                                        ch.scope, ch.key, ch.old, ch.new
-                                    ))
-                            })),
-                    )
-                }
+                },
+            )
+            .when_some(changes, |col, changes| {
+                let mono = mono.clone();
+                col.child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .child(format!("이 {}개 항목을 바꿀까요?", changes.len())),
+                        )
+                        .child(
+                            v_flex()
+                                .id(format!("{id_prefix}-diff-scroll"))
+                                .max_h(px(260.0))
+                                .overflow_y_scrollbar()
+                                .gap_1p5()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.grey.s50)
+                                .p_3()
+                                .children(changes.iter().map(|ch| {
+                                    let old_val = format_config_value(&ch.old);
+                                    let new_val = format_config_value(&ch.new);
+                                    h_flex()
+                                        .gap_2()
+                                        .items_start()
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .text_size(text_secondary_size())
+                                                .text_color(palette.text_muted)
+                                                .child(ch.scope.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(mono.clone())
+                                                .text_size(text_secondary_size())
+                                                .font_semibold()
+                                                .text_color(palette.text_main)
+                                                .child(ch.key.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(mono.clone())
+                                                .text_size(text_secondary_size())
+                                                .text_color(palette.danger.s700)
+                                                .child(old_val),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(text_secondary_size())
+                                                .text_color(palette.text_muted)
+                                                .child("→"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(mono.clone())
+                                                .text_size(text_secondary_size())
+                                                .text_color(palette.success.s700)
+                                                .child(new_val),
+                                        )
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new(format!("{id_prefix}-confirm-save"))
+                                        .primary()
+                                        .small()
+                                        .loading(committing)
+                                        .disabled(busy)
+                                        .label("저장")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            on_confirm_save(this, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(format!("{id_prefix}-cancel-confirm"))
+                                        .secondary()
+                                        .small()
+                                        .disabled(busy)
+                                        .label("취소")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            on_cancel_confirm(this, window, cx);
+                                        })),
+                                ),
+                        ),
+                )
             })
-            .when(dirty, |col| {
+            .when(dirty && changes.is_none(), |col| {
                 col.child(
                     h_flex()
                         .justify_between()
@@ -919,31 +997,21 @@ pub fn render_save_bar(
                                     Button::new(format!("{id_prefix}-reset"))
                                         .secondary()
                                         .small()
-                                        .disabled(saving)
+                                        .disabled(busy)
                                         .label("되돌리기")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             on_reset(this, window, cx);
                                         })),
                                 )
                                 .child(
-                                    Button::new(format!("{id_prefix}-preview"))
-                                        .secondary()
-                                        .small()
-                                        .disabled(saving)
-                                        .label("미리보기")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            on_preview(this, window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new(format!("{id_prefix}-save"))
+                                    Button::new(format!("{id_prefix}-validate"))
                                         .primary()
                                         .small()
-                                        .loading(saving)
-                                        .disabled(saving)
-                                        .label("저장")
+                                        .loading(validating)
+                                        .disabled(busy)
+                                        .label("변경 확인 후 저장")
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            on_save(this, window, cx);
+                                            on_validate(this, window, cx);
                                         })),
                                 ),
                         ),
@@ -3412,18 +3480,24 @@ pub fn render_settings_view(
                 .into_any_element()
         }
         (Some(cfg), GlobalSettingsSection::Asana) => {
-            let hidden: Vec<(String, String)> = st
+            let mut hidden: Vec<(String, String)> = st
                 .draft
                 .hidden_projects
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            let available_to_hide: Vec<(String, String)> = cfg
-                .projects
-                .iter()
-                .filter(|(g, _)| !st.draft.hidden_projects.contains_key(*g))
-                .map(|(g, n)| (g.clone(), n.clone()))
-                .collect();
+            hidden.sort_by(|(ga, na), (gb, nb)| {
+                na.to_lowercase()
+                    .cmp(&nb.to_lowercase())
+                    .then_with(|| ga.cmp(gb))
+            });
+            let hide_query = st.inputs.hide_project_filter.read(cx).value().to_string();
+            let total_hideable = hideable_project_candidates(&cfg.projects, &st.draft.hidden_projects, "").len();
+            let available_to_hide = hideable_project_candidates(
+                &cfg.projects,
+                &st.draft.hidden_projects,
+                &hide_query,
+            );
 
             v_flex()
                 .gap_4()
@@ -3481,30 +3555,54 @@ pub fn render_settings_view(
                             }))
                             .into_any_element()
                     })
-                    .when(!available_to_hide.is_empty(), |card| {
+                    .when(total_hideable > 0, |card| {
+                        let shown_count = available_to_hide.len();
                         card.child(setting_row(
                             "프로젝트 숨기기",
-                            None,
-                            h_flex()
-                                .gap_1p5()
-                                .flex_wrap()
-                                .children(available_to_hide.into_iter().take(8).enumerate().map(
-                                    |(i, (gid, name))| {
-                                        let g_add = gid.clone();
-                                        let n_add = name.clone();
-                                        Button::new(format!("asana-hide-add-{i}"))
-                                            .secondary()
-                                            .small()
-                                            .label(format!("+ {name}"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.global_settings_state
-                                                    .draft
-                                                    .hidden_projects
-                                                    .insert(g_add.clone(), n_add.clone());
-                                                cx.notify();
-                                            }))
-                                    },
-                                ))
+                            Some(format!("표시 {shown_count} / 전체 {total_hideable}개")),
+                            v_flex()
+                                .gap_2()
+                                .child(Input::new(&st.inputs.hide_project_filter))
+                                .child(if available_to_hide.is_empty() {
+                                    div()
+                                        .text_size(text_secondary_size())
+                                        .text_color(palette.text_muted)
+                                        .child("검색 결과가 없어요.")
+                                        .into_any_element()
+                                } else {
+                                    v_flex()
+                                        .id("asana-hide-candidates-scroll")
+                                        .max_h(px(180.0))
+                                        .overflow_y_scrollbar()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .bg(palette.grey.s50)
+                                        .p_2()
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .flex_wrap()
+                                                .children(available_to_hide.into_iter().enumerate().map(
+                                                    |(i, (gid, name))| {
+                                                        let g_add = gid.clone();
+                                                        let n_add = name.clone();
+                                                        Button::new(format!("asana-hide-add-{i}"))
+                                                            .secondary()
+                                                            .small()
+                                                            .label(format!("+ {name}"))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.global_settings_state
+                                                                    .draft
+                                                                    .hidden_projects
+                                                                    .insert(g_add.clone(), n_add.clone());
+                                                                cx.notify();
+                                                            }))
+                                                    },
+                                                )),
+                                        )
+                                        .into_any_element()
+                                })
                                 .into_any_element(),
                             palette,
                         ))
@@ -3796,17 +3894,29 @@ pub fn render_settings_view(
         }
     };
 
+    let active_pending = if st.save_flow.has_active_pending()
+        && let Some(cfg) = &st.config
+    {
+        let draft = st.effective_draft(cx);
+        let d_val = serde_json::to_value(&draft).unwrap_or_default();
+        let o_val = serde_json::to_value(&cfg.config.global).unwrap_or_default();
+        let current_diff = diff_json_object(&d_val, &o_val);
+        st.save_flow.active_pending_changes("global", &current_diff)
+    } else {
+        None
+    };
+
     let save_bar = render_save_bar(
         "global-settings",
         dirty,
-        st.saving,
-        &st.save_errors,
-        st.save_notice.as_deref(),
-        st.dry_run_changes.as_deref(),
+        &st.save_flow,
+        active_pending,
         palette,
+        theme.typography.mono_family.as_ref(),
         |this, window, cx| this.reset_global_settings_draft(window, cx),
-        |this, _, cx| this.save_global_settings(true, cx),
-        |this, _, cx| this.save_global_settings(false, cx),
+        |this, _, cx| this.validate_global_settings(cx),
+        |this, _, cx| this.confirm_save_global_settings(cx),
+        |this, _, cx| this.cancel_global_settings_confirm(cx),
         cx,
     );
 
