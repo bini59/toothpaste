@@ -580,7 +580,6 @@ pub fn render_project_settings_view(
                 h_flex().child(
                     Button::new("proj-settings-reload")
                         .secondary()
-                        .small()
                         .icon(IconName::RefreshCw)
                         .label("다시 불러오기")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -633,8 +632,12 @@ pub fn render_project_settings_view(
     };
 
     let mut left_nav = v_flex()
+        .id("project-settings-left-nav")
         .w(px(200.0))
+        .h_full()
+        .min_h_0()
         .flex_shrink_0()
+        .overflow_y_scrollbar()
         .border_r_1()
         .border_color(palette.border)
         .bg(palette.surface)
@@ -679,7 +682,6 @@ pub fn render_project_settings_view(
                         let is_sel = selected_repo == *rname;
                         let r_pick = rname.clone();
                         let btn = Button::new(format!("proj-repo-pick-{rname}"))
-                            .small()
                             .label(rname.clone());
                         let btn = if is_sel { btn.primary() } else { btn.secondary() };
                         btn.on_click(cx.listener(move |this, _, window, cx| {
@@ -765,6 +767,7 @@ pub fn render_project_settings_view(
                     ps.project_draft.repos.iter().enumerate().map(|(i, r)| {
                         let is_def = r.default.unwrap_or(false);
                         h_flex()
+                            .flex_wrap()
                             .justify_between()
                             .items_center()
                             .gap_2()
@@ -776,6 +779,7 @@ pub fn render_project_settings_view(
                             .py_2()
                             .child(
                                 h_flex()
+                                    .flex_wrap()
                                     .gap_2()
                                     .items_center()
                                     .child(
@@ -795,12 +799,12 @@ pub fn render_project_settings_view(
                             )
                             .child(
                                 h_flex()
-                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .gap_2()
                                     .when(!is_def, |row| {
                                         row.child(
                                             Button::new(format!("proj-repo-def-{i}"))
                                                 .secondary()
-                                                .small()
                                                 .label("기본으로 지정")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     for (j, rr) in this
@@ -819,7 +823,6 @@ pub fn render_project_settings_view(
                                     .child(
                                         Button::new(format!("proj-repo-rm-{i}"))
                                             .secondary()
-                                            .small()
                                             .label("빼기")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if i < this
@@ -932,7 +935,6 @@ pub fn render_project_settings_view(
                     .child(
                         Button::new("proj-del-confirm")
                             .primary()
-                            .small()
                             .label("삭제 확인")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.delete_project_config(&pid, cx);
@@ -941,7 +943,6 @@ pub fn render_project_settings_view(
                     .child(
                         Button::new("proj-del-cancel")
                             .secondary()
-                            .small()
                             .label("취소")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.project_settings_state.confirm_delete = false;
@@ -954,7 +955,6 @@ pub fn render_project_settings_view(
                     .child(
                         Button::new("proj-del-btn")
                             .secondary()
-                            .small()
                             .label("프로젝트 삭제")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.project_settings_state.confirm_delete = true;
@@ -1045,17 +1045,26 @@ pub fn render_project_settings_view(
 
     v_flex()
         .flex_1()
+        .size_full()
         .min_h_0()
+        .min_w_0()
+        .overflow_hidden()
         .child(
             h_flex()
+                .items_stretch()
                 .flex_1()
+                .size_full()
                 .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
                 .child(left_nav)
                 .child(
                     v_flex()
                         .id("project-settings-scroll")
                         .flex_1()
+                        .h_full()
                         .min_h_0()
+                        .min_w_0()
                         .overflow_y_scrollbar()
                         .p_6()
                         .child(v_flex().w_full().max_w(rems(52.)).mx_auto().child(content)),
@@ -1095,7 +1104,7 @@ fn render_project_source_section(
             ].into_iter().map(|(src_id, label)| {
                 let selected = cur_source == src_id;
                 let s_val = src_id.to_string();
-                let btn = Button::new(format!("proj-src-{src_id}")).small().label(label);
+                let btn = Button::new(format!("proj-src-{src_id}")).label(label);
                 let btn = if selected { btn.primary() } else { btn.secondary() };
                 btn.on_click(cx.listener(move |this, _, window, cx| {
                     this.project_settings_state.project_draft.source = s_val.clone();
@@ -1143,7 +1152,7 @@ fn render_project_source_section(
                 .children(choices.into_iter().enumerate().map(|(i, (gid, name))| {
                     let selected = cur_gid == gid;
                     let g_val = gid.clone();
-                    let btn = Button::new(format!("proj-asana-gid-{i}")).small().label(name);
+                    let btn = Button::new(format!("proj-asana-gid-{i}")).label(name);
                     let btn = if selected { btn.primary() } else { btn.secondary() };
                     btn.on_click(cx.listener(move |this, _, _, cx| {
                         this.project_settings_state.project_draft.asana_gid = Some(g_val.clone());
@@ -1189,7 +1198,6 @@ fn render_project_source_section(
                     .child(
                         Button::new("proj-notion-reload-acc")
                             .secondary()
-                            .small()
                             .label("새로고침")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.load_notion_accounts(cx);
@@ -1204,7 +1212,6 @@ fn render_project_source_section(
                         let sel = nf.connection_id == c.id;
                         let cid = c.id.clone();
                         let btn = Button::new(format!("notion-conn-{i}"))
-                            .small()
                             .label(format!("{} · {}", c.user_name, c.workspace_name));
                         let btn = if sel { btn.primary() } else { btn.secondary() };
                         btn.on_click(cx.listener(move |this, _, window, cx| {
@@ -1241,7 +1248,6 @@ fn render_project_source_section(
                         let ds_id = ds.id.clone();
                         let cid = nf.connection_id.clone();
                         let btn = Button::new(format!("notion-ds-{i}"))
-                            .small()
                             .label(ds.name.clone());
                         let btn = if sel { btn.primary() } else { btn.secondary() };
                         btn.on_click(cx.listener(move |this, _, window, cx| {
@@ -1285,7 +1291,6 @@ fn render_project_source_section(
                                 let sel = nf.people_property.as_deref() == Some(p.id.as_str());
                                 let pid = p.id.clone();
                                 let btn = Button::new(format!("notion-people-prop-{i}"))
-                                    .small()
                                     .label(p.name.clone());
                                 let btn = if sel { btn.primary() } else { btn.secondary() };
                                 btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -1307,7 +1312,6 @@ fn render_project_source_section(
                                     let sel = nf.assignee.as_deref().unwrap_or("me") == aid;
                                     let val = aid.to_string();
                                     let btn = Button::new(format!("notion-assignee-{aid}"))
-                                        .small()
                                         .label(label);
                                     let btn = if sel { btn.primary() } else { btn.secondary() };
                                     btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -1354,7 +1358,6 @@ fn render_project_source_section(
                                 let sel = nf.status_property.as_deref() == Some(p.id.as_str());
                                 let pid = p.id.clone();
                                 let btn = Button::new(format!("notion-status-prop-{i}"))
-                                    .small()
                                     .label(p.name.clone());
                                 let btn = if sel { btn.primary() } else { btn.secondary() };
                                 btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -1396,7 +1399,6 @@ fn render_project_source_section(
                                     let sel = cur_ip == opt.id;
                                     let oid = opt.id.clone();
                                     let btn = Button::new(format!("notion-st-ip-{i}"))
-                                        .small()
                                         .label(opt.name.clone());
                                     let btn = if sel { btn.primary() } else { btn.secondary() };
                                     btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -1429,7 +1431,6 @@ fn render_project_source_section(
                                     let sel = cur_done == opt.id;
                                     let oid = opt.id.clone();
                                     let btn = Button::new(format!("notion-st-done-{i}"))
-                                        .small()
                                         .label(opt.name.clone());
                                     let btn = if sel { btn.primary() } else { btn.secondary() };
                                     btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -1486,7 +1487,7 @@ fn render_project_source_section(
                             .flex_wrap()
                             .child({
                                 let sel = ms_ds.is_empty();
-                                let btn = Button::new("notion-ms-none").small().label("사용 안 함");
+                                let btn = Button::new("notion-ms-none").label("사용 안 함");
                                 let btn = if sel { btn.primary() } else { btn.secondary() };
                                 btn.on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(n) =
@@ -1504,7 +1505,6 @@ fn render_project_source_section(
                                 let sel = ms_ds == ds.id;
                                 let ds_id = ds.id.clone();
                                 let btn = Button::new(format!("notion-ms-ds-{i}"))
-                                    .small()
                                     .label(ds.name.clone());
                                 let btn = if sel { btn.primary() } else { btn.secondary() };
                                 btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -1567,7 +1567,6 @@ fn render_project_source_section(
                                     let sel = cur_rel == p.id;
                                     let pid = p.id.clone();
                                     let btn = Button::new(format!("notion-ms-rel-{i}"))
-                                        .small()
                                         .label(p.name.clone());
                                     let btn = if sel { btn.primary() } else { btn.secondary() };
                                     btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -1607,7 +1606,6 @@ fn render_project_source_section(
                                     let sel = cur_kp == p.id;
                                     let pid = p.id.clone();
                                     let btn = Button::new(format!("notion-ms-kp-{i}"))
-                                        .small()
                                         .label(p.name.clone());
                                     let btn = if sel { btn.primary() } else { btn.secondary() };
                                     btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -1640,7 +1638,6 @@ fn render_project_source_section(
                                         let sel = cur_ko == o.id;
                                         let oid = o.id.clone();
                                         let btn = Button::new(format!("notion-ms-ko-{i}"))
-                                            .small()
                                             .label(o.name.clone());
                                         let btn = if sel { btn.primary() } else { btn.secondary() };
                                         btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -1674,7 +1671,6 @@ fn render_project_source_section(
                         h_flex().gap_2().child(
                             Button::new("notion-preview-btn")
                                 .secondary()
-                                .small()
                                 .loading(ps.notion_preview_busy)
                                 .disabled(validation.is_some())
                                 .label("티켓 미리보기")
@@ -1812,7 +1808,6 @@ fn render_repo_basics_section(
         None,
         {
             let btn = Button::new("repo-auto-setup")
-                .small()
                 .label(if auto_setup { "켜짐" } else { "꺼짐" });
             let btn = if auto_setup { btn.primary() } else { btn.secondary() };
             btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -1976,7 +1971,7 @@ fn render_repo_agent_section(
             .gap_1p5()
             .flex_wrap()
             .child({
-                let btn = Button::new("repo-agent-inherit").small().label("전역 따름");
+                let btn = Button::new("repo-agent-inherit").label("전역 따름");
                 let btn = if cur_tool.is_empty() {
                     btn.primary()
                 } else {
@@ -1991,7 +1986,6 @@ fn render_repo_agent_section(
                 let sel = cur_tool == *a;
                 let tool_val = a.clone();
                 let btn = Button::new(format!("repo-agent-tool-{a}"))
-                    .small()
                     .label(a.clone());
                 let btn = if sel { btn.primary() } else { btn.secondary() };
                 btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -2017,7 +2011,7 @@ fn render_repo_agent_section(
                 .gap_1p5()
                 .flex_wrap()
                 .child({
-                    let btn = Button::new("repo-agent-model-def").small().label("기본값");
+                    let btn = Button::new("repo-agent-model-def").label("기본값");
                     let btn = if cur_model.is_empty() {
                         btn.primary()
                     } else {
@@ -2034,7 +2028,6 @@ fn render_repo_agent_section(
                     let sel = cur_model == m.id;
                     let mid = m.id.clone();
                     let btn = Button::new(format!("repo-agent-model-{i}"))
-                        .small()
                         .label(m.name.clone());
                     let btn = if sel { btn.primary() } else { btn.secondary() };
                     btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -2081,7 +2074,6 @@ fn render_repo_checks_section(
         Some(
             Button::new("repo-check-trial")
                 .secondary()
-                .small()
                 .loading(ps.check_run_busy)
                 .disabled(ci || ps.repo_draft.checks.is_empty())
                 .label("base 브랜치 시험 실행")
@@ -2097,7 +2089,6 @@ fn render_repo_checks_section(
         Some("켜면 로컬 검사 명령 대신 GitHub PR 체크 결과를 읽어요.".to_string()),
         {
             let btn = Button::new("repo-ci-toggle")
-                .small()
                 .label(if ci { "CI 사용" } else { "로컬 검사" });
             let btn = if ci { btn.primary() } else { btn.secondary() };
             btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -2200,7 +2191,6 @@ fn render_repo_checks_section(
                             .child(
                                 Button::new(format!("chk-toggle-{i}"))
                                     .secondary()
-                                    .small()
                                     .label(if is_off { "켜기" } else { "끄기" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(item) =
@@ -2214,7 +2204,6 @@ fn render_repo_checks_section(
                             .child(
                                 Button::new(format!("chk-del-{i}"))
                                     .secondary()
-                                    .small()
                                     .label("삭제")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if i < this.project_settings_state.repo_draft.checks.len() {
@@ -2241,7 +2230,6 @@ fn render_repo_checks_section(
             .child(
                 Button::new("chk-add-btn")
                     .secondary()
-                    .small()
                     .icon(IconName::Plus)
                     .label("추가")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2346,7 +2334,6 @@ fn render_repo_garden_section(
         {
             let cur = g.enabled;
             let btn = Button::new("repo-garden-en")
-                .small()
                 .label(if cur { "켜짐" } else { "꺼짐" });
             let btn = if cur { btn.primary() } else { btn.secondary() };
             btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -2371,7 +2358,7 @@ fn render_repo_garden_section(
                 (GardenMode::Propose, "제안 승인 (propose)"),
                 (GardenMode::AutoTicket, "자동 발행 (auto_ticket)"),
             ].into_iter().map(|(m, label)| {
-                let btn = Button::new(format!("repo-garden-mode-{label}")).small().label(label);
+                let btn = Button::new(format!("repo-garden-mode-{label}")).label(label);
                 let btn = if g.mode == m { btn.primary() } else { btn.secondary() };
                 btn.on_click(cx.listener(move |this, _, _, cx| {
                     let entry = this
@@ -2398,7 +2385,7 @@ fn render_repo_garden_section(
                 (GardenInterval::Biweekly, "격주"),
                 (GardenInterval::Monthly, "매월"),
             ].into_iter().map(|(iv, label)| {
-                let btn = Button::new(format!("repo-garden-iv-{label}")).small().label(label);
+                let btn = Button::new(format!("repo-garden-iv-{label}")).label(label);
                 let btn = if g.interval == iv { btn.primary() } else { btn.secondary() };
                 btn.on_click(cx.listener(move |this, _, _, cx| {
                     let entry = this
@@ -2441,7 +2428,6 @@ fn render_repo_deploy_section(
             Some(
                 Button::new("repo-deploy-create")
                     .primary()
-                    .small()
                     .icon(IconName::Plus)
                     .label("배포 규칙 만들기")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2496,7 +2482,6 @@ fn render_repo_deploy_section(
         Some(
             Button::new("repo-deploy-delete")
                 .secondary()
-                .small()
                 .label("규칙 삭제")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.project_settings_state.repo_draft.deploy = None;
@@ -2515,7 +2500,7 @@ fn render_repo_deploy_section(
             .children(cfg.modes.iter().map(|m| {
                 let active = active_modes.contains(m);
                 let m_val = m.clone();
-                let btn = Button::new(format!("dep-mode-{m}")).small().label(m.clone());
+                let btn = Button::new(format!("dep-mode-{m}")).label(m.clone());
                 let btn = if active { btn.primary() } else { btn.secondary() };
                 btn.on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(d) = this.project_settings_state.repo_draft.deploy.as_mut() {
@@ -2537,7 +2522,6 @@ fn render_repo_deploy_section(
         None,
         {
             let btn = Button::new("dep-train-toggle")
-                .small()
                 .label(if train { "참여" } else { "참여 안 함" });
             let btn = if train { btn.primary() } else { btn.secondary() };
             btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -2589,7 +2573,7 @@ fn render_repo_deploy_section(
                     ].into_iter().map(|(vk, label)| {
                         let sel = verify_kind == vk;
                         let v_str = vk.to_string();
-                        let btn = Button::new(format!("dep-verify-{vk}")).small().label(label);
+                        let btn = Button::new(format!("dep-verify-{vk}")).label(label);
                         let btn = if sel { btn.primary() } else { btn.secondary() };
                         btn.on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(d) =
@@ -2624,7 +2608,7 @@ fn render_repo_deploy_section(
             .children(cfg.merges.iter().map(|m| {
                 let sel = cur_merge == *m;
                 let mv = m.clone();
-                let btn = Button::new(format!("dep-merge-{m}")).small().label(m.clone());
+                let btn = Button::new(format!("dep-merge-{m}")).label(m.clone());
                 let btn = if sel { btn.primary() } else { btn.secondary() };
                 btn.on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(d) = this.project_settings_state.repo_draft.deploy.as_mut() {
@@ -2636,7 +2620,7 @@ fn render_repo_deploy_section(
             .children(cfg.versions.iter().map(|v| {
                 let sel = cur_version == *v;
                 let vv = v.clone();
-                let btn = Button::new(format!("dep-ver-{v}")).small().label(v.clone());
+                let btn = Button::new(format!("dep-ver-{v}")).label(v.clone());
                 let btn = if sel { btn.primary() } else { btn.secondary() };
                 btn.on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(d) = this.project_settings_state.repo_draft.deploy.as_mut() {

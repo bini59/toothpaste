@@ -31,7 +31,11 @@ import { useCommandPalette, useHashNavigation } from "./app/useNavigation";
 import { CommandPalette } from "./components/CommandPalette";
 import { CompatibilityBanner } from "./components/CompatibilityBanner";
 import { CompatibilityModal } from "./components/CompatibilityModal";
-import { ProfileSwitcher } from "./components/ProfileSwitcher";
+import {
+  ProfileSwitcher,
+  SidebarCompactFooter,
+  type ActiveConnectionStatus,
+} from "./components/ProfileSwitcher";
 import { UsageCard } from "./components/UsageCard";
 import { ago, deployable, indexState, milestones } from "./lib";
 import { applyAppUpdate } from "./pwa";
@@ -166,7 +170,7 @@ export default function App({
     [closeMobile, onSelectProfile],
   );
   const { projects, projectsError, nAlerts, notificationSummary, loadProjects } = useDashboardProjects();
-  const { tab, sub } = useHashNavigation(projects, closeMobile);
+  const { tab, sub, canGoBack } = useHashNavigation(projects, closeMobile);
   const proj = parseProjectSub(sub);
   const auto = tab === "automations" ? parseAutomationSub(sub) : null;
   const blockedView = tab === "projects" && proj.section === "blocked";
@@ -271,9 +275,22 @@ export default function App({
   ];
   const pinnedItems: SidebarItem[] = [
     { ...leaf("monitoring"), active: group === MONITORING ? "location" : tab === "monitoring" },
-    leaf("settings"),
     leaf("help"),
   ];
+  const activeInbox = profileInboxes[activeProfile.id];
+  const connectionStatus: ActiveConnectionStatus =
+    activeInbox?.status === "unauthorized"
+      ? {
+          state: "disconnected",
+          tooltip: activeInbox.error === "인증 만료" ? "인증 만료" : "인증 오류 · 로그인 필요",
+        }
+      : activeInbox?.status === "offline" || (error && !s)
+        ? { state: "disconnected", tooltip: "연결 끊김 · 오프라인" }
+        : streamConnected
+          ? { state: "connected", tooltip: "실시간 SSE 연결됨" }
+          : !s
+            ? { state: "reconnecting", tooltip: "재연결 중…" }
+            : { state: "reconnecting", tooltip: "재연결 중 · 폴링 대체" };
   const subLabel = tab === "milestones" && s ? (milestones(s).find((m) => m.gid === sub)?.name ?? sub) : sub;
   const hasSub = (tab === "milestones" || tab === "jobs" || tab === "history" || tab === "gardener") && !!sub;
   const autoRoutineId = auto && (auto.section === "detail" || auto.section === "edit" || auto.section === "run") ? auto.routineId : "";
@@ -332,6 +349,7 @@ export default function App({
             profileInboxes={profileInboxes}
             activeServerMeta={serverMeta}
             activeMetaLegacy={metaLegacy}
+            connectionStatus={connectionStatus}
             collapsed={collapsed}
             onSelect={handleSelectProfile}
             onAdd={() => onOpenProfileModal?.(null)}
@@ -345,6 +363,18 @@ export default function App({
         mobileOpen={mobileOpen}
         onMobileClose={closeMobile}
         footer={<UsageCard usage={usage} collapsed={collapsed} />}
+        bottomBar={
+          <SidebarCompactFooter
+            profiles={profiles}
+            activeProfile={activeProfile}
+            profileInboxes={profileInboxes}
+            settingsActive={tab === "settings"}
+            collapsed={collapsed}
+            onSelect={handleSelectProfile}
+            onAdd={() => onOpenProfileModal?.(null)}
+            onOpenSettings={closeMobile}
+          />
+        }
       />
       <CommandPalette open={palette} onClose={() => setPalette(false)} tabs={PALETTE_TABS} />
       {/* the office room fits the viewport height: the column is exactly one screen tall and main scrolls (only when the list is open) */}
@@ -418,7 +448,7 @@ export default function App({
           ) : tab === "board" ? (
             <Board s={s} I={I} projects={projects} {...actions} />
           ) : tab === "milestones" ? (
-            <Milestones s={s} I={I} projects={projects} sub={sub} {...actions} onMilestoneDone={onMilestoneDone} onReload={load} />
+            <Milestones s={s} I={I} projects={projects} sub={sub} canGoBack={canGoBack} {...actions} onMilestoneDone={onMilestoneDone} onReload={load} />
           ) : tab === "office" ? (
             <Office s={s} />
           ) : tab === "release" ? (

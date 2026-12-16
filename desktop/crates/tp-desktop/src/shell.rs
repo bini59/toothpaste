@@ -39,7 +39,10 @@ use crate::settings_view::{
     render_settings_view,
 };
 use crate::start_update_view::{render_server_update_view, render_start_view};
-use crate::switcher::{render_switcher_dropdown, render_switcher_trigger};
+use crate::switcher::{
+    ActiveConnectionIndicator, ConnectionDotTone, SidebarMoreIndicator, more_menu_bottom_offset,
+    render_sidebar_footer, render_switcher_dropdown, render_switcher_trigger,
+};
 use crate::theme::{ThemePreference, TpTheme, apply_tp_theme, profile_color_tokens};
 use crate::tickets_view::{TicketsViewState, render_tickets_view};
 use crate::tray::{TrayAction, TrayController};
@@ -52,10 +55,10 @@ use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardEntry, Context, Entity, FocusHandle, Image,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathPromptOptions,
-    Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification,
-    Window, div, prelude::FluentBuilder as _, px, rems,
+    AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle,
+    Image, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _,
+    PathPromptOptions, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
+    SystemNotification, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -64,7 +67,8 @@ use tokio::sync::mpsc;
 use tp_core::{
     ActiveProfileSession, ActiveProfileStreamEvent, AgentUsage, ApiClientConfig, AppUpdater,
     ApproveRequest, CHAT_FALLBACK_POLL_DELAY_MS, COMPOSER_MAX_FILE_BYTES, ChatCompactionRow,
-    ChatDraftKey, ChatDraftTarget, ChatLiveTurn, ChatMessagesResponse, ChatStreamConnection,
+    ChatDraftKey, ChatDraftTarget, ChatLiveTurn, ChatMessagesResponse, ChatScrollAction,
+    ChatStreamConnection,
     ChatStreamEvent, ChatThreadSyncAction, CompactionPeriod, ConfigHistoryKind, ConfigHistoryRow,
     Conversation, CoreError, DEFAULT_UI_SCALE_PERCENT, DashboardState, DeployRequest, DevCheck,
     DeviceLoginPollResult, DownloadProgress, DownloadedUpdate, DraftAttachment,
@@ -74,7 +78,7 @@ use tp_core::{
     GardenerRunLogResponse, GardenerRunStatus, GardenerRunTriggerResponse,
     GardenerRunsResponse,
     HTML_ARTIFACT_MAX_BYTES, HtmlArtifactKind, InboxDestination, InboxPriorityFilter, InboxScope,
-    InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, MetricMarker,
+    InboxTarget, LanMeOutcome, MetricMarker,
     MetricsReport, MultiInboxHub,
     MultiInboxProfileInput, MultiInboxSnapshot, NativeNotificationTracker, PaletteTarget,
     ProfileConnectionStatus,
@@ -98,7 +102,29 @@ use tp_core::{
     summarize_tray_badge, validate_draft_attachments,
 };
 
-gpui_kit::actions!(tp_desktop, [ZoomIn, ZoomOut, ZoomReset, OpenCommandPalette]);
+gpui_kit::actions!(
+    tp_desktop,
+    [
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        OpenCommandPalette,
+        PasteChatClipboard,
+        NavigateBack,
+        NavigateForward,
+        SwitchProfile1,
+        SwitchProfile2,
+        SwitchProfile3,
+        SwitchProfile4,
+        SwitchProfile5,
+        SwitchProfile6,
+        SwitchProfile7,
+        SwitchProfile8,
+        SwitchProfile9,
+    ]
+);
+
+pub const DESKTOP_SHELL_KEY_CONTEXT: &str = "DesktopShell";
 
 const TITLE_BAR_HEIGHT: Pixels = px(36.);
 
@@ -311,6 +337,118 @@ impl NavRoute {
             }
             Self::Settings => "설정".to_string(),
             Self::WebRoute { label, .. } => label.clone(),
+        }
+    }
+
+    pub fn more_menu_active_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Gardener => Some("정원사"),
+            Self::Office => Some("작업실"),
+            Self::Monitoring(_) => Some("모니터링"),
+            Self::Help => Some("도움말"),
+            Self::Start => Some("시작하기"),
+            Self::Update => Some("업데이트"),
+            Self::Inbox
+            | Self::Board { .. }
+            | Self::Tickets
+            | Self::Blocked { .. }
+            | Self::Milestones { .. }
+            | Self::Release
+            | Self::Automations
+            | Self::Project { .. }
+            | Self::Settings
+            | Self::WebRoute { .. } => None,
+        }
+    }
+
+    pub fn is_more_menu_route(&self) -> bool {
+        self.more_menu_active_label().is_some()
+    }
+}
+
+const MAX_ROUTE_HISTORY: usize = 100;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RouteHistory {
+    pub(crate) back_stack: Vec<NavRoute>,
+    pub(crate) forward_stack: Vec<NavRoute>,
+}
+
+impl RouteHistory {
+    pub(crate) fn push(&mut self, current: &NavRoute, next: &NavRoute) {
+        if current == next {
+            return;
+        }
+        if self.back_stack.last() != Some(current) {
+            self.back_stack.push(current.clone());
+            if self.back_stack.len() > MAX_ROUTE_HISTORY {
+                self.back_stack.remove(0);
+            }
+        }
+        self.forward_stack.clear();
+    }
+
+    pub(crate) fn go_back(&mut self, current: &NavRoute) -> Option<NavRoute> {
+        let prev = self.back_stack.pop()?;
+        if self.forward_stack.last() != Some(current) {
+            self.forward_stack.push(current.clone());
+            if self.forward_stack.len() > MAX_ROUTE_HISTORY {
+                self.forward_stack.remove(0);
+            }
+        }
+        Some(prev)
+    }
+
+    pub(crate) fn go_forward(&mut self, current: &NavRoute) -> Option<NavRoute> {
+        let next = self.forward_stack.pop()?;
+        if self.back_stack.last() != Some(current) {
+            self.back_stack.push(current.clone());
+            if self.back_stack.len() > MAX_ROUTE_HISTORY {
+                self.back_stack.remove(0);
+            }
+        }
+        Some(next)
+    }
+
+    pub(crate) fn can_go_back(&self) -> bool {
+        !self.back_stack.is_empty()
+    }
+
+    pub(crate) fn can_go_forward(&self) -> bool {
+        !self.forward_stack.is_empty()
+    }
+
+    pub(crate) fn last_back(&self) -> Option<&NavRoute> {
+        self.back_stack.last()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.back_stack.clear();
+        self.forward_stack.clear();
+    }
+
+    pub(crate) fn milestone_detail_back_label(&self) -> &'static str {
+        match self.last_back() {
+            None
+            | Some(NavRoute::Milestones {
+                milestone_gid: None,
+            }) => "← 마일스톤 목록",
+            Some(_) => "← 돌아가기",
+        }
+    }
+
+    pub(crate) fn navigate_back_from_milestone_detail(
+        &mut self,
+        current: &NavRoute,
+    ) -> (NavRoute, bool) {
+        if let Some(prev) = self.go_back(current) {
+            (prev, false)
+        } else {
+            let fallback = NavRoute::Milestones {
+                milestone_gid: None,
+            };
+            self.push(current, &fallback);
+            (fallback, true)
         }
     }
 }
@@ -656,6 +794,11 @@ pub(crate) enum ShellAsyncEvent {
         profile_id: String,
         result: Result<String, String>,
     },
+    ProfileMetaRefreshed {
+        profile_id: String,
+        url: String,
+        probe: ServerMetaProbe,
+    },
     SettingsCallback(SettingsCallback),
 }
 
@@ -704,6 +847,7 @@ pub struct DesktopShell {
     pub(crate) active_status_error: Option<(ProfileConnectionStatus, String)>,
 
     route: NavRoute,
+    route_history: RouteHistory,
     pub(crate) theme_preference: ThemePreference,
     pub(crate) ui_scale_percent: u16,
     pub(crate) minimize_to_tray: bool,
@@ -714,6 +858,7 @@ pub struct DesktopShell {
     focus_handle: FocusHandle,
     sidebar_collapsed: bool,
     switcher_open: bool,
+    more_menu_open: bool,
     compat_modal_open: bool,
     dismissed_compat_keys: HashSet<String>,
     pub(crate) update_state: AppUpdateState,
@@ -1236,6 +1381,7 @@ impl DesktopShell {
             active_stream_connected: false,
             active_status_error: None,
             route: NavRoute::Inbox,
+            route_history: RouteHistory::default(),
             theme_preference: ThemePreference::System,
             ui_scale_percent,
             minimize_to_tray,
@@ -1246,6 +1392,7 @@ impl DesktopShell {
             focus_handle,
             sidebar_collapsed: false,
             switcher_open: false,
+            more_menu_open: false,
             compat_modal_open: false,
             dismissed_compat_keys: HashSet::new(),
             update_state: AppUpdateState::new(),
@@ -1272,7 +1419,15 @@ impl DesktopShell {
             monitoring_history_date_to_input,
             _subscriptions: subscriptions,
         };
-        if shell.active_profile_id.is_some() {
+        if let Some(active_id) = shell.active_profile_id.as_deref() {
+            let needs_direct_meta = shell
+                .cached_profile_inputs
+                .iter()
+                .find(|i| i.profile.id == active_id)
+                .is_some_and(|i| !tp_core::is_profile_subscribable(&i.profile, i.has_token()));
+            if needs_direct_meta {
+                shell.refresh_active_profile_meta();
+            }
             shell.load_projects(None, None, false, cx);
             shell.load_agent_usage(cx);
             shell.fetch_gardener_overview_data(cx);
@@ -1371,14 +1526,13 @@ impl DesktopShell {
                     ActiveProfileStreamEvent::MetaUpdated {
                         profile_id, probe, ..
                     } => {
-                        let (meta, legacy) = match probe {
-                            ServerMetaProbe::Ok(m) => (Some(m), false),
-                            ServerMetaProbe::Legacy => (None, true),
-                        };
-                        let changed = self.store.get(&profile_id).is_some_and(|existing| {
-                            existing.meta != meta || existing.meta_legacy != legacy
-                        });
-                        if changed && self.store.update_meta(&profile_id, meta, legacy).is_ok() {
+                        if apply_active_profile_meta_probe(
+                            &self.store,
+                            self.active_profile_id.as_deref(),
+                            &profile_id,
+                            None,
+                            probe,
+                        ) {
                             self.refresh_cached_profile_inputs();
                             self.sync_hub_profiles();
                         }
@@ -3293,6 +3447,23 @@ impl DesktopShell {
                 }
                 cx.notify();
             }
+            ShellAsyncEvent::ProfileMetaRefreshed {
+                profile_id,
+                url,
+                probe,
+            } => {
+                if apply_active_profile_meta_probe(
+                    &self.store,
+                    self.active_profile_id.as_deref(),
+                    &profile_id,
+                    Some(&url),
+                    probe,
+                ) {
+                    self.refresh_cached_profile_inputs();
+                    self.sync_hub_profiles();
+                    cx.notify();
+                }
+            }
             ShellAsyncEvent::SettingsCallback(cb) => {
                 (cb.0)(self, cx);
             }
@@ -3379,6 +3550,7 @@ impl DesktopShell {
     fn switch_active_session_to(
         &mut self,
         profile_id: Option<&str>,
+        deleted_profile_id: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3390,16 +3562,12 @@ impl DesktopShell {
         self.blocked_state.reset_for_profile_switch();
         self.palette_state.reset();
         self.usage_state.reset_for_profile_switch();
-        if !self.chat_state.pending_composer_sync
-            && let Some(prev_key) = self.chat_state.active_draft_key.clone()
-        {
-            let text = self.chat_composer_input.read(cx).value().to_string();
-            let attachments = self.chat_state.draft_attachments.clone();
-            self.chat_state
-                .drafts
-                .save_composer(prev_key, text, attachments);
-        }
-        self.chat_state.reset_for_profile_switch();
+        let composer_text = self.chat_composer_input.read(cx).value().to_string();
+        finalize_chat_drafts_for_session_switch(
+            &mut self.chat_state,
+            &composer_text,
+            deleted_profile_id,
+        );
         self.sync_pending_chat_composer(window, cx);
         self.milestones_state.reset_for_profile_switch();
         self.release_state.reset_for_profile_switch();
@@ -3448,7 +3616,33 @@ impl DesktopShell {
                 .find(|i| i.profile.id == id)
                 .cloned()
         });
+        let needs_direct_meta = input
+            .as_ref()
+            .is_some_and(|i| !tp_core::is_profile_subscribable(&i.profile, i.has_token()));
         let _ = self.switch_tx.send(input);
+        if needs_direct_meta {
+            self.refresh_active_profile_meta();
+        }
+    }
+
+    pub(crate) fn refresh_active_profile_meta(&self) {
+        let Some(profile) = self.active_profile() else {
+            return;
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let url = profile.url;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            if let Ok(probe) = client.fetch_meta().await {
+                let _ = tx.send(ShellAsyncEvent::ProfileMetaRefreshed {
+                    profile_id,
+                    url,
+                    probe,
+                });
+            }
+        });
     }
 
     pub(crate) fn active_client(&self) -> Result<(String, TpClient), String> {
@@ -3474,12 +3668,16 @@ impl DesktopShell {
         self.sidebar_collapsed = !self.sidebar_collapsed;
         if self.sidebar_collapsed {
             self.switcher_open = false;
+            self.more_menu_open = false;
         }
         cx.notify();
     }
 
     pub(crate) fn toggle_switcher(&mut self, cx: &mut Context<Self>) {
         self.switcher_open = !self.switcher_open;
+        if self.switcher_open {
+            self.more_menu_open = false;
+        }
         cx.notify();
     }
 
@@ -3490,65 +3688,151 @@ impl DesktopShell {
         }
     }
 
+    pub(crate) fn toggle_more_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.more_menu_open = !self.more_menu_open;
+        if self.more_menu_open {
+            self.switcher_open = false;
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_more_menu(&mut self, cx: &mut Context<Self>) {
+        if self.more_menu_open {
+            self.more_menu_open = false;
+            cx.notify();
+        }
+    }
+
+    fn switch_profile_by_shortcut(
+        &mut self,
+        one_based_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_id) = resolve_profile_id_by_shortcut(
+            self.profile_inputs(),
+            self.active_profile_id.as_deref(),
+            one_based_index,
+        )
+        .map(str::to_string) else {
+            return;
+        };
+        if self.palette_state.open {
+            self.close_command_palette(window, cx);
+        }
+        self.select_profile(&target_id, window, cx);
+    }
+
+    fn on_switch_profile_1(&mut self, _: &SwitchProfile1, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(1, window, cx);
+    }
+
+    fn on_switch_profile_2(&mut self, _: &SwitchProfile2, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(2, window, cx);
+    }
+
+    fn on_switch_profile_3(&mut self, _: &SwitchProfile3, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(3, window, cx);
+    }
+
+    fn on_switch_profile_4(&mut self, _: &SwitchProfile4, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(4, window, cx);
+    }
+
+    fn on_switch_profile_5(&mut self, _: &SwitchProfile5, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(5, window, cx);
+    }
+
+    fn on_switch_profile_6(&mut self, _: &SwitchProfile6, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(6, window, cx);
+    }
+
+    fn on_switch_profile_7(&mut self, _: &SwitchProfile7, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(7, window, cx);
+    }
+
+    fn on_switch_profile_8(&mut self, _: &SwitchProfile8, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(8, window, cx);
+    }
+
+    fn on_switch_profile_9(&mut self, _: &SwitchProfile9, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_profile_by_shortcut(9, window, cx);
+    }
+
+    fn reload_active_route_data(&mut self, cx: &mut Context<Self>) {
+        match active_route_reload_plan(&self.route) {
+            ActiveRouteReload::None => {}
+            ActiveRouteReload::Automations => self.fetch_routines_list(cx),
+            ActiveRouteReload::Gardener => self.refresh_gardener_all(cx),
+            ActiveRouteReload::Monitoring(sec) => self.load_monitoring_section(sec, cx),
+            ActiveRouteReload::Office => self.fetch_office_automations(cx),
+            ActiveRouteReload::Help => self.fetch_help_guide_data(cx),
+            ActiveRouteReload::Settings => {
+                let sec = self.global_settings_state.section;
+                self.select_global_settings_section(sec, cx);
+            }
+            ActiveRouteReload::Start => self.open_start(cx),
+            ActiveRouteReload::Update => self.open_server_update(cx),
+        }
+    }
+
+    fn activate_profile_session(
+        &mut self,
+        profile_id: Option<&str>,
+        reset_scoped_route_params: bool,
+        deleted_profile_id: Option<&str>,
+        reload_active_route: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.compat_modal_open = false;
+        if reset_scoped_route_params {
+            self.route_history.clear();
+        }
+        self.switch_active_session_to(profile_id, deleted_profile_id, window, cx);
+        self.route = sanitize_route_for_profile_switch(&self.route, reset_scoped_route_params);
+        self.sync_dev_server_poll();
+        if profile_id.is_some() {
+            self.load_projects(None, None, false, cx);
+            if reload_active_route {
+                self.reload_active_route_data(cx);
+            }
+        }
+    }
+
     pub(crate) fn select_profile(
         &mut self,
         id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.select_profile_with_reload(id, true, window, cx);
+    }
+
+    fn select_profile_with_reload(
+        &mut self,
+        id: &str,
+        reload_active_route: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.switcher_open = false;
+        self.more_menu_open = false;
         if self.active_profile_id.as_deref() == Some(id) {
             cx.notify();
             return;
         }
         if let Ok(profile) = self.store.set_active(id) {
             self.active_profile_id = Some(profile.id.clone());
-            self.compat_modal_open = false;
-            self.switch_active_session_to(Some(&profile.id), window, cx);
-            match &mut self.route {
-                NavRoute::Board {
-                    ticket_key,
-                    ticket_gid,
-                    project_id,
-                } => {
-                    *ticket_key = None;
-                    *ticket_gid = None;
-                    *project_id = None;
-                }
-                NavRoute::Milestones { milestone_gid } => {
-                    *milestone_gid = None;
-                }
-                NavRoute::Blocked {
-                    project_id,
-                    ticket_gid,
-                } => {
-                    *project_id = None;
-                    *ticket_gid = None;
-                }
-                NavRoute::Project { .. } => {
-                    self.route = NavRoute::Inbox;
-                }
-                _ => {}
-            }
-            self.load_projects(None, None, false, cx);
-            if matches!(self.route, NavRoute::Automations) {
-                self.fetch_routines_list(cx);
-            } else if matches!(self.route, NavRoute::Gardener) {
-                self.refresh_gardener_all(cx);
-            } else if let NavRoute::Monitoring(sec) = self.route {
-                self.load_monitoring_section(sec, cx);
-            } else if matches!(self.route, NavRoute::Office) {
-                self.fetch_office_automations(cx);
-            } else if matches!(self.route, NavRoute::Help) {
-                self.fetch_help_guide_data(cx);
-            } else if matches!(self.route, NavRoute::Settings) {
-                let sec = self.global_settings_state.section;
-                self.select_global_settings_section(sec, cx);
-            } else if matches!(self.route, NavRoute::Start) {
-                self.open_start(cx);
-            } else if matches!(self.route, NavRoute::Update) {
-                self.open_server_update(cx);
-            }
+            self.activate_profile_session(
+                Some(&profile.id),
+                true,
+                None,
+                reload_active_route,
+                window,
+                cx,
+            );
             cx.notify();
         }
     }
@@ -3579,11 +3863,80 @@ impl DesktopShell {
         );
     }
 
+    pub(crate) fn can_navigate_back(&self) -> bool {
+        self.route_history.can_go_back()
+    }
+
+    pub(crate) fn can_navigate_forward(&self) -> bool {
+        self.route_history.can_go_forward()
+    }
+
+    pub(crate) fn milestone_detail_back_label(&self) -> &'static str {
+        self.route_history.milestone_detail_back_label()
+    }
+
+    pub(crate) fn navigate_back(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(prev) = self.route_history.go_back(&self.route) else {
+            return false;
+        };
+        self.apply_route(prev, false, cx);
+        true
+    }
+
+    pub(crate) fn navigate_forward(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(next) = self.route_history.go_forward(&self.route) else {
+            return false;
+        };
+        self.apply_route(next, false, cx);
+        true
+    }
+
+    pub(crate) fn navigate_back_from_milestone_detail(&mut self, cx: &mut Context<Self>) {
+        let (target, _) = self
+            .route_history
+            .navigate_back_from_milestone_detail(&self.route);
+        self.apply_route(target, false, cx);
+    }
+
+    fn on_navigate_back(&mut self, _: &NavigateBack, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_state.open {
+            self.close_command_palette(window, cx);
+        }
+        self.navigate_back(cx);
+    }
+
+    fn on_navigate_forward(
+        &mut self,
+        _: &NavigateForward,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.palette_state.open {
+            self.close_command_palette(window, cx);
+        }
+        self.navigate_forward(cx);
+    }
+
     pub(crate) fn set_route(&mut self, route: NavRoute, cx: &mut Context<Self>) {
+        self.apply_route(route, true, cx);
+    }
+
+    fn apply_route(&mut self, route: NavRoute, record_history: bool, cx: &mut Context<Self>) {
         self.switcher_open = false;
+        self.more_menu_open = false;
+        if record_history {
+            self.route_history.push(&self.route, &route);
+        }
         if blocked_scope_of_route(&self.route) != blocked_scope_of_route(&route) {
             self.blocked_state.clear_selection();
         }
+        let was_on_chat = matches!(
+            self.route,
+            NavRoute::Project {
+                tab: ProjectTab::Chat,
+                ..
+            }
+        );
         if let NavRoute::Project {
             project_id,
             tab: ProjectTab::Chat,
@@ -3591,6 +3944,18 @@ impl DesktopShell {
         } = route.clone()
         {
             self.route = route;
+            if !was_on_chat {
+                let has_loaded_thread = self.chat_state.thread.is_some()
+                    && self.chat_state.selected_project_id.as_deref() == Some(project_id.as_str())
+                    && (conversation_id.is_none()
+                        || self.chat_state.selected_conversation_id.as_deref()
+                            == conversation_id.as_deref());
+                let scroll_action = self
+                    .chat_state
+                    .scroll_tracker
+                    .on_chat_entered(has_loaded_thread);
+                self.chat_state.apply_timeline_scroll_action(scroll_action);
+            }
             self.ensure_chat_loaded(Some(project_id), conversation_id, cx);
         } else {
             self.chat_state.abort_stream();
@@ -3651,17 +4016,6 @@ impl DesktopShell {
             }
         });
         self.dev_poll_abort = Some(handle.abort_handle());
-    }
-
-    pub(crate) fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.theme_preference = self.theme_preference.next();
-        apply_tp_theme(
-            self.theme_preference,
-            self.ui_scale_percent,
-            Some(window),
-            cx,
-        );
-        cx.notify();
     }
 
     pub(crate) fn set_ui_scale(
@@ -3766,6 +4120,7 @@ impl DesktopShell {
 
     pub(crate) fn open_add_profile_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.switcher_open = false;
+        self.more_menu_open = false;
         self.next_modal_id = self.next_modal_id.wrapping_add(1);
         let state = ProfileModalState::new_add(self.next_modal_id);
         self.url_input
@@ -3783,6 +4138,7 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) {
         self.switcher_open = false;
+        self.more_menu_open = false;
         self.next_modal_id = self.next_modal_id.wrapping_add(1);
         let token_res = self.store.token(&profile.id).map_err(|e| e.to_string());
         let state = ProfileModalState::new_edit(self.next_modal_id, profile.clone(), token_res);
@@ -4099,15 +4455,16 @@ impl DesktopShell {
                 let _ = self.store.set_active(&saved.id);
                 let changed_profile = self.active_profile_id.as_deref() != Some(saved.id.as_str());
                 self.active_profile_id = Some(saved.id.clone());
-                self.compat_modal_open = false;
                 self.refresh_cached_profile_inputs();
                 self.sync_hub_profiles();
-                self.switch_active_session_to(Some(&saved.id), window, cx);
-                if (changed_profile || url_changed) && matches!(self.route, NavRoute::Project { .. })
-                {
-                    self.route = NavRoute::Inbox;
-                }
-                self.load_projects(None, None, false, cx);
+                self.activate_profile_session(
+                    Some(&saved.id),
+                    changed_profile || url_changed,
+                    None,
+                    true,
+                    window,
+                    cx,
+                );
                 window.focus(&self.focus_handle, cx);
             }
             Err(err) => {
@@ -4137,20 +4494,21 @@ impl DesktopShell {
         window.focus(&self.focus_handle, cx);
         let prev_active = self.active_profile_id.clone();
         let _ = self.store.delete(&editing_id);
-        self.chat_state.drafts.remove_profile(&editing_id);
         let next_active = self.store.active_profile().map(|p| p.id);
         self.active_profile_id = next_active.clone();
         self.refresh_cached_profile_inputs();
         self.sync_hub_profiles();
         if prev_active != next_active {
-            self.compat_modal_open = false;
-            self.switch_active_session_to(next_active.as_deref(), window, cx);
-            if matches!(self.route, NavRoute::Project { .. }) {
-                self.route = NavRoute::Inbox;
-            }
-            if next_active.is_some() {
-                self.load_projects(None, None, false, cx);
-            }
+            self.activate_profile_session(
+                next_active.as_deref(),
+                true,
+                Some(&editing_id),
+                true,
+                window,
+                cx,
+            );
+        } else {
+            self.chat_state.drafts.remove_profile(&editing_id);
         }
         cx.notify();
     }
@@ -4203,6 +4561,7 @@ impl DesktopShell {
     }
 
     pub(crate) fn refresh_scoped_inbox(&self, cx: &mut Context<Self>) {
+        self.refresh_active_profile_meta();
         let hub = self.inbox_hub.clone();
         let scope = self.inbox_state.scope;
         let active_id = self.active_profile_id.clone();
@@ -4222,6 +4581,9 @@ impl DesktopShell {
     }
 
     pub(crate) fn refresh_single_profile(&self, profile_id: &str, cx: &mut Context<Self>) {
+        if self.active_profile_id.as_deref() == Some(profile_id) {
+            self.refresh_active_profile_meta();
+        }
         let hub = self.inbox_hub.clone();
         let id = profile_id.to_string();
         self.runtime.spawn(async move {
@@ -4337,6 +4699,74 @@ impl DesktopShell {
         cx.notify();
     }
 
+    fn apply_inbox_navigation(
+        &mut self,
+        transition: InboxNavigationTransition,
+        cx: &mut Context<Self>,
+    ) {
+        match transition {
+            InboxNavigationTransition::ExternalUrl(url) => {
+                cx.open_url(&url);
+            }
+            InboxNavigationTransition::Route(plan) => match plan.effect {
+                InboxRouteEffect::None => {
+                    self.set_route(plan.route, cx);
+                }
+                InboxRouteEffect::ClearBoardProjectFilter => {
+                    self.board_state.project_filter = None;
+                    self.set_route(plan.route, cx);
+                }
+                InboxRouteEffect::Settings => {
+                    self.open_settings(cx);
+                }
+                InboxRouteEffect::Start => {
+                    self.open_start(cx);
+                }
+                InboxRouteEffect::Update => {
+                    self.open_server_update(cx);
+                }
+                InboxRouteEffect::Automations(target) => match target {
+                    InboxAutomationsTarget::List => self.open_automations_list(cx),
+                    InboxAutomationsTarget::Runs => self.open_automations_runs(cx),
+                    InboxAutomationsTarget::Detail { routine_id } => {
+                        self.open_routine_detail(routine_id, cx);
+                    }
+                    InboxAutomationsTarget::RunDetail { routine_id, run_id } => {
+                        self.open_routine_run_detail(routine_id, run_id, cx);
+                    }
+                },
+                InboxRouteEffect::Gardener { repo } => {
+                    apply_gardener_repo_selection(&mut self.gardener_state, repo);
+                    self.open_gardener(cx);
+                }
+                InboxRouteEffect::MonitoringMetrics(metrics_tab) => {
+                    self.monitoring_state.metrics_tab = metrics_tab;
+                    self.open_monitoring(MonitoringSection::Metrics, cx);
+                }
+                InboxRouteEffect::MonitoringHistory { scope } => {
+                    if scope.is_empty() {
+                        self.monitoring_state.history_scope.clear();
+                        self.monitoring_state.history_kind = ConfigHistoryKind::All;
+                    } else {
+                        self.monitoring_state.history_kind = config_scope_kind(&scope);
+                        self.monitoring_state.history_scope = scope;
+                    }
+                    self.monitoring_state.history_page = 0;
+                    self.open_monitoring(MonitoringSection::SettingsHistory, cx);
+                }
+                InboxRouteEffect::Monitoring(section) => {
+                    self.open_monitoring(section, cx);
+                }
+                InboxRouteEffect::Office => {
+                    self.open_office(cx);
+                }
+                InboxRouteEffect::Help => {
+                    self.open_help(cx);
+                }
+            },
+        }
+    }
+
     pub(crate) fn open_inbox_item(
         &mut self,
         target: InboxTarget,
@@ -4346,183 +4776,24 @@ impl DesktopShell {
         let profiles = self.store.profiles();
         let plan = plan_open_inbox_item(&target, self.active_profile_id.as_deref(), &profiles);
 
+        let transition = plan_inbox_route_transition(plan.destination);
+
         if plan.switched_profile {
-            // Avoid triggering a stale intermediate chat load for the old route before setting the target route.
-            if !matches!(plan.destination, InboxDestination::Chat { .. }) {
-                self.route = NavRoute::Inbox;
-            }
-            self.select_profile(&plan.target_profile_id, window, cx);
+            let reload_active_route =
+                matches!(transition, InboxNavigationTransition::ExternalUrl(_));
+            self.select_profile_with_reload(
+                &plan.target_profile_id,
+                reload_active_route,
+                window,
+                cx,
+            );
         }
 
-        match plan.destination {
-            InboxDestination::ExternalUrl(url) => {
-                cx.open_url(&url);
-            }
-            InboxDestination::BoardTicket {
-                ticket_key,
-                ticket_gid,
-                project_id,
-                ..
-            } => {
-                self.blocked_state.clear_selection();
-                self.chat_state.abort_stream();
-                self.chat_state.live_turn = None;
-                self.chat_state.clear_pending_navigation();
-                self.chat_state.clear_transient_ui();
-                self.board_state.project_filter = None;
-                self.route = NavRoute::Board {
-                    ticket_key,
-                    ticket_gid,
-                    project_id,
-                };
-            }
-            InboxDestination::Chat {
-                project_id,
-                conversation_id,
-                ..
-            } => {
-                self.blocked_state.clear_selection();
-                self.route = NavRoute::Project {
-                    project_id: project_id.clone(),
-                    tab: ProjectTab::Chat,
-                    conversation_id: conversation_id.clone(),
-                };
-                self.ensure_chat_loaded(Some(project_id), conversation_id, cx);
-            }
-            InboxDestination::WebRoute { tab, sub, hash } => {
-                self.blocked_state.clear_selection();
-                self.chat_state.abort_stream();
-                self.chat_state.live_turn = None;
-                self.chat_state.clear_pending_navigation();
-                self.chat_state.clear_transient_ui();
-                if tab == "settings" || hash == "#settings" || hash.starts_with("#settings/") {
-                    self.open_settings(cx);
-                } else if tab == "start" || hash == "#start" {
-                    self.open_start(cx);
-                } else if tab == "update" || hash == "#update" {
-                    self.open_server_update(cx);
-                } else {
-                    self.route = if tab == "milestones" || hash == "#milestones" || hash.starts_with("#milestones/") {
-                        let decoded = decode_hash_segment(sub.trim());
-                        let gid = (!decoded.is_empty()).then_some(decoded);
-                        NavRoute::Milestones { milestone_gid: gid }
-                    } else if tab == "release" || hash == "#release" {
-                        NavRoute::Release
-                    } else if tab == "automations" || hash == "#automations" || hash.starts_with("#automations/") {
-                        let segs: Vec<String> = sub
-                            .split('/')
-                            .filter(|s| !s.is_empty())
-                            .map(decode_hash_segment)
-                            .collect();
-                        match segs.as_slice() {
-                            [first] if first == "runs" => {
-                                self.automations_state.sub_view = AutomationsSubView::Runs;
-                                if !self.automations_state.routines_loaded {
-                                    self.fetch_routines_list(cx);
-                                }
-                                self.fetch_routine_runs_list(cx);
-                            }
-                            [rid, second, run_str] if second == "runs" => {
-                                if let Ok(run_id) = run_str.parse::<i64>() {
-                                    self.automations_state.sub_view = AutomationsSubView::RunDetail {
-                                        routine_id: rid.clone(),
-                                        run_id,
-                                    };
-                                    self.automations_state.run_detail = None;
-                                    self.automations_state.run_detail_error = None;
-                                    self.automations_state.run_log_open = false;
-                                    self.fetch_routine_run_detail_data(run_id, cx);
-                                } else {
-                                    let same = self
-                                        .automations_state
-                                        .detail_routine
-                                        .as_ref()
-                                        .is_some_and(|r| r.id == *rid);
-                                    if !same {
-                                        self.automations_state.detail_routine = None;
-                                        self.automations_state.detail_runs.clear();
-                                    }
-                                    self.automations_state.sub_view = AutomationsSubView::Detail {
-                                        routine_id: rid.clone(),
-                                    };
-                                    self.automations_state.confirm_delete_id = None;
-                                    self.automations_state.detail_error = None;
-                                    self.fetch_routine_detail_data(rid.clone(), cx);
-                                }
-                            }
-                            [rid] if rid != "new" && rid != "system" => {
-                                let same = self
-                                    .automations_state
-                                    .detail_routine
-                                    .as_ref()
-                                    .is_some_and(|r| r.id == *rid);
-                                if !same {
-                                    self.automations_state.detail_routine = None;
-                                    self.automations_state.detail_runs.clear();
-                                }
-                                self.automations_state.sub_view = AutomationsSubView::Detail {
-                                    routine_id: rid.clone(),
-                                };
-                                self.automations_state.confirm_delete_id = None;
-                                self.automations_state.detail_error = None;
-                                self.fetch_routine_detail_data(rid.clone(), cx);
-                            }
-                            _ => {
-                                self.automations_state.sub_view = AutomationsSubView::List;
-                                self.automations_state.confirm_delete_id = None;
-                                self.fetch_routines_list(cx);
-                            }
-                        }
-                        NavRoute::Automations
-                    } else if tab == "gardener" || hash == "#gardener" || hash.starts_with("#gardener/") {
-                        let repo = decode_hash_segment(sub.trim());
-                        apply_gardener_repo_selection(&mut self.gardener_state, repo);
-                        self.refresh_gardener_all(cx);
-                        NavRoute::Gardener
-                    } else if tab == "monitoring" || hash == "#monitoring" {
-                        NavRoute::Monitoring(MonitoringSection::Hub)
-                    } else if tab == "metrics" || hash == "#metrics" || hash.starts_with("#metrics/") {
-                        self.monitoring_state.metrics_tab = match sub.trim() {
-                            "weekly" => MetricsSubTab::Trend,
-                            "comparison" => MetricsSubTab::Comparison,
-                            "ci-cd" => MetricsSubTab::CiCd,
-                            "chat-compactions" => MetricsSubTab::ChatCompactions,
-                            _ => MetricsSubTab::Overview,
-                        };
-                        self.load_monitoring_section(MonitoringSection::Metrics, cx);
-                        NavRoute::Monitoring(MonitoringSection::Metrics)
-                    } else if tab == "reviews" || hash == "#reviews" {
-                        self.load_monitoring_section(MonitoringSection::Reviews, cx);
-                        NavRoute::Monitoring(MonitoringSection::Reviews)
-                    } else if tab == "log" || hash == "#log" {
-                        self.load_monitoring_section(MonitoringSection::Log, cx);
-                        NavRoute::Monitoring(MonitoringSection::Log)
-                    } else if tab == "jobs" || tab == "system-jobs" || hash == "#jobs" || hash.starts_with("#jobs/") {
-                        self.load_monitoring_section(MonitoringSection::SystemJobs, cx);
-                        NavRoute::Monitoring(MonitoringSection::SystemJobs)
-                    } else if tab == "history" || hash == "#history" || hash.starts_with("#history/") {
-                        let scope = decode_hash_segment(sub.trim());
-                        if scope.is_empty() {
-                            self.monitoring_state.history_scope.clear();
-                            self.monitoring_state.history_kind = ConfigHistoryKind::All;
-                        } else {
-                            self.monitoring_state.history_kind = config_scope_kind(&scope);
-                            self.monitoring_state.history_scope = scope;
-                        }
-                        self.monitoring_state.history_page = 0;
-                        self.load_monitoring_section(MonitoringSection::SettingsHistory, cx);
-                        NavRoute::Monitoring(MonitoringSection::SettingsHistory)
-                    } else if tab == "office" || hash == "#office" {
-                        self.fetch_office_automations(cx);
-                        NavRoute::Office
-                    } else if tab == "help" || hash == "#help" {
-                        self.fetch_help_guide_data(cx);
-                        NavRoute::Help
-                    } else {
-                        NavRoute::WebRoute { label: tab, hash }
-                    };
-                }
-            }
+        self.apply_inbox_navigation(transition, cx);
+
+        if plan.switched_profile {
+            // Ensure routes from the previous profile never leak into the newly selected profile's history.
+            self.route_history.clear();
         }
 
         if let Ok(cfg) = self.store.client_config(target.profile_id()) {
@@ -4552,6 +4823,7 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
+        self.refresh_active_profile_meta();
         self.board_state.refreshing = true;
         self.board_state.action_error = None;
         let tx = self.event_tx.clone();
@@ -4940,6 +5212,7 @@ impl DesktopShell {
     }
 
     pub(crate) fn refresh_chat_view(&mut self, cx: &mut Context<Self>) {
+        self.refresh_active_profile_meta();
         let (route_pid, route_cid) = match &self.route {
             NavRoute::Project {
                 project_id,
@@ -5125,6 +5398,37 @@ impl DesktopShell {
             });
         });
         cx.notify();
+    }
+
+    pub(crate) fn handle_chat_timeline_layout_metrics(
+        &mut self,
+        expected_conversation_id: Option<&str>,
+        offset_y: f32,
+        max_offset_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(
+            self.route,
+            NavRoute::Project {
+                tab: ProjectTab::Chat,
+                ..
+            }
+        ) {
+            return;
+        }
+        if self.chat_state.selected_conversation_id.as_deref() != expected_conversation_id {
+            return;
+        }
+        let action = self
+            .chat_state
+            .scroll_tracker
+            .on_layout_metrics(offset_y, max_offset_y);
+        if action == ChatScrollAction::ScrollToBottom {
+            self.chat_state.apply_timeline_scroll_action(action);
+            window.refresh();
+            cx.notify();
+        }
     }
 
     pub(crate) fn select_chat_conversation(
@@ -5896,6 +6200,7 @@ impl DesktopShell {
         self.palette_state.query.clear();
         self.palette_state.selected_index = 0;
         self.switcher_open = false;
+        self.more_menu_open = false;
         self.palette_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.focus(window, cx);
@@ -6426,52 +6731,74 @@ impl DesktopShell {
         .detach();
     }
 
-    pub(crate) fn paste_chat_clipboard_attachments(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = cx.read_from_clipboard() else {
-            self.chat_state.send_error = Some("클립보드가 비어 있어요.".to_string());
-            cx.notify();
-            return;
-        };
-        let mut added_any = false;
-        let mut drafts: Vec<DraftAttachment> = Vec::new();
-        let mut paths: Vec<PathBuf> = Vec::new();
+    fn can_handle_chat_clipboard_paste(&self) -> bool {
+        matches!(self.route, NavRoute::Project { tab: ProjectTab::Chat, .. })
+            && !self.palette_state.open
+            && !self.switcher_open
+            && !self.more_menu_open
+            && self.modal.is_none()
+            && !self.compat_modal_open
+            && self.chat_state.image_viewer.is_none()
+            && self.chat_state.can_send()
+    }
 
-        for (idx, entry) in item.entries().iter().enumerate() {
-            match entry {
-                ClipboardEntry::Image(img_data) => {
-                    let ext = img_data.format.extension();
-                    let name = if idx == 0 {
-                        format!("clipboard.{ext}")
-                    } else {
-                        format!("clipboard-{idx}.{ext}")
-                    };
-                    drafts.push(DraftAttachment {
-                        name,
-                        content_type: img_data.format.mime_type().to_string(),
-                        bytes: img_data.bytes.clone(),
-                        is_image: true,
-                    });
-                    added_any = true;
-                }
-                ClipboardEntry::ExternalPaths(ext_paths) => {
-                    paths.extend(ext_paths.paths().iter().cloned());
-                    added_any = true;
-                }
-                ClipboardEntry::String(_) => {}
-            }
-        }
-
-        if !added_any {
-            self.chat_state.send_error =
-                Some("클립보드에 이미지나 파일이 없어요.".to_string());
-            cx.notify();
-            return;
+    fn apply_chat_clipboard_item(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        let (drafts, paths) = extract_chat_clipboard_attachments(item);
+        if drafts.is_empty() && paths.is_empty() {
+            return false;
         }
         if !drafts.is_empty() {
             self.append_chat_drafts(drafts, cx);
         }
         if !paths.is_empty() {
             self.add_chat_draft_paths(paths, cx);
+        }
+        true
+    }
+
+    pub(crate) fn handle_chat_clipboard_image_paste(
+        &mut self,
+        item: &ClipboardItem,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !clipboard_has_image(item) {
+            return false;
+        }
+        if self.can_handle_chat_clipboard_paste() {
+            let _ = self.apply_chat_clipboard_item(item, cx);
+        }
+        true
+    }
+
+    fn on_paste_chat_clipboard(
+        &mut self,
+        _: &PasteChatClipboard,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_handle_chat_clipboard_paste() {
+            cx.propagate();
+            return;
+        }
+        let Some(item) = cx.read_from_clipboard() else {
+            cx.propagate();
+            return;
+        };
+        if !self.handle_chat_clipboard_image_paste(&item, cx) {
+            cx.propagate();
+        }
+    }
+
+    pub(crate) fn paste_chat_clipboard_attachments(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            self.chat_state.send_error = Some("클립보드가 비어 있어요.".to_string());
+            cx.notify();
+            return;
+        };
+        if !self.apply_chat_clipboard_item(&item, cx) {
+            self.chat_state.send_error =
+                Some("클립보드에 이미지나 파일이 없어요.".to_string());
+            cx.notify();
         }
     }
 
@@ -7464,6 +7791,7 @@ impl DesktopShell {
     }
 
     pub(crate) fn refresh_gardener_all(&mut self, cx: &mut Context<Self>) {
+        self.refresh_active_profile_meta();
         self.fetch_gardener_overview_data(cx);
         self.fetch_gardener_runs_list(cx);
         if self.gardener_state.tab == GardenerTab::Findings {
@@ -8366,6 +8694,7 @@ impl Render for DesktopShell {
 
         div()
             .id("desktop-shell-root")
+            .key_context(DESKTOP_SHELL_KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_mouse_down(
                 MouseButton::Left,
@@ -8375,10 +8704,33 @@ impl Render for DesktopShell {
                     }
                 }),
             )
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key.as_str() == "escape" {
+                    if this.more_menu_open {
+                        this.close_more_menu(cx);
+                        cx.stop_propagation();
+                    } else if this.switcher_open {
+                        this.close_switcher(cx);
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))
             .on_action(cx.listener(Self::on_open_command_palette))
+            .on_action(cx.listener(Self::on_paste_chat_clipboard))
+            .on_action(cx.listener(Self::on_navigate_back))
+            .on_action(cx.listener(Self::on_navigate_forward))
+            .on_action(cx.listener(Self::on_switch_profile_1))
+            .on_action(cx.listener(Self::on_switch_profile_2))
+            .on_action(cx.listener(Self::on_switch_profile_3))
+            .on_action(cx.listener(Self::on_switch_profile_4))
+            .on_action(cx.listener(Self::on_switch_profile_5))
+            .on_action(cx.listener(Self::on_switch_profile_6))
+            .on_action(cx.listener(Self::on_switch_profile_7))
+            .on_action(cx.listener(Self::on_switch_profile_8))
+            .on_action(cx.listener(Self::on_switch_profile_9))
             .relative()
             .size_full()
             .bg(palette.background)
@@ -8396,7 +8748,11 @@ impl Render for DesktopShell {
                             .w_full()
                             .child(
                                 h_flex()
+                                    .items_stretch()
                                     .size_full()
+                                    .min_h_0()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .when_some(sidebar, |row, sb| row.child(sb))
                                     .child(main_area),
                             )
@@ -8406,6 +8762,9 @@ impl Render for DesktopShell {
                                     rem_size,
                                     cx,
                                 ))
+                            })
+                            .when(self.more_menu_open && !self.sidebar_collapsed, |body| {
+                                body.child(self.render_sidebar_more_menu(&theme, rem_size, cx))
                             })
                             .when_some(compat_modal_overlay, |body, ov| body.child(ov))
                             .when_some(other_subtasks_modal_overlay, |body, ov| body.child(ov))
@@ -8439,6 +8798,18 @@ impl DesktopShell {
         } else {
             "사이드바 접기"
         };
+        let can_back = self.can_navigate_back();
+        let can_forward = self.can_navigate_forward();
+        let back_tooltip = if is_macos {
+            "뒤로가기 (⌘[)"
+        } else {
+            "뒤로가기 (Alt+←)"
+        };
+        let forward_tooltip = if is_macos {
+            "앞으로가기 (⌘])"
+        } else {
+            "앞으로가기 (Alt+→)"
+        };
 
         let left = h_flex()
             .items_center()
@@ -8464,11 +8835,35 @@ impl DesktopShell {
                 Button::new("titlebar-sidebar-toggle")
                     .occlude()
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(sidebar_icon)
                     .tooltip(sidebar_tooltip)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_sidebar(cx);
+                    })),
+            )
+            .child(
+                Button::new("titlebar-nav-back")
+                    .occlude()
+                    .ghost()
+                    .small()
+                    .icon(IconName::ArrowLeft)
+                    .disabled(!can_back)
+                    .tooltip(back_tooltip)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate_back(cx);
+                    })),
+            )
+            .child(
+                Button::new("titlebar-nav-forward")
+                    .occlude()
+                    .ghost()
+                    .small()
+                    .icon(IconName::ArrowRight)
+                    .disabled(!can_forward)
+                    .tooltip(forward_tooltip)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate_forward(cx);
                     })),
             );
 
@@ -8551,7 +8946,7 @@ impl DesktopShell {
             .text_color(palette.text_main)
             .child(left)
             .child(center)
-            .when(is_macos, |bar| bar.child(div().w(px(104.)).flex_shrink_0()))
+            .when(is_macos, |bar| bar.child(div().w(px(164.)).flex_shrink_0()))
             .into_any_element()
     }
 
@@ -8565,32 +8960,37 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = theme.palette;
-        let current_hash = self.route.hash();
 
-        let status_label = match &self.active_status_error {
-            Some((ProfileConnectionStatus::Unauthorized, msg)) => {
-                (msg.clone(), palette.warning.s500)
-            }
-            Some((ProfileConnectionStatus::Offline, _)) => {
-                ("오프라인".to_string(), palette.danger.s500)
-            }
-            _ if active_profile.is_none() => ("미연결".to_string(), palette.grey.s400),
-            _ if self.active_stream_connected => {
-                ("실시간 SSE 연결됨".to_string(), palette.success.s500)
-            }
-            _ if self.dashboard_state.is_none() => ("연결 중…".to_string(), palette.info.s500),
-            _ => ("폴링 연결됨".to_string(), palette.info.s500),
+        let connection_indicator = match &self.active_status_error {
+            Some((ProfileConnectionStatus::Unauthorized, msg)) => ActiveConnectionIndicator {
+                tone: ConnectionDotTone::Disconnected,
+                tooltip: if msg.trim().is_empty() {
+                    "인증 오류".to_string()
+                } else {
+                    msg.clone()
+                },
+            },
+            Some((ProfileConnectionStatus::Offline, _)) => ActiveConnectionIndicator {
+                tone: ConnectionDotTone::Disconnected,
+                tooltip: "연결 끊김 · 오프라인".to_string(),
+            },
+            _ if active_profile.is_none() => ActiveConnectionIndicator {
+                tone: ConnectionDotTone::Disconnected,
+                tooltip: "미연결".to_string(),
+            },
+            _ if self.active_stream_connected => ActiveConnectionIndicator {
+                tone: ConnectionDotTone::Connected,
+                tooltip: "실시간 SSE 연결됨".to_string(),
+            },
+            _ if self.dashboard_state.is_none() => ActiveConnectionIndicator {
+                tone: ConnectionDotTone::Reconnecting,
+                tooltip: "재연결 중…".to_string(),
+            },
+            _ => ActiveConnectionIndicator {
+                tone: ConnectionDotTone::Reconnecting,
+                tooltip: "재연결 중 · 폴링 대체".to_string(),
+            },
         };
-
-        let theme_icon = if palette.is_dark {
-            IconName::Moon
-        } else {
-            IconName::Sun
-        };
-
-        let scale_percent = self.ui_scale_percent;
-        let can_zoom_out = scale_percent > MIN_UI_SCALE_PERCENT;
-        let can_zoom_in = scale_percent < MAX_UI_SCALE_PERCENT;
 
         let starred_ids: Vec<String> = active_profile
             .map(|p| self.store.starred_projects(&p.id))
@@ -8799,6 +9199,7 @@ impl DesktopShell {
             .child(render_switcher_trigger(
                 switcher_summary,
                 self.switcher_open,
+                Some(&connection_indicator),
                 cx,
             ))
             .child(
@@ -8890,53 +9291,6 @@ impl DesktopShell {
                         }),
                     ))
                     .child(sidebar_nav_item(
-                        "nav-tickets",
-                        IconName::Info,
-                        "전체 티켓",
-                        matches!(self.route, NavRoute::Tickets),
-                        None,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.set_route(NavRoute::Tickets, cx);
-                        }),
-                    ))
-                    .child({
-                        let blocked_count = self
-                            .dashboard_state
-                            .as_ref()
-                            .map(|d| tp_core::blocked_tickets_for_scope(d, None).len())
-                            .unwrap_or(0);
-                        sidebar_nav_item(
-                            "nav-blocked",
-                            IconName::TriangleAlert,
-                            "막힘 티켓",
-                            matches!(self.route, NavRoute::Blocked { .. }),
-                            (blocked_count > 0).then(|| {
-                                pill_badge(
-                                    blocked_count.to_string(),
-                                    PillTone::Danger,
-                                    &palette,
-                                    None,
-                                )
-                            }),
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.open_blocked_ticket(None, None, cx);
-                            }),
-                        )
-                    })
-                    .child(projects_section)
-                    .child(
-                        div()
-                            .pt_4()
-                            .pb_1p5()
-                            .px_3()
-                            .text_size(text_secondary_size())
-                            .font_semibold()
-                            .text_color(palette.text_muted)
-                            .child("바로가기"),
-                    )
-                    .child(sidebar_nav_item(
                         "nav-milestones",
                         IconName::Network,
                         "마일스톤",
@@ -8981,27 +9335,108 @@ impl DesktopShell {
                             this.open_automations_list(cx);
                         }),
                     ))
-                    .child({
-                        let pending = self.gardener_state.pending_proposals_count();
-                        sidebar_nav_item(
-                            "nav-gardener",
-                            IconName::CircleCheck,
-                            "정원사",
-                            matches!(self.route, NavRoute::Gardener),
-                            (pending > 0).then(|| {
-                                pill_badge(
-                                    format!("· {pending}"),
-                                    PillTone::Warning,
-                                    &palette,
-                                    None,
-                                )
-                            }),
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.open_gardener(cx);
-                            }),
-                        )
+                    .child(projects_section),
+            )
+            .when_some(
+                self.usage_state
+                    .usage
+                    .as_ref()
+                    .and_then(|u| render_usage_card(u, &palette)),
+                |col, card| col.child(card),
+            )
+            .child({
+                let server_update_version = self
+                    .dashboard_state
+                    .as_ref()
+                    .and_then(|s| s.meta.version.update.clone())
+                    .filter(|v| !v.trim().is_empty());
+                let more_indicator = SidebarMoreIndicator {
+                    active: self.route.is_more_menu_route(),
+                    open: self.more_menu_open,
+                    gardener_pending: self.gardener_state.pending_proposals_count(),
+                    server_update_version,
+                    active_label: self.route.more_menu_active_label().map(str::to_string),
+                };
+                render_sidebar_footer(
+                    switcher_summary,
+                    matches!(self.route, NavRoute::Settings),
+                    self.update_state.update_available,
+                    &more_indicator,
+                    cx,
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_sidebar_more_menu(
+        &self,
+        theme: &TpTheme,
+        rem_size: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = theme.palette;
+        let pending = self.gardener_state.pending_proposals_count();
+        let show_start = (!self.chat_state.projects_loading && self.chat_state.projects.is_empty())
+            || matches!(self.route, NavRoute::Start);
+        let server_update_ver = self
+            .dashboard_state
+            .as_ref()
+            .and_then(|s| s.meta.version.update.clone())
+            .filter(|v| !v.trim().is_empty());
+        let show_update =
+            server_update_ver.is_some() || matches!(self.route, NavRoute::Update);
+
+        div()
+            .id("sidebar-more-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_more_menu(cx);
+            }))
+            .child(
+                v_flex()
+                    .id("sidebar-more-menu")
+                    .absolute()
+                    .bottom(more_menu_bottom_offset(rem_size))
+                    .left(rems(0.75))
+                    .w(rems(15.5))
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .shadow_lg()
+                    .p_2()
+                    .gap_1()
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
                     })
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .text_size(text_secondary_size())
+                            .font_semibold()
+                            .text_color(palette.text_muted)
+                            .child("더보기"),
+                    )
+                    .child(sidebar_nav_item(
+                        "nav-gardener",
+                        IconName::CircleCheck,
+                        "정원사",
+                        matches!(self.route, NavRoute::Gardener),
+                        (pending > 0).then(|| {
+                            pill_badge(
+                                format!("· {pending}"),
+                                PillTone::Warning,
+                                &palette,
+                                None,
+                            )
+                        }),
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_gardener(cx);
+                        }),
+                    ))
                     .child(sidebar_nav_item(
                         "nav-office",
                         IconName::LayoutDashboard,
@@ -9035,168 +9470,38 @@ impl DesktopShell {
                             this.open_help(cx);
                         }),
                     ))
-                    .when(
-                        (!self.chat_state.projects_loading && self.chat_state.projects.is_empty())
-                            || matches!(self.route, NavRoute::Start),
-                        |col| {
-                            col.child(sidebar_nav_item(
-                                "nav-start",
-                                IconName::Star,
-                                "시작하기",
-                                matches!(self.route, NavRoute::Start),
-                                None,
-                                theme,
-                                cx.listener(|this, _, _, cx| {
-                                    this.open_start(cx);
-                                }),
-                            ))
-                        },
-                    )
-                    .when(
-                        self.dashboard_state
-                            .as_ref()
-                            .and_then(|s| s.meta.version.update.as_deref())
-                            .is_some_and(|v| !v.is_empty())
-                            || matches!(self.route, NavRoute::Update),
-                        |col| {
-                            let ver = self
-                                .dashboard_state
-                                .as_ref()
-                                .and_then(|s| s.meta.version.update.clone())
-                                .filter(|v| !v.is_empty());
-                            let label = match &ver {
-                                Some(v) => format!("업데이트 {v}"),
-                                None => "업데이트".to_string(),
-                            };
-                            col.child(sidebar_nav_item(
-                                "nav-server-update",
-                                IconName::ArrowUp,
-                                &label,
-                                matches!(self.route, NavRoute::Update),
-                                ver.map(|_| pill_badge("새 버전", PillTone::Info, &palette, None)),
-                                theme,
-                                cx.listener(|this, _, _, cx| {
-                                    this.open_server_update(cx);
-                                }),
-                            ))
-                        },
-                    )
-                    .child(sidebar_nav_item(
-                        "nav-settings",
-                        IconName::Settings,
-                        "설정",
-                        matches!(self.route, NavRoute::Settings),
-                        self.update_state
-                            .update_available
-                            .then(|| pill_badge("업데이트", PillTone::Info, &palette, None)),
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.open_settings(cx);
-                        }),
-                    )),
-            )
-            .when_some(
-                self.usage_state
-                    .usage
-                    .as_ref()
-                    .and_then(|u| render_usage_card(u, &palette)),
-                |col, card| col.child(card),
-            )
-            .child(
-                v_flex()
-                    .flex_shrink_0()
-                    .gap_2p5()
-                    .border_t_1()
-                    .border_color(palette.border)
-                    .px_3p5()
-                    .py_3()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().size(rems(0.55)).rounded_full().bg(status_label.1))
-                            .child(
-                                div()
-                                    .text_size(text_secondary_size())
-                                    .text_color(palette.text_muted)
-                                    .truncate()
-                                    .child(status_label.0),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(text_secondary_size())
-                                    .text_color(palette.text_muted)
-                                    .child("화면 배율"),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(
-                                        Button::new("sidebar-zoom-out")
-                                            .secondary()
-                                            .small()
-                                            .disabled(!can_zoom_out)
-                                            .label("-")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.zoom_out(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("sidebar-zoom-reset")
-                                            .ghost()
-                                            .small()
-                                            .label(format!("{scale_percent}%"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.zoom_reset(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("sidebar-zoom-in")
-                                            .secondary()
-                                            .small()
-                                            .disabled(!can_zoom_in)
-                                            .label("+")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.zoom_in(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Button::new("sidebar-theme-toggle")
-                                    .secondary()
-                                    .small()
-                                    .icon(theme_icon)
-                                    .label(self.theme_preference.label())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.cycle_theme(window, cx);
-                                    })),
-                            )
-                            .when_some(active_profile, |row, profile| {
-                                let url = profile_web_url(profile, Some(&current_hash));
-                                row.child(
-                                    Button::new("sidebar-open-web")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::ExternalLink)
-                                        .label("웹")
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_url(&url);
-                                        }),
-                                )
+                    .when(show_start, |col| {
+                        col.child(sidebar_nav_item(
+                            "nav-start",
+                            IconName::Star,
+                            "시작하기",
+                            matches!(self.route, NavRoute::Start),
+                            None,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.open_start(cx);
                             }),
-                    ),
+                        ))
+                    })
+                    .when(show_update, |col| {
+                        let label = match &server_update_ver {
+                            Some(v) => format!("업데이트 {v}"),
+                            None => "업데이트".to_string(),
+                        };
+                        col.child(sidebar_nav_item(
+                            "nav-server-update",
+                            IconName::ArrowUp,
+                            &label,
+                            matches!(self.route, NavRoute::Update),
+                            server_update_ver
+                                .clone()
+                                .map(|_| pill_badge("새 버전", PillTone::Info, &palette, None)),
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.open_server_update(cx);
+                            }),
+                        ))
+                    }),
             )
             .into_any_element()
     }
@@ -9231,12 +9536,6 @@ impl DesktopShell {
                     .collect::<Vec<_>>()
                     .join(" · ")
             });
-
-        let enc_pid = encode_hash_segment(project_id);
-        let current_hash = self.route.hash();
-        let current_web_url = profile.map(|p| profile_web_url(p, Some(&current_hash)));
-        let settings_url =
-            profile.map(|p| profile_web_url(p, Some(&format!("#projects/{enc_pid}/settings"))));
 
         let pid_star = project_id.to_string();
         let pid_chat = project_id.to_string();
@@ -9320,7 +9619,6 @@ impl DesktopShell {
                             .child(
                                 Button::new("project-refresh")
                                     .secondary()
-                                    .small()
                                     .icon(IconName::RefreshCw)
                                     .loading(
                                         matches!(
@@ -9359,31 +9657,7 @@ impl DesktopShell {
                                             this.refresh_sidebar_projects(cx);
                                         }
                                     })),
-                            )
-                            .when_some(settings_url, |row, url| {
-                                row.child(
-                                    Button::new("project-open-settings")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::ExternalLink)
-                                        .label("설정")
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_url(&url);
-                                        }),
-                                )
-                            })
-                            .when_some(current_web_url, |row, url| {
-                                row.child(
-                                    Button::new("project-open-web")
-                                        .primary()
-                                        .small()
-                                        .icon(IconName::ExternalLink)
-                                        .label("웹에서 열기")
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_url(&url);
-                                        }),
-                                )
-                            }),
+                            ),
                     ),
             )
             .child(
@@ -9835,6 +10109,27 @@ fn sidebar_nav_item(
         .into_any_element()
 }
 
+fn apply_active_profile_meta_probe(
+    store: &ProfileStore,
+    active_profile_id: Option<&str>,
+    profile_id: &str,
+    expected_url: Option<&str>,
+    probe: ServerMetaProbe,
+) -> bool {
+    if active_profile_id != Some(profile_id) {
+        return false;
+    }
+    let (meta, legacy) = match probe {
+        ServerMetaProbe::Ok(m) => (Some(m), false),
+        ServerMetaProbe::Legacy => (None, true),
+    };
+    let changed = store.get(profile_id).is_some_and(|existing| {
+        expected_url.is_none_or(|url| existing.url == url)
+            && (existing.meta != meta || existing.meta_legacy != legacy)
+    });
+    changed && store.update_meta(profile_id, meta, legacy).is_ok()
+}
+
 fn build_profile_inputs(store: &ProfileStore) -> Vec<MultiInboxProfileInput> {
     store
         .profiles()
@@ -9896,6 +10191,265 @@ async fn probe_server_async(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InboxAutomationsTarget {
+    List,
+    Runs,
+    Detail { routine_id: String },
+    RunDetail { routine_id: String, run_id: i64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InboxRouteEffect {
+    None,
+    ClearBoardProjectFilter,
+    Settings,
+    Start,
+    Update,
+    Automations(InboxAutomationsTarget),
+    Gardener { repo: String },
+    MonitoringMetrics(MetricsSubTab),
+    MonitoringHistory { scope: String },
+    Monitoring(MonitoringSection),
+    Office,
+    Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InboxRoutePlan {
+    route: NavRoute,
+    effect: InboxRouteEffect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InboxNavigationTransition {
+    ExternalUrl(String),
+    Route(InboxRoutePlan),
+}
+
+fn plan_inbox_route_transition(destination: InboxDestination) -> InboxNavigationTransition {
+    match destination {
+        InboxDestination::ExternalUrl(url) => InboxNavigationTransition::ExternalUrl(url),
+        InboxDestination::BoardTicket {
+            ticket_key,
+            ticket_gid,
+            project_id,
+            ..
+        } => InboxNavigationTransition::Route(InboxRoutePlan {
+            route: NavRoute::Board {
+                ticket_key,
+                ticket_gid,
+                project_id,
+            },
+            effect: InboxRouteEffect::ClearBoardProjectFilter,
+        }),
+        InboxDestination::Chat {
+            project_id,
+            conversation_id,
+            ..
+        } => InboxNavigationTransition::Route(InboxRoutePlan {
+            route: NavRoute::Project {
+                project_id,
+                tab: ProjectTab::Chat,
+                conversation_id,
+            },
+            effect: InboxRouteEffect::None,
+        }),
+        InboxDestination::WebRoute { tab, sub, hash } => {
+            let (route, effect) =
+                if tab == "settings" || hash == "#settings" || hash.starts_with("#settings/") {
+                    (NavRoute::Settings, InboxRouteEffect::Settings)
+                } else if tab == "start" || hash == "#start" {
+                    (NavRoute::Start, InboxRouteEffect::Start)
+                } else if tab == "update" || hash == "#update" {
+                    (NavRoute::Update, InboxRouteEffect::Update)
+                } else if tab == "milestones"
+                    || hash == "#milestones"
+                    || hash.starts_with("#milestones/")
+                {
+                    let decoded = decode_hash_segment(sub.trim());
+                    let gid = (!decoded.is_empty()).then_some(decoded);
+                    (NavRoute::Milestones { milestone_gid: gid }, InboxRouteEffect::None)
+                } else if tab == "release" || hash == "#release" {
+                    (NavRoute::Release, InboxRouteEffect::None)
+                } else if tab == "automations"
+                    || hash == "#automations"
+                    || hash.starts_with("#automations/")
+                {
+                    let segs: Vec<String> = sub
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .map(decode_hash_segment)
+                        .collect();
+                    let target = match segs.as_slice() {
+                        [first] if first == "runs" => InboxAutomationsTarget::Runs,
+                        [rid, second, run_str] if second == "runs" => {
+                            if let Ok(run_id) = run_str.parse::<i64>() {
+                                InboxAutomationsTarget::RunDetail {
+                                    routine_id: rid.clone(),
+                                    run_id,
+                                }
+                            } else {
+                                InboxAutomationsTarget::Detail {
+                                    routine_id: rid.clone(),
+                                }
+                            }
+                        }
+                        [rid] if rid != "new" && rid != "system" => {
+                            InboxAutomationsTarget::Detail {
+                                routine_id: rid.clone(),
+                            }
+                        }
+                        _ => InboxAutomationsTarget::List,
+                    };
+                    (NavRoute::Automations, InboxRouteEffect::Automations(target))
+                } else if tab == "gardener"
+                    || hash == "#gardener"
+                    || hash.starts_with("#gardener/")
+                {
+                    let repo = decode_hash_segment(sub.trim());
+                    (NavRoute::Gardener, InboxRouteEffect::Gardener { repo })
+                } else if tab == "monitoring" || hash == "#monitoring" {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::Hub),
+                        InboxRouteEffect::None,
+                    )
+                } else if tab == "metrics" || hash == "#metrics" || hash.starts_with("#metrics/") {
+                    let metrics_tab = match sub.trim() {
+                        "weekly" => MetricsSubTab::Trend,
+                        "comparison" => MetricsSubTab::Comparison,
+                        "ci-cd" => MetricsSubTab::CiCd,
+                        "chat-compactions" => MetricsSubTab::ChatCompactions,
+                        _ => MetricsSubTab::Overview,
+                    };
+                    (
+                        NavRoute::Monitoring(MonitoringSection::Metrics),
+                        InboxRouteEffect::MonitoringMetrics(metrics_tab),
+                    )
+                } else if tab == "reviews" || hash == "#reviews" {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::Reviews),
+                        InboxRouteEffect::Monitoring(MonitoringSection::Reviews),
+                    )
+                } else if tab == "log" || hash == "#log" {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::Log),
+                        InboxRouteEffect::Monitoring(MonitoringSection::Log),
+                    )
+                } else if tab == "jobs"
+                    || tab == "system-jobs"
+                    || hash == "#jobs"
+                    || hash.starts_with("#jobs/")
+                {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::SystemJobs),
+                        InboxRouteEffect::Monitoring(MonitoringSection::SystemJobs),
+                    )
+                } else if tab == "history" || hash == "#history" || hash.starts_with("#history/") {
+                    let scope = decode_hash_segment(sub.trim());
+                    (
+                        NavRoute::Monitoring(MonitoringSection::SettingsHistory),
+                        InboxRouteEffect::MonitoringHistory { scope },
+                    )
+                } else if tab == "office" || hash == "#office" {
+                    (NavRoute::Office, InboxRouteEffect::Office)
+                } else if tab == "help" || hash == "#help" {
+                    (NavRoute::Help, InboxRouteEffect::Help)
+                } else {
+                    (NavRoute::WebRoute { label: tab, hash }, InboxRouteEffect::None)
+                };
+            InboxNavigationTransition::Route(InboxRoutePlan { route, effect })
+        }
+    }
+}
+
+fn sanitize_route_for_profile_switch(route: &NavRoute, reset_scoped_params: bool) -> NavRoute {
+    if !reset_scoped_params {
+        return route.clone();
+    }
+    match route {
+        NavRoute::Board { .. } => NavRoute::Board {
+            ticket_key: None,
+            ticket_gid: None,
+            project_id: None,
+        },
+        NavRoute::Milestones { .. } => NavRoute::Milestones {
+            milestone_gid: None,
+        },
+        NavRoute::Blocked { .. } => NavRoute::Blocked {
+            project_id: None,
+            ticket_gid: None,
+        },
+        NavRoute::Project { .. } => NavRoute::Inbox,
+        NavRoute::Inbox
+        | NavRoute::Tickets
+        | NavRoute::Release
+        | NavRoute::Office
+        | NavRoute::Automations
+        | NavRoute::Gardener
+        | NavRoute::Monitoring(_)
+        | NavRoute::Help
+        | NavRoute::Start
+        | NavRoute::Update
+        | NavRoute::Settings
+        | NavRoute::WebRoute { .. } => route.clone(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveRouteReload {
+    None,
+    Automations,
+    Gardener,
+    Monitoring(MonitoringSection),
+    Office,
+    Help,
+    Settings,
+    Start,
+    Update,
+}
+
+fn active_route_reload_plan(route: &NavRoute) -> ActiveRouteReload {
+    match route {
+        NavRoute::Automations => ActiveRouteReload::Automations,
+        NavRoute::Gardener => ActiveRouteReload::Gardener,
+        NavRoute::Monitoring(sec) => ActiveRouteReload::Monitoring(*sec),
+        NavRoute::Office => ActiveRouteReload::Office,
+        NavRoute::Help => ActiveRouteReload::Help,
+        NavRoute::Settings => ActiveRouteReload::Settings,
+        NavRoute::Start => ActiveRouteReload::Start,
+        NavRoute::Update => ActiveRouteReload::Update,
+        NavRoute::Inbox
+        | NavRoute::Board { .. }
+        | NavRoute::Tickets
+        | NavRoute::Blocked { .. }
+        | NavRoute::Milestones { .. }
+        | NavRoute::Release
+        | NavRoute::Project { .. }
+        | NavRoute::WebRoute { .. } => ActiveRouteReload::None,
+    }
+}
+
+fn finalize_chat_drafts_for_session_switch(
+    chat_state: &mut ChatViewState,
+    composer_text: &str,
+    deleted_profile_id: Option<&str>,
+) {
+    if !chat_state.pending_composer_sync
+        && let Some(prev_key) = chat_state.active_draft_key.clone()
+        && deleted_profile_id != Some(prev_key.profile_id.as_str())
+    {
+        let attachments = chat_state.draft_attachments.clone();
+        chat_state
+            .drafts
+            .save_composer(prev_key, composer_text.to_string(), attachments);
+    }
+    chat_state.reset_for_profile_switch();
+    if let Some(deleted_id) = deleted_profile_id {
+        chat_state.drafts.remove_profile(deleted_id);
+    }
+}
+
 fn apply_gardener_repo_selection(state: &mut GardenerViewState, repo: String) {
     state.selected_repo = repo;
     state.runs.clear();
@@ -9924,6 +10478,62 @@ fn blocked_scope_of_route(route: &NavRoute) -> Option<Option<&str>> {
         } => Some(Some(project_id.as_str())),
         _ => None,
     }
+}
+
+pub(crate) fn clipboard_has_image(item: &ClipboardItem) -> bool {
+    item.entries()
+        .iter()
+        .any(|entry| matches!(entry, ClipboardEntry::Image(_)))
+}
+
+pub(crate) fn extract_chat_clipboard_attachments(
+    item: &ClipboardItem,
+) -> (Vec<DraftAttachment>, Vec<PathBuf>) {
+    let mut drafts: Vec<DraftAttachment> = Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+
+    for entry in item.entries() {
+        match entry {
+            ClipboardEntry::Image(img_data) => {
+                let ext = img_data.format.extension();
+                let img_idx = drafts.len();
+                let name = if img_idx == 0 {
+                    format!("clipboard.{ext}")
+                } else {
+                    format!("clipboard-{img_idx}.{ext}")
+                };
+                drafts.push(DraftAttachment {
+                    name,
+                    content_type: img_data.format.mime_type().to_string(),
+                    bytes: img_data.bytes.clone(),
+                    is_image: true,
+                });
+            }
+            ClipboardEntry::ExternalPaths(ext_paths) => {
+                paths.extend(ext_paths.paths().iter().cloned());
+            }
+            ClipboardEntry::String(_) => {}
+        }
+    }
+
+    (drafts, paths)
+}
+
+/// Resolve a 1-based profile shortcut (`Cmd+1`..`Cmd+9` / `Ctrl+1`..`Ctrl+9`) to a target
+/// profile ID. Returns `None` when out of range or when the target profile is already active.
+pub(crate) fn resolve_profile_id_by_shortcut<'a>(
+    profiles: &'a [MultiInboxProfileInput],
+    active_profile_id: Option<&str>,
+    one_based_index: usize,
+) -> Option<&'a str> {
+    if !(1..=9).contains(&one_based_index) {
+        return None;
+    }
+    let target = profiles.get(one_based_index - 1)?;
+    if active_profile_id == Some(target.profile.id.as_str()) {
+        return None;
+    }
+    Some(target.profile.id.as_str())
 }
 
 #[cfg(test)]
@@ -10250,5 +10860,779 @@ mod tests {
         // Assistant succeeded with a new draft -> hydrate.
         assert!(should_hydrate_builder_draft(&ok_assistant, Some(&initial), &updated));
         assert!(should_hydrate_builder_draft(&ok_assistant, None, &updated));
+    }
+
+    #[test]
+    fn clipboard_has_image_distinguishes_images_from_text_only() {
+        use gpui_kit::{ClipboardString, ExternalPaths, ImageFormat};
+
+        let empty = ClipboardItem {
+            entries: Vec::new(),
+        };
+        assert!(!clipboard_has_image(&empty));
+
+        let text_only = ClipboardItem::new_string("hello world".to_string());
+        assert!(!clipboard_has_image(&text_only));
+
+        let paths_only = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                [PathBuf::from("/tmp/sample.png")].into_iter().collect(),
+            ))],
+        };
+        assert!(!clipboard_has_image(&paths_only));
+
+        let image_only = ClipboardItem::new_image(&Image::from_bytes(
+            ImageFormat::Png,
+            vec![0x89, b'P', b'N', b'G'],
+        ));
+        assert!(clipboard_has_image(&image_only));
+
+        let text_and_image = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::String(ClipboardString::new("screenshot.png".to_string())),
+                ClipboardEntry::Image(Image::from_bytes(
+                    ImageFormat::Png,
+                    vec![0x89, b'P', b'N', b'G'],
+                )),
+            ],
+        };
+        assert!(clipboard_has_image(&text_and_image));
+    }
+
+    #[test]
+    fn extract_chat_clipboard_attachments_extracts_images_and_ignores_plain_text() {
+        use gpui_kit::{ClipboardString, ExternalPaths, ImageFormat};
+
+        let text_only = ClipboardItem::new_string("just text".to_string());
+        let (drafts, paths) = extract_chat_clipboard_attachments(&text_only);
+        assert!(drafts.is_empty());
+        assert!(paths.is_empty());
+
+        let mixed = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::String(ClipboardString::new("caption".to_string())),
+                ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, vec![1, 2, 3])),
+                ClipboardEntry::Image(Image::from_bytes(ImageFormat::Jpeg, vec![4, 5])),
+                ClipboardEntry::ExternalPaths(ExternalPaths(
+                    [PathBuf::from("/tmp/doc.pdf")].into_iter().collect(),
+                )),
+            ],
+        };
+        let (drafts, paths) = extract_chat_clipboard_attachments(&mixed);
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(drafts[0].name, "clipboard.png");
+        assert_eq!(drafts[0].content_type, "image/png");
+        assert_eq!(drafts[0].bytes, vec![1, 2, 3]);
+        assert!(drafts[0].is_image);
+        assert_eq!(drafts[1].name, "clipboard-1.jpg");
+        assert_eq!(drafts[1].content_type, "image/jpeg");
+        assert_eq!(drafts[1].bytes, vec![4, 5]);
+        assert!(drafts[1].is_image);
+        assert_eq!(paths, vec![PathBuf::from("/tmp/doc.pdf")]);
+    }
+
+    #[test]
+    fn resolve_profile_id_by_shortcut_handles_valid_out_of_range_and_active_noop() {
+        use tp_core::ProfileColor;
+
+        let make_input = |id: &str| {
+            MultiInboxProfileInput::new(
+                ServerProfile {
+                    id: id.to_string(),
+                    name: format!("Server {id}"),
+                    url: format!("https://{id}.example.com"),
+                    color: ProfileColor::Primary,
+                    login: None,
+                    meta: None,
+                    meta_legacy: false,
+                },
+                None,
+            )
+        };
+
+        let empty: Vec<MultiInboxProfileInput> = Vec::new();
+        assert_eq!(resolve_profile_id_by_shortcut(&empty, None, 1), None);
+
+        let profiles = vec![make_input("p1"), make_input("p2"), make_input("p3")];
+
+        // Valid inactive indices select the matching 1-based profile.
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, Some("p1"), 2), Some("p2"));
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, Some("p1"), 3), Some("p3"));
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, None, 1), Some("p1"));
+
+        // Already active profile -> no-op.
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, Some("p1"), 1), None);
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, Some("p2"), 2), None);
+
+        // Out-of-range indices -> no-op.
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, Some("p1"), 0), None);
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, Some("p1"), 4), None);
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, Some("p1"), 9), None);
+        assert_eq!(resolve_profile_id_by_shortcut(&profiles, Some("p1"), 10), None);
+
+        // With 10 profiles, slots 1..=9 work and slot 10 is ignored.
+        let ten_profiles: Vec<MultiInboxProfileInput> =
+            (1..=10).map(|i| make_input(&format!("p{i}"))).collect();
+        assert_eq!(
+            resolve_profile_id_by_shortcut(&ten_profiles, Some("p1"), 9),
+            Some("p9")
+        );
+        assert_eq!(
+            resolve_profile_id_by_shortcut(&ten_profiles, Some("p1"), 10),
+            None
+        );
+    }
+
+    #[test]
+    fn plan_inbox_route_transition_covers_deep_links_and_effects() {
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::ExternalUrl(
+                "https://example.com".to_string()
+            )),
+            InboxNavigationTransition::ExternalUrl("https://example.com".to_string())
+        );
+
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::BoardTicket {
+                ticket_key: Some("TOOTHPASTE-452".to_string()),
+                ticket_gid: Some("452".to_string()),
+                project_id: Some("tp".to_string()),
+                hash: "#board/TOOTHPASTE-452".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Board {
+                    ticket_key: Some("TOOTHPASTE-452".to_string()),
+                    ticket_gid: Some("452".to_string()),
+                    project_id: Some("tp".to_string()),
+                },
+                effect: InboxRouteEffect::ClearBoardProjectFilter,
+            })
+        );
+
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::Chat {
+                project_id: "tp".to_string(),
+                conversation_id: Some("c1".to_string()),
+                hash: "#projects/tp/chat/c1".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Project {
+                    project_id: "tp".to_string(),
+                    tab: ProjectTab::Chat,
+                    conversation_id: Some("c1".to_string()),
+                },
+                effect: InboxRouteEffect::None,
+            })
+        );
+
+        // PR #425: Milestones deep-link resolves to NavRoute::Milestones (routed via set_route).
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "milestones".to_string(),
+                sub: "gh%3Aacme%2Fapp%23406".to_string(),
+                hash: "#milestones/gh%3Aacme%2Fapp%23406".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Milestones {
+                    milestone_gid: Some("gh:acme/app#406".to_string()),
+                },
+                effect: InboxRouteEffect::None,
+            })
+        );
+
+        // PR #427: Gardener deep-link extracts decoded repo for shared repo-selection + refresh.
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "gardener".to_string(),
+                sub: "toothpaste".to_string(),
+                hash: "#gardener/toothpaste".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Gardener,
+                effect: InboxRouteEffect::Gardener {
+                    repo: "toothpaste".to_string(),
+                },
+            })
+        );
+
+        // PR #429: Settings, Start, and Update resolve to Route plans (no early return before read-marking).
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "settings".to_string(),
+                sub: String::new(),
+                hash: "#settings".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Settings,
+                effect: InboxRouteEffect::Settings,
+            })
+        );
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "start".to_string(),
+                sub: String::new(),
+                hash: "#start".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Start,
+                effect: InboxRouteEffect::Start,
+            })
+        );
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "update".to_string(),
+                sub: String::new(),
+                hash: "#update".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Update,
+                effect: InboxRouteEffect::Update,
+            })
+        );
+
+        // Automations sub-routes map to the shared open_automations_* targets.
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "automations".to_string(),
+                sub: "runs".to_string(),
+                hash: "#automations/runs".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Automations,
+                effect: InboxRouteEffect::Automations(InboxAutomationsTarget::Runs),
+            })
+        );
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "automations".to_string(),
+                sub: "r1/runs/42".to_string(),
+                hash: "#automations/r1/runs/42".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Automations,
+                effect: InboxRouteEffect::Automations(InboxAutomationsTarget::RunDetail {
+                    routine_id: "r1".to_string(),
+                    run_id: 42,
+                }),
+            })
+        );
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "automations".to_string(),
+                sub: "r1".to_string(),
+                hash: "#automations/r1".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Automations,
+                effect: InboxRouteEffect::Automations(InboxAutomationsTarget::Detail {
+                    routine_id: "r1".to_string(),
+                }),
+            })
+        );
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "metrics".to_string(),
+                sub: "ci-cd".to_string(),
+                hash: "#metrics/ci-cd".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Monitoring(MonitoringSection::Metrics),
+                effect: InboxRouteEffect::MonitoringMetrics(MetricsSubTab::CiCd),
+            })
+        );
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "history".to_string(),
+                sub: "repo%3Atoothpaste".to_string(),
+                hash: "#history/repo%3Atoothpaste".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Monitoring(MonitoringSection::SettingsHistory),
+                effect: InboxRouteEffect::MonitoringHistory {
+                    scope: "repo:toothpaste".to_string(),
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn apply_active_profile_meta_probe_updates_stale_version_and_clears_compat_warning() {
+        use std::collections::HashMap;
+        use tp_core::{
+            CompatibilityStatus, MemoryConfigBackend, MemoryTokenStore, ProfileColor,
+            REQUIRED_CAPABILITIES,
+        };
+
+        let config = Arc::new(MemoryConfigBackend::new());
+        let tokens = Arc::new(MemoryTokenStore::new());
+        let store = ProfileStore::open(config.clone(), tokens.clone()).expect("open store");
+
+        let stale_meta = ServerMeta {
+            name: "tp-server".to_string(),
+            version: "v0.7.0".to_string(),
+            api_version: 1,
+            mode: "server".to_string(),
+            capabilities: REQUIRED_CAPABILITIES
+                .iter()
+                .map(|c| (*c).to_string())
+                .collect(),
+        };
+        let saved = store
+            .upsert(UpsertProfileInput {
+                id: Some("srv-1".to_string()),
+                name: "Prod".to_string(),
+                url: "https://tp.example.com".to_string(),
+                color: ProfileColor::Primary,
+                token: Some("tok-1".to_string()),
+                login: None,
+                meta: Some(stale_meta),
+                meta_legacy: Some(false),
+            })
+            .expect("upsert");
+
+        // Before refresh: cached v0.7.0 vs app v0.7.1 triggers compatibility warning.
+        let before_inputs = build_profile_inputs(&store);
+        let before_summary = summarize_profile_switcher(
+            &before_inputs,
+            Some(&saved.id),
+            &HashMap::new(),
+            "0.7.1",
+        );
+        let before_report = before_summary.active_report.expect("active report");
+        assert!(before_report.has_warning);
+        assert_eq!(before_report.status, CompatibilityStatus::BackendOutdated);
+
+        // Fresh /api/meta returns v0.7.1 -> persisted to store and clears warning.
+        let fresh_meta = ServerMeta {
+            name: "tp-server".to_string(),
+            version: "v0.7.1".to_string(),
+            api_version: 1,
+            mode: "server".to_string(),
+            capabilities: REQUIRED_CAPABILITIES
+                .iter()
+                .map(|c| (*c).to_string())
+                .collect(),
+        };
+        assert!(apply_active_profile_meta_probe(
+            &store,
+            Some(&saved.id),
+            &saved.id,
+            Some("https://tp.example.com"),
+            ServerMetaProbe::Ok(fresh_meta.clone()),
+        ));
+
+        // Identical meta is a no-op.
+        assert!(!apply_active_profile_meta_probe(
+            &store,
+            Some(&saved.id),
+            &saved.id,
+            Some("https://tp.example.com"),
+            ServerMetaProbe::Ok(fresh_meta.clone()),
+        ));
+
+        // Delayed response from a previous URL for the same profile is ignored.
+        assert!(!apply_active_profile_meta_probe(
+            &store,
+            Some(&saved.id),
+            &saved.id,
+            Some("https://old.example.com"),
+            ServerMetaProbe::Legacy,
+        ));
+
+        // Re-open store from persisted config to verify profiles.json persistence.
+        let reloaded = ProfileStore::open(config, tokens).expect("reload store");
+        let persisted = reloaded.get(&saved.id).expect("persisted profile");
+        assert_eq!(persisted.meta, Some(fresh_meta));
+        assert!(!persisted.meta_legacy);
+
+        let after_inputs = build_profile_inputs(&reloaded);
+        let after_summary = summarize_profile_switcher(
+            &after_inputs,
+            Some(&saved.id),
+            &HashMap::new(),
+            "0.7.1",
+        );
+        let after_report = after_summary.active_report.expect("active report");
+        assert!(!after_report.has_warning);
+        assert_eq!(after_report.status, CompatibilityStatus::Compatible);
+    }
+
+    #[test]
+    fn apply_active_profile_meta_probe_ignores_delayed_response_after_profile_switch() {
+        use tp_core::{MemoryConfigBackend, MemoryTokenStore, ProfileColor};
+
+        let config = Arc::new(MemoryConfigBackend::new());
+        let tokens = Arc::new(MemoryTokenStore::new());
+        let store = ProfileStore::open(config, tokens).expect("open store");
+
+        let meta_a = ServerMeta {
+            name: "srv-a".to_string(),
+            version: "v0.7.0".to_string(),
+            api_version: 1,
+            mode: "server".to_string(),
+            capabilities: Vec::new(),
+        };
+        let meta_b = ServerMeta {
+            name: "srv-b".to_string(),
+            version: "v0.7.1".to_string(),
+            api_version: 1,
+            mode: "server".to_string(),
+            capabilities: Vec::new(),
+        };
+
+        store
+            .upsert(UpsertProfileInput {
+                id: Some("p-a".to_string()),
+                name: "A".to_string(),
+                url: "https://a.example.com".to_string(),
+                color: ProfileColor::Primary,
+                token: None,
+                login: None,
+                meta: Some(meta_a.clone()),
+                meta_legacy: Some(false),
+            })
+            .expect("upsert a");
+        store
+            .upsert(UpsertProfileInput {
+                id: Some("p-b".to_string()),
+                name: "B".to_string(),
+                url: "https://b.example.com".to_string(),
+                color: ProfileColor::Info,
+                token: None,
+                login: None,
+                meta: Some(meta_b.clone()),
+                meta_legacy: Some(false),
+            })
+            .expect("upsert b");
+
+        // User switched to p-b; delayed response for p-a arrives and must be ignored.
+        let delayed_from_a = ServerMeta {
+            name: "srv-a".to_string(),
+            version: "v0.6.0".to_string(),
+            api_version: 1,
+            mode: "server".to_string(),
+            capabilities: Vec::new(),
+        };
+        assert!(!apply_active_profile_meta_probe(
+            &store,
+            Some("p-b"),
+            "p-a",
+            Some("https://a.example.com"),
+            ServerMetaProbe::Ok(delayed_from_a),
+        ));
+        assert!(!apply_active_profile_meta_probe(
+            &store,
+            Some("p-b"),
+            "p-a",
+            Some("https://a.example.com"),
+            ServerMetaProbe::Legacy,
+        ));
+
+        // Neither profile was overwritten by the stale response.
+        assert_eq!(store.get("p-a").expect("p-a").meta, Some(meta_a));
+        assert!(!store.get("p-a").expect("p-a").meta_legacy);
+        assert_eq!(store.get("p-b").expect("p-b").meta, Some(meta_b));
+        assert!(!store.get("p-b").expect("p-b").meta_legacy);
+    }
+
+    #[test]
+    fn route_history_push_back_forward_and_deduplication() {
+        let mut history = RouteHistory::default();
+        assert!(!history.can_go_back());
+        assert!(!history.can_go_forward());
+
+        let inbox = NavRoute::Inbox;
+        let board = NavRoute::Board {
+            ticket_key: None,
+            ticket_gid: None,
+            project_id: None,
+        };
+        let ms_detail = NavRoute::Milestones {
+            milestone_gid: Some("ms-1".to_string()),
+        };
+
+        // Pushing the same route is a no-op (no consecutive duplicates).
+        history.push(&inbox, &inbox);
+        assert!(!history.can_go_back());
+        assert!(!history.can_go_forward());
+
+        // Navigate Inbox -> Board -> Milestones(ms-1).
+        history.push(&inbox, &board);
+        history.push(&board, &ms_detail);
+        assert!(history.can_go_back());
+        assert!(!history.can_go_forward());
+        assert_eq!(history.back_stack, vec![inbox.clone(), board.clone()]);
+
+        // Back to Board, then back to Inbox.
+        assert_eq!(history.go_back(&ms_detail), Some(board.clone()));
+        assert!(history.can_go_back());
+        assert!(history.can_go_forward());
+        assert_eq!(history.forward_stack, vec![ms_detail.clone()]);
+
+        assert_eq!(history.go_back(&board), Some(inbox.clone()));
+        assert!(!history.can_go_back());
+        assert!(history.can_go_forward());
+        assert_eq!(history.go_back(&inbox), None);
+
+        // Forward to Board, then forward to Milestones(ms-1).
+        assert_eq!(history.go_forward(&inbox), Some(board.clone()));
+        assert_eq!(history.go_forward(&board), Some(ms_detail.clone()));
+        assert!(!history.can_go_forward());
+        assert_eq!(history.go_forward(&ms_detail), None);
+        assert_eq!(history.back_stack, vec![inbox, board]);
+    }
+
+    #[test]
+    fn route_history_new_navigation_clears_forward_and_profile_clear_resets_both() {
+        let mut history = RouteHistory::default();
+        let inbox = NavRoute::Inbox;
+        let board = NavRoute::Board {
+            ticket_key: None,
+            ticket_gid: None,
+            project_id: None,
+        };
+        let release = NavRoute::Release;
+        let settings = NavRoute::Settings;
+
+        history.push(&inbox, &board);
+        history.push(&board, &release);
+        assert_eq!(history.go_back(&release), Some(board.clone()));
+        assert!(history.can_go_forward());
+
+        // Navigating to a new route clears forward_stack.
+        history.push(&board, &settings);
+        assert!(!history.can_go_forward());
+        assert!(history.forward_stack.is_empty());
+        assert_eq!(history.back_stack, vec![inbox, board]);
+
+        // Clearing on profile switch empties both stacks.
+        assert_eq!(history.go_back(&settings), Some(NavRoute::Board {
+            ticket_key: None,
+            ticket_gid: None,
+            project_id: None,
+        }));
+        assert!(history.can_go_back());
+        assert!(history.can_go_forward());
+        history.clear();
+        assert!(!history.can_go_back());
+        assert!(!history.can_go_forward());
+    }
+
+    #[test]
+    fn route_history_milestone_detail_back_uses_previous_route_or_falls_back_to_list() {
+        let board = NavRoute::Board {
+            ticket_key: None,
+            ticket_gid: None,
+            project_id: None,
+        };
+        let ms_list = NavRoute::Milestones {
+            milestone_gid: None,
+        };
+        let ms_detail = NavRoute::Milestones {
+            milestone_gid: Some("ms-42".to_string()),
+        };
+
+        // 1. Direct entry (empty back_stack) -> label is "← 마일스톤 목록" and falls back to list.
+        let mut direct_history = RouteHistory::default();
+        assert_eq!(direct_history.milestone_detail_back_label(), "← 마일스톤 목록");
+        let (target, used_fallback) =
+            direct_history.navigate_back_from_milestone_detail(&ms_detail);
+        assert_eq!(target, ms_list);
+        assert!(used_fallback);
+        assert_eq!(direct_history.back_stack, vec![ms_detail.clone()]);
+
+        // 2. Entered from Board -> label is "← 돌아가기" and pops back to Board.
+        let mut from_board = RouteHistory::default();
+        from_board.push(&board, &ms_detail);
+        assert_eq!(from_board.milestone_detail_back_label(), "← 돌아가기");
+        let (target, used_fallback) = from_board.navigate_back_from_milestone_detail(&ms_detail);
+        assert_eq!(target, board);
+        assert!(!used_fallback);
+        assert_eq!(from_board.forward_stack, vec![ms_detail.clone()]);
+
+        // 3. Entered from Milestones list -> label is "← 마일스톤 목록" and pops back to list.
+        let mut from_list = RouteHistory::default();
+        from_list.push(&ms_list, &ms_detail);
+        assert_eq!(from_list.milestone_detail_back_label(), "← 마일스톤 목록");
+        let (target, used_fallback) = from_list.navigate_back_from_milestone_detail(&ms_detail);
+        assert_eq!(target, ms_list);
+        assert!(!used_fallback);
+        assert_eq!(from_list.forward_stack, vec![ms_detail]);
+    }
+
+    #[test]
+    fn nav_route_more_menu_classification_matches_secondary_destinations() {
+        assert!(!NavRoute::Inbox.is_more_menu_route());
+        assert!(!NavRoute::Board {
+            ticket_key: None,
+            ticket_gid: None,
+            project_id: None,
+        }
+        .is_more_menu_route());
+        assert!(!NavRoute::Tickets.is_more_menu_route());
+        assert!(!NavRoute::Blocked {
+            project_id: None,
+            ticket_gid: None,
+        }
+        .is_more_menu_route());
+        assert!(!NavRoute::Milestones {
+            milestone_gid: None,
+        }
+        .is_more_menu_route());
+        assert!(!NavRoute::Release.is_more_menu_route());
+        assert!(!NavRoute::Automations.is_more_menu_route());
+        assert!(!NavRoute::Project {
+            project_id: "p1".to_string(),
+            tab: ProjectTab::Chat,
+            conversation_id: None,
+        }
+        .is_more_menu_route());
+        assert!(!NavRoute::Settings.is_more_menu_route());
+
+        assert_eq!(NavRoute::Gardener.more_menu_active_label(), Some("정원사"));
+        assert!(NavRoute::Gardener.is_more_menu_route());
+        assert_eq!(NavRoute::Office.more_menu_active_label(), Some("작업실"));
+        assert_eq!(
+            NavRoute::Monitoring(MonitoringSection::Hub).more_menu_active_label(),
+            Some("모니터링")
+        );
+        assert_eq!(
+            NavRoute::Monitoring(MonitoringSection::Metrics).more_menu_active_label(),
+            Some("모니터링")
+        );
+        assert_eq!(NavRoute::Help.more_menu_active_label(), Some("도움말"));
+        assert_eq!(NavRoute::Start.more_menu_active_label(), Some("시작하기"));
+        assert_eq!(NavRoute::Update.more_menu_active_label(), Some("업데이트"));
+    }
+
+    #[test]
+    fn sanitize_route_and_reload_plan_handle_profile_switches() {
+        let project_route = NavRoute::Project {
+            project_id: "tp".to_string(),
+            tab: ProjectTab::Chat,
+            conversation_id: Some("c1".to_string()),
+        };
+        assert_eq!(
+            sanitize_route_for_profile_switch(&project_route, true),
+            NavRoute::Inbox
+        );
+        assert_eq!(
+            sanitize_route_for_profile_switch(&project_route, false),
+            project_route
+        );
+
+        assert_eq!(
+            sanitize_route_for_profile_switch(
+                &NavRoute::Board {
+                    ticket_key: Some("TP-1".to_string()),
+                    ticket_gid: Some("1".to_string()),
+                    project_id: Some("tp".to_string()),
+                },
+                true,
+            ),
+            NavRoute::Board {
+                ticket_key: None,
+                ticket_gid: None,
+                project_id: None,
+            }
+        );
+        assert_eq!(
+            sanitize_route_for_profile_switch(
+                &NavRoute::Milestones {
+                    milestone_gid: Some("m1".to_string()),
+                },
+                true,
+            ),
+            NavRoute::Milestones {
+                milestone_gid: None,
+            }
+        );
+        assert_eq!(
+            sanitize_route_for_profile_switch(
+                &NavRoute::Blocked {
+                    project_id: Some("tp".to_string()),
+                    ticket_gid: Some("1".to_string()),
+                },
+                true,
+            ),
+            NavRoute::Blocked {
+                project_id: None,
+                ticket_gid: None,
+            }
+        );
+
+        // PR #432: Active route reload plan covers all non-SSE routes consistently.
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Automations),
+            ActiveRouteReload::Automations
+        );
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Gardener),
+            ActiveRouteReload::Gardener
+        );
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Monitoring(MonitoringSection::Metrics)),
+            ActiveRouteReload::Monitoring(MonitoringSection::Metrics)
+        );
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Office),
+            ActiveRouteReload::Office
+        );
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Help),
+            ActiveRouteReload::Help
+        );
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Settings),
+            ActiveRouteReload::Settings
+        );
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Start),
+            ActiveRouteReload::Start
+        );
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Update),
+            ActiveRouteReload::Update
+        );
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Inbox),
+            ActiveRouteReload::None
+        );
+    }
+
+    #[test]
+    fn finalize_chat_drafts_for_session_switch_does_not_resave_deleted_profile() {
+        let p1_key = ChatDraftKey::new_draft("p1", "proj-1");
+        let p2_key = ChatDraftKey::new_draft("p2", "proj-2");
+
+        // Normal switch preserves p1's composer draft.
+        let mut state = ChatViewState::default();
+        state.active_draft_key = Some(p1_key.clone());
+        state.pending_composer_sync = false;
+        state
+            .drafts
+            .save_composer(p2_key.clone(), "keep p2".to_string(), Vec::new());
+
+        finalize_chat_drafts_for_session_switch(&mut state, "unsent p1 draft", None);
+        assert_eq!(
+            state.drafts.get(&p1_key).map(|d| d.text.as_str()),
+            Some("unsent p1 draft")
+        );
+        assert_eq!(
+            state.drafts.get(&p2_key).map(|d| d.text.as_str()),
+            Some("keep p2")
+        );
+        assert!(state.active_draft_key.is_none());
+
+        // PR #444: Deleting active profile p1 must not re-save p1's composer text and must drop all p1 drafts.
+        state.active_draft_key = Some(p1_key.clone());
+        state.pending_composer_sync = false;
+        finalize_chat_drafts_for_session_switch(&mut state, "deleted p1 draft", Some("p1"));
+        assert!(state.drafts.get(&p1_key).is_none());
+        assert_eq!(
+            state.drafts.get(&p2_key).map(|d| d.text.as_str()),
+            Some("keep p2")
+        );
+        assert!(state.active_draft_key.is_none());
     }
 }

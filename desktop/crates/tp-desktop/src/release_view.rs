@@ -20,7 +20,7 @@ use tp_core::{
     DashboardState, DeployRequest, DeployRule, DiffItem, PullRequest, Release, ServerProfile,
     StagingDiff, Ticket, VersionBump, build_release_candidates, bump_tone, diff_verdict_meta,
     is_live_release, live_release_of, note_level_meta, parse_deploy_rules, parse_diff_items,
-    parse_release_prs, pending_diff_items, preview_next_version, profile_web_url,
+    parse_release_prs, pending_diff_items, preview_next_version,
     release_at_from_state, release_bump, release_status_meta, stage_meta,
 };
 
@@ -146,7 +146,6 @@ pub fn render_release_view(
     let theme = TpTheme::global(cx).clone();
     let palette = theme.palette;
     let rel_state = &shell.release_state;
-    let web_url = profile.map(|p| profile_web_url(p, Some("#release")));
 
     let header = h_flex()
         .w_full()
@@ -183,18 +182,7 @@ pub fn render_release_view(
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.refresh_board_state(cx);
                         })),
-                )
-                .when_some(web_url, |row, url| {
-                    row.child(
-                        Button::new("release-open-web")
-                            .primary()
-                            .icon(IconName::ExternalLink)
-                            .label("웹에서 열기")
-                            .on_click(move |_, _, cx| {
-                                cx.open_url(&url);
-                            }),
-                    )
-                }),
+                ),
         );
 
     let Some(dashboard) = shell.dashboard_state.as_ref() else {
@@ -508,7 +496,6 @@ fn render_all_deploy_button(
     Some(
         Button::new((ask_id_prefix, idx))
             .secondary()
-            .small()
             .disabled(busy_all)
             .label("staging 전체 → prod")
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -667,7 +654,6 @@ where
             .child(
                 Button::new((id_prefix, idx * 10 + 8))
                     .primary()
-                    .small()
                     .disabled(disabled)
                     .label(confirm_label)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -677,7 +663,6 @@ where
             .child(
                 Button::new((id_prefix, idx * 10 + 9))
                     .secondary()
-                    .small()
                     .label("취소")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.release_state.confirm_action = None;
@@ -1182,20 +1167,30 @@ fn render_live_releases_section(
         let mut target_row = h_flex().flex_wrap().items_center().gap_2();
         if let Some(tgid) = r.ticket_gid.as_deref() {
             if let Some(t) = tickets_by_gid.get(tgid) {
-                let url = t.url.clone();
                 let key = t.key.clone();
-                target_row = target_row.child(
-                    div()
-                        .id(("live-rel-ticket", idx))
-                        .cursor_pointer()
-                        .text_size(text_badge_size())
-                        .font_semibold()
-                        .text_color(palette.primary)
-                        .on_click(move |_, _, cx| {
-                            cx.open_url(&url);
-                        })
-                        .child(key),
-                );
+                if !t.url.trim().is_empty() {
+                    let url = t.url.clone();
+                    target_row = target_row.child(
+                        div()
+                            .id(("live-rel-ticket", idx))
+                            .cursor_pointer()
+                            .text_size(text_badge_size())
+                            .font_semibold()
+                            .text_color(palette.primary)
+                            .on_click(move |_, _, cx| {
+                                cx.open_url(&url);
+                            })
+                            .child(key),
+                    );
+                } else {
+                    target_row = target_row.child(
+                        div()
+                            .text_size(text_badge_size())
+                            .font_semibold()
+                            .text_color(palette.text_main)
+                            .child(key),
+                    );
+                }
             } else {
                 target_row = target_row.child(
                     div()
@@ -1263,7 +1258,6 @@ fn render_live_releases_section(
                             .child(
                                 Button::new(("live-cancel-ok", idx))
                                     .danger()
-                                    .small()
                                     .disabled(rel_state.busy)
                                     .label(if r.mode.is_some() {
                                         "요청 취소"
@@ -1277,7 +1271,6 @@ fn render_live_releases_section(
                             .child(
                                 Button::new(("live-cancel-no", idx))
                                     .secondary()
-                                    .small()
                                     .label("닫기")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.release_state.confirm_action = None;
@@ -1289,7 +1282,6 @@ fn render_live_releases_section(
             } else {
                 Button::new(("live-cancel-ask", idx))
                     .secondary()
-                    .small()
                     .disabled(rel_state.busy)
                     .label("취소")
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1428,9 +1420,30 @@ fn render_ticket_deploys_section(
         let t = &cand.ticket;
         let pr = &cand.pr;
         let (st_label, st_tone) = stage_meta(&t.stage);
-        let t_url = t.url.clone();
         let pr_url = pr.url.clone();
         let base_str = pr.base.as_deref().unwrap_or("-");
+
+        let ticket_key_el: AnyElement = if !t.url.trim().is_empty() {
+            let t_url = t.url.clone();
+            div()
+                .id(("rel-cand-ticket", idx))
+                .cursor_pointer()
+                .text_size(text_secondary_size())
+                .font_semibold()
+                .text_color(palette.primary)
+                .on_click(move |_, _, cx| {
+                    cx.open_url(&t_url);
+                })
+                .child(t.key.clone())
+                .into_any_element()
+        } else {
+            div()
+                .text_size(text_secondary_size())
+                .font_semibold()
+                .text_color(palette.text_main)
+                .child(t.key.clone())
+                .into_any_element()
+        };
 
         let actions = render_ticket_deploy_actions(
             idx,
@@ -1464,18 +1477,7 @@ fn render_ticket_deploys_section(
                                 .items_center()
                                 .gap_2()
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .id(("rel-cand-ticket", idx))
-                                        .cursor_pointer()
-                                        .text_size(text_secondary_size())
-                                        .font_semibold()
-                                        .text_color(palette.primary)
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_url(&t_url);
-                                        })
-                                        .child(t.key.clone()),
-                                )
+                                .child(ticket_key_el)
                                 .child(pill_badge(
                                     st_label,
                                     tone_to_pill(st_tone),
@@ -1639,7 +1641,6 @@ fn render_ticket_deploy_actions(
                 buttons.push(
                     Button::new(("rel-stg-ask", idx))
                         .secondary()
-                        .small()
                         .disabled(busy)
                         .label(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1713,7 +1714,6 @@ fn render_ticket_deploy_actions(
                 buttons.push(
                     Button::new(("rel-dir-ask", idx))
                         .primary()
-                        .small()
                         .disabled(busy)
                         .label("prod 직행")
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1798,7 +1798,6 @@ fn render_ticket_deploy_actions(
             buttons.push(
                 Button::new(("rel-pro-ask", idx))
                     .primary()
-                    .small()
                     .disabled(busy)
                     .label("prod 반영")
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2053,7 +2052,6 @@ fn render_train_section(
                     .child(
                         Button::new("release-hold-confirm")
                             .primary()
-                            .small()
                             .disabled(rel_state.busy)
                             .label(if hold { "보류 해제" } else { "보류" })
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2063,7 +2061,6 @@ fn render_train_section(
                     .child(
                         Button::new("release-hold-cancel")
                             .secondary()
-                            .small()
                             .label("취소")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.release_state.confirm_action = None;
@@ -2078,7 +2075,7 @@ fn render_train_section(
         } else {
             Button::new("release-hold-ask").secondary()
         };
-        btn.small()
+        btn
             .disabled(rel_state.busy)
             .label(if hold { "보류 해제" } else { "배포 보류" })
             .on_click(cx.listener(move |this, _, _, cx| {

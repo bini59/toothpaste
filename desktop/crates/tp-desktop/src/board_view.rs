@@ -17,7 +17,7 @@ use tp_core::{
     BoardColumnData, BoardColumnId, BoardItem, BoardMilestoneGroup, DONE_KEEP_DAYS, DashboardState,
     Project, Review, ServerProfile, StageTone, Ticket, board_hidden_done_link,
     build_board_project_lanes, build_board_snapshot, build_project_board_snapshot,
-    compute_ticket_card_context, encode_hash_segment, is_overdue, profile_web_url, project_label,
+    compute_ticket_card_context, is_overdue, project_label,
     resolve_ticket_project_id, stage_meta, ticket_filter_for_project_all_tickets, verdict_meta,
 };
 
@@ -163,13 +163,6 @@ fn render_board_inner(
     let palette = theme.palette;
     let state = &shell.board_state;
 
-    let web_hash = highlight_key
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .map(|k| format!("#board/{}", encode_hash_segment(k)))
-        .unwrap_or_else(|| "#board".to_string());
-    let board_web_url = profile.map(|p| profile_web_url(p, Some(&web_hash)));
-
     let header = scoped_project.is_none().then(|| {
         h_flex()
             .w_full()
@@ -206,18 +199,7 @@ fn render_board_inner(
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_board_state(cx);
                             })),
-                    )
-                    .when_some(board_web_url, |row, url| {
-                        row.child(
-                            Button::new("board-open-web")
-                                .primary()
-                                .icon(IconName::ExternalLink)
-                                .label("웹에서 열기")
-                                .on_click(move |_, _, cx| {
-                                    cx.open_url(&url);
-                                }),
-                        )
-                    }),
+                    ),
             )
     });
 
@@ -321,7 +303,6 @@ fn render_board_inner(
         filter_bar = filter_bar.child(
             Button::new("board-split-toggle")
                 .secondary()
-                .small()
                 .label(if state.split_by_project {
                     "한 보드로 보기"
                 } else {
@@ -448,7 +429,6 @@ fn render_board_inner(
                     dashboard,
                     &shell.chat_state.projects,
                     None,
-                    profile,
                     state,
                     false,
                     highlight_key,
@@ -504,7 +484,6 @@ fn render_board_inner(
                 dashboard,
                 &shell.chat_state.projects,
                 scoped_project,
-                profile,
                 state,
                 snapshot.selected_project.is_none(),
                 highlight_key,
@@ -689,7 +668,6 @@ fn render_board_column(
     dashboard: &DashboardState,
     projects: &[Project],
     scoped_project: Option<&Project>,
-    profile: Option<&ServerProfile>,
     state: &BoardViewState,
     show_project_badge: bool,
     highlight_key: Option<&str>,
@@ -734,7 +712,6 @@ fn render_board_column(
                         ticket,
                         dashboard,
                         projects,
-                        profile,
                         state,
                         show_project_badge,
                         highlighted,
@@ -933,7 +910,7 @@ fn render_milestone_card(
             } else {
                 Button::new(("ms-open-detail", card_id)).secondary()
             };
-            btn.small()
+            btn
                 .w_full()
                 .icon(IconName::Network)
                 .label("마일스톤 열기")
@@ -955,7 +932,6 @@ pub(crate) fn render_ticket_card(
     ticket: &Ticket,
     dashboard: &DashboardState,
     projects: &[Project],
-    profile: Option<&ServerProfile>,
     state: &BoardViewState,
     show_project_badge: bool,
     highlighted: bool,
@@ -1170,7 +1146,6 @@ pub(crate) fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-repo-toggle", card_id))
                 .secondary()
-                .small()
                 .w_full()
                 .disabled(is_busy)
                 .label(if picker_open {
@@ -1239,7 +1214,6 @@ pub(crate) fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-approve-confirm", card_id))
                                     .primary()
-                                    .small()
                                     .flex_1()
                                     .loading(is_busy)
                                     .disabled(is_busy)
@@ -1251,7 +1225,6 @@ pub(crate) fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-approve-cancel-dlg", card_id))
                                     .secondary()
-                                    .small()
                                     .label("취소")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.board_state.confirm_action = None;
@@ -1265,7 +1238,6 @@ pub(crate) fn render_ticket_card(
             actions = actions.child(
                 Button::new(("ticket-approve", card_id))
                     .primary()
-                    .small()
                     .w_full()
                     .disabled(is_busy)
                     .icon(IconName::Check)
@@ -1282,7 +1254,6 @@ pub(crate) fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-approve-cancel", card_id))
                 .secondary()
-                .small()
                 .w_full()
                 .loading(is_busy)
                 .disabled(is_busy)
@@ -1302,7 +1273,6 @@ pub(crate) fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-check-override-approve", card_id))
                 .secondary()
-                .small()
                 .w_full()
                 .disabled(is_busy)
                 .label("사유 적고 예외 승인…")
@@ -1344,7 +1314,6 @@ pub(crate) fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-review-override", card_id))
                 .secondary()
-                .small()
                 .w_full()
                 .disabled(is_busy)
                 .label("사유 적고 승인…")
@@ -1379,7 +1348,6 @@ pub(crate) fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-check-ignore", card_id))
                 .secondary()
-                .small()
                 .w_full()
                 .disabled(is_busy)
                 .label("사유 적고 검사 무시…")
@@ -1408,7 +1376,6 @@ pub(crate) fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-open-blocked-timeline", card_id))
                 .primary()
-                .small()
                 .w_full()
                 .label("막힘 이력 · 답장 열기")
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1437,7 +1404,6 @@ pub(crate) fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-reply-send", card_id))
                                     .primary()
-                                    .small()
                                     .flex_1()
                                     .loading(is_busy)
                                     .disabled(is_busy)
@@ -1449,7 +1415,6 @@ pub(crate) fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-reply-close", card_id))
                                     .secondary()
-                                    .small()
                                     .label("닫기")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.board_state.replying_ticket_gid = None;
@@ -1463,7 +1428,6 @@ pub(crate) fn render_ticket_card(
             actions = actions.child(
                 Button::new(("ticket-reply-open", card_id))
                     .primary()
-                    .small()
                     .w_full()
                     .disabled(is_busy)
                     .label("막힘 답장 입력")
@@ -1484,7 +1448,6 @@ pub(crate) fn render_ticket_card(
             .child(
                 Button::new(("ticket-reply-cancel", card_id))
                     .secondary()
-                    .small()
                     .w_full()
                     .loading(is_busy)
                     .disabled(is_busy)
@@ -1501,7 +1464,6 @@ pub(crate) fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-skip", card_id))
                 .secondary()
-                .small()
                 .w_full()
                 .loading(is_busy)
                 .disabled(is_busy)
@@ -1515,7 +1477,6 @@ pub(crate) fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-unskip", card_id))
                 .secondary()
-                .small()
                 .w_full()
                 .loading(is_busy)
                 .disabled(is_busy)
@@ -1554,7 +1515,6 @@ pub(crate) fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-drop-confirm", card_id))
                                     .danger()
-                                    .small()
                                     .flex_1()
                                     .loading(is_busy)
                                     .disabled(is_busy)
@@ -1566,7 +1526,6 @@ pub(crate) fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-drop-cancel", card_id))
                                     .secondary()
-                                    .small()
                                     .label("취소")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.board_state.confirm_action = None;
@@ -1580,7 +1539,6 @@ pub(crate) fn render_ticket_card(
             actions = actions.child(
                 Button::new(("ticket-drop", card_id))
                     .secondary()
-                    .small()
                     .w_full()
                     .disabled(is_busy)
                     .label("그만두기")
@@ -1593,23 +1551,23 @@ pub(crate) fn render_ticket_card(
         }
     }
 
-    // 6. Open in Web (ticket / settings)
-    if let Some(web_url) = profile.map(|p| profile_web_url(p, Some(&ctx.web_hash))) {
-        let open_label = if ctx.web_hash == "#settings" {
-            "웹에서 설정 열기"
-        } else {
-            "웹에서 열기"
-        };
+    // 6. Open native settings when ticket needs staging / project mapping
+    if ctx.web_hash == "#settings" {
+        let target_project_id = resolve_ticket_project_id(dashboard, projects, ticket);
         actions = actions.child(
-            Button::new(("ticket-open-web", card_id))
+            Button::new(("ticket-open-settings", card_id))
                 .ghost()
                 .small()
                 .w_full()
-                .icon(IconName::ExternalLink)
-                .label(open_label)
-                .on_click(move |_, _, cx| {
-                    cx.open_url(&web_url);
-                }),
+                .icon(IconName::Settings)
+                .label("설정 열기")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(pid) = target_project_id.clone() {
+                        this.open_project_settings_tab(pid, cx);
+                    } else {
+                        this.open_settings(cx);
+                    }
+                })),
         );
     }
 
@@ -1772,7 +1730,6 @@ pub fn render_board_override_modal(
                 .child(
                     Button::new("board-override-cancel")
                         .secondary()
-                        .small()
                         .disabled(busy)
                         .label("취소")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1783,7 +1740,6 @@ pub fn render_board_override_modal(
                 .child(
                     Button::new("board-override-submit")
                         .primary()
-                        .small()
                         .loading(busy)
                         .disabled(busy)
                         .label(confirm_label)
@@ -2019,7 +1975,6 @@ pub fn render_board_review_modal(
                         .child(
                             Button::new("review-modal-open-pr")
                                 .secondary()
-                                .small()
                                 .icon(IconName::ExternalLink)
                                 .label("PR 열기")
                                 .on_click(move |_, _, cx| cx.open_url(&pr_url)),

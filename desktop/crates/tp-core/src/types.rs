@@ -1,6 +1,15 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -58,6 +67,7 @@ pub enum DeviceLoginPollResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct VersionInfo {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub current: String,
     pub update: Option<String>,
 }
@@ -68,21 +78,31 @@ pub struct StateMeta {
     pub last_sync: Option<String>,
     pub last_scan: Option<String>,
     pub settings: Value,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub release_hold: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub next_release_at: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub rules: HashMap<String, Value>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub modes: HashMap<String, String>,
     pub last_diff_scan: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub repo_versions: HashMap<String, String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub version: VersionInfo,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Ticket {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub gid: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub key: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub url: String,
     pub project_gid: Option<String>,
     pub project_name: Option<String>,
@@ -95,13 +115,19 @@ pub struct Ticket {
     pub staging_config_error: Option<String>,
     pub due_on: Option<String>,
     pub tags: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub has_tag: i64,
     pub deps_json: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub open_deps: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub completed: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub assigned: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub stage: String,
     pub repo_override: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub skip: i64,
     pub approve_requested_at: Option<String>,
     pub approve_error: Option<String>,
@@ -119,9 +145,13 @@ pub struct Ticket {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Run {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub id: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub ticket_gid: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub repo: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub worktree_name: String,
     pub worktree_path: Option<String>,
     pub branch: Option<String>,
@@ -131,20 +161,27 @@ pub struct Run {
     pub block_reason: Option<String>,
     pub state: Option<String>,
     pub origin: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub created_at: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub updated_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct CheckRow {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub id: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub cmd: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub status: String,
     pub exit_code: Option<i64>,
     pub duration_s: Option<f64>,
     pub log_path: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub created_at: String,
     pub finished_at: Option<String>,
 }
@@ -152,7 +189,9 @@ pub struct CheckRow {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct PrChecks {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub state: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub rows: Vec<CheckRow>,
     pub gate: Option<String>,
 }
@@ -160,17 +199,24 @@ pub struct PrChecks {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct PullRequest {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub ticket_gid: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub repo: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub url: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub number: i64,
     pub title: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub state: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub is_draft: i64,
     pub head_sha: Option<String>,
     pub head_verdict: Option<String>,
     pub head_ai_verdict: Option<String>,
     pub latest_review_summary: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub rework_count: i64,
     pub base: Option<String>,
     pub updated_at: Option<String>,
@@ -188,14 +234,20 @@ pub struct PullRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Review {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub id: i64,
     pub ticket_gid: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub pr_url: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub verdict: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub summary: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub body: String,
     pub comment_url: Option<String>,
     pub head_sha: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub created_at: String,
     pub source: Option<String>,
     pub rework_at: Option<String>,
@@ -204,12 +256,14 @@ pub struct Review {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ReviewsResponse {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub reviews: Vec<Review>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RepoAgent {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub tool: String,
     pub model: Option<String>,
 }
@@ -217,25 +271,33 @@ pub struct RepoAgent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RepoInfo {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub name: String,
     pub path: Option<String>,
     pub github: Option<String>,
     pub description: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub agent: RepoAgent,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub checks: Vec<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub ci: bool,
     pub deploy: Option<Value>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub max_rework: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ProjectMapRow {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub project_id: String,
     pub project_gid: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub project_name: String,
     pub repo: Option<String>,
     pub role: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub is_default: i64,
     pub confidence: Option<String>,
     pub note: Option<String>,
@@ -244,15 +306,20 @@ pub struct ProjectMapRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct StagingDiff {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub repo: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub github: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub prod_branch: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub staging_branch: String,
     pub staging_head: Option<String>,
     pub ahead: Option<i64>,
     pub hotfixes: Option<i64>,
     pub via_ahead: Option<i64>,
     pub pipeline: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub verdict: String,
     pub oldest_at: Option<String>,
     pub items_json: Option<String>,
@@ -294,10 +361,14 @@ impl std::fmt::Display for VersionBump {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Release {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub id: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub day: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub repo: String,
     pub github: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub status: String,
     pub mode: Option<String>,
     pub ticket_gid: Option<String>,
@@ -318,16 +389,27 @@ pub struct Release {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct DevServer {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub gid: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub repo: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub path: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub port: u16,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub pid: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub log: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub cmd: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub started: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub alive: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub listening: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub tail: String,
 }
 
@@ -391,9 +473,13 @@ pub struct DevStartResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct DiffItem {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub kind: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub sha: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub date: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub author: String,
     pub number: Option<i64>,
     pub key: Option<String>,
@@ -407,24 +493,38 @@ pub struct DiffItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ReleasePrSummary {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub url: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub number: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub key: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct DashboardState {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub meta: StateMeta,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub staging_diffs: Vec<StagingDiff>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub tickets: Vec<Ticket>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub runs: Vec<Run>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub prs: Vec<PullRequest>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub staged_pr_urls: HashMap<String, Vec<String>>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub repos: Vec<RepoInfo>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub project_map: Vec<ProjectMapRow>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub releases: Vec<Release>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub dev_servers: Vec<DevServer>,
 }
 
@@ -832,4 +932,275 @@ pub enum ChatStreamEvent {
         event: String,
         data: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monitoring::{EventRow, EventsResponse};
+    use serde_json::json;
+
+    #[test]
+    fn dashboard_state_deserializes_explicit_null_fields_to_defaults() {
+        let payload = json!({
+            "meta": {
+                "last_sync": null,
+                "last_scan": null,
+                "settings": {},
+                "release_hold": null,
+                "next_release_at": null,
+                "rules": null,
+                "modes": null,
+                "last_diff_scan": null,
+                "repo_versions": null,
+                "version": {
+                    "current": null,
+                    "update": null
+                }
+            },
+            "tickets": [
+                {
+                    "gid": "ms:448",
+                    "key": null,
+                    "name": null,
+                    "url": null,
+                    "has_tag": null,
+                    "open_deps": null,
+                    "completed": null,
+                    "assigned": null,
+                    "stage": null,
+                    "skip": null
+                },
+                {
+                    "gid": "449",
+                    "key": "TOOTHPASTE-449",
+                    "name": "Fix null parsing",
+                    "url": "https://github.com/bini59/toothpaste/issues/449",
+                    "has_tag": 1,
+                    "open_deps": 0,
+                    "completed": 0,
+                    "assigned": 1,
+                    "stage": "in_progress",
+                    "skip": 0
+                }
+            ],
+            "runs": [
+                {
+                    "id": null,
+                    "ticket_gid": null,
+                    "repo": null,
+                    "worktree_name": null,
+                    "created_at": null,
+                    "updated_at": null
+                }
+            ],
+            "prs": [
+                {
+                    "ticket_gid": null,
+                    "repo": null,
+                    "url": null,
+                    "number": null,
+                    "state": null,
+                    "is_draft": null,
+                    "rework_count": null,
+                    "checks": {
+                        "state": null,
+                        "rows": [
+                            {
+                                "id": null,
+                                "name": null,
+                                "cmd": null,
+                                "status": null,
+                                "created_at": null
+                            }
+                        ],
+                        "gate": null
+                    }
+                }
+            ],
+            "staged_pr_urls": null,
+            "repos": [
+                {
+                    "name": null,
+                    "agent": {
+                        "tool": null,
+                        "model": null
+                    },
+                    "checks": null,
+                    "ci": null,
+                    "max_rework": null
+                }
+            ],
+            "project_map": [
+                {
+                    "project_id": null,
+                    "project_name": null,
+                    "is_default": null
+                }
+            ],
+            "staging_diffs": [
+                {
+                    "repo": null,
+                    "github": null,
+                    "prod_branch": null,
+                    "staging_branch": null,
+                    "verdict": null
+                }
+            ],
+            "releases": [
+                {
+                    "id": null,
+                    "day": null,
+                    "repo": null,
+                    "status": null
+                }
+            ],
+            "dev_servers": [
+                {
+                    "gid": null,
+                    "repo": null,
+                    "path": null,
+                    "port": null,
+                    "pid": null,
+                    "log": null,
+                    "cmd": null,
+                    "started": null,
+                    "alive": null,
+                    "listening": null,
+                    "tail": null
+                }
+            ]
+        });
+
+        let state: DashboardState =
+            serde_json::from_value(payload).expect("DashboardState should deserialize with nulls");
+
+        assert_eq!(state.tickets.len(), 2);
+        let ms_ticket = &state.tickets[0];
+        assert_eq!(ms_ticket.gid, "ms:448");
+        assert_eq!(ms_ticket.key, "");
+        assert_eq!(ms_ticket.name, "");
+        assert_eq!(ms_ticket.url, "");
+        assert_eq!(ms_ticket.has_tag, 0);
+        assert_eq!(ms_ticket.open_deps, 0);
+        assert_eq!(ms_ticket.completed, 0);
+        assert_eq!(ms_ticket.assigned, 0);
+        assert_eq!(ms_ticket.stage, "");
+        assert_eq!(ms_ticket.skip, 0);
+
+        let normal_ticket = &state.tickets[1];
+        assert_eq!(normal_ticket.key, "TOOTHPASTE-449");
+        assert_eq!(
+            normal_ticket.url,
+            "https://github.com/bini59/toothpaste/issues/449"
+        );
+        assert_eq!(normal_ticket.has_tag, 1);
+
+        assert_eq!(state.runs.len(), 1);
+        assert_eq!(state.runs[0].id, 0);
+        assert_eq!(state.runs[0].repo, "");
+        assert_eq!(state.runs[0].worktree_name, "");
+        assert_eq!(state.runs[0].created_at, "");
+        assert_eq!(state.runs[0].updated_at, "");
+
+        assert_eq!(state.prs.len(), 1);
+        assert_eq!(state.prs[0].repo, "");
+        assert_eq!(state.prs[0].state, "");
+        assert_eq!(state.prs[0].is_draft, 0);
+        assert_eq!(state.prs[0].number, 0);
+        assert_eq!(state.prs[0].rework_count, 0);
+        let checks = state.prs[0].checks.as_ref().expect("checks should exist");
+        assert_eq!(checks.state, "");
+        assert_eq!(checks.rows.len(), 1);
+        assert_eq!(checks.rows[0].name, "");
+
+        assert_eq!(state.project_map.len(), 1);
+        assert_eq!(state.project_map[0].project_id, "");
+        assert_eq!(state.project_map[0].project_name, "");
+        assert_eq!(state.project_map[0].is_default, 0);
+
+        assert_eq!(state.staging_diffs.len(), 1);
+        assert_eq!(state.staging_diffs[0].repo, "");
+        assert_eq!(state.staging_diffs[0].verdict, "");
+
+        assert_eq!(state.releases.len(), 1);
+        assert_eq!(state.releases[0].id, 0);
+        assert_eq!(state.releases[0].day, "");
+        assert_eq!(state.releases[0].repo, "");
+        assert_eq!(state.releases[0].status, "");
+
+        assert_eq!(state.dev_servers.len(), 1);
+        assert_eq!(state.dev_servers[0].port, 0);
+        assert!(!state.dev_servers[0].alive);
+
+        assert!(!state.meta.release_hold);
+        assert_eq!(state.meta.next_release_at, "");
+        assert_eq!(state.meta.version.current, "");
+    }
+
+    #[test]
+    fn reviews_events_and_nested_items_deserialize_null_and_omitted_fields() {
+        let reviews_resp: ReviewsResponse = serde_json::from_value(json!({
+            "reviews": [
+                {
+                    "id": null,
+                    "pr_url": null,
+                    "verdict": null,
+                    "summary": null,
+                    "body": null,
+                    "created_at": null
+                },
+                {}
+            ]
+        }))
+        .expect("ReviewsResponse should deserialize with nulls and omitted fields");
+        assert_eq!(reviews_resp.reviews.len(), 2);
+        assert_eq!(reviews_resp.reviews[0], Review::default());
+        assert_eq!(reviews_resp.reviews[1], Review::default());
+
+        let events_resp: EventsResponse = serde_json::from_value(json!({
+            "events": [
+                {
+                    "id": null,
+                    "ts": null,
+                    "kind": null,
+                    "message": null
+                },
+                {}
+            ]
+        }))
+        .expect("EventsResponse should deserialize with nulls and omitted fields");
+        assert_eq!(events_resp.events.len(), 2);
+        assert_eq!(events_resp.events[0], EventRow::default());
+        assert_eq!(events_resp.events[1], EventRow::default());
+
+        let diff_item: DiffItem = serde_json::from_value(json!({
+            "kind": null,
+            "sha": null,
+            "date": null,
+            "author": null
+        }))
+        .expect("DiffItem should deserialize with nulls");
+        assert_eq!(diff_item, DiffItem::default());
+
+        let rel_pr: ReleasePrSummary = serde_json::from_value(json!({
+            "url": null,
+            "number": null,
+            "key": null,
+            "title": null
+        }))
+        .expect("ReleasePrSummary should deserialize with nulls");
+        assert_eq!(rel_pr, ReleasePrSummary::default());
+
+        let empty_state: DashboardState = serde_json::from_value(json!({
+            "meta": null,
+            "tickets": null,
+            "runs": null,
+            "prs": null
+        }))
+        .expect("DashboardState should deserialize with top-level nulls");
+        assert!(empty_state.tickets.is_empty());
+        assert!(empty_state.runs.is_empty());
+        assert!(empty_state.prs.is_empty());
+    }
 }

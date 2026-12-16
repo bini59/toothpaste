@@ -9,7 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
-    Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+    Disableable as _, IconName, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
@@ -129,7 +129,6 @@ pub fn render_start_view(
                                     .child(
                                         Button::new("start-save-owner")
                                             .primary()
-                                            .small()
                                             .loading(st.start_name_saving)
                                             .label("저장")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -156,7 +155,6 @@ pub fn render_start_view(
                         onboard_web_url.map(|url| {
                             Button::new("start-open-projects-web")
                                 .primary()
-                                .small()
                                 .icon(IconName::ExternalLink)
                                 .label(if projects_count > 0 {
                                     "프로젝트 보기"
@@ -202,7 +200,6 @@ pub fn render_start_view(
                             .child(
                                 Button::new("start-go-board")
                                     .primary()
-                                    .small()
                                     .label("보드로 가기")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_route(
@@ -252,7 +249,6 @@ pub fn render_server_update_card(
                 h_flex().child(
                     Button::new("srv-upd-reload")
                         .secondary()
-                        .small()
                         .icon(IconName::RefreshCw)
                         .loading(st.server_update_loading)
                         .label("다시 불러오기")
@@ -343,7 +339,6 @@ pub fn render_server_update_card(
                     row.child(
                         Button::new("srv-upd-check-now")
                             .secondary()
-                            .small()
                             .icon(IconName::RefreshCw)
                             .loading(st.server_update_checking)
                             .label("지금 확인")
@@ -427,7 +422,6 @@ pub fn render_server_update_card(
                 h_flex().child(
                     Button::new("srv-upd-start")
                         .primary()
-                        .small()
                         .loading(running)
                         .disabled(running)
                         .label("서버 업데이트 실행")

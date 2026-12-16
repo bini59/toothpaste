@@ -1827,6 +1827,77 @@ async fn active_profile_session_isolates_streams_across_switches() {
     session.shutdown().await;
 }
 
+#[tokio::test]
+async fn active_profile_session_refreshes_meta_on_sse_reconnect() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let meta_calls = Arc::new(AtomicUsize::new(0));
+    let meta_calls_srv = meta_calls.clone();
+    let (url, _, _) = spawn_mock_server(move |req| match req.path.as_str() {
+        "/api/meta" => {
+            let n = meta_calls_srv.fetch_add(1, Ordering::SeqCst);
+            let version = if n == 0 { "v0.7.0" } else { "v0.7.1" };
+            MockReply::json(
+                200,
+                serde_json::json!({
+                    "name": "Server A",
+                    "version": version,
+                    "api_version": 1,
+                    "mode": "host",
+                    "capabilities": ["bearer_auth", "fetch_sse", "file_token"]
+                }),
+            )
+        }
+        "/api/state" => MockReply::json(200, serde_json::json!({"tickets": []})),
+        "/api/stream" => MockReply::sse(vec![
+            b"event: ready\ndata: {\"topics\":[\"state\"],\"version\":1}\n\n",
+        ]),
+        _ => MockReply::json(404, serde_json::json!({})),
+    })
+    .await;
+
+    let session = ActiveProfileSession::new().expect("session");
+    let mut rx = session.subscribe();
+
+    let input = MultiInboxProfileInput::new(
+        ServerProfile {
+            id: "srv-reconnect".to_string(),
+            name: "Reconnect".to_string(),
+            url,
+            color: ProfileColor::Primary,
+            login: None,
+            meta: None,
+            meta_legacy: false,
+        },
+        Some("tok-1".to_string()),
+    );
+    let gen_id = session.switch_profile(Some(input)).await;
+
+    let versions = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        let mut seen = Vec::new();
+        while seen.len() < 2 {
+            match rx.recv().await {
+                Ok(ActiveProfileStreamEvent::MetaUpdated {
+                    generation,
+                    profile_id,
+                    probe: ServerMetaProbe::Ok(meta),
+                }) if generation == gen_id && profile_id == "srv-reconnect" => {
+                    seen.push(meta.version);
+                }
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("stream closed: {e}"),
+            }
+        }
+        seen
+    })
+    .await
+    .expect("timed out waiting for reconnect MetaUpdated");
+
+    assert_eq!(versions, vec!["v0.7.0".to_string(), "v0.7.1".to_string()]);
+    session.shutdown().await;
+}
+
 #[test]
 fn ui_scale_normalization_stepping_and_persistence() {
     assert_eq!(normalize_ui_scale_percent(0), MIN_UI_SCALE_PERCENT);

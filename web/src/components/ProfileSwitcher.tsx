@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowUpCircle, Check, ChevronsUpDown, Pencil, Plus, Server } from "lucide-react";
+import { AlertTriangle, ArrowUpCircle, Check, ChevronsUpDown, Pencil, Plus, Server, Settings } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { formatProfileBadgeTooltip, type ProfileInboxState } from "../app/multiInbox";
 import { evaluateServerCapabilities, type CapabilityReport } from "../app/capabilities";
@@ -11,6 +11,13 @@ import {
 } from "../app/profiles";
 import { Badge, cn } from "../ui";
 
+type ConnectionDotState = "connected" | "reconnecting" | "disconnected";
+
+export interface ActiveConnectionStatus {
+  state: ConnectionDotState;
+  tooltip: string;
+}
+
 export interface ProfileSwitcherProps {
   profiles: ServerProfile[];
   activeProfile: ServerProfile;
@@ -18,6 +25,7 @@ export interface ProfileSwitcherProps {
   activeServerMeta?: ServerMeta | null;
   activeMetaLegacy?: boolean;
   appVersion?: string;
+  connectionStatus?: ActiveConnectionStatus;
   collapsed?: boolean;
   compact?: boolean;
   defaultOpen?: boolean;
@@ -53,6 +61,7 @@ export function ProfileSwitcher({
   activeServerMeta,
   activeMetaLegacy = false,
   appVersion,
+  connectionStatus,
   collapsed = false,
   compact = false,
   defaultOpen = false,
@@ -92,11 +101,18 @@ export function ProfileSwitcher({
     appVersion,
   );
   const activeIsFrontendOutdated = activeReport.status === "frontend_outdated";
-  const collapsedTitle = collapsed
-    ? activeReport.tooltip
-      ? `${activeTitle} (${activeHost}) · ${activeReport.tooltip}`
-      : `${activeTitle} (${activeHost})`
-    : activeReport.tooltip ?? undefined;
+  const collapsedTitleParts = [
+    collapsed ? `${activeTitle} (${activeHost})` : null,
+    connectionStatus?.tooltip ?? null,
+    activeReport.tooltip ?? null,
+  ].filter(Boolean);
+  const collapsedTitle = collapsedTitleParts.length > 0 ? collapsedTitleParts.join(" · ") : undefined;
+  const connectionDotColor =
+    connectionStatus?.state === "connected"
+      ? "bg-success-500"
+      : connectionStatus?.state === "reconnecting"
+        ? "bg-warning-500"
+        : "bg-danger-500";
 
   let anyUrgent = false;
   let otherTotal = 0;
@@ -169,6 +185,15 @@ export function ProfileSwitcher({
         <span className={cn("min-w-0 flex-1", collapsed && "lg:hidden")}>
           <span className="flex items-center gap-1.5">
             <span className="truncate text-xs font-semibold text-text-main">{activeTitle}</span>
+            {connectionStatus && (
+              <span
+                data-connection-status={connectionStatus.state}
+                role="img"
+                aria-label={connectionStatus.tooltip}
+                title={connectionStatus.tooltip}
+                className={cn("h-2 w-2 shrink-0 rounded-full", connectionDotColor)}
+              />
+            )}
             {activeReport.hasWarning && activeReport.shortBadgeLabel && (
               <Badge
                 status={activeIsFrontendOutdated ? "info" : "warning"}
@@ -359,6 +384,165 @@ export function ProfileSwitcher({
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+/** Build hover tooltip text for a profile switcher dot in the compact sidebar footer.
+ * @testonly */
+export function formatProfileDotTooltip(
+  profile: ServerProfile,
+  activeProfileId: string,
+  inboxState?: ProfileInboxState,
+): string {
+  const title = profileDisplayName(profile);
+  const isActive = profile.id === activeProfileId;
+  let statusText = "온라인";
+  if (inboxState?.status === "offline") {
+    statusText = "오프라인";
+  } else if (inboxState?.status === "unauthorized") {
+    statusText = inboxState.error === "인증 만료" ? "인증 만료" : "로그인 필요";
+  } else if (inboxState?.status === "online" && inboxState.badge) {
+    const badgeTooltip = formatProfileBadgeTooltip(inboxState.badge);
+    if (badgeTooltip) statusText = badgeTooltip;
+  } else if (inboxState?.status === "loading") {
+    statusText = "연결 중…";
+  } else if (inboxState?.status === "idle") {
+    statusText = "대기";
+  }
+  return isActive ? `${title} (현재) · ${statusText}` : `${title} · ${statusText}`;
+}
+
+export interface SidebarCompactFooterProps {
+  profiles: ServerProfile[];
+  activeProfile: ServerProfile;
+  profileInboxes?: Readonly<Record<string, ProfileInboxState>>;
+  settingsActive: boolean;
+  collapsed?: boolean;
+  onSelect: (id: string) => void;
+  onAdd: () => void;
+  onOpenSettings?: () => void;
+}
+
+/**
+ * Arc-style compact single-row sidebar footer:
+ * - Left: Settings icon button
+ * - Center: Server profile switcher dots (vivid active, muted inactive, alert indicators)
+ * - Right: Minimal `+` add profile icon button
+ */
+export function SidebarCompactFooter({
+  profiles,
+  activeProfile,
+  profileInboxes,
+  settingsActive,
+  collapsed = false,
+  onSelect,
+  onAdd,
+  onOpenSettings,
+}: SidebarCompactFooterProps) {
+  return (
+    <div
+      data-sidebar-compact-footer
+      className={cn(
+        "flex shrink-0 items-center justify-between gap-2 border-t border-border px-3 py-2",
+        collapsed && "lg:flex-col lg:gap-1.5 lg:px-1.5",
+      )}
+    >
+      <button
+        type="button"
+        aria-label="설정"
+        aria-current={settingsActive ? "page" : undefined}
+        title="설정"
+        onClick={() => {
+          if (typeof location !== "undefined") location.hash = "#settings";
+          onOpenSettings?.();
+        }}
+        data-footer-settings
+        className={cn(
+          "flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg transition-colors outline-none focus-visible:ring-2 focus-visible:ring-primary-200",
+          settingsActive
+            ? "bg-primary-50 text-primary-700"
+            : "text-text-muted hover:bg-grey-100 hover:text-text-main",
+        )}
+      >
+        <Settings className="h-4 w-4" aria-hidden="true" />
+      </button>
+
+      <div
+        role="group"
+        aria-label="서버 프로필 전환"
+        className={cn(
+          "flex min-w-0 flex-1 flex-wrap items-center justify-center gap-1",
+          collapsed && "lg:flex-col",
+        )}
+      >
+        {profiles.map((profile) => {
+          const style = PROFILE_COLOR_STYLES[profile.color] ?? PROFILE_COLOR_STYLES.primary;
+          const selected = profile.id === activeProfile.id;
+          const inboxState = profileInboxes?.[profile.id];
+          const badge = inboxState?.badge;
+          const tooltip = formatProfileDotTooltip(profile, activeProfile.id, inboxState);
+          const alertKind =
+            inboxState?.status === "online" && badge
+              ? badge.urgent > 0
+                ? "urgent"
+                : badge.action > 0
+                  ? "action"
+                  : badge.totalBadgeCount > 0
+                    ? "info"
+                    : null
+              : null;
+          return (
+            <button
+              key={profile.id}
+              type="button"
+              data-profile-dot={profile.id}
+              aria-pressed={selected}
+              aria-label={tooltip}
+              title={tooltip}
+              onClick={() => {
+                if (!selected) onSelect(profile.id);
+              }}
+              className="relative flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-grey-100 outline-none focus-visible:ring-2 focus-visible:ring-primary-200"
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "rounded-full transition-all",
+                  selected
+                    ? cn("h-2.5 w-2.5 ring-2", style.dot, style.ring)
+                    : cn("h-2 w-2", style.dotMuted),
+                )}
+              />
+              {alertKind && (
+                <span
+                  data-profile-dot-alert={alertKind}
+                  aria-hidden="true"
+                  className={cn(
+                    "absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full ring-1 ring-surface",
+                    alertKind === "urgent"
+                      ? "bg-danger-500"
+                      : alertKind === "action"
+                        ? "bg-warning-500"
+                        : "bg-info-500",
+                  )}
+                />
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      <button
+        type="button"
+        aria-label="서버 프로필 추가"
+        title="서버 프로필 추가"
+        onClick={onAdd}
+        data-footer-add-profile
+        className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-text-muted transition-colors hover:bg-grey-100 hover:text-text-main outline-none focus-visible:ring-2 focus-visible:ring-primary-200"
+      >
+        <Plus className="h-4 w-4" aria-hidden="true" />
+      </button>
     </div>
   );
 }

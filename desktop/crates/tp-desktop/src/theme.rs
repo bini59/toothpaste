@@ -28,22 +28,6 @@ pub enum ThemePreference {
 }
 
 impl ThemePreference {
-    pub fn next(self) -> Self {
-        match self {
-            Self::System => Self::Light,
-            Self::Light => Self::Dark,
-            Self::Dark => Self::System,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::System => "시스템 테마",
-            Self::Light => "라이트",
-            Self::Dark => "다크",
-        }
-    }
-
     pub fn is_dark(self, appearance: WindowAppearance) -> bool {
         match self {
             Self::System => matches!(
@@ -95,6 +79,8 @@ pub struct TpPalette {
 pub struct ProfileColorTokens {
     pub label: &'static str,
     pub dot: Hsla,
+    pub dot_muted: Hsla,
+    pub ring: Hsla,
     pub badge_bg: Hsla,
     pub badge_fg: Hsla,
 }
@@ -349,36 +335,48 @@ pub fn profile_color_tokens(palette: &TpPalette, color: ProfileColor) -> Profile
         ProfileColor::Primary => ProfileColorTokens {
             label: "인디고",
             dot: palette.primary,
+            dot_muted: palette.primary_scale.s200,
+            ring: palette.primary_scale.s300,
             badge_bg: palette.primary_scale.s100,
             badge_fg: palette.primary_scale.s800,
         },
         ProfileColor::Info => ProfileColorTokens {
             label: "스카이",
             dot: palette.info.s500,
+            dot_muted: palette.info.s200,
+            ring: palette.info.s300,
             badge_bg: palette.info.s100,
             badge_fg: palette.info.s800,
         },
         ProfileColor::Success => ProfileColorTokens {
             label: "에메랄드",
             dot: palette.success.s500,
+            dot_muted: palette.success.s200,
+            ring: palette.success.s300,
             badge_bg: palette.success.s100,
             badge_fg: palette.success.s800,
         },
         ProfileColor::Warning => ProfileColorTokens {
             label: "앰버",
             dot: palette.warning.s500,
+            dot_muted: palette.warning.s200,
+            ring: palette.warning.s300,
             badge_bg: palette.warning.s100,
             badge_fg: palette.warning.s800,
         },
         ProfileColor::Secondary => ProfileColorTokens {
             label: "플럼",
             dot: palette.secondary,
+            dot_muted: palette.secondary_scale.s200,
+            ring: palette.secondary_scale.s300,
             badge_bg: palette.secondary_scale.s100,
             badge_fg: palette.secondary_scale.s800,
         },
         ProfileColor::Danger => ProfileColorTokens {
             label: "코랄",
             dot: palette.danger.s500,
+            dot_muted: palette.danger.s200,
+            ring: palette.danger.s300,
             badge_bg: palette.danger.s100,
             badge_fg: palette.danger.s800,
         },

@@ -125,12 +125,36 @@ test("Milestones List filters empty teammate milestones and collapses completed/
     assert.match(doneOnlyHtml, /진행 중인 마일스톤이 없어요/);
     assert.match(doneOnlyHtml, /완료 · 닫힘 마일스톤/);
 
-    // Closed milestone detail hides 마일스톤 작업 완료 and dev 서버
+    // Closed milestone detail hides 마일스톤 작업 완료 and dev 서버, and adapts back link to history
     const noop = () => {};
     const actions = { onAssign: noop, onSkip: noop, onApprove: noop, onOverride: noop, onReply: noop, onDrop: noop, onMilestoneDone: noop, onReload: noop };
     const closedDetailHtml = renderToStaticMarkup(createElement(Milestones, { s, I, projects: null, sub: "notion:ms-closed", ...actions }));
     assert.match(closedDetailHtml, /닫힌 항목 B/);
+    assert.match(closedDetailHtml, /← 마일스톤 목록/);
     assert.doesNotMatch(closedDetailHtml, /<button[^>]*>마일스톤 작업 완료<\/button>|dev 서버/);
+
+    const withBackDetailHtml = renderToStaticMarkup(createElement(Milestones, { s, I, projects: null, sub: "notion:ms-closed", canGoBack: true, ...actions }));
+    assert.match(withBackDetailHtml, /← 돌아가기/);
+
+    const missingDirectHtml = renderToStaticMarkup(createElement(Milestones, { s, I, projects: null, sub: "notion:missing", canGoBack: false, ...actions }));
+    assert.match(missingDirectHtml, />목록으로<\/a>/);
+    const missingWithBackHtml = renderToStaticMarkup(createElement(Milestones, { s, I, projects: null, sub: "notion:missing", canGoBack: true, ...actions }));
+    assert.match(missingWithBackHtml, />돌아가기<\/button>/);
+
+    const { milestoneBackLabel, navigateMilestoneBack } = await vite.ssrLoadModule("/src/views/Milestones.tsx");
+    assert.equal(milestoneBackLabel(false), "← 마일스톤 목록");
+    assert.equal(milestoneBackLabel(true), "← 돌아가기");
+
+    const navEvents = [];
+    assert.equal(
+      navigateMilestoneBack(false, () => navEvents.push("back"), () => navEvents.push("list")),
+      "list",
+    );
+    assert.equal(
+      navigateMilestoneBack(true, () => navEvents.push("back"), () => navEvents.push("list")),
+      "back",
+    );
+    assert.deepEqual(navEvents, ["list", "back"]);
 
     // Other-assignee unfinished subtasks warning renders count, items, assignees, status, and confirmation actions
     const { OtherSubtasksWarning } = await vite.ssrLoadModule("/src/views/Milestones.tsx");

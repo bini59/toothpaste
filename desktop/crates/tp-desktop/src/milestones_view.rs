@@ -21,8 +21,8 @@ use std::collections::HashMap;
 use tp_core::{
     DashboardState, DevCheck, DevConflict, DevServer, ExternalMilestoneSubtask, MILESTONE_COLUMNS,
     MilestoneData, Project, ServerProfile, Ticket, build_milestones_snapshot,
-    dev_server_url_for_base, encode_hash_segment, find_milestone, milestone_column_tone,
-    profile_web_url, short_milestone_repo, stage_meta,
+    dev_server_url_for_base, find_milestone, milestone_column_tone,
+    short_milestone_repo, stage_meta,
 };
 
 #[derive(Debug, Clone)]
@@ -94,12 +94,6 @@ pub fn render_milestones_view(
         );
     }
 
-    let ms_hash = match scoped_project {
-        Some(p) => format!("#projects/{}/milestones", encode_hash_segment(&p.id)),
-        None => "#milestones".to_string(),
-    };
-    let web_url = profile.map(|p| profile_web_url(p, Some(&ms_hash)));
-
     let header = scoped_project.is_none().then(|| {
         h_flex()
             .w_full()
@@ -136,18 +130,7 @@ pub fn render_milestones_view(
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_board_state(cx);
                             })),
-                    )
-                    .when_some(web_url, |row, url| {
-                        row.child(
-                            Button::new("ms-open-web")
-                                .primary()
-                                .icon(IconName::ExternalLink)
-                                .label("웹에서 열기")
-                                .on_click(move |_, _, cx| {
-                                    cx.open_url(&url);
-                                }),
-                        )
-                    }),
+                    ),
             )
     });
 
@@ -473,8 +456,6 @@ fn render_milestone_detail(
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
-    let ms_hash = format!("#milestones/{}", encode_hash_segment(milestone_gid));
-    let web_url = profile.map(|p| profile_web_url(p, Some(&ms_hash)));
 
     let top_bar = h_flex()
         .w_full()
@@ -490,14 +471,9 @@ fn render_milestone_detail(
                     Button::new("ms-back-list")
                         .ghost()
                         .small()
-                        .label("← 마일스톤 목록")
+                        .label(shell.milestone_detail_back_label())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_route(
-                                NavRoute::Milestones {
-                                    milestone_gid: None,
-                                },
-                                cx,
-                            );
+                            this.navigate_back_from_milestone_detail(cx);
                         })),
                 )
                 .when_some(profile, |row, p| {
@@ -511,7 +487,6 @@ fn render_milestone_detail(
                 .child(
                     Button::new("ms-detail-refresh")
                         .secondary()
-                        .small()
                         .icon(IconName::RefreshCw)
                         .loading(shell.board_state.refreshing)
                         .disabled(shell.board_state.refreshing)
@@ -519,19 +494,7 @@ fn render_milestone_detail(
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.refresh_board_state(cx);
                         })),
-                )
-                .when_some(web_url, |row, url| {
-                    row.child(
-                        Button::new("ms-detail-web")
-                            .primary()
-                            .small()
-                            .icon(IconName::ExternalLink)
-                            .label("웹에서 열기")
-                            .on_click(move |_, _, cx| {
-                                cx.open_url(&url);
-                            }),
-                    )
-                }),
+                ),
         );
 
     let Some(dashboard) = shell.dashboard_state.as_ref() else {
@@ -643,7 +606,6 @@ fn render_milestone_detail(
                         t,
                         dashboard,
                         &shell.chat_state.projects,
-                        profile,
                         &shell.board_state,
                         false,
                         false,
@@ -742,7 +704,6 @@ fn render_milestone_detail(
                     ticket,
                     dashboard,
                     &shell.chat_state.projects,
-                    profile,
                     &shell.board_state,
                     false,
                     false,
@@ -919,7 +880,6 @@ fn render_done_controls(
             .child(
                 Button::new("ms-done-cancel")
                     .secondary()
-                    .small()
                     .loading(busy)
                     .disabled(busy)
                     .label("취소")
@@ -938,7 +898,6 @@ fn render_done_controls(
             .child(
                 Button::new("ms-done-disabled")
                     .primary()
-                    .small()
                     .disabled(true)
                     .label("마일스톤 작업 완료"),
             )
@@ -978,7 +937,6 @@ fn render_done_controls(
                     .child(
                         Button::new("ms-done-confirm")
                             .primary()
-                            .small()
                             .loading(busy)
                             .disabled(busy)
                             .label("작업 완료")
@@ -989,7 +947,6 @@ fn render_done_controls(
                     .child(
                         Button::new("ms-done-confirm-cancel")
                             .secondary()
-                            .small()
                             .disabled(busy)
                             .label("취소")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1004,7 +961,6 @@ fn render_done_controls(
     let parent_gid = m.gid.clone();
     Button::new("ms-done-trigger")
         .primary()
-        .small()
         .loading(busy)
         .disabled(busy)
         .icon(IconName::Check)
@@ -1269,7 +1225,6 @@ fn render_dev_server_panel(
                     .child(
                         Button::new(("dev-stop", idx))
                             .secondary()
-                            .small()
                             .loading(busy == Some("stop"))
                             .disabled(busy.is_some())
                             .label(if d.alive { "중지" } else { "지우기" })
@@ -1281,7 +1236,6 @@ fn render_dev_server_panel(
                         row.child(
                             Button::new(("dev-restart", idx))
                                 .primary()
-                                .small()
                                 .loading(busy == Some("check"))
                                 .disabled(busy.is_some())
                                 .label("다시 띄우기")
@@ -1307,7 +1261,6 @@ fn render_dev_server_panel(
         let gid_check = ticket.gid.clone();
         Button::new(("dev-check-btn", idx))
             .primary()
-            .small()
             .loading(busy == Some("check"))
             .disabled(busy.is_some())
             .label("dev 서버 띄우기")
@@ -1523,7 +1476,6 @@ fn render_dev_preflight(
                                 .child(
                                     Button::new(("dev-kill-confirm", idx))
                                         .danger()
-                                        .small()
                                         .loading(busy == Some("kill"))
                                         .disabled(busy.is_some())
                                         .label("종료하고 띄우기")
@@ -1539,7 +1491,6 @@ fn render_dev_preflight(
                                 .child(
                                     Button::new(("dev-kill-cancel", idx))
                                         .secondary()
-                                        .small()
                                         .label("취소")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(p) =
@@ -1557,7 +1508,6 @@ fn render_dev_preflight(
                 conflict_box = conflict_box.child(
                     Button::new(("dev-kill-ask", idx))
                         .secondary()
-                        .small()
                         .disabled(busy.is_some())
                         .label(format!("기존 프로세스 죽이고 {}에 띄우기", c.port))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1585,7 +1535,6 @@ fn render_dev_preflight(
                 } else {
                     Button::new(("dev-port-edit", idx))
                         .secondary()
-                        .small()
                         .disabled(check.fixed)
                         .label(if panel.alt_port_text.is_empty() {
                             free_port.to_string()
@@ -1600,7 +1549,6 @@ fn render_dev_preflight(
                 .child(
                     Button::new(("dev-alt-start", idx))
                         .primary()
-                        .small()
                         .loading(busy == Some("start"))
                         .disabled(busy.is_some() || check.fixed || parsed_port.is_none())
                         .label("다른 포트에 띄우기")
@@ -1627,7 +1575,6 @@ fn render_dev_preflight(
         col = col.child(
             Button::new(("dev-start-btn", idx))
                 .primary()
-                .small()
                 .loading(busy == Some("start"))
                 .disabled(busy.is_some())
                 .label(format!("{} 포트에 띄우기", check.port))

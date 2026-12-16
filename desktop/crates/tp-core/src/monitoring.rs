@@ -1013,11 +1013,15 @@ pub fn bucket_compactions(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct EventRow {
+    #[serde(deserialize_with = "crate::types::deserialize_null_default")]
     pub id: i64,
+    #[serde(deserialize_with = "crate::types::deserialize_null_default")]
     pub ts: String,
+    #[serde(deserialize_with = "crate::types::deserialize_null_default")]
     pub kind: String,
     pub ticket_gid: Option<String>,
     pub actor: Option<String>,
+    #[serde(deserialize_with = "crate::types::deserialize_null_default")]
     pub message: String,
     pub tick_id: Option<String>,
     pub run_id: Option<i64>,
@@ -1027,6 +1031,7 @@ pub struct EventRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct EventsResponse {
+    #[serde(deserialize_with = "crate::types::deserialize_null_default")]
     pub events: Vec<EventRow>,
 }
 

@@ -192,43 +192,43 @@ async fn run_active_session_worker(
 
     let mut effective_meta = input.profile.meta.clone();
     let mut effective_legacy = input.profile.meta_legacy;
-
-    if let Ok(probe) = client.fetch_meta().await {
-        if !is_alive() {
-            return;
-        }
-        match &probe {
-            ServerMetaProbe::Ok(meta) => {
-                effective_meta = Some(meta.clone());
-                effective_legacy = false;
-            }
-            ServerMetaProbe::Legacy => {
-                effective_meta = None;
-                effective_legacy = true;
-            }
-        }
-        let _ = tx.send(ActiveProfileStreamEvent::MetaUpdated {
-            generation: my_gen,
-            profile_id: id.clone(),
-            probe,
-        });
-    }
-
-    let caps = evaluate_server_capabilities(
-        effective_meta.as_ref(),
-        &EvaluateCapabilitiesOptions {
-            is_remote: !input.profile.is_loopback(),
-            meta_legacy: effective_legacy,
-            ..EvaluateCapabilitiesOptions::default()
-        },
-    );
-    let supports_sse = caps.supports_fetch_sse;
     let mut backoff = Duration::from_secs(2);
 
     loop {
         if !is_alive() {
             return;
         }
+
+        if let Ok(probe) = client.fetch_meta().await {
+            if !is_alive() {
+                return;
+            }
+            match &probe {
+                ServerMetaProbe::Ok(meta) => {
+                    effective_meta = Some(meta.clone());
+                    effective_legacy = false;
+                }
+                ServerMetaProbe::Legacy => {
+                    effective_meta = None;
+                    effective_legacy = true;
+                }
+            }
+            let _ = tx.send(ActiveProfileStreamEvent::MetaUpdated {
+                generation: my_gen,
+                profile_id: id.clone(),
+                probe,
+            });
+        }
+
+        let caps = evaluate_server_capabilities(
+            effective_meta.as_ref(),
+            &EvaluateCapabilitiesOptions {
+                is_remote: !input.profile.is_loopback(),
+                meta_legacy: effective_legacy,
+                ..EvaluateCapabilitiesOptions::default()
+            },
+        );
+        let supports_sse = caps.supports_fetch_sse;
 
         match client.fetch_state().await {
             Ok(state) => {

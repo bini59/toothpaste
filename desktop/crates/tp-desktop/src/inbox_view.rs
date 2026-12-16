@@ -157,7 +157,6 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
                         .child(
                             Button::new("inbox-refresh")
                                 .ghost()
-                                .small()
                                 .icon(IconName::RefreshCw)
                                 .label("새로고침")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -302,12 +301,12 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
             )
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .items_center()
                     .child(
                         Button::new("confirm-read-non-urgent")
                             .primary()
-                            .small()
                             .disabled(state.busy || !has_non_urgent)
                             .label("긴급 제외하고 읽음")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -317,7 +316,6 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
                     .child(
                         Button::new("confirm-read-including-urgent")
                             .secondary()
-                            .small()
                             .disabled(state.busy)
                             .label("긴급 포함 모두 읽음")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -327,7 +325,6 @@ pub fn render_inbox_view(shell: &DesktopShell, cx: &mut Context<DesktopShell>) -
                     .child(
                         Button::new("confirm-read-cancel")
                             .ghost()
-                            .small()
                             .disabled(state.busy)
                             .label("취소")
                             .on_click(cx.listener(|this, _, _, cx| {
