@@ -1154,6 +1154,8 @@ pub fn chat_bubble_alignment(role: &str) -> ChatBubbleAlignment {
     }
 }
 
+const SCROLL_METRIC_EPSILON_PX: f32 = 1.0;
+
 /// Return whether the GPUI scroll container (`offset_y <= 0`, `max_offset_y >= 0`) is
 /// within [`CHAT_SCROLL_PIN_THRESHOLD_PX`] of the bottom.
 pub fn is_timeline_near_bottom(offset_y: f32, max_offset_y: f32) -> bool {
@@ -1176,8 +1178,9 @@ pub enum ChatScrollAction {
 }
 
 /// Tracks auto-scroll pinning for the project chat timeline across initial loads,
-/// live streaming updates, fallback polling, and short↔long conversation switches.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// live streaming updates, fallback polling, async layout expansion, and
+/// short↔long conversation switches.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChatScrollTracker {
     conversation_id: Option<String>,
     pinned_to_bottom: bool,
@@ -1185,6 +1188,8 @@ pub struct ChatScrollTracker {
     pending_scroll_to_bottom: bool,
     last_message_count: usize,
     last_live_active: bool,
+    last_offset_y: Option<f32>,
+    last_max_offset_y: Option<f32>,
 }
 
 impl Default for ChatScrollTracker {
@@ -1202,6 +1207,8 @@ impl ChatScrollTracker {
             pending_scroll_to_bottom: false,
             last_message_count: 0,
             last_live_active: false,
+            last_offset_y: None,
+            last_max_offset_y: None,
         }
     }
 
@@ -1220,10 +1227,44 @@ impl ChatScrollTracker {
     }
 
     fn sync_pin_from_scroll(&mut self, offset_y: f32, max_offset_y: f32) {
-        if self.pending_scroll_to_bottom {
+        if self.pending_scroll_to_bottom || self.awaiting_initial_load {
             return;
         }
-        self.pinned_to_bottom = is_timeline_near_bottom(offset_y, max_offset_y);
+        if !offset_y.is_finite() || !max_offset_y.is_finite() {
+            return;
+        }
+        if is_timeline_near_bottom(offset_y, max_offset_y) {
+            self.pinned_to_bottom = true;
+            return;
+        }
+        let content_grew_without_user_scroll_up = self.pinned_to_bottom
+            && self
+                .last_max_offset_y
+                .is_some_and(|prev_max| max_offset_y > prev_max + SCROLL_METRIC_EPSILON_PX)
+            && self
+                .last_offset_y
+                .is_some_and(|prev_off| offset_y <= prev_off + SCROLL_METRIC_EPSILON_PX);
+        if !content_grew_without_user_scroll_up {
+            self.pinned_to_bottom = false;
+        }
+    }
+
+    /// Record that the user entered the project chat view from another route/tab.
+    /// Re-pins to bottom and resets cached layout metrics because the scroll container
+    /// is mounting fresh.
+    pub fn on_chat_entered(&mut self, has_loaded_thread: bool) -> ChatScrollAction {
+        self.pinned_to_bottom = true;
+        self.last_offset_y = None;
+        self.last_max_offset_y = None;
+        if has_loaded_thread {
+            self.awaiting_initial_load = false;
+            self.pending_scroll_to_bottom = true;
+            ChatScrollAction::ScrollToBottom
+        } else {
+            self.awaiting_initial_load = true;
+            self.pending_scroll_to_bottom = false;
+            ChatScrollAction::ResetToTop
+        }
     }
 
     /// Record that a conversation was selected. If the conversation changed, reset
@@ -1238,6 +1279,8 @@ impl ChatScrollTracker {
         self.pending_scroll_to_bottom = false;
         self.last_message_count = 0;
         self.last_live_active = false;
+        self.last_offset_y = None;
+        self.last_max_offset_y = None;
         ChatScrollAction::ResetToTop
     }
 
@@ -1258,6 +1301,8 @@ impl ChatScrollTracker {
             self.pending_scroll_to_bottom = true;
             self.last_message_count = message_count;
             self.last_live_active = is_busy;
+            self.last_offset_y = None;
+            self.last_max_offset_y = None;
             return ChatScrollAction::ScrollToBottom;
         }
 
@@ -1274,6 +1319,62 @@ impl ChatScrollTracker {
         } else {
             ChatScrollAction::KeepPosition
         }
+    }
+
+    /// Observe the timeline container's post-layout scroll metrics after prepaint.
+    ///
+    /// In GPUI, markdown `TextView` blocks (long prose, tables, code blocks, inline code)
+    /// and async attachments can increase `max_offset_y` on frames *after* the initial
+    /// `ScrollHandle::scroll_to_bottom()` was consumed. When `pinned_to_bottom` is true
+    /// and content grew without the user scrolling upward, this re-arms bottom-scrolling;
+    /// when the user scrolls up, it unpins and preserves reading position.
+    pub fn on_layout_metrics(&mut self, offset_y: f32, max_offset_y: f32) -> ChatScrollAction {
+        if !offset_y.is_finite() || !max_offset_y.is_finite() {
+            return ChatScrollAction::KeepPosition;
+        }
+        if self.awaiting_initial_load {
+            return ChatScrollAction::KeepPosition;
+        }
+
+        let prev_offset = self.last_offset_y;
+        let prev_max = self.last_max_offset_y;
+        let distance_from_bottom = if max_offset_y <= 0.0 {
+            0.0
+        } else {
+            (max_offset_y + offset_y).max(0.0)
+        };
+        let near_bottom = is_timeline_near_bottom(offset_y, max_offset_y);
+        let user_scrolled_up =
+            prev_offset.is_some_and(|prev| offset_y > prev + SCROLL_METRIC_EPSILON_PX);
+        let content_grew =
+            prev_max.is_some_and(|prev| max_offset_y > prev + SCROLL_METRIC_EPSILON_PX);
+        let initial_overflow_observation =
+            prev_max.is_none() && max_offset_y > SCROLL_METRIC_EPSILON_PX;
+
+        self.last_offset_y = Some(offset_y);
+        self.last_max_offset_y = Some(max_offset_y);
+
+        if self.pending_scroll_to_bottom {
+            self.pinned_to_bottom = true;
+            if distance_from_bottom <= SCROLL_METRIC_EPSILON_PX {
+                return ChatScrollAction::KeepPosition;
+            }
+            return ChatScrollAction::ScrollToBottom;
+        }
+
+        if self.pinned_to_bottom
+            && !user_scrolled_up
+            && (content_grew || initial_overflow_observation)
+        {
+            if distance_from_bottom > SCROLL_METRIC_EPSILON_PX {
+                self.pending_scroll_to_bottom = true;
+                return ChatScrollAction::ScrollToBottom;
+            }
+            return ChatScrollAction::KeepPosition;
+        }
+
+        self.pinned_to_bottom = near_bottom;
+        ChatScrollAction::KeepPosition
     }
 
     /// Record that the user sent a new message; always re-pin and scroll to bottom.
@@ -1845,6 +1946,102 @@ mod tests {
         assert_eq!(tracker.reset(), ChatScrollAction::ResetToTop);
         assert!(tracker.is_pinned_to_bottom());
         assert!(!tracker.has_pending_scroll_to_bottom());
+    }
+
+    #[test]
+    fn scroll_tracker_follows_async_layout_expansion_and_reentry_without_yanking_scrolled_up_user()
+    {
+        let mut tracker = ChatScrollTracker::new();
+
+        // 1. Enter chat and load a long conversation whose TextView markdown/tables
+        //    initially measure smaller on Frame 1, then expand asynchronously on Frame 2 & 3.
+        assert_eq!(tracker.on_chat_entered(false), ChatScrollAction::ResetToTop);
+        assert_eq!(
+            tracker.on_conversation_selected("conv-rich"),
+            ChatScrollAction::ResetToTop
+        );
+        // Prepaint while still loading must not disturb initial-load arming.
+        assert_eq!(
+            tracker.on_layout_metrics(0.0, 0.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert_eq!(
+            tracker.on_thread_loaded("conv-rich", 25, false, 0.0, 0.0),
+            ChatScrollAction::ScrollToBottom
+        );
+        assert!(tracker.take_pending_scroll_to_bottom());
+
+        // Frame 1: initial scroll_to_bottom lands at partial height (300px).
+        assert_eq!(
+            tracker.on_layout_metrics(-300.0, 300.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert!(tracker.is_pinned_to_bottom());
+
+        // Frame 2: TextView async markdown/table parsing expands max_offset_y to 3200px
+        // while offset_y stays at -300px -> must re-arm ScrollToBottom.
+        assert_eq!(
+            tracker.on_layout_metrics(-300.0, 3_200.0),
+            ChatScrollAction::ScrollToBottom
+        );
+        assert!(tracker.is_pinned_to_bottom());
+        assert!(tracker.take_pending_scroll_to_bottom());
+
+        // Frame 3: scroll_to_bottom lands at -3200px -> settles with KeepPosition.
+        assert_eq!(
+            tracker.on_layout_metrics(-3_200.0, 3_200.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert!(!tracker.has_pending_scroll_to_bottom());
+
+        // Frame 4: small incremental growth (< 64px) while pinned still snaps cleanly to bottom.
+        assert_eq!(
+            tracker.on_layout_metrics(-3_200.0, 3_240.0),
+            ChatScrollAction::ScrollToBottom
+        );
+        assert!(tracker.take_pending_scroll_to_bottom());
+        assert_eq!(
+            tracker.on_layout_metrics(-3_240.0, 3_240.0),
+            ChatScrollAction::KeepPosition
+        );
+
+        // 2. User scrolls up to read earlier messages -> unpins and holds position even when
+        //    streaming/images grow max_offset_y further.
+        assert_eq!(
+            tracker.on_layout_metrics(-1_500.0, 3_240.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert!(!tracker.is_pinned_to_bottom());
+        assert_eq!(
+            tracker.on_layout_metrics(-1_500.0, 3_800.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert_eq!(
+            tracker.on_stream_update(-1_500.0, 3_900.0),
+            ChatScrollAction::KeepPosition
+        );
+        assert!(!tracker.is_pinned_to_bottom());
+
+        // 3. Leave chat tab (e.g. Board) and re-enter chat with cached thread -> must re-pin
+        //    and scroll to bottom even if previously scrolled up.
+        assert_eq!(
+            tracker.on_chat_entered(true),
+            ChatScrollAction::ScrollToBottom
+        );
+        assert!(tracker.is_pinned_to_bottom());
+        assert!(tracker.take_pending_scroll_to_bottom());
+        // If Frame 1 mounts with a retained non-zero scrolled-up offset (-1500, 3900)
+        // before scroll_to_bottom takes effect, layout metrics must re-trigger
+        // ScrollToBottom and then terminate once landed.
+        assert_eq!(
+            tracker.on_layout_metrics(-1_500.0, 3_900.0),
+            ChatScrollAction::ScrollToBottom
+        );
+        assert!(tracker.take_pending_scroll_to_bottom());
+        assert_eq!(
+            tracker.on_layout_metrics(-3_900.0, 3_900.0),
+            ChatScrollAction::KeepPosition
+        );
     }
 
     fn sample_attachment(name: &str, bytes: &[u8]) -> DraftAttachment {
