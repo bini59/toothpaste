@@ -508,7 +508,6 @@ fn render_all_deploy_button(
     Some(
         Button::new((ask_id_prefix, idx))
             .secondary()
-            .small()
             .disabled(busy_all)
             .label("staging 전체 → prod")
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -667,7 +666,6 @@ where
             .child(
                 Button::new((id_prefix, idx * 10 + 8))
                     .primary()
-                    .small()
                     .disabled(disabled)
                     .label(confirm_label)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -677,7 +675,6 @@ where
             .child(
                 Button::new((id_prefix, idx * 10 + 9))
                     .secondary()
-                    .small()
                     .label("취소")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.release_state.confirm_action = None;
@@ -1273,7 +1270,6 @@ fn render_live_releases_section(
                             .child(
                                 Button::new(("live-cancel-ok", idx))
                                     .danger()
-                                    .small()
                                     .disabled(rel_state.busy)
                                     .label(if r.mode.is_some() {
                                         "요청 취소"
@@ -1287,7 +1283,6 @@ fn render_live_releases_section(
                             .child(
                                 Button::new(("live-cancel-no", idx))
                                     .secondary()
-                                    .small()
                                     .label("닫기")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.release_state.confirm_action = None;
@@ -1299,7 +1294,6 @@ fn render_live_releases_section(
             } else {
                 Button::new(("live-cancel-ask", idx))
                     .secondary()
-                    .small()
                     .disabled(rel_state.busy)
                     .label("취소")
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1659,7 +1653,6 @@ fn render_ticket_deploy_actions(
                 buttons.push(
                     Button::new(("rel-stg-ask", idx))
                         .secondary()
-                        .small()
                         .disabled(busy)
                         .label(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1733,7 +1726,6 @@ fn render_ticket_deploy_actions(
                 buttons.push(
                     Button::new(("rel-dir-ask", idx))
                         .primary()
-                        .small()
                         .disabled(busy)
                         .label("prod 직행")
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1818,7 +1810,6 @@ fn render_ticket_deploy_actions(
             buttons.push(
                 Button::new(("rel-pro-ask", idx))
                     .primary()
-                    .small()
                     .disabled(busy)
                     .label("prod 반영")
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2073,7 +2064,6 @@ fn render_train_section(
                     .child(
                         Button::new("release-hold-confirm")
                             .primary()
-                            .small()
                             .disabled(rel_state.busy)
                             .label(if hold { "보류 해제" } else { "보류" })
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2083,7 +2073,6 @@ fn render_train_section(
                     .child(
                         Button::new("release-hold-cancel")
                             .secondary()
-                            .small()
                             .label("취소")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.release_state.confirm_action = None;
@@ -2098,7 +2087,7 @@ fn render_train_section(
         } else {
             Button::new("release-hold-ask").secondary()
         };
-        btn.small()
+        btn
             .disabled(rel_state.busy)
             .label(if hold { "보류 해제" } else { "배포 보류" })
             .on_click(cx.listener(move |this, _, _, cx| {

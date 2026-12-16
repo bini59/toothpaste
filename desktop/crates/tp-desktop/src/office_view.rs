@@ -85,13 +85,13 @@ pub fn render_office_view(
         )
         .child(
             h_flex()
+                .flex_wrap()
                 .gap_2()
                 .items_center()
                 .child(
                     Button::new("office-refresh")
                         .icon(IconName::RefreshCw)
                         .label("새로고침")
-                        .small()
                         .ghost()
                         .disabled(shell.monitoring_state.tick_automations_loading)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -101,7 +101,6 @@ pub fn render_office_view(
                 .child(
                     Button::new("office-open-release")
                         .label("배포 페이지")
-                        .small()
                         .outline()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_route(NavRoute::Release, cx);
@@ -192,7 +191,7 @@ pub fn render_office_view(
             bar = bar.child(
                 Button::new(("office-flag", idx))
                     .label(format!("{} · {}", flag.key, flag.reason))
-                    .xsmall()
+                    .small()
                     .outline()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.office_state.selected_ticket_gid = Some(gid.clone());
@@ -204,10 +203,10 @@ pub fn render_office_view(
     };
 
     // Repo filter chips
-    let mut repo_filter_bar = h_flex().w_full().flex_wrap().items_center().gap_1p5().child(
+    let mut repo_filter_bar = h_flex().w_full().flex_wrap().items_center().gap_2().child(
         Button::new("office-repo-all")
             .label("전체 레포")
-            .xsmall()
+            .small()
             .map(|b| {
                 if st.repo_filter.is_empty() {
                     b.primary()
@@ -226,7 +225,7 @@ pub fn render_office_view(
         repo_filter_bar = repo_filter_bar.child(
             Button::new(SharedString::from(format!("office-repo-{}", rl.name)))
                 .label(format!("{} ({})", rl.name, rl.total_active()))
-                .xsmall()
+                .small()
                 .map(|b| if active { b.primary() } else { b.outline() })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.office_state.repo_filter = rname.clone();
@@ -717,10 +716,12 @@ fn render_selected_ticket_detail(
                 .w_full()
                 .items_center()
                 .justify_between()
+                .flex_wrap()
                 .gap_2()
                 .child(
                     h_flex()
                         .items_center()
+                        .flex_wrap()
                         .gap_2()
                         .child(
                             div()
@@ -733,11 +734,12 @@ fn render_selected_ticket_detail(
                 )
                 .child(
                     h_flex()
-                        .gap_1p5()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
                         .child(
                             Button::new("office-detail-board")
                                 .label("보드에서 열기")
-                                .xsmall()
                                 .primary()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_route(
@@ -755,7 +757,6 @@ fn render_selected_ticket_detail(
                                 Button::new("office-detail-pr")
                                     .icon(IconName::ExternalLink)
                                     .label(format!("PR #{}", item.pr_number.unwrap_or(0)))
-                                    .xsmall()
                                     .outline()
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.open_url(&url);
@@ -767,7 +768,7 @@ fn render_selected_ticket_detail(
                                 Button::new("office-detail-url")
                                     .icon(IconName::ExternalLink)
                                     .label("티켓 열기")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.open_url(&url);
@@ -777,7 +778,7 @@ fn render_selected_ticket_detail(
                         .child(
                             Button::new("office-detail-close")
                                 .icon(IconName::Close)
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.office_state.selected_ticket_gid = None;

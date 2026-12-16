@@ -219,7 +219,7 @@ pub fn render_monitoring_view(
         .w_full()
         .flex_wrap()
         .items_center()
-        .gap_1p5()
+        .gap_2()
         .pb_3()
         .border_b_1()
         .border_color(palette.border);
@@ -228,7 +228,6 @@ pub fn render_monitoring_view(
         top_nav = top_nav.child(
             Button::new(("mon-nav", sec as usize))
                 .label(label)
-                .small()
                 .map(|b| if active { b.primary() } else { b.ghost() })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_monitoring(sec, cx);
@@ -329,7 +328,7 @@ fn render_monitoring_hub(palette: &TpPalette, cx: &mut Context<DesktopShell>) ->
                                 )
                                 .child(
                                     Icon::new(IconName::ChevronRight)
-                                        .xsmall()
+                                        .small()
                                         .text_color(palette.text_muted),
                                 ),
                         )
@@ -402,13 +401,13 @@ fn render_metrics_section(
         .when(tab != MetricsSubTab::ChatCompactions, |row| {
             row.child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .items_center()
                     .child(
                         Button::new("metrics-refresh")
                             .icon(IconName::RefreshCw)
                             .label("새로고침")
-                            .small()
                             .ghost()
                             .disabled(st.metrics_loading || st.comparison_loading)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -423,7 +422,6 @@ fn render_metrics_section(
                         Button::new("metrics-mark-open")
                             .icon(IconName::Plus)
                             .label("시점 기록")
-                            .small()
                             .primary()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.monitoring_state.mark_modal_open = true;
@@ -434,14 +432,13 @@ fn render_metrics_section(
             )
         });
 
-    let mut sub_tabs = h_flex().w_full().flex_wrap().gap_1p5();
+    let mut sub_tabs = h_flex().w_full().flex_wrap().gap_2();
     for t in MetricsSubTab::ALL {
         let active = *t == tab;
         let next = *t;
         sub_tabs = sub_tabs.child(
             Button::new(("metrics-tab", next as usize))
                 .label(next.label())
-                .small()
                 .map(|b| if active { b.primary() } else { b.outline() })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.monitoring_state.metrics_tab = next;
@@ -495,14 +492,14 @@ fn render_pipeline_metrics_tab(
     });
 
     let mut filter_bar = h_flex().w_full().flex_wrap().items_center().gap_3();
-    let mut tool_group = h_flex().gap_1();
+    let mut tool_group = h_flex().flex_wrap().gap_1p5();
     for tool in MetricsToolFilter::ALL {
         let active = *tool == st.metrics_tool;
         let next = *tool;
         tool_group = tool_group.child(
             Button::new(("metrics-tool", next as usize))
                 .label(next.label())
-                .xsmall()
+                .small()
                 .map(|b| if active { b.primary() } else { b.outline() })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.monitoring_state.metrics_tool = next;
@@ -513,14 +510,14 @@ fn render_pipeline_metrics_tab(
     filter_bar = filter_bar.child(tool_group);
 
     if tab != MetricsSubTab::Comparison {
-        let mut range_group = h_flex().gap_1();
+        let mut range_group = h_flex().flex_wrap().gap_1p5();
         for range in tp_core::MetricsDayRange::ALL {
             let active = *range == active_range;
             let next = *range;
             range_group = range_group.child(
                 Button::new(("metrics-range", next as usize))
                     .label(next.label())
-                    .xsmall()
+                    .small()
                     .map(|b| if active { b.primary() } else { b.outline() })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.monitoring_state.metrics_range = Some(next);
@@ -670,7 +667,7 @@ fn render_metrics_overview(
                     .child(
                         Button::new(("scope-ticket", card_idx))
                             .label("티켓당")
-                            .xsmall()
+                            .small()
                             .map(|b| {
                                 if cur_scope == MetricsTimeScope::Ticket {
                                     b.primary()
@@ -690,7 +687,7 @@ fn render_metrics_overview(
                     .child(
                         Button::new(("scope-run", card_idx))
                             .label("실행 1회당")
-                            .xsmall()
+                            .small()
                             .map(|b| {
                                 if cur_scope == MetricsTimeScope::Run {
                                     b.primary()
@@ -1062,7 +1059,7 @@ fn render_metrics_trend(
         selector = selector.child(
             Button::new(("trend-metric", i))
                 .label(item.label)
-                .xsmall()
+                .small()
                 .map(|b| if active { b.primary() } else { b.outline() })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.monitoring_state.trend_metric_index = i;
@@ -1299,7 +1296,7 @@ fn render_metrics_comparison(
             marker_chips = marker_chips.child(
                 Button::new(("cmp-marker", m.id as usize))
                     .label(label)
-                    .xsmall()
+                    .small()
                     .map(|b| if active { b.primary() } else { b.outline() })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_comparison_marker(marker_id, cx);
@@ -1308,7 +1305,7 @@ fn render_metrics_comparison(
         }
     }
 
-    let mut day_chips = h_flex().items_center().gap_1p5().child(
+    let mut day_chips = h_flex().flex_wrap().items_center().gap_2().child(
         div()
             .text_size(text_badge_size())
             .text_color(palette.text_muted)
@@ -1319,7 +1316,7 @@ fn render_metrics_comparison(
         day_chips = day_chips.child(
             Button::new(("cmp-days", d as usize))
                 .label(format!("{d}일"))
-                .xsmall()
+                .small()
                 .map(|b| if active { b.primary() } else { b.outline() })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.monitoring_state.comparison_days = d;
@@ -1873,14 +1870,14 @@ fn render_chat_compactions_tab(
 ) -> AnyElement {
     let st = &shell.monitoring_state;
 
-    let mut period_group = h_flex().gap_1();
+    let mut period_group = h_flex().flex_wrap().gap_1p5();
     for p in CompactionPeriod::ALL {
         let active = *p == st.compaction_period;
         let next = *p;
         period_group = period_group.child(
             Button::new(("comp-period", next as usize))
                 .label(next.label())
-                .xsmall()
+                .small()
                 .map(|b| if active { b.primary() } else { b.outline() })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.monitoring_state.compaction_period = next;
@@ -1891,11 +1888,12 @@ fn render_chat_compactions_tab(
     }
 
     let mode_group = h_flex()
-        .gap_1()
+        .flex_wrap()
+        .gap_1p5()
         .child(
             Button::new("comp-mode-trends")
                 .label("추이")
-                .xsmall()
+                .small()
                 .map(|b| {
                     if st.compaction_view == CompactionsViewMode::Trends {
                         b.primary()
@@ -1911,7 +1909,7 @@ fn render_chat_compactions_tab(
         .child(
             Button::new("comp-mode-records")
                 .label("압축 기록")
-                .xsmall()
+                .small()
                 .map(|b| {
                     if st.compaction_view == CompactionsViewMode::Records {
                         b.primary()
@@ -2256,7 +2254,7 @@ fn render_mark_modal(
                         .child(
                             Button::new("mark-modal-close")
                                 .icon(IconName::Close)
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.monitoring_state.mark_modal_open = false;
@@ -2287,7 +2285,6 @@ fn render_mark_modal(
                         .child(
                             Button::new("mark-cancel")
                                 .label("취소")
-                                .small()
                                 .ghost()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.monitoring_state.mark_modal_open = false;
@@ -2298,7 +2295,6 @@ fn render_mark_modal(
                         .child(
                             Button::new("mark-submit")
                                 .label(if st.mark_busy { "기록 중…" } else { "기록" })
-                                .small()
                                 .primary()
                                 .disabled(st.mark_busy)
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2566,7 +2562,7 @@ fn render_reviews_section(
     }
 
     let mut filters = h_flex().w_full().flex_wrap().items_center().justify_between().gap_2();
-    let mut chip_row = h_flex().gap_1p5();
+    let mut chip_row = h_flex().flex_wrap().gap_2();
     for &(key, label) in REVIEW_VERDICT_FILTERS {
         let active = st.review_verdict_filter == key;
         let next = key.to_string();
@@ -2576,7 +2572,7 @@ fn render_reviews_section(
                 if key.is_empty() { "all" } else { key }
             )))
                 .label(label)
-                .xsmall()
+                .small()
                 .map(|b| if active { b.primary() } else { b.outline() })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.monitoring_state.review_verdict_filter = next.clone();
@@ -2588,7 +2584,6 @@ fn render_reviews_section(
         Button::new("reviews-refresh")
             .icon(IconName::RefreshCw)
             .label("새로고침")
-            .small()
             .ghost()
             .disabled(st.reviews_loading)
             .on_click(cx.listener(|this, _, _, cx| {
@@ -2686,7 +2681,7 @@ fn render_reviews_section(
                 r.child(
                     Button::new(("rev-pr", rev.id as usize))
                         .label(pr_label)
-                        .xsmall()
+                        .small()
                         .link()
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.open_url(&pr_url);
@@ -2698,7 +2693,7 @@ fn render_reviews_section(
             meta_row = meta_row.child(
                 Button::new(("rev-comment", rev.id as usize))
                     .label("코멘트")
-                    .xsmall()
+                    .small()
                     .link()
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.open_url(&curl);
@@ -2742,7 +2737,7 @@ fn render_reviews_section(
                             } else {
                                 "전체 리뷰 보기"
                             })
-                            .xsmall()
+                            .small()
                             .ghost()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !this.monitoring_state.expanded_review_ids.remove(&rev_id) {
@@ -2801,7 +2796,7 @@ fn render_log_section(
     let mut kind_row = h_flex().flex_wrap().gap_1().child(
         Button::new("log-kind-all")
             .label("전체")
-            .xsmall()
+            .small()
             .map(|b| {
                 if st.event_kind_filter.is_empty() {
                     b.primary()
@@ -2820,7 +2815,7 @@ fn render_log_section(
         kind_row = kind_row.child(
             Button::new(SharedString::from(format!("log-kind-{k}")))
                 .label(k.to_string())
-                .xsmall()
+                .small()
                 .map(|b| if active { b.primary() } else { b.outline() })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.monitoring_state.event_kind_filter = next.clone();
@@ -2972,6 +2967,8 @@ fn render_log_section(
         .child(
             h_flex()
                 .w_full()
+                .flex_wrap()
+                .gap_2()
                 .items_center()
                 .justify_between()
                 .child(
@@ -2985,7 +2982,6 @@ fn render_log_section(
                     Button::new("log-refresh")
                         .icon(IconName::RefreshCw)
                         .label("새로고침")
-                        .small()
                         .ghost()
                         .disabled(st.events_loading)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -3200,7 +3196,7 @@ fn render_system_jobs_section(
                 if src.is_empty() { "all" } else { src }
             )))
                 .label(format!("{label} ({count})"))
-                .xsmall()
+                .small()
                 .map(|b| if active { b.primary() } else { b.outline() })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.monitoring_state.system_jobs_source = next.clone();
@@ -3215,7 +3211,7 @@ fn render_system_jobs_section(
             } else {
                 format!("앱 설치 항목도 보기 ({hidden_count})")
             })
-            .xsmall()
+            .small()
             .ghost()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.monitoring_state.system_jobs_show_apps =
@@ -3246,7 +3242,6 @@ fn render_system_jobs_section(
                 Button::new("sysjobs-refresh")
                     .icon(IconName::RefreshCw)
                     .label("다시 수집")
-                    .small()
                     .ghost()
                     .disabled(st.system_jobs_loading)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -3334,7 +3329,7 @@ fn render_system_jobs_section(
                     log_buttons = log_buttons.child(
                         Button::new(SharedString::from(format!("sysjob-log-{}:{idx}", job.id)))
                             .label(format!("{} ({})", lf.label, format_byte_size(lf.size)))
-                            .xsmall()
+                            .small()
                             .link()
                             .disabled(lf.size.is_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -3424,7 +3419,7 @@ fn render_system_job_log_panel(
             file_tabs = file_tabs.child(
                 Button::new(("sysjob-file", i))
                     .label(lf.label.clone())
-                    .xsmall()
+                    .small()
                     .map(|b| if active { b.primary() } else { b.outline() })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_system_job_log(jid.clone(), i, cx);
@@ -3460,6 +3455,8 @@ fn render_system_job_log_panel(
         .child(
             h_flex()
                 .w_full()
+                .flex_wrap()
+                .gap_2()
                 .items_center()
                 .justify_between()
                 .child(
@@ -3476,12 +3473,12 @@ fn render_system_job_log_panel(
                 )
                 .child(
                     h_flex()
-                        .gap_1p5()
+                        .flex_wrap()
+                        .gap_2()
                         .child(
                             Button::new("sysjob-log-refresh")
                                 .icon(IconName::RefreshCw)
                                 .label("새로고침")
-                                .xsmall()
                                 .ghost()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_system_job_log(jid_refresh.clone(), idx_refresh, cx);
@@ -3490,7 +3487,6 @@ fn render_system_job_log_panel(
                         .child(
                             Button::new("sysjob-log-close")
                                 .label("닫기")
-                                .xsmall()
                                 .ghost()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.monitoring_state.selected_job_id = None;
@@ -3585,14 +3581,14 @@ fn render_history_section(
         (Some(from), Some(to)) if from > to
     );
 
-    let mut kind_row = h_flex().gap_1();
+    let mut kind_row = h_flex().flex_wrap().gap_1p5();
     for k in ConfigHistoryKind::ALL {
         let active = *k == st.history_kind;
         let next = *k;
         kind_row = kind_row.child(
             Button::new(("hist-kind", next as usize))
                 .label(next.label())
-                .xsmall()
+                .small()
                 .map(|b| if active { b.primary() } else { b.outline() })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.monitoring_state.history_kind = next;
@@ -3610,7 +3606,7 @@ fn render_history_section(
         date_row = date_row.child(
             Button::new(("hist-date", next as usize))
                 .label(next.label())
-                .xsmall()
+                .small()
                 .map(|b| if active { b.primary() } else { b.outline() })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.monitoring_state.history_date_range = next;
@@ -3666,7 +3662,7 @@ fn render_history_section(
             row.child(
                 Button::new("hist-date-clear")
                     .label("기간 초기화")
-                    .xsmall()
+                    .small()
                     .ghost()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.monitoring_state.history_date_from.clear();
@@ -3700,7 +3696,7 @@ fn render_history_section(
     let mut actor_row = h_flex().flex_wrap().gap_1().child(
         Button::new("hist-actor-all")
             .label("전체 변경자")
-            .xsmall()
+            .small()
             .map(|b| {
                 if st.history_actor.is_empty() {
                     b.primary()
@@ -3721,7 +3717,7 @@ fn render_history_section(
         actor_row = actor_row.child(
             Button::new(("hist-actor", idx))
                 .label(label)
-                .xsmall()
+                .small()
                 .map(|b| if active { b.primary() } else { b.outline() })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.monitoring_state.history_actor = next.clone();
@@ -3762,7 +3758,7 @@ fn render_history_section(
     let mut scope_chips = h_flex().flex_wrap().gap_1().child(
         Button::new("hist-scope-all")
             .label("전체 대상")
-            .xsmall()
+            .small()
             .map(|b| {
                 if st.history_scope.is_empty() {
                     b.primary()
@@ -3782,7 +3778,7 @@ fn render_history_section(
         scope_chips = scope_chips.child(
             Button::new(("hist-scope", idx))
                 .label(s)
-                .xsmall()
+                .small()
                 .map(|b| if active { b.primary() } else { b.outline() })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.monitoring_state.history_scope = next.clone();
@@ -3810,6 +3806,8 @@ fn render_history_section(
         .child(
             h_flex()
                 .w_full()
+                .flex_wrap()
+                .gap_2()
                 .items_center()
                 .justify_between()
                 .child(
@@ -3833,7 +3831,6 @@ fn render_history_section(
                     Button::new("hist-refresh")
                         .icon(IconName::RefreshCw)
                         .label("새로고침")
-                        .small()
                         .ghost()
                         .disabled(st.history_loading)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -3973,6 +3970,8 @@ fn render_history_section(
     let pagination_bar = (page.total_pages > 1).then(|| {
         h_flex()
             .w_full()
+            .flex_wrap()
+            .gap_2()
             .items_center()
             .justify_between()
             .rounded_xl()
@@ -3996,12 +3995,13 @@ fn render_history_section(
             )
             .child(
                 h_flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_1()
+                    .gap_2()
                     .child(
                         Button::new("hist-page-first")
                             .label("처음")
-                            .xsmall()
+                            .small()
                             .outline()
                             .disabled(!page.has_prev())
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -4012,7 +4012,7 @@ fn render_history_section(
                     .child(
                         Button::new("hist-page-prev")
                             .label("이전")
-                            .xsmall()
+                            .small()
                             .outline()
                             .disabled(!page.has_prev())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -4023,7 +4023,7 @@ fn render_history_section(
                     .child(
                         Button::new("hist-page-next")
                             .label("다음")
-                            .xsmall()
+                            .small()
                             .outline()
                             .disabled(!page.has_next())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -4035,7 +4035,7 @@ fn render_history_section(
                     .child(
                         Button::new("hist-page-last")
                             .label("끝")
-                            .xsmall()
+                            .small()
                             .outline()
                             .disabled(!page.has_next())
                             .on_click(cx.listener(move |this, _, _, cx| {

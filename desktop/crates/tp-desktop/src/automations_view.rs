@@ -506,11 +506,11 @@ pub fn render_automations_view(
         )
         .child(
             h_flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(
                     Button::new("auto-refresh-btn")
-                        .small()
                         .label("새로고침")
                         .icon(IconName::RefreshCw)
                         .disabled(state.routines_loading || state.runs_loading || state.detail_loading)
@@ -520,7 +520,6 @@ pub fn render_automations_view(
                 )
                 .child(
                     Button::new("auto-new-btn")
-                        .small()
                         .primary()
                         .label("새 자동화 만들기")
                         .icon(IconName::Plus)
@@ -531,13 +530,13 @@ pub fn render_automations_view(
         );
 
     let tabs = h_flex()
+        .flex_wrap()
         .gap_2()
         .border_b_1()
         .border_color(palette.border)
         .pb_2()
         .child(
             Button::new("auto-tab-list")
-                .small()
                 .when(!active_runs_tab && !is_builder, |b| b.primary())
                 .label("내 자동화")
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -546,7 +545,6 @@ pub fn render_automations_view(
         )
         .child(
             Button::new("auto-tab-runs")
-                .small()
                 .when(active_runs_tab && !is_builder, |b| b.primary())
                 .label("실행 모니터링")
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -593,7 +591,7 @@ pub fn render_automations_view(
                     )
                     .child(
                         Button::new("auto-notice-close")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .label("닫기")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -726,7 +724,6 @@ fn render_routine_list(
             )
             .child(
                 Button::new("auto-empty-create")
-                    .small()
                     .primary()
                     .icon(IconName::Plus)
                     .label("새 자동화 만들기")
@@ -761,6 +758,8 @@ fn render_routine_list(
                 .or(r.last_run_at.as_deref());
 
             let card = v_flex()
+                .w_full()
+                .min_w_0()
                 .gap_2p5()
                 .rounded_lg()
                 .border_1()
@@ -769,6 +768,8 @@ fn render_routine_list(
                 .p_4()
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .justify_between()
                         .items_start()
                         .flex_wrap()
@@ -777,6 +778,7 @@ fn render_routine_list(
                             v_flex()
                                 .flex_1()
                                 .min_w(px(260.0))
+                                .max_w_full()
                                 .gap_1p5()
                                 .child(
                                     h_flex()
@@ -887,7 +889,7 @@ fn render_routine_list(
                                                     Button::new(gpui_kit::SharedString::from(
                                                         format!("rt-last-run-{run_id}"),
                                                     ))
-                                                    .xsmall()
+                                                    .small()
                                                     .ghost()
                                                     .label(format!("결과 #{run_id}"))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -907,13 +909,14 @@ fn render_routine_list(
                             h_flex()
                                 .items_center()
                                 .flex_wrap()
-                                .gap_1p5()
+                                .gap_2()
+                                .max_w_full()
+                                .min_w_0()
                                 .child(
                                     Button::new(gpui_kit::SharedString::from(format!(
                                         "rt-toggle-{}",
                                         r.id
                                     )))
-                                    .xsmall()
                                     .when(r.enabled, |b| b.primary())
                                     .disabled(busy)
                                     .label(if r.enabled { "ON" } else { "OFF" })
@@ -930,7 +933,6 @@ fn render_routine_list(
                                         "rt-run-{}",
                                         r.id
                                     )))
-                                    .xsmall()
                                     .disabled(busy || r.running)
                                     .label("지금 실행")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -942,7 +944,6 @@ fn render_routine_list(
                                         "rt-detail-{}",
                                         r.id
                                     )))
-                                    .xsmall()
                                     .label("상세")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_routine_detail(rid_detail.clone(), cx);
@@ -950,13 +951,13 @@ fn render_routine_list(
                                 )
                                 .child(if confirming_delete {
                                     h_flex()
-                                        .gap_1()
+                                        .flex_wrap()
+                                        .gap_2()
                                         .child(
                                             Button::new(gpui_kit::SharedString::from(format!(
                                                 "rt-del-confirm-{}",
                                                 r.id
                                             )))
-                                            .xsmall()
                                             .danger()
                                             .disabled(busy)
                                             .label("삭제 확인")
@@ -972,7 +973,6 @@ fn render_routine_list(
                                                 "rt-del-cancel-{}",
                                                 r.id
                                             )))
-                                            .xsmall()
                                             .ghost()
                                             .label("취소")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -986,7 +986,7 @@ fn render_routine_list(
                                         "rt-del-{}",
                                         r.id
                                     )))
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .icon(IconName::Delete)
                                     .disabled(busy)
@@ -1045,7 +1045,6 @@ fn render_routine_detail(
             )
             .child(
                 Button::new("rt-detail-back-err")
-                    .small()
                     .label("내 자동화로 돌아가기")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_automations_list(cx);
@@ -1144,7 +1143,7 @@ fn render_routine_detail(
                     )
                     .child(
                         Button::new(gpui_kit::SharedString::from(format!("rt-drun-{run_id}")))
-                            .xsmall()
+                            .small()
                             .label("상세 보기")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_routine_run_detail(rt_id.clone(), run_id, cx);
@@ -1167,7 +1166,7 @@ fn render_routine_detail(
                         .gap_1()
                         .child(
                             Button::new("rt-detail-back")
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .label("← 내 자동화 목록")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1213,10 +1212,11 @@ fn render_routine_detail(
                     h_flex()
                         .items_center()
                         .flex_wrap()
-                        .gap_1p5()
+                        .gap_2()
+                        .max_w_full()
+                        .min_w_0()
                         .child(
                             Button::new("rt-detail-toggle")
-                                .small()
                                 .when(routine.enabled, |b| b.primary())
                                 .disabled(busy)
                                 .label(if routine.enabled { "활성 ON" } else { "활성 OFF" })
@@ -1229,7 +1229,6 @@ fn render_routine_detail(
                         )
                         .child(
                             Button::new("rt-detail-run")
-                                .small()
                                 .disabled(busy || routine.running)
                                 .label("지금 실행")
                                 .on_click(cx.listener({
@@ -1241,7 +1240,6 @@ fn render_routine_detail(
                         )
                         .child(
                             Button::new("rt-detail-edit-ai")
-                                .small()
                                 .primary()
                                 .label("AI와 수정하기")
                                 .on_click(cx.listener({
@@ -1258,7 +1256,6 @@ fn render_routine_detail(
                         )
                         .child(
                             Button::new("rt-detail-edit-direct")
-                                .small()
                                 .label("직접 편집")
                                 .on_click(cx.listener({
                                     let id = rid.clone();
@@ -1275,10 +1272,10 @@ fn render_routine_detail(
                         )
                         .child(if confirming_delete {
                             h_flex()
-                                .gap_1()
+                                .flex_wrap()
+                                .gap_2()
                                 .child(
                                     Button::new("rt-detail-del-confirm")
-                                        .small()
                                         .danger()
                                         .disabled(busy)
                                         .label("삭제 확인")
@@ -1291,7 +1288,6 @@ fn render_routine_detail(
                                 )
                                 .child(
                                     Button::new("rt-detail-del-cancel")
-                                        .small()
                                         .ghost()
                                         .label("취소")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1302,7 +1298,6 @@ fn render_routine_detail(
                                 .into_any_element()
                         } else {
                             Button::new("rt-detail-del")
-                                .small()
                                 .icon(IconName::Delete)
                                 .label("삭제")
                                 .disabled(busy)
@@ -1423,7 +1418,7 @@ fn render_routine_detail(
                         )
                         .child(
                             Button::new("rt-detail-all-runs")
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .label("전체 실행 모니터링 →")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1505,12 +1500,12 @@ fn render_routine_builder(
 
         let mut msg_list = v_flex().gap_2p5();
         if state.builder_messages.is_empty() {
-            let mut chips = h_flex().flex_wrap().gap_1p5();
+            let mut chips = h_flex().flex_wrap().gap_2();
             for (idx, ex) in examples.iter().enumerate() {
                 let text = (*ex).to_string();
                 chips = chips.child(
                     Button::new(gpui_kit::SharedString::from(format!("rb-ex-{idx}")))
-                        .xsmall()
+                        .small()
                         .disabled(is_busy)
                         .label(text.clone())
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1598,7 +1593,6 @@ fn render_routine_builder(
                                         "rb-apply-msg-{}",
                                         msg.id
                                     )))
-                                    .xsmall()
                                     .label("초안에 반영")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.apply_builder_draft_to_form(&last_draft, window, cx);
@@ -1633,12 +1627,13 @@ fn render_routine_builder(
                         )
                         .child(
                             h_flex()
-                                .gap_1p5()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
                                 .when(is_busy, |row| {
                                     row.child(pill_badge("작성 중…", PillTone::Info, palette, None))
                                         .child(
                                             Button::new("rb-stop-btn")
-                                                .xsmall()
                                                 .danger()
                                                 .disabled(state.builder_stopping)
                                                 .label("중지")
@@ -1650,7 +1645,7 @@ fn render_routine_builder(
                                 .when(state.builder_chat_id.is_some(), |row| {
                                     row.child(
                                         Button::new("rb-reset-btn")
-                                            .xsmall()
+                                            .small()
                                             .ghost()
                                             .disabled(is_busy)
                                             .label("새 대화")
@@ -1696,7 +1691,6 @@ fn render_routine_builder(
                         .child(
                             h_flex().justify_end().child(
                                 Button::new("rb-send-btn")
-                                    .small()
                                     .primary()
                                     .disabled(is_busy)
                                     .label("전송")
@@ -1724,14 +1718,14 @@ fn render_routine_builder(
     };
 
     // Schedule editor section
-    let mut kind_row = h_flex().gap_1p5().flex_wrap();
+    let mut kind_row = h_flex().gap_2().flex_wrap();
     for kind in RoutineScheduleKind::ALL {
         kind_row = kind_row.child(
             Button::new(gpui_kit::SharedString::from(format!(
                 "rf-kind-{}",
                 kind.as_str()
             )))
-            .xsmall()
+            .small()
             .when(fields.schedule_kind == kind, |b| b.primary())
             .label(kind.label())
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1749,7 +1743,7 @@ fn render_routine_builder(
             .child(div().w(px(100.0)).child(Input::new(&inputs.interval)))
             .child(
                 Button::new("rf-unit-min")
-                    .xsmall()
+                    .small()
                     .when(!fields.interval_unit_hour, |b| b.primary())
                     .label("분")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1759,7 +1753,7 @@ fn render_routine_builder(
             )
             .child(
                 Button::new("rf-unit-hour")
-                    .xsmall()
+                    .small()
                     .when(fields.interval_unit_hour, |b| b.primary())
                     .label("시간")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1769,7 +1763,7 @@ fn render_routine_builder(
             )
             .child(
                 Button::new("rf-preset-15m")
-                    .xsmall()
+                    .small()
                     .label("15분")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.automations_state.form.interval_unit_hour = false;
@@ -1781,7 +1775,7 @@ fn render_routine_builder(
             )
             .child(
                 Button::new("rf-preset-1h")
-                    .xsmall()
+                    .small()
                     .label("1시간")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.automations_state.form.interval_unit_hour = true;
@@ -1793,7 +1787,7 @@ fn render_routine_builder(
             )
             .child(
                 Button::new("rf-preset-6h")
-                    .xsmall()
+                    .small()
                     .label("6시간")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.automations_state.form.interval_unit_hour = true;
@@ -1816,13 +1810,13 @@ fn render_routine_builder(
             .child(div().w(px(120.0)).child(Input::new(&inputs.time)))
             .into_any_element(),
         RoutineScheduleKind::Weekly => {
-            let mut days_row = h_flex().gap_1().flex_wrap();
+            let mut days_row = h_flex().gap_1p5().flex_wrap();
             for (idx, lbl) in WEEKDAY_LABELS.iter().enumerate() {
                 let day = idx as u8;
                 let selected = fields.days.contains(&day);
                 days_row = days_row.child(
                     Button::new(gpui_kit::SharedString::from(format!("rf-day-{day}")))
-                        .xsmall()
+                        .small()
                         .when(selected, |b| b.primary())
                         .label(*lbl)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1869,9 +1863,9 @@ fn render_routine_builder(
     };
 
     // Project selector chips
-    let mut proj_row = h_flex().flex_wrap().gap_1p5().child(
+    let mut proj_row = h_flex().flex_wrap().gap_2().child(
         Button::new("rf-proj-none")
-            .xsmall()
+            .small()
             .when(fields.project_id.is_empty(), |b| b.primary())
             .label("공용 작업공간")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -1884,7 +1878,7 @@ fn render_routine_builder(
         let selected = fields.project_id == p.id;
         proj_row = proj_row.child(
             Button::new(gpui_kit::SharedString::from(format!("rf-proj-{}", p.id)))
-                .xsmall()
+                .small()
                 .when(selected, |b| b.primary())
                 .label(p.name.clone())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1910,9 +1904,9 @@ fn render_routine_builder(
     }
 
     // Repo selector chips
-    let mut repo_row = h_flex().flex_wrap().gap_1p5().child(
+    let mut repo_row = h_flex().flex_wrap().gap_2().child(
         Button::new("rf-repo-none")
-            .xsmall()
+            .small()
             .when(fields.repo.is_empty(), |b| b.primary())
             .label("지정 안 함")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -1925,7 +1919,7 @@ fn render_routine_builder(
         let selected = fields.repo == *repo_name;
         repo_row = repo_row.child(
             Button::new(gpui_kit::SharedString::from(format!("rf-repo-{idx}")))
-                .xsmall()
+                .small()
                 .when(selected, |b| b.primary())
                 .label(repo_name.clone())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1936,14 +1930,14 @@ fn render_routine_builder(
     }
 
     // Notify mode selector
-    let mut notify_row = h_flex().flex_wrap().gap_1p5();
+    let mut notify_row = h_flex().flex_wrap().gap_2();
     for nm in RoutineNotifyMode::ALL {
         notify_row = notify_row.child(
             Button::new(gpui_kit::SharedString::from(format!(
                 "rf-notify-{}",
                 nm.as_str()
             )))
-            .xsmall()
+            .small()
             .when(fields.notify_mode == nm, |b| b.primary())
             .label(nm.label())
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1975,7 +1969,6 @@ fn render_routine_builder(
                 )
                 .child(
                     Button::new("rf-enabled-toggle")
-                        .xsmall()
                         .when(fields.enabled, |b| b.primary())
                         .label(if fields.enabled { "활성화 ON" } else { "활성화 OFF" })
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2035,7 +2028,7 @@ fn render_routine_builder(
                         .child(div().w(px(150.0)).child(Input::new(&inputs.timezone)))
                         .child(
                             Button::new("rf-tz-seoul")
-                                .xsmall()
+                                .small()
                                 .label("서울")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.routine_inputs
@@ -2046,7 +2039,7 @@ fn render_routine_builder(
                         )
                         .child(
                             Button::new("rf-tz-utc")
-                                .xsmall()
+                                .small()
                                 .label("UTC")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.routine_inputs
@@ -2139,6 +2132,7 @@ fn render_routine_builder(
         )
         .child(
             h_flex()
+                .flex_wrap()
                 .justify_end()
                 .gap_2()
                 .pt_2()
@@ -2146,7 +2140,6 @@ fn render_routine_builder(
                 .border_color(palette.border)
                 .child(
                     Button::new("rf-cancel-btn")
-                        .small()
                         .disabled(state.builder_saving)
                         .label("취소")
                         .on_click(cx.listener({
@@ -2162,7 +2155,6 @@ fn render_routine_builder(
                 )
                 .child(
                     Button::new("rf-save-btn")
-                        .small()
                         .disabled(state.builder_saving)
                         .label("저장")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2171,7 +2163,6 @@ fn render_routine_builder(
                 )
                 .child(
                     Button::new("rf-save-run-btn")
-                        .small()
                         .primary()
                         .disabled(state.builder_saving)
                         .label("저장 후 바로 실행")
@@ -2194,7 +2185,7 @@ fn render_routine_builder(
                         .gap_0p5()
                         .child(
                             Button::new("rb-back-btn")
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .label(if mode == RoutineBuilderMode::Edit {
                                     "← 루틴 상세로 돌아가기"
@@ -2222,10 +2213,10 @@ fn render_routine_builder(
                 )
                 .child(
                     h_flex()
-                        .gap_1p5()
+                        .flex_wrap()
+                        .gap_2()
                         .child(
                             Button::new("rb-mode-chat")
-                                .small()
                                 .when(
                                     state.builder_pane_mode == RoutineBuilderPaneMode::Chat,
                                     |b| b.primary(),
@@ -2239,7 +2230,6 @@ fn render_routine_builder(
                         )
                         .child(
                             Button::new("rb-mode-direct")
-                                .small()
                                 .when(
                                     state.builder_pane_mode == RoutineBuilderPaneMode::Direct,
                                     |b| b.primary(),
@@ -2280,9 +2270,9 @@ fn render_routine_runs(
 ) -> AnyElement {
     let state = &shell.automations_state;
 
-    let mut routine_chips = h_flex().flex_wrap().gap_1p5().child(
+    let mut routine_chips = h_flex().flex_wrap().gap_2().child(
         Button::new("runs-filter-rt-all")
-            .xsmall()
+            .small()
             .when(state.runs_filter_routine_id.is_empty(), |b| b.primary())
             .label("전체 루틴")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -2299,7 +2289,7 @@ fn render_routine_runs(
                 "runs-filter-rt-{}",
                 r.id
             )))
-            .xsmall()
+            .small()
             .when(selected, |b| b.primary())
             .label(r.name.clone())
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2310,9 +2300,9 @@ fn render_routine_runs(
         );
     }
 
-    let mut status_chips = h_flex().flex_wrap().gap_1p5().child(
+    let mut status_chips = h_flex().flex_wrap().gap_2().child(
         Button::new("runs-filter-st-all")
-            .xsmall()
+            .small()
             .when(state.runs_filter_status.is_none(), |b| b.primary())
             .label("전체")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -2328,7 +2318,7 @@ fn render_routine_runs(
                 "runs-filter-st-{}",
                 st.as_str()
             )))
-            .xsmall()
+            .small()
             .when(selected, |b| b.primary())
             .label(st.label())
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2442,7 +2432,7 @@ fn render_routine_runs(
                     )
                     .child(
                         Button::new(gpui_kit::SharedString::from(format!("runs-open-{run_id}")))
-                            .xsmall()
+                            .small()
                             .label("상세 보기")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_routine_run_detail(rt_id.clone(), run_id, cx);
@@ -2465,7 +2455,7 @@ fn render_routine_runs(
                         .gap_2()
                         .child(
                             Button::new("runs-prev-page")
-                                .xsmall()
+                                .small()
                                 .disabled(state.runs_offset == 0)
                                 .label("이전")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2488,7 +2478,7 @@ fn render_routine_runs(
                         )
                         .child(
                             Button::new("runs-next-page")
-                                .xsmall()
+                                .small()
                                 .disabled(offset + limit >= total)
                                 .label("다음")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2560,7 +2550,6 @@ fn render_routine_run_detail(
             )
             .child(
                 Button::new("rr-back-err")
-                    .small()
                     .label("실행 모니터링으로 돌아가기")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_automations_runs(cx);
@@ -2605,10 +2594,11 @@ fn render_routine_run_detail(
                         .gap_1()
                         .child(
                             h_flex()
+                                .flex_wrap()
                                 .gap_2()
                                 .child(
                                     Button::new("rr-back-routine")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .label(format!("← {}", routine.name))
                                         .on_click(cx.listener({
@@ -2620,7 +2610,7 @@ fn render_routine_run_detail(
                                 )
                                 .child(
                                     Button::new("rr-back-runs")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .label("실행 모니터링")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2668,7 +2658,6 @@ fn render_routine_run_detail(
                             let id = run.id;
                             row.child(
                                 Button::new("rr-stop-btn")
-                                    .small()
                                     .danger()
                                     .disabled(state.run_stopping)
                                     .label("실행 중지")
@@ -2799,7 +2788,7 @@ fn render_routine_run_detail(
                                 .gap_2()
                                 .child(
                                     Button::new("rr-toggle-log")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .icon(if state.run_log_open {
                                             IconName::ChevronDown

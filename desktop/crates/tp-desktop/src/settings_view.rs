@@ -951,7 +951,6 @@ pub fn render_save_bar(
                                 .child(
                                     Button::new(format!("{id_prefix}-confirm-save"))
                                         .primary()
-                                        .small()
                                         .loading(committing)
                                         .disabled(busy)
                                         .label("저장")
@@ -962,7 +961,6 @@ pub fn render_save_bar(
                                 .child(
                                     Button::new(format!("{id_prefix}-cancel-confirm"))
                                         .secondary()
-                                        .small()
                                         .disabled(busy)
                                         .label("취소")
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -975,11 +973,13 @@ pub fn render_save_bar(
             .when(dirty && changes.is_none(), |col| {
                 col.child(
                     h_flex()
+                        .flex_wrap()
                         .justify_between()
                         .items_center()
                         .gap_3()
                         .child(
                             h_flex()
+                                .flex_wrap()
                                 .gap_2()
                                 .items_center()
                                 .child(pill_badge("저장되지 않은 변경", PillTone::Warning, palette, None))
@@ -992,11 +992,11 @@ pub fn render_save_bar(
                         )
                         .child(
                             h_flex()
+                                .flex_wrap()
                                 .gap_2()
                                 .child(
                                     Button::new(format!("{id_prefix}-reset"))
                                         .secondary()
-                                        .small()
                                         .disabled(busy)
                                         .label("되돌리기")
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1006,7 +1006,6 @@ pub fn render_save_bar(
                                 .child(
                                     Button::new(format!("{id_prefix}-validate"))
                                         .primary()
-                                        .small()
                                         .loading(validating)
                                         .disabled(busy)
                                         .label("변경 확인 후 저장")
@@ -1054,7 +1053,6 @@ pub fn render_agent_accounts_card(
         Some(
             Button::new("settings-accounts-refresh")
                 .secondary()
-                .small()
                 .icon(IconName::RefreshCw)
                 .loading(st.accounts_loading)
                 .label("다시 확인")
@@ -1142,7 +1140,6 @@ pub fn render_agent_accounts_card(
                         btns = btns.child(
                             Button::new(format!("agent-logout-{tool}"))
                                 .secondary()
-                                .small()
                                 .disabled(st.login_busy)
                                 .label("로그아웃")
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1154,7 +1151,6 @@ pub fn render_agent_accounts_card(
                             btns = btns.child(
                                 Button::new(format!("agent-login-{tool}"))
                                     .primary()
-                                    .small()
                                     .disabled(st.login_busy)
                                     .label(if tool == "agy" {
                                         "Google 계정 로그인"
@@ -1170,7 +1166,6 @@ pub fn render_agent_accounts_card(
                             btns = btns.child(
                                 Button::new(format!("agent-token-{tool}"))
                                     .secondary()
-                                    .small()
                                     .label("토큰 붙여넣기")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_agent_secret_form(&t_tok, "token", window, cx);
@@ -1181,7 +1176,6 @@ pub fn render_agent_accounts_card(
                             btns = btns.child(
                                 Button::new(format!("agent-apikey-{tool}"))
                                     .secondary()
-                                    .small()
                                     .label("API 키")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_agent_secret_form(&t_key, "apikey", window, cx);
@@ -1226,7 +1220,6 @@ pub fn render_agent_accounts_card(
                                             .child(
                                                 Button::new(format!("agent-code-copy-{tool}"))
                                                     .secondary()
-                                                    .small()
                                                     .label("코드 복사")
                                                     .on_click(move |_, _, cx| {
                                                         cx.write_to_clipboard(
@@ -1240,7 +1233,6 @@ pub fn render_agent_accounts_card(
                                                 row.child(
                                                     Button::new(format!("agent-code-open-{tool}"))
                                                         .primary()
-                                                        .small()
                                                         .icon(IconName::ExternalLink)
                                                         .label("열기")
                                                         .on_click(move |_, _, cx| {
@@ -1251,7 +1243,6 @@ pub fn render_agent_accounts_card(
                                             .child(
                                                 Button::new(format!("agent-login-cancel-{tool}"))
                                                     .secondary()
-                                                    .small()
                                                     .label("취소")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.cancel_agent_tool_login(&t_cancel, cx);
@@ -1274,7 +1265,6 @@ pub fn render_agent_accounts_card(
                                         h_flex().gap_2().items_center().child(
                                             Button::new(format!("agent-oauth-open-{tool}"))
                                                 .primary()
-                                                .small()
                                                 .icon(IconName::ExternalLink)
                                                 .label("로그인 페이지 열기")
                                                 .on_click(move |_, _, cx| {
@@ -1294,7 +1284,6 @@ pub fn render_agent_accounts_card(
                                             .child(
                                                 Button::new(format!("agent-code-submit-{tool}"))
                                                     .primary()
-                                                    .small()
                                                     .loading(st.login_busy)
                                                     .label("확인")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1306,7 +1295,6 @@ pub fn render_agent_accounts_card(
                                             .child(
                                                 Button::new(format!("agent-oauth-cancel-{tool}"))
                                                     .secondary()
-                                                    .small()
                                                     .label("취소")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.cancel_agent_tool_login(&t_cancel, cx);
@@ -1326,7 +1314,6 @@ pub fn render_agent_accounts_card(
                                 .child(
                                     Button::new(format!("agent-secret-save-{tool}"))
                                         .primary()
-                                        .small()
                                         .loading(st.login_busy)
                                         .label("저장")
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1336,7 +1323,6 @@ pub fn render_agent_accounts_card(
                                 .child(
                                     Button::new(format!("agent-secret-cancel-{tool}"))
                                         .secondary()
-                                        .small()
                                         .label("취소")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.global_settings_state.active_login_tool = None;
@@ -1380,7 +1366,7 @@ pub fn render_agent_accounts_card(
                 .children(agents.into_iter().map(|a| {
                     let selected = current == a;
                     let val = a.clone();
-                    let btn = Button::new(format!("global-default-agent-{a}")).small().label(a);
+                    let btn = Button::new(format!("global-default-agent-{a}")).label(a);
                     let btn = if selected { btn.primary() } else { btn.secondary() };
                     btn.on_click(cx.listener(move |this, _, _, cx| {
                         this.global_settings_state.draft.agent = val.clone();
@@ -1406,7 +1392,6 @@ pub fn render_github_connect_card(
     let aside = if connected {
         Button::new("gh-disconnect")
             .secondary()
-            .small()
             .disabled(st.github_busy)
             .label("연결 해제")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -1416,7 +1401,6 @@ pub fn render_github_connect_card(
     } else {
         Button::new("gh-connect")
             .primary()
-            .small()
             .loading(st.github_busy)
             .label(if st.github_device.is_some() {
                 "새 코드 받기"
@@ -1512,7 +1496,6 @@ pub fn render_github_connect_card(
                         .child(
                             Button::new("gh-device-copy")
                                 .secondary()
-                                .small()
                                 .label("코드 복사")
                                 .on_click(move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1523,7 +1506,6 @@ pub fn render_github_connect_card(
                         .child(
                             Button::new("gh-device-open")
                                 .primary()
-                                .small()
                                 .icon(IconName::ExternalLink)
                                 .label("GitHub에서 입력")
                                 .on_click(move |_, _, cx| {
@@ -1562,11 +1544,11 @@ pub fn render_asana_connect_card(
 
     let aside = st.asana.as_ref().map(|_| {
         h_flex()
+            .flex_wrap()
             .gap_2()
             .child(
                 Button::new("asana-toggle-enabled")
                     .secondary()
-                    .small()
                     .disabled(st.asana_busy)
                     .label(if enabled { "Asana 사용 안 함" } else { "Asana 사용" })
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1577,7 +1559,6 @@ pub fn render_asana_connect_card(
                 row.child(
                     Button::new("asana-replace")
                         .secondary()
-                        .small()
                         .label("교체")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.global_settings_state.asana_replacing = true;
@@ -1587,7 +1568,6 @@ pub fn render_asana_connect_card(
                 .child(
                     Button::new("asana-disconnect")
                         .secondary()
-                        .small()
                         .disabled(st.asana_busy)
                         .label("연결 해제")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1676,7 +1656,6 @@ pub fn render_asana_connect_card(
                             let selected = cur_ws == w.gid;
                             let gid = w.gid.clone();
                             let btn = Button::new(format!("asana-ws-{}", w.gid))
-                                .small()
                                 .label(w.name.clone());
                             let btn = if selected { btn.primary() } else { btn.secondary() };
                             btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -1707,13 +1686,13 @@ pub fn render_asana_connect_card(
     if enabled && (!connected || st.asana_replacing) && st.asana.is_some() {
         card = card.child(
             h_flex()
+                .flex_wrap()
                 .gap_2()
                 .items_center()
-                .child(div().flex_1().child(Input::new(&st.inputs.asana_pat)))
+                .child(div().flex_1().min_w(px(180.0)).child(Input::new(&st.inputs.asana_pat)))
                 .child(
                     Button::new("asana-pat-save")
                         .primary()
-                        .small()
                         .loading(st.asana_busy)
                         .label("저장")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1724,7 +1703,6 @@ pub fn render_asana_connect_card(
                     row.child(
                         Button::new("asana-pat-cancel")
                             .secondary()
-                            .small()
                             .label("취소")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.global_settings_state.asana_replacing = false;
@@ -1785,7 +1763,6 @@ pub fn render_skills_panel(
                 .child(
                     Button::new("skills-refresh")
                         .secondary()
-                        .small()
                         .icon(IconName::RefreshCw)
                         .loading(st.skills_loading)
                         .label("새로고침")
@@ -1797,7 +1774,6 @@ pub fn render_skills_panel(
                 .child(
                     Button::new("skills-install-toggle")
                         .primary()
-                        .small()
                         .icon(IconName::Plus)
                         .label("스킬 설치")
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1828,7 +1804,6 @@ pub fn render_skills_panel(
                 let aid = (*agent_id).to_string();
                 let r_pick = repo_owned.clone();
                 let btn = Button::new(format!("skills-agent-{agent_id}"))
-                    .small()
                     .label(*label);
                 let btn = if selected { btn.primary() } else { btn.secondary() };
                 btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -1889,7 +1864,6 @@ pub fn render_skills_panel(
                         .child(
                             Button::new("skills-install-submit")
                                 .primary()
-                                .small()
                                 .loading(st.skill_busy)
                                 .label("설치")
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1899,7 +1873,6 @@ pub fn render_skills_panel(
                         .child(
                             Button::new("skills-install-cancel")
                                 .secondary()
-                                .small()
                                 .label("취소")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.global_settings_state.skill_installing = false;
@@ -1970,7 +1943,6 @@ pub fn render_skills_panel(
                         .child(
                             Button::new(format!("skill-open-{idx}"))
                                 .secondary()
-                                .small()
                                 .label("열기")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_skill_detail(
@@ -2004,10 +1976,13 @@ pub fn render_skills_panel(
                 .p_4()
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .justify_between()
                         .items_center()
+                        .gap_2()
                         .child(
                             div()
+                                .min_w_0()
                                 .font_family(theme.typography.mono_family.clone())
                                 .text_xs()
                                 .text_color(palette.text_muted)
@@ -2015,11 +1990,11 @@ pub fn render_skills_panel(
                         )
                         .child(
                             h_flex()
+                                .flex_wrap()
                                 .gap_2()
                                 .child(
                                     Button::new("skill-detail-toggle")
                                         .secondary()
-                                        .small()
                                         .disabled(st.skill_busy || rev_meta.is_none())
                                         .label(if sk.enabled { "비활성화" } else { "활성화" })
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2036,7 +2011,6 @@ pub fn render_skills_panel(
                                 .child(
                                     Button::new("skill-detail-delete")
                                         .secondary()
-                                        .small()
                                         .disabled(st.skill_busy || detail.revision.is_none())
                                         .label("삭제")
                                         .on_click(cx.listener({
@@ -2062,7 +2036,6 @@ pub fn render_skills_panel(
                         .child(
                             Button::new("skill-detail-save")
                                 .primary()
-                                .small()
                                 .loading(st.skill_busy)
                                 .label("내용 저장")
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2086,7 +2059,6 @@ pub fn render_skills_panel(
                         .child(
                             Button::new("skill-detail-close")
                                 .secondary()
-                                .small()
                                 .label("닫기")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.global_settings_state.skill_selected = None;
@@ -2398,7 +2370,6 @@ pub fn render_app_update_card(
                         h_flex().child(
                             Button::new("settings-update-manual-download")
                                 .secondary()
-                                .small()
                                 .icon(IconName::ExternalLink)
                                 .label("GitHub Releases 열기")
                                 .on_click(move |_, _, cx| {
@@ -2416,7 +2387,6 @@ pub fn render_app_update_card(
                 .child(
                     Button::new("settings-check-update")
                         .secondary()
-                        .small()
                         .disabled(is_busy)
                         .icon(IconName::RefreshCw)
                         .label(if state.phase == AppUpdatePhase::Checking {
@@ -2432,7 +2402,6 @@ pub fn render_app_update_card(
                     row.child(
                         Button::new("settings-install-update")
                             .primary()
-                            .small()
                             .disabled(!can_install)
                             .label(match state.phase {
                                 AppUpdatePhase::Downloading => "다운로드 중…",
@@ -2495,7 +2464,6 @@ fn render_role_agent_picker(
             .flex_wrap()
             .child({
                 let btn = Button::new(format!("role-{role}-tool-inherit"))
-                    .small()
                     .label("기본 도구 따름");
                 let btn = if cur_tool.is_empty() {
                     btn.primary()
@@ -2519,7 +2487,6 @@ fn render_role_agent_picker(
                 let selected = cur_tool == *a;
                 let tool_val = a.clone();
                 let btn = Button::new(format!("role-{role}-tool-{a}"))
-                    .small()
                     .label(a.clone());
                 let btn = if selected { btn.primary() } else { btn.secondary() };
                 btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -2550,7 +2517,6 @@ fn render_role_agent_picker(
                 .flex_wrap()
                 .child({
                     let btn = Button::new(format!("role-{role}-model-default"))
-                        .small()
                         .label("기본값");
                     let btn = if cur_model.is_empty() {
                         btn.primary()
@@ -2572,7 +2538,6 @@ fn render_role_agent_picker(
                     let selected = cur_model == m.id;
                     let mid = m.id.clone();
                     let btn = Button::new(format!("role-{role}-model-{i}"))
-                        .small()
                         .label(m.name.clone());
                     let btn = if selected { btn.primary() } else { btn.secondary() };
                     btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -2602,7 +2567,6 @@ fn render_role_agent_picker(
                 .flex_wrap()
                 .child({
                     let btn = Button::new(format!("role-{role}-effort-default"))
-                        .small()
                         .label("기본값");
                     let btn = if cur_effort.is_empty() {
                         btn.primary()
@@ -2624,7 +2588,6 @@ fn render_role_agent_picker(
                     let selected = cur_effort == *ef;
                     let ef_val = ef.clone();
                     let btn = Button::new(format!("role-{role}-effort-{ef}"))
-                        .small()
                         .label(ef.clone());
                     let btn = if selected { btn.primary() } else { btn.secondary() };
                     btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -2730,7 +2693,7 @@ pub fn render_settings_view(
                                 (ThemePreference::Light, "라이트"),
                                 (ThemePreference::Dark, "다크"),
                             ].into_iter().map(|(tp, label)| {
-                                let btn = Button::new(format!("app-theme-{label}")).small().label(label);
+                                let btn = Button::new(format!("app-theme-{label}")).label(label);
                                 let btn = if pref == tp { btn.primary() } else { btn.secondary() };
                                 btn.on_click(cx.listener(move |this, _, window, cx| {
                                     this.set_theme_preference(tp, window, cx);
@@ -2759,7 +2722,7 @@ pub fn render_settings_view(
                                     ("dark", "dark"),
                                 ].into_iter().map(|(id, label)| {
                                     let val = id.to_string();
-                                    let btn = Button::new(format!("srv-theme-{id}")).small().label(label);
+                                    let btn = Button::new(format!("srv-theme-{id}")).label(label);
                                     let btn = if server_theme == id { btn.primary() } else { btn.secondary() };
                                     btn.on_click(cx.listener(move |this, _, _, cx| {
                                         this.global_settings_state.draft.theme = val.clone();
@@ -2809,7 +2772,6 @@ pub fn render_settings_view(
                         ),
                         {
                             let btn = Button::new("desktop-native-notifications")
-                                .small()
                                 .label(if native_notif_on { "켜짐" } else { "꺼짐" });
                             let btn = if native_notif_on {
                                 btn.primary()
@@ -2828,7 +2790,6 @@ pub fn render_settings_view(
                         Some(tray_desc.to_string()),
                         {
                             let btn = Button::new("desktop-minimize-to-tray")
-                                .small()
                                 .label(if tray_on { "켜짐" } else { "꺼짐" });
                             let btn = if tray_on {
                                 btn.primary()
@@ -2861,7 +2822,7 @@ pub fn render_settings_view(
                                     (NotificationPriority::Action, "조치 필요 이상"),
                                     (NotificationPriority::Urgent, "긴급만"),
                                 ].into_iter().map(|(p, label)| {
-                                    let btn = Button::new(format!("notif-prio-{label}")).small().label(label);
+                                    let btn = Button::new(format!("notif-prio-{label}")).label(label);
                                     let btn = if cur == p { btn.primary() } else { btn.secondary() };
                                     btn.on_click(cx.listener(move |this, _, _, cx| {
                                         this.global_settings_state.draft.notifications =
@@ -2905,7 +2866,6 @@ pub fn render_settings_view(
                         h_flex().gap_2().child(
                             Button::new("settings-reload-cfg")
                                 .secondary()
-                                .small()
                                 .icon(IconName::RefreshCw)
                                 .label("다시 불러오기")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2967,7 +2927,6 @@ pub fn render_settings_view(
                             Some("끄면 채팅·티켓 에이전트가 Asana를 읽기 전용으로만 써요.".to_string()),
                             {
                                 let btn = Button::new("global-asana-write-toggle")
-                                    .small()
                                     .label(if asana_write { "허용됨" } else { "읽기 전용" });
                                 let btn = if asana_write { btn.primary() } else { btn.secondary() };
                                 btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -3049,7 +3008,6 @@ pub fn render_settings_view(
                         .child(
                             Button::new("mcp-refresh")
                                 .secondary()
-                                .small()
                                 .icon(IconName::RefreshCw)
                                 .loading(st.mcp_loading)
                                 .label("새로고침")
@@ -3060,7 +3018,6 @@ pub fn render_settings_view(
                         .child(
                             Button::new("mcp-add-btn")
                                 .primary()
-                                .small()
                                 .icon(IconName::Plus)
                                 .label("서버 추가")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -3092,7 +3049,7 @@ pub fn render_settings_view(
                     .children(SKILL_AGENTS.iter().map(|(tid, label)| {
                         let selected = st.mcp_tool == *tid;
                         let val = (*tid).to_string();
-                        let btn = Button::new(format!("mcp-tool-{tid}")).small().label(*label);
+                        let btn = Button::new(format!("mcp-tool-{tid}")).label(*label);
                         let btn = if selected { btn.primary() } else { btn.secondary() };
                         btn.on_click(cx.listener(move |this, _, _, cx| {
                             this.global_settings_state.mcp_tool = val.clone();
@@ -3111,7 +3068,7 @@ pub fn render_settings_view(
                     .gap_1p5()
                     .flex_wrap()
                     .child({
-                        let btn = Button::new("mcp-scope-global").small().label("전역");
+                        let btn = Button::new("mcp-scope-global").label("전역");
                         let btn = if st.mcp_repo.is_empty() {
                             btn.primary()
                         } else {
@@ -3125,7 +3082,7 @@ pub fn render_settings_view(
                     .children(repos.into_iter().map(|r| {
                         let selected = st.mcp_repo == r;
                         let val = r.clone();
-                        let btn = Button::new(format!("mcp-scope-{r}")).small().label(r);
+                        let btn = Button::new(format!("mcp-scope-{r}")).label(r);
                         let btn = if selected { btn.primary() } else { btn.secondary() };
                         btn.on_click(cx.listener(move |this, _, _, cx| {
                             this.global_settings_state.mcp_repo = val.clone();
@@ -3182,7 +3139,6 @@ pub fn render_settings_view(
                                 .child(
                                     Button::new("mcp-submit")
                                         .primary()
-                                        .small()
                                         .loading(st.mcp_busy)
                                         .label("저장")
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -3192,7 +3148,6 @@ pub fn render_settings_view(
                                 .child(
                                     Button::new("mcp-cancel")
                                         .secondary()
-                                        .small()
                                         .label("취소")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.global_settings_state.mcp_editor_action = None;
@@ -3224,8 +3179,10 @@ pub fn render_settings_view(
                             let name_edit = srv.name.clone();
                             let name_del = srv.name.clone();
                             h_flex()
+                                .flex_wrap()
                                 .justify_between()
                                 .items_center()
+                                .gap_2()
                                 .rounded_lg()
                                 .border_1()
                                 .border_color(palette.border)
@@ -3234,6 +3191,7 @@ pub fn render_settings_view(
                                 .py_2()
                                 .child(
                                     h_flex()
+                                        .flex_wrap()
                                         .gap_2()
                                         .items_center()
                                         .child(
@@ -3249,11 +3207,11 @@ pub fn render_settings_view(
                                 )
                                 .child(
                                     h_flex()
-                                        .gap_1p5()
+                                        .flex_wrap()
+                                        .gap_2()
                                         .child(
                                             Button::new(format!("mcp-edit-{i}"))
                                                 .secondary()
-                                                .small()
                                                 .label("수정")
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     this.global_settings_state.mcp_editor_action =
@@ -3276,7 +3234,6 @@ pub fn render_settings_view(
                                         .child(
                                             Button::new(format!("mcp-del-{i}"))
                                                 .secondary()
-                                                .small()
                                                 .label("삭제")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.remove_mcp_server(&name_del, cx);
@@ -3362,7 +3319,6 @@ pub fn render_settings_view(
                                 .child(
                                     Button::new(format!("gh-issue-del-{i}"))
                                         .secondary()
-                                        .small()
                                         .label("삭제")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.global_settings_state
@@ -3387,7 +3343,6 @@ pub fn render_settings_view(
                             .child(
                                 Button::new("gh-issue-add")
                                     .secondary()
-                                    .small()
                                     .icon(IconName::Plus)
                                     .label("추가")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -3571,7 +3526,6 @@ pub fn render_settings_view(
                         .child(
                             Button::new("notion-acc-refresh")
                                 .secondary()
-                                .small()
                                 .icon(IconName::RefreshCw)
                                 .loading(st.notion_loading)
                                 .label("새로고침")
@@ -3587,7 +3541,6 @@ pub fn render_settings_view(
                                 row.child(
                                     Button::new("notion-connect-btn")
                                         .primary()
-                                        .small()
                                         .loading(st.notion_busy)
                                         .icon(IconName::ExternalLink)
                                         .label("Notion으로 로그인")
@@ -3682,7 +3635,7 @@ pub fn render_settings_view(
                 .children(WEEKDAY_NAMES.iter().enumerate().map(|(i, label)| {
                     let day = i as u8;
                     let active = st.draft.release.weekdays.contains(&day);
-                    let btn = Button::new(format!("release-day-{i}")).small().label(*label);
+                    let btn = Button::new(format!("release-day-{i}")).label(*label);
                     let btn = if active { btn.primary() } else { btn.secondary() };
                     btn.on_click(cx.listener(move |this, _, _, cx| {
                         let w = &mut this.global_settings_state.draft.release.weekdays;
@@ -3748,7 +3701,6 @@ pub fn render_settings_view(
                 Some("켜면 각 레포 설정에서 개별적으로 켠 레포만 주기적으로 분석해요.".to_string()),
                 {
                     let btn = Button::new("global-garden-toggle")
-                        .small()
                         .label(if enabled { "켜짐" } else { "꺼짐" });
                     let btn = if enabled { btn.primary() } else { btn.secondary() };
                     btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -3786,7 +3738,6 @@ pub fn render_settings_view(
                         None,
                         {
                             let btn = Button::new("global-update-auto")
-                                .small()
                                 .label(if auto_upd { "켜짐" } else { "꺼짐" });
                             let btn = if auto_upd { btn.primary() } else { btn.secondary() };
                             btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -3823,7 +3774,6 @@ pub fn render_settings_view(
                             .child(
                                 Button::new("global-config-export")
                                     .secondary()
-                                    .small()
                                     .label("JSON 내보내기 (클립보드 복사)")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.export_global_config_to_clipboard(cx);
@@ -3917,7 +3867,6 @@ pub fn render_settings_view(
                             row.child(
                                 Button::new("settings-open-web")
                                     .secondary()
-                                    .small()
                                     .icon(IconName::ExternalLink)
                                     .label("웹에서 열기")
                                     .on_click(move |_, _, cx| {
@@ -3959,7 +3908,6 @@ fn render_mode_card(
         Some(
             Button::new("mode-refresh")
                 .secondary()
-                .small()
                 .icon(IconName::RefreshCw)
                 .label("다시 점검")
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -4066,7 +4014,6 @@ fn render_mode_card(
                     .child(
                         Button::new("mode-preview-btn")
                             .secondary()
-                            .small()
                             .disabled(st.mode_busy || (target == "docker" && !all_ok))
                             .label("미리보기")
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -4077,7 +4024,6 @@ fn render_mode_card(
                         row.child(
                             Button::new("mode-start-btn")
                                 .primary()
-                                .small()
                                 .disabled(st.mode_busy)
                                 .label(if target == "docker" {
                                     "Docker로 전환"
@@ -4145,7 +4091,6 @@ fn render_lan_and_cors_card(
         Some(
             Button::new("lan-refresh")
                 .secondary()
-                .small()
                 .icon(IconName::RefreshCw)
                 .label("새로고침")
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -4192,7 +4137,6 @@ fn render_lan_and_cors_card(
                     .child(
                         Button::new("lan-toggle-share")
                             .primary()
-                            .small()
                             .loading(st.lan_busy)
                             .label(if lan.enabled { "공유 끄기" } else { "공유 켜기" })
                             .on_click(cx.listener({
@@ -4260,7 +4204,6 @@ fn render_lan_and_cors_card(
                                 row.child(
                                     Button::new(format!("lan-kick-{sid}"))
                                         .secondary()
-                                        .small()
                                         .label("종료")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.kick_lan_session(sid, cx);
@@ -4348,7 +4291,6 @@ fn render_lan_and_cors_card(
                     .child(
                         Button::new("cors-add")
                             .secondary()
-                            .small()
                             .icon(IconName::Plus)
                             .label("추가")
                             .on_click(cx.listener(|this, _, window, cx| {

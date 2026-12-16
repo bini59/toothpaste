@@ -3,7 +3,7 @@ use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{text_badge_size, text_secondary_size};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, IconName, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, rems,
@@ -73,6 +73,7 @@ pub fn render_help_view(
         )
         .child(
             h_flex()
+                .flex_wrap()
                 .gap_2()
                 .child(
                     Button::new("help-toggle-all")
@@ -81,7 +82,6 @@ pub fn render_help_view(
                         } else {
                             "전체 문서 보기"
                         })
-                        .small()
                         .outline()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.help_state.show_all = !this.help_state.show_all;
@@ -92,7 +92,6 @@ pub fn render_help_view(
                     Button::new("help-refresh")
                         .icon(IconName::RefreshCw)
                         .label("새로고침")
-                        .small()
                         .ghost()
                         .disabled(st.loading)
                         .on_click(cx.listener(|this, _, _, cx| {

@@ -321,7 +321,6 @@ fn render_board_inner(
         filter_bar = filter_bar.child(
             Button::new("board-split-toggle")
                 .secondary()
-                .small()
                 .label(if state.split_by_project {
                     "한 보드로 보기"
                 } else {
@@ -933,7 +932,7 @@ fn render_milestone_card(
             } else {
                 Button::new(("ms-open-detail", card_id)).secondary()
             };
-            btn.small()
+            btn
                 .w_full()
                 .icon(IconName::Network)
                 .label("마일스톤 열기")
@@ -1170,7 +1169,6 @@ pub(crate) fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-repo-toggle", card_id))
                 .secondary()
-                .small()
                 .w_full()
                 .disabled(is_busy)
                 .label(if picker_open {
@@ -1239,7 +1237,6 @@ pub(crate) fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-approve-confirm", card_id))
                                     .primary()
-                                    .small()
                                     .flex_1()
                                     .loading(is_busy)
                                     .disabled(is_busy)
@@ -1251,7 +1248,6 @@ pub(crate) fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-approve-cancel-dlg", card_id))
                                     .secondary()
-                                    .small()
                                     .label("취소")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.board_state.confirm_action = None;
@@ -1265,7 +1261,6 @@ pub(crate) fn render_ticket_card(
             actions = actions.child(
                 Button::new(("ticket-approve", card_id))
                     .primary()
-                    .small()
                     .w_full()
                     .disabled(is_busy)
                     .icon(IconName::Check)
@@ -1282,7 +1277,6 @@ pub(crate) fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-approve-cancel", card_id))
                 .secondary()
-                .small()
                 .w_full()
                 .loading(is_busy)
                 .disabled(is_busy)
@@ -1302,7 +1296,6 @@ pub(crate) fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-check-override-approve", card_id))
                 .secondary()
-                .small()
                 .w_full()
                 .disabled(is_busy)
                 .label("사유 적고 예외 승인…")
@@ -1344,7 +1337,6 @@ pub(crate) fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-review-override", card_id))
                 .secondary()
-                .small()
                 .w_full()
                 .disabled(is_busy)
                 .label("사유 적고 승인…")
@@ -1379,7 +1371,6 @@ pub(crate) fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-check-ignore", card_id))
                 .secondary()
-                .small()
                 .w_full()
                 .disabled(is_busy)
                 .label("사유 적고 검사 무시…")
@@ -1408,7 +1399,6 @@ pub(crate) fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-open-blocked-timeline", card_id))
                 .primary()
-                .small()
                 .w_full()
                 .label("막힘 이력 · 답장 열기")
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1437,7 +1427,6 @@ pub(crate) fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-reply-send", card_id))
                                     .primary()
-                                    .small()
                                     .flex_1()
                                     .loading(is_busy)
                                     .disabled(is_busy)
@@ -1449,7 +1438,6 @@ pub(crate) fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-reply-close", card_id))
                                     .secondary()
-                                    .small()
                                     .label("닫기")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.board_state.replying_ticket_gid = None;
@@ -1463,7 +1451,6 @@ pub(crate) fn render_ticket_card(
             actions = actions.child(
                 Button::new(("ticket-reply-open", card_id))
                     .primary()
-                    .small()
                     .w_full()
                     .disabled(is_busy)
                     .label("막힘 답장 입력")
@@ -1484,7 +1471,6 @@ pub(crate) fn render_ticket_card(
             .child(
                 Button::new(("ticket-reply-cancel", card_id))
                     .secondary()
-                    .small()
                     .w_full()
                     .loading(is_busy)
                     .disabled(is_busy)
@@ -1501,7 +1487,6 @@ pub(crate) fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-skip", card_id))
                 .secondary()
-                .small()
                 .w_full()
                 .loading(is_busy)
                 .disabled(is_busy)
@@ -1515,7 +1500,6 @@ pub(crate) fn render_ticket_card(
         actions = actions.child(
             Button::new(("ticket-unskip", card_id))
                 .secondary()
-                .small()
                 .w_full()
                 .loading(is_busy)
                 .disabled(is_busy)
@@ -1554,7 +1538,6 @@ pub(crate) fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-drop-confirm", card_id))
                                     .danger()
-                                    .small()
                                     .flex_1()
                                     .loading(is_busy)
                                     .disabled(is_busy)
@@ -1566,7 +1549,6 @@ pub(crate) fn render_ticket_card(
                             .child(
                                 Button::new(("ticket-drop-cancel", card_id))
                                     .secondary()
-                                    .small()
                                     .label("취소")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.board_state.confirm_action = None;
@@ -1580,7 +1562,6 @@ pub(crate) fn render_ticket_card(
             actions = actions.child(
                 Button::new(("ticket-drop", card_id))
                     .secondary()
-                    .small()
                     .w_full()
                     .disabled(is_busy)
                     .label("그만두기")
@@ -1772,7 +1753,6 @@ pub fn render_board_override_modal(
                 .child(
                     Button::new("board-override-cancel")
                         .secondary()
-                        .small()
                         .disabled(busy)
                         .label("취소")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1783,7 +1763,6 @@ pub fn render_board_override_modal(
                 .child(
                     Button::new("board-override-submit")
                         .primary()
-                        .small()
                         .loading(busy)
                         .disabled(busy)
                         .label(confirm_label)
@@ -2019,7 +1998,6 @@ pub fn render_board_review_modal(
                         .child(
                             Button::new("review-modal-open-pr")
                                 .secondary()
-                                .small()
                                 .icon(IconName::ExternalLink)
                                 .label("PR 열기")
                                 .on_click(move |_, _, cx| cx.open_url(&pr_url)),

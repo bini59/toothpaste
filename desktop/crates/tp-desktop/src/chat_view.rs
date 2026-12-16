@@ -846,7 +846,6 @@ fn render_left_pane(
                             let in_new_draft = state.selected_project_id.is_some()
                                 && state.selected_conversation_id.is_none();
                             let btn = Button::new("chat-new-conv")
-                                .small()
                                 .icon(IconName::Plus)
                                 .disabled(state.selected_project_id.is_none())
                                 .label("새 대화")
@@ -1179,7 +1178,6 @@ fn render_thread_pane(
                         .child(
                             Button::new("chat-attach-file")
                                 .secondary()
-                                .small()
                                 .icon(IconName::Plus)
                                 .disabled(!can_send)
                                 .label("파일 첨부")
@@ -1190,7 +1188,6 @@ fn render_thread_pane(
                         .child(
                             Button::new("chat-paste-clipboard")
                                 .secondary()
-                                .small()
                                 .icon(IconName::Copy)
                                 .disabled(!can_send)
                                 .label("클립보드 이미지")
@@ -1282,7 +1279,6 @@ fn render_thread_pane(
                         .child(
                             Button::new("chat-rename-save")
                                 .primary()
-                                .small()
                                 .loading(state.rename_busy)
                                 .disabled(state.rename_busy)
                                 .label("저장")
@@ -1293,7 +1289,6 @@ fn render_thread_pane(
                         .child(
                             Button::new("chat-rename-cancel")
                                 .secondary()
-                                .small()
                                 .disabled(state.rename_busy)
                                 .label("취소")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1322,8 +1317,9 @@ fn render_thread_pane(
                 })
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .items_center()
-                        .gap_1p5()
+                        .gap_2()
                         .when_some(
                             cid_for_rename.filter(|_| !is_renaming),
                             |row, cid| {
@@ -1460,7 +1456,6 @@ fn render_thread_pane(
                             .child(
                                 Button::new("chat-delete-confirm")
                                     .danger()
-                                    .small()
                                     .loading(state.delete_busy)
                                     .disabled(state.delete_busy)
                                     .label("대화 삭제")
@@ -1471,7 +1466,6 @@ fn render_thread_pane(
                             .child(
                                 Button::new("chat-delete-cancel")
                                     .secondary()
-                                    .small()
                                     .disabled(state.delete_busy)
                                     .label("취소")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1683,7 +1677,6 @@ fn render_chat_message(
                         .child(
                             Button::new(("chat-img-retry", id_key))
                                 .secondary()
-                                .small()
                                 .label("다시 불러오기")
                                 .on_click(cx.listener({
                                     let att_ct = att.content_type.clone();
@@ -1851,12 +1844,12 @@ fn render_html_artifact_card(
                 )
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .items_center()
-                        .gap_1p5()
+                        .gap_2()
                         .child(
                             Button::new(("artifact-code-toggle", id_key))
                                 .secondary()
-                                .small()
                                 .label(if expanded { "코드 숨기기" } else { "코드 보기" })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toggle_chat_artifact_code(url_toggle.clone(), cx);
@@ -1865,7 +1858,6 @@ fn render_html_artifact_card(
                         .child(
                             Button::new(("artifact-download", id_key))
                                 .secondary()
-                                .small()
                                 .label("다운로드")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.download_chat_attachment(
@@ -1878,7 +1870,6 @@ fn render_html_artifact_card(
                         .child(
                             Button::new(("artifact-preview", id_key))
                                 .primary()
-                                .small()
                                 .icon(IconName::ExternalLink)
                                 .label("브라우저 미리보기")
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1981,13 +1972,13 @@ pub fn render_image_viewer_modal(
                 )
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .items_center()
-                        .gap_1p5()
+                        .gap_2()
                         .when(total > 1, |row| {
                             row.child(
                                 Button::new("img-viewer-prev")
                                     .secondary()
-                                    .small()
                                     .label("이전")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(v) = this.chat_state.image_viewer.as_mut()
@@ -2001,7 +1992,6 @@ pub fn render_image_viewer_modal(
                             .child(
                                 Button::new("img-viewer-next")
                                     .secondary()
-                                    .small()
                                     .label("다음")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(v) = this.chat_state.image_viewer.as_mut()
@@ -2016,7 +2006,6 @@ pub fn render_image_viewer_modal(
                         .child(
                             Button::new("img-viewer-download")
                                 .secondary()
-                                .small()
                                 .label("다운로드")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.save_bytes_with_prompt(
@@ -2134,7 +2123,6 @@ fn render_live_turn_bubble(
                     Button::new("live-turn-stop")
                         .danger()
                         .outline()
-                        .small()
                         .loading(stopping)
                         .disabled(stopping)
                         .label("중지")

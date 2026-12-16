@@ -8584,7 +8584,7 @@ impl DesktopShell {
                 Button::new("titlebar-sidebar-toggle")
                     .occlude()
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(sidebar_icon)
                     .tooltip(sidebar_tooltip)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -9343,7 +9343,6 @@ impl DesktopShell {
                             .child(
                                 Button::new("project-refresh")
                                     .secondary()
-                                    .small()
                                     .icon(IconName::RefreshCw)
                                     .loading(
                                         matches!(
@@ -9387,7 +9386,6 @@ impl DesktopShell {
                                 row.child(
                                     Button::new("project-open-settings")
                                         .ghost()
-                                        .small()
                                         .icon(IconName::ExternalLink)
                                         .label("설정")
                                         .on_click(move |_, _, cx| {
@@ -9399,7 +9397,6 @@ impl DesktopShell {
                                 row.child(
                                     Button::new("project-open-web")
                                         .primary()
-                                        .small()
                                         .icon(IconName::ExternalLink)
                                         .label("웹에서 열기")
                                         .on_click(move |_, _, cx| {
