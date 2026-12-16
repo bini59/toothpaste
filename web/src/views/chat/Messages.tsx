@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Bot, CheckCircle2, FileText, Loader2, RefreshCw, Wrench, XCircle } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
@@ -11,6 +11,7 @@ import { ago, type Status } from "../../lib";
 import { Badge, Button, cn } from "../../ui";
 import type { Project } from "../../types";
 import { AnnotatedImageViewer } from "./AnnotatedImageViewer";
+import { createChatScrollTracker } from "./chatScroll";
 import { isHtmlArtifactAttachment, type HtmlArtifactViewMode } from "./htmlArtifact";
 import { HtmlArtifactCard } from "./HtmlArtifactCard";
 import { HtmlArtifactViewer } from "./HtmlArtifactViewer";
@@ -377,8 +378,8 @@ export function Messages({
   attachDisabledReason?: string;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
-  const end = useRef<HTMLDivElement>(null);
-  const pinnedToBottom = useRef(true);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const scrollTracker = useRef(createChatScrollTracker());
   const [viewer, setViewer] = useState<{ images: ViewerImage[]; index: number } | null>(null);
   const [artifactViewer, setArtifactViewer] = useState<{
     attachment: ChatAttachment;
@@ -386,6 +387,7 @@ export function Messages({
     initialMode: HtmlArtifactViewMode;
   } | null>(null);
 
+  const conversationId = thread.conversation.id;
   const count = thread.messages.length;
   const lastText = thread.messages.at(-1)?.text;
   const liveText = liveTurn?.text ?? thread.busy?.text ?? "";
@@ -394,13 +396,30 @@ export function Messages({
   const liveStatusSig = liveTurn?.status ? `${liveTurn.status.phase}:${liveTurn.status.detail}` : "";
   const liveLogLen = (liveTurn?.log ?? thread.busy?.log ?? "").length;
 
-  useEffect(() => {
+  const scrollToBottom = useCallback(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    el.scrollTop = targetTop;
+    scrollTracker.current.onProgrammaticScrollToBottom({
+      scrollTop: el.scrollTop,
+      clientHeight: el.clientHeight,
+      scrollHeight: el.scrollHeight,
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    const changedConversation = scrollTracker.current.onConversationChange(conversationId);
+    scrollTracker.current.onMessageCountOrSendingChange();
     void count;
     void sending;
-    // Keep a block body: Chromium can return a Promise from scrollIntoView (TP-71).
-    pinnedToBottom.current = true;
-    end.current?.scrollIntoView({ block: "end" });
-  }, [count, sending]);
+    scrollToBottom();
+    if (!changedConversation || typeof requestAnimationFrame !== "function") return;
+    const rafId = requestAnimationFrame(() => {
+      if (scrollTracker.current.isPinned()) scrollToBottom();
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [conversationId, count, sending, scrollToBottom]);
 
   useEffect(() => {
     void lastText;
@@ -409,35 +428,80 @@ export function Messages({
     void liveStatusSig;
     void liveLogLen;
     void liveTurn?.connection;
-    if (!pinnedToBottom.current) return;
-    end.current?.scrollIntoView({ block: "end" });
-  }, [lastText, liveText, liveToolsSig, liveStatusSig, liveLogLen, liveTurn?.connection]);
+    if (!scrollTracker.current.onLiveContentChange()) return;
+    scrollToBottom();
+  }, [lastText, liveText, liveToolsSig, liveStatusSig, liveLogLen, liveTurn?.connection, scrollToBottom]);
+
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    const el = scroller.current;
+    const content = contentRef.current;
+    if (!el || !content) return;
+    const observer = new ResizeObserver(() => {
+      if (
+        scrollTracker.current.onContentResized({
+          scrollTop: el.scrollTop,
+          clientHeight: el.clientHeight,
+          scrollHeight: el.scrollHeight,
+        })
+      ) {
+        scrollToBottom();
+      }
+    });
+    observer.observe(content);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [scrollToBottom]);
 
   const handleScroll = () => {
     const el = scroller.current;
     if (!el) return;
-    pinnedToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+    scrollTracker.current.onScroll({
+      scrollTop: el.scrollTop,
+      clientHeight: el.clientHeight,
+      scrollHeight: el.scrollHeight,
+    });
+  };
+
+  const handleMediaLoad = () => {
+    const el = scroller.current;
+    if (!el) return;
+    if (
+      scrollTracker.current.onContentResized({
+        scrollTop: el.scrollTop,
+        clientHeight: el.clientHeight,
+        scrollHeight: el.scrollHeight,
+      })
+    ) {
+      scrollToBottom();
+    }
   };
 
   const openImage: OpenImage = (images, index) => setViewer({ images, index });
   const openArtifact: OpenArtifact = (attachment, state) =>
     setArtifactViewer({ attachment, initialSource: state.source, initialMode: state.mode });
   return (
-    <div ref={scroller} onScroll={handleScroll} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3 text-sm">
-      {count === 0 && sending === null && <Empty project={project} />}
-      {thread.messages.map((message) => (
-        <Message
-          key={message.id}
-          message={message}
-          busy={thread.busy}
-          liveTurn={liveTurn}
-          onReconnectStream={onReconnectStream}
-          onOpenImage={openImage}
-          onOpenArtifact={openArtifact}
-        />
-      ))}
-      {sending !== null && !thread.busy && <PendingMessage draft={sending} />}
-      <div ref={end} />
+    <div
+      ref={scroller}
+      onScroll={handleScroll}
+      onLoadCapture={handleMediaLoad}
+      className="min-h-0 flex-1 overflow-y-auto p-3 text-sm"
+    >
+      <div ref={contentRef} className="space-y-3">
+        {count === 0 && sending === null && <Empty project={project} />}
+        {thread.messages.map((message) => (
+          <Message
+            key={message.id}
+            message={message}
+            busy={thread.busy}
+            liveTurn={liveTurn}
+            onReconnectStream={onReconnectStream}
+            onOpenImage={openImage}
+            onOpenArtifact={openArtifact}
+          />
+        ))}
+        {sending !== null && !thread.busy && <PendingMessage draft={sending} />}
+      </div>
       <AnnotatedImageViewer
         open={viewer !== null}
         images={viewer?.images ?? []}

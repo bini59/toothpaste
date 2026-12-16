@@ -1012,6 +1012,9 @@ fn render_thread_pane(
         ));
     }
 
+    let scroll_handle_for_prepaint = state.timeline_scroll_handle.clone();
+    let expected_cid = state.selected_conversation_id.clone();
+    let shell_weak = cx.entity().downgrade();
     let timeline_scroll_area = div()
         .id("chat-timeline-scroll")
         .size_full()
@@ -1030,6 +1033,23 @@ fn render_thread_pane(
         .flex()
         .flex_col()
         .overflow_hidden()
+        .on_children_prepainted(move |_, window, cx| {
+            let offset_y: f32 = scroll_handle_for_prepaint.offset().y.into();
+            let max_offset_y: f32 = scroll_handle_for_prepaint.max_offset().y.into();
+            let shell_weak = shell_weak.clone();
+            let expected_cid = expected_cid.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = shell_weak.update(cx, |this, cx| {
+                    this.handle_chat_timeline_layout_metrics(
+                        expected_cid.as_deref(),
+                        offset_y,
+                        max_offset_y,
+                        window,
+                        cx,
+                    );
+                });
+            });
+        })
         .child(timeline_scroll_area)
         .vertical_scrollbar(&state.timeline_scroll_handle);
 
@@ -2621,6 +2641,22 @@ mod tests {
             ChatScrollAction::KeepPosition
         );
         assert!(!state.scroll_tracker.is_pinned_to_bottom());
+
+        // Re-entering chat with a loaded thread re-pins and arms bottom scroll.
+        let reentry_action = state.scroll_tracker.on_chat_entered(true);
+        assert_eq!(reentry_action, ChatScrollAction::ScrollToBottom);
+        state.apply_timeline_scroll_action(reentry_action);
+        assert!(state.scroll_tracker.take_pending_scroll_to_bottom());
+        assert_eq!(
+            state.scroll_tracker.on_layout_metrics(-5_000.0, 5_000.0),
+            ChatScrollAction::KeepPosition
+        );
+        // Async layout growth after initial bottom scroll re-arms ScrollToBottom.
+        assert_eq!(
+            state.scroll_tracker.on_layout_metrics(-5_000.0, 6_400.0),
+            ChatScrollAction::ScrollToBottom
+        );
+        assert!(state.scroll_tracker.take_pending_scroll_to_bottom());
 
         // Profile switch resets both scroll tracker and scroll handle offset to top.
         state.conversation_search_query = "release".to_string();

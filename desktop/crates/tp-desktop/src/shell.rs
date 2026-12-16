@@ -64,7 +64,8 @@ use tokio::sync::mpsc;
 use tp_core::{
     ActiveProfileSession, ActiveProfileStreamEvent, AgentUsage, ApiClientConfig, AppUpdater,
     ApproveRequest, CHAT_FALLBACK_POLL_DELAY_MS, COMPOSER_MAX_FILE_BYTES, ChatCompactionRow,
-    ChatDraftKey, ChatDraftTarget, ChatLiveTurn, ChatMessagesResponse, ChatStreamConnection,
+    ChatDraftKey, ChatDraftTarget, ChatLiveTurn, ChatMessagesResponse, ChatScrollAction,
+    ChatStreamConnection,
     ChatStreamEvent, ChatThreadSyncAction, CompactionPeriod, ConfigHistoryKind, ConfigHistoryRow,
     Conversation, CoreError, DEFAULT_UI_SCALE_PERCENT, DashboardState, DeployRequest, DevCheck,
     DeviceLoginPollResult, DownloadProgress, DownloadedUpdate, DraftAttachment,
@@ -3584,6 +3585,13 @@ impl DesktopShell {
         if blocked_scope_of_route(&self.route) != blocked_scope_of_route(&route) {
             self.blocked_state.clear_selection();
         }
+        let was_on_chat = matches!(
+            self.route,
+            NavRoute::Project {
+                tab: ProjectTab::Chat,
+                ..
+            }
+        );
         if let NavRoute::Project {
             project_id,
             tab: ProjectTab::Chat,
@@ -3591,6 +3599,18 @@ impl DesktopShell {
         } = route.clone()
         {
             self.route = route;
+            if !was_on_chat {
+                let has_loaded_thread = self.chat_state.thread.is_some()
+                    && self.chat_state.selected_project_id.as_deref() == Some(project_id.as_str())
+                    && (conversation_id.is_none()
+                        || self.chat_state.selected_conversation_id.as_deref()
+                            == conversation_id.as_deref());
+                let scroll_action = self
+                    .chat_state
+                    .scroll_tracker
+                    .on_chat_entered(has_loaded_thread);
+                self.chat_state.apply_timeline_scroll_action(scroll_action);
+            }
             self.ensure_chat_loaded(Some(project_id), conversation_id, cx);
         } else {
             self.chat_state.abort_stream();
@@ -5125,6 +5145,37 @@ impl DesktopShell {
             });
         });
         cx.notify();
+    }
+
+    pub(crate) fn handle_chat_timeline_layout_metrics(
+        &mut self,
+        expected_conversation_id: Option<&str>,
+        offset_y: f32,
+        max_offset_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(
+            self.route,
+            NavRoute::Project {
+                tab: ProjectTab::Chat,
+                ..
+            }
+        ) {
+            return;
+        }
+        if self.chat_state.selected_conversation_id.as_deref() != expected_conversation_id {
+            return;
+        }
+        let action = self
+            .chat_state
+            .scroll_tracker
+            .on_layout_metrics(offset_y, max_offset_y);
+        if action == ChatScrollAction::ScrollToBottom {
+            self.chat_state.apply_timeline_scroll_action(action);
+            window.refresh();
+            cx.notify();
+        }
     }
 
     pub(crate) fn select_chat_conversation(
