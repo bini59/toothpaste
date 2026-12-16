@@ -103,8 +103,11 @@ try {
       assert.deepEqual(links.slice(0, 8), ["inbox", "board", "milestones", "office", "release", "automations", "gardener", "projects"]);
       assert(links.every((href) => !["monitoring", ...routes, ...compactionRoutes].includes(href)));
     }
-    assert.deepEqual(hrefs(pinned), ["monitoring", "settings", "help"]);
+    assert.deepEqual(hrefs(pinned), ["monitoring", "help"]);
     assert.match(pinned, /<a\b[^>]+href="#monitoring"[^>]+aria-current="page"/);
+    assert.match(sidebar, /data-sidebar-compact-footer/);
+    assert.match(sidebar, /data-footer-settings/);
+    assert.match(sidebar, /data-connection-status=/);
   }
   for (const route of [...routes, ...compactionRoutes]) {
     const html = render(`#${route}`, false);

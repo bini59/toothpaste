@@ -31,7 +31,9 @@ test("profiles store, API client routing, Query cache isolation, capabilities, a
     const artifactMod = await vite.ssrLoadModule("/src/views/chat/htmlArtifact.ts");
     const lanMod = await vite.ssrLoadModule("/src/views/Lan.tsx");
     const multiInboxMod = await vite.ssrLoadModule("/src/app/multiInbox.ts");
-    const { ProfileSwitcher } = await vite.ssrLoadModule("/src/components/ProfileSwitcher.tsx");
+    const { ProfileSwitcher, SidebarCompactFooter, formatProfileDotTooltip } = await vite.ssrLoadModule(
+      "/src/components/ProfileSwitcher.tsx",
+    );
     const { ProfileModal } = await vite.ssrLoadModule("/src/components/ProfileModal.tsx");
 
     // 1. URL validation & normalization
@@ -243,12 +245,13 @@ test("profiles store, API client routing, Query cache isolation, capabilities, a
       assert.equal(pwaMod.shouldSwCacheRequest("POST", `${origin}/index.html`, origin), false);
       assert.equal(pwaMod.shouldSwCacheRequest("GET", "https://remote.example.com/api/state", origin), false);
 
-      // 8. SSR smoke check for ProfileSwitcher (must NOT contain <nav>) and ProfileModal
+      // 8. SSR smoke check for ProfileSwitcher (must NOT contain <nav>), connection dot, SidebarCompactFooter, and ProfileModal
       const allProfiles = profilesMod.getProfiles();
       const switcherHtml = renderToStaticMarkup(
         createElement(ProfileSwitcher, {
           profiles: allProfiles,
           activeProfile: allProfiles[0],
+          connectionStatus: { state: "connected", tooltip: "실시간 SSE 연결됨" },
           onSelect: () => {},
           onAdd: () => {},
           onEdit: () => {},
@@ -256,6 +259,92 @@ test("profiles store, API client routing, Query cache isolation, capabilities, a
       );
       assert.doesNotMatch(switcherHtml, /<nav\b/);
       assert.match(switcherHtml, /data-profile-switcher/);
+      assert.match(switcherHtml, /data-connection-status="connected"/);
+      assert.match(switcherHtml, /bg-success-500/);
+      assert.match(switcherHtml, /title="실시간 SSE 연결됨"/);
+      assert.doesNotMatch(switcherHtml, />실시간 SSE 연결됨</);
+
+      const reconnectingHtml = renderToStaticMarkup(
+        createElement(ProfileSwitcher, {
+          profiles: allProfiles,
+          activeProfile: allProfiles[0],
+          connectionStatus: { state: "reconnecting", tooltip: "재연결 중 · 폴링 대체" },
+          onSelect: () => {},
+          onAdd: () => {},
+          onEdit: () => {},
+        }),
+      );
+      assert.match(reconnectingHtml, /data-connection-status="reconnecting"/);
+      assert.match(reconnectingHtml, /bg-warning-500/);
+
+      const disconnectedHtml = renderToStaticMarkup(
+        createElement(ProfileSwitcher, {
+          profiles: allProfiles,
+          activeProfile: allProfiles[0],
+          connectionStatus: { state: "disconnected", tooltip: "연결 끊김 · 오프라인" },
+          onSelect: () => {},
+          onAdd: () => {},
+          onEdit: () => {},
+        }),
+      );
+      assert.match(disconnectedHtml, /data-connection-status="disconnected"/);
+      assert.match(disconnectedHtml, /bg-danger-500/);
+
+      const footerHtml = renderToStaticMarkup(
+        createElement(SidebarCompactFooter, {
+          profiles: allProfiles,
+          activeProfile: allProfiles[0],
+          profileInboxes: {
+            [allProfiles[0].id]: {
+              profileId: allProfiles[0].id,
+              status: "online",
+              data: null,
+              badge: { urgent: 0, action: 0, info: 0, actionable: 0, chatUnread: 0, chatThreads: 0, totalBadgeCount: 0 },
+              error: "",
+              updatedAt: 0,
+              streamConnected: true,
+            },
+            ...(allProfiles[1]
+              ? {
+                  [allProfiles[1].id]: {
+                    profileId: allProfiles[1].id,
+                    status: "online",
+                    data: null,
+                    badge: { urgent: 2, action: 1, info: 0, actionable: 3, chatUnread: 0, chatThreads: 0, totalBadgeCount: 3 },
+                    error: "",
+                    updatedAt: 0,
+                    streamConnected: true,
+                  },
+                }
+              : {}),
+          },
+          settingsActive: true,
+          onSelect: () => {},
+          onAdd: () => {},
+        }),
+      );
+      assert.match(footerHtml, /data-sidebar-compact-footer/);
+      assert.match(footerHtml, /data-footer-settings/);
+      assert.match(footerHtml, /aria-label="설정"/);
+      assert.match(footerHtml, /aria-current="page"/);
+      assert.match(footerHtml, /data-footer-add-profile/);
+      assert.match(footerHtml, new RegExp(`data-profile-dot="${allProfiles[0].id}"`));
+      assert.match(footerHtml, /aria-pressed="true"/);
+      if (allProfiles[1]) {
+        assert.match(footerHtml, /data-profile-dot-alert="urgent"/);
+        assert.match(
+          formatProfileDotTooltip(allProfiles[1], allProfiles[0].id, {
+            profileId: allProfiles[1].id,
+            status: "offline",
+            data: null,
+            badge: { urgent: 0, action: 0, info: 0, actionable: 0, chatUnread: 0, chatThreads: 0, totalBadgeCount: 0 },
+            error: "",
+            updatedAt: 0,
+            streamConnected: false,
+          }),
+          /오프라인/,
+        );
+      }
 
       const modalHtml = renderToStaticMarkup(
         createElement(ProfileModal, {

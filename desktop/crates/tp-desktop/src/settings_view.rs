@@ -18,7 +18,7 @@ use gpui_kit::{
 use tp_core::{
     AgentAccounts, AgentLoginState, AgentModelsState, AsanaStatus, ConfigChange, ConfigSaveFlow,
     ConfigState, DesktopPlatform, DesktopUpdateRelease, DownloadProgress, GitHubDevice,
-    GitHubStatus, GlobalConf, LanStatus, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, McpServerList,
+    GitHubStatus, GlobalConf, LanStatus, McpServerList,
     ModeInfo, ModePreviewResponse, NotionAccounts, NotificationPriority, ServerProfile,
     ServerUpdateInfo, SkillDetail, SkillEntry, SkillsInventory, TunnelStatus, diff_json_object,
     format_config_value, hideable_project_candidates, profile_web_url, summarize_release_notes,
@@ -2708,16 +2708,15 @@ pub fn render_settings_view(
 
     let section_body: AnyElement = match (&st.config, st.section) {
         (_, GlobalSettingsSection::Theme) => {
-            // Theme + App UI Scale works even before config loads
+            // App Theme works even before config loads
             let pref = shell.theme_preference;
-            let scale = shell.ui_scale_percent;
             let server_theme = st.draft.theme.clone();
             v_flex()
                 .gap_4()
                 .child(
                     section_card(
-                        "데스크톱 앱 테마 · 배율",
-                        Some("이 데스크톱 앱의 색 테마와 UI 배율을 즉시 바꿀 수 있어요.".to_string()),
+                        "데스크톱 앱 테마",
+                        Some("이 데스크톱 앱의 색 테마를 즉시 바꿀 수 있어요.".to_string()),
                         None,
                         palette,
                     )
@@ -2737,54 +2736,6 @@ pub fn render_settings_view(
                                     this.set_theme_preference(tp, window, cx);
                                 }))
                             }))
-                            .into_any_element(),
-                        palette,
-                    ))
-                    .child(setting_row(
-                        "앱 UI 배율",
-                        Some(format!(
-                            "{MIN_UI_SCALE_PERCENT}%~{MAX_UI_SCALE_PERCENT}% (단축키 Cmd/Ctrl +/-/0)"
-                        )),
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Button::new("settings-scale-down")
-                                    .secondary()
-                                    .small()
-                                    .disabled(scale <= MIN_UI_SCALE_PERCENT)
-                                    .label("-")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.zoom_out_ui(window, cx);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .font_family(theme.typography.mono_family.clone())
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(palette.text_main)
-                                    .child(format!("{scale}%")),
-                            )
-                            .child(
-                                Button::new("settings-scale-up")
-                                    .secondary()
-                                    .small()
-                                    .disabled(scale >= MAX_UI_SCALE_PERCENT)
-                                    .label("+")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.zoom_in_ui(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("settings-scale-reset")
-                                    .ghost()
-                                    .small()
-                                    .label("100% 초기화")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.reset_ui_scale(window, cx);
-                                    })),
-                            )
                             .into_any_element(),
                         palette,
                     )),

@@ -91,18 +91,6 @@ impl DesktopShell {
         cx.notify();
     }
 
-    pub(crate) fn zoom_in_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_in(window, cx);
-    }
-
-    pub(crate) fn zoom_out_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_out(window, cx);
-    }
-
-    pub(crate) fn reset_ui_scale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_reset(window, cx);
-    }
-
     // ------------------------------------------------------------ Navigation entries
 
     pub(crate) fn open_start(&mut self, cx: &mut Context<Self>) {
