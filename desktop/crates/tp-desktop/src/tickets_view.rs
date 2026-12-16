@@ -16,7 +16,8 @@ use gpui_kit::{
 use tp_core::{
     BLOCKED_STAGES, Project, ServerProfile, TicketSortMode, TicketTableFilter, TicketTableRow,
     available_ticket_projects, available_ticket_repos, available_ticket_stages,
-    build_ticket_table_rows, profile_web_url, resolve_ticket_project_id, stage_meta,
+    build_ticket_table_rows, format_ticket_done_date, profile_web_url, resolve_ticket_project_id,
+    stage_meta,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -297,6 +298,7 @@ pub fn render_tickets_view(
         .child(div().w(rems(6.5)).flex_shrink_0().child("단계"))
         .child(div().w(rems(6.0)).flex_shrink_0().child("기한"))
         .child(div().w(rems(5.5)).flex_shrink_0().child("PR / 최근"))
+        .child(div().w(rems(6.0)).flex_shrink_0().child("완료일"))
         .child(div().w(rems(6.0)).flex_shrink_0().child("작업"));
 
     let mut table_body = v_flex().w_full();
@@ -391,6 +393,7 @@ fn render_ticket_row(
         .or_else(|| resolve_ticket_project_id(dashboard, projects, t));
 
     let pr_info = row.latest_pr.as_ref().map(|p| (p.number, p.url.clone()));
+    let done_text = format_ticket_done_date(row.done_date.as_deref());
     let changed_rel = row
         .latest_changed
         .as_deref()
@@ -507,6 +510,14 @@ fn render_ticket_row(
                         .truncate()
                         .child(changed_rel),
                 ),
+        )
+        .child(
+            div()
+                .w(rems(6.0))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(palette.text_muted)
+                .child(done_text),
         )
         .child(
             h_flex()

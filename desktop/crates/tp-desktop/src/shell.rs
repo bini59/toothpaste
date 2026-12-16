@@ -734,12 +734,15 @@ pub struct DesktopShell {
     chat_composer_input: Entity<TextareaState>,
     pub(crate) chat_rename_input: Entity<InputState>,
     palette_input: Entity<InputState>,
-    tickets_search_input: Entity<InputState>,
+    pub(crate) tickets_search_input: Entity<InputState>,
     dev_port_input: Entity<InputState>,
     pub(crate) routine_inputs: RoutineInputs,
     pub(crate) gardener_dismiss_input: Entity<InputState>,
     monitoring_log_search_input: Entity<InputState>,
     monitoring_mark_label_input: Entity<InputState>,
+    monitoring_history_scope_search_input: Entity<InputState>,
+    pub(crate) monitoring_history_date_from_input: Entity<InputState>,
+    pub(crate) monitoring_history_date_to_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -969,6 +972,12 @@ impl DesktopShell {
         let monitoring_mark_label_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("예: brief에 screenshot 사용법 추가")
         });
+        let monitoring_history_scope_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("대상 범위 검색…"));
+        let monitoring_history_date_from_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD"));
+        let monitoring_history_date_to_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD"));
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(
@@ -995,6 +1004,44 @@ impl DesktopShell {
             |this, entity, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.monitoring_state.event_search = entity.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &monitoring_history_scope_search_input,
+            |this, entity, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.monitoring_state.history_scope_search =
+                        entity.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &monitoring_history_date_from_input,
+            |this, entity, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let val = entity.read(cx).value().to_string();
+                    if !val.trim().is_empty() {
+                        this.monitoring_state.history_date_range = tp_core::HistoryDateRange::All;
+                    }
+                    this.monitoring_state.history_date_from = val;
+                    this.monitoring_state.history_page = 0;
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &monitoring_history_date_to_input,
+            |this, entity, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let val = entity.read(cx).value().to_string();
+                    if !val.trim().is_empty() {
+                        this.monitoring_state.history_date_range = tp_core::HistoryDateRange::All;
+                    }
+                    this.monitoring_state.history_date_to = val;
+                    this.monitoring_state.history_page = 0;
                     cx.notify();
                 }
             },
@@ -1205,6 +1252,9 @@ impl DesktopShell {
             gardener_dismiss_input,
             monitoring_log_search_input,
             monitoring_mark_label_input,
+            monitoring_history_scope_search_input,
+            monitoring_history_date_from_input,
+            monitoring_history_date_to_input,
             _subscriptions: subscriptions,
         };
         if shell.active_profile_id.is_some() {
@@ -3164,6 +3214,7 @@ impl DesktopShell {
                         self.monitoring_state.history_rows = rows;
                         self.monitoring_state.history_loaded = true;
                         self.monitoring_state.history_error = None;
+                        self.monitoring_state.history_page = 0;
                     }
                     Err(err) => {
                         self.monitoring_state.history_error = Some(err);
@@ -3296,6 +3347,12 @@ impl DesktopShell {
         self.monitoring_log_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.monitoring_mark_label_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.monitoring_history_scope_search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.monitoring_history_date_from_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.monitoring_history_date_to_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.routine_inputs
             .reset_empty(&mut self.automations_state.form, window, cx);
@@ -4383,6 +4440,7 @@ impl DesktopShell {
                             self.monitoring_state.history_kind = config_scope_kind(&scope);
                             self.monitoring_state.history_scope = scope;
                         }
+                        self.monitoring_state.history_page = 0;
                         self.load_monitoring_section(MonitoringSection::SettingsHistory, cx);
                         NavRoute::Monitoring(MonitoringSection::SettingsHistory)
                     } else if tab == "office" || hash == "#office" {
@@ -7883,6 +7941,9 @@ impl Render for DesktopShell {
                     *sec,
                     &self.monitoring_log_search_input,
                     &self.monitoring_mark_label_input,
+                    &self.monitoring_history_scope_search_input,
+                    &self.monitoring_history_date_from_input,
+                    &self.monitoring_history_date_to_input,
                     cx,
                 ),
                 NavRoute::Help => render_help_view(self, active_profile.as_ref(), cx),
