@@ -680,6 +680,11 @@ pub(crate) enum ShellAsyncEvent {
         profile_id: String,
         result: Result<String, String>,
     },
+    ProfileMetaRefreshed {
+        profile_id: String,
+        url: String,
+        probe: ServerMetaProbe,
+    },
     SettingsCallback(SettingsCallback),
 }
 
@@ -1296,7 +1301,15 @@ impl DesktopShell {
             monitoring_history_date_to_input,
             _subscriptions: subscriptions,
         };
-        if shell.active_profile_id.is_some() {
+        if let Some(active_id) = shell.active_profile_id.as_deref() {
+            let needs_direct_meta = shell
+                .cached_profile_inputs
+                .iter()
+                .find(|i| i.profile.id == active_id)
+                .is_some_and(|i| !tp_core::is_profile_subscribable(&i.profile, i.has_token()));
+            if needs_direct_meta {
+                shell.refresh_active_profile_meta();
+            }
             shell.load_projects(None, None, false, cx);
             shell.load_agent_usage(cx);
             shell.fetch_gardener_overview_data(cx);
@@ -1395,14 +1408,13 @@ impl DesktopShell {
                     ActiveProfileStreamEvent::MetaUpdated {
                         profile_id, probe, ..
                     } => {
-                        let (meta, legacy) = match probe {
-                            ServerMetaProbe::Ok(m) => (Some(m), false),
-                            ServerMetaProbe::Legacy => (None, true),
-                        };
-                        let changed = self.store.get(&profile_id).is_some_and(|existing| {
-                            existing.meta != meta || existing.meta_legacy != legacy
-                        });
-                        if changed && self.store.update_meta(&profile_id, meta, legacy).is_ok() {
+                        if apply_active_profile_meta_probe(
+                            &self.store,
+                            self.active_profile_id.as_deref(),
+                            &profile_id,
+                            None,
+                            probe,
+                        ) {
                             self.refresh_cached_profile_inputs();
                             self.sync_hub_profiles();
                         }
@@ -3317,6 +3329,23 @@ impl DesktopShell {
                 }
                 cx.notify();
             }
+            ShellAsyncEvent::ProfileMetaRefreshed {
+                profile_id,
+                url,
+                probe,
+            } => {
+                if apply_active_profile_meta_probe(
+                    &self.store,
+                    self.active_profile_id.as_deref(),
+                    &profile_id,
+                    Some(&url),
+                    probe,
+                ) {
+                    self.refresh_cached_profile_inputs();
+                    self.sync_hub_profiles();
+                    cx.notify();
+                }
+            }
             ShellAsyncEvent::SettingsCallback(cb) => {
                 (cb.0)(self, cx);
             }
@@ -3472,7 +3501,33 @@ impl DesktopShell {
                 .find(|i| i.profile.id == id)
                 .cloned()
         });
+        let needs_direct_meta = input
+            .as_ref()
+            .is_some_and(|i| !tp_core::is_profile_subscribable(&i.profile, i.has_token()));
         let _ = self.switch_tx.send(input);
+        if needs_direct_meta {
+            self.refresh_active_profile_meta();
+        }
+    }
+
+    pub(crate) fn refresh_active_profile_meta(&self) {
+        let Some(profile) = self.active_profile() else {
+            return;
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let url = profile.url;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            if let Ok(probe) = client.fetch_meta().await {
+                let _ = tx.send(ShellAsyncEvent::ProfileMetaRefreshed {
+                    profile_id,
+                    url,
+                    probe,
+                });
+            }
+        });
     }
 
     pub(crate) fn active_client(&self) -> Result<(String, TpClient), String> {
@@ -4291,6 +4346,7 @@ impl DesktopShell {
     }
 
     pub(crate) fn refresh_scoped_inbox(&self, cx: &mut Context<Self>) {
+        self.refresh_active_profile_meta();
         let hub = self.inbox_hub.clone();
         let scope = self.inbox_state.scope;
         let active_id = self.active_profile_id.clone();
@@ -4310,6 +4366,9 @@ impl DesktopShell {
     }
 
     pub(crate) fn refresh_single_profile(&self, profile_id: &str, cx: &mut Context<Self>) {
+        if self.active_profile_id.as_deref() == Some(profile_id) {
+            self.refresh_active_profile_meta();
+        }
         let hub = self.inbox_hub.clone();
         let id = profile_id.to_string();
         self.runtime.spawn(async move {
@@ -4635,6 +4694,7 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
+        self.refresh_active_profile_meta();
         self.board_state.refreshing = true;
         self.board_state.action_error = None;
         let tx = self.event_tx.clone();
@@ -5023,6 +5083,7 @@ impl DesktopShell {
     }
 
     pub(crate) fn refresh_chat_view(&mut self, cx: &mut Context<Self>) {
+        self.refresh_active_profile_meta();
         let (route_pid, route_cid) = match &self.route {
             NavRoute::Project {
                 project_id,
@@ -7599,6 +7660,7 @@ impl DesktopShell {
     }
 
     pub(crate) fn refresh_gardener_all(&mut self, cx: &mut Context<Self>) {
+        self.refresh_active_profile_meta();
         self.fetch_gardener_overview_data(cx);
         self.fetch_gardener_runs_list(cx);
         if self.gardener_state.tab == GardenerTab::Findings {
@@ -9881,6 +9943,27 @@ fn sidebar_nav_item(
         .into_any_element()
 }
 
+fn apply_active_profile_meta_probe(
+    store: &ProfileStore,
+    active_profile_id: Option<&str>,
+    profile_id: &str,
+    expected_url: Option<&str>,
+    probe: ServerMetaProbe,
+) -> bool {
+    if active_profile_id != Some(profile_id) {
+        return false;
+    }
+    let (meta, legacy) = match probe {
+        ServerMetaProbe::Ok(m) => (Some(m), false),
+        ServerMetaProbe::Legacy => (None, true),
+    };
+    let changed = store.get(profile_id).is_some_and(|existing| {
+        expected_url.is_none_or(|url| existing.url == url)
+            && (existing.meta != meta || existing.meta_legacy != legacy)
+    });
+    changed && store.update_meta(profile_id, meta, legacy).is_ok()
+}
+
 fn build_profile_inputs(store: &ProfileStore) -> Vec<MultiInboxProfileInput> {
     store
         .profiles()
@@ -10473,5 +10556,185 @@ mod tests {
             resolve_profile_id_by_shortcut(&ten_profiles, Some("p1"), 10),
             None
         );
+    }
+
+    #[test]
+    fn apply_active_profile_meta_probe_updates_stale_version_and_clears_compat_warning() {
+        use std::collections::HashMap;
+        use tp_core::{
+            CompatibilityStatus, MemoryConfigBackend, MemoryTokenStore, ProfileColor,
+            REQUIRED_CAPABILITIES,
+        };
+
+        let config = Arc::new(MemoryConfigBackend::new());
+        let tokens = Arc::new(MemoryTokenStore::new());
+        let store = ProfileStore::open(config.clone(), tokens.clone()).expect("open store");
+
+        let stale_meta = ServerMeta {
+            name: "tp-server".to_string(),
+            version: "v0.7.0".to_string(),
+            api_version: 1,
+            mode: "server".to_string(),
+            capabilities: REQUIRED_CAPABILITIES
+                .iter()
+                .map(|c| (*c).to_string())
+                .collect(),
+        };
+        let saved = store
+            .upsert(UpsertProfileInput {
+                id: Some("srv-1".to_string()),
+                name: "Prod".to_string(),
+                url: "https://tp.example.com".to_string(),
+                color: ProfileColor::Primary,
+                token: Some("tok-1".to_string()),
+                login: None,
+                meta: Some(stale_meta),
+                meta_legacy: Some(false),
+            })
+            .expect("upsert");
+
+        // Before refresh: cached v0.7.0 vs app v0.7.1 triggers compatibility warning.
+        let before_inputs = build_profile_inputs(&store);
+        let before_summary = summarize_profile_switcher(
+            &before_inputs,
+            Some(&saved.id),
+            &HashMap::new(),
+            "0.7.1",
+        );
+        let before_report = before_summary.active_report.expect("active report");
+        assert!(before_report.has_warning);
+        assert_eq!(before_report.status, CompatibilityStatus::BackendOutdated);
+
+        // Fresh /api/meta returns v0.7.1 -> persisted to store and clears warning.
+        let fresh_meta = ServerMeta {
+            name: "tp-server".to_string(),
+            version: "v0.7.1".to_string(),
+            api_version: 1,
+            mode: "server".to_string(),
+            capabilities: REQUIRED_CAPABILITIES
+                .iter()
+                .map(|c| (*c).to_string())
+                .collect(),
+        };
+        assert!(apply_active_profile_meta_probe(
+            &store,
+            Some(&saved.id),
+            &saved.id,
+            Some("https://tp.example.com"),
+            ServerMetaProbe::Ok(fresh_meta.clone()),
+        ));
+
+        // Identical meta is a no-op.
+        assert!(!apply_active_profile_meta_probe(
+            &store,
+            Some(&saved.id),
+            &saved.id,
+            Some("https://tp.example.com"),
+            ServerMetaProbe::Ok(fresh_meta.clone()),
+        ));
+
+        // Delayed response from a previous URL for the same profile is ignored.
+        assert!(!apply_active_profile_meta_probe(
+            &store,
+            Some(&saved.id),
+            &saved.id,
+            Some("https://old.example.com"),
+            ServerMetaProbe::Legacy,
+        ));
+
+        // Re-open store from persisted config to verify profiles.json persistence.
+        let reloaded = ProfileStore::open(config, tokens).expect("reload store");
+        let persisted = reloaded.get(&saved.id).expect("persisted profile");
+        assert_eq!(persisted.meta, Some(fresh_meta));
+        assert!(!persisted.meta_legacy);
+
+        let after_inputs = build_profile_inputs(&reloaded);
+        let after_summary = summarize_profile_switcher(
+            &after_inputs,
+            Some(&saved.id),
+            &HashMap::new(),
+            "0.7.1",
+        );
+        let after_report = after_summary.active_report.expect("active report");
+        assert!(!after_report.has_warning);
+        assert_eq!(after_report.status, CompatibilityStatus::Compatible);
+    }
+
+    #[test]
+    fn apply_active_profile_meta_probe_ignores_delayed_response_after_profile_switch() {
+        use tp_core::{MemoryConfigBackend, MemoryTokenStore, ProfileColor};
+
+        let config = Arc::new(MemoryConfigBackend::new());
+        let tokens = Arc::new(MemoryTokenStore::new());
+        let store = ProfileStore::open(config, tokens).expect("open store");
+
+        let meta_a = ServerMeta {
+            name: "srv-a".to_string(),
+            version: "v0.7.0".to_string(),
+            api_version: 1,
+            mode: "server".to_string(),
+            capabilities: Vec::new(),
+        };
+        let meta_b = ServerMeta {
+            name: "srv-b".to_string(),
+            version: "v0.7.1".to_string(),
+            api_version: 1,
+            mode: "server".to_string(),
+            capabilities: Vec::new(),
+        };
+
+        store
+            .upsert(UpsertProfileInput {
+                id: Some("p-a".to_string()),
+                name: "A".to_string(),
+                url: "https://a.example.com".to_string(),
+                color: ProfileColor::Primary,
+                token: None,
+                login: None,
+                meta: Some(meta_a.clone()),
+                meta_legacy: Some(false),
+            })
+            .expect("upsert a");
+        store
+            .upsert(UpsertProfileInput {
+                id: Some("p-b".to_string()),
+                name: "B".to_string(),
+                url: "https://b.example.com".to_string(),
+                color: ProfileColor::Info,
+                token: None,
+                login: None,
+                meta: Some(meta_b.clone()),
+                meta_legacy: Some(false),
+            })
+            .expect("upsert b");
+
+        // User switched to p-b; delayed response for p-a arrives and must be ignored.
+        let delayed_from_a = ServerMeta {
+            name: "srv-a".to_string(),
+            version: "v0.6.0".to_string(),
+            api_version: 1,
+            mode: "server".to_string(),
+            capabilities: Vec::new(),
+        };
+        assert!(!apply_active_profile_meta_probe(
+            &store,
+            Some("p-b"),
+            "p-a",
+            Some("https://a.example.com"),
+            ServerMetaProbe::Ok(delayed_from_a),
+        ));
+        assert!(!apply_active_profile_meta_probe(
+            &store,
+            Some("p-b"),
+            "p-a",
+            Some("https://a.example.com"),
+            ServerMetaProbe::Legacy,
+        ));
+
+        // Neither profile was overwritten by the stale response.
+        assert_eq!(store.get("p-a").expect("p-a").meta, Some(meta_a));
+        assert!(!store.get("p-a").expect("p-a").meta_legacy);
+        assert_eq!(store.get("p-b").expect("p-b").meta, Some(meta_b));
+        assert!(!store.get("p-b").expect("p-b").meta_legacy);
     }
 }

@@ -515,6 +515,7 @@ pub fn render_automations_view(
                         .icon(IconName::RefreshCw)
                         .disabled(state.routines_loading || state.runs_loading || state.detail_loading)
                         .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_active_profile_meta();
                             this.refresh_current_automation_view(cx);
                         })),
                 )
