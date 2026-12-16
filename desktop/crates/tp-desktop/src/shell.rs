@@ -1596,6 +1596,15 @@ impl DesktopShell {
                             live.apply_busy_snapshot(thread.busy.as_ref(), Some(turn_role));
                         }
                         self.chat_state.thread = Some(thread.clone());
+                        let (offset_y, max_offset_y) = self.chat_state.timeline_scroll_metrics();
+                        let scroll_action = self.chat_state.scroll_tracker.on_thread_loaded(
+                            &conversation_id,
+                            thread.messages.len(),
+                            is_busy,
+                            offset_y,
+                            max_offset_y,
+                        );
+                        self.chat_state.apply_timeline_scroll_action(scroll_action);
                         // Pre-fetch image attachment bytes for inline thumbnails
                         for msg in &thread.messages {
                             for att in &msg.attachments {
@@ -1727,6 +1736,8 @@ impl DesktopShell {
                         if self.chat_state.selected_conversation_id.as_deref()
                             == Some(conversation_id.as_str())
                         {
+                            let scroll_action = self.chat_state.scroll_tracker.on_message_sent();
+                            self.chat_state.apply_timeline_scroll_action(scroll_action);
                             self.load_chat_thread(conversation_id.clone(), cx);
                             let mut initial = ChatLiveTurn::from_busy(None, Some("assistant"));
                             initial.turn = (turn > 0).then_some(turn);
@@ -1800,16 +1811,38 @@ impl DesktopShell {
                         if let Some(thread) = self.chat_state.thread.as_mut() {
                             apply_done_to_thread(thread, &done);
                         }
+                        let msg_count = self
+                            .chat_state
+                            .thread
+                            .as_ref()
+                            .map_or(0, |t| t.messages.len());
+                        let (offset_y, max_offset_y) = self.chat_state.timeline_scroll_metrics();
+                        let scroll_action = self
+                            .chat_state
+                            .scroll_tracker
+                            .on_stream_done(msg_count, offset_y, max_offset_y);
+                        self.chat_state.apply_timeline_scroll_action(scroll_action);
                         self.load_chat_thread(conversation_id, cx);
                         if let Some(pid) = self.chat_state.selected_project_id.clone() {
                             self.load_chat_conversations(pid, None, cx);
                         }
                     }
                     other => {
-                        let live = self.chat_state.live_turn.get_or_insert_with(|| {
-                            ChatLiveTurn::from_busy(None, Some("assistant"))
-                        });
-                        live.apply_event(&other);
+                        let changed = {
+                            let live = self.chat_state.live_turn.get_or_insert_with(|| {
+                                ChatLiveTurn::from_busy(None, Some("assistant"))
+                            });
+                            live.apply_event(&other)
+                        };
+                        if changed {
+                            let (offset_y, max_offset_y) =
+                                self.chat_state.timeline_scroll_metrics();
+                            let scroll_action = self
+                                .chat_state
+                                .scroll_tracker
+                                .on_stream_update(offset_y, max_offset_y);
+                            self.chat_state.apply_timeline_scroll_action(scroll_action);
+                        }
                     }
                 }
                 cx.notify();
@@ -2216,6 +2249,9 @@ impl DesktopShell {
                         self.chat_state.selected_conversation_id = None;
                         if let Some(next) = next_id {
                             self.select_chat_conversation(next, cx);
+                        } else {
+                            let scroll_action = self.chat_state.scroll_tracker.reset();
+                            self.chat_state.apply_timeline_scroll_action(scroll_action);
                         }
                     }
                 }
@@ -2245,6 +2281,12 @@ impl DesktopShell {
                             .insert(url, CachedAttachmentImage::Error(err));
                     }
                 }
+                let (offset_y, max_offset_y) = self.chat_state.timeline_scroll_metrics();
+                let scroll_action = self
+                    .chat_state
+                    .scroll_tracker
+                    .on_content_resized(offset_y, max_offset_y);
+                self.chat_state.apply_timeline_scroll_action(scroll_action);
                 cx.notify();
             }
             ShellAsyncEvent::ChatArtifactSourceLoaded {
@@ -4895,6 +4937,8 @@ impl DesktopShell {
             self.chat_state.thread = None;
             self.chat_state.live_turn = None;
             self.chat_state.send_error = None;
+            let scroll_action = self.chat_state.scroll_tracker.reset();
+            self.chat_state.apply_timeline_scroll_action(scroll_action);
         }
         self.route = NavRoute::Project {
             project_id: project_id.clone(),
@@ -4962,6 +5006,11 @@ impl DesktopShell {
             self.chat_state.live_turn = None;
             self.chat_state.send_error = None;
         }
+        let scroll_action = self
+            .chat_state
+            .scroll_tracker
+            .on_conversation_selected(&conversation_id);
+        self.chat_state.apply_timeline_scroll_action(scroll_action);
         if let Some(pid) = self.chat_state.selected_project_id.clone() {
             self.route = NavRoute::Project {
                 project_id: pid,
@@ -7785,6 +7834,19 @@ impl Render for DesktopShell {
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.sync_pending_settings_inputs(window, cx);
+        if matches!(
+            self.route,
+            NavRoute::Project {
+                tab: ProjectTab::Chat,
+                ..
+            }
+        ) && self
+            .chat_state
+            .scroll_tracker
+            .take_pending_scroll_to_bottom()
+        {
+            self.chat_state.timeline_scroll_handle.scroll_to_bottom();
+        }
 
         let theme = TpTheme::global(cx).clone();
         let palette = theme.palette;
@@ -7917,28 +7979,38 @@ impl Render for DesktopShell {
         let main_area = v_flex()
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .h_full()
+            .overflow_hidden()
             .bg(palette.background)
             .when(show_app_update_banner, |col| {
                 if let Some(rel) = &self.update_state.latest {
                     let cur_label = display_app_version();
-                    col.child(div().px_5().pt_3().child(render_app_update_banner(
-                        &cur_label,
-                        rel,
-                        cx,
-                    )))
+                    col.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_5()
+                            .pt_3()
+                            .child(render_app_update_banner(&cur_label, rel, cx)),
+                    )
                 } else {
                     col
                 }
             })
             .when(show_compat_banner, |col| {
                 if let (Some(profile), Some(report)) = (&active_profile, &active_report) {
-                    col.child(div().px_5().pt_3().child(render_compatibility_banner(
-                        profile,
-                        report,
-                        Some(&route_hash),
-                        cx,
-                    )))
+                    col.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_5()
+                            .pt_3()
+                            .child(render_compatibility_banner(
+                                profile,
+                                report,
+                                Some(&route_hash),
+                                cx,
+                            )),
+                    )
                 } else {
                     col
                 }
@@ -9281,8 +9353,10 @@ impl DesktopShell {
 
         v_flex()
             .flex_1()
+            .h_full()
             .min_h_0()
             .min_w_0()
+            .overflow_hidden()
             .child(header)
             .child(body)
             .into_any_element()
