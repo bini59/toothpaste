@@ -17,7 +17,7 @@ use tp_core::{
     BoardColumnData, BoardColumnId, BoardItem, BoardMilestoneGroup, DONE_KEEP_DAYS, DashboardState,
     Project, Review, ServerProfile, StageTone, Ticket, board_hidden_done_link,
     build_board_project_lanes, build_board_snapshot, build_project_board_snapshot,
-    compute_ticket_card_context, encode_hash_segment, is_overdue, profile_web_url, project_label,
+    compute_ticket_card_context, is_overdue, project_label,
     resolve_ticket_project_id, stage_meta, ticket_filter_for_project_all_tickets, verdict_meta,
 };
 
@@ -163,13 +163,6 @@ fn render_board_inner(
     let palette = theme.palette;
     let state = &shell.board_state;
 
-    let web_hash = highlight_key
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .map(|k| format!("#board/{}", encode_hash_segment(k)))
-        .unwrap_or_else(|| "#board".to_string());
-    let board_web_url = profile.map(|p| profile_web_url(p, Some(&web_hash)));
-
     let header = scoped_project.is_none().then(|| {
         h_flex()
             .w_full()
@@ -206,18 +199,7 @@ fn render_board_inner(
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_board_state(cx);
                             })),
-                    )
-                    .when_some(board_web_url, |row, url| {
-                        row.child(
-                            Button::new("board-open-web")
-                                .primary()
-                                .icon(IconName::ExternalLink)
-                                .label("웹에서 열기")
-                                .on_click(move |_, _, cx| {
-                                    cx.open_url(&url);
-                                }),
-                        )
-                    }),
+                    ),
             )
     });
 
@@ -447,7 +429,6 @@ fn render_board_inner(
                     dashboard,
                     &shell.chat_state.projects,
                     None,
-                    profile,
                     state,
                     false,
                     highlight_key,
@@ -503,7 +484,6 @@ fn render_board_inner(
                 dashboard,
                 &shell.chat_state.projects,
                 scoped_project,
-                profile,
                 state,
                 snapshot.selected_project.is_none(),
                 highlight_key,
@@ -688,7 +668,6 @@ fn render_board_column(
     dashboard: &DashboardState,
     projects: &[Project],
     scoped_project: Option<&Project>,
-    profile: Option<&ServerProfile>,
     state: &BoardViewState,
     show_project_badge: bool,
     highlight_key: Option<&str>,
@@ -733,7 +712,6 @@ fn render_board_column(
                         ticket,
                         dashboard,
                         projects,
-                        profile,
                         state,
                         show_project_badge,
                         highlighted,
@@ -954,7 +932,6 @@ pub(crate) fn render_ticket_card(
     ticket: &Ticket,
     dashboard: &DashboardState,
     projects: &[Project],
-    profile: Option<&ServerProfile>,
     state: &BoardViewState,
     show_project_badge: bool,
     highlighted: bool,
@@ -1574,23 +1551,23 @@ pub(crate) fn render_ticket_card(
         }
     }
 
-    // 6. Open in Web (ticket / settings)
-    if let Some(web_url) = profile.map(|p| profile_web_url(p, Some(&ctx.web_hash))) {
-        let open_label = if ctx.web_hash == "#settings" {
-            "웹에서 설정 열기"
-        } else {
-            "웹에서 열기"
-        };
+    // 6. Open native settings when ticket needs staging / project mapping
+    if ctx.web_hash == "#settings" {
+        let target_project_id = resolve_ticket_project_id(dashboard, projects, ticket);
         actions = actions.child(
-            Button::new(("ticket-open-web", card_id))
+            Button::new(("ticket-open-settings", card_id))
                 .ghost()
                 .small()
                 .w_full()
-                .icon(IconName::ExternalLink)
-                .label(open_label)
-                .on_click(move |_, _, cx| {
-                    cx.open_url(&web_url);
-                }),
+                .icon(IconName::Settings)
+                .label("설정 열기")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(pid) = target_project_id.clone() {
+                        this.open_project_settings_tab(pid, cx);
+                    } else {
+                        this.open_settings(cx);
+                    }
+                })),
         );
     }
 

@@ -20,7 +20,7 @@ use tp_core::{
     DashboardState, DeployRequest, DeployRule, DiffItem, PullRequest, Release, ServerProfile,
     StagingDiff, Ticket, VersionBump, build_release_candidates, bump_tone, diff_verdict_meta,
     is_live_release, live_release_of, note_level_meta, parse_deploy_rules, parse_diff_items,
-    parse_release_prs, pending_diff_items, preview_next_version, profile_web_url,
+    parse_release_prs, pending_diff_items, preview_next_version,
     release_at_from_state, release_bump, release_status_meta, stage_meta,
 };
 
@@ -146,7 +146,6 @@ pub fn render_release_view(
     let theme = TpTheme::global(cx).clone();
     let palette = theme.palette;
     let rel_state = &shell.release_state;
-    let web_url = profile.map(|p| profile_web_url(p, Some("#release")));
 
     let header = h_flex()
         .w_full()
@@ -183,18 +182,7 @@ pub fn render_release_view(
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.refresh_board_state(cx);
                         })),
-                )
-                .when_some(web_url, |row, url| {
-                    row.child(
-                        Button::new("release-open-web")
-                            .primary()
-                            .icon(IconName::ExternalLink)
-                            .label("웹에서 열기")
-                            .on_click(move |_, _, cx| {
-                                cx.open_url(&url);
-                            }),
-                    )
-                }),
+                ),
         );
 
     let Some(dashboard) = shell.dashboard_state.as_ref() else {

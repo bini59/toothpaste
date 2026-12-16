@@ -9626,12 +9626,6 @@ impl DesktopShell {
                     .join(" · ")
             });
 
-        let enc_pid = encode_hash_segment(project_id);
-        let current_hash = self.route.hash();
-        let current_web_url = profile.map(|p| profile_web_url(p, Some(&current_hash)));
-        let settings_url =
-            profile.map(|p| profile_web_url(p, Some(&format!("#projects/{enc_pid}/settings"))));
-
         let pid_star = project_id.to_string();
         let pid_chat = project_id.to_string();
         let pid_board = project_id.to_string();
@@ -9752,29 +9746,7 @@ impl DesktopShell {
                                             this.refresh_sidebar_projects(cx);
                                         }
                                     })),
-                            )
-                            .when_some(settings_url, |row, url| {
-                                row.child(
-                                    Button::new("project-open-settings")
-                                        .ghost()
-                                        .icon(IconName::ExternalLink)
-                                        .label("설정")
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_url(&url);
-                                        }),
-                                )
-                            })
-                            .when_some(current_web_url, |row, url| {
-                                row.child(
-                                    Button::new("project-open-web")
-                                        .primary()
-                                        .icon(IconName::ExternalLink)
-                                        .label("웹에서 열기")
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_url(&url);
-                                        }),
-                                )
-                            }),
+                            ),
                     ),
             )
             .child(

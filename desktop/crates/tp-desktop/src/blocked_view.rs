@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use tp_core::{
     DROPPABLE_STAGES, DashboardState, ParsedTicketHistory, Project, ServerProfile, Ticket,
-    TimelineEntry, blocked_tickets_for_scope, pending_reply_record_id, profile_web_url,
+    TimelineEntry, blocked_tickets_for_scope, pending_reply_record_id,
     resolve_ticket_project_id, stage_meta, ticket_in_project, timeline_kind_label, verdict_meta,
 };
 
@@ -86,7 +86,6 @@ pub fn render_blocked_view(
     let state = &shell.blocked_state;
 
     let header = scoped_project.is_none().then(|| {
-        let web_url = profile.map(|p| profile_web_url(p, Some("#board")));
         h_flex()
             .w_full()
             .flex_shrink_0()
@@ -129,16 +128,7 @@ pub fn render_blocked_view(
                                 this.refresh_board_state(cx);
                                 this.reload_selected_blocked_history(cx);
                             })),
-                    )
-                    .when_some(web_url, |row, url| {
-                        row.child(
-                            Button::new("blocked-open-web")
-                                .ghost()
-                                .icon(IconName::ExternalLink)
-                                .label("웹에서 열기")
-                                .on_click(move |_, _, cx| cx.open_url(&url)),
-                        )
-                    }),
+                    ),
             )
     });
 
