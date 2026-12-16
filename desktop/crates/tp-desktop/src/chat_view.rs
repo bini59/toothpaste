@@ -1,13 +1,14 @@
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{PillTone, format_relative_time, pill_badge, text_secondary_size};
+use chrono::Local;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
-    Disableable as _, IconName, InteractiveElementExt as _, Sizable as _, StyledExt as _, h_flex,
-    v_flex,
+    Disableable as _, Icon, IconName, InteractiveElementExt as _, Sizable as _, StyledExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::{
     AnyElement, Context, Entity, Image, ImageFormat, InteractiveElement as _, IntoElement,
@@ -23,8 +24,8 @@ use tp_core::{
     ChatDraftTarget, ChatLiveTurn, ChatMessage, ChatMessagesResponse, ChatScrollAction,
     ChatScrollTracker, ChatStreamConnection, ChatToolStatus, Conversation, DraftAttachment,
     HtmlArtifactKind, MarkdownSegment, Project, ServerProfile, chat_bubble_alignment,
-    encode_hash_segment, format_artifact_size, html_artifact_kind, is_html_artifact_attachment,
-    new_chat_repo_path_ok, parse_markdown_segments, profile_web_url,
+    encode_hash_segment, filter_and_group_conversations, format_artifact_size, html_artifact_kind,
+    is_html_artifact_attachment, new_chat_repo_path_ok, parse_markdown_segments, profile_web_url,
     project_supports_new_chat_repo_picker, resolve_new_chat_repo,
 };
 
@@ -144,6 +145,8 @@ pub struct ChatViewState {
     pub conversations_loading: bool,
     pub conversations_error: Option<String>,
     pub selected_conversation_id: Option<String>,
+    pub conversation_search_query: String,
+    pub pending_clear_search_input: bool,
     /// True when the user explicitly clicked "새 대화" to compose a new (uncreated) thread.
     /// Prevents background conversation refreshes from auto-selecting the first existing thread.
     pub new_draft_mode: bool,
@@ -423,6 +426,10 @@ impl ChatViewState {
                     self.selected_project_id = None;
                     self.conversations.clear();
                     self.selected_conversation_id = None;
+                    if !self.conversation_search_query.is_empty() {
+                        self.conversation_search_query.clear();
+                        self.pending_clear_search_input = true;
+                    }
                     self.pending_conversation_target = None;
                     self.thread = None;
                     let action = self.scroll_tracker.reset();
@@ -526,6 +533,8 @@ impl ChatViewState {
         self.conversations_loading = false;
         self.conversations_error = None;
         self.selected_conversation_id = None;
+        self.conversation_search_query.clear();
+        self.pending_clear_search_input = false;
         self.new_draft_mode = false;
         self.thread = None;
         self.thread_loading = false;
@@ -582,7 +591,7 @@ pub fn render_chat_view(
     let web_url = profile.map(|p| profile_web_url(p, Some(&web_hash)));
 
     // Left pane: conversation list for the active project
-    let left_pane = render_left_pane(state, &palette, cx);
+    let left_pane = render_left_pane(state, &shell.chat_search_input, &palette, cx);
 
     // Right pane: message timeline + streaming bubble + composer
     let right_pane = render_thread_pane(
@@ -608,6 +617,7 @@ pub fn render_chat_view(
 
 fn render_left_pane(
     state: &ChatViewState,
+    search_input: &Entity<InputState>,
     palette: &TpPalette,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
@@ -672,98 +682,136 @@ fn render_left_pane(
                 .child("아직 대화가 없어요. 아래 입력창에서 새 대화를 시작하거나 '새 대화'를 누르세요."),
         );
     } else {
-        for (idx, conv) in state.conversations.iter().enumerate() {
-            let cid = conv.id.clone();
-            let active = state.selected_conversation_id.as_deref() == Some(conv.id.as_str());
-            let title = if conv.title.trim().is_empty() {
-                "제목 없는 대화".to_string()
-            } else {
-                conv.title.clone()
-            };
-            let unread = conv.unread.unwrap_or(0);
-            let running = conv.running.unwrap_or(0) > 0;
-            let time_label = format_relative_time(&conv.updated_at);
-
+        let now = Local::now();
+        let grouped = filter_and_group_conversations(
+            &state.conversations,
+            &state.conversation_search_query,
+            &now,
+        );
+        if grouped.is_empty() {
             conv_list = conv_list.child(
-                v_flex()
-                    .id(("chat-conv-item", idx))
-                    .cursor_pointer()
-                    .gap_1p5()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(if active {
-                        palette.primary_scale.s300
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .bg(if active {
-                        palette.primary_scale.s50
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .hover(|s| if active { s } else { s.bg(palette.grey.s50) })
+                div()
                     .px_3()
-                    .py_2p5()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_chat_conversation(cid.clone(), cx);
-                        this.sync_pending_chat_composer(window, cx);
-                    }))
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
+                    .py_6()
+                    .text_center()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.text_muted)
+                    .child("검색 결과가 없어요"),
+            );
+        } else {
+            let mut item_idx = 0usize;
+            for (group_idx, section) in grouped.into_iter().enumerate() {
+                let mut group_col = v_flex().gap_1().child(
+                    div()
+                        .px_2p5()
+                        .when(group_idx > 0, |d| d.pt_2())
+                        .when(group_idx == 0, |d| d.pt_0p5())
+                        .pb_0p5()
+                        .text_size(rems(0.72))
+                        .font_semibold()
+                        .text_color(palette.text_muted)
+                        .child(section.group.label()),
+                );
+
+                for conv in section.items {
+                    let idx = item_idx;
+                    item_idx += 1;
+                    let cid = conv.id.clone();
+                    let active =
+                        state.selected_conversation_id.as_deref() == Some(conv.id.as_str());
+                    let title = if conv.title.trim().is_empty() {
+                        "제목 없는 대화".to_string()
+                    } else {
+                        conv.title.clone()
+                    };
+                    let unread = conv.unread.unwrap_or(0);
+                    let running = conv.running.unwrap_or(0) > 0;
+                    let time_label = format_relative_time(&conv.updated_at);
+
+                    group_col = group_col.child(
+                        v_flex()
+                            .id(("chat-conv-item", idx))
+                            .cursor_pointer()
                             .gap_1p5()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(if active {
-                                        palette.primary
-                                    } else {
-                                        palette.text_main
-                                    })
-                                    .child(title),
-                            )
-                            .when(running, |row| {
-                                row.child(pill_badge("실행 중", PillTone::Info, palette, None))
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(if active {
+                                palette.primary_scale.s300
+                            } else {
+                                gpui_kit::transparent_black()
                             })
-                            .when(unread > 0, |row| {
-                                row.child(pill_badge(
-                                    unread.to_string(),
-                                    PillTone::Primary,
-                                    palette,
-                                    None,
-                                ))
-                            }),
-                    )
-                    .when_some(
-                        conv.preview
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty()),
-                        |col, prev| {
-                            col.child(
-                                div()
-                                    .truncate()
+                            .bg(if active {
+                                palette.primary_scale.s50
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .hover(|s| if active { s } else { s.bg(palette.grey.s50) })
+                            .px_3()
+                            .py_2p5()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_chat_conversation(cid.clone(), cx);
+                                this.sync_pending_chat_composer(window, cx);
+                            }))
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(if active {
+                                                palette.primary
+                                            } else {
+                                                palette.text_main
+                                            })
+                                            .child(title),
+                                    )
+                                    .when(running, |row| {
+                                        row.child(pill_badge("실행 중", PillTone::Info, palette, None))
+                                    })
+                                    .when(unread > 0, |row| {
+                                        row.child(pill_badge(
+                                            unread.to_string(),
+                                            PillTone::Primary,
+                                            palette,
+                                            None,
+                                        ))
+                                    }),
+                            )
+                            .when_some(
+                                conv.preview
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty()),
+                                |col, prev| {
+                                    col.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(text_secondary_size())
+                                            .text_color(palette.text_muted)
+                                            .child(prev.to_string()),
+                                    )
+                                },
+                            )
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
                                     .text_size(text_secondary_size())
                                     .text_color(palette.text_muted)
-                                    .child(prev.to_string()),
-                            )
-                        },
-                    )
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .text_size(text_secondary_size())
-                            .text_color(palette.text_muted)
-                            .child(conv.repo.clone())
-                            .child(time_label),
-                    ),
-            );
+                                    .child(conv.repo.clone())
+                                    .child(time_label),
+                            ),
+                    );
+                }
+
+                conv_list = conv_list.child(group_col);
+            }
         }
     }
 
@@ -777,37 +825,76 @@ fn render_left_pane(
         .border_color(palette.border)
         .bg(palette.surface)
         .child(
-            h_flex()
+            v_flex()
                 .flex_shrink_0()
-                .justify_between()
-                .items_center()
-                .p_3p5()
+                .gap_2()
+                .p_3()
                 .border_b_1()
                 .border_color(palette.border)
                 .child(
-                    div()
-                        .text_size(text_secondary_size())
-                        .font_semibold()
-                        .text_color(palette.text_muted)
-                        .child("대화 목록"),
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .font_semibold()
+                                .text_color(palette.text_muted)
+                                .child("대화 목록"),
+                        )
+                        .child({
+                            let in_new_draft = state.selected_project_id.is_some()
+                                && state.selected_conversation_id.is_none();
+                            let btn = Button::new("chat-new-conv")
+                                .small()
+                                .icon(IconName::Plus)
+                                .disabled(state.selected_project_id.is_none())
+                                .label("새 대화")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_new_chat_draft(window, cx);
+                                }));
+                            if in_new_draft {
+                                btn.primary()
+                            } else {
+                                btn.secondary()
+                            }
+                        }),
                 )
-                .child({
-                    let in_new_draft = state.selected_project_id.is_some()
-                        && state.selected_conversation_id.is_none();
-                    let btn = Button::new("chat-new-conv")
-                        .small()
-                        .icon(IconName::Plus)
-                        .disabled(state.selected_project_id.is_none())
-                        .label("새 대화")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.start_new_chat_draft(window, cx);
-                        }));
-                    if in_new_draft {
-                        btn.primary()
-                    } else {
-                        btn.secondary()
-                    }
-                }),
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_1p5()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.background)
+                        .px_2p5()
+                        .py_0p5()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(palette.text_muted)
+                                .child(Icon::new(IconName::Search).size(rems(0.9))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(search_input).small().appearance(false)),
+                        )
+                        .when(!state.conversation_search_query.is_empty(), |row| {
+                            row.child(
+                                Button::new("chat-conv-search-clear")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.clear_chat_search(window, cx);
+                                    })),
+                            )
+                        }),
+                ),
         )
         .child(conv_list)
         .into_any_element()
@@ -2536,7 +2623,9 @@ mod tests {
         assert!(!state.scroll_tracker.is_pinned_to_bottom());
 
         // Profile switch resets both scroll tracker and scroll handle offset to top.
+        state.conversation_search_query = "release".to_string();
         state.reset_for_profile_switch();
+        assert!(state.conversation_search_query.is_empty());
         assert!(state.scroll_tracker.is_pinned_to_bottom());
         assert!(!state.scroll_tracker.has_pending_scroll_to_bottom());
         assert_eq!(state.timeline_scroll_metrics().0, 0.0);
