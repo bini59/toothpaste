@@ -1182,20 +1182,30 @@ fn render_live_releases_section(
         let mut target_row = h_flex().flex_wrap().items_center().gap_2();
         if let Some(tgid) = r.ticket_gid.as_deref() {
             if let Some(t) = tickets_by_gid.get(tgid) {
-                let url = t.url.clone();
                 let key = t.key.clone();
-                target_row = target_row.child(
-                    div()
-                        .id(("live-rel-ticket", idx))
-                        .cursor_pointer()
-                        .text_size(text_badge_size())
-                        .font_semibold()
-                        .text_color(palette.primary)
-                        .on_click(move |_, _, cx| {
-                            cx.open_url(&url);
-                        })
-                        .child(key),
-                );
+                if !t.url.trim().is_empty() {
+                    let url = t.url.clone();
+                    target_row = target_row.child(
+                        div()
+                            .id(("live-rel-ticket", idx))
+                            .cursor_pointer()
+                            .text_size(text_badge_size())
+                            .font_semibold()
+                            .text_color(palette.primary)
+                            .on_click(move |_, _, cx| {
+                                cx.open_url(&url);
+                            })
+                            .child(key),
+                    );
+                } else {
+                    target_row = target_row.child(
+                        div()
+                            .text_size(text_badge_size())
+                            .font_semibold()
+                            .text_color(palette.text_main)
+                            .child(key),
+                    );
+                }
             } else {
                 target_row = target_row.child(
                     div()
@@ -1428,9 +1438,30 @@ fn render_ticket_deploys_section(
         let t = &cand.ticket;
         let pr = &cand.pr;
         let (st_label, st_tone) = stage_meta(&t.stage);
-        let t_url = t.url.clone();
         let pr_url = pr.url.clone();
         let base_str = pr.base.as_deref().unwrap_or("-");
+
+        let ticket_key_el: AnyElement = if !t.url.trim().is_empty() {
+            let t_url = t.url.clone();
+            div()
+                .id(("rel-cand-ticket", idx))
+                .cursor_pointer()
+                .text_size(text_secondary_size())
+                .font_semibold()
+                .text_color(palette.primary)
+                .on_click(move |_, _, cx| {
+                    cx.open_url(&t_url);
+                })
+                .child(t.key.clone())
+                .into_any_element()
+        } else {
+            div()
+                .text_size(text_secondary_size())
+                .font_semibold()
+                .text_color(palette.text_main)
+                .child(t.key.clone())
+                .into_any_element()
+        };
 
         let actions = render_ticket_deploy_actions(
             idx,
@@ -1464,18 +1495,7 @@ fn render_ticket_deploys_section(
                                 .items_center()
                                 .gap_2()
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .id(("rel-cand-ticket", idx))
-                                        .cursor_pointer()
-                                        .text_size(text_secondary_size())
-                                        .font_semibold()
-                                        .text_color(palette.primary)
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_url(&t_url);
-                                        })
-                                        .child(t.key.clone()),
-                                )
+                                .child(ticket_key_el)
                                 .child(pill_badge(
                                     st_label,
                                     tone_to_pill(st_tone),
