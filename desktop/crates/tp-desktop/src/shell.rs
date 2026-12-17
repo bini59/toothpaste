@@ -33,6 +33,7 @@ use crate::milestones_view::{
 };
 use crate::monitoring_view::{MetricsSubTab, MonitoringViewState, render_monitoring_view};
 use crate::office_view::{OfficeViewState, render_office_view};
+use crate::onboard_modal::{OnboardModalState, render_onboard_modal};
 use crate::profile_modal::{DeviceFlowState, ProbeState, ProfileModalState, render_profile_modal};
 use crate::project_settings_view::{ProjectSettingsState, render_project_settings_view};
 use crate::release_view::{ReleaseViewState, render_release_view};
@@ -43,7 +44,7 @@ use crate::settings_view::{
 use crate::start_update_view::{render_server_update_view, render_start_view};
 use crate::svg_preview::{RasterizedSvg, SVG_PREVIEW_MAX_INPUT_BYTES, rasterize_svg_preview};
 use crate::switcher::{
-    ActiveConnectionIndicator, ConnectionDotTone, SidebarMoreIndicator, more_menu_bottom_offset,
+    ActiveConnectionIndicator, ConnectionDotTone, SidebarMoreIndicator, more_menu_top_offset,
     render_sidebar_footer, render_switcher_dropdown, render_switcher_trigger,
 };
 use crate::theme::{ThemePreference, TpTheme, apply_tp_theme, profile_color_tokens};
@@ -58,12 +59,14 @@ use crate::webview_preview::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle,
     Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    NavigationDirection,
     ParentElement as _, PathPromptOptions, Pixels, Render, StatefulInteractiveElement as _,
     Styled as _, Subscription, SystemNotification, Window, div, prelude::FluentBuilder as _, px,
     rems,
@@ -946,17 +949,19 @@ pub struct DesktopShell {
     notification_tracker: NativeNotificationTracker,
     tray_controller: TrayController,
     webview_preview: WebViewPreviewController,
-    focus_handle: FocusHandle,
+    pub(crate) focus_handle: FocusHandle,
+    needs_root_focus: bool,
     sidebar_collapsed: bool,
-    switcher_open: bool,
-    more_menu_open: bool,
+    pub(crate) switcher_open: bool,
+    pub(crate) more_menu_open: bool,
     compat_modal_open: bool,
     dismissed_compat_keys: HashSet<String>,
     pub(crate) update_state: AppUpdateState,
     dismissed_update_tag: Option<String>,
 
     modal: Option<ProfileModalState>,
-    next_modal_id: u64,
+    pub(crate) onboard_modal: Option<OnboardModalState>,
+    pub(crate) next_modal_id: u64,
     url_input: Entity<InputState>,
     name_input: Entity<InputState>,
     board_reply_input: Entity<TextareaState>,
@@ -1541,6 +1546,7 @@ impl DesktopShell {
             tray_controller,
             webview_preview: WebViewPreviewController::new(),
             focus_handle,
+            needs_root_focus: true,
             sidebar_collapsed: false,
             switcher_open: false,
             more_menu_open: false,
@@ -1549,6 +1555,7 @@ impl DesktopShell {
             update_state: AppUpdateState::new(),
             dismissed_update_tag: None,
             modal: None,
+            onboard_modal: None,
             next_modal_id: 0,
             url_input,
             name_input,
@@ -4472,6 +4479,7 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) {
         self.compat_modal_open = false;
+        self.onboard_modal = None;
         if reset_scoped_route_params {
             self.route_history.clear();
         }
@@ -4583,6 +4591,22 @@ impl DesktopShell {
         self.apply_route(target, false, cx);
     }
 
+    pub(crate) fn navigate_back_from_global_action(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.palette_state.open {
+            self.palette_state.open = false;
+            self.needs_root_focus = true;
+        }
+        self.navigate_back(cx)
+    }
+
+    pub(crate) fn navigate_forward_from_global_action(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.palette_state.open {
+            self.palette_state.open = false;
+            self.needs_root_focus = true;
+        }
+        self.navigate_forward(cx)
+    }
+
     fn on_navigate_back(&mut self, _: &NavigateBack, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette_state.open {
             self.close_command_palette(window, cx);
@@ -4609,6 +4633,9 @@ impl DesktopShell {
     fn apply_route(&mut self, route: NavRoute, record_history: bool, cx: &mut Context<Self>) {
         self.switcher_open = false;
         self.more_menu_open = false;
+        if self.route != route {
+            self.needs_root_focus = true;
+        }
         if record_history {
             self.route_history.push(&self.route, &route);
         }
@@ -5934,7 +5961,7 @@ impl DesktopShell {
         }
     }
 
-    fn load_projects(
+    pub(crate) fn load_projects(
         &mut self,
         target_project_id: Option<String>,
         target_conversation_id: Option<String>,
@@ -10054,6 +10081,11 @@ impl Render for DesktopShell {
             })
             .child(main_body);
 
+        let onboard_modal_overlay = self
+            .onboard_modal
+            .as_ref()
+            .map(|modal| render_onboard_modal(self, modal, window, cx));
+
         let modal_overlay = self.modal.as_ref().map(|modal| {
             render_profile_modal(
                 modal,
@@ -10134,6 +10166,15 @@ impl Render for DesktopShell {
 
         let rem_size = window.rem_size();
 
+        if self.needs_root_focus {
+            self.needs_root_focus = false;
+            if !self.palette_state.open && self.onboard_modal.is_none() && self.modal.is_none() {
+                window.focus(&self.focus_handle, cx);
+            }
+        } else if window.focused(cx).is_none() {
+            window.focus(&self.focus_handle, cx);
+        }
+
         div()
             .id("desktop-shell-root")
             .key_context(DESKTOP_SHELL_KEY_CONTEXT)
@@ -10146,9 +10187,26 @@ impl Render for DesktopShell {
                     }
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| {
+                    this.on_navigate_back(&NavigateBack, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| {
+                    this.on_navigate_forward(&NavigateForward, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key.as_str() == "escape" {
-                    if this.more_menu_open {
+                    if this.onboard_modal.is_some() {
+                        this.close_onboard_modal(window, cx);
+                        cx.stop_propagation();
+                    } else if this.more_menu_open {
                         this.close_more_menu(cx);
                         cx.stop_propagation();
                     } else if this.switcher_open {
@@ -10230,6 +10288,7 @@ impl Render for DesktopShell {
                             .when_some(board_override_overlay, |body, ov| body.child(ov))
                             .when_some(board_review_overlay, |body, ov| body.child(ov))
                             .when_some(chat_image_viewer_overlay, |body, ov| body.child(ov))
+                            .when_some(onboard_modal_overlay, |body, ov| body.child(ov))
                             .when_some(chat_memory_overlay, |body, ov| body.child(ov))
                             .when_some(chat_search_overlay, |body, ov| body.child(ov))
                             .when_some(chat_archive_overlay, |body, ov| body.child(ov))
@@ -10464,7 +10523,7 @@ impl DesktopShell {
         if active_profile.is_some() {
             projects_section = projects_section.child(
                 h_flex()
-                    .pt_4()
+                    .pt_3()
                     .pb_1()
                     .px_3()
                     .justify_between()
@@ -10478,16 +10537,17 @@ impl DesktopShell {
                     )
                     .child(
                         div()
-                            .id("sidebar-projects-refresh")
+                            .id("sidebar-projects-add")
                             .cursor_pointer()
                             .rounded_md()
                             .p_1()
                             .text_color(palette.text_muted)
                             .hover(|s| s.bg(palette.grey.s100).text_color(palette.text_main))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_sidebar_projects(cx);
+                            .tooltip(|window, cx| Tooltip::new("프로젝트 추가").build(window, cx))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_onboard_modal(window, cx);
                             }))
-                            .child(Icon::new(IconName::RefreshCw).size(rems(0.85))),
+                            .child(Icon::new(IconName::Plus).size(rems(0.85))),
                     ),
             );
 
@@ -10547,7 +10607,7 @@ impl DesktopShell {
                             .gap_1()
                             .rounded_lg()
                             .px_2()
-                            .py_1p5()
+                            .py_1()
                             .bg(if active {
                                 palette.primary_scale.s50
                             } else {
@@ -10651,6 +10711,19 @@ impl DesktopShell {
             }
         }
 
+        let server_update_version = self
+            .dashboard_state
+            .as_ref()
+            .and_then(|s| s.meta.version.update.clone())
+            .filter(|v| !v.trim().is_empty());
+        let more_indicator = SidebarMoreIndicator {
+            active: self.route.is_more_menu_route(),
+            open: self.more_menu_open,
+            gardener_pending: self.gardener_state.pending_proposals_count(),
+            server_update_version,
+            active_label: self.route.more_menu_active_label().map(str::to_string),
+        };
+
         v_flex()
             .w(rems(17.0))
             .flex_shrink_0()
@@ -10670,7 +10743,7 @@ impl DesktopShell {
                     .min_h_0()
                     .overflow_y_scrollbar()
                     .p_3()
-                    .gap_1p5()
+                    .gap_1()
                     .child(
                         h_flex()
                             .id("sidebar-cmd-palette-trigger")
@@ -10797,6 +10870,7 @@ impl DesktopShell {
                             this.open_automations_list(cx);
                         }),
                     ))
+                    .child(render_sidebar_more_trigger(&more_indicator, theme, cx))
                     .child(projects_section),
             )
             .when_some(
@@ -10806,27 +10880,12 @@ impl DesktopShell {
                     .and_then(|u| render_usage_card(u, &palette)),
                 |col, card| col.child(card),
             )
-            .child({
-                let server_update_version = self
-                    .dashboard_state
-                    .as_ref()
-                    .and_then(|s| s.meta.version.update.clone())
-                    .filter(|v| !v.trim().is_empty());
-                let more_indicator = SidebarMoreIndicator {
-                    active: self.route.is_more_menu_route(),
-                    open: self.more_menu_open,
-                    gardener_pending: self.gardener_state.pending_proposals_count(),
-                    server_update_version,
-                    active_label: self.route.more_menu_active_label().map(str::to_string),
-                };
-                render_sidebar_footer(
-                    switcher_summary,
-                    matches!(self.route, NavRoute::Settings),
-                    self.update_state.update_available,
-                    &more_indicator,
-                    cx,
-                )
-            })
+            .child(render_sidebar_footer(
+                switcher_summary,
+                matches!(self.route, NavRoute::Settings),
+                self.update_state.update_available,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -10859,7 +10918,7 @@ impl DesktopShell {
                 v_flex()
                     .id("sidebar-more-menu")
                     .absolute()
-                    .bottom(more_menu_bottom_offset(rem_size))
+                    .top(more_menu_top_offset(rem_size))
                     .left(rems(0.75))
                     .w(rems(15.5))
                     .rounded_xl()
@@ -11547,7 +11606,7 @@ fn sidebar_nav_item(
         .gap_2p5()
         .rounded_lg()
         .px_3()
-        .py_2p5()
+        .py_1p5()
         .bg(if active {
             palette.primary_scale.s50
         } else {
@@ -11566,6 +11625,66 @@ fn sidebar_nav_item(
                 .items_center()
                 .child(Icon::new(icon).size(rems(1.1)))
                 .child(div().text_sm().font_medium().child(label.to_string())),
+        )
+        .when_some(trailing, |row, el| row.child(el))
+        .into_any_element()
+}
+
+fn render_sidebar_more_trigger(
+    more: &SidebarMoreIndicator,
+    theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = theme.palette;
+    let highlighted = more.active || more.open;
+    let tooltip = more.tooltip();
+    let label = more.display_label();
+    let trailing: Option<AnyElement> = if more.gardener_pending > 0 {
+        Some(pill_badge(
+            more.gardener_pending.to_string(),
+            PillTone::Warning,
+            &palette,
+            None,
+        ))
+    } else if more.badge_tone() == Some(PillTone::Info) {
+        Some(pill_badge("새 버전", PillTone::Info, &palette, None))
+    } else {
+        None
+    };
+
+    h_flex()
+        .id("nav-more")
+        .cursor_pointer()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2p5()
+        .rounded_lg()
+        .px_3()
+        .py_1p5()
+        .bg(if highlighted {
+            palette.primary_scale.s50
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .text_color(if highlighted {
+            palette.primary
+        } else {
+            palette.text_main
+        })
+        .hover(|s| if highlighted { s } else { s.bg(palette.grey.s50) })
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.toggle_more_menu(window, cx);
+        }))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_2p5()
+                .items_center()
+                .child(Icon::new(IconName::Ellipsis).size(rems(1.1)))
+                .child(div().truncate().text_sm().font_medium().child(label)),
         )
         .when_some(trailing, |row, el| row.child(el))
         .into_any_element()

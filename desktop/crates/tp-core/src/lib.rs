@@ -9,6 +9,7 @@ pub mod inbox;
 pub mod milestone;
 pub mod monitoring;
 pub mod notifications;
+pub mod onboard;
 pub mod palette;
 pub mod profile;
 pub mod release;
@@ -130,6 +131,13 @@ pub use notifications::{
     NativeNotificationTracker, PendingNativeNotification, TrayBadgeSummary,
     resolve_notification_deeplink, summarize_tray_badge,
 };
+pub use onboard::{
+    ConfigUpdateItem, ONBOARD_REPO_ROLES, ONBOARD_UNSORTED_PROJECT_ID, OnboardAsanaProject,
+    OnboardAsanaProjectsResponse, OnboardCheckPathRequest, OnboardCloneJob, OnboardCloneRequest,
+    OnboardCloneStatus, OnboardGithubRepo, OnboardGithubReposResponse, OnboardPathCheck,
+    default_repo_name_from_github, is_valid_project_id, is_valid_repo_name, slugify_project_id,
+    validate_project_id, validate_repo_name,
+};
 pub use palette::{
     PaletteInput, PaletteItem, PaletteKind, PaletteTarget, build_palette_items,
     filter_palette_items,
@@ -165,23 +173,25 @@ pub use profile::{
 };
 pub use session::{ActiveProfileSession, ActiveProfileStreamEvent};
 pub use settings::{
-    AgentAccount, AgentAccounts, AgentInstructionFileResponse, AgentLoginState, AgentModel,
-    AgentModelsState, AsanaStatus, AsanaWorkspace, BackupInfo, CheckCmd, ConfigBundle,
+    AgentAccount, AgentAccounts, AgentFallbackClearResponse, AgentFallbackConf,
+    AgentFallbackCooldown, AgentFallbackStatus, AgentInstructionFileResponse, AgentLoginState,
+    AgentModel, AgentModelsState, AsanaStatus, AsanaWorkspace, BackupInfo, CheckCmd, ConfigBundle,
     ConfigChange, ConfigRepoInfo, ConfigSaveFlow, ConfigSavePhase, ConfigSaveResponse, ConfigState,
-    DEFAULT_OWNER_NAME, DockerUpdateState, GitHubDevice, GitHubDevicePollResult, GitHubStatus,
-    GlobalCheckConf, GlobalConf, GlobalDeployConf, GlobalReleaseConf, GlobalReviewConf,
-    GlobalUpdateConf, LanSession, LanShareResponse, LanStatus, McpMutationRequest, McpServer,
-    McpServerList, ModeCheck, ModeInfo, ModePreviewResponse, ModeStartResponse, ModeState,
-    NotionAccounts, NotionChoice, NotionConnectResponse, NotionConnection, NotionFilters,
-    NotionPreview, NotionPreviewTicket, NotionProperty, NotificationsGlobalConf,
-    PendingConfigSave, ProjectConf, ProjectRepoEntry, RepoConf, RepoDeployEcs, RepoDeployProd,
-    RepoDeployRule, RepoDeployStaging, RepoDevConf, RepoReviewConf, ServerUpdateInfo,
-    ServerUpdateJobRef, ServerUpdateStartResponse, SkillActionRequest, SkillDetail, SkillEntry,
-    SkillLocation, SkillsInventory, TrialResult, TrialRun, TunnelStatus, UpdateLogEnd,
-    UpdateReleaseNote, diff_json_object, extract_config_validation_errors,
-    hideable_project_candidates, normalize_cors_origin_input, parse_mode_log_end,
-    parse_update_log_end, project_repo_add_candidates, repo_dependency_candidates,
-    serialize_repo_draft, validate_notion_filters,
+    DEFAULT_AGENT_FALLBACK_COOLDOWN_MIN, DEFAULT_AGENT_FALLBACK_ORDER,
+    DEFAULT_AGENT_FALLBACK_THRESHOLD, DEFAULT_OWNER_NAME, DockerUpdateState, GitHubDevice,
+    GitHubDevicePollResult, GitHubStatus, GlobalCheckConf, GlobalConf, GlobalDeployConf,
+    GlobalReleaseConf, GlobalReviewConf, GlobalUpdateConf, LanSession, LanShareResponse, LanStatus,
+    McpMutationRequest, McpServer, McpServerList, ModeCheck, ModeInfo, ModePreviewResponse,
+    ModeStartResponse, ModeState, NotionAccounts, NotionChoice, NotionConnectResponse,
+    NotionConnection, NotionFilters, NotionPreview, NotionPreviewTicket, NotionProperty,
+    NotificationsGlobalConf, PendingConfigSave, ProjectConf, ProjectRepoEntry, RepoConf,
+    RepoDeployEcs, RepoDeployProd, RepoDeployRule, RepoDeployStaging, RepoDevConf, RepoReviewConf,
+    ServerUpdateInfo, ServerUpdateJobRef, ServerUpdateStartResponse, SkillActionRequest,
+    SkillDetail, SkillEntry, SkillLocation, SkillsInventory, TrialResult, TrialRun, TunnelStatus,
+    UpdateLogEnd, UpdateReleaseNote, diff_json_object, extract_config_validation_errors,
+    hideable_project_candidates, move_fallback_provider, normalize_cors_origin_input,
+    parse_mode_log_end, parse_update_log_end, project_repo_add_candidates,
+    repo_dependency_candidates, serialize_repo_draft, validate_notion_filters,
 };
 pub use sse::{
     ChatBtwStream, ChatStream, DashboardStream, SseParser, SseStream, parse_btw_event,

@@ -335,7 +335,7 @@ def _raw_launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_
     st = settings()
     prompt = (prompt.replace("{{ASANA}}", asana_rules()).replace("{{TP}}", str(ROOT / "bin" / "tp"))
               .replace("{{OWNER}}", st.get("owner_name", "the user")))
-    if not compact:  # Claude needs the /compact command at the start of stdin.
+    if not compact and not prompt.startswith("# Additional ticket-pilot instructions\n"):  # Claude needs the /compact command at the start of stdin.
         scopes = {"Global": st.get("agent_instructions")}
         if repo:
             scopes["Repository"] = repo_extra(repo).get("agent_instructions")

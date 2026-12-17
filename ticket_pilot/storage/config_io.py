@@ -24,6 +24,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "agent": "codex",
     # per-role agent cards (TP-168): {work|review|check: {tool, model, effort, ultracode}}; empty = "agent" above
     "agents": {},
+    # automatic cross-provider fallback on rate limit / quota exhaustion (TOOTHPASTE-491); disabled by default
+    "agent_fallback": {
+        "enabled": False,
+        "order": ["claude", "codex", "agy"],
+        "utilization_threshold": 98,
+        "cooldown_minutes": 30,
+    },
     "agent_instructions": "",  # extra prompt guidance for tp agents, in addition to each CLI's native files
     # local runner (runner.py): new ticket worktrees go to <worktree_root>/<repo>/<ticket>, on <branch_prefix><ticket>
     "worktree_root": "~/tp-work/worktrees",

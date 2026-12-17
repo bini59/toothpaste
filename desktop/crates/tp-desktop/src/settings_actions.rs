@@ -1082,6 +1082,64 @@ impl DesktopShell {
         cx.notify();
     }
 
+    pub(crate) fn clear_agent_fallback_cooldown(
+        &mut self,
+        provider: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.global_settings_state.fallback_clear_busy =
+            Some(provider.clone().unwrap_or_else(|| "__all__".to_string()));
+        self.global_settings_state.fallback_clear_error = None;
+        self.global_settings_state.fallback_clear_notice = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .clear_agent_fallback_cooldown(provider.as_deref())
+                .await;
+            let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(
+                Box::new(move |this, cx| {
+                    if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                        return;
+                    }
+                    this.global_settings_state.fallback_clear_busy = None;
+                    match res {
+                        Ok(resp) => {
+                            if let Some(cfg) = this.global_settings_state.config.as_mut() {
+                                cfg.agent_fallback = Some(resp.agent_fallback);
+                            }
+                            this.global_settings_state.fallback_clear_notice =
+                                Some(if resp.cleared.is_empty() {
+                                    "해제할 활성 쿨다운이 없어요.".to_string()
+                                } else {
+                                    let names: Vec<&str> = resp
+                                        .cleared
+                                        .iter()
+                                        .map(|p| {
+                                            if p == "agy" {
+                                                "Antigravity (agy)"
+                                            } else {
+                                                p.as_str()
+                                            }
+                                        })
+                                        .collect();
+                                    format!("{} 쿨다운을 해제했어요.", names.join(", "))
+                                });
+                            this.refresh_board_state(cx);
+                        }
+                        Err(e) => {
+                            this.global_settings_state.fallback_clear_error = Some(e.to_string());
+                        }
+                    }
+                    cx.notify();
+                }),
+            )));
+        });
+        cx.notify();
+    }
+
     // ------------------------------------------------------------ Skills & MCP
 
     pub(crate) fn load_skills(&mut self, agent: &str, repo: Option<&str>, cx: &mut Context<Self>) {

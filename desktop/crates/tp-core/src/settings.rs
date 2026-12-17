@@ -179,12 +179,79 @@ pub struct NotificationsGlobalConf {
     pub push_min_priority: Option<NotificationPriority>,
 }
 
+pub const DEFAULT_AGENT_FALLBACK_ORDER: [&str; 3] = ["claude", "codex", "agy"];
+pub const DEFAULT_AGENT_FALLBACK_THRESHOLD: u32 = 98;
+pub const DEFAULT_AGENT_FALLBACK_COOLDOWN_MIN: u32 = 30;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentFallbackConf {
+    pub enabled: bool,
+    pub order: Vec<String>,
+    pub utilization_threshold: u32,
+    pub cooldown_minutes: u32,
+}
+
+impl Default for AgentFallbackConf {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            order: DEFAULT_AGENT_FALLBACK_ORDER
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            utilization_threshold: DEFAULT_AGENT_FALLBACK_THRESHOLD,
+            cooldown_minutes: DEFAULT_AGENT_FALLBACK_COOLDOWN_MIN,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentFallbackCooldown {
+    pub provider: String,
+    pub until: String,
+    pub reason: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentFallbackStatus {
+    pub enabled: bool,
+    pub order: Vec<String>,
+    pub utilization_threshold: u32,
+    pub cooldown_minutes: u32,
+    pub cooldowns: HashMap<String, AgentFallbackCooldown>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentFallbackClearResponse {
+    pub ok: bool,
+    pub cleared: Vec<String>,
+    pub agent_fallback: AgentFallbackStatus,
+}
+
+/// Swap a provider in the fallback order by `delta` (-1 up, +1 down). Returns true if moved.
+pub fn move_fallback_provider(order: &mut [String], index: usize, delta: isize) -> bool {
+    let Ok(next) = usize::try_from(index as isize + delta) else {
+        return false;
+    };
+    if index >= order.len() || next >= order.len() || index == next {
+        return false;
+    }
+    order.swap(index, next);
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct GlobalConf {
     pub max_active_runs: u32,
     pub agent: String,
     pub agents: HashMap<String, AgentConf>,
+    pub agent_fallback: AgentFallbackConf,
     pub agent_instructions: String,
     pub git_user: String,
     pub worktree_root: String,
@@ -338,6 +405,7 @@ pub struct ConfigState {
     pub merges: Vec<String>,
     pub versions: Vec<String>,
     pub agents: Vec<String>,
+    pub agent_fallback: Option<AgentFallbackStatus>,
     pub agent_efforts: HashMap<String, Vec<String>>,
     pub notification_priorities: Option<Vec<NotificationPriority>>,
     pub check_runs: HashMap<String, TrialRun>,
@@ -1578,5 +1646,72 @@ mod tests {
 
         let by_gid = hideable_project_candidates(&all_projects, &hidden, "GID-13");
         assert_eq!(by_gid, vec![("gid-13".to_string(), "Project 13".to_string())]);
+    }
+
+    #[test]
+    fn agent_fallback_defaults_and_backward_compat_deserialization() {
+        let legacy: GlobalConf = serde_json::from_value(json!({
+            "agent": "codex",
+            "max_active_runs": 2
+        }))
+        .expect("legacy GlobalConf without agent_fallback should deserialize");
+        assert!(!legacy.agent_fallback.enabled);
+        assert_eq!(legacy.agent_fallback.order, vec!["claude", "codex", "agy"]);
+        assert_eq!(legacy.agent_fallback.utilization_threshold, 98);
+        assert_eq!(legacy.agent_fallback.cooldown_minutes, 30);
+
+        let populated: ConfigState = serde_json::from_value(json!({
+            "config": {
+                "global": {
+                    "agent_fallback": {
+                        "enabled": true,
+                        "order": ["codex", "claude", "agy"],
+                        "utilization_threshold": 90,
+                        "cooldown_minutes": 45
+                    }
+                },
+                "repo": {},
+                "project": {}
+            },
+            "agent_fallback": {
+                "enabled": true,
+                "order": ["codex", "claude", "agy"],
+                "utilization_threshold": 90,
+                "cooldown_minutes": 45,
+                "cooldowns": {
+                    "claude": {
+                        "provider": "claude",
+                        "until": "2026-12-17T03:00:00+00:00",
+                        "reason": "rate_limit",
+                        "updated_at": "2026-12-17T02:30:00+00:00"
+                    }
+                }
+            }
+        }))
+        .expect("ConfigState with agent_fallback should deserialize");
+        assert!(populated.config.global.agent_fallback.enabled);
+        assert_eq!(
+            populated.config.global.agent_fallback.order,
+            vec!["codex", "claude", "agy"]
+        );
+        assert_eq!(populated.config.global.agent_fallback.utilization_threshold, 90);
+        assert_eq!(populated.config.global.agent_fallback.cooldown_minutes, 45);
+        let status = populated
+            .agent_fallback
+            .expect("agent_fallback status should be present");
+        let cd = status.cooldowns.get("claude").expect("claude cooldown");
+        assert_eq!(cd.reason, "rate_limit");
+        assert_eq!(cd.until, "2026-12-17T03:00:00+00:00");
+    }
+
+    #[test]
+    fn move_fallback_provider_swaps_and_respects_bounds() {
+        let mut order = vec!["claude".to_string(), "codex".to_string(), "agy".to_string()];
+        assert!(!move_fallback_provider(&mut order, 0, -1));
+        assert!(!move_fallback_provider(&mut order, 2, 1));
+        assert!(move_fallback_provider(&mut order, 1, -1));
+        assert_eq!(order, vec!["codex", "claude", "agy"]);
+        assert!(move_fallback_provider(&mut order, 1, 1));
+        assert_eq!(order, vec!["codex", "agy", "claude"]);
     }
 }

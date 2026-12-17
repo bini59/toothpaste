@@ -14,6 +14,7 @@ mod inbox_view;
 mod milestones_view;
 mod monitoring_view;
 mod office_view;
+mod onboard_modal;
 mod profile_modal;
 mod project_settings_view;
 mod release_view;
@@ -114,21 +115,24 @@ fn chat_paste_key_bindings() -> Vec<KeyBinding> {
     }
 }
 
-fn navigation_history_key_bindings() -> Vec<KeyBinding> {
-    #[cfg(target_os = "macos")]
-    {
+fn navigation_history_key_bindings_for_os(is_macos: bool) -> Vec<KeyBinding> {
+    if is_macos {
         vec![
             KeyBinding::new("cmd-[", NavigateBack, None),
             KeyBinding::new("cmd-]", NavigateForward, None),
+            KeyBinding::new("cmd-left", NavigateBack, Some("!Input")),
+            KeyBinding::new("cmd-right", NavigateForward, Some("!Input")),
         ]
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
+    } else {
         vec![
             KeyBinding::new("alt-left", NavigateBack, None),
             KeyBinding::new("alt-right", NavigateForward, None),
         ]
     }
+}
+
+fn navigation_history_key_bindings() -> Vec<KeyBinding> {
+    navigation_history_key_bindings_for_os(cfg!(target_os = "macos"))
 }
 
 fn profile_switch_key_bindings() -> Vec<KeyBinding> {
@@ -192,7 +196,20 @@ fn main() {
                 Some(window),
                 cx,
             );
-            cx.new(|cx| DesktopShell::new(window, cx))
+            let shell = cx.new(|cx| DesktopShell::new(window, cx));
+            let back_shell = shell.downgrade();
+            cx.on_action(move |_: &NavigateBack, cx| {
+                let _ = back_shell.update(cx, |this, cx| {
+                    this.navigate_back_from_global_action(cx);
+                });
+            });
+            let forward_shell = shell.downgrade();
+            cx.on_action(move |_: &NavigateForward, cx| {
+                let _ = forward_shell.update(cx, |this, cx| {
+                    this.navigate_forward_from_global_action(cx);
+                });
+            });
+            shell
         })
         .detach_and_log_err(cx);
     });
@@ -201,10 +218,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        chat_paste_key_bindings, command_palette_key_bindings, main_window_options,
-        navigation_history_key_bindings, profile_switch_key_bindings, zoom_key_bindings,
+        DESKTOP_SHELL_KEY_CONTEXT, chat_paste_key_bindings, command_palette_key_bindings,
+        main_window_options, navigation_history_key_bindings,
+        navigation_history_key_bindings_for_os, profile_switch_key_bindings, zoom_key_bindings,
     };
-    use gpui_kit::{Bounds, point, px, size};
+    use gpui_kit::{Bounds, KeyContext, Keystroke, point, px, size};
 
     #[test]
     fn zoom_key_bindings_parse_without_panicking() {
@@ -225,7 +243,65 @@ mod tests {
     #[test]
     fn navigation_history_key_bindings_parse_without_panicking() {
         let bindings = navigation_history_key_bindings();
-        assert_eq!(bindings.len(), 2);
+        let expected_len = if cfg!(target_os = "macos") { 4 } else { 2 };
+        assert_eq!(bindings.len(), expected_len);
+
+        let macos_bindings = navigation_history_key_bindings_for_os(true);
+        assert_eq!(macos_bindings.len(), 4);
+        assert_eq!(macos_bindings[0].keystrokes().len(), 1);
+        assert!(
+            Keystroke::parse("cmd-[")
+                .unwrap()
+                .should_match(&macos_bindings[0].keystrokes()[0])
+        );
+        assert_eq!(macos_bindings[1].keystrokes().len(), 1);
+        assert!(
+            Keystroke::parse("cmd-]")
+                .unwrap()
+                .should_match(&macos_bindings[1].keystrokes()[0])
+        );
+        assert_eq!(macos_bindings[2].keystrokes().len(), 1);
+        assert!(
+            Keystroke::parse("cmd-left")
+                .unwrap()
+                .should_match(&macos_bindings[2].keystrokes()[0])
+        );
+        assert_eq!(macos_bindings[3].keystrokes().len(), 1);
+        assert!(
+            Keystroke::parse("cmd-right")
+                .unwrap()
+                .should_match(&macos_bindings[3].keystrokes()[0])
+        );
+
+        let root_ctx = KeyContext::parse("Root").unwrap();
+        let shell_ctx = KeyContext::parse(DESKTOP_SHELL_KEY_CONTEXT).unwrap();
+        let input_ctx = KeyContext::parse("Input").unwrap();
+        let editor_ctx = KeyContext::parse("Input mode=editor").unwrap();
+
+        for binding in &macos_bindings[2..] {
+            let predicate = binding
+                .predicate()
+                .expect("cmd-left/cmd-right must exclude Input context");
+            assert!(predicate.eval(std::slice::from_ref(&root_ctx)));
+            assert!(predicate.eval(&[root_ctx.clone(), shell_ctx.clone()]));
+            assert!(!predicate.eval(&[root_ctx.clone(), shell_ctx.clone(), input_ctx.clone()]));
+            assert!(!predicate.eval(&[root_ctx.clone(), shell_ctx.clone(), editor_ctx.clone()]));
+        }
+
+        let non_macos_bindings = navigation_history_key_bindings_for_os(false);
+        assert_eq!(non_macos_bindings.len(), 2);
+        assert_eq!(non_macos_bindings[0].keystrokes().len(), 1);
+        assert!(
+            Keystroke::parse("alt-left")
+                .unwrap()
+                .should_match(&non_macos_bindings[0].keystrokes()[0])
+        );
+        assert_eq!(non_macos_bindings[1].keystrokes().len(), 1);
+        assert!(
+            Keystroke::parse("alt-right")
+                .unwrap()
+                .should_match(&non_macos_bindings[1].keystrokes()[0])
+        );
     }
 
     #[test]

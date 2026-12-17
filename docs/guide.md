@@ -644,6 +644,11 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
   접힌 데스크톱 사이드바에서는 사용량 줄에 마우스를 올려 리셋 시각을 확인할 수 있어요.
   Antigravity는 `/usage` 중 Claude·GPT 모델 그룹을 제외한 Gemini 한도만 Claude·Codex와 같은 1행 레이아웃(사용률, 리셋 시각, 접힌 사이드바 툴팁)으로 표시해요. API 키 등 CLI가 계정 한도를 제공하지 않는 경우에는 조회할 수 없다고 표시해요.
   [Antigravity 사용량](https://antigravity.google/docs/cli/commands/usage)
+- **에이전트 자동 폴백 (`global.agent_fallback`)**: 주 에이전트가 사용량 한도(rate limit / quota)에 도달했을 때 로그인·설치된 **다른 제공사**(`claude` / `codex` / `agy`)로 자동 전환해요. 기본값은 **비활성화(`enabled: false`)**이며, 같은 제공사의 다중 계정 로테이션은 지원하지 않고 공식 CLI 실행 경로만 사용해요.
+  - **설정**: 웹 대시보드·데스크톱 앱의 **전역 설정 → 에이전트 → 한도 도달 시 다른 제공사로 자동 폴백**에서 토글·우선순위 순서·임계치·기본 쿨다운을 조정하고 변경 확인(dry-run) 후 저장하거나, CLI로 `bin/tp config set global.agent_fallback.enabled true`, `bin/tp config set global.agent_fallback.order '["claude","codex","agy"]'`(중복 불가), `bin/tp config set global.agent_fallback.utilization_threshold 98`(50~100%), `bin/tp config set global.agent_fallback.cooldown_minutes 30`(5~720분, `resets_at`을 알 수 없을 때 기본 쿨다운)을 설정할 수 있어요.
+  - **사전 회피(Pre-flight) & 실패 시 재실행(Reactive)**: 활성화 시 티켓 작업, AI 코드 리뷰, 자동화, 프로젝트 채팅 실행 직전 주 제공사가 쿨다운 중이거나 캐시된 사용량(`five_hour` / `seven_day`)이 임계치 이상이면 `order`의 다음 사용 가능 제공사로 바로 전환해요. 실행이 한도 초과 오류(`rate limit`, `usage limit`, `quota exceeded`, `429`, `hit your limit` 등)로 실패하면 해당 제공사를 `resets_at` 또는 `cooldown_minutes`까지 쿨다운 등록하고 한 작업당 폴백 체인 최대 1바퀴 범위에서 다음 제공사로 재실행하며, `agent_fallback` 이벤트를 기록해요. 모든 제공사가 소진되면 무한 재시도하지 않고 가장 빠른 복귀 시각(`resets_at`)과 함께 실패/대기 상태를 기록해요.
+  - **프로젝트 채팅 전환**: 제공사가 바뀌면 기존 CLI 세션을 재개할 수 없으므로 세션을 초기화(`session=NULL`)하고 최근 대화 요약/맥락을 handoff로 주입해 새 세션에서 이어가요.
+  - **상태 조회 및 쿨다운 해제**: 활성 쿨다운(`until` 시각·사유)은 웹·데스크톱 **전역 설정 → 에이전트**의 자동 폴백 카드 또는 `GET /api/state`(`meta.agent_fallback`)·`GET /api/config`(`agent_fallback`)에서 확인할 수 있고, `until`이 지나면 자동 복귀해요. 수동 해제는 해당 카드의 제공사별 `해제` / `전체 해제` 버튼 또는 `POST /api/agent-fallback/clear`(전체 해제 `{}` 또는 특정 제공사 `{"provider": "claude"}`)로 실행해요.
 
 ## update · 업데이트
 버전과 업데이트.
@@ -759,7 +764,7 @@ Rust + GPUI 네이티브 macOS·Windows 앱(`desktop/`)의 설치, 로컬 빌드
   - **OS 네이티브 알림 (딥링크)**: 백그라운드 멀티 프로필 SSE/수신함 스트림에서 새 알림(막힘 답변 필요, 리뷰 승인, 마일스톤 완료 대기, 배포·자동화 실패, 미읽음 채팅 등)이 각 서버의 `push_min_priority`(기본 `action`) 이상으로 들어오면 중복 없이 `[서버 프로필 이름] 제목` 형식으로 OS 네이티브 알림을 발송해요. 알림을 클릭하면 앱 창이 포커스되고 해당 서버 프로필로 전환한 뒤 대상 화면(티켓 막힘·채팅·자동화 실행 등)으로 바로 이동해요(**설정 → 알림**에서 ON/OFF).
   - **시스템 트레이 / macOS 메뉴바 상주**: 창 닫기 버튼을 눌러도 앱을 완전히 종료하지 않고 트레이(Windows) 또는 상단 메뉴바(macOS)에 상주하며 백그라운드 알림을 계속 받아요(기본 ON, **설정 → 알림**에서 ON/OFF). 트레이/메뉴바 아이콘은 긴급·조치 필요·미읽음 채팅 카운트를 툴팁과 배지(긴급 알림 시 빨간 점)로 표시하며, 컨텍스트 메뉴(**열기**, **업데이트 확인**, **종료**)를 제공해요.
 - **단축키**:
-  - **뒤로가기 / 앞으로가기**: macOS `Cmd+[` · `Cmd+]` (`⌘[` · `⌘]`) / Windows·Linux `Alt+Left` · `Alt+Right` — 상단 타이틀바 왼쪽의 `←` / `→` 버튼과 함께 방문한 화면 히스토리를 오갈 수 있어요(서버 프로필 전환 시 히스토리는 초기화됩니다).
+  - **뒤로가기 / 앞으로가기**: macOS `Cmd+[` · `Cmd+]` (`⌘[` · `⌘]`) 및 텍스트 입력 중이 아닐 때 `Cmd+Left` · `Cmd+Right` (`⌘←` · `⌘→`) / Windows·Linux `Alt+Left` · `Alt+Right` / 마우스 뒤로·앞으로 사이드 버튼 — 상단 타이틀바 왼쪽의 `←` / `→` 버튼과 함께 방문한 화면 히스토리를 오갈 수 있어요(서버 프로필 전환 시 히스토리는 초기화됩니다).
   - **명령 팔레트**: macOS `Cmd+K` / Windows `Ctrl+K` — 티켓·프로젝트·화면·서버 프로필 빠른 검색 및 전환.
   - **서버 프로필 즉시 전환**: macOS `Cmd+1`~`Cmd+9` (`⌘1`~`⌘9`) / Windows·Linux `Ctrl+1`~`Ctrl+9` — 사이드바 하단 프로필 도트 순서대로 등록된 서버 프로필 즉시 전환.
   - **UI 배율 조절 (`90%~140%`)**: macOS `Cmd+=` · `Cmd+-` · `Cmd+0` / Windows `Ctrl+=` · `Ctrl+-` · `Ctrl+0`.
