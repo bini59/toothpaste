@@ -679,6 +679,115 @@ pub struct Conversation {
     pub read_id: Option<i64>,
     pub preview: Option<String>,
     pub session: Option<String>,
+    pub is_main: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChatMainResponse {
+    pub conversation: Conversation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ProjectMemory {
+    pub project_id: String,
+    pub content: String,
+    pub updated_at: Option<String>,
+    pub updated_by: Option<String>,
+    pub max_length: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ProjectMemorySaveResponse {
+    pub ok: bool,
+    pub project_id: String,
+    pub content: String,
+    pub updated_at: Option<String>,
+    pub updated_by: Option<String>,
+    pub max_length: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChatSearchResult {
+    pub message_id: i64,
+    pub conversation_id: String,
+    pub conversation_title: String,
+    pub project_id: String,
+    pub role: String,
+    pub snippet: String,
+    pub ts: Option<String>,
+    pub is_main: bool,
+    pub is_archive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChatSearchResponse {
+    pub project_id: String,
+    pub query: String,
+    pub results: Vec<ChatSearchResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChatResetResponse {
+    pub ok: bool,
+    pub id: String,
+    pub message_id: i64,
+    pub conversation: Conversation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChatBtwSendResponse {
+    pub ok: bool,
+    pub thread_id: String,
+    pub message_id: i64,
+    pub mode: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChatBtwStopResponse {
+    pub ok: bool,
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChatBtwDeleteResponse {
+    pub ok: bool,
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ChatBtwPromoteRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChatBtwPromoteResponse {
+    pub ok: bool,
+    pub project_id: String,
+    pub content: String,
+    pub updated_at: Option<String>,
+    pub updated_by: Option<String>,
+    pub max_length: usize,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -928,6 +1037,53 @@ pub enum ChatStreamEvent {
     Status(ChatStreamStatus),
     Log(Value),
     Done(ChatStreamDone),
+    Unknown {
+        event: String,
+        data: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChatBtwStreamReady {
+    pub thread_id: String,
+    pub project_id: String,
+    pub mode: String,
+    pub message_id: Option<i64>,
+    pub turn: Option<i64>,
+    pub agent: Option<String>,
+    pub running: bool,
+    pub since: Option<String>,
+    pub messages: Vec<ChatMessage>,
+    pub text: String,
+    pub tools: Vec<Value>,
+    pub log: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChatBtwStreamDone {
+    pub thread_id: String,
+    pub message_id: Option<i64>,
+    pub turn: Option<i64>,
+    pub status: String,
+    pub failed: bool,
+    pub message: Option<ChatMessage>,
+    pub messages: Vec<ChatMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatBtwStreamEvent {
+    Ready(ChatBtwStreamReady),
+    Delta {
+        text: String,
+        turn: Option<i64>,
+        raw: Value,
+    },
+    Tool(Value),
+    Status(ChatStreamStatus),
+    Log(Value),
+    Done(ChatBtwStreamDone),
     Unknown {
         event: String,
         data: String,

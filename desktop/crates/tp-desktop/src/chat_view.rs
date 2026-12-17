@@ -7,8 +7,8 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
-    Disableable as _, Icon, IconName, InteractiveElementExt as _, Sizable as _, StyledExt as _,
-    h_flex, v_flex,
+    Disableable as _, IconName, InteractiveElementExt as _, Sizable as _, StyledExt as _, h_flex,
+    v_flex,
 };
 use gpui_kit::{
     AnyElement, Context, Entity, Image, ImageFormat, InteractiveElement as _, IntoElement,
@@ -22,11 +22,13 @@ use tokio::task::AbortHandle;
 use tp_core::{
     CHAT_BUBBLE_MAX_WIDTH_RATIO, ChatAttachment, ChatBubbleAlignment, ChatDraftKey, ChatDraftStore,
     ChatDraftTarget, ChatLiveTurn, ChatMessage, ChatMessagesResponse, ChatScrollAction,
-    ChatScrollTracker, ChatStreamConnection, ChatToolStatus, Conversation, DraftAttachment,
-    HtmlArtifactKind, MarkdownSegment, Project, ServerProfile, chat_bubble_alignment,
-    encode_hash_segment, filter_and_group_conversations, format_artifact_size, html_artifact_kind,
-    is_html_artifact_attachment, new_chat_repo_path_ok, parse_markdown_segments, profile_web_url,
-    project_supports_new_chat_repo_picker, resolve_new_chat_repo,
+    ChatScrollTracker, ChatSearchResult, ChatStreamConnection, ChatToolStatus, Conversation,
+    DraftAttachment, HtmlArtifactKind, MarkdownSegment, PROJECT_MEMORY_MAX_CHARS, Project,
+    ServerProfile, archived_conversations, chat_bubble_alignment, encode_hash_segment,
+    filter_and_group_conversations, format_artifact_size, html_artifact_kind,
+    is_html_artifact_attachment, new_chat_repo_path_ok, parse_markdown_segments,
+    parse_search_snippet_highlights, profile_web_url, project_supports_new_chat_repo_picker,
+    resolve_new_chat_repo,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +85,133 @@ pub struct ImageViewerEntry {
 pub struct ImageViewerModal {
     pub items: Vec<ImageViewerEntry>,
     pub index: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MemoryModalState {
+    pub open: bool,
+    pub project_id: Option<String>,
+    pub req_seq: u64,
+    pub loading: bool,
+    pub saving: bool,
+    pub content: String,
+    pub max_length: usize,
+    pub updated_at: Option<String>,
+    pub updated_by: Option<String>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub pending_input_sync: bool,
+    pub syncing_input: bool,
+}
+
+impl MemoryModalState {
+    pub fn effective_max_length(&self) -> usize {
+        if self.max_length == 0 {
+            PROJECT_MEMORY_MAX_CHARS
+        } else {
+            self.max_length
+        }
+    }
+
+    pub fn char_count(&self) -> usize {
+        self.content.chars().count()
+    }
+
+    pub fn is_over_limit(&self) -> bool {
+        self.char_count() > self.effective_max_length()
+    }
+
+    pub fn reset(&mut self) {
+        self.open = false;
+        self.project_id = None;
+        self.req_seq = self.req_seq.wrapping_add(1);
+        self.loading = false;
+        self.saving = false;
+        self.content.clear();
+        self.max_length = PROJECT_MEMORY_MAX_CHARS;
+        self.updated_at = None;
+        self.updated_by = None;
+        self.error = None;
+        self.notice = None;
+        self.pending_input_sync = false;
+        self.syncing_input = false;
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchModalState {
+    pub open: bool,
+    pub project_id: Option<String>,
+    pub query: String,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub results: Vec<ChatSearchResult>,
+    pub searched: bool,
+    pub req_seq: u64,
+}
+
+impl SearchModalState {
+    pub fn reset(&mut self) {
+        self.open = false;
+        self.project_id = None;
+        self.query.clear();
+        self.loading = false;
+        self.error = None;
+        self.results.clear();
+        self.searched = false;
+        self.req_seq = self.req_seq.wrapping_add(1);
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct BtwPanelState {
+    pub open: bool,
+    pub project_id: Option<String>,
+    pub session_seq: u64,
+    pub thread_id: Option<String>,
+    pub mode: Option<String>,
+    pub messages: Vec<ChatMessage>,
+    pub live_turn: Option<ChatLiveTurn>,
+    pub stream_abort: Option<AbortHandle>,
+    pub stream_seq: u64,
+    pub sending: bool,
+    pub stopping: bool,
+    pub promoting_message_id: Option<i64>,
+    pub promoted_message_ids: HashSet<i64>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub scroll_handle: ScrollHandle,
+}
+
+impl BtwPanelState {
+    pub fn abort_stream(&mut self) {
+        self.stream_seq = self.stream_seq.wrapping_add(1);
+        if let Some(handle) = self.stream_abort.take() {
+            handle.abort();
+        }
+    }
+
+    pub fn can_send(&self) -> bool {
+        self.open && self.project_id.is_some() && !self.sending && self.live_turn.is_none()
+    }
+
+    pub fn reset(&mut self) {
+        self.abort_stream();
+        self.session_seq = self.session_seq.wrapping_add(1);
+        self.open = false;
+        self.project_id = None;
+        self.thread_id = None;
+        self.mode = None;
+        self.messages.clear();
+        self.live_turn = None;
+        self.sending = false;
+        self.stopping = false;
+        self.promoting_message_id = None;
+        self.promoted_message_ids.clear();
+        self.error = None;
+        self.notice = None;
+        self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+    }
 }
 
 pub fn image_format_from_mime_or_name(content_type: &str, name: &str) -> ImageFormat {
@@ -145,11 +274,20 @@ pub struct ChatViewState {
     pub conversations_loading: bool,
     pub conversations_error: Option<String>,
     pub selected_conversation_id: Option<String>,
+    pub main_conversation_id: Option<String>,
+    pub main_req_seq: u64,
     pub conversation_search_query: String,
     pub pending_clear_search_input: bool,
     /// True when the user explicitly clicked "새 대화" to compose a new (uncreated) thread.
     /// Prevents background conversation refreshes from auto-selecting the first existing thread.
     pub new_draft_mode: bool,
+
+    pub resetting: bool,
+    pub reset_notice: Option<String>,
+    pub archive_modal_open: bool,
+    pub memory_modal: MemoryModalState,
+    pub search_modal: SearchModalState,
+    pub btw: BtwPanelState,
 
     pub thread: Option<ChatMessagesResponse>,
     pub thread_loading: bool,
@@ -194,6 +332,7 @@ pub struct ChatViewState {
 impl Drop for ChatViewState {
     fn drop(&mut self) {
         self.abort_stream();
+        self.btw.abort_stream();
     }
 }
 
@@ -254,8 +393,37 @@ impl ChatViewState {
             .is_some_and(|key| self.drafts.is_sending(key))
     }
 
+    pub fn is_viewing_archive(&self) -> bool {
+        let Some(cid) = self.selected_conversation_id.as_deref() else {
+            return false;
+        };
+        if let Some(thread) = self.thread.as_ref().filter(|t| t.conversation.id == cid) {
+            return !thread.conversation.is_main;
+        }
+        if let Some(conv) = self.conversations.iter().find(|c| c.id == cid) {
+            return !conv.is_main;
+        }
+        self.main_conversation_id
+            .as_deref()
+            .is_some_and(|main_id| main_id != cid)
+    }
+
+    pub fn archived_count(&self) -> usize {
+        archived_conversations(&self.conversations).len()
+    }
+
+    pub fn can_reset(&self) -> bool {
+        self.selected_project_id.is_some()
+            && !self.is_viewing_archive()
+            && !self.resetting
+            && !self.is_active_sending()
+            && self.live_turn.is_none()
+    }
+
     pub fn can_send(&self) -> bool {
         if self.selected_project_id.is_none()
+            || self.is_viewing_archive()
+            || self.resetting
             || self.is_active_sending()
             || self.live_turn.is_some()
         {
@@ -327,6 +495,9 @@ impl ChatViewState {
         self.image_viewer = None;
         self.attachment_notice = None;
         self.expanded_artifact_code.clear();
+        self.archive_modal_open = false;
+        self.memory_modal.reset();
+        self.search_modal.reset();
     }
 
     pub fn begin_projects_load(
@@ -487,8 +658,11 @@ impl ChatViewState {
                                 .clone()
                                 .filter(|cid| convs.iter().any(|c| c.id == *cid))
                         })
-                        .or_else(|| convs.first().map(|c| c.id.clone()))
+                        .or_else(|| convs.iter().find(|c| c.is_main).map(|c| c.id.clone()))
                 };
+                if let Some(main_conv) = convs.iter().find(|c| c.is_main) {
+                    self.main_conversation_id = Some(main_conv.id.clone());
+                }
                 self.conversations = convs;
                 if stay_in_new_draft {
                     ConversationsLoadedAction::None
@@ -501,7 +675,7 @@ impl ChatViewState {
                     } else {
                         ConversationsLoadedAction::None
                     }
-                } else {
+                } else if self.conversations.is_empty() {
                     self.abort_stream();
                     self.selected_conversation_id = None;
                     self.thread = None;
@@ -509,6 +683,9 @@ impl ChatViewState {
                     let action = self.scroll_tracker.reset();
                     self.apply_timeline_scroll_action(action);
                     ConversationsLoadedAction::ClearConversation
+                } else {
+                    // Legacy archives exist but main conversation is still being created/fetched via GET /api/chat/main.
+                    ConversationsLoadedAction::None
                 }
             }
             Err(err) => {
@@ -533,9 +710,17 @@ impl ChatViewState {
         self.conversations_loading = false;
         self.conversations_error = None;
         self.selected_conversation_id = None;
+        self.main_conversation_id = None;
+        self.main_req_seq = self.main_req_seq.wrapping_add(1);
         self.conversation_search_query.clear();
         self.pending_clear_search_input = false;
         self.new_draft_mode = false;
+        self.resetting = false;
+        self.reset_notice = None;
+        self.archive_modal_open = false;
+        self.memory_modal.reset();
+        self.search_modal.reset();
+        self.btw.reset();
         self.thread = None;
         self.thread_loading = false;
         self.thread_error = None;
@@ -590,18 +775,25 @@ pub fn render_chat_view(
     let web_hash = state.current_web_hash();
     let web_url = profile.map(|p| profile_web_url(p, Some(&web_hash)));
 
-    // Left pane: conversation list for the active project
-    let left_pane = render_left_pane(state, &shell.chat_search_input, &palette, cx);
-
-    // Right pane: message timeline + streaming bubble + composer
-    let right_pane = render_thread_pane(
+    // Single main timeline (or read-only archived conversation)
+    let thread_pane = render_thread_pane(
         state,
-        web_url,
+        web_url.clone(),
         composer_input,
         &shell.chat_rename_input,
         &theme,
         cx,
     );
+
+    let btw_panel = state.btw.open.then(|| {
+        render_btw_side_panel(
+            state,
+            &shell.chat_btw_input,
+            web_url.as_deref(),
+            &theme,
+            cx,
+        )
+    });
 
     h_flex()
         .items_stretch()
@@ -610,281 +802,1085 @@ pub fn render_chat_view(
         .min_h_0()
         .min_w_0()
         .overflow_hidden()
-        .child(left_pane)
-        .child(right_pane)
+        .bg(palette.background)
+        .child(thread_pane)
+        .when_some(btw_panel, |row, panel| row.child(panel))
         .into_any_element()
 }
 
-fn render_left_pane(
+fn render_btw_side_panel(
     state: &ChatViewState,
-    search_input: &Entity<InputState>,
-    palette: &TpPalette,
+    btw_input: &Entity<TextareaState>,
+    web_url: Option<&str>,
+    theme: &TpTheme,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
-    let mut conv_list = v_flex()
-        .id("chat-conv-list-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scrollbar()
-        .p_2p5()
-        .gap_1p5();
+    let palette = theme.palette;
+    let btw = &state.btw;
+    let is_streaming = btw.live_turn.is_some();
+    let can_send = btw.can_send();
 
-    if state.projects_loading && state.projects.is_empty() {
-        conv_list = conv_list.child(
+    let mode_badge = btw.mode.as_deref().map(|mode| {
+        let label = match mode {
+            "fork" => "포크 세션",
+            "lightweight" => "경량 컨텍스트",
+            other => other,
+        };
+        pill_badge(label, PillTone::Info, &palette, None)
+    });
+
+    let mut body = v_flex()
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .h_auto()
+        .min_h_full()
+        .p_4()
+        .gap_3();
+
+    if let Some(err) = &btw.error {
+        body = body.child(
             div()
-                .p_3()
-                .text_size(text_secondary_size())
-                .text_color(palette.text_muted)
-                .child("프로젝트를 불러오는 중…"),
-        );
-    } else if let Some(err) = state
-        .projects_error
-        .as_ref()
-        .filter(|_| state.projects.is_empty())
-    {
-        conv_list = conv_list.child(
-            div()
-                .p_3()
-                .text_size(text_secondary_size())
-                .text_color(palette.danger.s700)
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.danger.s200)
+                .bg(palette.danger.s50)
+                .px_3()
+                .py_2()
+                .text_xs()
+                .text_color(palette.danger.s800)
                 .child(err.clone()),
         );
-    } else if state.projects.is_empty() {
-        conv_list = conv_list.child(
-            div()
-                .p_3()
-                .text_size(text_secondary_size())
-                .text_color(palette.text_muted)
-                .child("등록된 프로젝트가 없어요."),
+    }
+
+    if let Some(notice) = &btw.notice {
+        body = body.child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.info.s200)
+                .bg(palette.info.s50)
+                .px_3()
+                .py_1p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.info.s800)
+                        .child(notice.clone()),
+                )
+                .child(
+                    Button::new("chat-btw-notice-close")
+                        .ghost()
+                        .small()
+                        .label("닫기")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.chat_state.btw.notice = None;
+                            cx.notify();
+                        })),
+                ),
         );
-    } else if state.conversations_loading && state.conversations.is_empty() {
-        conv_list = conv_list.child(
+    }
+
+    let visible_messages: Vec<&ChatMessage> = btw
+        .messages
+        .iter()
+        .filter(|m| should_render_thread_message(m, is_streaming))
+        .collect();
+
+    if visible_messages.is_empty() && !is_streaming {
+        body = body.child(
             div()
-                .p_3()
-                .text_size(text_secondary_size())
+                .rounded_xl()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.background)
+                .p_4()
+                .text_xs()
                 .text_color(palette.text_muted)
-                .child("대화 목록을 불러오는 중…"),
-        );
-    } else if let Some(err) = &state.conversations_error {
-        conv_list = conv_list.child(
-            div()
-                .p_3()
-                .text_size(text_secondary_size())
-                .text_color(palette.danger.s700)
-                .child(err.clone()),
-        );
-    } else if state.conversations.is_empty() {
-        conv_list = conv_list.child(
-            div()
-                .p_3()
-                .text_size(text_secondary_size())
-                .text_color(palette.text_muted)
-                .child("아직 대화가 없어요. 아래 입력창에서 새 대화를 시작하거나 '새 대화'를 누르세요."),
+                .child("메인 타임라인 흐름을 깨지 않고 짧은 질문이나 확인을 주고받을 수 있어요. 닫으면 임시 대화는 자동으로 정리되며, 필요한 답변은 '메모리에 반영'할 수 있어요."),
         );
     } else {
-        let now = Local::now();
-        let grouped = filter_and_group_conversations(
-            &state.conversations,
-            &state.conversation_search_query,
-            &now,
-        );
-        if grouped.is_empty() {
-            conv_list = conv_list.child(
-                div()
-                    .px_3()
-                    .py_6()
-                    .text_center()
-                    .text_size(text_secondary_size())
-                    .text_color(palette.text_muted)
-                    .child("검색 결과가 없어요"),
-            );
-        } else {
-            let mut item_idx = 0usize;
-            for (group_idx, section) in grouped.into_iter().enumerate() {
-                let mut group_col = v_flex().gap_1().child(
-                    div()
-                        .px_2p5()
-                        .when(group_idx > 0, |d| d.pt_2())
-                        .when(group_idx == 0, |d| d.pt_0p5())
-                        .pb_0p5()
-                        .text_size(rems(0.72))
-                        .font_semibold()
-                        .text_color(palette.text_muted)
-                        .child(section.group.label()),
-                );
+        for (idx, msg) in visible_messages.into_iter().enumerate() {
+            let is_user = msg.role == "user";
+            let body_text = msg.text.as_deref().unwrap_or("");
+            let msg_id = msg.id;
+            let is_promoting = btw.promoting_message_id == Some(msg_id);
+            let is_promoted = btw.promoted_message_ids.contains(&msg_id);
+            let can_promote = !is_user
+                && !msg.failed
+                && !body_text.trim().is_empty()
+                && btw.promoting_message_id.is_none();
 
-                for conv in section.items {
-                    let idx = item_idx;
-                    item_idx += 1;
-                    let cid = conv.id.clone();
-                    let active =
-                        state.selected_conversation_id.as_deref() == Some(conv.id.as_str());
-                    let title = if conv.title.trim().is_empty() {
-                        "제목 없는 대화".to_string()
-                    } else {
-                        conv.title.clone()
-                    };
-                    let unread = conv.unread.unwrap_or(0);
-                    let running = conv.running.unwrap_or(0) > 0;
-                    let time_label = format_relative_time(&conv.updated_at);
-
-                    group_col = group_col.child(
-                        v_flex()
-                            .id(("chat-conv-item", idx))
-                            .cursor_pointer()
+            let bubble = v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1p5()
+                .rounded_xl()
+                .border_1()
+                .border_color(if msg.failed {
+                    palette.danger.s200
+                } else if is_user {
+                    palette.primary_scale.s200
+                } else {
+                    palette.border
+                })
+                .bg(if msg.failed {
+                    palette.danger.s50
+                } else if is_user {
+                    palette.primary_scale.s50
+                } else {
+                    palette.background
+                })
+                .p_3()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(if is_user {
+                                    palette.primary
+                                } else {
+                                    palette.text_main
+                                })
+                                .child(if is_user { "나" } else { "에이전트 (/btw)" }),
+                        )
+                        .child(
+                            div()
+                                .text_size(rems(0.7))
+                                .text_color(palette.text_muted)
+                                .child(format_relative_time(&msg.ts)),
+                        ),
+                )
+                .child(render_markdown_body(
+                    v_flex().w_full().min_w_0().gap_2(),
+                    "chat-btw-msg",
+                    idx,
+                    body_text,
+                    web_url,
+                    theme,
+                ))
+                .when(!is_user && !msg.failed && !body_text.trim().is_empty(), |col| {
+                    col.child(
+                        h_flex()
+                            .justify_end()
+                            .items_center()
                             .gap_1p5()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(if active {
-                                palette.primary_scale.s300
+                            .pt_1()
+                            .child(if is_promoted {
+                                pill_badge("메모리에 반영됨", PillTone::Success, &palette, None)
+                                    .into_any_element()
                             } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .bg(if active {
-                                palette.primary_scale.s50
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .hover(|s| if active { s } else { s.bg(palette.grey.s50) })
-                            .px_3()
-                            .py_2p5()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_chat_conversation(cid.clone(), cx);
-                                this.sync_pending_chat_composer(window, cx);
-                            }))
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .text_color(if active {
-                                                palette.primary
-                                            } else {
-                                                palette.text_main
-                                            })
-                                            .child(title),
-                                    )
-                                    .when(running, |row| {
-                                        row.child(pill_badge("실행 중", PillTone::Info, palette, None))
-                                    })
-                                    .when(unread > 0, |row| {
-                                        row.child(pill_badge(
-                                            unread.to_string(),
-                                            PillTone::Primary,
-                                            palette,
-                                            None,
-                                        ))
-                                    }),
-                            )
-                            .when_some(
-                                conv.preview
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty()),
-                                |col, prev| {
-                                    col.child(
-                                        div()
-                                            .truncate()
-                                            .text_size(text_secondary_size())
-                                            .text_color(palette.text_muted)
-                                            .child(prev.to_string()),
-                                    )
-                                },
-                            )
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .text_size(text_secondary_size())
-                                    .text_color(palette.text_muted)
-                                    .child(conv.repo.clone())
-                                    .child(time_label),
-                            ),
-                    );
-                }
+                                Button::new(("chat-btw-promote", idx))
+                                    .secondary()
+                                    .small()
+                                    .loading(is_promoting)
+                                    .disabled(!can_promote)
+                                    .label("메모리에 반영")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.promote_btw_message(msg_id, cx);
+                                    }))
+                                    .into_any_element()
+                            }),
+                    )
+                });
 
-                conv_list = conv_list.child(group_col);
-            }
+            body = body.child(bubble);
         }
     }
 
+    if let Some(live) = &btw.live_turn {
+        body = body.child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2()
+                .rounded_xl()
+                .border_1()
+                .border_color(palette.primary_scale.s200)
+                .bg(palette.background)
+                .p_3()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(palette.primary)
+                                        .child("에이전트 (/btw)"),
+                                )
+                                .child(pill_badge(
+                                    live.connection.label(),
+                                    PillTone::Info,
+                                    &palette,
+                                    None,
+                                )),
+                        )
+                        .child(
+                            Button::new("chat-btw-live-stop")
+                                .danger()
+                                .outline()
+                                .small()
+                                .loading(btw.stopping)
+                                .disabled(btw.stopping)
+                                .label("중지")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stop_btw_turn(cx);
+                                })),
+                        ),
+                )
+                .when_some(live.status.as_ref(), |col, st| {
+                    let text = if st.detail.trim().is_empty() {
+                        st.phase.label().to_string()
+                    } else {
+                        format!("{} — {}", st.phase.label(), st.detail)
+                    };
+                    col.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child(text),
+                    )
+                })
+                .child(if live.text.trim().is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("응답을 생성하고 있어요…")
+                        .into_any_element()
+                } else {
+                    render_markdown_body(
+                        v_flex().w_full().min_w_0().gap_2(),
+                        "chat-btw-live-text",
+                        0,
+                        &live.text,
+                        web_url,
+                        theme,
+                    )
+                    .into_any_element()
+                }),
+        );
+    }
+
+    let messages_scroll = div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(
+            div()
+                .id("chat-btw-scroll")
+                .size_full()
+                .flex()
+                .flex_col()
+                .overflow_y_scroll()
+                .track_scroll(&btw.scroll_handle)
+                .lock_scroll_axis()
+                .child(body),
+        )
+        .vertical_scrollbar(&btw.scroll_handle);
+
     v_flex()
-        .w(rems(19.5))
+        .w(rems(26.0))
         .flex_shrink_0()
         .h_full()
         .min_h_0()
         .overflow_hidden()
-        .border_r_1()
+        .border_l_1()
         .border_color(palette.border)
         .bg(palette.surface)
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .py_3()
+                .border_b_1()
+                .border_color(palette.border)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .child("/btw 임시 질문"),
+                        )
+                        .when_some(mode_badge, |row, badge| row.child(badge)),
+                )
+                .child(
+                    Button::new("chat-btw-close")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Close)
+                        .tooltip("임시 패널 닫기 (Esc)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_btw_panel(window, cx);
+                        })),
+                ),
+        )
+        .child(messages_scroll)
         .child(
             v_flex()
                 .flex_shrink_0()
                 .gap_2()
                 .p_3()
-                .border_b_1()
+                .border_t_1()
                 .border_color(palette.border)
+                .bg(palette.surface)
+                .child(Textarea::new(btw_input).h(rems(4.5)))
                 .child(
                     h_flex()
                         .justify_between()
                         .items_center()
+                        .gap_2()
                         .child(
                             div()
-                                .text_size(text_secondary_size())
-                                .font_semibold()
+                                .text_size(rems(0.7))
                                 .text_color(palette.text_muted)
-                                .child("대화 목록"),
+                                .child("닫으면 임시 대화 정리 · Esc"),
                         )
-                        .child({
-                            let in_new_draft = state.selected_project_id.is_some()
-                                && state.selected_conversation_id.is_none();
-                            let btn = Button::new("chat-new-conv")
-                                .icon(IconName::Plus)
-                                .disabled(state.selected_project_id.is_none())
-                                .label("새 대화")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.start_new_chat_draft(window, cx);
-                                }));
-                            if in_new_draft {
-                                btn.primary()
-                            } else {
-                                btn.secondary()
-                            }
-                        }),
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .when(is_streaming, |row| {
+                                    row.child(
+                                        Button::new("chat-btw-stop-btn")
+                                            .danger()
+                                            .outline()
+                                            .small()
+                                            .loading(btw.stopping)
+                                            .disabled(btw.stopping)
+                                            .label("중지")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.stop_btw_turn(cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("chat-btw-send-btn")
+                                        .primary()
+                                        .small()
+                                        .loading(btw.sending)
+                                        .disabled(!can_send)
+                                        .label("전송")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_btw_composer(window, cx);
+                                        })),
+                                ),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+pub fn render_chat_memory_modal(
+    state: &ChatViewState,
+    memory_input: &Entity<TextareaState>,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let mem = &state.memory_modal;
+    let project_name = mem
+        .project_id
+        .as_deref()
+        .and_then(|pid| state.projects.iter().find(|p| p.id == pid))
+        .map(|p| p.name.clone())
+        .or_else(|| mem.project_id.clone())
+        .unwrap_or_else(|| "프로젝트".to_string());
+    let max_len = mem.effective_max_length();
+    let char_count = mem.char_count();
+    let over_limit = mem.is_over_limit();
+    let updated_meta = match (mem.updated_at.as_deref(), mem.updated_by.as_deref()) {
+        (Some(ts), Some(by)) if !ts.is_empty() && !by.is_empty() => {
+            Some(format!("마지막 수정: {} ({by})", format_relative_time(ts)))
+        }
+        (Some(ts), _) if !ts.is_empty() => {
+            Some(format!("마지막 수정: {}", format_relative_time(ts)))
+        }
+        _ => None,
+    };
+
+    div()
+        .id("chat-memory-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(hsla(0.0, 0.0, 0.0, 0.55))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.close_chat_memory_modal(cx);
+            }),
+        )
+        .child(
+            v_flex()
+                .id("chat-memory-modal-card")
+                .w(rems(42.0))
+                .max_w(relative(0.92))
+                .max_h(relative(0.86))
+                .rounded_xl()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .px_5()
+                        .py_3p5()
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_semibold()
+                                        .text_color(palette.text_main)
+                                        .child(format!("{project_name} · 프로젝트 메모리")),
+                                )
+                                .child(pill_badge("상시 주입", PillTone::Info, palette, None)),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("chat-memory-open-search")
+                                        .secondary()
+                                        .small()
+                                        .icon(IconName::Search)
+                                        .label("아카이브 검색")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_chat_memory_modal(cx);
+                                            this.open_chat_search_modal(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("chat-memory-modal-close")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_chat_memory_modal(cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .p_5()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child("이 프로젝트의 채팅 세션마다 자동으로 참고하는 상시 메모리예요. 결정사항·규칙·자주 쓰는 컨텍스트를 최대 4,000자까지 보관할 수 있어요."),
+                        )
+                        .when_some(mem.error.clone(), |col, err| {
+                            col.child(
+                                div()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(palette.danger.s200)
+                                    .bg(palette.danger.s50)
+                                    .px_3()
+                                    .py_2()
+                                    .text_xs()
+                                    .text_color(palette.danger.s800)
+                                    .child(err),
+                            )
+                        })
+                        .when_some(mem.notice.clone(), |col, notice| {
+                            col.child(
+                                div()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(palette.success.s200)
+                                    .bg(palette.success.s50)
+                                    .px_3()
+                                    .py_2()
+                                    .text_xs()
+                                    .text_color(palette.success.s800)
+                                    .child(notice),
+                            )
+                        })
+                        .child(if mem.loading {
+                            div()
+                                .py_8()
+                                .text_center()
+                                .text_sm()
+                                .text_color(palette.text_muted)
+                                .child("메모리를 불러오는 중…")
+                                .into_any_element()
+                        } else {
+                            Textarea::new(memory_input)
+                                .h(rems(18.0))
+                                .into_any_element()
+                        })
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child(updated_meta.unwrap_or_default()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(if over_limit {
+                                            palette.danger.s700
+                                        } else {
+                                            palette.text_muted
+                                        })
+                                        .child(format!("{char_count} / {max_len}자")),
+                                ),
+                        ),
                 )
                 .child(
                     h_flex()
-                        .w_full()
+                        .justify_end()
                         .items_center()
-                        .gap_1p5()
-                        .rounded_lg()
-                        .border_1()
+                        .gap_2()
+                        .px_5()
+                        .py_3()
+                        .border_t_1()
                         .border_color(palette.border)
-                        .bg(palette.background)
-                        .px_2p5()
-                        .py_0p5()
+                        .child(
+                            Button::new("chat-memory-cancel")
+                                .secondary()
+                                .disabled(mem.saving)
+                                .label("닫기")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_chat_memory_modal(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("chat-memory-save")
+                                .primary()
+                                .loading(mem.saving)
+                                .disabled(mem.loading || mem.saving || over_limit)
+                                .label("저장")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_chat_memory(cx);
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+pub fn render_chat_search_modal(
+    state: &ChatViewState,
+    fts_input: &Entity<InputState>,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let search = &state.search_modal;
+    let project_name = search
+        .project_id
+        .as_deref()
+        .and_then(|pid| state.projects.iter().find(|p| p.id == pid))
+        .map(|p| p.name.clone())
+        .or_else(|| search.project_id.clone())
+        .unwrap_or_else(|| "프로젝트".to_string());
+
+    let mut results_list = v_flex()
+        .id("chat-fts-results-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scrollbar()
+        .p_4()
+        .gap_2();
+
+    if search.loading {
+        results_list = results_list.child(
+            div()
+                .py_8()
+                .text_center()
+                .text_sm()
+                .text_color(palette.text_muted)
+                .child("검색하는 중…"),
+        );
+    } else if let Some(err) = &search.error {
+        results_list = results_list.child(
+            div()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.danger.s200)
+                .bg(palette.danger.s50)
+                .px_3()
+                .py_2()
+                .text_xs()
+                .text_color(palette.danger.s800)
+                .child(err.clone()),
+        );
+    } else if !search.searched {
+        results_list = results_list.child(
+            div()
+                .py_8()
+                .text_center()
+                .text_sm()
+                .text_color(palette.text_muted)
+                .child("메인 타임라인과 이전 대화 아카이브 전체에서 검색어를 입력하고 Enter를 누르세요."),
+        );
+    } else if search.results.is_empty() {
+        results_list = results_list.child(
+            div()
+                .py_8()
+                .text_center()
+                .text_sm()
+                .text_color(palette.text_muted)
+                .child("일치하는 메시지가 없어요."),
+        );
+    } else {
+        for (idx, item) in search.results.iter().enumerate() {
+            let cid = item.conversation_id.clone();
+            let title = if item.conversation_title.trim().is_empty() {
+                "제목 없는 대화".to_string()
+            } else {
+                item.conversation_title.clone()
+            };
+            let role_label = match item.role.as_str() {
+                "user" => "나",
+                "assistant" => "에이전트",
+                "compaction" => "대화 요약",
+                "reset" => "새 주제",
+                other => other,
+            };
+            let time_label = item
+                .ts
+                .as_deref()
+                .map(format_relative_time)
+                .unwrap_or_default();
+            let snippet_parts = parse_search_snippet_highlights(&item.snippet);
+
+            let mut snippet_row = h_flex().flex_wrap().gap_0p5().text_xs();
+            for part in snippet_parts {
+                if part.highlighted {
+                    snippet_row = snippet_row.child(
+                        div()
+                            .px_0p5()
+                            .rounded_sm()
+                            .bg(palette.warning.s100)
+                            .font_semibold()
+                            .text_color(palette.text_main)
+                            .child(part.text),
+                    );
+                } else {
+                    snippet_row = snippet_row.child(
+                        div()
+                            .text_color(palette.text_muted)
+                            .child(part.text),
+                    );
+                }
+            }
+
+            results_list = results_list.child(
+                v_flex()
+                    .id(("chat-fts-result", idx))
+                    .cursor_pointer()
+                    .gap_1p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.background)
+                    .hover(|s| s.bg(palette.grey.s50))
+                    .p_3()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_chat_search_result(cid.clone(), window, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(palette.text_main)
+                                            .truncate()
+                                            .child(title),
+                                    )
+                                    .child(if item.is_main {
+                                        pill_badge("메인", PillTone::Primary, palette, None)
+                                    } else {
+                                        pill_badge("아카이브", PillTone::Warning, palette, None)
+                                    })
+                                    .child(pill_badge(role_label, PillTone::Neutral, palette, None)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(time_label),
+                            ),
+                    )
+                    .child(snippet_row),
+            );
+        }
+    }
+
+    div()
+        .id("chat-search-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(hsla(0.0, 0.0, 0.0, 0.55))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.close_chat_search_modal(cx);
+            }),
+        )
+        .child(
+            v_flex()
+                .id("chat-search-modal-card")
+                .w(rems(42.0))
+                .h(rems(34.0))
+                .max_w(relative(0.92))
+                .max_h(relative(0.86))
+                .rounded_xl()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .px_5()
+                        .py_3p5()
+                        .border_b_1()
+                        .border_color(palette.border)
                         .child(
                             div()
-                                .flex_shrink_0()
-                                .text_color(palette.text_muted)
-                                .child(Icon::new(IconName::Search).size(rems(0.9))),
+                                .text_base()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .child(format!("{project_name} · 대화 통합 검색 (FTS5)")),
                         )
+                        .child(
+                            Button::new("chat-search-modal-close")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_chat_search_modal(cx);
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_3()
+                        .border_b_1()
+                        .border_color(palette.border)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(search_input).small().appearance(false)),
+                                .child(Input::new(fts_input)),
+                        )
+                        .child(
+                            Button::new("chat-fts-submit")
+                                .primary()
+                                .loading(search.loading)
+                                .disabled(search.loading)
+                                .label("검색")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.submit_chat_fts_search(cx);
+                                })),
+                        ),
+                )
+                .child(results_list),
+        )
+        .into_any_element()
+}
+
+pub fn render_chat_archive_modal(
+    state: &ChatViewState,
+    search_input: &Entity<InputState>,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let archived: Vec<Conversation> = archived_conversations(&state.conversations)
+        .into_iter()
+        .cloned()
+        .collect();
+    let now = Local::now();
+    let grouped = filter_and_group_conversations(
+        &archived,
+        &state.conversation_search_query,
+        &now,
+    );
+
+    let mut list = v_flex()
+        .id("chat-archive-list-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scrollbar()
+        .p_4()
+        .gap_2();
+
+    if state.conversations_loading && archived.is_empty() {
+        list = list.child(
+            div()
+                .py_8()
+                .text_center()
+                .text_sm()
+                .text_color(palette.text_muted)
+                .child("이전 대화를 불러오는 중…"),
+        );
+    } else if archived.is_empty() {
+        list = list.child(
+            div()
+                .py_8()
+                .text_center()
+                .text_sm()
+                .text_color(palette.text_muted)
+                .child("보관된 이전 대화가 없어요."),
+        );
+    } else if grouped.is_empty() {
+        list = list.child(
+            div()
+                .py_8()
+                .text_center()
+                .text_sm()
+                .text_color(palette.text_muted)
+                .child("일치하는 이전 대화가 없어요."),
+        );
+    } else {
+        let mut item_idx = 0usize;
+        for (group_idx, section) in grouped.into_iter().enumerate() {
+            let mut group_col = v_flex().gap_1().child(
+                div()
+                    .px_2()
+                    .when(group_idx > 0, |d| d.pt_2())
+                    .pb_0p5()
+                    .text_size(rems(0.72))
+                    .font_semibold()
+                    .text_color(palette.text_muted)
+                    .child(section.group.label()),
+            );
+
+            for conv in section.items {
+                let idx = item_idx;
+                item_idx += 1;
+                let cid = conv.id.clone();
+                let active =
+                    state.selected_conversation_id.as_deref() == Some(conv.id.as_str());
+                let title = if conv.title.trim().is_empty() {
+                    "제목 없는 대화".to_string()
+                } else {
+                    conv.title.clone()
+                };
+                let time_label = format_relative_time(&conv.updated_at);
+
+                group_col = group_col.child(
+                    v_flex()
+                        .id(("chat-archive-item", idx))
+                        .cursor_pointer()
+                        .gap_1()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(if active {
+                            palette.primary_scale.s300
+                        } else {
+                            palette.border
+                        })
+                        .bg(if active {
+                            palette.primary_scale.s50
+                        } else {
+                            palette.background
+                        })
+                        .hover(|s| if active { s } else { s.bg(palette.grey.s50) })
+                        .px_3()
+                        .py_2p5()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.chat_state.archive_modal_open = false;
+                            this.select_chat_conversation(cid.clone(), cx);
+                            this.sync_pending_chat_composer(window, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(palette.text_main)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child(time_label),
+                                ),
+                        )
+                        .when_some(
+                            conv.preview
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty()),
+                            |col, prev| {
+                                col.child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child(prev.to_string()),
+                                )
+                            },
+                        ),
+                );
+            }
+
+            list = list.child(group_col);
+        }
+    }
+
+    div()
+        .id("chat-archive-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(hsla(0.0, 0.0, 0.0, 0.55))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.chat_state.archive_modal_open = false;
+                cx.notify();
+            }),
+        )
+        .child(
+            v_flex()
+                .id("chat-archive-modal-card")
+                .w(rems(36.0))
+                .h(rems(32.0))
+                .max_w(relative(0.9))
+                .max_h(relative(0.84))
+                .rounded_xl()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .px_5()
+                        .py_3p5()
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_semibold()
+                                        .text_color(palette.text_main)
+                                        .child("이전 대화 아카이브"),
+                                )
+                                .child(pill_badge("읽기 전용", PillTone::Warning, palette, None)),
+                        )
+                        .child(
+                            Button::new("chat-archive-modal-close")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.chat_state.archive_modal_open = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1p5()
+                        .px_4()
+                        .py_2p5()
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(search_input).small()),
                         )
                         .when(!state.conversation_search_query.is_empty(), |row| {
                             row.child(
-                                Button::new("chat-conv-search-clear")
+                                Button::new("chat-archive-filter-clear")
                                     .ghost()
                                     .small()
                                     .icon(IconName::Close)
@@ -893,9 +1889,9 @@ fn render_left_pane(
                                     })),
                             )
                         }),
-                ),
+                )
+                .child(list),
         )
-        .child(conv_list)
         .into_any_element()
 }
 
@@ -1054,7 +2050,10 @@ fn render_thread_pane(
 
     let is_streaming = state.live_turn.is_some();
     let is_sending = state.is_active_sending();
+    let is_archive = state.is_viewing_archive();
     let can_send = state.can_send();
+    let can_reset = state.can_reset();
+    let archived_count = state.archived_count();
 
     let draft_strip = (!state.draft_attachments.is_empty()).then(|| {
         let mut strip = h_flex().w_full().flex_wrap().items_center().gap_2();
@@ -1213,11 +2212,21 @@ fn render_thread_pane(
                                 })),
                         )
                         .child(
+                            Button::new("chat-btw-composer-btn")
+                                .secondary()
+                                .disabled(state.selected_project_id.is_none())
+                                .label("/btw")
+                                .tooltip("임시 사이드 패널 열기 (/btw <질문>)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_btw_panel(window, cx);
+                                })),
+                        )
+                        .child(
                             div()
                                 .text_size(text_secondary_size())
                                 .text_color(palette.text_muted)
                                 .child(format!(
-                                    "Enter / {} 전송 · Shift+Enter 줄바꿈",
+                                    "Enter / {} 전송 · /btw 임시 질문",
                                     crate::ui::send_shortcut_label()
                                 )),
                         ),
@@ -1272,6 +2281,12 @@ fn render_thread_pane(
             let active_repo_path_ok = new_chat_repo_path_ok(project, active_new_repo.as_deref());
             (repos, active_new_repo.clone(), active_repo_path_ok)
         });
+
+    let archive_label = if archived_count > 0 {
+        format!("이전 대화 ({archived_count})")
+    } else {
+        "이전 대화".to_string()
+    };
 
     let header_bar = v_flex()
         .flex_shrink_0()
@@ -1330,15 +2345,94 @@ fn render_thread_pane(
                         .when_some(selected_project, |row, p| {
                             row.child(pill_badge(p.name.clone(), PillTone::Info, &palette, None))
                         })
+                        .child(if is_archive {
+                            pill_badge("아카이브 · 읽기 전용", PillTone::Warning, &palette, None)
+                        } else {
+                            pill_badge("메인 타임라인", PillTone::Primary, &palette, None)
+                        })
                         .into_any_element()
                 })
                 .child(
                     h_flex()
                         .flex_wrap()
                         .items_center()
-                        .gap_2()
+                        .gap_1p5()
+                        .when(is_archive, |row| {
+                            row.child(
+                                Button::new("chat-back-to-main-btn")
+                                    .primary()
+                                    .small()
+                                    .label("메인 타임라인으로")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.return_to_main_chat_timeline(window, cx);
+                                    })),
+                            )
+                        })
+                        .when(!is_archive, |row| {
+                            row.child(
+                                Button::new("chat-reset-session-btn")
+                                    .secondary()
+                                    .small()
+                                    .loading(state.resetting)
+                                    .disabled(!can_reset)
+                                    .label("새 주제로 전환")
+                                    .tooltip("현재 세션을 초기화하고 새 주제로 이어갑니다")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reset_active_chat_session(cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("chat-memory-btn")
+                                .secondary()
+                                .small()
+                                .disabled(state.selected_project_id.is_none())
+                                .label("메모리")
+                                .tooltip("프로젝트 상시 메모리 열람 및 편집")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_chat_memory_modal(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("chat-search-btn")
+                                .secondary()
+                                .small()
+                                .icon(IconName::Search)
+                                .disabled(state.selected_project_id.is_none())
+                                .label("검색")
+                                .tooltip("메인 타임라인 및 아카이브 통합 검색")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_chat_search_modal(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("chat-archive-btn")
+                                .secondary()
+                                .small()
+                                .disabled(state.selected_project_id.is_none())
+                                .label(archive_label)
+                                .tooltip("이전 대화 아카이브 열람 (읽기 전용)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_chat_archive_modal(cx);
+                                })),
+                        )
+                        .child({
+                            let btn = Button::new("chat-btw-header-btn")
+                                .small()
+                                .disabled(state.selected_project_id.is_none())
+                                .label("/btw")
+                                .tooltip("임시 사이드 패널 열기/닫기")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_btw_panel(window, cx);
+                                }));
+                            if state.btw.open {
+                                btn.primary()
+                            } else {
+                                btn.secondary()
+                            }
+                        })
                         .when_some(
-                            cid_for_rename.filter(|_| !is_renaming),
+                            cid_for_rename.filter(|_| !is_renaming && is_archive),
                             |row, cid| {
                                 let title_copy = current_title_for_rename.clone();
                                 row.child(
@@ -1358,7 +2452,7 @@ fn render_thread_pane(
                             },
                         )
                         .when_some(
-                            cid_for_delete.filter(|_| !is_confirming_delete),
+                            cid_for_delete.filter(|_| !is_confirming_delete && is_archive),
                             |row, cid| {
                                 row.child(
                                     Button::new("chat-conv-delete-btn")
@@ -1376,6 +2470,65 @@ fn render_thread_pane(
                         ),
                 ),
         )
+        .when(is_archive, |col| {
+            col.child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(palette.warning.s200)
+                    .bg(palette.warning.s50)
+                    .px_6()
+                    .py_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.warning.s800)
+                            .child("이전 대화 아카이브를 읽기 전용으로 보고 있어요. 새 메시지는 프로젝트 메인 타임라인에서 보낼 수 있어요."),
+                    )
+                    .child(
+                        Button::new("chat-archive-banner-back")
+                            .secondary()
+                            .small()
+                            .label("메인 타임라인으로 돌아가기")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.return_to_main_chat_timeline(window, cx);
+                            })),
+                    ),
+            )
+        })
+        .when_some(state.reset_notice.clone(), |col, notice| {
+            col.child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(palette.info.s200)
+                    .bg(palette.info.s50)
+                    .px_6()
+                    .py_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.info.s800)
+                            .child(notice),
+                    )
+                    .child(
+                        Button::new("chat-reset-notice-close")
+                            .ghost()
+                            .small()
+                            .label("닫기")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.chat_state.reset_notice = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+        })
         .when_some(
             multi_repo_picker,
             |col, (repos, active_repo, active_repo_path_ok)| {
@@ -1482,6 +2635,37 @@ fn render_thread_pane(
             )
         });
 
+    let footer: AnyElement = if is_archive {
+        h_flex()
+            .flex_shrink_0()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .border_t_1()
+            .border_color(palette.border)
+            .bg(palette.surface)
+            .px_6()
+            .py_3()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child("읽기 전용 아카이브 대화예요. 이어서 대화하려면 메인 타임라인으로 이동하세요."),
+            )
+            .child(
+                Button::new("chat-archive-footer-back")
+                    .primary()
+                    .small()
+                    .label("메인 타임라인으로 이동")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.return_to_main_chat_timeline(window, cx);
+                    })),
+            )
+            .into_any_element()
+    } else {
+        composer.into_any_element()
+    };
+
     v_flex()
         .flex_1()
         .h_full()
@@ -1491,7 +2675,7 @@ fn render_thread_pane(
         .bg(palette.background)
         .child(header_bar)
         .child(timeline)
-        .child(composer)
+        .child(footer)
         .into_any_element()
 }
 
@@ -1519,10 +2703,21 @@ fn render_chat_message(
     let body_text = msg.text.as_deref().unwrap_or("");
 
     if alignment == ChatBubbleAlignment::Center && !msg.failed && msg.attachments.is_empty() {
+        let is_reset = msg.role == "reset";
         let label = if body_text.trim().is_empty() {
-            "대화를 압축하는 중이에요".to_string()
+            if is_reset {
+                "새 주제로 전환했어요".to_string()
+            } else {
+                "대화를 압축하는 중이에요".to_string()
+            }
         } else {
             body_text.to_string()
+        };
+        let time_suffix = format_relative_time(&msg.ts);
+        let full_label = if is_reset && !time_suffix.is_empty() {
+            format!("{label} · {time_suffix}")
+        } else {
+            label
         };
         return h_flex()
             .w_full()
@@ -1531,14 +2726,38 @@ fn render_chat_message(
             .items_center()
             .gap_3()
             .py_2()
-            .child(div().flex_1().h(px(1.0)).bg(palette.border))
+            .child(
+                div().flex_1().h(px(1.0)).bg(if is_reset {
+                    palette.primary_scale.s200
+                } else {
+                    palette.border
+                }),
+            )
             .child(
                 div()
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded_full()
+                    .when(is_reset, |d| {
+                        d.bg(palette.primary_scale.s50)
+                            .border_1()
+                            .border_color(palette.primary_scale.s200)
+                    })
                     .text_xs()
-                    .text_color(palette.text_muted)
-                    .child(label),
+                    .text_color(if is_reset {
+                        palette.primary
+                    } else {
+                        palette.text_muted
+                    })
+                    .child(full_label),
             )
-            .child(div().flex_1().h(px(1.0)).bg(palette.border))
+            .child(
+                div().flex_1().h(px(1.0)).bg(if is_reset {
+                    palette.primary_scale.s200
+                } else {
+                    palette.border
+                }),
+            )
             .into_any_element();
     }
 
@@ -2750,5 +3969,80 @@ mod tests {
         assert!(state.selected_conversation_id.is_none());
         assert!(state.new_draft_mode);
         assert_eq!(state.conversations.len(), 2);
+    }
+
+    #[test]
+    fn single_main_timeline_archive_readonly_and_reset_guards() {
+        let mut state = ChatViewState::default();
+        state.selected_project_id = Some("proj-a".to_string());
+
+        let mut main_conv = make_conversation("conv-main", "proj-a");
+        main_conv.is_main = true;
+        let archive_conv = make_conversation("conv-old", "proj-a");
+
+        // Conversations load prefers is_main even when archive appears first
+        let req = state.begin_conversations_load(None);
+        let action = state.resolve_conversations_loaded(
+            Some("prof-1"),
+            "prof-1",
+            "proj-a",
+            req,
+            true,
+            Ok(vec![archive_conv.clone(), main_conv.clone()]),
+        );
+        assert_eq!(
+            action,
+            ConversationsLoadedAction::SelectConversation("conv-main".to_string())
+        );
+        assert_eq!(state.main_conversation_id.as_deref(), Some("conv-main"));
+        assert_eq!(state.archived_count(), 1);
+
+        // Main timeline allows sending & resetting
+        state.selected_conversation_id = Some("conv-main".to_string());
+        assert!(!state.is_viewing_archive());
+        assert!(state.can_send());
+        assert!(state.can_reset());
+
+        // Switching to an archive blocks sending & resetting (read-only)
+        state.selected_conversation_id = Some("conv-old".to_string());
+        assert!(state.is_viewing_archive());
+        assert!(!state.can_send());
+        assert!(!state.can_reset());
+    }
+
+    #[test]
+    fn memory_modal_limit_and_btw_isolation_on_profile_switch() {
+        let mut state = ChatViewState::default();
+        assert_eq!(
+            state.memory_modal.effective_max_length(),
+            PROJECT_MEMORY_MAX_CHARS
+        );
+        state.memory_modal.open = true;
+        state.memory_modal.project_id = Some("proj-a".to_string());
+        state.memory_modal.content = "a".repeat(PROJECT_MEMORY_MAX_CHARS);
+        assert!(!state.memory_modal.is_over_limit());
+        state.memory_modal.content.push('b');
+        assert!(state.memory_modal.is_over_limit());
+
+        // /btw can send independently even while main timeline is streaming
+        state.selected_project_id = Some("proj-a".to_string());
+        state.live_turn = Some(ChatLiveTurn::default());
+        assert!(!state.can_send());
+        state.btw.open = true;
+        state.btw.project_id = Some("proj-a".to_string());
+        state.btw.thread_id = Some("btw-1".to_string());
+        assert!(state.btw.can_send());
+
+        // Profile switch isolates & clears /btw, memory modal, search modal, archive modal
+        state.search_modal.open = true;
+        state.archive_modal_open = true;
+        state.reset_for_profile_switch();
+        assert!(!state.btw.open);
+        assert!(state.btw.thread_id.is_none());
+        assert!(state.btw.project_id.is_none());
+        assert!(!state.memory_modal.open);
+        assert!(!state.search_modal.open);
+        assert!(!state.archive_modal_open);
+        assert!(state.main_conversation_id.is_none());
     }
 }

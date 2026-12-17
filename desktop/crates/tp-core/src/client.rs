@@ -29,14 +29,17 @@ use crate::settings::{
     SkillActionRequest, SkillDetail, SkillsInventory, TunnelStatus,
     extract_config_validation_errors,
 };
-use crate::sse::{ChatStream, DashboardStream, SseStream};
+use crate::sse::{ChatBtwStream, ChatStream, DashboardStream, SseStream};
 use crate::types::{
-    ApproveRequest, AssignRequest, ChatMessagesResponse, ChatNewResponse, ChatReadAllRequest,
-    ChatSendFile, ChatSendResponse, CheckOverrideRequest, ConversationsResponse, DashboardState,
-    DeployRequest, DevCheck, DevConflict, DevServer, DevStartRequest, DevStartResponse,
-    DeviceLoginPollResult, DeviceLoginStart, DropRequest, ExternalMilestoneSubtask,
-    FileTokenResponse, InboxResponse, LanMe, LanMeOutcome, MilestoneDoneRequest,
-    NotificationPriority, OkResponse, ProjectsResponse, ReplyRequest, ReviewsResponse, ServerMeta,
+    ApproveRequest, AssignRequest, ChatBtwDeleteResponse, ChatBtwPromoteRequest,
+    ChatBtwPromoteResponse, ChatBtwSendResponse, ChatBtwStopResponse, ChatMainResponse,
+    ChatMessagesResponse, ChatNewResponse, ChatReadAllRequest, ChatResetResponse,
+    ChatSearchResponse, ChatSendFile, ChatSendResponse, CheckOverrideRequest,
+    ConversationsResponse, DashboardState, DeployRequest, DevCheck, DevConflict, DevServer,
+    DevStartRequest, DevStartResponse, DeviceLoginPollResult, DeviceLoginStart, DropRequest,
+    ExternalMilestoneSubtask, FileTokenResponse, InboxResponse, LanMe, LanMeOutcome,
+    MilestoneDoneRequest, NotificationPriority, OkResponse, ProjectMemory,
+    ProjectMemorySaveResponse, ProjectsResponse, ReplyRequest, ReviewsResponse, ServerMeta,
     ServerMetaProbe, SkipRequest, TicketHistoryDetail,
 };
 use crate::usage::AgentUsage;
@@ -141,6 +144,20 @@ impl TpClient {
         body: &B,
     ) -> Result<T, CoreError> {
         let req = self.build_request(Method::POST, path)?.json(body);
+        self.send_json(req).await
+    }
+
+    async fn put_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, CoreError> {
+        let req = self.build_request(Method::PUT, path)?.json(body);
+        self.send_json(req).await
+    }
+
+    async fn delete_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, CoreError> {
+        let req = self.build_request(Method::DELETE, path)?;
         self.send_json(req).await
     }
 
@@ -513,6 +530,104 @@ impl TpClient {
     ) -> Result<ConversationsResponse, CoreError> {
         let path = format_query_path("/api/chat/conversations", &[("project", project)])?;
         self.get_json(&path).await
+    }
+
+    pub async fn fetch_main_conversation(
+        &self,
+        project: &str,
+    ) -> Result<ChatMainResponse, CoreError> {
+        let path = format_query_path("/api/chat/main", &[("project", project)])?;
+        self.get_json(&path).await
+    }
+
+    pub async fn fetch_project_memory(&self, project: &str) -> Result<ProjectMemory, CoreError> {
+        let path = format_query_path("/api/chat/memory", &[("project", project)])?;
+        self.get_json(&path).await
+    }
+
+    pub async fn save_project_memory(
+        &self,
+        project: &str,
+        content: &str,
+    ) -> Result<ProjectMemorySaveResponse, CoreError> {
+        self.put_json(
+            "/api/chat/memory",
+            &json!({ "project": project, "content": content }),
+        )
+        .await
+    }
+
+    pub async fn search_chat_messages(
+        &self,
+        project: &str,
+        query: &str,
+        limit: Option<usize>,
+    ) -> Result<ChatSearchResponse, CoreError> {
+        let mut params: Vec<(&str, String)> = vec![
+            ("project", project.to_string()),
+            ("q", query.to_string()),
+        ];
+        if let Some(limit) = limit.filter(|l| *l > 0) {
+            params.push(("limit", limit.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/chat/search", &pairs)?;
+        self.get_json(&path).await
+    }
+
+    pub async fn reset_chat_session(
+        &self,
+        project: Option<&str>,
+        conversation_id: Option<&str>,
+    ) -> Result<ChatResetResponse, CoreError> {
+        let mut body = serde_json::Map::new();
+        if let Some(p) = project.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("project".to_string(), Value::String(p.to_string()));
+        }
+        if let Some(id) = conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("id".to_string(), Value::String(id.to_string()));
+        }
+        self.post_json("/api/chat/reset", &Value::Object(body))
+            .await
+    }
+
+    pub async fn send_btw_message(
+        &self,
+        project: Option<&str>,
+        thread_id: Option<&str>,
+        text: &str,
+        files: &[ChatSendFile],
+    ) -> Result<ChatBtwSendResponse, CoreError> {
+        let mut body = serde_json::Map::new();
+        if let Some(p) = project.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("project".to_string(), Value::String(p.to_string()));
+        }
+        if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("thread_id".to_string(), Value::String(tid.to_string()));
+        }
+        body.insert("text".to_string(), Value::String(text.to_string()));
+        if !files.is_empty() {
+            body.insert("files".to_string(), json!(files));
+        }
+        self.post_json("/api/chat/btw/send", &Value::Object(body))
+            .await
+    }
+
+    pub async fn stop_btw(&self, thread_id: &str) -> Result<ChatBtwStopResponse, CoreError> {
+        self.post_json("/api/chat/btw/stop", &json!({ "thread_id": thread_id }))
+            .await
+    }
+
+    pub async fn delete_btw(&self, thread_id: &str) -> Result<ChatBtwDeleteResponse, CoreError> {
+        let path = format_query_path("/api/chat/btw", &[("thread_id", thread_id)])?;
+        self.delete_json(&path).await
+    }
+
+    pub async fn promote_btw(
+        &self,
+        req: &ChatBtwPromoteRequest,
+    ) -> Result<ChatBtwPromoteResponse, CoreError> {
+        self.post_json("/api/chat/btw/promote", req).await
     }
 
     pub async fn fetch_messages(
@@ -1513,6 +1628,20 @@ impl TpClient {
         let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let path = format_query_path("/api/chat/stream", &pairs)?;
         Ok(ChatStream::new(self.open_sse(&path).await?))
+    }
+
+    pub async fn connect_btw_stream(
+        &self,
+        thread_id: &str,
+        message_id: Option<i64>,
+    ) -> Result<ChatBtwStream, CoreError> {
+        let mut params: Vec<(&str, String)> = vec![("thread_id", thread_id.to_string())];
+        if let Some(mid) = message_id.filter(|m| *m > 0) {
+            params.push(("message_id", mid.to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/chat/btw/stream", &pairs)?;
+        Ok(ChatBtwStream::new(self.open_sse(&path).await?))
     }
 }
 
