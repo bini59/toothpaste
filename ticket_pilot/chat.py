@@ -31,6 +31,7 @@ from urllib.parse import quote
 from . import notion_tickets
 from . import runner as R
 from .config_runtime import project_map, settings
+from .effects import active_clock
 from .project_layout import project_layout
 from .runtime import DATA, ROOT
 from .storage.db import db
@@ -45,6 +46,12 @@ MEMORY_MAX_CHARS = PROJECT_MEMORY_MAX_CHARS
 SEARCH_DEFAULT_LIMIT = 20
 SEARCH_MAX_LIMIT = 100
 REPLY_LIMIT = 200_000
+BTW_CACHE_WARM_WINDOW = timedelta(minutes=4)
+BTW_TTL = timedelta(minutes=30)
+BTW_RECENT_TURNS = 3
+BTW_CONTEXT_MSG_MAX_CHARS = 1200
+_BTW_LOCK = threading.RLock()
+_BTW_THREADS: dict[str, dict] = {}
 COMPACT_IDLE = timedelta(minutes=50)
 COMPACT_MIN_TOKENS = 100_000
 COMPACT_TIMEOUT = timedelta(minutes=5)
@@ -198,7 +205,7 @@ def _conv(con, ident: str) -> dict:
 
 
 def _dir(ident: str):
-    if not re.fullmatch(r"c[0-9a-f]{16}", ident or ""):
+    if not re.fullmatch(r"(?:c|btw)[0-9a-f]{16}", ident or ""):
         raise SystemExit("없는 대화예요")
     return UPLOADS / ident
 
@@ -977,3 +984,593 @@ def messages(ident: str) -> dict:
             busy = {"since": m["ts"], "turn": m["id"], **progress}
         rows.append(m)
     return {"conversation": c, "messages": rows, "busy": busy}
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _truncate_context_text(text: str, limit: int = BTW_CONTEXT_MSG_MAX_CHARS) -> str:
+    cleaned = (text or "").strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _btw_thread_or_error(thread_id: str | None) -> dict:
+    if not isinstance(thread_id, str) or not re.fullmatch(r"btw[0-9a-f]{16}", thread_id):
+        raise SystemExit("없는 임시 대화예요")
+    thread = _BTW_THREADS.get(thread_id)
+    if thread is None:
+        raise SystemExit("없는 임시 대화예요")
+    return thread
+
+
+def _finalize_btw_thread(thread: dict) -> None:
+    for msg in thread["messages"]:
+        if msg["role"] != "assistant" or msg["text"] is not None:
+            continue
+        handle = msg.get("handle")
+        if not handle:
+            continue
+        alive, code = R.agent_state(handle)
+        if alive:
+            continue
+        reply = R.last_message(handle, REPLY_LIMIT)
+        failed = code != 0
+        if not reply and not failed:
+            failed = True
+        if not reply and failed:
+            if was_stopped(handle):
+                reply = "(중단했어요)"
+            else:
+                reply = f"(답을 받지 못했어요: exit {code})"
+                err = _tail(handle, 1500).strip()
+                if err:
+                    reply += f"\n\n```\n{err}\n```"
+        _, end = R.window(handle)
+        finished_at = _finished_at(end)
+        _, sid = R.session(handle)
+        msg["text"] = reply
+        msg["failed"] = int(failed)
+        msg["finished_at"] = finished_at
+        if sid and not failed:
+            thread["session"] = sid
+        thread["updated_at"] = finished_at
+        thread["updated_at_ts"] = end if end is not None else active_clock().time()
+
+
+def cleanup_expired_btw_threads() -> int:
+    """Remove idle ephemeral /btw threads older than BTW_TTL and delete their uploaded files."""
+    now_ts = active_clock().time()
+    ttl_s = BTW_TTL.total_seconds()
+    removed_ids: list[str] = []
+    with _BTW_LOCK:
+        for tid, thread in list(_BTW_THREADS.items()):
+            _finalize_btw_thread(thread)
+            has_running = any(m["role"] == "assistant" and m["text"] is None for m in thread["messages"])
+            if not has_running and (now_ts - thread["updated_at_ts"]) >= ttl_s:
+                _BTW_THREADS.pop(tid, None)
+                removed_ids.append(tid)
+    for tid in removed_ids:
+        shutil.rmtree(_dir(tid), ignore_errors=True)
+    return len(removed_ids)
+
+
+def _evaluate_btw_strategy(con, p: dict, tool: str) -> tuple[str, str, dict | None]:
+    """Decide whether a new /btw thread can safely fork a warm Claude main session or must use lightweight fallback."""
+    row = con.execute(
+        "SELECT id, repo, session, tool, updated_at FROM chat_conversations WHERE project_id=? AND is_main=1 LIMIT 1",
+        (p["id"],),
+    ).fetchone()
+    main_conv = dict(row) if row is not None else None
+    if tool != "claude":
+        return "lightweight", "non_claude", main_conv
+    if (
+        main_conv is None
+        or not main_conv.get("session")
+        or main_conv.get("tool") != "claude"
+        or main_conv.get("repo") != p["repo"]
+    ):
+        return "lightweight", "no_main_session", main_conv
+    busy = con.execute(
+        "SELECT 1 FROM chat_messages WHERE conversation_id=? AND text IS NULL LIMIT 1",
+        (main_conv["id"],),
+    ).fetchone()
+    if busy is not None:
+        return "lightweight", "main_busy", main_conv
+    last_msg = con.execute(
+        """SELECT finished_at, ts, failed, claude_session_id
+           FROM chat_messages
+           WHERE conversation_id=? AND role='assistant' AND text IS NOT NULL
+           ORDER BY id DESC LIMIT 1""",
+        (main_conv["id"],),
+    ).fetchone()
+    if last_msg is None or last_msg["failed"]:
+        return "lightweight", "cache_cold", main_conv
+    if last_msg["claude_session_id"] and last_msg["claude_session_id"] != main_conv["session"]:
+        return "lightweight", "cache_cold", main_conv
+    finished_dt = _parse_iso_utc(last_msg["finished_at"] or last_msg["ts"])
+    now_dt = _parse_iso_utc(now())
+    if finished_dt is None or now_dt is None or (now_dt - finished_dt) > BTW_CACHE_WARM_WINDOW:
+        return "lightweight", "cache_cold", main_conv
+    return "fork", "warm_claude_cache", main_conv
+
+
+def _recent_main_messages(con, main_id: str) -> list[dict]:
+    limit = BTW_RECENT_TURNS * 2
+    rows = con.execute(
+        """SELECT role, text FROM chat_messages
+           WHERE conversation_id=? AND role IN ('user', 'assistant')
+             AND text IS NOT NULL AND failed=0
+           ORDER BY id DESC LIMIT ?""",
+        (main_id, limit),
+    ).fetchall()
+    return [dict(r) for r in reversed(rows)]
+
+
+def _btw_fork_prompt(text: str) -> str:
+    return (
+        "[Side Question (/btw)]\n"
+        "This is an ephemeral side-panel question forked from the main chat. "
+        "Answer concisely in Korean unless the user writes in another language. "
+        "Keep the workspace read-only.\n\n"
+        f"{text}"
+    )
+
+
+def _btw_lightweight_prompt(
+    p: dict,
+    memory: str,
+    recent_msgs: list[dict],
+    prior_btw_msgs: list[dict],
+    text: str,
+) -> str:
+    owner = settings().get("owner_name", "the user")
+    sections = [
+        (
+            f"You are answering an ephemeral /btw side-panel question for project {p['name']} "
+            f"(main repo {p['repo']}, checkout {p['path']}).\n"
+            f"Keep the workspace read-only (never edit files, switch branches, commit, or push). "
+            f"Answer {owner} concisely in Korean unless they write in another language."
+        )
+    ]
+    if memory.strip():
+        sections.append(f"## Project Memory\n{memory.strip()}")
+    if recent_msgs:
+        lines = []
+        for m in recent_msgs:
+            label = "User" if m["role"] == "user" else "Assistant"
+            lines.append(f"- {label}: {_truncate_context_text(m['text'])}")
+        sections.append("## Recent Main Chat Turns\n" + "\n".join(lines))
+    if prior_btw_msgs:
+        lines = []
+        for m in prior_btw_msgs:
+            label = "User" if m["role"] == "user" else "Assistant"
+            lines.append(f"- {label}: {_truncate_context_text(m['text'])}")
+        sections.append("## Previous /btw Turns\n" + "\n".join(lines))
+    sections.append(f"## Current /btw Question\n{text}")
+    return "\n\n".join(sections)
+
+
+def btw_send(
+    project: str | None,
+    text: str,
+    *,
+    thread_id: str | None = None,
+    files: list | None = None,
+) -> dict:
+    """Start or continue an ephemeral /btw side thread without blocking or mutating the main chat."""
+    cleanup_expired_btw_threads()
+    text = (text or "").strip()
+    if (not text and not files) or len(text) > MAX_TEXT:
+        raise SystemExit(f"메시지는 1~{MAX_TEXT}자로 입력해 주세요")
+    prepared = _prepare_files(files or [])
+
+    with _BTW_LOCK:
+        existing = _btw_thread_or_error(thread_id) if thread_id else None
+        if existing is not None:
+            _finalize_btw_thread(existing)
+            if project and project != existing["project_id"]:
+                raise SystemExit("다른 프로젝트의 임시 대화예요")
+            if any(m["role"] == "assistant" and m["text"] is None for m in existing["messages"]):
+                raise SystemExit("이전 답을 기다리는 중이에요")
+            target_project = existing["project_id"]
+            preferred_repo = existing["repo"]
+        else:
+            if not project:
+                raise SystemExit("project 파라미터가 필요해요")
+            target_project = project
+            preferred_repo = None
+
+    p_base = _project(target_project)
+    con = db()
+    try:
+        main_row = con.execute(
+            "SELECT repo FROM chat_conversations WHERE project_id=? AND is_main=1 LIMIT 1",
+            (p_base["id"],),
+        ).fetchone()
+        p = _focus(p_base, preferred_repo or (main_row["repo"] if main_row else None))
+        if not p["repo"]:
+            raise SystemExit(f"{p['name']}에 연결된 레포가 없어요 (설정에서 레포를 추가해 주세요)")
+        if not p["path_ok"]:
+            raise SystemExit(f"{p['repo']} 체크아웃이 없어요: {p['path'] or '경로 미설정'} (설정에서 경로를 확인해 주세요)")
+        agent = p["repos"][0]["agent_conf"]
+        tool = R.resolve(agent)["tool"]
+        if existing is None:
+            mode, reason, main_conv = _evaluate_btw_strategy(con, p, tool)
+        else:
+            mode, reason, main_conv = existing["mode"], "continue", None
+            if existing["session"] is None or existing["tool"] != tool or existing["repo"] != p["repo"]:
+                _, _, main_conv = _evaluate_btw_strategy(con, p, tool)
+        memory_row = con.execute("SELECT content FROM project_memory WHERE project_id=?", (p["id"],)).fetchone()
+        memory_text = memory_row["content"] if memory_row else ""
+        recent_main = _recent_main_messages(con, main_conv["id"]) if main_conv else []
+    finally:
+        _close_if_worker(con)
+
+    ts = now()
+    ts_float = active_clock().time()
+    atts: list[dict] = []
+    with ExitStack() as rollback:
+        with _BTW_LOCK:
+            if thread_id:
+                thread = _btw_thread_or_error(thread_id)
+                _finalize_btw_thread(thread)
+                if any(m["role"] == "assistant" and m["text"] is None for m in thread["messages"]):
+                    raise SystemExit("이전 답을 기다리는 중이에요")
+                tid = thread["id"]
+                is_continuation = True
+                resume_sid = (
+                    thread["session"]
+                    if thread["session"] and thread["tool"] == tool and thread["repo"] == p["repo"]
+                    else None
+                )
+                fork_session = False
+                prior_btw = [
+                    {"role": m["role"], "text": m["text"]}
+                    for m in thread["messages"]
+                    if m["text"] is not None and not m["failed"]
+                ][-(BTW_RECENT_TURNS * 2) :]
+            else:
+                tid = "btw" + uuid.uuid4().hex[:16]
+                is_continuation = False
+                resume_sid = main_conv["session"] if (mode == "fork" and main_conv) else None
+                fork_session = mode == "fork" and bool(resume_sid)
+                prior_btw = []
+                thread = {
+                    "id": tid,
+                    "project_id": p["id"],
+                    "repo": p["repo"],
+                    "tool": tool,
+                    "session": None,
+                    "mode": mode,
+                    "reason": reason,
+                    "created_at": ts,
+                    "updated_at": ts,
+                    "updated_at_ts": ts_float,
+                    "next_message_id": 1,
+                    "messages": [],
+                }
+            atts = _save(tid, prepared, rollback)
+            if not is_continuation:
+                _BTW_THREADS[tid] = thread
+            user_id = thread["next_message_id"]
+            assistant_id = user_id + 1
+            thread["next_message_id"] = assistant_id + 1
+            thread["messages"].append(
+                {
+                    "id": user_id,
+                    "role": "user",
+                    "text": text,
+                    "ts": ts,
+                    "handle": None,
+                    "failed": 0,
+                    "finished_at": ts,
+                    "attachments": json.dumps(atts, ensure_ascii=False) if atts else None,
+                }
+            )
+            assistant_msg = {
+                "id": assistant_id,
+                "role": "assistant",
+                "text": None,
+                "ts": ts,
+                "handle": None,
+                "failed": 0,
+                "finished_at": None,
+                "attachments": None,
+            }
+            thread["messages"].append(assistant_msg)
+            thread["updated_at"] = ts
+            thread["updated_at_ts"] = ts_float
+            if not resume_sid:
+                thread["session"] = None
+                thread["tool"] = tool
+                thread["repo"] = p["repo"]
+                if is_continuation:
+                    thread["mode"] = "lightweight"
+        rollback.pop_all()
+
+    msg = with_files(text, tid, atts)
+    if fork_session:
+        launch_prompt = _btw_fork_prompt(msg)
+    elif is_continuation and resume_sid:
+        launch_prompt = msg
+    else:
+        launch_prompt = _btw_lightweight_prompt(p, memory_text, recent_main, prior_btw, msg)
+
+    images = [str(_dir(tid).resolve() / a["file"]) for a in atts if a["type"] in IMAGES]
+    dirs = [r["path"] for r in p["repos"][1:] if r["path_ok"]]
+    try:
+        handle = R.launch(
+            p["path"],
+            launch_prompt,
+            f"btw-{p['id']}-{tid}",
+            agent=agent,
+            resume=resume_sid,
+            split_stderr=True,
+            images=images,
+            add_dirs=dirs,
+            repo=p["repo"],
+            stream_events=True,
+            fork_session=fork_session,
+        )
+    except Exception as e:  # noqa: BLE001
+        with _BTW_LOCK:
+            assistant_msg["text"] = f"(에이전트를 시작하지 못했어요: {e})"
+            assistant_msg["failed"] = 1
+            assistant_msg["finished_at"] = now()
+            thread["updated_at"] = assistant_msg["finished_at"]
+            thread["updated_at_ts"] = active_clock().time()
+        raise SystemExit(f"에이전트를 시작하지 못했어요: {e}") from e
+
+    stop_orphaned = False
+    was_deleted = False
+    with _BTW_LOCK:
+        if tid not in _BTW_THREADS:
+            stop_orphaned = True
+            was_deleted = True
+        elif assistant_msg["text"] is not None:
+            stop_orphaned = True
+        else:
+            assistant_msg["handle"] = handle
+    if stop_orphaned:
+        R.stop(handle)
+        if was_deleted:
+            raise SystemExit("없는 임시 대화예요")
+
+    return {
+        "thread_id": tid,
+        "message_id": assistant_id,
+        "mode": thread["mode"],
+        "reason": reason,
+    }
+
+
+def btw_state(thread_id: str, message_id: int | None = None, *, finalize: bool = True) -> dict:
+    """Inspect an ephemeral /btw thread's running or specified turn for SSE streaming."""
+    cleanup_expired_btw_threads()
+    with _BTW_LOCK:
+        thread = _btw_thread_or_error(thread_id)
+        if finalize:
+            _finalize_btw_thread(thread)
+        msgs = [_serialize_message(thread_id, m) for m in thread["messages"]]
+        target = None
+        if message_id is not None:
+            for m in thread["messages"]:
+                if m["id"] == message_id and m["role"] == "assistant":
+                    target = m
+                    break
+            if target is None:
+                raise SystemExit("없는 메시지예요")
+        else:
+            for m in reversed(thread["messages"]):
+                if m["role"] == "assistant" and m["text"] is None:
+                    target = m
+                    break
+            if target is None:
+                for m in reversed(thread["messages"]):
+                    if m["role"] == "assistant":
+                        target = m
+                        break
+        if target is None:
+            return {
+                "thread_id": thread_id,
+                "project_id": thread["project_id"],
+                "mode": thread["mode"],
+                "message_id": None,
+                "turn": None,
+                "handle": None,
+                "agent": thread["tool"],
+                "since": None,
+                "running": False,
+                "status": "idle",
+                "failed": False,
+                "message": None,
+                "messages": msgs,
+            }
+        handle = target["handle"]
+        running = target["text"] is None
+        failed = bool(target["failed"])
+        agent = R.settings_of(handle).get("agent") if handle else thread["tool"]
+        if running:
+            status = "running"
+            serialized_msg = None
+        else:
+            if message_id is None:
+                status = "idle"
+            elif was_stopped(handle):
+                status = "stopped"
+            elif failed:
+                status = "failed"
+            else:
+                status = "completed"
+            serialized_msg = _serialize_message(thread_id, target)
+        return {
+            "thread_id": thread_id,
+            "project_id": thread["project_id"],
+            "mode": thread["mode"],
+            "message_id": target["id"],
+            "turn": target["id"],
+            "handle": handle,
+            "agent": agent,
+            "since": target["ts"],
+            "running": running,
+            "status": status,
+            "failed": failed,
+            "message": serialized_msg,
+            "messages": msgs,
+        }
+
+
+def btw_stop(thread_id: str) -> dict:
+    """Stop any running turn in an ephemeral /btw thread without touching the main chat."""
+    cleanup_expired_btw_threads()
+    handles_to_stop: list[tuple[dict, str]] = []
+    with _BTW_LOCK:
+        thread = _btw_thread_or_error(thread_id)
+        for m in thread["messages"]:
+            if m["role"] == "assistant" and m["text"] is None:
+                if m.get("handle"):
+                    handles_to_stop.append((m, m["handle"]))
+                else:
+                    finished_at = now()
+                    m["text"] = "(중단했어요)"
+                    m["failed"] = 1
+                    m["finished_at"] = finished_at
+                    thread["updated_at"] = finished_at
+                    thread["updated_at_ts"] = active_clock().time()
+    for m, handle in handles_to_stop:
+        if log := R.log_path(handle):
+            try:
+                Path(f"{log}.stopped").write_text("1", encoding="utf-8")
+            except OSError:
+                pass
+        R.stop(handle)
+        reply = R.last_message(handle, REPLY_LIMIT) or "(중단했어요)"
+        finished_at = now()
+        with _BTW_LOCK:
+            if m["text"] is None:
+                m["text"] = reply
+                m["failed"] = 1
+                m["finished_at"] = finished_at
+            if thread_id in _BTW_THREADS:
+                _BTW_THREADS[thread_id]["updated_at"] = finished_at
+                _BTW_THREADS[thread_id]["updated_at_ts"] = active_clock().time()
+    return {"ok": True, "thread_id": thread_id}
+
+
+def btw_delete(thread_id: str) -> dict:
+    """Stop any running turn and immediately remove an ephemeral /btw thread and its uploads."""
+    cleanup_expired_btw_threads()
+    handles: list[str] = []
+    with _BTW_LOCK:
+        thread = _btw_thread_or_error(thread_id)
+        for m in thread["messages"]:
+            if m["role"] == "assistant" and m["text"] is None and m.get("handle"):
+                handles.append(m["handle"])
+        _BTW_THREADS.pop(thread_id, None)
+    for h in handles:
+        R.stop(h)
+    shutil.rmtree(_dir(thread_id), ignore_errors=True)
+    return {"ok": True, "thread_id": thread_id}
+
+
+def btw_promote(
+    *,
+    thread_id: str | None = None,
+    message_id: int | None = None,
+    project: str | None = None,
+    text: str | None = None,
+    mode: str = "append",
+    updated_by: str | None = None,
+) -> dict:
+    """Promote a /btw answer (or edited excerpt) into project_memory while strictly enforcing the 4,000-char cap."""
+    cleanup_expired_btw_threads()
+    if mode not in ("append", "replace"):
+        raise SystemExit("mode는 append 또는 replace여야 해요")
+    snippet = text.strip() if isinstance(text, str) else ""
+    target_project = project
+    if thread_id:
+        with _BTW_LOCK:
+            thread = _btw_thread_or_error(thread_id)
+            _finalize_btw_thread(thread)
+            if target_project and target_project != thread["project_id"]:
+                raise SystemExit("다른 프로젝트의 임시 대화예요")
+            target_project = thread["project_id"]
+            if not snippet:
+                chosen = None
+                if message_id is not None:
+                    for m in thread["messages"]:
+                        if m["id"] == message_id and m["role"] == "assistant":
+                            chosen = m
+                            break
+                    if chosen is None:
+                        raise SystemExit("없는 메시지예요")
+                else:
+                    for m in reversed(thread["messages"]):
+                        if m["role"] == "assistant" and m["text"] is not None and not m["failed"]:
+                            chosen = m
+                            break
+                if chosen is None or not (chosen["text"] or "").strip():
+                    raise SystemExit("메모리에 반영할 답변이 없어요")
+                snippet = chosen["text"].strip()
+    if not target_project:
+        raise SystemExit("project 또는 thread_id가 필요해요")
+    if not snippet:
+        raise SystemExit("메모리에 반영할 내용이 비어 있어요")
+
+    p = _project(target_project)
+    con = db()
+    truncated = False
+    ts = now()
+    try:
+        with con:
+            if not con.in_transaction:
+                con.execute("BEGIN IMMEDIATE")
+            row = con.execute("SELECT content FROM project_memory WHERE project_id=?", (p["id"],)).fetchone()
+            existing = (row["content"] if row else "").rstrip()
+            if mode == "replace" or not existing:
+                if len(snippet) > MEMORY_MAX_CHARS:
+                    combined = snippet[: MEMORY_MAX_CHARS - 1].rstrip() + "…"
+                    truncated = True
+                else:
+                    combined = snippet
+            else:
+                sep = "\n\n"
+                remaining = MEMORY_MAX_CHARS - len(existing) - len(sep)
+                if remaining < 2:
+                    raise SystemExit(
+                        f"프로젝트 메모리가 가득 찼어요 (최대 {MEMORY_MAX_CHARS:,}자). 기존 메모리를 정리한 뒤 다시 시도해 주세요"
+                    )
+                if len(snippet) > remaining:
+                    clipped = snippet[: remaining - 1].rstrip() + "…"
+                    combined = existing + sep + clipped
+                    truncated = True
+                else:
+                    combined = existing + sep + snippet
+            con.execute(
+                """INSERT INTO project_memory(project_id, content, updated_at, updated_by)
+                   VALUES(?, ?, ?, ?)
+                   ON CONFLICT(project_id) DO UPDATE SET
+                     content=excluded.content,
+                     updated_at=excluded.updated_at,
+                     updated_by=excluded.updated_by""",
+                (p["id"], combined, ts, updated_by),
+            )
+    finally:
+        _close_if_worker(con)
+    return {
+        "project_id": p["id"],
+        "content": combined,
+        "updated_at": ts,
+        "updated_by": updated_by,
+        "max_length": MEMORY_MAX_CHARS,
+        "truncated": truncated,
+    }
