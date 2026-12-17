@@ -103,6 +103,45 @@ pub struct OnboardInputs {
     pub repo_path: Entity<InputState>,
 }
 
+#[derive(Default)]
+pub struct NotionPreviewSlot {
+    pub preview: Option<NotionPreview>,
+    pub busy: bool,
+    pub seq: u64,
+}
+
+impl NotionPreviewSlot {
+    pub fn invalidate(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        self.preview = None;
+        self.busy = false;
+    }
+
+    pub fn begin(&mut self) -> u64 {
+        self.invalidate();
+        self.busy = true;
+        self.seq
+    }
+
+    pub fn apply(
+        &mut self,
+        seq: u64,
+        res: Result<NotionPreview, String>,
+    ) -> Option<Result<(), String>> {
+        if self.seq != seq {
+            return None;
+        }
+        self.busy = false;
+        match res {
+            Ok(prev) => {
+                self.preview = Some(prev);
+                Some(Ok(()))
+            }
+            Err(err) => Some(Err(err)),
+        }
+    }
+}
+
 pub struct OnboardModalState {
     pub instance_id: u64,
     pub step: usize,
@@ -129,9 +168,7 @@ pub struct OnboardModalState {
     pub notion_people: Vec<NotionChoice>,
     pub notion_properties: Vec<NotionProperty>,
     pub notion_rows: Vec<NotionChoice>,
-    pub notion_preview: Option<NotionPreview>,
-    pub notion_preview_busy: bool,
-    pub notion_preview_seq: u64,
+    pub notion_preview: NotionPreviewSlot,
     pub notion_error: Option<String>,
     pub notion_advanced_open: bool,
 
@@ -270,9 +307,7 @@ impl OnboardModalState {
     }
 
     pub fn invalidate_notion_preview(&mut self) {
-        self.notion_preview_seq = self.notion_preview_seq.wrapping_add(1);
-        self.notion_preview = None;
-        self.notion_preview_busy = false;
+        self.notion_preview.invalidate();
         self.notion_error = None;
     }
 
@@ -441,21 +476,21 @@ impl DesktopShell {
             |this, entity, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     let val = entity.read(cx).value().to_string();
-                    if let Some(m) = this.onboard_modal.as_mut() {
-                        if m.repo_name != val {
-                            m.repo_name = val;
-                            if m.checkout_mode == CheckoutMode::Clone {
-                                m.abort_clone_polling();
-                                m.invalidate_repo_requests();
-                                m.clone_job = None;
-                                m.repo_path.clear();
-                                m.reset_repo_check();
-                                m.inputs
-                                    .repo_path
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                            }
-                            cx.notify();
+                    if let Some(m) = this.onboard_modal.as_mut()
+                        && m.repo_name != val
+                    {
+                        m.repo_name = val;
+                        if m.checkout_mode == CheckoutMode::Clone {
+                            m.abort_clone_polling();
+                            m.invalidate_repo_requests();
+                            m.clone_job = None;
+                            m.repo_path.clear();
+                            m.reset_repo_check();
+                            m.inputs
+                                .repo_path
+                                .update(cx, |s, cx| s.set_value("", window, cx));
                         }
+                        cx.notify();
                     }
                 }
             },
@@ -506,9 +541,7 @@ impl DesktopShell {
             notion_people: Vec::new(),
             notion_properties: Vec::new(),
             notion_rows: Vec::new(),
-            notion_preview: None,
-            notion_preview_busy: false,
-            notion_preview_seq: 0,
+            notion_preview: NotionPreviewSlot::default(),
             notion_error: None,
             notion_advanced_open: false,
             github_repos: None,
@@ -880,11 +913,8 @@ impl DesktopShell {
         } else {
             Vec::new()
         };
-        m.notion_preview_seq = m.notion_preview_seq.wrapping_add(1);
-        let preview_seq = m.notion_preview_seq;
-        m.notion_preview_busy = true;
+        let preview_seq = m.notion_preview.begin();
         m.notion_error = None;
-        m.invalidate_notion_preview();
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
             let res = client
@@ -895,15 +925,21 @@ impl DesktopShell {
                     if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
                         return;
                     }
-                    let Some(m) = this.onboard_modal.as_mut().filter(|m| {
-                        m.instance_id == instance_id && m.notion_preview_seq == preview_seq
-                    }) else {
+                    let Some(m) = this
+                        .onboard_modal
+                        .as_mut()
+                        .filter(|m| m.instance_id == instance_id)
+                    else {
                         return;
                     };
-                    m.notion_preview_busy = false;
-                    match res {
-                        Ok(prev) => m.notion_preview = Some(prev),
-                        Err(e) => m.notion_error = Some(e.to_string()),
+                    let Some(outcome) = m
+                        .notion_preview
+                        .apply(preview_seq, res.map_err(|e| e.to_string()))
+                    else {
+                        return;
+                    };
+                    if let Err(err) = outcome {
+                        m.notion_error = Some(err);
                     }
                     cx.notify();
                 }),
@@ -2437,8 +2473,8 @@ fn render_notion_preview_block(
                         "onboard-notion-preview"
                     })
                     .secondary()
-                    .loading(state.notion_preview_busy)
-                    .disabled(validation.is_some() || state.notion_preview_busy)
+                    .loading(state.notion_preview.busy)
+                    .disabled(validation.is_some() || state.notion_preview.busy)
                     .label("티켓 미리보기")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.onboard_preview_notion_tickets(include_repos, cx);
@@ -2474,7 +2510,7 @@ fn render_notion_preview_block(
                 )
             },
         )
-        .when_some(state.notion_preview.as_ref(), |col, prev| {
+        .when_some(state.notion_preview.preview.as_ref(), |col, prev| {
             let auto_cnt = prev.tickets.iter().filter(|t| t.auto_start).count();
             let summary = if include_repos {
                 format!("조건에 맞는 티켓 {}개 · 자동 시작 {}개", prev.count, auto_cnt)
@@ -3438,5 +3474,67 @@ mod tests {
         assert!(updates[1].value["asana_gid"].is_null());
         assert_eq!(updates[1].value["notion"]["connection_id"], "conn-1");
         assert_eq!(updates[1].value["notion"]["data_source_id"], "ds-1");
+    }
+
+    #[test]
+    fn notion_preview_slot_begin_and_apply_accepts_matching_response() {
+        let mut slot = NotionPreviewSlot {
+            preview: Some(NotionPreview {
+                count: 99,
+                tickets: Vec::new(),
+            }),
+            busy: false,
+            seq: 0,
+        };
+
+        let seq = slot.begin();
+        assert_eq!(seq, 1);
+        assert!(slot.busy);
+        assert!(slot.preview.is_none());
+
+        let preview = NotionPreview {
+            count: 2,
+            tickets: Vec::new(),
+        };
+        let outcome = slot.apply(seq, Ok(preview.clone()));
+        assert_eq!(outcome, Some(Ok(())));
+        assert!(!slot.busy);
+        assert_eq!(slot.preview, Some(preview));
+    }
+
+    #[test]
+    fn notion_preview_slot_ignores_stale_or_invalidated_responses() {
+        let mut slot = NotionPreviewSlot::default();
+
+        let seq1 = slot.begin();
+        assert!(slot.busy);
+        let seq2 = slot.begin();
+        assert_ne!(seq1, seq2);
+        assert!(slot.busy);
+
+        // Stale response for seq1 must be discarded while seq2 remains busy.
+        let stale = slot.apply(
+            seq1,
+            Ok(NotionPreview {
+                count: 1,
+                tickets: Vec::new(),
+            }),
+        );
+        assert!(stale.is_none());
+        assert!(slot.busy);
+        assert!(slot.preview.is_none());
+
+        // Invalidating after begin must also discard seq2 responses (both Ok and Err).
+        slot.invalidate();
+        assert!(!slot.busy);
+        assert!(slot.apply(seq2, Err("boom".to_string())).is_none());
+        assert!(slot.preview.is_none());
+
+        // A fresh request applies error and clears busy.
+        let seq3 = slot.begin();
+        let err_outcome = slot.apply(seq3, Err("network error".to_string()));
+        assert_eq!(err_outcome, Some(Err("network error".to_string())));
+        assert!(!slot.busy);
+        assert!(slot.preview.is_none());
     }
 }
