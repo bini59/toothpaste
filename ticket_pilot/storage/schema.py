@@ -456,6 +456,25 @@ CREATE TABLE IF NOT EXISTS project_memory (
 );
 """
 
+CHAT_BTW_METRICS_TABLES = """
+CREATE TABLE IF NOT EXISTS chat_btw_metrics (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT,
+  thread_id TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('fork', 'lightweight')),
+  reason TEXT,
+  tool TEXT,
+  failed INTEGER NOT NULL DEFAULT 0,
+  finished_at TEXT NOT NULL,
+  input_tokens INTEGER,
+  cache_read_input_tokens INTEGER,
+  cache_creation_input_tokens INTEGER,
+  output_tokens INTEGER,
+  context_tokens INTEGER
+);
+CREATE INDEX IF NOT EXISTS chat_btw_metrics_finished ON chat_btw_metrics(finished_at DESC);
+"""
+
 CHAT_FTS_TABLE = """
 CREATE VIRTUAL TABLE IF NOT EXISTS chat_messages_fts USING fts5(
   text,
@@ -503,4 +522,5 @@ SCHEMA = (
     + GARDENER_TABLES
     + PUSH_SUBSCRIPTION_TABLES
     + PROJECT_MEMORY_TABLES
+    + CHAT_BTW_METRICS_TABLES
 )

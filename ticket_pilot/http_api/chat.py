@@ -260,7 +260,7 @@ def get_compactions(req):
     period = req.query().get("days", ["30"])[0]
     if period not in ("7", "30", "90", "all"):
         return req._send(400, {"error": "기간은 7일, 30일, 90일 또는 전체로 선택해 주세요"})
-    return req._send(200, {"rows": CH.compaction_report(None if period == "all" else int(period))})
+    return req._send(200, CH.compaction_metrics(None if period == "all" else int(period)))
 
 
 def _split_query_values(values: list[str]) -> list[str]:

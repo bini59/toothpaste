@@ -3463,7 +3463,31 @@ async fn monitoring_system_jobs_history_and_guide_api_round_trip() {
                         "turns": 0,
                         "measured": 0
                     }
-                ]
+                ],
+                "resets": {
+                    "total": 3,
+                    "manual": 2,
+                    "auto": 1,
+                    "avg_before_context_tokens": 42000
+                },
+                "btw": {
+                    "total": 4,
+                    "fork": 3,
+                    "lightweight": 1,
+                    "failed": 0,
+                    "fork_ratio": 0.75,
+                    "lightweight_ratio": 0.25,
+                    "measured": 4,
+                    "total_tokens": 9200,
+                    "fork_tokens": 8400,
+                    "lightweight_tokens": 800,
+                    "cache_read_tokens": 7500,
+                    "fork_cache_read_tokens": 7500,
+                    "lightweight_cache_read_tokens": 0,
+                    "non_cache_tokens": 1700,
+                    "fork_non_cache_tokens": 900,
+                    "lightweight_non_cache_tokens": 800
+                }
             }),
         ),
         ("GET", "/api/events") => MockReply::json(
@@ -3661,6 +3685,22 @@ async fn monitoring_system_jobs_history_and_guide_api_round_trip() {
         .await
         .expect("fetch_chat_compactions");
     assert_eq!(compactions.rows.len(), 2);
+    let resets = compactions.resets.as_ref().expect("resets metrics");
+    assert_eq!(resets.total, 3);
+    assert_eq!(resets.manual, 2);
+    assert_eq!(resets.auto, 1);
+    assert_eq!(resets.avg_before_context_tokens, Some(42_000));
+    let btw = compactions.btw.as_ref().expect("btw metrics");
+    assert_eq!(btw.total, 4);
+    assert_eq!(btw.fork, 3);
+    assert_eq!(btw.lightweight, 1);
+    assert_eq!(btw.fork_ratio, Some(0.75));
+    assert_eq!(btw.total_tokens, Some(9_200));
+    assert_eq!(btw.non_cache_tokens, Some(1_700));
+    let legacy_comp: tp_core::ChatCompactionsResponse =
+        serde_json::from_str(r#"{"rows":[]}"#).expect("legacy compactions json");
+    assert!(legacy_comp.resets.is_none());
+    assert!(legacy_comp.btw.is_none());
     let csum = tp_core::summarize_compactions(&compactions.rows);
     assert_eq!(csum.total, 2);
     assert_eq!(csum.successes, 2);
@@ -5068,13 +5108,13 @@ async fn chat_main_memory_search_reset_and_btw_client_endpoints() {
                     ("GET", p) if p.starts_with("/api/chat/memory?") => (
                         "200 OK",
                         "application/json",
-                        r#"{"project_id":"p1","content":"remember this","updated_at":"2026-12-17T00:00:00Z","updated_by":"kevin","max_length":4000}"#
+                        r#"{"project_id":"p1","content":"remember this","updated_at":"2026-12-17T00:00:00Z","updated_by":"owner","max_length":4000}"#
                             .to_string(),
                     ),
                     ("PUT", "/api/chat/memory") => (
                         "200 OK",
                         "application/json",
-                        r#"{"ok":true,"project_id":"p1","content":"updated memory","updated_at":"2026-12-17T01:00:00Z","updated_by":"kevin","max_length":4000}"#
+                        r#"{"ok":true,"project_id":"p1","content":"updated memory","updated_at":"2026-12-17T01:00:00Z","updated_by":"owner","max_length":4000}"#
                             .to_string(),
                     ),
                     ("GET", p) if p.starts_with("/api/chat/search?") => (
@@ -5123,7 +5163,7 @@ async fn chat_main_memory_search_reset_and_btw_client_endpoints() {
                     ("POST", "/api/chat/btw/promote") => (
                         "200 OK",
                         "application/json",
-                        r#"{"ok":true,"project_id":"p1","content":"updated memory\n\nQuick answer","updated_at":"2026-12-17T01:07:00Z","updated_by":"kevin","max_length":4000,"truncated":false}"#
+                        r#"{"ok":true,"project_id":"p1","content":"updated memory\n\nQuick answer","updated_at":"2026-12-17T01:07:00Z","updated_by":"owner","max_length":4000,"truncated":false}"#
                             .to_string(),
                     ),
                     _ => (

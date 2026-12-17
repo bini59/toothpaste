@@ -21,6 +21,7 @@ import mimetypes
 import os
 import re
 import shutil
+import sqlite3
 import threading
 import uuid
 from contextlib import ExitStack, contextmanager
@@ -701,12 +702,27 @@ def reset(*, project: str | None = None, ident: str | None = None, reason: str |
     marker_text = (reason or "").strip() or RESET_DEFAULT_TEXT
     ts = now()
     with _attachment_transaction(con):
-        _conv(con, target_id)
+        conv_locked = _conv(con, target_id)
         _check_idle(con, target_id)
+        before_ctx = None
+        if conv_locked.get("session"):
+            last_ctx = con.execute(
+                """SELECT context_tokens FROM chat_messages
+                   WHERE conversation_id=? AND role='assistant' AND context_tokens IS NOT NULL
+                     AND id > COALESCE(
+                       (SELECT MAX(id) FROM chat_messages WHERE conversation_id=? AND role IN ('reset', 'compaction')),
+                       0
+                     )
+                   ORDER BY id DESC LIMIT 1""",
+                (target_id, target_id),
+            ).fetchone()
+            if last_ctx is not None:
+                before_ctx = last_ctx["context_tokens"]
         con.execute("UPDATE chat_conversations SET session=NULL, updated_at=? WHERE id=?", (ts, target_id))
         cur = con.execute(
-            "INSERT INTO chat_messages(conversation_id, role, text, ts, finished_at) VALUES(?, 'reset', ?, ?, ?)",
-            (target_id, marker_text, ts, ts),
+            """INSERT INTO chat_messages(conversation_id, role, text, ts, finished_at, before_context_tokens)
+               VALUES(?, 'reset', ?, ?, ?, ?)""",
+            (target_id, marker_text, ts, ts, before_ctx),
         )
         marker_id = cur.lastrowid
     summary = con.execute(f"{_CONV_SUMMARY_SQL} WHERE c.id=?", (target_id,)).fetchone()
@@ -1001,37 +1017,40 @@ def compact_idle(con) -> None:
 
 def compaction_report(days: int | None) -> list[dict]:
     con = db()
-    _finalize_all(con)
-    cutoff = (datetime.fromisoformat(now()) - timedelta(days=days)).isoformat() if days else ""
-    # A successful handoff reply establishes the session that future turns can resume.
-    rows = con.execute("""WITH attempts AS (
-                            SELECT m.*, (SELECT a.claude_session_id FROM chat_messages a
-                                         WHERE m.failed=0 AND a.conversation_id=m.conversation_id
-                                           AND a.id>m.id AND a.compaction_id=m.id AND a.role='assistant'
-                                           AND a.failed=0 AND a.text IS NOT NULL AND a.claude_session_id IS NOT NULL
-                                         ORDER BY a.id LIMIT 1) AS handoff_session
-                            FROM chat_messages m
-                            WHERE m.role='compaction' AND m.finished_at >= ? AND m.text IS NOT NULL
-                          ), followups AS (
-                            SELECT a.compaction_id, MIN(CASE WHEN a.failed=0 OR a.context_tokens IS NOT NULL
-                                                            THEN a.id END) AS first_id, COUNT(*) AS turns,
-                                   COUNT(a.context_tokens) AS measured, SUM(a.context_tokens) AS context_sum
-                            FROM attempts m JOIN chat_messages a ON a.conversation_id=m.conversation_id
-                              AND a.id>m.id AND a.compaction_id=m.id AND a.role='assistant'
-                              AND a.claude_session_id=m.handoff_session AND a.text IS NOT NULL
-                            GROUP BY a.compaction_id
-                          )
-                          SELECT m.id, c.title, m.finished_at, m.failed, m.before_context_tokens,
-                                 first.context_tokens AS first_context_tokens,
-                                 m.input_tokens + m.cache_read_input_tokens + m.cache_creation_input_tokens
-                                   + m.output_tokens AS cost_tokens,
-                                 COALESCE(f.turns, 0) AS turns, COALESCE(f.measured, 0) AS measured,
-                                 m.before_context_tokens * f.measured - f.context_sum AS gross_tokens,
-                                 f.turns IS NOT NULL AS continued
-                          FROM attempts m JOIN chat_conversations c ON c.id=m.conversation_id
-                          LEFT JOIN followups f ON f.compaction_id=m.id
-                          LEFT JOIN chat_messages first ON first.id=f.first_id
-                          ORDER BY m.finished_at DESC, m.id DESC""", (cutoff,))
+    try:
+        _finalize_all(con)
+        cutoff = (datetime.fromisoformat(now()) - timedelta(days=days)).isoformat() if days else ""
+        # A successful handoff reply establishes the session that future turns can resume.
+        rows = con.execute("""WITH attempts AS (
+                                SELECT m.*, (SELECT a.claude_session_id FROM chat_messages a
+                                             WHERE m.failed=0 AND a.conversation_id=m.conversation_id
+                                               AND a.id>m.id AND a.compaction_id=m.id AND a.role='assistant'
+                                               AND a.failed=0 AND a.text IS NOT NULL AND a.claude_session_id IS NOT NULL
+                                             ORDER BY a.id LIMIT 1) AS handoff_session
+                                FROM chat_messages m
+                                WHERE m.role='compaction' AND m.finished_at >= ? AND m.text IS NOT NULL
+                              ), followups AS (
+                                SELECT a.compaction_id, MIN(CASE WHEN a.failed=0 OR a.context_tokens IS NOT NULL
+                                                                THEN a.id END) AS first_id, COUNT(*) AS turns,
+                                       COUNT(a.context_tokens) AS measured, SUM(a.context_tokens) AS context_sum
+                                FROM attempts m JOIN chat_messages a ON a.conversation_id=m.conversation_id
+                                  AND a.id>m.id AND a.compaction_id=m.id AND a.role='assistant'
+                                  AND a.claude_session_id=m.handoff_session AND a.text IS NOT NULL
+                                GROUP BY a.compaction_id
+                              )
+                              SELECT m.id, c.title, m.finished_at, m.failed, m.before_context_tokens,
+                                     first.context_tokens AS first_context_tokens,
+                                     m.input_tokens + m.cache_read_input_tokens + m.cache_creation_input_tokens
+                                       + m.output_tokens AS cost_tokens,
+                                     COALESCE(f.turns, 0) AS turns, COALESCE(f.measured, 0) AS measured,
+                                     m.before_context_tokens * f.measured - f.context_sum AS gross_tokens,
+                                     f.turns IS NOT NULL AS continued
+                              FROM attempts m JOIN chat_conversations c ON c.id=m.conversation_id
+                              LEFT JOIN followups f ON f.compaction_id=m.id
+                              LEFT JOIN chat_messages first ON first.id=f.first_id
+                              ORDER BY m.finished_at DESC, m.id DESC""", (cutoff,)).fetchall()
+    finally:
+        _close_if_worker(con)
     report = []
     for row in rows:
         item = dict(row)
@@ -1046,6 +1065,97 @@ def compaction_report(days: int | None) -> list[dict]:
         item["net_savings_tokens"] = gross - cost if gross is not None and cost is not None else None
         report.append(item)
     return report
+
+
+def compaction_metrics(days: int | None) -> dict:
+    """Return compaction rows along with session reset counts and /btw fork vs lightweight token metrics."""
+    _finalize_all_btw()
+    rows = compaction_report(days)
+    con = db()
+    try:
+        cutoff = (datetime.fromisoformat(now()) - timedelta(days=days)).isoformat() if days else ""
+        reset_row = con.execute(
+            """SELECT COUNT(*) AS total,
+                      SUM(CASE WHEN text = ? THEN 1 ELSE 0 END) AS auto_count,
+                      SUM(CASE WHEN COALESCE(text, '') != ? THEN 1 ELSE 0 END) AS manual_count,
+                      AVG(before_context_tokens) AS avg_before
+               FROM chat_messages
+               WHERE role = 'reset' AND COALESCE(finished_at, ts) >= ?""",
+            (AUTO_RESET_TEXT, AUTO_RESET_TEXT, cutoff),
+        ).fetchone()
+        btw_row = con.execute(
+            """SELECT COUNT(*) AS total,
+                      SUM(CASE WHEN mode = 'fork' THEN 1 ELSE 0 END) AS fork_count,
+                      SUM(CASE WHEN mode = 'lightweight' THEN 1 ELSE 0 END) AS lightweight_count,
+                      SUM(CASE WHEN failed != 0 THEN 1 ELSE 0 END) AS failed_count,
+                      SUM(CASE WHEN input_tokens IS NOT NULL THEN 1 ELSE 0 END) AS measured,
+                      SUM(input_tokens + cache_read_input_tokens + cache_creation_input_tokens + output_tokens) AS total_tokens,
+                      SUM(CASE WHEN mode = 'fork'
+                               THEN input_tokens + cache_read_input_tokens + cache_creation_input_tokens + output_tokens END) AS fork_tokens,
+                      SUM(CASE WHEN mode = 'lightweight'
+                               THEN input_tokens + cache_read_input_tokens + cache_creation_input_tokens + output_tokens END) AS lightweight_tokens,
+                      SUM(cache_read_input_tokens) AS cache_read_tokens,
+                      SUM(CASE WHEN mode = 'fork' THEN cache_read_input_tokens END) AS fork_cache_read_tokens,
+                      SUM(CASE WHEN mode = 'lightweight' THEN cache_read_input_tokens END) AS lightweight_cache_read_tokens,
+                      SUM(input_tokens + cache_creation_input_tokens + output_tokens) AS non_cache_tokens,
+                      SUM(CASE WHEN mode = 'fork'
+                               THEN input_tokens + cache_creation_input_tokens + output_tokens END) AS fork_non_cache_tokens,
+                      SUM(CASE WHEN mode = 'lightweight'
+                               THEN input_tokens + cache_creation_input_tokens + output_tokens END) AS lightweight_non_cache_tokens
+               FROM chat_btw_metrics
+               WHERE finished_at >= ?""",
+            (cutoff,),
+        ).fetchone()
+    finally:
+        _close_if_worker(con)
+    resets = {
+        "total": int(reset_row["total"] or 0),
+        "manual": int(reset_row["manual_count"] or 0),
+        "auto": int(reset_row["auto_count"] or 0),
+        "avg_before_context_tokens": (
+            round(reset_row["avg_before"]) if reset_row["avg_before"] is not None else None
+        ),
+    }
+    btw_total = int(btw_row["total"] or 0)
+    btw_fork = int(btw_row["fork_count"] or 0)
+    btw_light = int(btw_row["lightweight_count"] or 0)
+    btw = {
+        "total": btw_total,
+        "fork": btw_fork,
+        "lightweight": btw_light,
+        "failed": int(btw_row["failed_count"] or 0),
+        "fork_ratio": round(btw_fork / btw_total, 4) if btw_total > 0 else None,
+        "lightweight_ratio": round(btw_light / btw_total, 4) if btw_total > 0 else None,
+        "measured": int(btw_row["measured"] or 0),
+        "total_tokens": int(btw_row["total_tokens"]) if btw_row["total_tokens"] is not None else None,
+        "fork_tokens": int(btw_row["fork_tokens"]) if btw_row["fork_tokens"] is not None else None,
+        "lightweight_tokens": (
+            int(btw_row["lightweight_tokens"]) if btw_row["lightweight_tokens"] is not None else None
+        ),
+        "cache_read_tokens": (
+            int(btw_row["cache_read_tokens"]) if btw_row["cache_read_tokens"] is not None else None
+        ),
+        "fork_cache_read_tokens": (
+            int(btw_row["fork_cache_read_tokens"]) if btw_row["fork_cache_read_tokens"] is not None else None
+        ),
+        "lightweight_cache_read_tokens": (
+            int(btw_row["lightweight_cache_read_tokens"])
+            if btw_row["lightweight_cache_read_tokens"] is not None
+            else None
+        ),
+        "non_cache_tokens": (
+            int(btw_row["non_cache_tokens"]) if btw_row["non_cache_tokens"] is not None else None
+        ),
+        "fork_non_cache_tokens": (
+            int(btw_row["fork_non_cache_tokens"]) if btw_row["fork_non_cache_tokens"] is not None else None
+        ),
+        "lightweight_non_cache_tokens": (
+            int(btw_row["lightweight_non_cache_tokens"])
+            if btw_row["lightweight_non_cache_tokens"] is not None
+            else None
+        ),
+    }
+    return {"rows": rows, "resets": resets, "btw": btw}
 
 
 def _finalize_ids(con, ids: list[str]) -> None:
@@ -1215,7 +1325,28 @@ def _btw_thread_or_error(thread_id: str | None) -> dict:
     return thread
 
 
-def _finalize_btw_thread(thread: dict) -> None:
+def _record_btw_metrics(rows: list[tuple]) -> None:
+    if not rows:
+        return
+    con = db()
+    try:
+        with con:
+            con.executemany(
+                """INSERT INTO chat_btw_metrics(
+                     project_id, thread_id, mode, reason, tool, failed, finished_at,
+                     input_tokens, cache_read_input_tokens, cache_creation_input_tokens,
+                     output_tokens, context_tokens
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                rows,
+            )
+    except sqlite3.Error:
+        pass
+    finally:
+        _close_if_worker(con)
+
+
+def _finalize_btw_thread(thread: dict) -> list[tuple]:
+    metrics: list[tuple] = []
     for msg in thread["messages"]:
         if msg["role"] != "assistant" or msg["text"] is not None:
             continue
@@ -1239,14 +1370,41 @@ def _finalize_btw_thread(thread: dict) -> None:
                     reply += f"\n\n```\n{err}\n```"
         _, end = R.window(handle)
         finished_at = _finished_at(end)
+        usage = R.turn_usage(handle, end)
         _, sid = R.session(handle)
         msg["text"] = reply
         msg["failed"] = int(failed)
         msg["finished_at"] = finished_at
+        if not msg.get("metric_recorded"):
+            msg["metric_recorded"] = True
+            turn_mode = msg.get("turn_mode") or thread["mode"]
+            if turn_mode not in ("fork", "lightweight"):
+                turn_mode = "lightweight"
+            metrics.append(
+                (
+                    thread["project_id"],
+                    thread["id"],
+                    turn_mode,
+                    msg.get("turn_reason") or thread.get("reason"),
+                    msg.get("turn_tool") or thread.get("tool"),
+                    int(failed),
+                    finished_at,
+                    *usage,
+                )
+            )
         if sid and not failed:
             thread["session"] = sid
         thread["updated_at"] = finished_at
         thread["updated_at_ts"] = end if end is not None else active_clock().time()
+    return metrics
+
+
+def _finalize_all_btw() -> None:
+    metrics: list[tuple] = []
+    with _BTW_LOCK:
+        for thread in list(_BTW_THREADS.values()):
+            metrics.extend(_finalize_btw_thread(thread))
+    _record_btw_metrics(metrics)
 
 
 def cleanup_expired_btw_threads() -> int:
@@ -1254,13 +1412,15 @@ def cleanup_expired_btw_threads() -> int:
     now_ts = active_clock().time()
     ttl_s = BTW_TTL.total_seconds()
     removed_ids: list[str] = []
+    metrics: list[tuple] = []
     with _BTW_LOCK:
         for tid, thread in list(_BTW_THREADS.items()):
-            _finalize_btw_thread(thread)
+            metrics.extend(_finalize_btw_thread(thread))
             has_running = any(m["role"] == "assistant" and m["text"] is None for m in thread["messages"])
             if not has_running and (now_ts - thread["updated_at_ts"]) >= ttl_s:
                 _BTW_THREADS.pop(tid, None)
                 removed_ids.append(tid)
+    _record_btw_metrics(metrics)
     for tid in removed_ids:
         shutil.rmtree(_dir(tid), ignore_errors=True)
     return len(removed_ids)
@@ -1376,21 +1536,25 @@ def btw_send(
         raise SystemExit(f"메시지는 1~{MAX_TEXT}자로 입력해 주세요")
     prepared = _prepare_files(files or [])
 
-    with _BTW_LOCK:
-        existing = _btw_thread_or_error(thread_id) if thread_id else None
-        if existing is not None:
-            _finalize_btw_thread(existing)
-            if project and project != existing["project_id"]:
-                raise SystemExit("다른 프로젝트의 임시 대화예요")
-            if any(m["role"] == "assistant" and m["text"] is None for m in existing["messages"]):
-                raise SystemExit("이전 답을 기다리는 중이에요")
-            target_project = existing["project_id"]
-            preferred_repo = existing["repo"]
-        else:
-            if not project:
-                raise SystemExit("project 파라미터가 필요해요")
-            target_project = project
-            preferred_repo = None
+    pre_metrics: list[tuple] = []
+    try:
+        with _BTW_LOCK:
+            existing = _btw_thread_or_error(thread_id) if thread_id else None
+            if existing is not None:
+                pre_metrics.extend(_finalize_btw_thread(existing))
+                if project and project != existing["project_id"]:
+                    raise SystemExit("다른 프로젝트의 임시 대화예요")
+                if any(m["role"] == "assistant" and m["text"] is None for m in existing["messages"]):
+                    raise SystemExit("이전 답을 기다리는 중이에요")
+                target_project = existing["project_id"]
+                preferred_repo = existing["repo"]
+            else:
+                if not project:
+                    raise SystemExit("project 파라미터가 필요해요")
+                target_project = project
+                preferred_repo = None
+    finally:
+        _record_btw_metrics(pre_metrics)
 
     p_base = _project(target_project)
     con = db()
@@ -1421,84 +1585,92 @@ def btw_send(
     ts = now()
     ts_float = active_clock().time()
     atts: list[dict] = []
-    with ExitStack() as rollback:
-        with _BTW_LOCK:
-            if thread_id:
-                thread = _btw_thread_or_error(thread_id)
-                _finalize_btw_thread(thread)
-                if any(m["role"] == "assistant" and m["text"] is None for m in thread["messages"]):
-                    raise SystemExit("이전 답을 기다리는 중이에요")
-                tid = thread["id"]
-                is_continuation = True
-                resume_sid = (
-                    thread["session"]
-                    if thread["session"] and thread["tool"] == tool and thread["repo"] == p["repo"]
-                    else None
+    post_metrics: list[tuple] = []
+    try:
+        with ExitStack() as rollback:
+            with _BTW_LOCK:
+                if thread_id:
+                    thread = _btw_thread_or_error(thread_id)
+                    post_metrics.extend(_finalize_btw_thread(thread))
+                    if any(m["role"] == "assistant" and m["text"] is None for m in thread["messages"]):
+                        raise SystemExit("이전 답을 기다리는 중이에요")
+                    tid = thread["id"]
+                    is_continuation = True
+                    resume_sid = (
+                        thread["session"]
+                        if thread["session"] and thread["tool"] == tool and thread["repo"] == p["repo"]
+                        else None
+                    )
+                    fork_session = False
+                    prior_btw = [
+                        {"role": m["role"], "text": m["text"]}
+                        for m in thread["messages"]
+                        if m["text"] is not None and not m["failed"]
+                    ][-(BTW_RECENT_TURNS * 2) :]
+                else:
+                    tid = "btw" + uuid.uuid4().hex[:16]
+                    is_continuation = False
+                    resume_sid = main_conv["session"] if (mode == "fork" and main_conv) else None
+                    fork_session = mode == "fork" and bool(resume_sid)
+                    prior_btw = []
+                    thread = {
+                        "id": tid,
+                        "project_id": p["id"],
+                        "repo": p["repo"],
+                        "tool": tool,
+                        "session": None,
+                        "mode": mode,
+                        "reason": reason,
+                        "created_at": ts,
+                        "updated_at": ts,
+                        "updated_at_ts": ts_float,
+                        "next_message_id": 1,
+                        "messages": [],
+                    }
+                atts = _save(tid, prepared, rollback)
+                if not is_continuation:
+                    _BTW_THREADS[tid] = thread
+                if not resume_sid:
+                    thread["session"] = None
+                    thread["tool"] = tool
+                    thread["repo"] = p["repo"]
+                    if is_continuation:
+                        thread["mode"] = "lightweight"
+                user_id = thread["next_message_id"]
+                assistant_id = user_id + 1
+                thread["next_message_id"] = assistant_id + 1
+                thread["messages"].append(
+                    {
+                        "id": user_id,
+                        "role": "user",
+                        "text": text,
+                        "ts": ts,
+                        "handle": None,
+                        "failed": 0,
+                        "finished_at": ts,
+                        "attachments": json.dumps(atts, ensure_ascii=False) if atts else None,
+                    }
                 )
-                fork_session = False
-                prior_btw = [
-                    {"role": m["role"], "text": m["text"]}
-                    for m in thread["messages"]
-                    if m["text"] is not None and not m["failed"]
-                ][-(BTW_RECENT_TURNS * 2) :]
-            else:
-                tid = "btw" + uuid.uuid4().hex[:16]
-                is_continuation = False
-                resume_sid = main_conv["session"] if (mode == "fork" and main_conv) else None
-                fork_session = mode == "fork" and bool(resume_sid)
-                prior_btw = []
-                thread = {
-                    "id": tid,
-                    "project_id": p["id"],
-                    "repo": p["repo"],
-                    "tool": tool,
-                    "session": None,
-                    "mode": mode,
-                    "reason": reason,
-                    "created_at": ts,
-                    "updated_at": ts,
-                    "updated_at_ts": ts_float,
-                    "next_message_id": 1,
-                    "messages": [],
-                }
-            atts = _save(tid, prepared, rollback)
-            if not is_continuation:
-                _BTW_THREADS[tid] = thread
-            user_id = thread["next_message_id"]
-            assistant_id = user_id + 1
-            thread["next_message_id"] = assistant_id + 1
-            thread["messages"].append(
-                {
-                    "id": user_id,
-                    "role": "user",
-                    "text": text,
+                assistant_msg = {
+                    "id": assistant_id,
+                    "role": "assistant",
+                    "text": None,
                     "ts": ts,
                     "handle": None,
                     "failed": 0,
-                    "finished_at": ts,
-                    "attachments": json.dumps(atts, ensure_ascii=False) if atts else None,
+                    "finished_at": None,
+                    "attachments": None,
+                    "turn_mode": thread["mode"],
+                    "turn_reason": reason,
+                    "turn_tool": tool,
+                    "metric_recorded": False,
                 }
-            )
-            assistant_msg = {
-                "id": assistant_id,
-                "role": "assistant",
-                "text": None,
-                "ts": ts,
-                "handle": None,
-                "failed": 0,
-                "finished_at": None,
-                "attachments": None,
-            }
-            thread["messages"].append(assistant_msg)
-            thread["updated_at"] = ts
-            thread["updated_at_ts"] = ts_float
-            if not resume_sid:
-                thread["session"] = None
-                thread["tool"] = tool
-                thread["repo"] = p["repo"]
-                if is_continuation:
-                    thread["mode"] = "lightweight"
-        rollback.pop_all()
+                thread["messages"].append(assistant_msg)
+                thread["updated_at"] = ts
+                thread["updated_at_ts"] = ts_float
+            rollback.pop_all()
+    finally:
+        _record_btw_metrics(post_metrics)
 
     msg = with_files(text, tid, atts)
     if fork_session:
@@ -1559,89 +1731,104 @@ def btw_send(
 def btw_state(thread_id: str, message_id: int | None = None, *, finalize: bool = True) -> dict:
     """Inspect an ephemeral /btw thread's running or specified turn for SSE streaming."""
     cleanup_expired_btw_threads()
-    with _BTW_LOCK:
-        thread = _btw_thread_or_error(thread_id)
-        if finalize:
-            _finalize_btw_thread(thread)
-        msgs = [_serialize_message(thread_id, m) for m in thread["messages"]]
-        target = None
-        if message_id is not None:
-            for m in thread["messages"]:
-                if m["id"] == message_id and m["role"] == "assistant":
-                    target = m
-                    break
-            if target is None:
-                raise SystemExit("없는 메시지예요")
-        else:
-            for m in reversed(thread["messages"]):
-                if m["role"] == "assistant" and m["text"] is None:
-                    target = m
-                    break
-            if target is None:
-                for m in reversed(thread["messages"]):
-                    if m["role"] == "assistant":
+    metrics: list[tuple] = []
+    try:
+        with _BTW_LOCK:
+            thread = _btw_thread_or_error(thread_id)
+            if finalize:
+                metrics.extend(_finalize_btw_thread(thread))
+            msgs = [_serialize_message(thread_id, m) for m in thread["messages"]]
+            target = None
+            if message_id is not None:
+                for m in thread["messages"]:
+                    if m["id"] == message_id and m["role"] == "assistant":
                         target = m
                         break
-        if target is None:
-            return {
-                "thread_id": thread_id,
-                "project_id": thread["project_id"],
-                "mode": thread["mode"],
-                "message_id": None,
-                "turn": None,
-                "handle": None,
-                "agent": thread["tool"],
-                "since": None,
-                "running": False,
-                "status": "idle",
-                "failed": False,
-                "message": None,
-                "messages": msgs,
-            }
-        handle = target["handle"]
-        running = target["text"] is None
-        failed = bool(target["failed"])
-        agent = R.settings_of(handle).get("agent") if handle else thread["tool"]
-        if running:
-            status = "running"
-            serialized_msg = None
-        else:
-            if message_id is None:
-                status = "idle"
-            elif was_stopped(handle):
-                status = "stopped"
-            elif failed:
-                status = "failed"
+                if target is None:
+                    raise SystemExit("없는 메시지예요")
             else:
-                status = "completed"
-            serialized_msg = _serialize_message(thread_id, target)
-        return {
-            "thread_id": thread_id,
-            "project_id": thread["project_id"],
-            "mode": thread["mode"],
-            "message_id": target["id"],
-            "turn": target["id"],
-            "handle": handle,
-            "agent": agent,
-            "since": target["ts"],
-            "running": running,
-            "status": status,
-            "failed": failed,
-            "message": serialized_msg,
-            "messages": msgs,
-        }
+                for m in reversed(thread["messages"]):
+                    if m["role"] == "assistant" and m["text"] is None:
+                        target = m
+                        break
+                if target is None:
+                    for m in reversed(thread["messages"]):
+                        if m["role"] == "assistant":
+                            target = m
+                            break
+            if target is None:
+                result = {
+                    "thread_id": thread_id,
+                    "project_id": thread["project_id"],
+                    "mode": thread["mode"],
+                    "message_id": None,
+                    "turn": None,
+                    "handle": None,
+                    "agent": thread["tool"],
+                    "since": None,
+                    "running": False,
+                    "status": "idle",
+                    "failed": False,
+                    "message": None,
+                    "messages": msgs,
+                }
+            else:
+                handle = target["handle"]
+                running = target["text"] is None
+                failed = bool(target["failed"])
+                agent = R.settings_of(handle).get("agent") if handle else thread["tool"]
+                if running:
+                    status = "running"
+                    serialized_msg = None
+                else:
+                    if message_id is None:
+                        status = "idle"
+                    elif was_stopped(handle):
+                        status = "stopped"
+                    elif failed:
+                        status = "failed"
+                    else:
+                        status = "completed"
+                    serialized_msg = _serialize_message(thread_id, target)
+                result = {
+                    "thread_id": thread_id,
+                    "project_id": thread["project_id"],
+                    "mode": thread["mode"],
+                    "message_id": target["id"],
+                    "turn": target["id"],
+                    "handle": handle,
+                    "agent": agent,
+                    "since": target["ts"],
+                    "running": running,
+                    "status": status,
+                    "failed": failed,
+                    "message": serialized_msg,
+                    "messages": msgs,
+                }
+    finally:
+        _record_btw_metrics(metrics)
+    return result
 
 
 def btw_stop(thread_id: str) -> dict:
     """Stop any running turn in an ephemeral /btw thread without touching the main chat."""
     cleanup_expired_btw_threads()
-    handles_to_stop: list[tuple[dict, str]] = []
+    handles_to_stop: list[tuple[dict, str, str, str, str | None, str | None]] = []
     with _BTW_LOCK:
         thread = _btw_thread_or_error(thread_id)
         for m in thread["messages"]:
             if m["role"] == "assistant" and m["text"] is None:
                 if m.get("handle"):
-                    handles_to_stop.append((m, m["handle"]))
+                    handles_to_stop.append(
+                        (
+                            m,
+                            m["handle"],
+                            thread["project_id"],
+                            m.get("turn_mode") or thread["mode"],
+                            m.get("turn_reason") or thread.get("reason"),
+                            m.get("turn_tool") or thread.get("tool"),
+                        )
+                    )
                 else:
                     finished_at = now()
                     m["text"] = "(중단했어요)"
@@ -1649,7 +1836,8 @@ def btw_stop(thread_id: str) -> dict:
                     m["finished_at"] = finished_at
                     thread["updated_at"] = finished_at
                     thread["updated_at_ts"] = active_clock().time()
-    for m, handle in handles_to_stop:
+    stopped_metrics: list[tuple] = []
+    for m, handle, project_id, turn_mode, turn_reason, turn_tool in handles_to_stop:
         if log := R.log_path(handle):
             try:
                 Path(f"{log}.stopped").write_text("1", encoding="utf-8")
@@ -1657,30 +1845,64 @@ def btw_stop(thread_id: str) -> dict:
                 pass
         R.stop(handle)
         reply = R.last_message(handle, REPLY_LIMIT) or "(중단했어요)"
-        finished_at = now()
+        _, end = R.window(handle)
+        finished_at = _finished_at(end)
+        usage = R.turn_usage(handle, end)
         with _BTW_LOCK:
             if m["text"] is None:
                 m["text"] = reply
                 m["failed"] = 1
                 m["finished_at"] = finished_at
+            if not m.get("metric_recorded"):
+                m["metric_recorded"] = True
+                safe_mode = turn_mode if turn_mode in ("fork", "lightweight") else "lightweight"
+                stopped_metrics.append(
+                    (project_id, thread_id, safe_mode, turn_reason, turn_tool, 1, finished_at, *usage)
+                )
             if thread_id in _BTW_THREADS:
                 _BTW_THREADS[thread_id]["updated_at"] = finished_at
                 _BTW_THREADS[thread_id]["updated_at_ts"] = active_clock().time()
+    _record_btw_metrics(stopped_metrics)
     return {"ok": True, "thread_id": thread_id}
 
 
 def btw_delete(thread_id: str) -> dict:
     """Stop any running turn and immediately remove an ephemeral /btw thread and its uploads."""
     cleanup_expired_btw_threads()
-    handles: list[str] = []
-    with _BTW_LOCK:
-        thread = _btw_thread_or_error(thread_id)
-        for m in thread["messages"]:
-            if m["role"] == "assistant" and m["text"] is None and m.get("handle"):
-                handles.append(m["handle"])
-        _BTW_THREADS.pop(thread_id, None)
-    for h in handles:
+    handles: list[tuple[dict, str, str, str, str | None, str | None]] = []
+    metrics: list[tuple] = []
+    try:
+        with _BTW_LOCK:
+            thread = _btw_thread_or_error(thread_id)
+            metrics.extend(_finalize_btw_thread(thread))
+            for m in thread["messages"]:
+                if m["role"] == "assistant" and m["text"] is None and m.get("handle"):
+                    handles.append(
+                        (
+                            m,
+                            m["handle"],
+                            thread["project_id"],
+                            m.get("turn_mode") or thread["mode"],
+                            m.get("turn_reason") or thread.get("reason"),
+                            m.get("turn_tool") or thread.get("tool"),
+                        )
+                    )
+            _BTW_THREADS.pop(thread_id, None)
+    finally:
+        _record_btw_metrics(metrics)
+    aborted_metrics: list[tuple] = []
+    for m, h, project_id, turn_mode, turn_reason, turn_tool in handles:
         R.stop(h)
+        if not m.get("metric_recorded"):
+            m["metric_recorded"] = True
+            _, end = R.window(h)
+            finished_at = _finished_at(end)
+            usage = R.turn_usage(h, end)
+            safe_mode = turn_mode if turn_mode in ("fork", "lightweight") else "lightweight"
+            aborted_metrics.append(
+                (project_id, thread_id, safe_mode, turn_reason, turn_tool, 1, finished_at, *usage)
+            )
+    _record_btw_metrics(aborted_metrics)
     shutil.rmtree(_dir(thread_id), ignore_errors=True)
     return {"ok": True, "thread_id": thread_id}
 
@@ -1700,30 +1922,34 @@ def btw_promote(
         raise SystemExit("mode는 append 또는 replace여야 해요")
     snippet = text.strip() if isinstance(text, str) else ""
     target_project = project
+    promote_metrics: list[tuple] = []
     if thread_id:
-        with _BTW_LOCK:
-            thread = _btw_thread_or_error(thread_id)
-            _finalize_btw_thread(thread)
-            if target_project and target_project != thread["project_id"]:
-                raise SystemExit("다른 프로젝트의 임시 대화예요")
-            target_project = thread["project_id"]
-            if not snippet:
-                chosen = None
-                if message_id is not None:
-                    for m in thread["messages"]:
-                        if m["id"] == message_id and m["role"] == "assistant":
-                            chosen = m
-                            break
-                    if chosen is None:
-                        raise SystemExit("없는 메시지예요")
-                else:
-                    for m in reversed(thread["messages"]):
-                        if m["role"] == "assistant" and m["text"] is not None and not m["failed"]:
-                            chosen = m
-                            break
-                if chosen is None or not (chosen["text"] or "").strip():
-                    raise SystemExit("메모리에 반영할 답변이 없어요")
-                snippet = chosen["text"].strip()
+        try:
+            with _BTW_LOCK:
+                thread = _btw_thread_or_error(thread_id)
+                promote_metrics.extend(_finalize_btw_thread(thread))
+                if target_project and target_project != thread["project_id"]:
+                    raise SystemExit("다른 프로젝트의 임시 대화예요")
+                target_project = thread["project_id"]
+                if not snippet:
+                    chosen = None
+                    if message_id is not None:
+                        for m in thread["messages"]:
+                            if m["id"] == message_id and m["role"] == "assistant":
+                                chosen = m
+                                break
+                        if chosen is None:
+                            raise SystemExit("없는 메시지예요")
+                    else:
+                        for m in reversed(thread["messages"]):
+                            if m["role"] == "assistant" and m["text"] is not None and not m["failed"]:
+                                chosen = m
+                                break
+                    if chosen is None or not (chosen["text"] or "").strip():
+                        raise SystemExit("메모리에 반영할 답변이 없어요")
+                    snippet = chosen["text"].strip()
+        finally:
+            _record_btw_metrics(promote_metrics)
     if not target_project:
         raise SystemExit("project 또는 thread_id가 필요해요")
     if not snippet:

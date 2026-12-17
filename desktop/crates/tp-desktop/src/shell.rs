@@ -68,7 +68,7 @@ use tokio::sync::mpsc;
 use tp_core::{
     ActiveProfileSession, ActiveProfileStreamEvent, AgentUsage, ApiClientConfig, AppUpdater,
     ApproveRequest, CHAT_FALLBACK_POLL_DELAY_MS, COMPOSER_MAX_FILE_BYTES, ChatBtwPromoteRequest,
-    ChatBtwPromoteResponse, ChatBtwSendResponse, ChatBtwStreamEvent, ChatCompactionRow,
+    ChatBtwPromoteResponse, ChatBtwSendResponse, ChatBtwStreamEvent, ChatCompactionsResponse,
     ChatDraftKey, ChatDraftTarget, ChatLiveTurn, ChatMessagesResponse, ChatResetResponse,
     ChatScrollAction, ChatSearchResponse, ChatStreamConnection, ChatStreamEvent,
     ChatThreadSyncAction, CompactionPeriod, ConfigHistoryKind, ConfigHistoryRow,
@@ -823,7 +823,7 @@ pub(crate) enum ShellAsyncEvent {
     ChatCompactionsLoaded {
         profile_id: String,
         period: CompactionPeriod,
-        result: Result<Vec<ChatCompactionRow>, String>,
+        result: Result<ChatCompactionsResponse, String>,
     },
     MonitoringReviewsLoaded {
         profile_id: String,
@@ -3817,8 +3817,10 @@ impl DesktopShell {
                 }
                 self.monitoring_state.compactions_loading = false;
                 match result {
-                    Ok(rows) => {
-                        self.monitoring_state.compactions = rows;
+                    Ok(resp) => {
+                        self.monitoring_state.compactions = resp.rows;
+                        self.monitoring_state.compactions_resets = resp.resets;
+                        self.monitoring_state.compactions_btw = resp.btw;
                         self.monitoring_state.compactions_loaded = true;
                         self.monitoring_state.compactions_error = None;
                     }
@@ -9296,7 +9298,6 @@ impl DesktopShell {
             let result = client
                 .fetch_chat_compactions(period_q)
                 .await
-                .map(|r| r.rows)
                 .map_err(|e| e.to_string());
             let _ = tx.send(ShellAsyncEvent::ChatCompactionsLoaded {
                 profile_id,
