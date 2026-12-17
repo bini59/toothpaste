@@ -45,6 +45,25 @@ export interface AgentConf {
   effort?: string | null;
   ultracode?: boolean | null;
 }
+export interface AgentFallbackConf {
+  enabled: boolean;
+  order: string[];
+  utilization_threshold: number | string | null;
+  cooldown_minutes: number | string | null;
+}
+export interface AgentFallbackCooldown {
+  provider: string;
+  until: string;
+  reason: string;
+  updated_at: string;
+}
+export interface AgentFallbackStatus {
+  enabled: boolean;
+  order: string[];
+  utilization_threshold: number;
+  cooldown_minutes: number;
+  cooldowns: Record<string, AgentFallbackCooldown>;
+}
 export type GardenInterval = "daily" | "weekly" | "biweekly" | "monthly";
 export type GardenScope = "findings" | "checks" | "reverts";
 export type GardenMode = "propose" | "auto_ticket";
@@ -105,6 +124,7 @@ export type GlobalConf = Record<string, unknown> & {
   agent: string;
   /** per-role agent cards (TP-168); a missing role follows `agent` */
   agents: Partial<Record<"work" | "review" | "check", AgentConf>>;
+  agent_fallback?: AgentFallbackConf;
   agent_instructions: string;
   worktree_root: string;
   clone_root: string;
@@ -239,6 +259,7 @@ export interface ConfigState {
   merges: string[];
   versions: string[];
   agents: string[];
+  agent_fallback?: AgentFallbackStatus;
   agent_efforts: Record<string, string[]>;
   notification_priorities?: NotificationPriority[];
   check_runs: Record<string, TrialRun>;

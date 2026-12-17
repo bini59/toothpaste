@@ -17,11 +17,12 @@ use gpui_kit::{
 };
 use tp_core::{
     AgentAccounts, AgentLoginState, AgentModelsState, AsanaStatus, ConfigChange, ConfigSaveFlow,
-    ConfigState, DesktopPlatform, DesktopUpdateRelease, DownloadProgress, GitHubDevice,
-    GitHubStatus, GlobalConf, LanStatus, McpServerList,
-    ModeInfo, ModePreviewResponse, NotionAccounts, NotificationPriority, ServerProfile,
-    ServerUpdateInfo, SkillDetail, SkillEntry, SkillsInventory, TunnelStatus, diff_json_object,
-    format_config_value, hideable_project_candidates, summarize_release_notes,
+    ConfigState, DEFAULT_AGENT_FALLBACK_ORDER, DesktopPlatform, DesktopUpdateRelease,
+    DownloadProgress, GitHubDevice, GitHubStatus, GlobalConf, LanStatus, McpServerList, ModeInfo,
+    ModePreviewResponse, NotionAccounts, NotificationPriority, ServerProfile, ServerUpdateInfo,
+    SkillDetail, SkillEntry, SkillsInventory, TunnelStatus, diff_json_object, format_config_value,
+    format_timestamp_value, hideable_project_candidates, move_fallback_provider,
+    summarize_release_notes,
 };
 
 const RELEASES_FALLBACK_URL: &str = "https://github.com/bini59/toothpaste/releases";
@@ -155,6 +156,8 @@ pub struct GlobalSettingsInputs {
     pub agent_max_min: Entity<InputState>,
     pub agent_max_tool_calls: Entity<InputState>,
     pub agent_max_tokens: Entity<InputState>,
+    pub agent_fallback_threshold: Entity<InputState>,
+    pub agent_fallback_cooldown_min: Entity<InputState>,
     pub review_max_parallel: Entity<InputState>,
     pub review_max_rework_rounds: Entity<InputState>,
     pub check_timeout_min: Entity<InputState>,
@@ -196,6 +199,8 @@ impl GlobalSettingsInputs {
             agent_max_min: cx.new(|cx| InputState::new(window, cx).placeholder("45")),
             agent_max_tool_calls: cx.new(|cx| InputState::new(window, cx).placeholder("0")),
             agent_max_tokens: cx.new(|cx| InputState::new(window, cx).placeholder("0")),
+            agent_fallback_threshold: cx.new(|cx| InputState::new(window, cx).placeholder("98")),
+            agent_fallback_cooldown_min: cx.new(|cx| InputState::new(window, cx).placeholder("30")),
             review_max_parallel: cx.new(|cx| InputState::new(window, cx).placeholder("1~8")),
             review_max_rework_rounds: cx.new(|cx| InputState::new(window, cx).placeholder("0")),
             check_timeout_min: cx.new(|cx| InputState::new(window, cx).placeholder("15")),
@@ -270,6 +275,16 @@ impl GlobalSettingsInputs {
         self.agent_max_tokens.update(cx, |s, cx| {
             s.set_value(g.agent_max_tokens.to_string(), window, cx)
         });
+        self.agent_fallback_threshold.update(cx, |s, cx| {
+            s.set_value(
+                g.agent_fallback.utilization_threshold.to_string(),
+                window,
+                cx,
+            )
+        });
+        self.agent_fallback_cooldown_min.update(cx, |s, cx| {
+            s.set_value(g.agent_fallback.cooldown_minutes.to_string(), window, cx)
+        });
         self.review_max_parallel.update(cx, |s, cx| {
             s.set_value(g.review.max_parallel.to_string(), window, cx)
         });
@@ -332,6 +347,24 @@ impl GlobalSettingsInputs {
         }
         if let Ok(v) = self.agent_max_tokens.read(cx).value().trim().parse::<u64>() {
             g.agent_max_tokens = v;
+        }
+        if let Ok(v) = self
+            .agent_fallback_threshold
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+        {
+            g.agent_fallback.utilization_threshold = v;
+        }
+        if let Ok(v) = self
+            .agent_fallback_cooldown_min
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+        {
+            g.agent_fallback.cooldown_minutes = v;
         }
         if let Ok(v) = self
             .review_max_parallel
@@ -413,6 +446,8 @@ impl GlobalSettingsInputs {
         check_u32(&self.agent_max_min, "에이전트 최대 실행 (분)", &mut errs);
         check_u32(&self.agent_max_tool_calls, "에이전트 최대 툴콜 수", &mut errs);
         check_u64(&self.agent_max_tokens, "에이전트 최대 토큰 수", &mut errs);
+        check_u32(&self.agent_fallback_threshold, "사전 회피 임계치 (%)", &mut errs);
+        check_u32(&self.agent_fallback_cooldown_min, "기본 쿨다운 (분)", &mut errs);
         check_u32(&self.review_max_parallel, "동시 리뷰 PR 수", &mut errs);
         check_u32(&self.review_max_rework_rounds, "수정 왕복 한도", &mut errs);
         check_u32(&self.check_timeout_min, "검사 제한 시간 (분)", &mut errs);
@@ -436,6 +471,8 @@ impl GlobalSettingsInputs {
             &self.agent_max_min,
             &self.agent_max_tool_calls,
             &self.agent_max_tokens,
+            &self.agent_fallback_threshold,
+            &self.agent_fallback_cooldown_min,
             &self.review_max_parallel,
             &self.review_max_rework_rounds,
             &self.check_timeout_min,
@@ -481,6 +518,9 @@ pub struct GlobalSettingsState {
     pub login_secret_kind: Option<String>,
     pub login_busy: bool,
     pub login_error: Option<String>,
+    pub fallback_clear_busy: Option<String>,
+    pub fallback_clear_error: Option<String>,
+    pub fallback_clear_notice: Option<String>,
 
     // Skills
     pub skills_agent: String,
@@ -576,6 +616,9 @@ impl GlobalSettingsState {
             login_secret_kind: None,
             login_busy: false,
             login_error: None,
+            fallback_clear_busy: None,
+            fallback_clear_error: None,
+            fallback_clear_notice: None,
             skills_agent: "codex".to_string(),
             skills_repo: None,
             skills_inv: None,
@@ -653,6 +696,9 @@ impl GlobalSettingsState {
         self.login_state = None;
         self.login_secret_kind = None;
         self.login_error = None;
+        self.fallback_clear_busy = None;
+        self.fallback_clear_error = None;
+        self.fallback_clear_notice = None;
         self.skills_inv = None;
         self.skill_selected = None;
         self.skill_detail = None;
@@ -2422,6 +2468,315 @@ pub fn render_app_update_card(
 // Global Settings View
 // ---------------------------------------------------------------------------
 
+fn fallback_provider_label(provider: &str) -> &str {
+    if provider == "agy" {
+        "Antigravity (agy)"
+    } else {
+        provider
+    }
+}
+
+fn render_agent_fallback_card(
+    shell: &DesktopShell,
+    cfg: &ConfigState,
+    theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = &theme.palette;
+    let st = &shell.global_settings_state;
+    let fb = &st.draft.agent_fallback;
+    let enabled = fb.enabled;
+    let order: Vec<String> = if fb.order.is_empty() {
+        DEFAULT_AGENT_FALLBACK_ORDER
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    } else {
+        fb.order.clone()
+    };
+    let order_len = order.len();
+
+    let mut active_cooldowns: Vec<_> = cfg
+        .agent_fallback
+        .as_ref()
+        .map(|s| s.cooldowns.values().cloned().collect())
+        .unwrap_or_default();
+    active_cooldowns.sort_by(|a, b| a.provider.cmp(&b.provider));
+
+    let mut card = section_card(
+        "한도 도달 시 다른 제공사로 자동 폴백",
+        Some(
+            "주 에이전트가 사용량 한도(rate limit / quota)에 도달하면 로그인된 다른 제공사로 자동 전환해요. 기본값은 꺼짐이에요."
+                .to_string(),
+        ),
+        None,
+        palette,
+    );
+
+    card = card.child(setting_row(
+        "자동 폴백 활성화",
+        Some(
+            "켜면 주 제공사가 쿨다운 중이거나 사용량이 임계치에 도달했을 때 아래 우선순위의 다음 제공사로 자동 전환해요."
+                .to_string(),
+        ),
+        {
+            let btn = Button::new("global-agent-fallback-toggle")
+                .label(if enabled { "켜짐" } else { "꺼짐" });
+            let btn = if enabled {
+                btn.primary()
+            } else {
+                btn.secondary()
+            };
+            btn.on_click(cx.listener(move |this, _, _, cx| {
+                this.global_settings_state.draft.agent_fallback.enabled = !enabled;
+                cx.notify();
+            }))
+            .into_any_element()
+        },
+        palette,
+    ));
+
+    let order_list = v_flex().gap_2().children(order.into_iter().enumerate().map(
+        |(idx, provider)| {
+            let (badge_label, badge_tone) = match &st.accounts {
+                None => ("확인 중…", PillTone::Neutral),
+                Some(accs) => match accs.tools.get(&provider) {
+                    Some(acc) if acc.logged_in => ("로그인됨", PillTone::Success),
+                    Some(acc) if acc.installed => ("로그인 안 됨", PillTone::Warning),
+                    _ => ("설치 안 됨", PillTone::Danger),
+                },
+            };
+            let label = fallback_provider_label(&provider).to_string();
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.grey.s50)
+                .px_3()
+                .py_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .font_semibold()
+                                .text_color(palette.text_muted)
+                                .child(format!("{}.", idx + 1)),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .child(label),
+                        )
+                        .child(pill_badge(badge_label, badge_tone, palette, None)),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new(format!("fallback-order-up-{provider}"))
+                                .secondary()
+                                .small()
+                                .label("↑")
+                                .disabled(idx == 0)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let ord = &mut this.global_settings_state.draft.agent_fallback.order;
+                                    if ord.is_empty() {
+                                        *ord = DEFAULT_AGENT_FALLBACK_ORDER
+                                            .iter()
+                                            .map(|s| (*s).to_string())
+                                            .collect();
+                                    }
+                                    if move_fallback_provider(ord, idx, -1) {
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(format!("fallback-order-down-{provider}"))
+                                .secondary()
+                                .small()
+                                .label("↓")
+                                .disabled(idx + 1 >= order_len)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let ord = &mut this.global_settings_state.draft.agent_fallback.order;
+                                    if ord.is_empty() {
+                                        *ord = DEFAULT_AGENT_FALLBACK_ORDER
+                                            .iter()
+                                            .map(|s| (*s).to_string())
+                                            .collect();
+                                    }
+                                    if move_fallback_provider(ord, idx, 1) {
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+        },
+    ));
+
+    card = card.child(setting_row(
+        "폴백 우선순위 순서",
+        Some("위에서 아래 순서대로 로그인된 제공사를 선택해요.".to_string()),
+        order_list.into_any_element(),
+        palette,
+    ));
+
+    card = card.child(setting_row(
+        "사전 회피 임계치 (%)",
+        Some(
+            "캐시된 5시간·7일 사용량이 이 값 이상이면 실행 전 미리 다음 제공사로 전환해요 · 50~100 (기본 98)"
+                .to_string(),
+        ),
+        div()
+            .w(px(120.0))
+            .child(Input::new(&st.inputs.agent_fallback_threshold))
+            .into_any_element(),
+        palette,
+    ));
+
+    card = card.child(setting_row(
+        "기본 쿨다운 (분)",
+        Some(
+            "한도 초과 시 리셋 시각을 알 수 없을 때 이 시간 동안 해당 제공사를 건너뛰어요 · 5~720 (기본 30)"
+                .to_string(),
+        ),
+        div()
+            .w(px(120.0))
+            .child(Input::new(&st.inputs.agent_fallback_cooldown_min))
+            .into_any_element(),
+        palette,
+    ));
+
+    let clear_busy = st.fallback_clear_busy.as_deref();
+    let any_clear_busy = clear_busy.is_some();
+    let mut cooldown_box = v_flex().gap_2();
+    if active_cooldowns.is_empty() {
+        cooldown_box = cooldown_box.child(
+            div()
+                .text_sm()
+                .text_color(palette.text_muted)
+                .child("현재 쿨다운 중인 제공사가 없어요."),
+        );
+    } else {
+        for cd in active_cooldowns {
+            let provider_key = cd.provider.clone();
+            let is_this_busy = clear_busy == Some(provider_key.as_str());
+            let label = fallback_provider_label(&cd.provider).to_string();
+            let until_val = serde_json::Value::String(cd.until.clone());
+            let until_fmt = format_timestamp_value(Some(&until_val));
+            cooldown_box = cooldown_box.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.warning.s200)
+                    .bg(palette.warning.s50)
+                    .px_3()
+                    .py_2()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(palette.text_main)
+                                            .child(label),
+                                    )
+                                    .child(pill_badge("쿨다운 중", PillTone::Warning, palette, None)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(text_secondary_size())
+                                    .text_color(palette.text_muted)
+                                    .child(format!(
+                                        "해제 예정: {} · 사유: {}",
+                                        until_fmt, cd.reason
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Button::new(format!("fallback-clear-{provider_key}"))
+                            .secondary()
+                            .small()
+                            .label("해제")
+                            .loading(is_this_busy)
+                            .disabled(any_clear_busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.clear_agent_fallback_cooldown(Some(provider_key.clone()), cx);
+                            })),
+                    ),
+            );
+        }
+        cooldown_box = cooldown_box.child(
+            h_flex().justify_end().child(
+                Button::new("fallback-clear-all")
+                    .secondary()
+                    .small()
+                    .label("전체 해제")
+                    .loading(clear_busy == Some("__all__"))
+                    .disabled(any_clear_busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_agent_fallback_cooldown(None, cx);
+                    })),
+            ),
+        );
+    }
+
+    if let Some(err) = &st.fallback_clear_error {
+        cooldown_box = cooldown_box.child(
+            div()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.danger.s200)
+                .bg(palette.danger.s50)
+                .px_3()
+                .py_2()
+                .text_size(text_secondary_size())
+                .text_color(palette.danger.s700)
+                .child(err.clone()),
+        );
+    }
+    if let Some(notice) = &st.fallback_clear_notice {
+        cooldown_box = cooldown_box.child(
+            div()
+                .text_size(text_secondary_size())
+                .text_color(palette.success.s700)
+                .child(notice.clone()),
+        );
+    }
+
+    card = card.child(setting_row(
+        "활성 쿨다운 상태",
+        Some(
+            "한도 도달로 건너뛰고 있는 제공사와 해제 예정 시각이에요. 필요하면 수동으로 바로 해제할 수 있어요."
+                .to_string(),
+        ),
+        cooldown_box.into_any_element(),
+        palette,
+    ));
+
+    card.into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_role_agent_picker(
     role: &'static str,
@@ -2885,6 +3240,7 @@ pub fn render_settings_view(
             v_flex()
                 .gap_4()
                 .child(render_agent_accounts_card(shell, theme, true, cx))
+                .child(render_agent_fallback_card(shell, cfg, theme, cx))
                 .child(
                     section_card(
                         "에이전트 추가 지침",

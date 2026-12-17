@@ -18,9 +18,15 @@ for (const [file, name] of [
 }
 
 const globalSrc = readFileSync(new URL("./settings/GlobalSettings.tsx", import.meta.url), "utf8");
-for (const key of ["review.max_parallel", "review.max_rework_rounds"]) {
+for (const key of ["review.max_parallel", "review.max_rework_rounds", "agent_fallback", "AgentFallbackSection"]) {
   if (!globalSrc.includes(key)) {
     throw new Error(`settings check failed: GlobalSettings.tsx missing ${key}`);
   }
 }
-console.log("settings check ok: review settings");
+const fallbackSrc = readFileSync(new URL("./settings/AgentFallbackSection.tsx", import.meta.url), "utf8");
+for (const key of ["agent_fallback.order", "agent_fallback.utilization_threshold", "agent_fallback.cooldown_minutes", "clearAgentFallbackCooldown"]) {
+  if (!fallbackSrc.includes(key)) {
+    throw new Error(`settings check failed: AgentFallbackSection.tsx missing ${key}`);
+  }
+}
+console.log("settings check ok: review and agent fallback settings");
