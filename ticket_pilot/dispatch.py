@@ -7,6 +7,7 @@ from itertools import count
 from pathlib import Path
 from subprocess import TimeoutExpired
 
+from . import agent_fallback
 from . import milestone_state as M
 from . import notion, notion_tickets, review
 from . import runner as R
@@ -237,6 +238,19 @@ def _dispatch(con, dry_run, log, only):
             slots -= 1
             log(f"--- would create {repo['repo']}/{name}\n{brief}")
             continue
+        agent = R.repo_extra(repo["repo"]).get("agent")
+        primary_tool = R.resolve(agent)["tool"]
+        fb = agent_fallback.select_provider(con, primary_tool)
+        if fb.exhausted:
+            wait_msg = f"{t['key']}: 모든 에이전트 제공사가 한도에 도달했어요"
+            if fb.earliest_reset:
+                wait_msg += f" (가장 빠른 복귀 시각: {fb.earliest_reset})"
+            log(wait_msg)
+            event(con, "agent_fallback_exhausted", wait_msg, t["gid"],
+                  data={"repo": repo["repo"], "earliest_reset": fb.earliest_reset, "reason": fb.reason})
+            con.commit()
+            continue
+        launch_agent = {"tool": fb.provider} if fb.switched and fb.provider else agent
         if existing is None:
             existing = R.worktrees(repo_paths(con))
         wt = None
@@ -262,9 +276,8 @@ def _dispatch(con, dry_run, log, only):
                     checkout_id = R.mark_checkout(wt["path"])
                 write_brief(ROOT, t["gid"], brief)
                 setup, prep = prepare_worktree(repo["repo"], repo["path"], wt["path"])
-                agent = R.repo_extra(repo["repo"]).get("agent")
-                description = R.describe(agent)
-                handle = R.launch(wt["path"], brief, name, setup=setup, repo_path=repo["path"], agent=agent,
+                description = R.describe(launch_agent)
+                handle = R.launch(wt["path"], brief, name, setup=setup, repo_path=repo["path"], agent=launch_agent,
                                   capture_final=True, repo=repo["repo"], wake_targets=("review",))
         except notion.NotionError as e:
             event(con, "error", f"{t['key']}: {e}", t["gid"])
@@ -293,6 +306,13 @@ def _dispatch(con, dry_run, log, only):
                 handle, RunOrigin.DISPATCH,
             )
             con.execute("DELETE FROM meta WHERE k=?", (f"dispatch_pending:{wt['path']}",))
+            if fb.switched and fb.provider:
+                meta_set(con, f"run_fallback_tried:{run_id}", [primary_tool, fb.provider])
+                agent_fallback.record_fallback_event(
+                    con, primary_tool, fb.provider, fb.reason or "preflight",
+                    scope="dispatch", ticket_gid=t["gid"], run_id=run_id,
+                    extra={"repo": repo["repo"]},
+                )
             event(con, "dispatch", f"{t['key']} -> {repo['repo']}/{worktree_name} ({description}, "
                                    f"{wt['branch']}{'; ' + prep if prep else ''})", t["gid"],
                   run_id=run_id, data={"repo": repo["repo"], "worktree": worktree_name, "branch": wt.get("branch"), "base": base})

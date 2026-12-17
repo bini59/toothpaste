@@ -14,7 +14,7 @@ import time
 import traceback
 from datetime import datetime, timezone
 
-from . import automation, chat, doctor, gardener, metrics_ci, metrics_usage, notion_stages, observability, precheck, review, routine_builder, routines, runner, server, skills, update, wake
+from . import agent_fallback, automation, chat, doctor, gardener, metrics_ci, metrics_usage, notion_stages, observability, precheck, review, routine_builder, routines, runner, server, skills, update, wake
 from . import runtime
 from .docker_update import maintenance as docker_maintenance
 from .effects import Effects, active_clock, active_effects, use_effects
@@ -72,15 +72,82 @@ def _precheck(con, aid, *, release_state=None, wake_context=None):
 
 
 def _launch(con, aid, prompt, *, target=None):
+    role = runner.AUTOMATION_ROLES[aid]
+    primary = runner.resolve(None, role)["tool"]
+    fb = agent_fallback.select_provider(con, primary)
+    if fb.exhausted:
+        reset_note = f" (가장 빠른 복귀 시각: {fb.earliest_reset})" if fb.earliest_reset else ""
+        event(con, "agent_fallback_exhausted",
+              f"automation {aid}: 모든 에이전트 제공사가 한도에 도달했어요{reset_note}",
+              data={"automation": aid, "earliest_reset": fb.earliest_reset, "reason": fb.reason})
+        return None
     prompt_text = (ROOT / "prompts" / prompt).read_text()
     if aid == "review" and target is not None:
         prompt_text = review.render_review_prompt(prompt_text, target)
-    handle = runner.launch(str(ROOT), prompt_text, f"auto-{aid}",
-                           role=runner.AUTOMATION_ROLES[aid], wake_targets=(aid,))
+    launch_kwargs = {"role": role, "wake_targets": (aid,)}
+    if fb.switched and fb.provider:
+        launch_kwargs["agent"] = {"tool": fb.provider}
+    handle = runner.launch(str(ROOT), prompt_text, f"auto-{aid}", **launch_kwargs)
+    if fb.switched and fb.provider:
+        meta_set(con, f"auto_fallback_tried:{handle}", [primary, fb.provider])
+        agent_fallback.record_fallback_event(
+            con, primary, fb.provider, fb.reason or "preflight",
+            scope=f"automation:{aid}",
+            ticket_gid=target.get("ticket_gid") if isinstance(target, dict) else None,
+        )
     if aid == "review":
         ticket_gid = target.get("ticket_gid") if isinstance(target, dict) else None
         metrics_usage.register(con, handle, "review", ticket_gid=ticket_gid)
     return handle
+
+
+def _on_automation_failure(con, aid, handle, context):
+    if not agent_fallback.is_enabled():
+        return None
+    is_rl, rl_code, reset_dt = agent_fallback.detect_rate_limit_handle(handle)
+    if not is_rl:
+        return None
+    role = runner.AUTOMATION_ROLES[aid]
+    failed_tool = runner.settings_of(handle).get("agent") or runner.resolve(None, role)["tool"]
+    agent_fallback.set_cooldown(con, failed_tool, until=reset_dt, reason=rl_code or "rate_limit")
+    tried = list(context.get("fallback_tried") or [])
+    for prev in meta_get(con, f"auto_fallback_tried:{handle}") or ():
+        if prev not in tried:
+            tried.append(prev)
+    con.execute("DELETE FROM meta WHERE k=?", (f"auto_fallback_tried:{handle}",))
+    if failed_tool not in tried:
+        tried.append(failed_tool)
+    fb = agent_fallback.select_provider(
+        con, failed_tool, exclude=set(tried), force_switch=True, reason=rl_code or "rate_limit"
+    )
+    ticket_gid = None
+    if isinstance(context, dict) and context.get("pr_url"):
+        pr_row = con.execute("SELECT ticket_gid FROM prs WHERE url=?", (context["pr_url"],)).fetchone()
+        ticket_gid = pr_row["ticket_gid"] if pr_row else None
+    if fb.switched and fb.provider:
+        saved_prompt = agent_fallback.read_saved_prompt(handle)
+        if saved_prompt:
+            new_handle = runner.launch(
+                str(ROOT), saved_prompt, f"auto-{aid}",
+                agent={"tool": fb.provider}, role=role, wake_targets=(aid,),
+            )
+            tried.append(fb.provider)
+            context["fallback_tried"] = tried
+            if aid == "review":
+                metrics_usage.register(con, new_handle, "review", ticket_gid=ticket_gid)
+            agent_fallback.record_fallback_event(
+                con, failed_tool, fb.provider, rl_code or "rate_limit",
+                scope=f"automation:{aid}", ticket_gid=ticket_gid,
+            )
+            return new_handle
+    status_txt = f"rate_limited (resets {fb.earliest_reset})" if fb.earliest_reset else "rate_limited"
+    event(
+        con, "agent_fallback_exhausted",
+        f"automation {aid}: 모든 에이전트 제공사가 한도에 도달했어요 ({status_txt})",
+        ticket_gid,
+        data={"automation": aid, "earliest_reset": fb.earliest_reset, "reason": fb.reason},
+    )
+    return {"status": status_txt}
 
 
 def _merge_wake_context(a: dict | None, b: dict | None) -> dict | None:
@@ -157,6 +224,7 @@ def _run_automations(con, *, only, force, wake_targets=(), wake_only=False, wake
         precheck=lambda aid: _precheck(con, aid, release_state=release_state, wake_context=step_ctx),
         launch=lambda aid, prompt, target=None: _launch(con, aid, prompt, target=target),
         on_timeout=lambda aid: event(con, "error", f"automation {aid}: AI step ran over {automation.AI_STEP_MAX_MIN} min, stopped"),
+        on_failure=lambda aid, handle, ctx: _on_automation_failure(con, aid, handle, ctx),
         review_max_parallel=review.max_parallel_reviews(),
         review_targets=lambda: review.review_queue(con),
     )

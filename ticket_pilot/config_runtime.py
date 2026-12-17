@@ -37,6 +37,25 @@ def settings() -> dict[str, Any]:
     return cast(dict[str, Any], json.loads(json.dumps(config()["settings"])))  # callers may mutate their copy
 
 
+def agent_fallback_config(st: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return the effective global.agent_fallback settings block."""
+    src = settings() if st is None else st
+    raw = src.get("agent_fallback")
+    defaults = cast(dict[str, Any], config_io.DEFAULT_SETTINGS["agent_fallback"])
+    if not isinstance(raw, dict):
+        return cast(dict[str, Any], json.loads(json.dumps(defaults)))
+    raw_d = cast(dict[str, Any], raw)
+    order_raw = raw_d.get("order")
+    default_order = cast(list[str], defaults["order"])
+    order: list[str] = [str(x) for x in cast(list[Any], order_raw)] if isinstance(order_raw, list) else list(default_order)
+    return {
+        "enabled": bool(raw_d.get("enabled", defaults["enabled"])),
+        "order": order,
+        "utilization_threshold": int(raw_d.get("utilization_threshold", defaults["utilization_threshold"])),
+        "cooldown_minutes": int(raw_d.get("cooldown_minutes", defaults["cooldown_minutes"])),
+    }
+
+
 def repo_rules(name: str | None = None, *, config: dict[str, Any] | None = None) -> Any:
     """Per-repo deploy rules (settings -> deploy.repos, see `tp config get global`), normalized.
 
