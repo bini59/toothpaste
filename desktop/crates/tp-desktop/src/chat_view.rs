@@ -87,12 +87,21 @@ pub struct ImageViewerModal {
     pub index: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MainComposerBtwAction {
+    Ignore,
+    OpenOnly,
+    OpenAndSend(String),
+    RejectBusy,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MemoryModalState {
     pub open: bool,
     pub project_id: Option<String>,
     pub req_seq: u64,
     pub loading: bool,
+    pub loaded: bool,
     pub saving: bool,
     pub content: String,
     pub max_length: usize,
@@ -121,11 +130,20 @@ impl MemoryModalState {
         self.char_count() > self.effective_max_length()
     }
 
+    pub fn load_failed(&self) -> bool {
+        !self.loading && !self.loaded
+    }
+
+    pub fn can_save(&self) -> bool {
+        self.open && self.loaded && !self.loading && !self.saving && !self.is_over_limit()
+    }
+
     pub fn reset(&mut self) {
         self.open = false;
         self.project_id = None;
         self.req_seq = self.req_seq.wrapping_add(1);
         self.loading = false;
+        self.loaded = false;
         self.saving = false;
         self.content.clear();
         self.max_length = PROJECT_MEMORY_MAX_CHARS;
@@ -191,8 +209,16 @@ impl BtwPanelState {
         }
     }
 
+    pub fn is_busy(&self) -> bool {
+        self.sending || self.live_turn.is_some()
+    }
+
+    pub fn is_busy_for_project(&self, project_id: &str) -> bool {
+        self.project_id.as_deref() == Some(project_id) && self.is_busy()
+    }
+
     pub fn can_send(&self) -> bool {
-        self.open && self.project_id.is_some() && !self.sending && self.live_turn.is_none()
+        self.open && self.project_id.is_some() && !self.is_busy()
     }
 
     pub fn reset(&mut self) {
@@ -418,6 +444,19 @@ impl ChatViewState {
             && !self.resetting
             && !self.is_active_sending()
             && self.live_turn.is_none()
+    }
+
+    pub fn plan_main_composer_btw(&self, btw_question: &str) -> MainComposerBtwAction {
+        let Some(project_id) = self.selected_project_id.as_deref() else {
+            return MainComposerBtwAction::Ignore;
+        };
+        if btw_question.is_empty() {
+            return MainComposerBtwAction::OpenOnly;
+        }
+        if self.btw.is_busy_for_project(project_id) {
+            return MainComposerBtwAction::RejectBusy;
+        }
+        MainComposerBtwAction::OpenAndSend(btw_question.to_string())
     }
 
     pub fn can_send(&self) -> bool {
@@ -675,7 +714,7 @@ impl ChatViewState {
                     } else {
                         ConversationsLoadedAction::None
                     }
-                } else if self.conversations.is_empty() {
+                } else if self.conversations.is_empty() && self.main_conversation_id.is_none() {
                     self.abort_stream();
                     self.selected_conversation_id = None;
                     self.thread = None;
@@ -684,7 +723,9 @@ impl ChatViewState {
                     self.apply_timeline_scroll_action(action);
                     ConversationsLoadedAction::ClearConversation
                 } else {
-                    // Legacy archives exist but main conversation is still being created/fetched via GET /api/chat/main.
+                    // Main conversation is already known (e.g. created by GET /api/chat/main
+                    // while GET /api/chat/conversations was still in flight) or legacy archives
+                    // exist while GET /api/chat/main is still being fetched.
                     ConversationsLoadedAction::None
                 }
             }
@@ -1345,6 +1386,34 @@ pub fn render_chat_memory_modal(
                                 .text_color(palette.text_muted)
                                 .child("메모리를 불러오는 중…")
                                 .into_any_element()
+                        } else if mem.load_failed() {
+                            v_flex()
+                                .items_center()
+                                .justify_center()
+                                .gap_3()
+                                .py_8()
+                                .px_4()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.background)
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_center()
+                                        .text_color(palette.text_muted)
+                                        .child("기존 메모리가 빈 값으로 덮어씌워지지 않도록 편집과 저장을 잠갔어요."),
+                                )
+                                .child(
+                                    Button::new("chat-memory-retry")
+                                        .secondary()
+                                        .small()
+                                        .label("다시 불러오기")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_chat_memory_modal(window, cx);
+                                        })),
+                                )
+                                .into_any_element()
                         } else {
                             Textarea::new(memory_input)
                                 .h(rems(18.0))
@@ -1365,12 +1434,16 @@ pub fn render_chat_memory_modal(
                                     div()
                                         .text_xs()
                                         .font_medium()
-                                        .text_color(if over_limit {
+                                        .text_color(if mem.loaded && over_limit {
                                             palette.danger.s700
                                         } else {
                                             palette.text_muted
                                         })
-                                        .child(format!("{char_count} / {max_len}자")),
+                                        .child(if mem.loaded {
+                                            format!("{char_count} / {max_len}자")
+                                        } else {
+                                            String::new()
+                                        }),
                                 ),
                         ),
                 )
@@ -1396,7 +1469,7 @@ pub fn render_chat_memory_modal(
                             Button::new("chat-memory-save")
                                 .primary()
                                 .loading(mem.saving)
-                                .disabled(mem.loading || mem.saving || over_limit)
+                                .disabled(!mem.can_save())
                                 .label("저장")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.save_chat_memory(cx);
@@ -4041,8 +4114,141 @@ mod tests {
         assert!(state.btw.thread_id.is_none());
         assert!(state.btw.project_id.is_none());
         assert!(!state.memory_modal.open);
+        assert!(!state.memory_modal.loaded);
         assert!(!state.search_modal.open);
         assert!(!state.archive_modal_open);
         assert!(state.main_conversation_id.is_none());
+    }
+
+    #[test]
+    fn memory_modal_blocks_save_when_load_fails_and_allows_after_load() {
+        let mut mem = MemoryModalState::default();
+        mem.open = true;
+        mem.project_id = Some("proj-a".to_string());
+        mem.loading = true;
+        mem.loaded = false;
+        assert!(!mem.load_failed());
+        assert!(!mem.can_save());
+
+        // Simulated ChatMemoryLoaded(Err(...)): loading ends, loaded stays false -> save blocked
+        mem.loading = false;
+        mem.error = Some("network timeout".to_string());
+        assert!(mem.load_failed());
+        assert!(!mem.can_save());
+
+        // Retry succeeds: loaded becomes true -> save enabled
+        mem.loading = false;
+        mem.loaded = true;
+        mem.error = None;
+        mem.content = "existing memory".to_string();
+        assert!(!mem.load_failed());
+        assert!(mem.can_save());
+
+        // Over limit or saving still blocks save
+        mem.content = "x".repeat(PROJECT_MEMORY_MAX_CHARS + 1);
+        assert!(!mem.can_save());
+        mem.content = "ok".to_string();
+        mem.saving = true;
+        assert!(!mem.can_save());
+
+        // Reset clears loaded state
+        mem.reset();
+        assert!(!mem.loaded);
+        assert!(!mem.can_save());
+    }
+
+    #[test]
+    fn main_composer_btw_rejects_when_busy_for_same_project() {
+        let mut state = ChatViewState::default();
+        assert_eq!(
+            state.plan_main_composer_btw("질문"),
+            MainComposerBtwAction::Ignore
+        );
+
+        state.selected_project_id = Some("proj-a".to_string());
+        assert_eq!(
+            state.plan_main_composer_btw(""),
+            MainComposerBtwAction::OpenOnly
+        );
+        assert_eq!(
+            state.plan_main_composer_btw("질문"),
+            MainComposerBtwAction::OpenAndSend("질문".to_string())
+        );
+
+        // Busy sending on same project -> RejectBusy (preserve user's main composer input)
+        state.btw.open = true;
+        state.btw.project_id = Some("proj-a".to_string());
+        state.btw.sending = true;
+        assert_eq!(
+            state.plan_main_composer_btw("새 질문"),
+            MainComposerBtwAction::RejectBusy
+        );
+        // Bare `/btw` still opens panel
+        assert_eq!(
+            state.plan_main_composer_btw(""),
+            MainComposerBtwAction::OpenOnly
+        );
+
+        // Busy streaming live_turn on same project -> RejectBusy
+        state.btw.sending = false;
+        state.btw.live_turn = Some(ChatLiveTurn::default());
+        assert_eq!(
+            state.plan_main_composer_btw("스트리밍 중 질문"),
+            MainComposerBtwAction::RejectBusy
+        );
+
+        // Busy on a different project -> OpenAndSend (open_btw_panel resets btw for proj-a)
+        state.btw.project_id = Some("proj-other".to_string());
+        assert_eq!(
+            state.plan_main_composer_btw("다른 프로젝트 질문"),
+            MainComposerBtwAction::OpenAndSend("다른 프로젝트 질문".to_string())
+        );
+    }
+
+    #[test]
+    fn empty_conversations_response_does_not_clear_loaded_main_timeline() {
+        let mut state = ChatViewState::default();
+        state.selected_project_id = Some("proj-a".to_string());
+
+        // Start conversations load, then GET /api/chat/main wins the race first
+        let req = state.begin_conversations_load(None);
+        let mut main_conv = make_conversation("conv-main", "proj-a");
+        main_conv.is_main = true;
+        state.main_conversation_id = Some("conv-main".to_string());
+        state.selected_conversation_id = Some("conv-main".to_string());
+        state.thread = Some(tp_core::ChatMessagesResponse {
+            conversation: main_conv,
+            messages: Vec::new(),
+            busy: None,
+        });
+
+        // Stale GET /api/chat/conversations returns [] after main conversation was created
+        let action = state.resolve_conversations_loaded(
+            Some("prof-1"),
+            "prof-1",
+            "proj-a",
+            req,
+            true,
+            Ok(Vec::new()),
+        );
+        assert_eq!(action, ConversationsLoadedAction::None);
+        assert_eq!(state.main_conversation_id.as_deref(), Some("conv-main"));
+        assert_eq!(state.selected_conversation_id.as_deref(), Some("conv-main"));
+        assert!(state.thread.is_some());
+
+        // Without a known main_conversation_id, empty list still clears cleanly
+        state.main_conversation_id = None;
+        let req2 = state.begin_conversations_load(None);
+        let action2 = state.resolve_conversations_loaded(
+            Some("prof-1"),
+            "prof-1",
+            "proj-a",
+            req2,
+            true,
+            Ok(Vec::new()),
+        );
+        assert_eq!(action2, ConversationsLoadedAction::ClearConversation);
+        assert!(state.selected_conversation_id.is_none());
+        assert!(state.thread.is_none());
     }
 }

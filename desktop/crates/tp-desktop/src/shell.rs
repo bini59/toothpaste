@@ -10,9 +10,9 @@ use crate::board_view::{
 };
 use crate::chat_view::{
     CachedArtifactSource, CachedAttachmentImage, ChatViewState, ConversationsLoadedAction,
-    ImageViewerEntry, ImageViewerModal, ProjectsLoadedAction, image_format_from_mime_or_name,
-    render_chat_archive_modal, render_chat_memory_modal, render_chat_search_modal,
-    render_chat_view, render_image_viewer_modal,
+    ImageViewerEntry, ImageViewerModal, MainComposerBtwAction, ProjectsLoadedAction,
+    image_format_from_mime_or_name, render_chat_archive_modal, render_chat_memory_modal,
+    render_chat_search_modal, render_chat_view, render_image_viewer_modal,
 };
 use crate::command_palette::{
     CommandPaletteState, current_palette_results, render_command_palette,
@@ -1284,6 +1284,7 @@ impl DesktopShell {
             &chat_memory_input,
             |this, entity, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change)
+                    && this.chat_state.memory_modal.loaded
                     && !this.chat_state.memory_modal.syncing_input
                     && !this.chat_state.memory_modal.pending_input_sync
                 {
@@ -2283,6 +2284,7 @@ impl DesktopShell {
                 self.chat_state.memory_modal.loading = false;
                 match result {
                     Ok(mem) => {
+                        self.chat_state.memory_modal.loaded = true;
                         self.chat_state.memory_modal.error = None;
                         self.chat_state.memory_modal.content = mem.content;
                         self.chat_state.memory_modal.max_length = mem.max_length;
@@ -2292,6 +2294,7 @@ impl DesktopShell {
                         self.sync_pending_chat_memory_input(window, cx);
                     }
                     Err(err) => {
+                        self.chat_state.memory_modal.loaded = false;
                         self.chat_state.memory_modal.error = Some(err);
                     }
                 }
@@ -2528,9 +2531,12 @@ impl DesktopShell {
                             });
                         }
                         if self.chat_state.memory_modal.open
+                            && !self.chat_state.memory_modal.loading
                             && self.chat_state.memory_modal.project_id.as_deref()
                                 == Some(project_id.as_str())
                         {
+                            self.chat_state.memory_modal.loaded = true;
+                            self.chat_state.memory_modal.error = None;
                             self.chat_state.memory_modal.content = promoted.content;
                             self.chat_state.memory_modal.max_length = promoted.max_length;
                             self.chat_state.memory_modal.updated_at = promoted.updated_at;
@@ -5995,6 +6001,7 @@ impl DesktopShell {
             self.chat_state.memory_modal.req_seq.wrapping_add(1);
         let req_seq = self.chat_state.memory_modal.req_seq;
         self.chat_state.memory_modal.loading = true;
+        self.chat_state.memory_modal.loaded = false;
         self.chat_state.memory_modal.saving = false;
         self.chat_state.memory_modal.content.clear();
         self.chat_state.memory_modal.updated_at = None;
@@ -6002,8 +6009,10 @@ impl DesktopShell {
         self.chat_state.memory_modal.error = None;
         self.chat_state.memory_modal.notice = None;
         self.chat_state.memory_modal.pending_input_sync = false;
+        self.chat_state.memory_modal.syncing_input = true;
         self.chat_memory_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.chat_state.memory_modal.syncing_input = false;
         let tx = self.event_tx.clone();
         let pid = project_id.clone();
         self.runtime.spawn(async move {
@@ -6029,10 +6038,7 @@ impl DesktopShell {
     }
 
     pub(crate) fn save_chat_memory(&mut self, cx: &mut Context<Self>) {
-        if self.chat_state.memory_modal.loading
-            || self.chat_state.memory_modal.saving
-            || self.chat_state.memory_modal.is_over_limit()
-        {
+        if !self.chat_state.memory_modal.can_save() {
             return;
         }
         let Some(project_id) = self.chat_state.memory_modal.project_id.clone() else {
@@ -6205,6 +6211,9 @@ impl DesktopShell {
         }
         let text = self.chat_btw_input.read(cx).value().trim().to_string();
         if text.is_empty() {
+            return;
+        }
+        if self.active_client().is_err() {
             return;
         }
         self.chat_btw_input
@@ -6524,19 +6533,42 @@ impl DesktopShell {
         if self.chat_state.draft_attachments.is_empty()
             && let Some(btw_question) = parse_btw_command(&text).map(str::to_string)
         {
-            if self.chat_state.selected_project_id.is_none() {
-                return;
-            }
-            if let Some(key) = self.chat_state.active_draft_key.clone() {
-                self.chat_state.drafts.clear(&key);
-            }
-            self.chat_state.syncing_composer_input = true;
-            self.chat_composer_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            self.chat_state.syncing_composer_input = false;
-            self.open_btw_panel(window, cx);
-            if !btw_question.is_empty() && self.chat_state.btw.can_send() {
-                self.send_btw_question(btw_question, cx);
+            match self.chat_state.plan_main_composer_btw(&btw_question) {
+                MainComposerBtwAction::Ignore => {}
+                MainComposerBtwAction::RejectBusy => {
+                    self.chat_state.btw.open = true;
+                    self.chat_state.send_error = Some(
+                        "현재 /btw 응답이 진행 중이에요. 응답이 끝나거나 중단한 뒤 다시 전송해 주세요."
+                            .to_string(),
+                    );
+                    cx.notify();
+                }
+                MainComposerBtwAction::OpenOnly => {
+                    if let Some(key) = self.chat_state.active_draft_key.clone() {
+                        self.chat_state.drafts.clear(&key);
+                    }
+                    self.chat_state.send_error = None;
+                    self.chat_state.syncing_composer_input = true;
+                    self.chat_composer_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    self.chat_state.syncing_composer_input = false;
+                    self.open_btw_panel(window, cx);
+                }
+                MainComposerBtwAction::OpenAndSend(question) => {
+                    if self.active_client().is_err() {
+                        return;
+                    }
+                    if let Some(key) = self.chat_state.active_draft_key.clone() {
+                        self.chat_state.drafts.clear(&key);
+                    }
+                    self.chat_state.send_error = None;
+                    self.chat_state.syncing_composer_input = true;
+                    self.chat_composer_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    self.chat_state.syncing_composer_input = false;
+                    self.open_btw_panel(window, cx);
+                    self.send_btw_question(question, cx);
+                }
             }
             return;
         }
