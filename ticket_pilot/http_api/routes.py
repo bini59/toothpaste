@@ -68,6 +68,7 @@ ROUTES = {
         "/api/chat/search": Route(chat.get_search, Query.REQUIRED),
         "/api/chat/messages": Route(chat.get_messages, Query.REQUIRED),
         "/api/chat/stream": Route(chat.get_stream, Query.REQUIRED),
+        "/api/chat/btw/stream": Route(chat.get_btw_stream, Query.REQUIRED),
         "/api/chat/file": Route(chat.get_file, Query.REQUIRED),
         "/api/chat/inbox": Route(chat.get_inbox, Query.OPTIONAL),
         "/api/chat/compactions": Route(chat.get_compactions, Query.OPTIONAL),
@@ -141,6 +142,9 @@ ROUTES = {
         "/api/chat/read": Route(chat.post_read),
         "/api/chat/read-all": Route(chat.post_read_all),
         "/api/chat/delete": Route(chat.post_delete),
+        "/api/chat/btw/send": Route(chat.post_btw_send),
+        "/api/chat/btw/stop": Route(chat.post_btw_stop),
+        "/api/chat/btw/promote": Route(chat.post_btw_promote),
         "/api/notifications/read": Route(chat.post_notifications_read),
         "/api/notifications/read-all": Route(chat.post_notifications_read_all),
         "/api/push/subscribe": Route(push.post_subscribe),
@@ -184,6 +188,9 @@ ROUTES = {
     },
     "PUT": {
         "/api/chat/memory": Route(chat.put_memory),
+    },
+    "DELETE": {
+        "/api/chat/btw": Route(chat.delete_btw, Query.OPTIONAL),
     },
 }
 

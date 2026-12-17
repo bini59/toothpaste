@@ -201,7 +201,7 @@ class RemotePwaTest(unittest.TestCase):
             self.assertEqual(code, 204, origin)
             self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), origin)
             self.assertEqual(hdrs.get("Access-Control-Allow-Headers"), "Authorization, Content-Type")
-            self.assertEqual(hdrs.get("Access-Control-Allow-Methods"), "GET, POST, PUT, OPTIONS")
+            self.assertEqual(hdrs.get("Access-Control-Allow-Methods"), "GET, POST, PUT, DELETE, OPTIONS")
             self.assertEqual(hdrs.get("Access-Control-Allow-Private-Network"), "true")
             self.assertEqual(hdrs.get("Vary"), "Origin")
             self.assertIsNone(hdrs.get("Access-Control-Allow-Credentials"))
