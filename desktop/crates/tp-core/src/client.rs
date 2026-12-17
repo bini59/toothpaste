@@ -19,6 +19,10 @@ use crate::monitoring::{
     MetricMarkRequest, MetricMarker, MetricsReport, SystemJobLog, SystemJobsResponse,
     TickAutomationsResponse,
 };
+use crate::onboard::{
+    ConfigUpdateItem, OnboardAsanaProjectsResponse, OnboardCheckPathRequest, OnboardCloneJob,
+    OnboardCloneRequest, OnboardGithubReposResponse, OnboardPathCheck,
+};
 use crate::profile::{ApiClientConfig, is_loopback_url, normalize_profile_url};
 use crate::settings::{
     AgentAccounts, AgentInstructionFileResponse, AgentLoginState, AgentModelsState, AsanaStatus,
@@ -672,6 +676,65 @@ impl TpClient {
             json!({ "scope": scope, "value": value })
         };
         self.post_config_json("/api/config", &body).await
+    }
+
+    pub async fn post_config_updates(
+        &self,
+        updates: &[ConfigUpdateItem],
+        dry_run: bool,
+    ) -> Result<ConfigSaveResponse, CoreError> {
+        let body = json!({ "updates": updates, "dry_run": dry_run });
+        self.post_config_json("/api/config", &body).await
+    }
+
+    // ------------------------------------------------------------ Onboarding (/api/onboard/*)
+
+    pub async fn fetch_onboard_github_repos(
+        &self,
+        refresh: bool,
+    ) -> Result<OnboardGithubReposResponse, CoreError> {
+        let path = if refresh {
+            "/api/onboard/github-repos?refresh=1"
+        } else {
+            "/api/onboard/github-repos"
+        };
+        let req = self.build_request(Method::GET, path)?;
+        let resp = req.timeout(Duration::from_secs(120)).send().await?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn fetch_onboard_asana_projects(
+        &self,
+        refresh: bool,
+    ) -> Result<OnboardAsanaProjectsResponse, CoreError> {
+        let path = if refresh {
+            "/api/onboard/asana-projects?refresh=1"
+        } else {
+            "/api/onboard/asana-projects"
+        };
+        let req = self.build_request(Method::GET, path)?;
+        let resp = req.timeout(Duration::from_secs(60)).send().await?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn check_onboard_path(
+        &self,
+        req: &OnboardCheckPathRequest,
+    ) -> Result<OnboardPathCheck, CoreError> {
+        self.post_json("/api/onboard/check-path", req).await
+    }
+
+    pub async fn start_onboard_clone(
+        &self,
+        req: &OnboardCloneRequest,
+    ) -> Result<OnboardCloneJob, CoreError> {
+        self.post_json("/api/onboard/clone", req).await
+    }
+
+    pub async fn fetch_onboard_clone(&self, id: i64) -> Result<OnboardCloneJob, CoreError> {
+        let id_str = id.to_string();
+        let path = format_query_path("/api/onboard/clone", &[("id", &id_str)])?;
+        self.get_json(&path).await
     }
 
     pub async fn export_config(&self) -> Result<Value, CoreError> {

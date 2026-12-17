@@ -5016,3 +5016,159 @@ async fn chat_draft_isolation_and_lazy_new_conversation_with_multi_repo_selectio
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn onboard_api_client_endpoints_and_config_updates_roundtrip() {
+    use tp_core::{
+        ConfigUpdateItem, OnboardCheckPathRequest, OnboardCloneRequest, OnboardCloneStatus,
+    };
+
+    let (base_url, recorded, server_handle) = spawn_mock_server(|req| {
+        let reply = |status: u16, body: &str| MockReply::Json {
+            status,
+            body: body.to_string(),
+        };
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/onboard/github-repos") => reply(
+                200,
+                r#"{"repos":[{"full_name":"acme/app","description":"Main app","default_branch":"main"}]}"#,
+            ),
+            ("GET", "/api/onboard/github-repos?refresh=1") => reply(
+                200,
+                r#"{"repos":[{"full_name":"acme/app","description":"Refreshed","default_branch":"main"},{"full_name":"acme/api","description":null,"default_branch":"main"}]}"#,
+            ),
+            ("GET", "/api/onboard/asana-projects") => reply(
+                200,
+                r#"{"projects":[{"gid":"111","name":"Alpha"}]}"#,
+            ),
+            ("GET", "/api/onboard/asana-projects?refresh=1") => reply(
+                200,
+                r#"{"projects":[{"gid":"111","name":"Alpha"},{"gid":"222","name":"Beta"}]}"#,
+            ),
+            ("POST", "/api/onboard/check-path") => reply(
+                200,
+                r#"{"exists":true,"is_git":true,"origin":"https://github.com/acme/app.git","matches":true}"#,
+            ),
+            ("POST", "/api/onboard/clone") => reply(
+                200,
+                r#"{"id":42,"github":"acme/app","path":"/tmp/repos/app","status":"running","error":null}"#,
+            ),
+            ("GET", "/api/onboard/clone?id=42") => reply(
+                200,
+                r#"{"id":42,"github":"acme/app","path":"/tmp/repos/app","status":"done","error":null}"#,
+            ),
+            ("GET", "/api/onboard/clone?id=999") => reply(404, r#"{"error":"not found"}"#),
+            ("POST", "/api/config") => {
+                let body: serde_json::Value =
+                    serde_json::from_str(&req.body).unwrap_or_default();
+                if body["updates"][0]["scope"] == "project.bad" {
+                    reply(400, r#"{"errors":["id 형식이 잘못됐어요"]}"#)
+                } else {
+                    reply(
+                        200,
+                        r#"{"ok":true,"changes":[{"scope":"project.alpha","key":"name","old":null,"new":"Alpha"}]}"#,
+                    )
+                }
+            }
+            _ => reply(404, r#"{"error":"unexpected route"}"#),
+        }
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig {
+        base_url,
+        token: Some("tok".to_string()),
+    })
+    .unwrap();
+
+    let gh1 = client.fetch_onboard_github_repos(false).await.unwrap();
+    assert_eq!(gh1.repos.len(), 1);
+    assert_eq!(gh1.repos[0].full_name, "acme/app");
+
+    let gh2 = client.fetch_onboard_github_repos(true).await.unwrap();
+    assert_eq!(gh2.repos.len(), 2);
+    assert_eq!(gh2.repos[1].full_name, "acme/api");
+
+    let as1 = client.fetch_onboard_asana_projects(false).await.unwrap();
+    assert_eq!(as1.projects.len(), 1);
+    assert_eq!(as1.projects[0].gid, "111");
+
+    let as2 = client.fetch_onboard_asana_projects(true).await.unwrap();
+    assert_eq!(as2.projects.len(), 2);
+
+    let check = client
+        .check_onboard_path(&OnboardCheckPathRequest {
+            path: "/tmp/repos/app".to_string(),
+            github: "acme/app".to_string(),
+        })
+        .await
+        .unwrap();
+    assert!(check.exists && check.is_git && check.matches);
+
+    let started = client
+        .start_onboard_clone(&OnboardCloneRequest {
+            github: "acme/app".to_string(),
+            name: "app".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(started.id, 42);
+    assert_eq!(started.status, OnboardCloneStatus::Running);
+
+    let polled = client.fetch_onboard_clone(42).await.unwrap();
+    assert_eq!(polled.status, OnboardCloneStatus::Done);
+
+    let missing = client.fetch_onboard_clone(999).await;
+    assert!(matches!(
+        missing,
+        Err(CoreError::Api {
+            status: 404,
+            ref message
+        }) if message == "not found"
+    ));
+
+    let updates = vec![ConfigUpdateItem {
+        scope: "project.alpha".to_string(),
+        create: true,
+        value: serde_json::json!({ "name": "Alpha", "source": "github" }),
+    }];
+    let dry = client.post_config_updates(&updates, true).await.unwrap();
+    assert_eq!(dry.changes.len(), 1);
+    assert_eq!(dry.changes[0].scope, "project.alpha");
+
+    let saved = client.post_config_updates(&updates, false).await.unwrap();
+    assert_eq!(saved.changes.len(), 1);
+
+    let bad = client
+        .post_config_updates(
+            &[ConfigUpdateItem {
+                scope: "project.bad".to_string(),
+                create: true,
+                value: serde_json::json!({}),
+            }],
+            true,
+        )
+        .await;
+    assert!(matches!(
+        bad,
+        Err(CoreError::ConfigValidation { ref errors, .. })
+            if errors == &vec!["id 형식이 잘못됐어요".to_string()]
+    ));
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 11);
+    let check_body: serde_json::Value = serde_json::from_str(&reqs[4].body).unwrap();
+    assert_eq!(check_body["path"], "/tmp/repos/app");
+    assert_eq!(check_body["github"], "acme/app");
+
+    let clone_body: serde_json::Value = serde_json::from_str(&reqs[5].body).unwrap();
+    assert_eq!(clone_body["github"], "acme/app");
+    assert_eq!(clone_body["name"], "app");
+
+    let dry_body: serde_json::Value = serde_json::from_str(&reqs[8].body).unwrap();
+    assert_eq!(dry_body["dry_run"], true);
+    let save_body: serde_json::Value = serde_json::from_str(&reqs[9].body).unwrap();
+    assert_eq!(save_body["dry_run"], false);
+
+    server_handle.abort();
+}

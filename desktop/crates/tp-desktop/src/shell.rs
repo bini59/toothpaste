@@ -31,6 +31,7 @@ use crate::milestones_view::{
 };
 use crate::monitoring_view::{MetricsSubTab, MonitoringViewState, render_monitoring_view};
 use crate::office_view::{OfficeViewState, render_office_view};
+use crate::onboard_modal::{OnboardModalState, render_onboard_modal};
 use crate::profile_modal::{DeviceFlowState, ProbeState, ProfileModalState, render_profile_modal};
 use crate::project_settings_view::{ProjectSettingsState, render_project_settings_view};
 use crate::release_view::{ReleaseViewState, render_release_view};
@@ -856,17 +857,18 @@ pub struct DesktopShell {
     allow_close_quit: bool,
     notification_tracker: NativeNotificationTracker,
     tray_controller: TrayController,
-    focus_handle: FocusHandle,
+    pub(crate) focus_handle: FocusHandle,
     sidebar_collapsed: bool,
-    switcher_open: bool,
-    more_menu_open: bool,
+    pub(crate) switcher_open: bool,
+    pub(crate) more_menu_open: bool,
     compat_modal_open: bool,
     dismissed_compat_keys: HashSet<String>,
     pub(crate) update_state: AppUpdateState,
     dismissed_update_tag: Option<String>,
 
     modal: Option<ProfileModalState>,
-    next_modal_id: u64,
+    pub(crate) onboard_modal: Option<OnboardModalState>,
+    pub(crate) next_modal_id: u64,
     url_input: Entity<InputState>,
     name_input: Entity<InputState>,
     board_reply_input: Entity<TextareaState>,
@@ -1399,6 +1401,7 @@ impl DesktopShell {
             update_state: AppUpdateState::new(),
             dismissed_update_tag: None,
             modal: None,
+            onboard_modal: None,
             next_modal_id: 0,
             url_input,
             name_input,
@@ -3788,6 +3791,7 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) {
         self.compat_modal_open = false;
+        self.onboard_modal = None;
         if reset_scoped_route_params {
             self.route_history.clear();
         }
@@ -5247,7 +5251,7 @@ impl DesktopShell {
         }
     }
 
-    fn load_projects(
+    pub(crate) fn load_projects(
         &mut self,
         target_project_id: Option<String>,
         target_conversation_id: Option<String>,
@@ -8625,6 +8629,11 @@ impl Render for DesktopShell {
             })
             .child(main_body);
 
+        let onboard_modal_overlay = self
+            .onboard_modal
+            .as_ref()
+            .map(|modal| render_onboard_modal(self, modal, window, cx));
+
         let modal_overlay = self.modal.as_ref().map(|modal| {
             render_profile_modal(
                 modal,
@@ -8705,9 +8714,12 @@ impl Render for DesktopShell {
                     }
                 }),
             )
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key.as_str() == "escape" {
-                    if this.more_menu_open {
+                    if this.onboard_modal.is_some() {
+                        this.close_onboard_modal(window, cx);
+                        cx.stop_propagation();
+                    } else if this.more_menu_open {
                         this.close_more_menu(cx);
                         cx.stop_propagation();
                     } else if this.switcher_open {
@@ -8772,6 +8784,7 @@ impl Render for DesktopShell {
                             .when_some(board_override_overlay, |body, ov| body.child(ov))
                             .when_some(board_review_overlay, |body, ov| body.child(ov))
                             .when_some(chat_image_viewer_overlay, |body, ov| body.child(ov))
+                            .when_some(onboard_modal_overlay, |body, ov| body.child(ov))
                             .when_some(modal_overlay, |body, ov| body.child(ov))
                             .when_some(palette_overlay, |body, ov| body.child(ov)),
                     ),
@@ -9017,16 +9030,17 @@ impl DesktopShell {
                     )
                     .child(
                         div()
-                            .id("sidebar-projects-refresh")
+                            .id("sidebar-projects-add")
                             .cursor_pointer()
                             .rounded_md()
                             .p_1()
                             .text_color(palette.text_muted)
                             .hover(|s| s.bg(palette.grey.s100).text_color(palette.text_main))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_sidebar_projects(cx);
+                            .tooltip(|window, cx| Tooltip::new("프로젝트 추가").build(window, cx))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_onboard_modal(window, cx);
                             }))
-                            .child(Icon::new(IconName::RefreshCw).size(rems(0.85))),
+                            .child(Icon::new(IconName::Plus).size(rems(0.85))),
                     ),
             );
 
