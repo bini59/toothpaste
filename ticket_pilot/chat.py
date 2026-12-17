@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import html
 import json
 import mimetypes
 import os
@@ -35,10 +36,14 @@ from .runtime import DATA, ROOT
 from .storage.db import db
 from .storage.migrations import UNSORTED
 from .storage.records import now
+from .storage.schema import PROJECT_MEMORY_MAX_CHARS
 
 _CORE_DB = db
 
 MAX_TEXT = 32000
+MEMORY_MAX_CHARS = PROJECT_MEMORY_MAX_CHARS
+SEARCH_DEFAULT_LIMIT = 20
+SEARCH_MAX_LIMIT = 100
 REPLY_LIMIT = 200_000
 COMPACT_IDLE = timedelta(minutes=50)
 COMPACT_MIN_TOKENS = 100_000
@@ -307,19 +312,208 @@ def title_of(text: str) -> str:
     return " ".join(text.split())[:60] or "새 대화"
 
 
+_CONV_SUMMARY_SQL = f"""SELECT c.id, c.repo, c.project_id, c.title, c.tool, c.created_at, c.updated_at,
+          COALESCE(c.is_main, 0) AS is_main,
+          EXISTS(SELECT 1 FROM chat_messages m WHERE m.conversation_id=c.id AND m.role IN ('assistant', 'compaction')
+                 AND m.text IS NULL) AS running, {UNREAD} AS unread,
+          coalesce((SELECT substr(m.text,1,140) FROM chat_messages m WHERE m.conversation_id=c.id
+                    AND m.role != 'compaction' AND m.text IS NOT NULL ORDER BY m.id DESC LIMIT 1), '') AS preview
+   FROM chat_conversations c"""
+
+
+def _serialize_conversation(row) -> dict:
+    d = dict(row)
+    d["is_main"] = bool(d.get("is_main"))
+    return d
+
+
 def conversations(project: str) -> list[dict]:
     con = db()
     layout = _layout()
     ids = [c["id"] for c in con.execute("SELECT id, repo, project_id FROM chat_conversations") if _owner(c, layout) == project]
+    if not ids:
+        return []
     _finalize_ids(con, ids)
-    return [dict(r) for r in con.execute(
-        f"""SELECT c.id, c.repo, c.project_id, c.title, c.tool, c.created_at, c.updated_at,
-                  EXISTS(SELECT 1 FROM chat_messages m WHERE m.conversation_id=c.id AND m.role IN ('assistant', 'compaction')
-                         AND m.text IS NULL) AS running, {UNREAD} AS unread,
-                  coalesce((SELECT substr(m.text,1,140) FROM chat_messages m WHERE m.conversation_id=c.id
-                            AND m.role != 'compaction' AND m.text IS NOT NULL ORDER BY m.id DESC LIMIT 1), '') AS preview
-           FROM chat_conversations c WHERE c.id IN ({",".join("?" * len(ids))})
-           ORDER BY c.updated_at DESC, c.rowid DESC""", ids)]
+    return [_serialize_conversation(r) for r in con.execute(
+        f"""{_CONV_SUMMARY_SQL} WHERE c.id IN ({",".join("?" * len(ids))})
+           ORDER BY COALESCE(c.is_main, 0) DESC, c.updated_at DESC, c.rowid DESC""", ids)]
+
+
+def main_conversation(project: str) -> dict:
+    """Return the project's single main conversation, creating it automatically if absent.
+    Existing multi-chat conversations stay as read-only archives (is_main=0)."""
+    p = _project(project)
+    con = db()
+    row = con.execute(
+        "SELECT id FROM chat_conversations WHERE project_id=? AND is_main=1 LIMIT 1",
+        (p["id"],),
+    ).fetchone()
+    if row is None:
+        p_focus = _focus(p, None)
+        with con:
+            if not con.in_transaction:
+                con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                "SELECT id FROM chat_conversations WHERE project_id=? AND is_main=1 LIMIT 1",
+                (p["id"],),
+            ).fetchone()
+            if row is None:
+                ident = "c" + uuid.uuid4().hex[:16]
+                ts = now()
+                con.execute(
+                    "INSERT INTO chat_conversations(id,project_id,repo,title,created_at,updated_at,is_main) "
+                    "VALUES(?,?,?,?,?,?,1)",
+                    (ident, p["id"], p_focus["repo"], p["name"], ts, ts),
+                )
+            else:
+                ident = row["id"]
+    else:
+        ident = row["id"]
+    _finalize_ids(con, [ident])
+    summary = con.execute(f"{_CONV_SUMMARY_SQL} WHERE c.id=?", (ident,)).fetchone()
+    return _serialize_conversation(summary)
+
+
+def get_memory(project: str) -> dict:
+    """Read the project's persistent chat memory (empty string if not set yet)."""
+    p = _project(project)
+    con = db()
+    row = con.execute(
+        "SELECT project_id, content, updated_at, updated_by FROM project_memory WHERE project_id=?",
+        (p["id"],),
+    ).fetchone()
+    return {
+        "project_id": p["id"],
+        "content": row["content"] if row else "",
+        "updated_at": row["updated_at"] if row else None,
+        "updated_by": row["updated_by"] if row else None,
+        "max_length": MEMORY_MAX_CHARS,
+    }
+
+
+def set_memory(project: str, content: str, *, updated_by: str | None = None) -> dict:
+    """Update the project's persistent chat memory (hard cap: 4,000 chars; empty string resets)."""
+    p = _project(project)
+    if not isinstance(content, str):
+        raise SystemExit("메모리 내용은 문자열이어야 해요")
+    if len(content) > MEMORY_MAX_CHARS:
+        raise SystemExit(
+            f"프로젝트 메모리는 최대 {MEMORY_MAX_CHARS:,}자까지 저장할 수 있어요 (현재 {len(content):,}자)"
+        )
+    con = db()
+    ts = now()
+    with con:
+        con.execute(
+            """INSERT INTO project_memory(project_id, content, updated_at, updated_by)
+               VALUES(?, ?, ?, ?)
+               ON CONFLICT(project_id) DO UPDATE SET
+                 content=excluded.content,
+                 updated_at=excluded.updated_at,
+                 updated_by=excluded.updated_by""",
+            (p["id"], content, ts, updated_by),
+        )
+    return {
+        "project_id": p["id"],
+        "content": content,
+        "updated_at": ts,
+        "updated_by": updated_by,
+        "max_length": MEMORY_MAX_CHARS,
+    }
+
+
+def _build_fts_query(raw: str) -> str:
+    """Convert user/agent query text into a safe SQLite FTS5 MATCH expression."""
+    cleaned = (raw or "").replace("\x00", " ")
+    tokens = [t.strip() for t in re.findall(r'"[^"]+"|\S+', cleaned)]
+    terms: list[str] = []
+    for tok in tokens:
+        inner = tok[1:-1] if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"' else tok
+        inner = inner.strip()
+        if not inner or not re.search(r"\w", inner):
+            continue
+        escaped = inner.replace('"', '""')
+        terms.append(f'"{escaped}"')
+    return " ".join(terms)
+
+
+def current_chat_project() -> str | None:
+    """Infer the active project when invoked inside a project chat agent (TP_CHAT_ID)."""
+    ident = os.environ.get("TP_CHAT_ID")
+    if not ident:
+        return None
+    con = db()
+    row = con.execute("SELECT id, repo, project_id FROM chat_conversations WHERE id=?", (ident,)).fetchone()
+    if not row:
+        return None
+    return _owner(row, _layout())
+
+
+def search_messages(
+    query: str,
+    *,
+    project: str | None = None,
+    limit: int = SEARCH_DEFAULT_LIMIT,
+    highlight: tuple[str, str] = ("<mark>", "</mark>"),
+    escape_html: bool = True,
+) -> list[dict]:
+    """Full-text search across main and archived chat messages via SQLite FTS5 (read-only)."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise SystemExit("limit은 1 이상의 정수여야 해요")
+    capped_limit = min(limit, SEARCH_MAX_LIMIT)
+    if project is not None:
+        _project(project)
+    fts_query = _build_fts_query(query)
+    if not fts_query:
+        return []
+    con = db()
+    layout = _layout()
+    owner_by_conv: dict[str, str] = {}
+    for c in con.execute("SELECT id, repo, project_id FROM chat_conversations"):
+        owner = _owner(c, layout)
+        if project is None or owner == project:
+            owner_by_conv[c["id"]] = owner
+    if not owner_by_conv:
+        return []
+    start_mark, end_mark = highlight
+    sql_start, sql_end = ("\x01", "\x02") if escape_html else (start_mark, end_mark)
+    params: list = [sql_start, sql_end, fts_query]
+    where_conv = ""
+    if project is not None:
+        conv_ids = list(owner_by_conv)
+        where_conv = f" AND m.conversation_id IN ({','.join('?' * len(conv_ids))})"
+        params.extend(conv_ids)
+    params.append(capped_limit)
+    rows = con.execute(
+        f"""SELECT m.id, m.conversation_id, m.role, COALESCE(m.finished_at, m.ts) AS ts,
+                   c.title AS conversation_title, COALESCE(c.is_main, 0) AS is_main,
+                   snippet(chat_messages_fts, 0, ?, ?, '…', 24) AS snippet
+            FROM chat_messages_fts
+            JOIN chat_messages m ON m.id = chat_messages_fts.rowid
+            JOIN chat_conversations c ON c.id = m.conversation_id
+            WHERE chat_messages_fts MATCH ?{where_conv}
+            ORDER BY bm25(chat_messages_fts), m.id DESC
+            LIMIT ?""",
+        params,
+    ).fetchall()
+    out = []
+    for r in rows:
+        snip = r["snippet"]
+        if escape_html:
+            snip = html.escape(snip, quote=False).replace("\x01", start_mark).replace("\x02", end_mark)
+        out.append(
+            {
+                "message_id": r["id"],
+                "conversation_id": r["conversation_id"],
+                "conversation_title": r["conversation_title"],
+                "project_id": owner_by_conv.get(r["conversation_id"], ""),
+                "role": r["role"],
+                "snippet": snip,
+                "ts": r["ts"],
+                "is_main": bool(r["is_main"]),
+                "is_archive": not bool(r["is_main"]),
+            }
+        )
+    return out
 
 
 def create(project: str, repo: str | None = None) -> str:
@@ -763,6 +957,7 @@ def messages(ident: str) -> dict:
     _conv(con, ident)
     _finalize_ids(con, [ident])
     c = _conv(con, ident)
+    c["is_main"] = bool(c.get("is_main"))
     rows = []
     busy = None
     for raw in con.execute(

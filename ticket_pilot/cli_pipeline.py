@@ -97,6 +97,25 @@ def cmd_milestone_done(a: Namespace) -> None:
         raise SystemExit(str(e)) from None
 
 
+def cmd_chat_search(a: Namespace) -> None:
+    """tp chat search "<query>" [--project <id>] [--limit <n>] [--json]: read-only FTS5 chat archive search."""
+    proj = a.project if a.project is not None else CH.current_chat_project()
+    highlight = ("<mark>", "</mark>") if a.json else ("[", "]")
+    results = CH.search_messages(a.query, project=proj, limit=a.limit, highlight=highlight, escape_html=a.json)
+    if a.json:
+        print(json.dumps({"project_id": proj, "query": a.query, "results": results}, ensure_ascii=False, indent=1))
+        return
+    if not results:
+        print("검색 결과가 없어요")
+        return
+    for r in results:
+        kind = "아카이브" if r["is_archive"] else "메인"
+        ts = r["ts"] or "-"
+        title = r["conversation_title"] or ""
+        print(f"[{kind}] {ts} ({r['conversation_id']} · {r['role']}) {title}")
+        print(f"  {r['snippet']}")
+
+
 def register(sp: Subparsers) -> None:
     sp.add_parser("sync").set_defaults(fn=log_errors(lambda a: ticket_sync.sync()))
     d = sp.add_parser("dispatch")
@@ -117,9 +136,17 @@ def register(sp: Subparsers) -> None:
     at.set_defaults(fn=cmd_attach)
 
     chat = sp.add_parser("chat", help="프로젝트 채팅")
-    attach = chat.add_subparsers(dest="op", required=True).add_parser("attach", help="현재 답변에 파일 첨부")
+    chat_sp = chat.add_subparsers(dest="op", required=True)
+    attach = chat_sp.add_parser("attach", help="현재 답변에 파일 첨부")
     attach.add_argument("paths", nargs="+", type=Path, metavar="PATH")
     attach.set_defaults(fn=action(lambda a: print(f"답변에 파일 {CH.attach(a.paths)}개를 첨부했어요")))
+    search = chat_sp.add_parser("search", help="프로젝트 과거 채팅 기록 검색 (읽기 전용)")
+    search.add_argument("query", help="검색어")
+    search.add_argument("--project", help="프로젝트 id (생략 시 현재 채팅 프로젝트 또는 전체)")
+    search.add_argument("--limit", type=int, default=CH.SEARCH_DEFAULT_LIMIT,
+                        help=f"최대 결과 개수 (기본 {CH.SEARCH_DEFAULT_LIMIT}, 최대 {CH.SEARCH_MAX_LIMIT})")
+    search.add_argument("--json", action="store_true", help="JSON 형식으로 출력")
+    search.set_defaults(fn=action(cmd_chat_search))
 
     t = sp.add_parser("triage-list")
     t.add_argument("--json", action="store_true")
