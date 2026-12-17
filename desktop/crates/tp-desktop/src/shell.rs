@@ -58,9 +58,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle,
-    Image, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _,
-    PathPromptOptions, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
-    SystemNotification, Window, div, prelude::FluentBuilder as _, px, rems,
+    Image, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, NavigationDirection,
+    ParentElement as _, PathPromptOptions, Pixels, Render, StatefulInteractiveElement as _,
+    Styled as _, Subscription, SystemNotification, Window, div, prelude::FluentBuilder as _, px,
+    rems,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -858,6 +859,7 @@ pub struct DesktopShell {
     notification_tracker: NativeNotificationTracker,
     tray_controller: TrayController,
     pub(crate) focus_handle: FocusHandle,
+    needs_root_focus: bool,
     sidebar_collapsed: bool,
     pub(crate) switcher_open: bool,
     pub(crate) more_menu_open: bool,
@@ -1393,6 +1395,7 @@ impl DesktopShell {
             notification_tracker,
             tray_controller,
             focus_handle,
+            needs_root_focus: true,
             sidebar_collapsed: false,
             switcher_open: false,
             more_menu_open: false,
@@ -3903,6 +3906,22 @@ impl DesktopShell {
         self.apply_route(target, false, cx);
     }
 
+    pub(crate) fn navigate_back_from_global_action(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.palette_state.open {
+            self.palette_state.open = false;
+            self.needs_root_focus = true;
+        }
+        self.navigate_back(cx)
+    }
+
+    pub(crate) fn navigate_forward_from_global_action(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.palette_state.open {
+            self.palette_state.open = false;
+            self.needs_root_focus = true;
+        }
+        self.navigate_forward(cx)
+    }
+
     fn on_navigate_back(&mut self, _: &NavigateBack, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette_state.open {
             self.close_command_palette(window, cx);
@@ -3929,6 +3948,9 @@ impl DesktopShell {
     fn apply_route(&mut self, route: NavRoute, record_history: bool, cx: &mut Context<Self>) {
         self.switcher_open = false;
         self.more_menu_open = false;
+        if self.route != route {
+            self.needs_root_focus = true;
+        }
         if record_history {
             self.route_history.push(&self.route, &route);
         }
@@ -8702,6 +8724,15 @@ impl Render for DesktopShell {
 
         let rem_size = window.rem_size();
 
+        if self.needs_root_focus {
+            self.needs_root_focus = false;
+            if !self.palette_state.open && self.onboard_modal.is_none() && self.modal.is_none() {
+                window.focus(&self.focus_handle, cx);
+            }
+        } else if window.focused(cx).is_none() {
+            window.focus(&self.focus_handle, cx);
+        }
+
         div()
             .id("desktop-shell-root")
             .key_context(DESKTOP_SHELL_KEY_CONTEXT)
@@ -8712,6 +8743,20 @@ impl Render for DesktopShell {
                     if !this.focus_handle.contains_focused(window, cx) {
                         window.focus(&this.focus_handle, cx);
                     }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| {
+                    this.on_navigate_back(&NavigateBack, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| {
+                    this.on_navigate_forward(&NavigateForward, window, cx);
+                    cx.stop_propagation();
                 }),
             )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
