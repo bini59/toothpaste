@@ -83,6 +83,48 @@ export interface ChatStreamDoneEvent {
   status: "completed" | "failed" | "stopped" | "deleted" | "idle";
   failed: boolean;
   message: ChatMessage | null;
+  messages?: ChatMessage[];
+}
+
+export interface ProjectMemory {
+  project_id: string;
+  content: string;
+  updated_at: string | null;
+  updated_by: string | null;
+  max_length: number;
+}
+
+export interface ChatSearchResult {
+  message_id: number;
+  conversation_id: string;
+  conversation_title: string;
+  project_id: string;
+  role: ChatMessage["role"];
+  snippet: string;
+  ts: string;
+  is_main: boolean;
+  is_archive: boolean;
+}
+
+export interface ChatSearchResponse {
+  project_id: string;
+  query: string;
+  results: ChatSearchResult[];
+}
+
+export type BtwMode = "fork" | "lightweight";
+
+export interface BtwSendResponse {
+  ok: boolean;
+  thread_id: string;
+  message_id: number;
+  mode: BtwMode;
+  reason: string;
+}
+
+export interface BtwPromoteResponse extends ProjectMemory {
+  ok: boolean;
+  truncated: boolean;
 }
 
 export type Upload = { name: string; data: string };

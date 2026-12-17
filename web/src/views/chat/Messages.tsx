@@ -189,20 +189,22 @@ function ToolStatusIcon({ status }: { status: ChatStreamTool["status"] }) {
   return <XCircle className="h-3.5 w-3.5 shrink-0 text-danger-600" />;
 }
 
-function StreamingMessage({
+export function StreamingMessage({
   message: m,
   busy,
   liveTurn,
   onReconnectStream,
   onOpenImage,
   onOpenArtifact,
+  note = "다른 화면으로 가도 계속 실행돼요",
 }: {
   message: ChatMessage;
   busy: ChatBusy | null;
   liveTurn?: ChatLiveTurn | null;
   onReconnectStream?: () => void;
-  onOpenImage: OpenImage;
-  onOpenArtifact: OpenArtifact;
+  onOpenImage?: OpenImage;
+  onOpenArtifact?: OpenArtifact;
+  note?: string;
 }) {
   const live = liveTurn && (liveTurn.turn === null || liveTurn.turn === m.id) ? liveTurn : null;
   const streamText = live ? live.text : (busy?.text ?? "");
@@ -239,7 +241,7 @@ function StreamingMessage({
         <Bot className="h-4 w-4 shrink-0 animate-pulse text-primary" />
         {statusLine}
         <Elapsed since={since} />
-        <span>· 다른 화면으로 가도 계속 실행돼요</span>
+        {note && <span>· {note}</span>}
       </p>
       {degraded && (
         <div
@@ -310,6 +312,17 @@ function StreamingMessage({
   );
 }
 
+function boundaryLabel(m: ChatMessage): string {
+  if (m.role === "reset") {
+    const raw = (m.text ?? "").trim();
+    if (!raw || raw === "새 세션으로 시작했어요" || raw === "새 컨텍스트 시작") {
+      return "새 컨텍스트 시작";
+    }
+    return `새 컨텍스트 시작 · ${raw}`;
+  }
+  return m.text ?? "대화를 압축하는 중이에요";
+}
+
 function Message({
   message: m,
   busy,
@@ -317,6 +330,7 @@ function Message({
   onReconnectStream,
   onOpenImage,
   onOpenArtifact,
+  highlighted = false,
 }: {
   message: ChatMessage;
   busy: ChatBusy | null;
@@ -324,13 +338,14 @@ function Message({
   onReconnectStream?: () => void;
   onOpenImage: OpenImage;
   onOpenArtifact: OpenArtifact;
+  highlighted?: boolean;
 }) {
-  return m.role === "user" ? (
+  const content = m.role === "user" ? (
     <UserBubble text={m.text ?? ""} attachments={m.attachments} onOpenImage={onOpenImage} onOpenArtifact={onOpenArtifact} />
   ) : m.role === "compaction" || m.role === "reset" ? (
     <div role="status" className="flex items-center gap-3 py-2 text-xs text-text-muted">
       <span aria-hidden="true" className="flex-1 border-t border-border" />
-      {m.text ?? "대화를 압축하는 중이에요"}
+      <span className="shrink-0">{boundaryLabel(m)}</span>
       <span aria-hidden="true" className="flex-1 border-t border-border" />
     </div>
   ) : m.text === null ? (
@@ -346,6 +361,14 @@ function Message({
     <AgentBubble text={m.text} attachments={m.attachments} onOpenImage={onOpenImage} onOpenArtifact={onOpenArtifact} failed={m.failed}>
       <p className="mt-1 text-[11px] text-text-muted">{m.agent ?? "agent"} · {ago(m.finished_at ?? m.ts)}{m.failed && <span className="text-danger-700"> · 중단됨</span>}</p>
     </AgentBubble>
+  );
+  return (
+    <div
+      data-message-id={m.id}
+      className={cn("scroll-mt-4 rounded-lg transition-shadow", highlighted && "ring-2 ring-primary-300")}
+    >
+      {content}
+    </div>
   );
 }
 
@@ -367,6 +390,7 @@ export function Messages({
   onAttachImage,
   attachDisabled = false,
   attachDisabledReason,
+  highlightMessageId = null,
 }: {
   project: Project;
   thread: ChatThread;
@@ -376,6 +400,7 @@ export function Messages({
   onAttachImage?: (file: File) => ComposerAttachResult;
   attachDisabled?: boolean;
   attachDisabledReason?: string;
+  highlightMessageId?: number | null;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -408,15 +433,19 @@ export function Messages({
     });
   }, []);
 
+  const highlightRef = useRef(highlightMessageId);
+  highlightRef.current = highlightMessageId;
+
   useLayoutEffect(() => {
     const changedConversation = scrollTracker.current.onConversationChange(conversationId);
     scrollTracker.current.onMessageCountOrSendingChange();
     void count;
     void sending;
+    if (highlightRef.current) return;
     scrollToBottom();
     if (!changedConversation || typeof requestAnimationFrame !== "function") return;
     const rafId = requestAnimationFrame(() => {
-      if (scrollTracker.current.isPinned()) scrollToBottom();
+      if (!highlightRef.current && scrollTracker.current.isPinned()) scrollToBottom();
     });
     return () => cancelAnimationFrame(rafId);
   }, [conversationId, count, sending, scrollToBottom]);
@@ -428,7 +457,7 @@ export function Messages({
     void liveStatusSig;
     void liveLogLen;
     void liveTurn?.connection;
-    if (!scrollTracker.current.onLiveContentChange()) return;
+    if (highlightRef.current || !scrollTracker.current.onLiveContentChange()) return;
     scrollToBottom();
   }, [lastText, liveText, liveToolsSig, liveStatusSig, liveLogLen, liveTurn?.connection, scrollToBottom]);
 
@@ -438,6 +467,7 @@ export function Messages({
     const content = contentRef.current;
     if (!el || !content) return;
     const observer = new ResizeObserver(() => {
+      if (highlightRef.current) return;
       if (
         scrollTracker.current.onContentResized({
           scrollTop: el.scrollTop,
@@ -477,6 +507,17 @@ export function Messages({
     }
   };
 
+  useEffect(() => {
+    void conversationId;
+    void count;
+    if (!highlightMessageId) return;
+    const container = scroller.current;
+    if (!container) return;
+    const target = container.querySelector<HTMLElement>(`[data-message-id="${highlightMessageId}"]`);
+    if (!target) return;
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [highlightMessageId, conversationId, count]);
+
   const openImage: OpenImage = (images, index) => setViewer({ images, index });
   const openArtifact: OpenArtifact = (attachment, state) =>
     setArtifactViewer({ attachment, initialSource: state.source, initialMode: state.mode });
@@ -498,6 +539,7 @@ export function Messages({
             onReconnectStream={onReconnectStream}
             onOpenImage={openImage}
             onOpenArtifact={openArtifact}
+            highlighted={highlightMessageId === message.id}
           />
         ))}
         {sending !== null && !thread.busy && <PendingMessage draft={sending} />}
