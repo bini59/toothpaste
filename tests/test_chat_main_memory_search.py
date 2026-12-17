@@ -19,7 +19,7 @@ from urllib.parse import urlencode
 import _fast_db
 from ticket_pilot import chat as CH
 from ticket_pilot import cli, config, migrate, runtime, server
-from ticket_pilot.storage import config_io, connection, migrations, schema
+from ticket_pilot.storage import config_io, connection, schema
 from ticket_pilot.storage import db as storage_db
 
 

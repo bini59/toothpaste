@@ -4122,11 +4122,13 @@ mod tests {
 
     #[test]
     fn memory_modal_blocks_save_when_load_fails_and_allows_after_load() {
-        let mut mem = MemoryModalState::default();
-        mem.open = true;
-        mem.project_id = Some("proj-a".to_string());
-        mem.loading = true;
-        mem.loaded = false;
+        let mut mem = MemoryModalState {
+            open: true,
+            project_id: Some("proj-a".to_string()),
+            loading: true,
+            loaded: false,
+            ..Default::default()
+        };
         assert!(!mem.load_failed());
         assert!(!mem.can_save());
 
