@@ -106,8 +106,8 @@ pub use milestone::{
     short_milestone_repo,
 };
 pub use monitoring::{
-    CONFIG_HISTORY_PAGE_SIZE, CORE_OVERVIEW_SPECS, ChatCompactionRow, ChatCompactionsResponse,
-    CiMeasureRowSpec, CiPeriod, CiStats, CiWorkflow, CompactionBucket, CompactionPeriod,
+    CONFIG_HISTORY_PAGE_SIZE, CORE_OVERVIEW_SPECS, ChatBtwMetrics, ChatCompactionRow,
+    ChatCompactionsResponse, ChatResetMetrics, CiMeasureRowSpec, CiPeriod, CiStats, CiWorkflow, CompactionBucket, CompactionPeriod,
     CompactionSummary, ConfigHistoryFilter, ConfigHistoryKind, ConfigHistoryPage,
     ConfigHistoryResponse, ConfigHistoryRow, EventRow, EventsResponse, GuideResponse, GuideSection,
     HistoryDateRange, METRICS_COMPARE_TOOLS, MetricComparison, MetricCounts, MetricMarkRequest,

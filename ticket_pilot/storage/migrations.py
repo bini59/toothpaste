@@ -38,6 +38,7 @@ from ..domain import (
 )
 from .records import event, infer_notification_priority, meta_get, meta_set, now
 from .schema import (
+    CHAT_BTW_METRICS_TABLES,
     CHAT_FTS_TABLE,
     CHAT_FTS_TRIGGERS,
     GARDENER_TABLES,
@@ -221,6 +222,9 @@ _PUSH_SUBSCRIPTION_OBJECTS = frozenset(
 _PROJECT_MEMORY_OBJECTS = frozenset(
     re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", PROJECT_MEMORY_TABLES, re.I)
 )
+_CHAT_BTW_METRICS_OBJECTS = frozenset(
+    re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", CHAT_BTW_METRICS_TABLES, re.I)
+)
 _CHAT_FTS_TRIGGER_NAMES = frozenset(name for name, _ in CHAT_FTS_TRIGGERS)
 _EVENTS_INDEXES = frozenset({"events_tick_id", "events_run_id"})
 _CHAT_MAIN_INDEX = "chat_conversations_project_main"
@@ -257,6 +261,10 @@ def _ensure_push_subscription_tables(con):
 
 def _ensure_project_memory_tables(con):
     _ensure_tables(con, PROJECT_MEMORY_TABLES, _PROJECT_MEMORY_OBJECTS)
+
+
+def _ensure_chat_btw_metrics_tables(con):
+    _ensure_tables(con, CHAT_BTW_METRICS_TABLES, _CHAT_BTW_METRICS_OBJECTS)
 
 
 def _chat_fts_ready(con) -> bool:
@@ -618,6 +626,7 @@ def migrate_schema(con, refresh_project_map):
     _ensure_gardener_tables(con)
     _ensure_push_subscription_tables(con)
     _ensure_project_memory_tables(con)
+    _ensure_chat_btw_metrics_tables(con)
     if next(_missing_columns(con), None) is not None:
         with _write(con):
             added = set()
