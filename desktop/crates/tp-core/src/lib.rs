@@ -9,6 +9,7 @@ pub mod inbox;
 pub mod milestone;
 pub mod monitoring;
 pub mod notifications;
+pub mod onboard;
 pub mod palette;
 pub mod profile;
 pub mod release;
@@ -128,6 +129,13 @@ pub use monitoring::{
 pub use notifications::{
     NativeNotificationTracker, PendingNativeNotification, TrayBadgeSummary,
     resolve_notification_deeplink, summarize_tray_badge,
+};
+pub use onboard::{
+    ConfigUpdateItem, ONBOARD_REPO_ROLES, ONBOARD_UNSORTED_PROJECT_ID, OnboardAsanaProject,
+    OnboardAsanaProjectsResponse, OnboardCheckPathRequest, OnboardCloneJob, OnboardCloneRequest,
+    OnboardCloneStatus, OnboardGithubRepo, OnboardGithubReposResponse, OnboardPathCheck,
+    default_repo_name_from_github, is_valid_project_id, is_valid_repo_name, slugify_project_id,
+    validate_project_id, validate_repo_name,
 };
 pub use palette::{
     PaletteInput, PaletteItem, PaletteKind, PaletteTarget, build_palette_items,

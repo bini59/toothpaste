@@ -14,6 +14,7 @@ mod inbox_view;
 mod milestones_view;
 mod monitoring_view;
 mod office_view;
+mod onboard_modal;
 mod profile_modal;
 mod project_settings_view;
 mod release_view;
