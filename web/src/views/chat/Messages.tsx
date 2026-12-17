@@ -327,7 +327,7 @@ function Message({
 }) {
   return m.role === "user" ? (
     <UserBubble text={m.text ?? ""} attachments={m.attachments} onOpenImage={onOpenImage} onOpenArtifact={onOpenArtifact} />
-  ) : m.role === "compaction" ? (
+  ) : m.role === "compaction" || m.role === "reset" ? (
     <div role="status" className="flex items-center gap-3 py-2 text-xs text-text-muted">
       <span aria-hidden="true" className="flex-1 border-t border-border" />
       {m.text ?? "대화를 압축하는 중이에요"}

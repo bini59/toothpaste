@@ -356,6 +356,26 @@ def post_stop(req, body):
     return req._send(200, {"ok": True})
 
 
+def post_reset(req, body):
+    if not isinstance(body, dict):
+        return req._send(400, {"error": "잘못된 요청이에요"})
+    ident = body.get("id")
+    project = body.get("project") if body.get("project") is not None else body.get("project_id")
+    if ident is not None and (not isinstance(ident, str) or not ident.strip()):
+        return req._send(400, {"error": "잘못된 대화 id예요"})
+    if project is not None and (not isinstance(project, str) or not project.strip()):
+        return req._send(400, {"error": "project 파라미터가 올바르지 않아요"})
+    ident_clean = ident.strip() if isinstance(ident, str) else None
+    project_clean = project.strip() if isinstance(project, str) else None
+    if not ident_clean and not project_clean:
+        return req._send(400, {"error": "project 또는 id 파라미터가 필요해요"})
+    res = CH.reset(project=project_clean, ident=ident_clean)
+    con = db()
+    event(con, "chat", f"chat {res['id']}: session reset")
+    con.commit()
+    return req._send(200, res)
+
+
 def post_read(req, body):
     CH.read(body["id"], body.get("upto"))
     return req._send(200, {"ok": True})

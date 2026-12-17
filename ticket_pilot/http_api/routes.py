@@ -138,6 +138,7 @@ ROUTES = {
         "/api/chat/file-token": Route(chat.post_file_token),
         "/api/chat/rename": Route(chat.post_rename),
         "/api/chat/stop": Route(chat.post_stop),
+        "/api/chat/reset": Route(chat.post_reset),
         "/api/chat/read": Route(chat.post_read),
         "/api/chat/read-all": Route(chat.post_read_all),
         "/api/chat/delete": Route(chat.post_delete),
