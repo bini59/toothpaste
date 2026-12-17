@@ -75,6 +75,35 @@ pub enum CachedArtifactSource {
 }
 
 #[derive(Debug, Clone)]
+pub enum CachedSvgPreview {
+    Loading,
+    Ready {
+        image: Arc<Image>,
+        #[allow(dead_code)]
+        width: u32,
+        #[allow(dead_code)]
+        height: u32,
+    },
+    #[allow(dead_code)]
+    Fallback(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvgInlineDisplay {
+    Loading,
+    InlinePreview,
+    FallbackCard,
+}
+
+pub fn resolve_svg_inline_display(cached: Option<&CachedSvgPreview>) -> SvgInlineDisplay {
+    match cached {
+        Some(CachedSvgPreview::Ready { .. }) => SvgInlineDisplay::InlinePreview,
+        Some(CachedSvgPreview::Loading) => SvgInlineDisplay::Loading,
+        Some(CachedSvgPreview::Fallback(_)) | None => SvgInlineDisplay::FallbackCard,
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ImageViewerEntry {
     pub name: String,
     pub image: Arc<Image>,
@@ -346,6 +375,7 @@ pub struct ChatViewState {
     // Remote attachment caches & modals
     pub cached_images: HashMap<String, CachedAttachmentImage>,
     pub cached_artifacts: HashMap<String, CachedArtifactSource>,
+    pub cached_svg_previews: HashMap<String, CachedSvgPreview>,
     pub expanded_artifact_code: HashSet<String>,
     pub image_viewer: Option<ImageViewerModal>,
     pub attachment_notice: Option<String>,
@@ -778,6 +808,7 @@ impl ChatViewState {
         self.draft_images.clear();
         self.cached_images.clear();
         self.cached_artifacts.clear();
+        self.cached_svg_previews.clear();
         self.expanded_artifact_code.clear();
         self.image_viewer = None;
         self.attachment_notice = None;
@@ -2846,15 +2877,28 @@ fn render_chat_message(
             .unwrap_or_else(|| "에이전트".to_string())
     };
     let time_label = format_relative_time(&msg.ts);
-    let has_artifact = msg
+    let mut svg_inline_atts: Vec<&ChatAttachment> = Vec::new();
+    let mut artifact_atts: Vec<&ChatAttachment> = Vec::new();
+    for att in msg
         .attachments
         .iter()
-        .any(|a| !a.image && is_html_artifact_attachment(a));
+        .filter(|a| !a.image && is_html_artifact_attachment(a))
+    {
+        if html_artifact_kind(att) == Some(HtmlArtifactKind::Svg)
+            && resolve_svg_inline_display(state.cached_svg_previews.get(&att.url))
+                != SvgInlineDisplay::FallbackCard
+        {
+            svg_inline_atts.push(att);
+        } else {
+            artifact_atts.push(att);
+        }
+    }
+    let has_artifact_card = !artifact_atts.is_empty();
 
     let mut card = v_flex()
         .min_w_0()
         .max_w(relative(CHAT_BUBBLE_MAX_WIDTH_RATIO))
-        .when(has_artifact, |c| c.w_full())
+        .when(has_artifact_card, |c| c.w_full())
         .gap_2p5()
         .rounded_xl()
         .border_1()
@@ -2906,11 +2950,6 @@ fn render_chat_message(
 
     if !msg.attachments.is_empty() {
         let image_atts: Vec<&ChatAttachment> = msg.attachments.iter().filter(|a| a.image).collect();
-        let artifact_atts: Vec<&ChatAttachment> = msg
-            .attachments
-            .iter()
-            .filter(|a| !a.image && is_html_artifact_attachment(a))
-            .collect();
         let other_atts: Vec<&ChatAttachment> = msg
             .attachments
             .iter()
@@ -3003,6 +3042,89 @@ fn render_chat_message(
                 img_row = img_row.child(tile);
             }
             card = card.child(img_row);
+        }
+
+        // 1b. Inline rasterized SVG previews (click to open full artifact view; fallback -> card)
+        if !svg_inline_atts.is_empty() {
+            let mut svg_row = h_flex().flex_wrap().items_start().gap_2().pt_1();
+            for (svg_idx, att) in svg_inline_atts.iter().enumerate() {
+                let att_url = att.url.clone();
+                let att_name = att.name.clone();
+                let cached = state.cached_svg_previews.get(&att.url);
+                let id_key = msg_idx * 1000 + svg_idx;
+                let tile: AnyElement = match cached {
+                    Some(CachedSvgPreview::Ready { image, .. }) => {
+                        let open_url = att_url.clone();
+                        let open_name = att_name.clone();
+                        v_flex()
+                            .id(("chat-svg-thumb", id_key))
+                            .cursor_pointer()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.background)
+                            .overflow_hidden()
+                            .hover(|s| s.border_color(palette.primary))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_chat_artifact_full_view(
+                                    open_url.clone(),
+                                    open_name.clone(),
+                                    HtmlArtifactKind::Svg,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(hsla(0.0, 0.0, 1.0, 1.0))
+                                    .p_2()
+                                    .child(
+                                        img(image.clone())
+                                            .h(px(140.0))
+                                            .max_w(px(260.0))
+                                            .object_fit(ObjectFit::Contain),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1p5()
+                                    .border_t_1()
+                                    .border_color(palette.border)
+                                    .px_2()
+                                    .py_1()
+                                    .max_w(px(276.0))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .text_size(rems(0.7))
+                                            .text_color(palette.text_muted)
+                                            .truncate()
+                                            .child(att_name),
+                                    )
+                                    .child(pill_badge("SVG", PillTone::Info, &palette, None)),
+                            )
+                            .into_any_element()
+                    }
+                    _ => div()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.background)
+                        .px_3()
+                        .py_4()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(format!("{att_name} 미리보기 불러오는 중…"))
+                        .into_any_element(),
+                };
+                svg_row = svg_row.child(tile);
+            }
+            card = card.child(svg_row);
         }
 
         // 2. HTML / SVG artifact cards
@@ -4042,6 +4164,42 @@ mod tests {
         assert!(state.selected_conversation_id.is_none());
         assert!(state.new_draft_mode);
         assert_eq!(state.conversations.len(), 2);
+    }
+
+    #[test]
+    fn resolve_svg_inline_display_maps_states_and_clears_on_profile_switch() {
+        assert_eq!(
+            resolve_svg_inline_display(None),
+            SvgInlineDisplay::FallbackCard
+        );
+        assert_eq!(
+            resolve_svg_inline_display(Some(&CachedSvgPreview::Loading)),
+            SvgInlineDisplay::Loading
+        );
+        assert_eq!(
+            resolve_svg_inline_display(Some(&CachedSvgPreview::Fallback("bad svg".to_string()))),
+            SvgInlineDisplay::FallbackCard
+        );
+        let ready = CachedSvgPreview::Ready {
+            image: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                vec![0x89, b'P', b'N', b'G'],
+            )),
+            width: 100,
+            height: 80,
+        };
+        assert_eq!(
+            resolve_svg_inline_display(Some(&ready)),
+            SvgInlineDisplay::InlinePreview
+        );
+
+        let mut state = ChatViewState::default();
+        state
+            .cached_svg_previews
+            .insert("/api/chat/file?name=a.svg".to_string(), ready);
+        assert_eq!(state.cached_svg_previews.len(), 1);
+        state.reset_for_profile_switch();
+        assert!(state.cached_svg_previews.is_empty());
     }
 
     #[test]
