@@ -230,6 +230,16 @@ def _validate_global(st: dict, pm: dict, err: list[str], *, models_loader=None) 
              f"{', '.join(NOTIFICATION_PRIORITIES)} 중 하나여야 해요")
     else:
         err.append("global.notifications: 객체여야 해요")
+    ch = st.get("chat")
+    if isinstance(ch, dict):
+        need(not set(ch) - {"compact_min_tokens", "compact_idle_min"}, "global.chat",
+             "compact_min_tokens, compact_idle_min만 쓸 수 있어요")
+        need(_int(ch.get("compact_min_tokens"), 1_000, 2_000_000), "global.chat.compact_min_tokens",
+             "1,000~2,000,000 사이 정수여야 해요")
+        need(_int(ch.get("compact_idle_min"), 1, 1440), "global.chat.compact_idle_min",
+             "1~1440분 사이 정수여야 해요")
+    else:
+        err.append("global.chat: 객체여야 해요")
     need(_int((st.get("deploy") or {}).get("deploy_timeout_min"), 5, 240), "global.deploy.deploy_timeout_min",
          "5~240분 사이 정수여야 해요")
     gi = st.get("github_issues")

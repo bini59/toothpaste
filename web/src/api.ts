@@ -327,6 +327,20 @@ export async function postJson<T>(path: string, body: unknown): Promise<T> {
   if (!r.ok) throw new Error(j.error || "실패");
   return j as T;
 }
+/** PUT that returns the response body */
+export async function putJson<T>(path: string, body: unknown): Promise<T> {
+  const r = await apiFetch(path, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || "실패");
+  return j as T;
+}
+/** DELETE that returns the response body */
+export async function deleteJson<T>(path: string): Promise<T> {
+  const r = await apiFetch(path, { method: "DELETE" });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || "실패");
+  return j as T;
+}
 
 export async function clearAgentFallbackCooldown(
   provider?: string,

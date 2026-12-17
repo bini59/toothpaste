@@ -90,7 +90,7 @@ def old_repo_rules(st):
 RUNNER_KEYS = ("asana_enabled", "worktree_root", "clone_root", "branch_prefix", "agent_max_min", "agent_max_tool_calls",
                "agent_max_tokens", "milestone_tag", "agent_asana_write",
                "owner_name", "instance_name", "cors_origins", "lan_share", "theme", "agents", "agent_fallback", "agent_instructions", "update", "skills", "garden",
-               "notifications")
+               "notifications", "chat")
 
 
 def tp91(pm):

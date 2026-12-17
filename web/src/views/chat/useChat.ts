@@ -4,11 +4,11 @@ import { useActiveProfile } from "../../app/profiles";
 import { useStreamTopic } from "../../app/stream";
 import {
   chatStreamUrl,
-  deleteConversation,
   getConversations,
+  getMainConversation,
   getThread,
   markRead,
-  renameConversation,
+  resetConversation,
   sendMessage,
   stopConversation,
 } from "./api";
@@ -49,6 +49,11 @@ export function useChatConversations(projectId: string) {
   return useChatResource(read);
 }
 
+export function useMainConversation(projectId: string) {
+  const read = useCallback((signal: AbortSignal) => getMainConversation(projectId, signal), [projectId]);
+  return useChatResource(read);
+}
+
 function useReadReceipt(id: string, thread: ChatThread | null, onChanged: () => void) {
   const [visible, setVisible] = useState(() => document.visibilityState === "visible");
   const marked = useRef(0);
@@ -70,7 +75,7 @@ function useReadReceipt(id: string, thread: ChatThread | null, onChanged: () => 
   }, [id, onChanged, thread, visible]);
 }
 
-export function useChatThread(id: string, onChanged: () => void) {
+export function useChatThread(id: string, projectId: string, onChanged: () => void) {
   const profile = useActiveProfile();
   const profileKey = `${profile.id}|${profile.url}|${profile.token}`;
   const supportsFetchSse = evaluateServerCapabilities(profile.meta, {
@@ -239,8 +244,7 @@ export function useChatThread(id: string, onChanged: () => void) {
 
   return {
     thread, busy, compacting, liveTurn, reconnectStream, loadError, error, sending, send,
-    rename: (title: string) => act(() => renameConversation(id, title)),
     stop: () => act(() => stopConversation(id)),
-    remove: () => act(() => deleteConversation(id)),
+    reset: () => act(() => resetConversation(projectId, id)),
   };
 }

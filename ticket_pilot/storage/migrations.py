@@ -38,7 +38,11 @@ from ..domain import (
 )
 from .records import event, infer_notification_priority, meta_get, meta_set, now
 from .schema import (
+    CHAT_BTW_METRICS_TABLES,
+    CHAT_FTS_TABLE,
+    CHAT_FTS_TRIGGERS,
     GARDENER_TABLES,
+    PROJECT_MEMORY_TABLES,
     PROJECT_TABLES,
     PUSH_SUBSCRIPTION_TABLES,
     REVIEW_FINDINGS_TABLES,
@@ -126,7 +130,8 @@ _COLUMNS = {
                       "claude_session_id": "TEXT"},
     # TP-91: conversations belong to a project (several repos), not a repo
     # TP-103: read_id = the last assistant message the owner saw (unread = finished replies after it)
-    "chat_conversations": {"project_id": "TEXT", "read_id": "INTEGER"},
+    # TOOTHPASTE-480: is_main = 1 marks the project's single main conversation (0 = read-only archive)
+    "chat_conversations": {"project_id": "TEXT", "read_id": "INTEGER", "is_main": "INTEGER NOT NULL DEFAULT 0"},
     # TOOTHPASTE-123: metric token totals split into input / cache read / cache write / output (tokens = the sum).
     # Executions measured before the split are read again by metrics_usage.collect; split_unreadable = 1 once that
     # re-read found no session file or a different total (the row keeps its earlier total only). Review shares keep
@@ -214,7 +219,15 @@ _GARDENER_OBJECTS = frozenset(
 _PUSH_SUBSCRIPTION_OBJECTS = frozenset(
     re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", PUSH_SUBSCRIPTION_TABLES, re.I)
 )
+_PROJECT_MEMORY_OBJECTS = frozenset(
+    re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", PROJECT_MEMORY_TABLES, re.I)
+)
+_CHAT_BTW_METRICS_OBJECTS = frozenset(
+    re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", CHAT_BTW_METRICS_TABLES, re.I)
+)
+_CHAT_FTS_TRIGGER_NAMES = frozenset(name for name, _ in CHAT_FTS_TRIGGERS)
 _EVENTS_INDEXES = frozenset({"events_tick_id", "events_run_id"})
+_CHAT_MAIN_INDEX = "chat_conversations_project_main"
 
 
 def _ensure_tables(con, ddl_sql: str, objects: frozenset[str]):
@@ -244,6 +257,43 @@ def _ensure_gardener_tables(con):
 
 def _ensure_push_subscription_tables(con):
     _ensure_tables(con, PUSH_SUBSCRIPTION_TABLES, _PUSH_SUBSCRIPTION_OBJECTS)
+
+
+def _ensure_project_memory_tables(con):
+    _ensure_tables(con, PROJECT_MEMORY_TABLES, _PROJECT_MEMORY_OBJECTS)
+
+
+def _ensure_chat_btw_metrics_tables(con):
+    _ensure_tables(con, CHAT_BTW_METRICS_TABLES, _CHAT_BTW_METRICS_OBJECTS)
+
+
+def _chat_fts_ready(con) -> bool:
+    has_table = (
+        con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_messages_fts'").fetchone()
+        is not None
+    )
+    if not has_table:
+        return False
+    triggers = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+    return _CHAT_FTS_TRIGGER_NAMES <= triggers
+
+
+def _ensure_chat_fts(con):
+    """Create chat_messages_fts + sync triggers and backfill existing chat_messages (idempotent)."""
+    if _chat_fts_ready(con):
+        return
+    with _write(con):
+        if _chat_fts_ready(con):
+            return
+        con.execute(CHAT_FTS_TABLE)
+        for _, trigger_ddl in CHAT_FTS_TRIGGERS:
+            con.execute(trigger_ddl)
+        con.execute(
+            """INSERT INTO chat_messages_fts(rowid, text)
+               SELECT id, text FROM chat_messages
+               WHERE text IS NOT NULL AND role IN ('user', 'assistant')
+                 AND id NOT IN (SELECT rowid FROM chat_messages_fts)"""
+        )
 
 
 def _backfill_block_reason(con):
@@ -575,6 +625,8 @@ def migrate_schema(con, refresh_project_map):
     _ensure_review_findings_tables(con)
     _ensure_gardener_tables(con)
     _ensure_push_subscription_tables(con)
+    _ensure_project_memory_tables(con)
+    _ensure_chat_btw_metrics_tables(con)
     if next(_missing_columns(con), None) is not None:
         with _write(con):
             added = set()
@@ -583,11 +635,16 @@ def migrate_schema(con, refresh_project_map):
                 added.add((table, col))
             _backfill(con, added)
     existing_indexes = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-    if not _EVENTS_INDEXES <= existing_indexes:
+    if not (_EVENTS_INDEXES | {_CHAT_MAIN_INDEX}) <= existing_indexes:
         with _write(con):
             con.execute("CREATE INDEX IF NOT EXISTS events_tick_id ON events(tick_id)")
             con.execute("CREATE INDEX IF NOT EXISTS events_run_id ON events(run_id)")
+            con.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS chat_conversations_project_main "
+                "ON chat_conversations(project_id) WHERE is_main = 1"
+            )
     _migrate_constraints(con)
+    _ensure_chat_fts(con)
 
 
 def _backfill(con, added):

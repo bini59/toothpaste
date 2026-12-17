@@ -4,7 +4,10 @@ import { Select } from "../components/Select";
 import { Badge, Button, Card, cn } from "../ui";
 import { MetricChart } from "./metrics/MetricChart";
 import { MetricsDialog, MetricsStatus, MetricsTable } from "./metrics/MetricsTable";
-import { compactionTrend, fmt, periods, sum, tokens, type Compaction, type CompactionPeriod } from "./metrics/compactionData";
+import {
+  compactionTrend, fmt, pct, periods, sum, tokens,
+  type BtwMetrics, type Compaction, type CompactionPeriod, type CompactionsResponse, type ResetMetrics,
+} from "./metrics/compactionData";
 import { display } from "./metrics/weeklyData";
 
 const chartViews = ["압축 횟수", "토큰 추이"];
@@ -24,14 +27,14 @@ export function ChatCompactions() {
   const [summary, setSummary] = useState(0);
   const [chart, setChart] = useState(0);
   const [reload, setReload] = useState(0);
-  const [result, setResult] = useState<{ rows: Compaction[]; at: number } | null>(null);
+  const [result, setResult] = useState<{ rows: Compaction[]; resets?: ResetMetrics; btw?: BtwMetrics; at: number } | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
     void reload;
     let active = true;
     const at = Date.now();
-    getJson<{ rows: Compaction[] }>(`/api/chat/compactions?days=${days}`).then(
-      (data) => { if (active) setResult({ rows: data.rows, at }); },
+    getJson<CompactionsResponse>(`/api/chat/compactions?days=${days}`).then(
+      (data) => { if (active) setResult({ rows: data.rows, resets: data.resets, btw: data.btw, at }); },
       (err: Error) => { if (active) setError(err.message); },
     );
     return () => { active = false; };
@@ -67,14 +70,14 @@ export function ChatCompactions() {
           setReload((n) => n + 1);
         }}>다시 시도</Button>
       </> : !result ? <MetricsStatus text="압축 기록을 불러오는 중…" />
-        : <CompactionReport rows={result.rows} at={result.at} period={days} view={view}
+        : <CompactionReport rows={result.rows} resets={result.resets} btw={result.btw} at={result.at} period={days} view={view}
             summary={summary} onSummary={setSummary} chart={chart} onChart={setChart} />}
     </>
   );
 }
 
-function CompactionReport({ rows, at, period, view, summary, onSummary, chart, onChart }: {
-  rows: Compaction[]; at: number; period: CompactionPeriod; view: "trends" | "records";
+function CompactionReport({ rows, resets, btw, at, period, view, summary, onSummary, chart, onChart }: {
+  rows: Compaction[]; resets?: ResetMetrics; btw?: BtwMetrics; at: number; period: CompactionPeriod; view: "trends" | "records";
   summary: number; onSummary: (index: number) => void; chart: number; onChart: (index: number) => void;
 }) {
   const trend = useMemo(() => compactionTrend(rows, period, at), [rows, period, at]);
@@ -83,6 +86,19 @@ function CompactionReport({ rows, at, period, view, summary, onSummary, chart, o
   const missingCost = rows.filter((row) => row.cost_tokens === null).length;
   const missingEstimate = rows.filter((row) => row.net_savings_tokens === null).length;
   const missingNoFollowup = noFollowup.filter((row) => row.cost_tokens === null).length;
+  const resetTotal = resets?.total ?? 0;
+  const resetManual = resets?.manual ?? 0;
+  const resetAuto = resets?.auto ?? 0;
+  const resetAvg = resets?.avg_before_context_tokens ?? null;
+  const btwTotal = btw?.total ?? 0;
+  const btwFork = btw?.fork ?? 0;
+  const btwLight = btw?.lightweight ?? 0;
+  const btwValue = btwTotal > 0
+    ? `포크 ${pct(btw?.fork_ratio ?? null)} · 폴백 ${pct(btw?.lightweight_ratio ?? null)}`
+    : "0회";
+  const btwDetail = btwTotal > 0
+    ? `총 ${fmt.format(btwTotal)}회 (포크 ${fmt.format(btwFork)} · 폴백 ${fmt.format(btwLight)}) · 토큰 ${tokens(btw?.total_tokens ?? null)} (캐시 제외 ${tokens(btw?.non_cache_tokens ?? null)})`
+    : "포크 0회 · 초경량 폴백 0회";
   const cards = [
     { label: "압축 횟수", value: `${fmt.format(rows.length)}회`,
       detail: `성공 ${fmt.format(rows.length - failures)}회 · 실패 ${fmt.format(failures)}회` },
@@ -92,6 +108,9 @@ function CompactionReport({ rows, at, period, view, summary, onSummary, chart, o
       detail: missingEstimate ? `토큰 · 추정 불가 ${fmt.format(missingEstimate)}회` : "토큰" },
     { label: "후속 대화 없음", value: `${fmt.format(noFollowup.length)}회`,
       detail: `비용 ${tokens(sum(noFollowup, "cost_tokens"))} 토큰${missingNoFollowup ? ` · 미기록 ${fmt.format(missingNoFollowup)}회` : ""}` },
+    { label: "세션 리셋", value: `${fmt.format(resetTotal)}회`,
+      detail: `수동 ${fmt.format(resetManual)}회 · 자동 ${fmt.format(resetAuto)}회${resetAvg !== null ? ` · 리셋 전 평균 ${tokens(resetAvg)} 토큰` : ""}` },
+    { label: "/btw 포크 · 폴백", value: btwValue, detail: btwDetail },
   ];
   const bucket = period === "all" ? "월별" : period === "90" ? "주별" : "일별";
 
@@ -102,7 +121,7 @@ function CompactionReport({ rows, at, period, view, summary, onSummary, chart, o
           onChange={(e) => onSummary(Number(e.target.value))}>
           {cards.map((card, i) => <option key={card.label} value={i}>{card.label}</option>)}
         </Select>
-        <div className="grid gap-3 lg:grid-cols-4">
+        <div className="grid gap-3 lg:grid-cols-3">
           {cards.map((card, i) => (
             <Card key={card.label} className={cn("min-w-0 p-3 lg:block", summary !== i && "hidden")}>
               <h2 className="text-sm font-semibold text-text-muted">{card.label}</h2>

@@ -327,7 +327,7 @@ class AttachTest(unittest.TestCase):
         self._claude_history("2026-11-18T12:00:00+00:00", 120_000)
         with mock.patch.object(CH, "now", return_value="2026-11-18T12:50:00+00:00"), \
              mock.patch.object(CH, "project_map", wraps=CH.project_map) as projects:
-            for context in (None, 99_999):
+            for context in (None, CH.COMPACT_MIN_TOKENS - 1):
                 with self.subTest(context=context):
                     self.con.execute("""INSERT INTO chat_messages(conversation_id,role,text,context_tokens)
                                         VALUES(?,'assistant','latest reply',?)""", (self.id, context))
@@ -431,7 +431,7 @@ class AttachTest(unittest.TestCase):
                           report["net_savings_tokens"]), (80, 2, 2, 130))
 
     def test_compaction_baseline_includes_failed_resumed_turn_with_usage(self):
-        self._claude_history("2026-11-18T12:00:00+00:00", 99_999)
+        self._claude_history("2026-11-18T12:00:00+00:00", CH.COMPACT_MIN_TOKENS - 1)
         self.con.execute("""INSERT INTO chat_messages(conversation_id,role,text,failed,handle,context_tokens)
                             VALUES(?,'assistant','stopped',1,'1 /tmp/stop.log',110000)""", (self.id,))
         self.con.execute("""INSERT INTO chat_messages(conversation_id,role,text,failed)
@@ -447,7 +447,7 @@ class AttachTest(unittest.TestCase):
         self._claude_history("2026-11-18T12:00:00+00:00", 120_000)
         self.con.executemany("""INSERT INTO chat_messages(conversation_id,role,text,failed,claude_session_id,context_tokens)
                                 VALUES(?,'assistant','failed',1,?,?)""",
-                             [(self.id, "old", 99_999), (self.id, "other", 120_000)])
+                             [(self.id, "old", CH.COMPACT_MIN_TOKENS - 1), (self.id, "other", 120_000)])
         self.con.commit()
         with mock.patch.object(CH, "now", return_value="2026-11-18T12:50:00+00:00"):
             CH.compact_idle(self.con)

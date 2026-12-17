@@ -3463,7 +3463,31 @@ async fn monitoring_system_jobs_history_and_guide_api_round_trip() {
                         "turns": 0,
                         "measured": 0
                     }
-                ]
+                ],
+                "resets": {
+                    "total": 3,
+                    "manual": 2,
+                    "auto": 1,
+                    "avg_before_context_tokens": 42000
+                },
+                "btw": {
+                    "total": 4,
+                    "fork": 3,
+                    "lightweight": 1,
+                    "failed": 0,
+                    "fork_ratio": 0.75,
+                    "lightweight_ratio": 0.25,
+                    "measured": 4,
+                    "total_tokens": 9200,
+                    "fork_tokens": 8400,
+                    "lightweight_tokens": 800,
+                    "cache_read_tokens": 7500,
+                    "fork_cache_read_tokens": 7500,
+                    "lightweight_cache_read_tokens": 0,
+                    "non_cache_tokens": 1700,
+                    "fork_non_cache_tokens": 900,
+                    "lightweight_non_cache_tokens": 800
+                }
             }),
         ),
         ("GET", "/api/events") => MockReply::json(
@@ -3661,6 +3685,22 @@ async fn monitoring_system_jobs_history_and_guide_api_round_trip() {
         .await
         .expect("fetch_chat_compactions");
     assert_eq!(compactions.rows.len(), 2);
+    let resets = compactions.resets.as_ref().expect("resets metrics");
+    assert_eq!(resets.total, 3);
+    assert_eq!(resets.manual, 2);
+    assert_eq!(resets.auto, 1);
+    assert_eq!(resets.avg_before_context_tokens, Some(42_000));
+    let btw = compactions.btw.as_ref().expect("btw metrics");
+    assert_eq!(btw.total, 4);
+    assert_eq!(btw.fork, 3);
+    assert_eq!(btw.lightweight, 1);
+    assert_eq!(btw.fork_ratio, Some(0.75));
+    assert_eq!(btw.total_tokens, Some(9_200));
+    assert_eq!(btw.non_cache_tokens, Some(1_700));
+    let legacy_comp: tp_core::ChatCompactionsResponse =
+        serde_json::from_str(r#"{"rows":[]}"#).expect("legacy compactions json");
+    assert!(legacy_comp.resets.is_none());
+    assert!(legacy_comp.btw.is_none());
     let csum = tp_core::summarize_compactions(&compactions.rows);
     assert_eq!(csum.total, 2);
     assert_eq!(csum.successes, 2);
@@ -5246,4 +5286,302 @@ async fn agent_fallback_clear_cooldown_posts_single_and_all() {
     assert_eq!(b1, serde_json::json!({}));
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn chat_main_memory_search_reset_and_btw_client_endpoints() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tp_core::{
+        ChatBtwPromoteRequest, ChatBtwStreamEvent, ChatLiveTurn, PROJECT_MEMORY_MAX_CHARS,
+        SearchSnippetPart, parse_search_snippet_highlights,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let recorded: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_srv = recorded.clone();
+
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let recorded_conn = recorded_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut lines = raw.split("\r\n");
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let body = raw
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b.to_string())
+                    .unwrap_or_default();
+                recorded_conn
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), body));
+
+                let (status, content_type, resp_body) = match (method.as_str(), path.as_str()) {
+                    ("GET", p) if p.starts_with("/api/chat/main?") => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"conversation":{"id":"c-main-1","repo":"app","project_id":"p1","title":"App","created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-17T00:00:00Z","is_main":true}}"#
+                            .to_string(),
+                    ),
+                    ("GET", p) if p.starts_with("/api/chat/memory?") => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"project_id":"p1","content":"remember this","updated_at":"2026-12-17T00:00:00Z","updated_by":"owner","max_length":4000}"#
+                            .to_string(),
+                    ),
+                    ("PUT", "/api/chat/memory") => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"ok":true,"project_id":"p1","content":"updated memory","updated_at":"2026-12-17T01:00:00Z","updated_by":"owner","max_length":4000}"#
+                            .to_string(),
+                    ),
+                    ("GET", p) if p.starts_with("/api/chat/search?") => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"project_id":"p1","query":"deploy","results":[{"message_id":42,"conversation_id":"c-arch-1","conversation_title":"Old chat","project_id":"p1","role":"assistant","snippet":"run <mark>deploy</mark> script","ts":"2026-12-10T00:00:00Z","is_main":false,"is_archive":true}]}"#
+                            .to_string(),
+                    ),
+                    ("POST", "/api/chat/reset") => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"ok":true,"id":"c-main-1","message_id":99,"conversation":{"id":"c-main-1","repo":"app","project_id":"p1","title":"App","created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-17T01:05:00Z","is_main":true}}"#
+                            .to_string(),
+                    ),
+                    ("POST", "/api/chat/btw/send") => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"ok":true,"thread_id":"btw-123","message_id":2,"mode":"fork","reason":"warm_cache"}"#
+                            .to_string(),
+                    ),
+                    ("GET", p) if p.starts_with("/api/chat/btw/stream?") => (
+                        "200 OK",
+                        "text/event-stream; charset=utf-8",
+                        concat!(
+                            "event: ready\n",
+                            "data: {\"thread_id\":\"btw-123\",\"project_id\":\"p1\",\"mode\":\"fork\",\"message_id\":2,\"turn\":2,\"agent\":\"claude\",\"running\":true,\"since\":\"2026-12-17T01:06:00Z\",\"messages\":[{\"id\":1,\"role\":\"user\",\"text\":\"quick q\",\"ts\":\"2026-12-17T01:06:00Z\",\"failed\":false,\"attachments\":[]}],\"text\":\"\",\"tools\":[],\"log\":\"\"}\n\n",
+                            "event: delta\n",
+                            "data: {\"thread_id\":\"btw-123\",\"message_id\":2,\"turn\":2,\"text\":\"Quick \"}\n\n",
+                            "event: delta\n",
+                            "data: {\"thread_id\":\"btw-123\",\"message_id\":2,\"turn\":2,\"text\":\"answer\"}\n\n",
+                            "event: done\n",
+                            "data: {\"thread_id\":\"btw-123\",\"message_id\":2,\"turn\":2,\"status\":\"completed\",\"failed\":false,\"message\":{\"id\":2,\"role\":\"assistant\",\"text\":\"Quick answer\",\"ts\":\"2026-12-17T01:06:01Z\",\"failed\":false,\"attachments\":[]},\"messages\":[{\"id\":1,\"role\":\"user\",\"text\":\"quick q\",\"ts\":\"2026-12-17T01:06:00Z\",\"failed\":false,\"attachments\":[]},{\"id\":2,\"role\":\"assistant\",\"text\":\"Quick answer\",\"ts\":\"2026-12-17T01:06:01Z\",\"failed\":false,\"attachments\":[]}]}\n\n"
+                        )
+                        .to_string(),
+                    ),
+                    ("POST", "/api/chat/btw/stop") => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"ok":true,"thread_id":"btw-123"}"#.to_string(),
+                    ),
+                    ("DELETE", p) if p.starts_with("/api/chat/btw?") => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"ok":true,"thread_id":"btw-123"}"#.to_string(),
+                    ),
+                    ("POST", "/api/chat/btw/promote") => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"ok":true,"project_id":"p1","content":"updated memory\n\nQuick answer","updated_at":"2026-12-17T01:07:00Z","updated_by":"owner","max_length":4000,"truncated":false}"#
+                            .to_string(),
+                    ),
+                    _ => (
+                        "404 Not Found",
+                        "application/json",
+                        r#"{"error":"not found"}"#.to_string(),
+                    ),
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let client = TpClient::new(ApiClientConfig {
+        base_url: format!("http://{addr}"),
+        token: None,
+    })
+    .unwrap();
+
+    let main_conv = client.fetch_main_conversation("p1").await.unwrap();
+    assert_eq!(main_conv.conversation.id, "c-main-1");
+    assert!(main_conv.conversation.is_main);
+
+    let mem = client.fetch_project_memory("p1").await.unwrap();
+    assert_eq!(mem.content, "remember this");
+    assert_eq!(mem.max_length, PROJECT_MEMORY_MAX_CHARS);
+
+    let saved = client
+        .save_project_memory("p1", "updated memory")
+        .await
+        .unwrap();
+    assert!(saved.ok);
+    assert_eq!(saved.content, "updated memory");
+
+    let search = client
+        .search_chat_messages("p1", "deploy", Some(10))
+        .await
+        .unwrap();
+    assert_eq!(search.results.len(), 1);
+    assert_eq!(search.results[0].conversation_id, "c-arch-1");
+    assert!(search.results[0].is_archive);
+    let parts = parse_search_snippet_highlights(&search.results[0].snippet);
+    assert_eq!(
+        parts,
+        vec![
+            SearchSnippetPart {
+                text: "run ".to_string(),
+                highlighted: false
+            },
+            SearchSnippetPart {
+                text: "deploy".to_string(),
+                highlighted: true
+            },
+            SearchSnippetPart {
+                text: " script".to_string(),
+                highlighted: false
+            },
+        ]
+    );
+
+    let reset = client
+        .reset_chat_session(Some("p1"), Some("c-main-1"))
+        .await
+        .unwrap();
+    assert!(reset.ok);
+    assert_eq!(reset.message_id, 99);
+
+    let btw_sent = client
+        .send_btw_message(Some("p1"), None, "quick q", &[])
+        .await
+        .unwrap();
+    assert!(btw_sent.ok);
+    assert_eq!(btw_sent.thread_id, "btw-123");
+    assert_eq!(btw_sent.mode, "fork");
+
+    let mut btw_stream = client
+        .connect_btw_stream("btw-123", Some(2))
+        .await
+        .unwrap();
+    let mut live = ChatLiveTurn::default();
+    let mut done_event = None;
+    while let Some(ev) = btw_stream.next_event().await {
+        let ev = ev.unwrap();
+        match &ev {
+            ChatBtwStreamEvent::Done(done) => {
+                done_event = Some(done.clone());
+                break;
+            }
+            _ => {
+                live.apply_btw_event(&ev);
+            }
+        }
+    }
+    assert_eq!(live.text, "Quick answer");
+    let done = done_event.expect("btw done event");
+    assert_eq!(done.status, "completed");
+    assert_eq!(done.messages.len(), 2);
+
+    let stopped = client.stop_btw("btw-123").await.unwrap();
+    assert!(stopped.ok);
+
+    let promoted = client
+        .promote_btw(&ChatBtwPromoteRequest {
+            thread_id: Some("btw-123".to_string()),
+            message_id: Some(2),
+            project: Some("p1".to_string()),
+            text: None,
+            mode: Some("append".to_string()),
+        })
+        .await
+        .unwrap();
+    assert!(promoted.ok);
+    assert!(!promoted.truncated);
+    assert!(promoted.content.contains("Quick answer"));
+
+    let deleted = client.delete_btw("btw-123").await.unwrap();
+    assert!(deleted.ok);
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 10);
+    assert_eq!(reqs[0].0, "GET");
+    assert!(reqs[0].1.starts_with("/api/chat/main?project=p1"));
+    assert_eq!(reqs[1].0, "GET");
+    assert!(reqs[1].1.starts_with("/api/chat/memory?project=p1"));
+    assert_eq!(reqs[2].0, "PUT");
+    assert_eq!(reqs[2].1, "/api/chat/memory");
+    assert_eq!(reqs[3].0, "GET");
+    assert!(reqs[3].1.contains("q=deploy") && reqs[3].1.contains("limit=10"));
+    assert_eq!(reqs[4].0, "POST");
+    assert_eq!(reqs[4].1, "/api/chat/reset");
+    assert_eq!(reqs[5].0, "POST");
+    assert_eq!(reqs[5].1, "/api/chat/btw/send");
+    assert_eq!(reqs[6].0, "GET");
+    assert!(reqs[6].1.contains("thread_id=btw-123") && reqs[6].1.contains("message_id=2"));
+    assert_eq!(reqs[7].0, "POST");
+    assert_eq!(reqs[7].1, "/api/chat/btw/stop");
+    assert_eq!(reqs[8].0, "POST");
+    assert_eq!(reqs[8].1, "/api/chat/btw/promote");
+    assert_eq!(reqs[9].0, "DELETE");
+    assert_eq!(reqs[9].1, "/api/chat/btw?thread_id=btw-123");
+
+    server_handle.abort();
+}
+
+#[test]
+fn chat_reset_alignment_btw_command_and_archive_helpers() {
+    use tp_core::{
+        ChatBubbleAlignment, Conversation, archived_conversations, chat_bubble_alignment,
+        parse_btw_command,
+    };
+    assert_eq!(chat_bubble_alignment("reset"), ChatBubbleAlignment::Center);
+    assert_eq!(
+        chat_bubble_alignment("compaction"),
+        ChatBubbleAlignment::Center
+    );
+    assert_eq!(chat_bubble_alignment("user"), ChatBubbleAlignment::End);
+    assert_eq!(
+        chat_bubble_alignment("assistant"),
+        ChatBubbleAlignment::Start
+    );
+
+    assert_eq!(parse_btw_command("/btw"), Some(""));
+    assert_eq!(parse_btw_command("  /btw  "), Some(""));
+    assert_eq!(parse_btw_command("/btw what is this?"), Some("what is this?"));
+    assert_eq!(parse_btw_command("/btw\nmultiline"), Some("multiline"));
+    assert_eq!(parse_btw_command("/btwx foo"), None);
+    assert_eq!(parse_btw_command("hello /btw world"), None);
+
+    let convs = vec![
+        Conversation {
+            id: "main".to_string(),
+            is_main: true,
+            ..Conversation::default()
+        },
+        Conversation {
+            id: "old-1".to_string(),
+            is_main: false,
+            ..Conversation::default()
+        },
+    ];
+    let archives = archived_conversations(&convs);
+    assert_eq!(archives.len(), 1);
+    assert_eq!(archives[0].id, "old-1");
 }

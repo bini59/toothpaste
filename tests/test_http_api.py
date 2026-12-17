@@ -382,7 +382,11 @@ class DashboardHTTPTest(unittest.TestCase):
         ):
             with self.subTest(method=method, path=path):
                 self.assertEqual(self.call(method, path)[:2], (404, {"error": "not found"}))
-        self.assertEqual(self.call("GET", "/api/chat/compactions?")[:2], (200, {"rows": []}))
+        status, body, _ = self.call("GET", "/api/chat/compactions?")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["rows"], [])
+        self.assertEqual(body["resets"]["total"], 0)
+        self.assertEqual(body["btw"]["total"], 0)
         self.assertEqual(self.call("GET", "/api/onboard/clone?id=bad")[:2], (404, {"error": "not found"}))
 
     def test_mcp_crud_uses_native_files_and_hides_values(self):

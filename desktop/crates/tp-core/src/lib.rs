@@ -62,14 +62,15 @@ pub use chat::{
     ChatLiveTurn, ChatScrollAction, ChatScrollTracker, ChatStreamConnection, ChatStreamPhase,
     ChatStreamTool, ChatThreadSyncAction, ChatToolStatus, ConversationDateGroup,
     ConversationGroupSection, DraftAttachment, HTML_ARTIFACT_MAX_BYTES, HtmlArtifactKind,
-    MarkdownSegment, active_turn_role, apply_done_to_thread, build_artifact_preview_html,
+    MarkdownSegment, PROJECT_MEMORY_MAX_CHARS, SearchSnippetPart, active_turn_role,
+    apply_done_to_thread, archived_conversations, build_artifact_preview_html,
     build_chat_send_files, chat_bubble_alignment, classify_conversation_date_group,
     conversation_matches_query, encode_base64, filter_and_group_conversations,
     format_artifact_size, has_web_only_features, html_artifact_kind, infer_content_type,
     is_html_artifact_attachment, is_html_artifact_code, is_image_filename, is_timeline_near_bottom,
-    latest_readable_assistant_message_id, new_chat_repo_path_ok, parse_markdown_segments,
-    plan_chat_thread_sync, project_supports_new_chat_repo_picker, resolve_new_chat_repo,
-    validate_draft_attachments,
+    latest_readable_assistant_message_id, new_chat_repo_path_ok, parse_btw_command,
+    parse_markdown_segments, parse_search_snippet_highlights, plan_chat_thread_sync,
+    project_supports_new_chat_repo_picker, resolve_new_chat_repo, validate_draft_attachments,
 };
 pub use client::TpClient;
 pub use error::CoreError;
@@ -106,8 +107,8 @@ pub use milestone::{
     short_milestone_repo,
 };
 pub use monitoring::{
-    CONFIG_HISTORY_PAGE_SIZE, CORE_OVERVIEW_SPECS, ChatCompactionRow, ChatCompactionsResponse,
-    CiMeasureRowSpec, CiPeriod, CiStats, CiWorkflow, CompactionBucket, CompactionPeriod,
+    CONFIG_HISTORY_PAGE_SIZE, CORE_OVERVIEW_SPECS, ChatBtwMetrics, ChatCompactionRow,
+    ChatCompactionsResponse, ChatResetMetrics, CiMeasureRowSpec, CiPeriod, CiStats, CiWorkflow, CompactionBucket, CompactionPeriod,
     CompactionSummary, ConfigHistoryFilter, ConfigHistoryKind, ConfigHistoryPage,
     ConfigHistoryResponse, ConfigHistoryRow, EventRow, EventsResponse, GuideResponse, GuideSection,
     HistoryDateRange, METRICS_COMPARE_TOOLS, MetricComparison, MetricCounts, MetricMarkRequest,
@@ -193,7 +194,8 @@ pub use settings::{
     repo_dependency_candidates, serialize_repo_draft, validate_notion_filters,
 };
 pub use sse::{
-    ChatStream, DashboardStream, SseParser, SseStream, parse_chat_event, parse_dashboard_event,
+    ChatBtwStream, ChatStream, DashboardStream, SseParser, SseStream, parse_btw_event,
+    parse_chat_event, parse_dashboard_event,
 };
 pub use types::*;
 pub use updater::{
