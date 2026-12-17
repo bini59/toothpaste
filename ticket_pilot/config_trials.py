@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import agent_fallback
 from . import checks as K
 from . import config_runtime
 from . import config_store
@@ -160,6 +161,7 @@ def _api_state(con, *, backup_dir_fn=None) -> dict:
     bdir = (backup_dir if backup_dir_fn is None else backup_dir_fn)()
     return {"config": v, "read_only": list(READ_ONLY), "modes": list(MODES),
             "merges": list(MERGES), "versions": list(VERSIONS), "agents": list(AGENTS),
+            "agent_fallback": agent_fallback.status(con),
             "notification_priorities": list(NOTIFICATION_PRIORITIES),
             "agent_efforts": {k: list(v) for k, v in AGENT_EFFORTS.items()},
             "check_runs": check_runs(con), "projects": known,

@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
+from . import agent_fallback
 from . import notion_tickets
 from . import runner as R
 from .config_runtime import project_map, settings
@@ -34,7 +35,7 @@ from .project_layout import project_layout
 from .runtime import DATA, ROOT
 from .storage.db import db
 from .storage.migrations import UNSORTED
-from .storage.records import now
+from .storage.records import event, meta_get, meta_set, now
 
 _CORE_DB = db
 
@@ -406,6 +407,46 @@ def _previous_result(con, ident: str):
                           AND failed=0 AND text IS NOT NULL ORDER BY id DESC LIMIT 1""", (ident,)).fetchone()
 
 
+def _provider_handoff_context(con, ident: str, old_tool: str | None, new_tool: str,
+                              *, before_id: int | None = None, limit: int = SUMMARY_LIMIT) -> str | None:
+    """Build a bounded handoff context from recent conversation turns when switching chat providers."""
+    clause = " AND id < ?" if before_id is not None else ""
+    params = (ident, before_id) if before_id is not None else (ident,)
+    compaction = con.execute(
+        f"""SELECT id, text FROM chat_messages WHERE conversation_id=? AND role='compaction'
+            AND failed=0 AND text IS NOT NULL{clause} ORDER BY id DESC LIMIT 1""",
+        params,
+    ).fetchone()
+    after_clause = " AND id > ?" if compaction else ""
+    msg_params = (ident, *([before_id] if before_id is not None else []), *([compaction["id"]] if compaction else []))
+    rows = con.execute(
+        f"""SELECT role, text FROM chat_messages WHERE conversation_id=? AND role IN ('user', 'assistant')
+            AND failed=0 AND text IS NOT NULL{clause}{after_clause} ORDER BY id DESC LIMIT 12""",
+        msg_params,
+    ).fetchall()
+    parts: list[str] = []
+    if compaction and (compaction["text"] or "").strip():
+        parts.append(f"Summary:\n{compaction['text'].strip()}")
+    recent: list[str] = []
+    for r in reversed(rows):
+        body = (r["text"] or "").strip()
+        if not body:
+            continue
+        label = "User" if r["role"] == "user" else "Assistant"
+        if len(body) > 1200:
+            body = body[:1200] + "…"
+        recent.append(f"{label}: {body}")
+    if recent:
+        parts.append("\n\n".join(recent))
+    if not parts:
+        return None
+    joined = "\n\n".join(parts)
+    if len(joined) > limit:
+        joined = "…" + joined[-limit:]
+    prev_label = old_tool or "previous"
+    return f"Earlier conversation handoff (switched agent provider {prev_label} -> {new_tool}; background only):\n{joined}"
+
+
 def send(ident: str, text: str, files: list | None = None) -> int:
     """Records the owner's message (and its attachments, see _save) and starts the agent turn; returns the assistant
     message id."""
@@ -422,7 +463,18 @@ def send(ident: str, text: str, files: list | None = None) -> int:
     _finalize_ids(con, [ident])
     _check_idle(con, ident)  # checked again under the lock; this one skips the upload
     agent = p["repos"][0]["agent_conf"]
-    tool = R.resolve(agent)["tool"]
+    primary_tool = R.resolve(agent)["tool"]
+    fb = agent_fallback.select_provider(con, primary_tool)
+    if fb.exhausted:
+        wait_msg = "모든 에이전트 제공사가 한도에 도달했어요"
+        if fb.earliest_reset:
+            wait_msg += f" (가장 빠른 복귀 시각: {fb.earliest_reset})"
+        event(con, "agent_fallback_exhausted", wait_msg,
+              data={"conversation_id": ident, "earliest_reset": fb.earliest_reset, "reason": fb.reason})
+        con.commit()
+        raise SystemExit(wait_msg)
+    tool = fb.provider if fb.switched and fb.provider else primary_tool
+    launch_agent = {"tool": tool} if fb.switched and fb.provider else agent
     prepared = _prepare_files(files or [])
     with _attachment_transaction(con) as rollback:
         c = _conv(con, ident)
@@ -441,6 +493,7 @@ def send(ident: str, text: str, files: list | None = None) -> int:
                         (title_of(text or " ".join(a["name"] for a in atts)), ident))
         con.execute("INSERT INTO chat_messages(conversation_id,role,text,ts,attachments) VALUES(?,?,?,?,?)",
                     (ident, "user", text, now(), json.dumps(atts, ensure_ascii=False) if atts else None))
+        user_msg_id = con.execute("SELECT last_insert_rowid()").fetchone()[0]
         con.execute("INSERT INTO chat_messages(conversation_id,role,ts,compaction_id) VALUES(?,?,?,?)",
                     (ident, "assistant", now(), compaction_id))
         turn = con.execute("SELECT last_insert_rowid()").fetchone()[0]
@@ -455,10 +508,14 @@ def send(ident: str, text: str, files: list | None = None) -> int:
     if handoff:
         msg = (f"Earlier chat summary (background only):\n{handoff['text']}\n\n"
                f"Current user message:\n{msg}")
+    elif not resume and c["tool"] and c["tool"] != tool:
+        switch_handoff = _provider_handoff_context(con, ident, c["tool"], tool, before_id=user_msg_id)
+        if switch_handoff:
+            msg = f"{switch_handoff}\n\nCurrent user message:\n{msg}"
     images = [str(_dir(ident).resolve() / a["file"]) for a in atts if a["type"] in IMAGES]
     dirs = [r["path"] for r in p["repos"][1:] if r["path_ok"]]
     try:
-        handle = R.launch(p["path"], msg if resume else prompt(p, msg), f"chat-{p['id']}-{ident}", agent=agent,
+        handle = R.launch(p["path"], msg if resume else prompt(p, msg), f"chat-{p['id']}-{ident}", agent=launch_agent,
                           resume=resume, split_stderr=True, images=images, add_dirs=dirs, chat_turn=(ident, turn),
                           repo=p["repo"], stream_events=True)
     except Exception as e:  # noqa: BLE001
@@ -470,8 +527,90 @@ def send(ident: str, text: str, files: list | None = None) -> int:
     if not resume:
         con.execute("UPDATE chat_conversations SET session=NULL, tool=?, repo=?, project_id=? WHERE id=?",
                     (tool, p["repo"], p["id"], ident))
+    if fb.switched and fb.provider:
+        meta_set(con, f"chat_fallback_tried:{turn}", [primary_tool, fb.provider])
+        agent_fallback.record_fallback_event(
+            con, primary_tool, fb.provider, fb.reason or "preflight",
+            scope="chat", extra={"conversation_id": ident, "turn_id": turn},
+        )
     con.commit()
     return turn
+
+
+def _retry_chat_fallback(con, row) -> tuple[bool, str | None]:
+    """On rate-limit failure, cooldown failed provider and retry the turn once on the next provider."""
+    is_rl, rl_code, reset_dt = agent_fallback.detect_rate_limit_handle(row["handle"])
+    if not is_rl:
+        return False, None
+    ident = row["conversation_id"]
+    conv_row = con.execute("SELECT * FROM chat_conversations WHERE id=?", (ident,)).fetchone()
+    if not conv_row:
+        return False, None
+    c = dict(conv_row)
+    failed_tool = R.settings_of(row["handle"]).get("agent") or c.get("tool") or R.resolve(None)["tool"]
+    agent_fallback.set_cooldown(con, failed_tool, until=reset_dt, reason=rl_code or "rate_limit")
+    tried_key = f"chat_fallback_tried:{row['id']}"
+    tried = list(meta_get(con, tried_key) or [])
+    if failed_tool not in tried:
+        tried.append(failed_tool)
+    fb = agent_fallback.select_provider(
+        con, failed_tool, exclude=set(tried), force_switch=True, reason=rl_code or "rate_limit"
+    )
+    if fb.switched and fb.provider:
+        try:
+            p = _focus(_project(_owner(c, _layout())), c["repo"])
+        except SystemExit:
+            return False, None
+        if not p["repo"] or not p["path_ok"]:
+            return False, None
+        user_row = con.execute(
+            "SELECT id, text, attachments FROM chat_messages WHERE conversation_id=? AND role='user' AND id < ? ORDER BY id DESC LIMIT 1",
+            (ident, row["id"]),
+        ).fetchone()
+        if not user_row:
+            return False, None
+        atts = json.loads(user_row["attachments"] or "[]")
+        msg = with_files(user_row["text"] or "", ident, atts)
+        switch_handoff = _provider_handoff_context(con, ident, failed_tool, fb.provider, before_id=user_row["id"])
+        if switch_handoff:
+            msg = f"{switch_handoff}\n\nCurrent user message:\n{msg}"
+        images = [str(_dir(ident).resolve() / a["file"]) for a in atts if a["type"] in IMAGES]
+        dirs = [r["path"] for r in p["repos"][1:] if r["path_ok"]]
+        # Claim this failed handle atomically so concurrent _finalize callers cannot launch duplicate retries.
+        claimed = con.execute(
+            "UPDATE chat_messages SET handle=NULL WHERE id=? AND text IS NULL AND handle=?",
+            (row["id"], row["handle"]),
+        )
+        if not claimed.rowcount:
+            return True, None
+        con.commit()
+        try:
+            new_handle = R.launch(
+                p["path"], prompt(p, msg), f"chat-{p['id']}-{ident}",
+                agent={"tool": fb.provider}, resume=None, split_stderr=True,
+                images=images, add_dirs=dirs, chat_turn=(ident, row["id"]),
+                repo=p["repo"], stream_events=True,
+            )
+        except Exception:  # noqa: BLE001
+            con.execute("UPDATE chat_messages SET handle=? WHERE id=? AND text IS NULL AND handle IS NULL",
+                        (row["handle"], row["id"]))
+            return False, None
+        tried.append(fb.provider)
+        meta_set(con, tried_key, tried)
+        con.execute("UPDATE chat_messages SET handle=? WHERE id=? AND text IS NULL AND handle IS NULL",
+                    (new_handle, row["id"]))
+        con.execute("UPDATE chat_conversations SET session=NULL, tool=?, repo=?, project_id=? WHERE id=?",
+                    (fb.provider, p["repo"], p["id"], ident))
+        agent_fallback.record_fallback_event(
+            con, failed_tool, fb.provider, rl_code or "rate_limit",
+            scope="chat_retry", extra={"conversation_id": ident, "turn_id": row["id"]},
+        )
+        return True, None
+    con.execute("DELETE FROM meta WHERE k=?", (tried_key,))
+    if fb.exhausted:
+        reset_note = f" (가장 빠른 복귀 시각: {fb.earliest_reset})" if fb.earliest_reset else ""
+        return False, f"(모든 에이전트 제공사가 한도에 도달했어요{reset_note})"
+    return False, None
 
 
 def _finalize(con, row) -> None:
@@ -490,7 +629,15 @@ def _finalize(con, row) -> None:
         # The agent may have attached its entire reply after the poll fetched this row.
         files = con.execute("SELECT attachments FROM chat_messages WHERE id=?", (row["id"],)).fetchone()
         failed = not (files and json.loads(files["attachments"] or "[]"))
-    if not reply and failed:
+    exhausted_msg: str | None = None
+    if failed and not was_stopped(row["handle"]) and agent_fallback.is_enabled():
+        retried, exhausted_msg = _retry_chat_fallback(con, row)
+        if retried:
+            return
+    if exhausted_msg:
+        err = _tail(row["handle"], 1500).strip()
+        reply = f"{exhausted_msg}\n\n```\n{err}\n```" if err else exhausted_msg
+    elif not reply and failed:
         if was_stopped(row["handle"]):
             reply = "(중단했어요)"
         else:
@@ -507,6 +654,7 @@ def _finalize(con, row) -> None:
                            (reply, int(failed), finished_at, sid if agent == "claude" else None, *usage, row["id"]))
     if not finished.rowcount:  # a dashboard request or the tick may have finalized the same turn
         return
+    con.execute("DELETE FROM meta WHERE k=?", (f"chat_fallback_tried:{row['id']}",))
     if sid and not failed:
         con.execute("UPDATE chat_conversations SET session=? WHERE id=?", (sid, row["conversation_id"]))
     con.execute("UPDATE chat_conversations SET updated_at=? WHERE id=?", (finished_at, row["conversation_id"]))

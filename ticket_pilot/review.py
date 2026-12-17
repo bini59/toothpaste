@@ -11,6 +11,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
+from . import agent_fallback
 from . import checks as K
 from . import contracts
 from . import metrics_usage as MU
@@ -42,7 +43,7 @@ from .runtime import ROOT
 from .secrets import visible_text
 from .staging import restage
 from .storage.db import db
-from .storage.records import event, now, preserve_pending_reply
+from .storage.records import event, meta_set, now, preserve_pending_reply
 
 
 def review_queue(con=None, *, pr_url: str | None = None) -> list[dict]:
@@ -583,6 +584,8 @@ def rework(con, t, dry_run=False, log=print) -> bool:
         con.commit()
         log(f"ERROR rework {t['key']}: {e}")
         return False
+    if handle is None:
+        return False
     ts = now()
     con.execute("UPDATE reviews SET rework_at=? WHERE id=?", (ts, rv["id"]))
     # back to in-progress so the review automation waits for the agent's in-review signal
@@ -634,6 +637,8 @@ def resolve_conflict(con, t, dry_run=False, log=print) -> bool:
         event(con, "error", f"{t['key']}: conflict relaunch failed: {e}", t["gid"])
         con.commit()
         log(f"ERROR conflict {t['key']}: {e}")
+        return False
+    if handle is None:
         return False
     ts = now()
     con.execute("UPDATE prs SET conflict_sha=?, conflict_at=? WHERE url=?", (pr["head_sha"], ts, pr["url"]))
@@ -754,13 +759,34 @@ def relaunch(con, r, brief: str, tag: str, *, ticket=None, before_relaunch=None)
         branch = run([*git, "symbolic-ref", "--quiet", "HEAD"], timeout=10, check=False)
         if branch.stdout.strip() != f"refs/heads/{r['branch']}":
             raise RuntimeError("마일스톤 워크트리의 브랜치가 바뀌었어요")
+    agent = R.repo_extra(r["repo"]).get("agent")
+    primary_tool = R.resolve(agent)["tool"]
+    fb = agent_fallback.select_provider(con, primary_tool)
+    if fb.exhausted:
+        wait_msg = f"{r['worktree_name']}: 모든 에이전트 제공사가 한도에 도달했어요"
+        if fb.earliest_reset:
+            wait_msg += f" (가장 빠른 복귀 시각: {fb.earliest_reset})"
+        event(con, "agent_fallback_exhausted", wait_msg, r["ticket_gid"], run_id=r["id"],
+              data={"repo": r["repo"], "earliest_reset": fb.earliest_reset, "reason": fb.reason})
+        con.commit()
+        return None
     if R.running(r["terminal"]):
         R.stop(r["terminal"])
     if head:
         run([*git, "merge", "-q", "--ff-only", head], timeout=10, check=False)
     rp = con.execute("SELECT path FROM repos WHERE name=?", (r["repo"],)).fetchone()
+    launch_agent = {"tool": fb.provider} if fb.switched and fb.provider else agent
     handle = R.launch(r["worktree_path"], brief, tag, repo_path=rp["path"] if rp else None,
-                      agent=R.repo_extra(r["repo"]).get("agent"), capture_final=True, repo=r["repo"],
+                      agent=launch_agent, capture_final=True, repo=r["repo"],
                       wake_targets=("review",))
+    if fb.switched and fb.provider:
+        meta_set(con, f"run_fallback_tried:{r['id']}", [primary_tool, fb.provider])
+        agent_fallback.record_fallback_event(
+            con, primary_tool, fb.provider, fb.reason or "preflight",
+            scope="relaunch", ticket_gid=r["ticket_gid"], run_id=r["id"],
+            extra={"repo": r["repo"], "tag": tag},
+        )
+    else:
+        con.execute("DELETE FROM meta WHERE k=?", (f"run_fallback_tried:{r['id']}",))
     MU.register(con, handle, "work", r["ticket_gid"], track_ws_set=True)
     return handle

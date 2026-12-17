@@ -3,6 +3,7 @@ import json
 import threading
 from contextlib import closing
 
+from .. import agent_fallback
 from .. import checks as K
 from .. import deploy as D
 from .. import devserver as DS
@@ -97,6 +98,7 @@ def _state(con) -> dict:
     return {
         "meta": {"last_sync": meta_get(con, "last_sync"), "last_scan": meta_get(con, "last_scan"),
                  "settings": settings(),
+                 "agent_fallback": agent_fallback.status(con),
                  "release_hold": bool(meta_get(con, "release_hold", False)),
                  "next_release_at": R.next_release_at().isoformat(),
                  "rules": rules, "modes": D.MODES, "last_diff_scan": meta_get(con, "last_diff_scan"),
