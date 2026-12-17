@@ -28,6 +28,7 @@ mod tickets_view;
 mod tray;
 mod ui;
 mod usage_card;
+mod webview_preview;
 
 use crate::shell::{
     DESKTOP_SHELL_KEY_CONTEXT, DesktopShell, NavigateBack, NavigateForward, OpenCommandPalette,
