@@ -205,7 +205,7 @@ test("chat helpers, /btw stream messages, and SSR rendering for timeline/memory/
           error: "",
           promotingId: null,
           promoted: {},
-          openPanel: () => {},
+          openPanel: async () => true,
           close: () => {},
           send: async () => true,
           stop: async () => {},

@@ -23,6 +23,7 @@ export function MemoryModal({ open, projectId, projectName, refreshTick = 0, onC
   const [memory, setMemory] = useState<ProjectMemory | null>(null);
   const [draft, setDraft] = useState("");
   const [loading, setLoading] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -48,6 +49,9 @@ export function MemoryModal({ open, projectId, projectName, refreshTick = 0, onC
     void retryCount;
     const ctrl = new AbortController();
     setLoading(true);
+    setLoadFailed(false);
+    setMemory(null);
+    setDraft("");
     setError("");
     setNotice("");
     void getProjectMemory(projectId, ctrl.signal)
@@ -58,6 +62,7 @@ export function MemoryModal({ open, projectId, projectName, refreshTick = 0, onC
       })
       .catch((e) => {
         if (ctrl.signal.aborted) return;
+        setLoadFailed(true);
         setError((e as Error).message);
       })
       .finally(() => {
@@ -156,7 +161,7 @@ export function MemoryModal({ open, projectId, projectName, refreshTick = 0, onC
             <div className="rounded-lg border border-border bg-grey-50 p-6 text-center text-xs text-text-muted">
               메모리를 불러오는 중…
             </div>
-          ) : (
+          ) : loadFailed ? null : (
             <>
               <textarea
                 aria-label="프로젝트 메모리 내용"
@@ -201,7 +206,7 @@ export function MemoryModal({ open, projectId, projectName, refreshTick = 0, onC
           {error && (
             <div role="alert" className="flex flex-wrap items-center justify-between gap-2 text-xs text-danger-700">
               <span>{error}</span>
-              {memory === null && !loading && (
+              {loadFailed && !loading && (
                 <Button size="sm" variant="secondary" onClick={() => setRetryCount((n) => n + 1)}>
                   다시 불러오기
                 </Button>
@@ -219,7 +224,7 @@ export function MemoryModal({ open, projectId, projectName, refreshTick = 0, onC
           <Button
             size="sm"
             variant="secondary"
-            disabled={loading || saving || (!draft && !memory?.content)}
+            disabled={loading || loadFailed || saving || (!draft && !memory?.content)}
             onClick={handleReset}
           >
             <RotateCcw className="h-3.5 w-3.5" /> 초기화
@@ -231,7 +236,7 @@ export function MemoryModal({ open, projectId, projectName, refreshTick = 0, onC
             <Button
               size="sm"
               loading={saving}
-              disabled={loading || saving || counter.overLimit || !dirty}
+              disabled={loading || loadFailed || saving || counter.overLimit || !dirty}
               onClick={handleSave}
             >
               저장

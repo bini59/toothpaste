@@ -84,7 +84,7 @@ export function ProjectChat({ project, conv, onChanged }: { project: Project; co
 
   const handleToggleBtw = useCallback(() => {
     if (btw.open) btw.close();
-    else btw.openPanel();
+    else void btw.openPanel();
   }, [btw]);
 
   return (

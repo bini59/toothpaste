@@ -18,7 +18,7 @@ export interface ChatThreadProps {
   onChanged: () => void;
   onOpenMemory: () => void;
   onOpenArchive: () => void;
-  onOpenBtw: (initialQuestion?: string) => void;
+  onOpenBtw: (initialQuestion?: string) => Promise<boolean>;
   onToggleBtw: () => void;
   onSelectSearchResult: (result: ChatSearchResult) => void;
 }
@@ -54,8 +54,7 @@ export function ChatThread({
   const handleSend = async (text: string, files: Upload[]) => {
     const parsed = parseBtwCommand(text);
     if (parsed.isBtw && files.length === 0) {
-      onOpenBtw(parsed.question);
-      return true;
+      return onOpenBtw(parsed.question);
     }
     return send(text, files);
   };

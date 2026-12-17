@@ -19,7 +19,7 @@ export interface BtwController {
   error: string;
   promotingId: number | null;
   promoted: Record<number, BtwPromotedState>;
-  openPanel: (initialQuestion?: string) => void;
+  openPanel: (initialQuestion?: string) => Promise<boolean>;
   close: () => void;
   send: (text: string, files: Upload[]) => Promise<boolean>;
   stop: () => Promise<void>;
@@ -231,12 +231,11 @@ export function useBtw(projectId: string, onMemoryUpdated?: () => void): BtwCont
   );
 
   const openPanel = useCallback(
-    (initialQuestion?: string) => {
+    async (initialQuestion?: string): Promise<boolean> => {
       setOpen(true);
       const q = initialQuestion?.trim() ?? "";
-      if (q && !busyRef.current) {
-        void send(q, []);
-      }
+      if (!q) return true;
+      return send(q, []);
     },
     [send],
   );
