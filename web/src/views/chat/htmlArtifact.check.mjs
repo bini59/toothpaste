@@ -135,6 +135,20 @@ test("artifact components follow design token, sandbox isolation, and native dia
   const dialogClass = dialogTag.match(/\bclassName="([^"]+)"/)?.[1] ?? "";
   assert.ok(dialogClass, "must set className on <dialog>");
   assert.doesNotMatch(dialogClass, /\bflex\b/, "must not put flex directly on <dialog>");
+
+  for (const file of ["./ArchiveDrawer.tsx", "./HtmlArtifactViewer.tsx", "./ImageViewer.tsx", "./MemoryModal.tsx"]) {
+    const src = readFileSync(new URL(file, import.meta.url), "utf8");
+    assert.match(
+      src,
+      /onCancel=\{\(e\) => \{\s*if \(e\.target !== e\.currentTarget\) return;\s*e\.preventDefault\(\);\s*e\.stopPropagation\(\);/,
+      `${file} must guard and stopPropagation on dialog onCancel so nested dialogs do not close parent dialogs`,
+    );
+    assert.match(
+      src,
+      /onClose=\{\(e\) => \{\s*if \(e\.target !== e\.currentTarget\) return;\s*e\.stopPropagation\(\);/,
+      `${file} must guard and stopPropagation on dialog onClose`,
+    );
+  }
 });
 
 test("Messages, HtmlArtifactCard, and HtmlArtifactViewer render expected markup", async () => {

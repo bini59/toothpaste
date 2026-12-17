@@ -115,10 +115,14 @@ export function MemoryModal({ open, projectId, projectName, refreshTick = 0, onC
       ref={dialogRef}
       aria-label="프로젝트 메모리"
       onCancel={(e) => {
+        if (e.target !== e.currentTarget) return;
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       }}
       onClose={(e) => {
+        if (e.target !== e.currentTarget) return;
+        e.stopPropagation();
         if (!isOpenRef.current || e.currentTarget.open) return;
         onClose();
         queueMicrotask(() => {

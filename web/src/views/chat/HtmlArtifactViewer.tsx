@@ -129,10 +129,14 @@ export function HtmlArtifactViewer({
       ref={dialogRef}
       aria-label={artifact ? `${artifact.name} 아티팩트 보기` : "아티팩트 보기"}
       onCancel={(e) => {
+        if (e.target !== e.currentTarget) return;
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       }}
       onClose={(e) => {
+        if (e.target !== e.currentTarget) return;
+        e.stopPropagation();
         if (!isOpenRef.current || e.currentTarget.open) return;
         onClose();
         queueMicrotask(() => {

@@ -103,10 +103,14 @@ export function ArchiveDrawer({
       ref={dialogRef}
       aria-label="이전 대화 아카이브"
       onCancel={(e) => {
+        if (e.target !== e.currentTarget) return;
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       }}
       onClose={(e) => {
+        if (e.target !== e.currentTarget) return;
+        e.stopPropagation();
         if (!isOpenRef.current || e.currentTarget.open) return;
         onClose();
         queueMicrotask(() => {
