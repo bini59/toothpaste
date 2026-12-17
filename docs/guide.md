@@ -625,10 +625,10 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
   Antigravity는 `/usage` 중 Claude·GPT 모델 그룹을 제외한 Gemini 한도만 Claude·Codex와 같은 1행 레이아웃(사용률, 리셋 시각, 접힌 사이드바 툴팁)으로 표시해요. API 키 등 CLI가 계정 한도를 제공하지 않는 경우에는 조회할 수 없다고 표시해요.
   [Antigravity 사용량](https://antigravity.google/docs/cli/commands/usage)
 - **에이전트 자동 폴백 (`global.agent_fallback`)**: 주 에이전트가 사용량 한도(rate limit / quota)에 도달했을 때 로그인·설치된 **다른 제공사**(`claude` / `codex` / `agy`)로 자동 전환해요. 기본값은 **비활성화(`enabled: false`)**이며, 같은 제공사의 다중 계정 로테이션은 지원하지 않고 공식 CLI 실행 경로만 사용해요.
-  - **설정**: `bin/tp config set global.agent_fallback.enabled true`, `bin/tp config set global.agent_fallback.order '["claude","codex","agy"]'`(중복 불가), `bin/tp config set global.agent_fallback.utilization_threshold 98`(50~100%), `bin/tp config set global.agent_fallback.cooldown_minutes 30`(5~720분, `resets_at`을 알 수 없을 때 기본 쿨다운).
+  - **설정**: 웹 대시보드·데스크톱 앱의 **전역 설정 → 에이전트 → 한도 도달 시 다른 제공사로 자동 폴백**에서 토글·우선순위 순서·임계치·기본 쿨다운을 조정하고 변경 확인(dry-run) 후 저장하거나, CLI로 `bin/tp config set global.agent_fallback.enabled true`, `bin/tp config set global.agent_fallback.order '["claude","codex","agy"]'`(중복 불가), `bin/tp config set global.agent_fallback.utilization_threshold 98`(50~100%), `bin/tp config set global.agent_fallback.cooldown_minutes 30`(5~720분, `resets_at`을 알 수 없을 때 기본 쿨다운)을 설정할 수 있어요.
   - **사전 회피(Pre-flight) & 실패 시 재실행(Reactive)**: 활성화 시 티켓 작업, AI 코드 리뷰, 자동화, 프로젝트 채팅 실행 직전 주 제공사가 쿨다운 중이거나 캐시된 사용량(`five_hour` / `seven_day`)이 임계치 이상이면 `order`의 다음 사용 가능 제공사로 바로 전환해요. 실행이 한도 초과 오류(`rate limit`, `usage limit`, `quota exceeded`, `429`, `hit your limit` 등)로 실패하면 해당 제공사를 `resets_at` 또는 `cooldown_minutes`까지 쿨다운 등록하고 한 작업당 폴백 체인 최대 1바퀴 범위에서 다음 제공사로 재실행하며, `agent_fallback` 이벤트를 기록해요. 모든 제공사가 소진되면 무한 재시도하지 않고 가장 빠른 복귀 시각(`resets_at`)과 함께 실패/대기 상태를 기록해요.
   - **프로젝트 채팅 전환**: 제공사가 바뀌면 기존 CLI 세션을 재개할 수 없으므로 세션을 초기화(`session=NULL`)하고 최근 대화 요약/맥락을 handoff로 주입해 새 세션에서 이어가요.
-  - **상태 조회 및 쿨다운 해제**: 활성 쿨다운은 `GET /api/state`(`meta.agent_fallback`)와 `GET /api/config`(`agent_fallback`)에서 확인할 수 있고, `until`이 지나면 자동 복귀해요. 수동 해제는 `POST /api/agent-fallback/clear`(전체 해제 `{}` 또는 특정 제공사 `{"provider": "claude"}`)로 실행해요.
+  - **상태 조회 및 쿨다운 해제**: 활성 쿨다운(`until` 시각·사유)은 웹·데스크톱 **전역 설정 → 에이전트**의 자동 폴백 카드 또는 `GET /api/state`(`meta.agent_fallback`)·`GET /api/config`(`agent_fallback`)에서 확인할 수 있고, `until`이 지나면 자동 복귀해요. 수동 해제는 해당 카드의 제공사별 `해제` / `전체 해제` 버튼 또는 `POST /api/agent-fallback/clear`(전체 해제 `{}` 또는 특정 제공사 `{"provider": "claude"}`)로 실행해요.
 
 ## update · 업데이트
 버전과 업데이트.

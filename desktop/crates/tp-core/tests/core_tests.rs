@@ -5172,3 +5172,78 @@ async fn onboard_api_client_endpoints_and_config_updates_roundtrip() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn agent_fallback_clear_cooldown_posts_single_and_all() {
+    let (base_url, recorded, server_handle) = spawn_mock_server(|req| {
+        if req.method == "POST" && req.path == "/api/agent-fallback/clear" {
+            let body: serde_json::Value =
+                serde_json::from_str(&req.body).unwrap_or(serde_json::Value::Null);
+            if let Some(p) = body.get("provider").and_then(|v| v.as_str()) {
+                return MockReply::json(
+                    200,
+                    serde_json::json!({
+                        "ok": true,
+                        "cleared": [p],
+                        "agent_fallback": {
+                            "enabled": true,
+                            "order": ["claude", "codex", "agy"],
+                            "utilization_threshold": 98,
+                            "cooldown_minutes": 30,
+                            "cooldowns": {
+                                "codex": {
+                                    "provider": "codex",
+                                    "until": "2026-12-17T04:00:00+00:00",
+                                    "reason": "usage_limit",
+                                    "updated_at": "2026-12-17T03:00:00+00:00"
+                                }
+                            }
+                        }
+                    }),
+                );
+            }
+            return MockReply::json(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "cleared": ["codex"],
+                    "agent_fallback": {
+                        "enabled": true,
+                        "order": ["claude", "codex", "agy"],
+                        "utilization_threshold": 98,
+                        "cooldown_minutes": 30,
+                        "cooldowns": {}
+                    }
+                }),
+            );
+        }
+        MockReply::json(404, serde_json::json!({ "error": "not found" }))
+    })
+    .await;
+
+    let client = TpClient::new(ApiClientConfig::new(base_url, None)).expect("client");
+    let one = client
+        .clear_agent_fallback_cooldown(Some("claude"))
+        .await
+        .expect("clear single");
+    assert!(one.ok);
+    assert_eq!(one.cleared, vec!["claude"]);
+    assert!(one.agent_fallback.cooldowns.contains_key("codex"));
+
+    let all = client
+        .clear_agent_fallback_cooldown(None)
+        .await
+        .expect("clear all");
+    assert!(all.ok);
+    assert_eq!(all.cleared, vec!["codex"]);
+    assert!(all.agent_fallback.cooldowns.is_empty());
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let b0: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert_eq!(b0, serde_json::json!({ "provider": "claude" }));
+    let b1: serde_json::Value = serde_json::from_str(&reqs[1].body).unwrap();
+    assert_eq!(b1, serde_json::json!({}));
+
+    server_handle.abort();
+}

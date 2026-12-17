@@ -25,7 +25,8 @@ use crate::onboard::{
 };
 use crate::profile::{ApiClientConfig, is_loopback_url, normalize_profile_url};
 use crate::settings::{
-    AgentAccounts, AgentInstructionFileResponse, AgentLoginState, AgentModelsState, AsanaStatus,
+    AgentAccounts, AgentFallbackClearResponse, AgentInstructionFileResponse, AgentLoginState,
+    AgentModelsState, AsanaStatus,
     ConfigRepoInfo, ConfigSaveResponse, ConfigState, GitHubDevice, GitHubDevicePollResult,
     GitHubStatus, LanShareResponse, LanStatus, McpMutationRequest, McpServerList, ModeInfo,
     ModePreviewResponse, ModeStartResponse, NotionAccounts, NotionChoice, NotionConnectResponse,
@@ -685,6 +686,17 @@ impl TpClient {
     ) -> Result<ConfigSaveResponse, CoreError> {
         let body = json!({ "updates": updates, "dry_run": dry_run });
         self.post_config_json("/api/config", &body).await
+    }
+
+    pub async fn clear_agent_fallback_cooldown(
+        &self,
+        provider: Option<&str>,
+    ) -> Result<AgentFallbackClearResponse, CoreError> {
+        let body = match provider {
+            Some(p) => json!({ "provider": p }),
+            None => json!({}),
+        };
+        self.post_json("/api/agent-fallback/clear", &body).await
     }
 
     // ------------------------------------------------------------ Onboarding (/api/onboard/*)
