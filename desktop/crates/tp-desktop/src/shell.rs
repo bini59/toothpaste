@@ -9,11 +9,11 @@ use crate::board_view::{
     render_project_board_view,
 };
 use crate::chat_view::{
-    CachedArtifactSource, CachedAttachmentImage, CachedSvgPreview, ChatViewState,
-    ConversationsLoadedAction, ImageViewerEntry, ImageViewerModal, MainComposerBtwAction,
-    ProjectsLoadedAction, image_format_from_mime_or_name, render_chat_archive_modal,
-    render_chat_memory_modal, render_chat_search_modal, render_chat_view,
-    render_image_viewer_modal,
+    ArtifactPreviewLoadingTarget, CachedArtifactSource, CachedAttachmentImage, CachedSvgPreview,
+    ChatViewState, ConversationsLoadedAction, ImageViewerEntry, ImageViewerModal,
+    MainComposerBtwAction, ProjectsLoadedAction, image_format_from_mime_or_name,
+    render_chat_archive_modal, render_chat_memory_modal, render_chat_search_modal,
+    render_chat_view, render_image_viewer_modal,
 };
 use crate::command_palette::{
     CommandPaletteState, current_palette_results, render_command_palette,
@@ -51,6 +51,10 @@ use crate::tickets_view::{TicketsViewState, render_tickets_view};
 use crate::tray::{TrayAction, TrayController};
 use crate::ui::{PillTone, pill_badge, server_color_badge, text_secondary_size};
 use crate::usage_card::{UsageCardState, render_usage_card};
+use crate::webview_preview::{
+    PreviewArtifactRequest, PreviewContentKind, WebViewPreviewController, WebViewPreviewError,
+    is_webview_runtime_available,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -99,7 +103,8 @@ use tp_core::{
     apply_downloaded_update, build_artifact_preview_html, build_chat_send_files,
     build_compatibility_dismiss_key, build_repo_garden_patch, config_scope_kind,
     decode_hash_segment,
-    encode_hash_segment, evaluate_server_capabilities, find_milestone, html_artifact_kind,
+    encode_hash_segment, evaluate_server_capabilities, find_milestone, format_artifact_size,
+    html_artifact_kind,
     infer_content_type,
     is_image_filename, latest_readable_assistant_message_id, mark_inbox_target_read,
     mark_multi_profile_all_read, mark_multi_profile_info_read, merge_scoped_inbox,
@@ -680,9 +685,23 @@ pub(crate) enum ShellAsyncEvent {
         url: String,
         result: Result<String, String>,
     },
-    ChatArtifactPreviewReady {
+    ChatArtifactPreviewContentLoaded {
         profile_id: String,
-        path: PathBuf,
+        conversation_id: Option<String>,
+        req_seq: u64,
+        url: String,
+        name: String,
+        kind: HtmlArtifactKind,
+        mode: ArtifactPreviewMode,
+        fallback_notice: Option<String>,
+        result: Result<String, String>,
+    },
+    ChatArtifactBrowserPreviewReady {
+        profile_id: String,
+        conversation_id: Option<String>,
+        req_seq: u64,
+        fallback_notice: Option<String>,
+        result: Result<PathBuf, String>,
     },
     ChatAttachmentNotice {
         profile_id: String,
@@ -926,6 +945,7 @@ pub struct DesktopShell {
     allow_close_quit: bool,
     notification_tracker: NativeNotificationTracker,
     tray_controller: TrayController,
+    webview_preview: WebViewPreviewController,
     focus_handle: FocusHandle,
     sidebar_collapsed: bool,
     switcher_open: bool,
@@ -1519,6 +1539,7 @@ impl DesktopShell {
             allow_close_quit: false,
             notification_tracker,
             tray_controller,
+            webview_preview: WebViewPreviewController::new(),
             focus_handle,
             sidebar_collapsed: false,
             switcher_open: false,
@@ -2975,6 +2996,8 @@ impl DesktopShell {
                                     .map(|c| c.id.clone())
                             });
                         self.chat_state.selected_conversation_id = None;
+                        self.chat_state.invalidate_artifact_preview_requests();
+                        self.webview_preview.cancel_pending_open();
                         if let Some(next) = next_id {
                             self.select_chat_conversation(next, cx);
                         } else {
@@ -3097,11 +3120,95 @@ impl DesktopShell {
                 }
                 cx.notify();
             }
-            ShellAsyncEvent::ChatArtifactPreviewReady { profile_id, path } => {
-                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+            ShellAsyncEvent::ChatArtifactPreviewContentLoaded {
+                profile_id,
+                conversation_id,
+                req_seq,
+                url,
+                name,
+                kind,
+                mode,
+                fallback_notice,
+                result,
+            } => {
+                if !self.chat_state.is_artifact_preview_request_current(
+                    self.active_profile_id.as_deref(),
+                    &profile_id,
+                    conversation_id.as_deref(),
+                    req_seq,
+                ) {
                     return;
                 }
-                cx.open_with_system(&path);
+                match result {
+                    Ok(source) => {
+                        if !matches!(
+                            self.chat_state.cached_artifacts.get(&url),
+                            Some(CachedArtifactSource::Ready(_))
+                        ) {
+                            self.chat_state
+                                .cached_artifacts
+                                .insert(url, CachedArtifactSource::Ready(source.clone()));
+                        }
+                        match mode {
+                            ArtifactPreviewMode::InAppWebView => {
+                                self.open_loaded_artifact_in_webview(
+                                    profile_id,
+                                    conversation_id,
+                                    req_seq,
+                                    name,
+                                    kind,
+                                    source,
+                                    cx,
+                                );
+                            }
+                            ArtifactPreviewMode::ExternalBrowser => {
+                                self.spawn_artifact_browser_preview_file(
+                                    profile_id,
+                                    conversation_id,
+                                    req_seq,
+                                    name,
+                                    kind,
+                                    source,
+                                    fallback_notice,
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.chat_state.finish_artifact_preview_request(req_seq);
+                        self.chat_state.send_error = Some(format!("아티팩트 불러오기 실패: {err}"));
+                        cx.notify();
+                    }
+                }
+            }
+            ShellAsyncEvent::ChatArtifactBrowserPreviewReady {
+                profile_id,
+                conversation_id,
+                req_seq,
+                fallback_notice,
+                result,
+            } => {
+                if !self.chat_state.is_artifact_preview_request_current(
+                    self.active_profile_id.as_deref(),
+                    &profile_id,
+                    conversation_id.as_deref(),
+                    req_seq,
+                ) {
+                    return;
+                }
+                self.chat_state.finish_artifact_preview_request(req_seq);
+                match result {
+                    Ok(path) => {
+                        if let Some(notice) = fallback_notice {
+                            self.chat_state.attachment_notice = Some(notice);
+                        }
+                        cx.open_with_system(&path);
+                    }
+                    Err(err) => {
+                        self.chat_state.send_error = Some(err);
+                    }
+                }
+                cx.notify();
             }
             ShellAsyncEvent::ChatAttachmentNotice { profile_id, notice } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
@@ -4133,6 +4240,7 @@ impl DesktopShell {
         self.palette_state.reset();
         self.usage_state.reset_for_profile_switch();
         self.cleanup_btw_thread_on_server();
+        self.webview_preview.close(cx);
         let composer_text = self.chat_composer_input.read(cx).value().to_string();
         finalize_chat_drafts_for_session_switch(
             &mut self.chat_state,
@@ -4541,6 +4649,7 @@ impl DesktopShell {
             self.chat_state.live_turn = None;
             self.chat_state.clear_pending_navigation();
             self.chat_state.clear_transient_ui();
+            self.webview_preview.cancel_pending_open();
             self.route = route;
         }
         self.sync_dev_server_poll();
@@ -5919,6 +6028,7 @@ impl DesktopShell {
             self.chat_state.reset_notice = None;
             self.chat_state.abort_stream();
             self.chat_state.clear_transient_ui();
+            self.webview_preview.cancel_pending_open();
             self.chat_state.selected_project_id = Some(project_id.clone());
             self.chat_state.conversations.clear();
             self.chat_state.selected_conversation_id = None;
@@ -5999,6 +6109,8 @@ impl DesktopShell {
             cx.notify();
         } else if let Some(pid) = self.chat_state.selected_project_id.clone() {
             self.chat_state.selected_conversation_id = None;
+            self.chat_state.invalidate_artifact_preview_requests();
+            self.webview_preview.cancel_pending_open();
             self.chat_state.pending_conversation_target = None;
             self.load_chat_main(pid, None, cx);
         }
@@ -6527,6 +6639,7 @@ impl DesktopShell {
         if changed {
             self.chat_state.abort_stream();
             self.chat_state.clear_transient_ui();
+            self.webview_preview.cancel_pending_open();
             self.chat_state.selected_conversation_id = Some(conversation_id.clone());
             self.chat_state.thread = None;
             self.chat_state.live_turn = None;
@@ -8179,17 +8292,40 @@ impl DesktopShell {
         cx.notify();
     }
 
-    /// Open a full-size view for an HTML/SVG artifact attachment.
-    /// Currently delegates to external browser preview; the follow-up in-app
-    /// webview viewer ticket connects into this entry point.
+    /// Open a full-size view for an HTML/SVG artifact attachment in the sandboxed
+    /// in-app WebView viewer, automatically falling back to the external OS browser
+    /// when a native WebView runtime is unavailable or fails to initialize.
     pub(crate) fn open_chat_artifact_full_view(
         &mut self,
         url: String,
         name: String,
         kind: HtmlArtifactKind,
+        advertised_size: u64,
         cx: &mut Context<Self>,
     ) {
-        self.preview_chat_artifact_in_browser(url, name, kind, cx);
+        if let Err(err) = validate_artifact_preview_size(advertised_size) {
+            self.chat_state.send_error = Some(err);
+            cx.notify();
+            return;
+        }
+        match plan_in_app_artifact_preview(is_webview_runtime_available()) {
+            Ok(plan) => {
+                self.start_chat_artifact_preview(
+                    url,
+                    name,
+                    kind,
+                    advertised_size,
+                    plan.mode,
+                    ArtifactPreviewLoadingTarget::InAppWebView,
+                    plan.fallback_notice,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.chat_state.send_error = Some(err);
+                cx.notify();
+            }
+        }
     }
 
     pub(crate) fn preview_chat_artifact_in_browser(
@@ -8197,8 +8333,38 @@ impl DesktopShell {
         url: String,
         name: String,
         kind: HtmlArtifactKind,
+        advertised_size: u64,
         cx: &mut Context<Self>,
     ) {
+        self.start_chat_artifact_preview(
+            url,
+            name,
+            kind,
+            advertised_size,
+            ArtifactPreviewMode::ExternalBrowser,
+            ArtifactPreviewLoadingTarget::ExternalBrowser,
+            None,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_chat_artifact_preview(
+        &mut self,
+        url: String,
+        name: String,
+        kind: HtmlArtifactKind,
+        advertised_size: u64,
+        mode: ArtifactPreviewMode,
+        loading_target: ArtifactPreviewLoadingTarget,
+        fallback_notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = validate_artifact_preview_size(advertised_size) {
+            self.chat_state.send_error = Some(err);
+            cx.notify();
+            return;
+        }
         let cached_src = match self.chat_state.cached_artifacts.get(&url) {
             Some(CachedArtifactSource::Ready(s)) => Some(s.clone()),
             _ => None,
@@ -8206,50 +8372,141 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        let tx = self.event_tx.clone();
-        self.runtime.spawn(async move {
-            let src = match cached_src {
-                Some(s) => Ok(s),
-                None => client
-                    .fetch_attachment_bytes(&url, HTML_ARTIFACT_MAX_BYTES as usize)
-                    .await
-                    .map_err(|e| e.to_string())
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
-            };
-            match src {
-                Ok(text) => {
-                    let html = build_artifact_preview_html(&text, kind);
-                    let safe_stem: String = name
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                        .collect();
-                    let ts = chrono::Utc::now().timestamp_millis();
-                    let path = std::env::temp_dir()
-                        .join(format!("tp-artifact-{safe_stem}-{ts}.html"));
-                    match std::fs::write(&path, html.as_bytes()) {
-                        Ok(()) => {
-                            let _ = tx.send(ShellAsyncEvent::ChatArtifactPreviewReady {
-                                profile_id,
-                                path,
-                            });
-                        }
-                        Err(err) => {
-                            let _ = tx.send(ShellAsyncEvent::ChatAttachmentError {
-                                profile_id,
-                                error: format!("미리보기 임시 파일 생성 실패: {err}"),
-                            });
-                        }
-                    }
-                }
-                Err(err) => {
-                    let _ = tx.send(ShellAsyncEvent::ChatAttachmentError {
+        let conversation_id = self.chat_state.selected_conversation_id.clone();
+        let req_seq = self
+            .chat_state
+            .begin_artifact_preview_request(&url, loading_target);
+        self.webview_preview.cancel_pending_open();
+        self.chat_state.send_error = None;
+
+        if let Some(source) = cached_src {
+            match mode {
+                ArtifactPreviewMode::InAppWebView => {
+                    self.open_loaded_artifact_in_webview(
                         profile_id,
-                        error: format!("아티팩트 불러오기 실패: {err}"),
-                    });
+                        conversation_id,
+                        req_seq,
+                        name,
+                        kind,
+                        source,
+                        cx,
+                    );
+                }
+                ArtifactPreviewMode::ExternalBrowser => {
+                    self.spawn_artifact_browser_preview_file(
+                        profile_id,
+                        conversation_id,
+                        req_seq,
+                        name,
+                        kind,
+                        source,
+                        fallback_notice,
+                    );
                 }
             }
+            cx.notify();
+            return;
+        }
+
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_attachment_bytes(&url, HTML_ARTIFACT_MAX_BYTES as usize)
+                .await
+                .map_err(|e| e.to_string())
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+            let _ = tx.send(ShellAsyncEvent::ChatArtifactPreviewContentLoaded {
+                profile_id,
+                conversation_id,
+                req_seq,
+                url,
+                name,
+                kind,
+                mode,
+                fallback_notice,
+                result,
+            });
         });
         cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_loaded_artifact_in_webview(
+        &mut self,
+        profile_id: String,
+        conversation_id: Option<String>,
+        req_seq: u64,
+        name: String,
+        kind: HtmlArtifactKind,
+        source: String,
+        cx: &mut Context<Self>,
+    ) {
+        let request = PreviewArtifactRequest {
+            filename: name.clone(),
+            content: source.clone(),
+            kind: preview_content_kind_for_artifact(kind),
+        };
+        let open_task = self.webview_preview.open_or_update(request, cx);
+        cx.spawn(async move |this, cx| {
+            let open_res = open_task.await;
+            let _ = this.update(cx, |shell, cx| {
+                if !shell.chat_state.is_artifact_preview_request_current(
+                    shell.active_profile_id.as_deref(),
+                    &profile_id,
+                    conversation_id.as_deref(),
+                    req_seq,
+                ) {
+                    return;
+                }
+                match resolve_webview_open_outcome(open_res) {
+                    WebViewOpenOutcome::Opened => {
+                        shell.chat_state.finish_artifact_preview_request(req_seq);
+                        cx.notify();
+                    }
+                    WebViewOpenOutcome::FallbackToExternalBrowser { notice } => {
+                        shell.spawn_artifact_browser_preview_file(
+                            profile_id,
+                            conversation_id,
+                            req_seq,
+                            name,
+                            kind,
+                            source,
+                            Some(notice),
+                        );
+                    }
+                    WebViewOpenOutcome::Failed(err) => {
+                        shell.chat_state.finish_artifact_preview_request(req_seq);
+                        shell.chat_state.send_error = Some(err);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_artifact_browser_preview_file(
+        &self,
+        profile_id: String,
+        conversation_id: Option<String>,
+        req_seq: u64,
+        name: String,
+        kind: HtmlArtifactKind,
+        source: String,
+        fallback_notice: Option<String>,
+    ) {
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = write_artifact_browser_preview_file(&name, &source, kind);
+            let _ = tx.send(ShellAsyncEvent::ChatArtifactBrowserPreviewReady {
+                profile_id,
+                conversation_id,
+                req_seq,
+                fallback_notice,
+                result,
+            });
+        });
     }
 
     pub(crate) fn download_chat_attachment(
@@ -11741,6 +11998,111 @@ pub(crate) fn resolve_profile_id_by_shortcut<'a>(
     Some(target.profile.id.as_str())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArtifactPreviewMode {
+    InAppWebView,
+    ExternalBrowser,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArtifactPreviewPlan {
+    pub(crate) mode: ArtifactPreviewMode,
+    pub(crate) fallback_notice: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WebViewOpenOutcome {
+    Opened,
+    FallbackToExternalBrowser { notice: String },
+    Failed(String),
+}
+
+pub(crate) fn preview_content_kind_for_artifact(kind: HtmlArtifactKind) -> PreviewContentKind {
+    match kind {
+        HtmlArtifactKind::Html => PreviewContentKind::Html,
+        HtmlArtifactKind::Svg => PreviewContentKind::Svg,
+    }
+}
+
+pub(crate) fn validate_artifact_preview_size(advertised_size: u64) -> Result<(), String> {
+    if advertised_size > HTML_ARTIFACT_MAX_BYTES {
+        return Err(format!(
+            "아티팩트 파일이 미리보기 크기 제한({})을 초과했어요. 다운로드 후 열어주세요.",
+            format_artifact_size(HTML_ARTIFACT_MAX_BYTES)
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn artifact_preview_fallback_notice(err: &WebViewPreviewError) -> String {
+    match err {
+        WebViewPreviewError::UnsupportedPlatform => {
+            "이 환경에서는 인앱 웹뷰를 지원하지 않아 외부 브라우저로 열었어요.".to_string()
+        }
+        WebViewPreviewError::RuntimeUnavailable(_) => {
+            "시스템 웹뷰 런타임을 찾을 수 없어 외부 브라우저로 열었어요.".to_string()
+        }
+        WebViewPreviewError::WindowCreationFailed(_)
+        | WebViewPreviewError::InitializationFailed(_)
+        | WebViewPreviewError::RenderFailed(_) => {
+            "인앱 웹뷰를 열지 못해 외부 브라우저로 열었어요.".to_string()
+        }
+    }
+}
+
+pub(crate) fn plan_in_app_artifact_preview(
+    runtime_check: Result<(), WebViewPreviewError>,
+) -> Result<ArtifactPreviewPlan, String> {
+    match runtime_check {
+        Ok(()) => Ok(ArtifactPreviewPlan {
+            mode: ArtifactPreviewMode::InAppWebView,
+            fallback_notice: None,
+        }),
+        Err(err) if err.should_fallback_to_external_browser() => Ok(ArtifactPreviewPlan {
+            mode: ArtifactPreviewMode::ExternalBrowser,
+            fallback_notice: Some(artifact_preview_fallback_notice(&err)),
+        }),
+        Err(err) => Err(format!("인앱 미리보기 초기화 실패: {err}")),
+    }
+}
+
+pub(crate) fn resolve_webview_open_outcome(
+    result: Result<(), WebViewPreviewError>,
+) -> WebViewOpenOutcome {
+    match result {
+        Ok(()) => WebViewOpenOutcome::Opened,
+        Err(err) if err.should_fallback_to_external_browser() => {
+            WebViewOpenOutcome::FallbackToExternalBrowser {
+                notice: artifact_preview_fallback_notice(&err),
+            }
+        }
+        Err(err) => WebViewOpenOutcome::Failed(format!("인앱 미리보기 열기 실패: {err}")),
+    }
+}
+
+pub(crate) fn write_artifact_browser_preview_file(
+    name: &str,
+    source: &str,
+    kind: HtmlArtifactKind,
+) -> Result<PathBuf, String> {
+    let html = build_artifact_preview_html(source, kind);
+    let safe_stem: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ts = chrono::Utc::now().timestamp_millis();
+    let path = std::env::temp_dir().join(format!("tp-artifact-{safe_stem}-{ts}.html"));
+    std::fs::write(&path, html.as_bytes())
+        .map_err(|err| format!("미리보기 임시 파일 생성 실패: {err}"))?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12839,5 +13201,100 @@ mod tests {
             Some("keep p2")
         );
         assert!(state.active_draft_key.is_none());
+    }
+
+    #[test]
+    fn artifact_preview_plan_uses_webview_when_available_and_falls_back_on_runtime_errors() {
+        let ok_plan =
+            plan_in_app_artifact_preview(Ok(())).expect("available runtime should plan webview");
+        assert_eq!(ok_plan.mode, ArtifactPreviewMode::InAppWebView);
+        assert!(ok_plan.fallback_notice.is_none());
+
+        let linux_plan = plan_in_app_artifact_preview(Err(
+            WebViewPreviewError::UnsupportedPlatform,
+        ))
+        .expect("unsupported platform should fall back to external browser");
+        assert_eq!(linux_plan.mode, ArtifactPreviewMode::ExternalBrowser);
+        assert!(
+            linux_plan
+                .fallback_notice
+                .as_deref()
+                .is_some_and(|msg| msg.contains("외부 브라우저"))
+        );
+
+        let missing_webview2_plan = plan_in_app_artifact_preview(Err(
+            WebViewPreviewError::RuntimeUnavailable("WebView2 missing".to_string()),
+        ))
+        .expect("missing runtime should fall back to external browser");
+        assert_eq!(
+            missing_webview2_plan.mode,
+            ArtifactPreviewMode::ExternalBrowser
+        );
+        assert!(
+            missing_webview2_plan
+                .fallback_notice
+                .as_deref()
+                .is_some_and(|msg| msg.contains("외부 브라우저"))
+        );
+    }
+
+    #[test]
+    fn webview_open_outcome_falls_back_to_external_browser_on_init_or_render_failure() {
+        assert_eq!(resolve_webview_open_outcome(Ok(())), WebViewOpenOutcome::Opened);
+
+        for err in [
+            WebViewPreviewError::UnsupportedPlatform,
+            WebViewPreviewError::RuntimeUnavailable("WebView2 not installed".to_string()),
+            WebViewPreviewError::WindowCreationFailed("headless".to_string()),
+            WebViewPreviewError::InitializationFailed("init failed".to_string()),
+            WebViewPreviewError::RenderFailed("load_html failed".to_string()),
+        ] {
+            match resolve_webview_open_outcome(Err(err)) {
+                WebViewOpenOutcome::FallbackToExternalBrowser { notice } => {
+                    assert!(
+                        notice.contains("외부 브라우저"),
+                        "fallback notice should mention external browser: {notice}"
+                    );
+                }
+                other => panic!("expected external browser fallback, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn artifact_preview_size_validation_and_kind_mapping_work() {
+        assert!(validate_artifact_preview_size(0).is_ok());
+        assert!(validate_artifact_preview_size(HTML_ARTIFACT_MAX_BYTES).is_ok());
+        let err = validate_artifact_preview_size(HTML_ARTIFACT_MAX_BYTES + 1)
+            .expect_err("oversized artifact must be rejected");
+        assert!(err.contains("크기 제한"));
+
+        assert_eq!(
+            preview_content_kind_for_artifact(HtmlArtifactKind::Html),
+            PreviewContentKind::Html
+        );
+        assert_eq!(
+            preview_content_kind_for_artifact(HtmlArtifactKind::Svg),
+            PreviewContentKind::Svg
+        );
+    }
+
+    #[test]
+    fn write_artifact_browser_preview_file_writes_wrapped_svg_and_sanitizes_name() {
+        let path = write_artifact_browser_preview_file(
+            "chart/v1?.svg",
+            "<svg viewBox=\"0 0 10 10\"></svg>",
+            HtmlArtifactKind::Svg,
+        )
+        .expect("should write temp preview file");
+        let content = std::fs::read_to_string(&path).expect("should read written file");
+        let _ = std::fs::remove_file(&path);
+        assert!(content.contains("<svg viewBox=\"0 0 10 10\"></svg>"));
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("filename");
+        assert!(filename.starts_with("tp-artifact-chart_v1__svg-"));
+        assert!(filename.ends_with(".html"));
     }
 }
