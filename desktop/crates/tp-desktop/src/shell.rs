@@ -40,7 +40,7 @@ use crate::settings_view::{
 };
 use crate::start_update_view::{render_server_update_view, render_start_view};
 use crate::switcher::{
-    ActiveConnectionIndicator, ConnectionDotTone, SidebarMoreIndicator, more_menu_bottom_offset,
+    ActiveConnectionIndicator, ConnectionDotTone, SidebarMoreIndicator, more_menu_top_offset,
     render_sidebar_footer, render_switcher_dropdown, render_switcher_trigger,
 };
 use crate::theme::{ThemePreference, TpTheme, apply_tp_theme, profile_color_tokens};
@@ -51,6 +51,7 @@ use crate::usage_card::{UsageCardState, render_usage_card};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar, h_flex, v_flex,
 };
@@ -9002,7 +9003,7 @@ impl DesktopShell {
         if active_profile.is_some() {
             projects_section = projects_section.child(
                 h_flex()
-                    .pt_4()
+                    .pt_3()
                     .pb_1()
                     .px_3()
                     .justify_between()
@@ -9085,7 +9086,7 @@ impl DesktopShell {
                             .gap_1()
                             .rounded_lg()
                             .px_2()
-                            .py_1p5()
+                            .py_1()
                             .bg(if active {
                                 palette.primary_scale.s50
                             } else {
@@ -9189,6 +9190,19 @@ impl DesktopShell {
             }
         }
 
+        let server_update_version = self
+            .dashboard_state
+            .as_ref()
+            .and_then(|s| s.meta.version.update.clone())
+            .filter(|v| !v.trim().is_empty());
+        let more_indicator = SidebarMoreIndicator {
+            active: self.route.is_more_menu_route(),
+            open: self.more_menu_open,
+            gardener_pending: self.gardener_state.pending_proposals_count(),
+            server_update_version,
+            active_label: self.route.more_menu_active_label().map(str::to_string),
+        };
+
         v_flex()
             .w(rems(17.0))
             .flex_shrink_0()
@@ -9208,7 +9222,7 @@ impl DesktopShell {
                     .min_h_0()
                     .overflow_y_scrollbar()
                     .p_3()
-                    .gap_1p5()
+                    .gap_1()
                     .child(
                         h_flex()
                             .id("sidebar-cmd-palette-trigger")
@@ -9335,6 +9349,7 @@ impl DesktopShell {
                             this.open_automations_list(cx);
                         }),
                     ))
+                    .child(render_sidebar_more_trigger(&more_indicator, theme, cx))
                     .child(projects_section),
             )
             .when_some(
@@ -9344,27 +9359,12 @@ impl DesktopShell {
                     .and_then(|u| render_usage_card(u, &palette)),
                 |col, card| col.child(card),
             )
-            .child({
-                let server_update_version = self
-                    .dashboard_state
-                    .as_ref()
-                    .and_then(|s| s.meta.version.update.clone())
-                    .filter(|v| !v.trim().is_empty());
-                let more_indicator = SidebarMoreIndicator {
-                    active: self.route.is_more_menu_route(),
-                    open: self.more_menu_open,
-                    gardener_pending: self.gardener_state.pending_proposals_count(),
-                    server_update_version,
-                    active_label: self.route.more_menu_active_label().map(str::to_string),
-                };
-                render_sidebar_footer(
-                    switcher_summary,
-                    matches!(self.route, NavRoute::Settings),
-                    self.update_state.update_available,
-                    &more_indicator,
-                    cx,
-                )
-            })
+            .child(render_sidebar_footer(
+                switcher_summary,
+                matches!(self.route, NavRoute::Settings),
+                self.update_state.update_available,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -9397,7 +9397,7 @@ impl DesktopShell {
                 v_flex()
                     .id("sidebar-more-menu")
                     .absolute()
-                    .bottom(more_menu_bottom_offset(rem_size))
+                    .top(more_menu_top_offset(rem_size))
                     .left(rems(0.75))
                     .w(rems(15.5))
                     .rounded_xl()
@@ -10085,7 +10085,7 @@ fn sidebar_nav_item(
         .gap_2p5()
         .rounded_lg()
         .px_3()
-        .py_2p5()
+        .py_1p5()
         .bg(if active {
             palette.primary_scale.s50
         } else {
@@ -10104,6 +10104,66 @@ fn sidebar_nav_item(
                 .items_center()
                 .child(Icon::new(icon).size(rems(1.1)))
                 .child(div().text_sm().font_medium().child(label.to_string())),
+        )
+        .when_some(trailing, |row, el| row.child(el))
+        .into_any_element()
+}
+
+fn render_sidebar_more_trigger(
+    more: &SidebarMoreIndicator,
+    theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = theme.palette;
+    let highlighted = more.active || more.open;
+    let tooltip = more.tooltip();
+    let label = more.display_label();
+    let trailing: Option<AnyElement> = if more.gardener_pending > 0 {
+        Some(pill_badge(
+            more.gardener_pending.to_string(),
+            PillTone::Warning,
+            &palette,
+            None,
+        ))
+    } else if more.badge_tone() == Some(PillTone::Info) {
+        Some(pill_badge("새 버전", PillTone::Info, &palette, None))
+    } else {
+        None
+    };
+
+    h_flex()
+        .id("nav-more")
+        .cursor_pointer()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2p5()
+        .rounded_lg()
+        .px_3()
+        .py_1p5()
+        .bg(if highlighted {
+            palette.primary_scale.s50
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .text_color(if highlighted {
+            palette.primary
+        } else {
+            palette.text_main
+        })
+        .hover(|s| if highlighted { s } else { s.bg(palette.grey.s50) })
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.toggle_more_menu(window, cx);
+        }))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_2p5()
+                .items_center()
+                .child(Icon::new(IconName::Ellipsis).size(rems(1.1)))
+                .child(div().truncate().text_sm().font_medium().child(label)),
         )
         .when_some(trailing, |row, el| row.child(el))
         .into_any_element()
