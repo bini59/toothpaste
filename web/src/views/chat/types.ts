@@ -17,7 +17,7 @@ export interface ChatConversation {
 
 export interface ChatMessage {
   id: number;
-  role: "user" | "assistant" | "compaction";
+  role: "user" | "assistant" | "compaction" | "reset";
   text: string | null; // null = the turn is still running
   ts: string;
   failed: boolean;

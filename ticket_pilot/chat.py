@@ -45,15 +45,27 @@ MEMORY_MAX_CHARS = PROJECT_MEMORY_MAX_CHARS
 SEARCH_DEFAULT_LIMIT = 20
 SEARCH_MAX_LIMIT = 100
 REPLY_LIMIT = 200_000
-COMPACT_IDLE = timedelta(minutes=50)
-COMPACT_MIN_TOKENS = 100_000
+COMPACT_IDLE_MIN = 50
+COMPACT_IDLE = timedelta(minutes=COMPACT_IDLE_MIN)
+COMPACT_MIN_TOKENS = 60_000
 COMPACT_TIMEOUT = timedelta(minutes=5)
 COMPACT_LIMIT = 2  # keep a backlog of old conversations from starting all at once
 SUMMARY_LIMIT = 6000
+COMPACT_RAW_LIMIT = 12_000
+RESET_DEFAULT_TEXT = "새 세션으로 시작했어요"
+AUTO_RESET_TEXT = "컨텍스트 토큰 임계치 초과로 새 세션으로 전환했어요"
 _USAGE_UPDATE = """input_tokens=?, cache_read_input_tokens=?, cache_creation_input_tokens=?,
                   output_tokens=?, context_tokens=?"""
-COMPACT_PROMPT = ("/compact Keep a handoff for a fresh project chat in under 4,000 characters. "
-                  "Retain the user's goals, preferences, decisions, completed work, open tasks, and relevant paths or ticket IDs.")
+COMPACT_PROMPT = (
+    "/compact Produce two XML-tagged sections in your summary:\n"
+    "1. <handoff>...</handoff>: Short-term handoff for the next fresh project chat turn in under 4,000 characters. "
+    "Retain immediate goals, recent context, completed work, open tasks, and relevant paths or ticket IDs.\n"
+    "2. <project_memory>...</project_memory>: Updated persistent project memory (complete rewrite, strictly under 4,000 characters). "
+    "Merge durable project facts, user preferences, architectural decisions, and conventions from this conversation "
+    "with the existing memory, and prune outdated or completed items so it does not grow unbounded."
+)
+_HANDOFF_TAG_RE = re.compile(r"<handoff>\s*(.*?)\s*</handoff>", re.DOTALL | re.IGNORECASE)
+_MEMORY_TAG_RE = re.compile(r"<project_memory>\s*(.*?)\s*</project_memory>", re.DOTALL | re.IGNORECASE)
 UPLOADS = DATA / "chat-uploads"
 MAX_FILE = 20 * 1024 * 1024
 MAX_FILES = 10
@@ -317,7 +329,7 @@ _CONV_SUMMARY_SQL = f"""SELECT c.id, c.repo, c.project_id, c.title, c.tool, c.cr
           EXISTS(SELECT 1 FROM chat_messages m WHERE m.conversation_id=c.id AND m.role IN ('assistant', 'compaction')
                  AND m.text IS NULL) AS running, {UNREAD} AS unread,
           coalesce((SELECT substr(m.text,1,140) FROM chat_messages m WHERE m.conversation_id=c.id
-                    AND m.role != 'compaction' AND m.text IS NOT NULL ORDER BY m.id DESC LIMIT 1), '') AS preview
+                    AND m.role NOT IN ('compaction', 'reset') AND m.text IS NOT NULL ORDER BY m.id DESC LIMIT 1), '') AS preview
    FROM chat_conversations c"""
 
 
@@ -578,14 +590,125 @@ def was_stopped(handle: str | None) -> bool:
     return bool(log and Path(f"{log}.stopped").exists())
 
 
-def prompt(p: dict, text: str) -> str:
+def _truncate_memory(text: str, limit: int = MEMORY_MAX_CHARS) -> str:
+    cleaned = (text or "").strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    cut = cleaned[:limit]
+    nl = cut.rfind("\n")
+    if nl >= int(limit * 0.8):
+        return cut[:nl].rstrip()
+    return cut.rstrip()
+
+
+def _compact_prompt(existing_memory: str) -> str:
+    cleaned = (existing_memory or "").strip()
+    if not cleaned:
+        return COMPACT_PROMPT
+    return (
+        f"{COMPACT_PROMPT}\n\n"
+        "Existing project memory to update and prune:\n"
+        f"<existing_project_memory>\n{cleaned}\n</existing_project_memory>"
+    )
+
+
+def parse_compaction_summary(raw: str) -> tuple[str, str | None]:
+    """Extract (short_term_handoff, updated_project_memory_or_None) from a single compaction response.
+    Returns memory=None when no non-empty <project_memory> block is present so callers preserve existing memory."""
+    text = (raw or "").strip()
+    if not text:
+        return "", None
+    m_handoff = _HANDOFF_TAG_RE.search(text)
+    m_memory = _MEMORY_TAG_RE.search(text)
+    memory: str | None = None
+    if m_memory:
+        extracted_mem = m_memory.group(1).strip()
+        if extracted_mem:
+            memory = _truncate_memory(extracted_mem, MEMORY_MAX_CHARS)
+    if m_handoff:
+        handoff = m_handoff.group(1).strip()[:SUMMARY_LIMIT]
+    elif m_memory:
+        remainder = _MEMORY_TAG_RE.sub("", text).strip()
+        handoff = (remainder or (memory or ""))[:SUMMARY_LIMIT]
+    else:
+        handoff = text[:SUMMARY_LIMIT]
+    return handoff, memory
+
+
+def _memory_prompt_section(p: dict, memory: str | None, *, include_search_hint: bool) -> str:
+    cleaned = (memory or "").strip()
+    if not include_search_hint and not cleaned:
+        return ""
+    parts: list[str] = []
+    if cleaned:
+        parts.append(
+            f"Project memory (persistent chat context for {p['name']}):\n"
+            f"<project_memory>\n{cleaned}\n</project_memory>"
+        )
+    if include_search_hint:
+        parts.append(
+            "Archive search:\n"
+            '- To search past messages in this project\'s main chat and archived threads, '
+            'run `{{TP}} chat search "<query>"` (add `--limit N` if needed).'
+        )
+    return "\n" + "\n\n".join(parts) + "\n"
+
+
+def prompt(p: dict, text: str, *, memory: str | None = None, include_search_hint: bool = False) -> str:
     others = "\n".join(f"  - {r['name']} ({r['role'] or '-'}, GitHub {r['github'] or '-'}): {r['path']}"
                        for r in p["repos"][1:] if r["path_ok"]) or "  (없음)"
-    return ((ROOT / "prompts" / "chat.md").read_text().replace("{{PROJECT}}", p["name"]).replace("{{OTHER_REPOS}}", others)
-            .replace("{{NOTION}}", notion_tickets.agent_rules(p["id"] if p.get("source") == "notion" else None))
-            .replace("{{PROJECT_ID}}", p.get("id") or "PROJECT_ID")
-            .replace("{{REPO}}", p["repo"]).replace("{{GITHUB}}", p["github"] or "(GitHub 정보 없음)")
-            .replace("{{PATH}}", p["path"]).replace("{{OWNER}}", settings().get("owner_name", "the user")).replace("{{MESSAGE}}", text))
+    template = (
+        (ROOT / "prompts" / "chat.md").read_text()
+        .replace("{{PROJECT}}", p["name"])
+        .replace("{{OTHER_REPOS}}", others)
+        .replace("{{NOTION}}", notion_tickets.agent_rules(p["id"] if p.get("source") == "notion" else None))
+        .replace("{{PROJECT_ID}}", p.get("id") or "PROJECT_ID")
+        .replace("{{REPO}}", p["repo"])
+        .replace("{{GITHUB}}", p["github"] or "(GitHub 정보 없음)")
+        .replace("{{PATH}}", p["path"])
+        .replace("{{OWNER}}", settings().get("owner_name", "the user"))
+    )
+    mem_section = _memory_prompt_section(p, memory, include_search_hint=include_search_hint)
+    replacements = {"{{PROJECT_MEMORY}}": mem_section, "{{MESSAGE}}": text}
+    return re.sub(
+        r"\{\{PROJECT_MEMORY\}\}|\{\{MESSAGE\}\}",
+        lambda m: replacements[m.group(0)],
+        template,
+    )
+
+
+def reset(*, project: str | None = None, ident: str | None = None, reason: str | None = None) -> dict:
+    """Clear the conversation's active session and record a role='reset' boundary marker."""
+    if ident is None:
+        if not project:
+            raise SystemExit("project 또는 id가 필요해요")
+        target_id = str(main_conversation(project)["id"])
+    else:
+        target_id = ident
+    con = db()
+    conv = _conv(con, target_id)
+    if project is not None and _owner(conv, _layout()) != project:
+        raise SystemExit("해당 프로젝트의 대화가 아니에요")
+    _finalize_ids(con, [target_id])
+    _check_idle(con, target_id)
+    marker_text = (reason or "").strip() or RESET_DEFAULT_TEXT
+    ts = now()
+    with _attachment_transaction(con):
+        _conv(con, target_id)
+        _check_idle(con, target_id)
+        con.execute("UPDATE chat_conversations SET session=NULL, updated_at=? WHERE id=?", (ts, target_id))
+        cur = con.execute(
+            "INSERT INTO chat_messages(conversation_id, role, text, ts, finished_at) VALUES(?, 'reset', ?, ?, ?)",
+            (target_id, marker_text, ts, ts),
+        )
+        marker_id = cur.lastrowid
+    summary = con.execute(f"{_CONV_SUMMARY_SQL} WHERE c.id=?", (target_id,)).fetchone()
+    return {
+        "ok": True,
+        "id": target_id,
+        "message_id": marker_id,
+        "conversation": _serialize_conversation(summary),
+    }
 
 
 def _check_idle(con, ident: str) -> None:
@@ -596,7 +719,7 @@ def _check_idle(con, ident: str) -> None:
 
 def _previous_result(con, ident: str):
     return con.execute("""SELECT id, role, text, compaction_id FROM chat_messages
-                          WHERE conversation_id=? AND role IN ('assistant', 'compaction')
+                          WHERE conversation_id=? AND role IN ('assistant', 'compaction', 'reset')
                           AND failed=0 AND text IS NOT NULL ORDER BY id DESC LIMIT 1""", (ident,)).fetchone()
 
 
@@ -651,8 +774,14 @@ def send(ident: str, text: str, files: list | None = None) -> int:
                f"Current user message:\n{msg}")
     images = [str(_dir(ident).resolve() / a["file"]) for a in atts if a["type"] in IMAGES]
     dirs = [r["path"] for r in p["repos"][1:] if r["path_ok"]]
+    is_main = bool(c.get("is_main"))
+    mem_content: str | None = None
+    if not resume and is_main:
+        mem_row = con.execute("SELECT content FROM project_memory WHERE project_id=?", (p["id"],)).fetchone()
+        mem_content = mem_row["content"] if mem_row else ""
+    launch_prompt = msg if resume else prompt(p, msg, memory=mem_content, include_search_hint=is_main)
     try:
-        handle = R.launch(p["path"], msg if resume else prompt(p, msg), f"chat-{p['id']}-{ident}", agent=agent,
+        handle = R.launch(p["path"], launch_prompt, f"chat-{p['id']}-{ident}", agent=agent,
                           resume=resume, split_stderr=True, images=images, add_dirs=dirs, chat_turn=(ident, turn),
                           repo=p["repo"], stream_events=True)
     except Exception as e:  # noqa: BLE001
@@ -712,13 +841,33 @@ def _finalize_compaction(con, row) -> None:
         if datetime.fromisoformat(now()) - datetime.fromisoformat(row["ts"]) < COMPACT_TIMEOUT:
             return
         R.stop(row["handle"])
-    summary = R.compacted_summary(row["handle"], SUMMARY_LIMIT) if code == 0 else ""
+    raw_summary = R.compacted_summary(row["handle"], COMPACT_RAW_LIMIT) if code == 0 else ""
+    handoff, updated_memory = parse_compaction_summary(raw_summary) if raw_summary else ("", None)
     usage = R.compacted_usage(row["handle"])
     _, end = R.window(row["handle"])
+    finished_at = _finished_at(end)
     done = con.execute(f"""UPDATE chat_messages SET text=?, failed=?, finished_at=?, {_USAGE_UPDATE}
-                           WHERE id=? AND text IS NULL""", (summary, int(not summary), _finished_at(end), *usage, row["id"]))
-    if done.rowcount and summary:
+                           WHERE id=? AND text IS NULL""", (handoff, int(not handoff), finished_at, *usage, row["id"]))
+    if done.rowcount and handoff:
         con.execute("UPDATE chat_conversations SET session=NULL WHERE id=?", (row["conversation_id"],))
+        if updated_memory is not None:
+            conv = con.execute(
+                "SELECT project_id, COALESCE(is_main, 0) AS is_main FROM chat_conversations WHERE id=?",
+                (row["conversation_id"],),
+            ).fetchone()
+            pid = (conv["project_id"] or "").strip() if conv else ""
+            if conv and bool(conv["is_main"]) and pid and pid != UNSORTED:
+                compaction_started = row["ts"] or finished_at
+                con.execute(
+                    """INSERT INTO project_memory(project_id, content, updated_at, updated_by)
+                       VALUES(?, ?, ?, ?)
+                       ON CONFLICT(project_id) DO UPDATE SET
+                         content=excluded.content,
+                         updated_at=excluded.updated_at,
+                         updated_by=excluded.updated_by
+                       WHERE project_memory.updated_at <= ?""",
+                    (pid, updated_memory, finished_at, "compaction", compaction_started),
+                )
 
 
 def _finished_at(end: float | None) -> str:
@@ -731,8 +880,26 @@ def _runner_claude_session(handle: str | None) -> str | None:
     return session if tool == "claude" else None
 
 
+def _compact_thresholds() -> tuple[timedelta, int]:
+    chat_cfg = settings().get("chat")
+    idle_min = chat_cfg.get("compact_idle_min") if isinstance(chat_cfg, dict) else None
+    min_tokens = chat_cfg.get("compact_min_tokens") if isinstance(chat_cfg, dict) else None
+    idle = (
+        timedelta(minutes=idle_min)
+        if isinstance(idle_min, int) and not isinstance(idle_min, bool) and idle_min > 0
+        else COMPACT_IDLE
+    )
+    tokens = (
+        min_tokens
+        if isinstance(min_tokens, int) and not isinstance(min_tokens, bool) and min_tokens > 0
+        else COMPACT_MIN_TOKENS
+    )
+    return idle, tokens
+
+
 # A later measured failure in the same session takes precedence over the last successful turn.
-_COMPACTION_DUE = """SELECT c.id, c.repo, c.session, baseline.context_tokens AS before_context_tokens
+_COMPACTION_DUE = """SELECT c.id, c.repo, c.project_id, COALESCE(c.is_main, 0) AS is_main, c.session,
+    baseline.context_tokens AS before_context_tokens
     FROM chat_conversations c JOIN chat_messages baseline ON baseline.id=(
         SELECT m.id FROM chat_messages m WHERE m.conversation_id=c.id AND m.role='assistant'
           AND (m.failed=0 OR (m.failed=1 AND m.context_tokens IS NOT NULL
@@ -743,16 +910,44 @@ _COMPACTION_DUE = """SELECT c.id, c.repo, c.session, baseline.context_tokens AS 
     AND NOT EXISTS (SELECT 1 FROM chat_messages m WHERE m.conversation_id=c.id AND m.text IS NULL)
     AND (SELECT m.role FROM chat_messages m WHERE m.conversation_id=c.id ORDER BY m.id DESC LIMIT 1)='assistant'"""
 
+# Non-Claude idle sessions that exceed the context token threshold reset cleanly without a /compact hook.
+_AUTO_RESET_DUE = """SELECT c.id, baseline.context_tokens AS before_context_tokens
+    FROM chat_conversations c JOIN chat_messages baseline ON baseline.id=(
+        SELECT m.id FROM chat_messages m WHERE m.conversation_id=c.id AND m.role='assistant'
+          AND (m.failed=0 OR (m.failed=1 AND m.context_tokens IS NOT NULL))
+        ORDER BY m.id DESC LIMIT 1)
+    WHERE c.tool IS NOT NULL AND c.tool != 'claude' AND c.session IS NOT NULL
+    AND datetime(c.updated_at) <= datetime(?)
+    AND baseline.context_tokens >= ?
+    AND NOT EXISTS (SELECT 1 FROM chat_messages m WHERE m.conversation_id=c.id AND m.text IS NULL)
+    AND (SELECT m.role FROM chat_messages m WHERE m.conversation_id=c.id ORDER BY m.id DESC LIMIT 1)='assistant'"""
+
 
 def compact_idle(con) -> None:
-    """Start summaries in the background and let subsequent ticks or chat reads record their result."""
+    """Start summaries in the background for idle Claude sessions and auto-reset idle non-Claude sessions
+    whose context tokens exceed the configured threshold."""
     _finalize_all(con)
+    idle_delta, min_tokens = _compact_thresholds()
+    cutoff = (datetime.fromisoformat(now()) - idle_delta).isoformat()
+    due = (cutoff, min_tokens)
+    reset_candidates = con.execute(_AUTO_RESET_DUE + " ORDER BY c.updated_at DESC", due).fetchall()
+    for candidate in reset_candidates:
+        con.execute("BEGIN IMMEDIATE")
+        with con:
+            c = con.execute(_AUTO_RESET_DUE + " AND c.id=?", (*due, candidate["id"])).fetchone()
+            if not c:
+                continue
+            ts = now()
+            con.execute("UPDATE chat_conversations SET session=NULL WHERE id=?", (c["id"],))
+            con.execute(
+                """INSERT INTO chat_messages(conversation_id, role, text, ts, finished_at, before_context_tokens)
+                   VALUES(?, 'reset', ?, ?, ?, ?)""",
+                (c["id"], AUTO_RESET_TEXT, ts, ts, c["before_context_tokens"]),
+            )
     active = con.execute("SELECT COUNT(*) FROM chat_messages WHERE role='compaction' AND text IS NULL").fetchone()[0]
     slots = COMPACT_LIMIT - active
     if slots <= 0:
         return
-    cutoff = (datetime.fromisoformat(now()) - COMPACT_IDLE).isoformat()
-    due = (cutoff, COMPACT_MIN_TOKENS)
     con.create_function("runner_claude_session", 1, _runner_claude_session)
     candidates = con.execute(_COMPACTION_DUE + " ORDER BY c.updated_at DESC", due).fetchall()
     if not candidates:
@@ -771,11 +966,19 @@ def compact_idle(con) -> None:
                                   AND role='assistant' AND failed=0 ORDER BY id DESC LIMIT 1""", (c["id"],)).fetchone()
             prior = R.settings_of(last["handle"]) if last else {}
             before = c["before_context_tokens"]
+            existing_mem = ""
+            if bool(c["is_main"]) and c["project_id"] and c["project_id"] != UNSORTED:
+                mem_row = con.execute(
+                    "SELECT content FROM project_memory WHERE project_id=?",
+                    (c["project_id"],),
+                ).fetchone()
+                if mem_row:
+                    existing_mem = mem_row["content"] or ""
             agent = {"tool": "claude", "model": prior.get("model"), "effort": prior.get("effort"),
                      "ultracode": prior.get("ultracode")}
             tag = f"chat-compact-{c['id']}"
             try:
-                handle = R.launch(path, COMPACT_PROMPT, tag, agent=agent, resume=c["session"],
+                handle = R.launch(path, _compact_prompt(existing_mem), tag, agent=agent, resume=c["session"],
                                   split_stderr=True, compact=True)
             except OSError as e:
                 print(f"{tag}: could not start summarization: {e}", flush=True)
