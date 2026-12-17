@@ -642,13 +642,12 @@ impl WebViewPreviewController {
             }
         }
 
-        // Coalesce rapid requests while a new preview window is still opening.
+        // Supersede any in-flight window open so the latest caller always receives
+        // the real WebView initialization result (and can trigger fallback on error)
+        // while any superseded orphan window is destroyed when its task completes.
         let my_generation = {
             let mut slot = self.slot.borrow_mut();
             slot.pending_content = Some((window_title.clone(), wrapped_html.clone()));
-            if slot.opening {
-                return Task::ready(Ok(()));
-            }
             slot.opening = true;
             slot.generation = slot.generation.wrapping_add(1);
             slot.generation
@@ -666,6 +665,13 @@ impl WebViewPreviewController {
         let init_result_for_build = init_result.clone();
 
         let open_task = cx.open_window(options, move |window, cx| {
+            if slot_for_build.borrow().generation != my_generation {
+                // Cancelled or superseded before window creation finished — avoid
+                // constructing or activating a doomed WebView window.
+                window.remove_window();
+                return cx.new(|_| WebViewPreviewView::empty_failed());
+            }
+
             let (effective_title, effective_html) = slot_for_build
                 .borrow_mut()
                 .pending_content
@@ -780,6 +786,16 @@ impl WebViewPreviewController {
         })
     }
 
+    /// Cancel any in-flight window open without closing an already-visible viewer window.
+    pub fn cancel_pending_open(&self) {
+        let mut slot = self.slot.borrow_mut();
+        if slot.opening {
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.opening = false;
+            slot.pending_content = None;
+        }
+    }
+
     /// Close the preview window if it is currently open.
     pub fn close(&self, cx: &mut App) {
         let handle = {
@@ -820,6 +836,8 @@ impl WebViewPreviewController {
     ) -> Task<Result<(), WebViewPreviewError>> {
         Task::ready(Err(WebViewPreviewError::UnsupportedPlatform))
     }
+
+    pub fn cancel_pending_open(&self) {}
 
     pub fn close(&self, _cx: &mut App) {}
 }
