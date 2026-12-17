@@ -277,6 +277,7 @@ class ChatRole(StrEnum):
     USER = "user"
     ASSISTANT = "assistant"
     COMPACTION = "compaction"
+    RESET = "reset"
 
 
 class RoutineScheduleKind(StrEnum):

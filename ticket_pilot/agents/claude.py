@@ -8,6 +8,26 @@ from pathlib import Path
 
 from ..chat_usage import _counts, _json, _object, _total
 
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9-]+")
+
+
+def stream_session_id(log: Path, *, exclude: str | None = None) -> str | None:
+    """Extract the session_id emitted by `claude -p --output-format stream-json|json`.
+
+    Used when `--fork-session` creates a new session ID instead of reusing the resumed parent ID.
+    Never returns `exclude` (the parent session ID).
+    """
+    try:
+        with log.open("rb") as fh:
+            for line in fh:
+                row = _json(line)
+                sid = row.get("session_id")
+                if isinstance(sid, str) and _SESSION_ID_RE.fullmatch(sid) and sid != exclude:
+                    return sid
+    except OSError:
+        return None
+    return None
+
 
 class ClaudeReader:
     def locate(self, meta, session, *, subagents=False):

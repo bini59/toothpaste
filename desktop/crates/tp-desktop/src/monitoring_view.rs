@@ -16,7 +16,8 @@ use gpui_kit::{
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use tp_core::{
-    CONFIG_HISTORY_PAGE_SIZE, CORE_OVERVIEW_SPECS, ChatCompactionRow, CiStats, CompactionPeriod,
+    CONFIG_HISTORY_PAGE_SIZE, CORE_OVERVIEW_SPECS, ChatBtwMetrics, ChatCompactionRow,
+    ChatResetMetrics, CiStats, CompactionPeriod,
     ConfigHistoryFilter, ConfigHistoryKind, ConfigHistoryRow, EventRow, HistoryDateRange,
     MetricPeriod, MetricSeriesSpec, MetricsDeltaTone, MetricsReport, MetricsToolFilter,
     MetricsUnit, REVIEW_RUN_SPEC, REVIEW_VERDICT_FILTERS, Review, ServerProfile, SystemJob,
@@ -108,6 +109,8 @@ pub struct MonitoringViewState {
     pub compaction_period: CompactionPeriod,
     pub compaction_view: CompactionsViewMode,
     pub compactions: Vec<ChatCompactionRow>,
+    pub compactions_resets: Option<ChatResetMetrics>,
+    pub compactions_btw: Option<ChatBtwMetrics>,
     pub compactions_loaded: bool,
     pub compactions_loading: bool,
     pub compactions_error: Option<String>,
@@ -1995,7 +1998,59 @@ fn render_chat_compactions_tab(
                     .unwrap_or_else(|| "—".to_string())
             ),
             palette,
-        ));
+        ))
+        .child({
+            let r = st.compactions_resets.as_ref();
+            let total = r.map(|x| x.total).unwrap_or(0);
+            let manual = r.map(|x| x.manual).unwrap_or(0);
+            let auto = r.map(|x| x.auto).unwrap_or(0);
+            let mut detail = format!("수동 {manual}회 · 자동 {auto}회");
+            if let Some(avg) = r.and_then(|x| x.avg_before_context_tokens) {
+                detail.push_str(&format!(" · 평균 {} 토큰", format_int_commas(avg)));
+            }
+            kpi_mini_card(
+                "세션 리셋",
+                format!("{}회", format_int_commas(total)),
+                detail,
+                palette,
+            )
+        })
+        .child({
+            let b = st.compactions_btw.as_ref();
+            let total = b.map(|x| x.total).unwrap_or(0);
+            let fork = b.map(|x| x.fork).unwrap_or(0);
+            let light = b.map(|x| x.lightweight).unwrap_or(0);
+            let value = if total > 0 {
+                let fp = b
+                    .and_then(|x| x.fork_ratio)
+                    .map(|r| format!("{}%", (r * 100.0).round() as i64))
+                    .unwrap_or_else(|| "—".to_string());
+                let lp = b
+                    .and_then(|x| x.lightweight_ratio)
+                    .map(|r| format!("{}%", (r * 100.0).round() as i64))
+                    .unwrap_or_else(|| "—".to_string());
+                format!("포크 {fp} · 폴백 {lp}")
+            } else {
+                "0회".to_string()
+            };
+            let detail = if total > 0 {
+                let total_tok = b
+                    .and_then(|x| x.total_tokens)
+                    .map(format_int_commas)
+                    .unwrap_or_else(|| "—".to_string());
+                let non_cache = b
+                    .and_then(|x| x.non_cache_tokens)
+                    .map(format_int_commas)
+                    .unwrap_or_else(|| "—".to_string());
+                format!(
+                    "총 {}회 (포크 {fork} · 폴백 {light}) · 토큰 {total_tok} (캐시 제외 {non_cache})",
+                    format_int_commas(total)
+                )
+            } else {
+                "포크 0회 · 초경량 폴백 0회".to_string()
+            };
+            kpi_mini_card("/btw 포크 · 폴백", value, detail, palette)
+        });
 
     col = col.child(summary_cards);
 
