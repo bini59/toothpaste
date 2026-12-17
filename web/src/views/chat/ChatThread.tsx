@@ -1,36 +1,62 @@
-import { useLayoutEffect, useRef, useState } from "react";
-import { Pencil, Square, Trash2 } from "lucide-react";
-import { Select } from "../../components/Select";
+import { useRef, useState } from "react";
+import { Archive, BookOpen, RefreshCw, Square } from "lucide-react";
 import type { Project } from "../../types";
-import { Badge, Button, Input } from "../../ui";
-import { projectHref } from "../Projects";
-import { startConversation } from "./api";
+import { Badge, Button, cn } from "../../ui";
+import { parseBtwCommand } from "./chatHelpers";
+import { ChatSearchBar } from "./ChatSearchBar";
 import { Composer, type ComposerHandle } from "./Composer";
-import { Empty, Messages, PendingMessage } from "./Messages";
-import type { Draft, Upload } from "./types";
+import { Messages } from "./Messages";
+import type { ChatSearchResult, Upload } from "./types";
 import { useChatThread } from "./useChat";
 
-function useChatNavigation() {
-  const mounted = useRef(false);
-  useLayoutEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
-  return (from: string, to: string) => {
-    // A mutation can finish after the user opens a different conversation.
-    if (mounted.current && location.hash === from) location.hash = to;
-  };
+export interface ChatThreadProps {
+  project: Project;
+  id: string;
+  archiveCount: number;
+  highlightMessageId?: number | null;
+  btwOpen: boolean;
+  onChanged: () => void;
+  onOpenMemory: () => void;
+  onOpenArchive: () => void;
+  onOpenBtw: (initialQuestion?: string) => Promise<boolean>;
+  onToggleBtw: () => void;
+  onSelectSearchResult: (result: ChatSearchResult) => void;
 }
 
-export function ChatThread({ project, id, onChanged }: { project: Project; id: string; onChanged: () => void }) {
-  const { thread, busy, compacting, liveTurn, reconnectStream, loadError, error, sending, send, rename, stop, remove } = useChatThread(id, onChanged);
-  const [editing, setEditing] = useState<string | null>(null);
+export function ChatThread({
+  project,
+  id,
+  archiveCount,
+  highlightMessageId = null,
+  btwOpen,
+  onChanged,
+  onOpenMemory,
+  onOpenArchive,
+  onOpenBtw,
+  onToggleBtw,
+  onSelectSearchResult,
+}: ChatThreadProps) {
+  const { thread, busy, compacting, liveTurn, reconnectStream, loadError, error, sending, send, stop, reset } =
+    useChatThread(id, project.id, onChanged);
+  const [resetting, setResetting] = useState(false);
   const composerRef = useRef<ComposerHandle>(null);
-  const navigate = useChatNavigation();
-  const deleteConversation = async () => {
-    if (!confirm("이 대화를 지울까요? 실행 중인 답도 멈춰요.")) return;
-    const hash = location.hash;
-    if (await remove()) navigate(hash, projectHref(project.id));
+
+  const handleReset = async () => {
+    if (busy || resetting) return;
+    setResetting(true);
+    try {
+      await reset();
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  const handleSend = async (text: string, files: Upload[]) => {
+    const parsed = parseBtwCommand(text);
+    if (parsed.isBtw && files.length === 0) {
+      return onOpenBtw(parsed.question);
+    }
+    return send(text, files);
   };
 
   if (!thread) return <div className="p-4 text-sm text-text-muted">{loadError || "불러오는 중…"}</div>;
@@ -43,37 +69,64 @@ export function ChatThread({ project, id, onChanged }: { project: Project; id: s
       : !project.path_ok
         ? "레포 경로를 확인할 수 없어 첨부할 수 없어요"
         : undefined;
+
   return (
     <>
-      <div className="flex flex-wrap items-center gap-2 border-b border-border p-3">
-        {editing !== null ? (
-          <form className="flex min-w-0 flex-1 gap-2" onSubmit={async (e) => { e.preventDefault(); if (await rename(editing)) setEditing(null); }}>
-            <Input aria-label="대화 제목" className="h-8 min-w-0 flex-1 text-sm" value={editing} maxLength={80} autoFocus onChange={(e) => setEditing(e.target.value)} />
-            <Button size="sm" type="submit">저장</Button>
-            <Button size="sm" variant="secondary" type="button" onClick={() => setEditing(null)}>취소</Button>
-          </form>
-        ) : (
-          <>
-            <h2 className="min-w-0 flex-1 truncate text-sm font-bold text-text-main">{c.title}</h2>
-            {c.tool && <Badge status="draft">{c.tool}</Badge>}
-            {busy && !compacting && liveTurn && (
-              liveTurn.connection === "live" ? (
-                <Badge status="info">
-                  <span aria-hidden="true" className="h-1.5 w-1.5 animate-pulse rounded-full bg-info-600" />
-                  실시간
-                </Badge>
-              ) : liveTurn.connection === "reconnecting" || liveTurn.connection === "fallback" ? (
-                <Badge status="warning">폴링 폴백</Badge>
-              ) : liveTurn.connection === "connecting" ? (
-                <Badge status="draft">연결 중</Badge>
-              ) : null
-            )}
-            <Button size="sm" variant="secondary" aria-label="제목 바꾸기" onClick={() => setEditing(c.title)}><Pencil className="h-4 w-4" /></Button>
-            {busy && !compacting && <Button size="sm" variant="secondary" onClick={stop}><Square className="h-4 w-4" /> 멈추기</Button>}
-            <Button size="sm" variant="secondary" aria-label="대화 지우기" onClick={deleteConversation}><Trash2 className="h-4 w-4" /></Button>
-          </>
-        )}
+      <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2.5">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <h2 className="truncate text-sm font-bold text-text-main">{c.title || project.name}</h2>
+          {c.tool && <Badge status="draft">{c.tool}</Badge>}
+          {busy && !compacting && liveTurn && (
+            liveTurn.connection === "live" ? (
+              <Badge status="info">
+                <span aria-hidden="true" className="h-1.5 w-1.5 animate-pulse rounded-full bg-info-600" />
+                실시간
+              </Badge>
+            ) : liveTurn.connection === "reconnecting" || liveTurn.connection === "fallback" ? (
+              <Badge status="warning">폴링 폴백</Badge>
+            ) : liveTurn.connection === "connecting" ? (
+              <Badge status="draft">연결 중</Badge>
+            ) : null
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <ChatSearchBar projectId={project.id} onSelectResult={onSelectSearchResult} />
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={resetting}
+            disabled={busy || resetting}
+            title="현재 세션 컨텍스트를 비우고 새 주제로 전환해요"
+            onClick={() => void handleReset()}
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> 새 주제로 전환
+          </Button>
+          <Button size="sm" variant="secondary" onClick={onOpenMemory}>
+            <BookOpen className="h-3.5 w-3.5" /> 메모리
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            aria-pressed={btwOpen}
+            className={cn("font-mono", btwOpen && "border-primary bg-primary-50 text-primary-700")}
+            title="/btw 임시 사이드 패널 (메인 응답 중에도 질문 가능)"
+            onClick={onToggleBtw}
+          >
+            /btw
+          </Button>
+          <Button size="sm" variant="secondary" onClick={onOpenArchive}>
+            <Archive className="h-3.5 w-3.5" /> 이전 대화 아카이브
+            {archiveCount > 0 && <span className="ml-0.5 tabular-nums text-text-muted">({archiveCount})</span>}
+          </Button>
+          {busy && !compacting && (
+            <Button size="sm" variant="secondary" onClick={() => void stop()}>
+              <Square className="h-3.5 w-3.5" /> 멈추기
+            </Button>
+          )}
+        </div>
       </div>
+
       <Messages
         project={project}
         thread={thread}
@@ -83,52 +136,30 @@ export function ChatThread({ project, id, onChanged }: { project: Project; id: s
         onAttachImage={(file) => composerRef.current?.addFiles([file]) ?? { ok: false, error: "입력창을 찾을 수 없어요" }}
         attachDisabled={composerLocked}
         attachDisabledReason={attachDisabledReason}
+        highlightMessageId={highlightMessageId}
       />
-      {(error || loadError) && <p role="alert" className="px-3 text-sm text-danger-700">{error || loadError}</p>}
-      <Composer ref={composerRef} disabled={busy || !project.path_ok} busy={sending !== null} onSend={send}
-        placeholder={compacting ? "대화를 압축하는 중이에요" : busy ? "답을 기다리는 중이에요" : "메시지 (Enter 보내기 · Shift+Enter 줄바꿈)"} />
-    </>
-  );
-}
 
-/** A new conversation is created on its first message, so an empty one never piles up in the list. */
-export function NewThread({ project, onCreated }: { project: Project; onCreated: () => void }) {
-  const [sending, setSending] = useState<Draft | null>(null);
-  const navigate = useChatNavigation();
-  // 미분류 has unrelated repos, so new conversations can pick one.
-  const [repo, setRepo] = useState(project.repo ?? "");
-  const pick = project.unsorted && project.repos.length > 1;
-  const ok = project.repos.find((r) => r.name === repo)?.path_ok ?? project.path_ok;
-  const [error, setError] = useState("");
-  const send = async (text: string, files: Upload[]) => {
-    const hash = location.hash;
-    setSending({ text, attachments: files.length });
-    setError("");
-    try {
-      const id = await startConversation(project.id, pick ? repo : undefined, text, files);
-      onCreated();
-      navigate(hash, projectHref(project.id, "chat", id));
-      return true;
-    } catch (e) {
-      setError((e as Error).message);
-      return false;
-    } finally {
-      setSending(null);
-    }
-  };
-  return (
-    <>
-      <div className="flex items-center gap-2 border-b border-border p-3">
-        <h2 className="text-sm font-bold text-text-main">새 대화</h2>
-        {pick && (
-          <Select size="sm" value={repo} onChange={(e) => setRepo(e.target.value)} aria-label="대화할 레포">
-            {project.repos.map((r) => <option key={r.name} value={r.name}>{r.name}</option>)}
-          </Select>
-        )}
-      </div>
-      <div className="min-h-0 flex-1 overflow-y-auto p-3 text-sm">{sending === null ? <Empty project={project} /> : <PendingMessage draft={sending} />}</div>
-      {error && <p role="alert" className="px-3 text-sm text-danger-700">{error}</p>}
-      <Composer disabled={!ok} busy={sending !== null} onSend={send} placeholder="메시지 (Enter 보내기 · Shift+Enter 줄바꿈)" />
+      {(error || loadError) && (
+        <p role="alert" className="px-3 text-sm text-danger-700">
+          {error || loadError}
+        </p>
+      )}
+
+      <Composer
+        ref={composerRef}
+        disabled={busy || !project.path_ok}
+        busy={sending !== null}
+        onSend={handleSend}
+        onBtwClick={onToggleBtw}
+        btwActive={btwOpen}
+        placeholder={
+          compacting
+            ? "대화를 압축하는 중이에요"
+            : busy
+              ? "답을 기다리는 중이에요 (/btw 버튼으로 임시 질문 가능)"
+              : "메시지 (Enter 보내기 · Shift+Enter 줄바꿈 · /btw 임시 질문)"
+        }
+      />
     </>
   );
 }

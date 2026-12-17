@@ -1,6 +1,6 @@
 use crate::types::{
-    ChatAttachment, ChatBusyProgress, ChatMessagesResponse, ChatSendFile, ChatStreamDone,
-    ChatStreamEvent, Conversation, Project,
+    ChatAttachment, ChatBtwStreamEvent, ChatBusyProgress, ChatMessagesResponse, ChatSendFile,
+    ChatStreamDone, ChatStreamEvent, Conversation, Project,
 };
 use chrono::{DateTime, Datelike, Duration, TimeZone};
 use serde_json::Value;
@@ -11,6 +11,7 @@ pub const CHAT_STREAM_LOG_LIMIT: usize = 4_000;
 pub const CHAT_STREAM_MAX_TOOLS: usize = 100;
 pub const CHAT_RECONNECT_DELAY_MS: u64 = 2_000;
 pub const CHAT_FALLBACK_POLL_DELAY_MS: u64 = 2_000;
+pub const PROJECT_MEMORY_MAX_CHARS: usize = 4_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatThreadSyncAction {
@@ -472,6 +473,48 @@ impl ChatLiveTurn {
             changed = true;
         }
         changed
+    }
+
+    pub fn apply_btw_event(&mut self, event: &ChatBtwStreamEvent) -> bool {
+        match event {
+            ChatBtwStreamEvent::Ready(ready) => {
+                self.role = Some("assistant".to_string());
+                if ready.turn.or(ready.message_id).is_some() {
+                    self.turn = ready.turn.or(ready.message_id);
+                }
+                if ready.agent.is_some() {
+                    self.agent = ready.agent.clone();
+                }
+                if ready.since.is_some() {
+                    self.since = ready.since.clone();
+                }
+                self.text = trim_tail_chars(&ready.text, CHAT_STREAM_TEXT_LIMIT);
+                self.tools.clear();
+                for raw in &ready.tools {
+                    if let Some(tool) = parse_tool_value(raw) {
+                        upsert_tool(&mut self.tools, tool);
+                    }
+                }
+                self.log = trim_tail_chars(&ready.log, CHAT_STREAM_LOG_LIMIT);
+                self.status = None;
+                self.connection = ChatStreamConnection::Live;
+                self.retry_count = 0;
+                true
+            }
+            ChatBtwStreamEvent::Delta { text, turn, raw } => {
+                self.apply_event(&ChatStreamEvent::Delta {
+                    text: text.clone(),
+                    turn: *turn,
+                    raw: raw.clone(),
+                })
+            }
+            ChatBtwStreamEvent::Tool(val) => self.apply_event(&ChatStreamEvent::Tool(val.clone())),
+            ChatBtwStreamEvent::Status(st) => {
+                self.apply_event(&ChatStreamEvent::Status(st.clone()))
+            }
+            ChatBtwStreamEvent::Log(val) => self.apply_event(&ChatStreamEvent::Log(val.clone())),
+            ChatBtwStreamEvent::Done(_) | ChatBtwStreamEvent::Unknown { .. } => false,
+        }
     }
 
     pub fn record_disconnect(&mut self) {
@@ -1149,9 +1192,82 @@ pub enum ChatBubbleAlignment {
 pub fn chat_bubble_alignment(role: &str) -> ChatBubbleAlignment {
     match role {
         "user" => ChatBubbleAlignment::End,
-        "compaction" => ChatBubbleAlignment::Center,
+        "compaction" | "reset" => ChatBubbleAlignment::Center,
         _ => ChatBubbleAlignment::Start,
     }
+}
+
+/// Parse a `/btw` or `/btw <question>` slash command from composer text.
+/// Returns `Some(question)` (empty string if bare `/btw`) when matched, or `None` otherwise.
+pub fn parse_btw_command(input: &str) -> Option<&str> {
+    let trimmed = input.trim();
+    if trimmed == "/btw" {
+        return Some("");
+    }
+    let rest = trimmed.strip_prefix("/btw")?;
+    let first = rest.chars().next()?;
+    if !first.is_whitespace() {
+        return None;
+    }
+    Some(rest.trim())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchSnippetPart {
+    pub text: String,
+    pub highlighted: bool,
+}
+
+fn unescape_html_basic(input: &str) -> String {
+    input
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Parse an FTS5 HTML-escaped snippet containing `<mark>...</mark>` into plain + highlighted parts.
+pub fn parse_search_snippet_highlights(snippet: &str) -> Vec<SearchSnippetPart> {
+    let mut parts = Vec::new();
+    let mut rest = snippet;
+    while let Some(start) = rest.find("<mark>") {
+        let before = &rest[..start];
+        if !before.is_empty() {
+            parts.push(SearchSnippetPart {
+                text: unescape_html_basic(before),
+                highlighted: false,
+            });
+        }
+        let after_open = &rest[start + "<mark>".len()..];
+        if let Some(end) = after_open.find("</mark>") {
+            let inner = &after_open[..end];
+            if !inner.is_empty() {
+                parts.push(SearchSnippetPart {
+                    text: unescape_html_basic(inner),
+                    highlighted: true,
+                });
+            }
+            rest = &after_open[end + "</mark>".len()..];
+        } else {
+            parts.push(SearchSnippetPart {
+                text: unescape_html_basic(after_open),
+                highlighted: true,
+            });
+            rest = "";
+            break;
+        }
+    }
+    if !rest.is_empty() {
+        parts.push(SearchSnippetPart {
+            text: unescape_html_basic(rest),
+            highlighted: false,
+        });
+    }
+    parts
+}
+
+/// Filter conversations to non-main read-only archives.
+pub fn archived_conversations(conversations: &[Conversation]) -> Vec<&Conversation> {
+    conversations.iter().filter(|c| !c.is_main).collect()
 }
 
 const SCROLL_METRIC_EPSILON_PX: f32 = 1.0;

@@ -27,7 +27,7 @@ from ..domain import (
     sql_check_in,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # TP-91 project tables (also what _migrate_projects recreates). project_map: derived from config_projects (load_map);
 # project_gid links tickets to repos: Asana gid or notion:<tp project id>, otherwise NULL.
@@ -445,4 +445,82 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
 CREATE INDEX IF NOT EXISTS push_subscriptions_updated ON push_subscriptions(updated_at DESC);
 """
 
-SCHEMA = _CORE_SCHEMA + ROUTINE_TABLES + REVIEW_FINDINGS_TABLES + GARDENER_TABLES + PUSH_SUBSCRIPTION_TABLES
+PROJECT_MEMORY_MAX_CHARS = 4000
+
+PROJECT_MEMORY_TABLES = f"""
+CREATE TABLE IF NOT EXISTS project_memory (
+  project_id TEXT PRIMARY KEY,
+  content TEXT NOT NULL DEFAULT '' CHECK (length(content) <= {PROJECT_MEMORY_MAX_CHARS}),
+  updated_at TEXT NOT NULL,
+  updated_by TEXT
+);
+"""
+
+CHAT_BTW_METRICS_TABLES = """
+CREATE TABLE IF NOT EXISTS chat_btw_metrics (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT,
+  thread_id TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('fork', 'lightweight')),
+  reason TEXT,
+  tool TEXT,
+  failed INTEGER NOT NULL DEFAULT 0,
+  finished_at TEXT NOT NULL,
+  input_tokens INTEGER,
+  cache_read_input_tokens INTEGER,
+  cache_creation_input_tokens INTEGER,
+  output_tokens INTEGER,
+  context_tokens INTEGER
+);
+CREATE INDEX IF NOT EXISTS chat_btw_metrics_finished ON chat_btw_metrics(finished_at DESC);
+"""
+
+CHAT_FTS_TABLE = """
+CREATE VIRTUAL TABLE IF NOT EXISTS chat_messages_fts USING fts5(
+  text,
+  tokenize='unicode61'
+)
+"""
+
+CHAT_FTS_TRIGGERS = (
+    (
+        "chat_messages_fts_ai",
+        """
+CREATE TRIGGER IF NOT EXISTS chat_messages_fts_ai AFTER INSERT ON chat_messages
+WHEN NEW.text IS NOT NULL AND NEW.role IN ('user', 'assistant')
+BEGIN
+  INSERT INTO chat_messages_fts(rowid, text) VALUES (NEW.id, NEW.text);
+END
+""",
+    ),
+    (
+        "chat_messages_fts_ad",
+        """
+CREATE TRIGGER IF NOT EXISTS chat_messages_fts_ad AFTER DELETE ON chat_messages
+BEGIN
+  DELETE FROM chat_messages_fts WHERE rowid = OLD.id;
+END
+""",
+    ),
+    (
+        "chat_messages_fts_au",
+        """
+CREATE TRIGGER IF NOT EXISTS chat_messages_fts_au AFTER UPDATE OF text, role ON chat_messages
+BEGIN
+  DELETE FROM chat_messages_fts WHERE rowid = OLD.id;
+  INSERT INTO chat_messages_fts(rowid, text)
+    SELECT NEW.id, NEW.text WHERE NEW.text IS NOT NULL AND NEW.role IN ('user', 'assistant');
+END
+""",
+    ),
+)
+
+SCHEMA = (
+    _CORE_SCHEMA
+    + ROUTINE_TABLES
+    + REVIEW_FINDINGS_TABLES
+    + GARDENER_TABLES
+    + PUSH_SUBSCRIPTION_TABLES
+    + PROJECT_MEMORY_TABLES
+    + CHAT_BTW_METRICS_TABLES
+)

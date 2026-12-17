@@ -37,9 +37,11 @@ export interface ComposerProps {
   busy: boolean;
   onSend: (t: string, files: Upload[]) => Promise<boolean>;
   placeholder: string;
+  onBtwClick?: () => void;
+  btwActive?: boolean;
 }
 
-export function Composer({ ref, disabled, busy, onSend, placeholder }: ComposerProps) {
+export function Composer({ ref, disabled, busy, onSend, placeholder, onBtwClick, btwActive = false }: ComposerProps) {
   const [text, setText] = useState("");
   const [files, setFiles] = useState<Attachment[]>([]);
   const [error, setError] = useState("");
@@ -183,6 +185,17 @@ export function Composer({ ref, disabled, busy, onSend, placeholder }: ComposerP
         <Button variant="secondary" aria-label="파일 첨부" title="파일 첨부 (붙여넣기 · 끌어놓기도 돼요)" disabled={locked} onClick={() => picker.current?.click()}>
           <Paperclip className="h-4 w-4" />
         </Button>
+        {onBtwClick && (
+          <Button
+            variant="secondary"
+            aria-pressed={btwActive}
+            title="/btw 임시 사이드 패널 열기"
+            onClick={onBtwClick}
+            className={cn("font-mono text-xs", btwActive && "border-primary text-primary-700 bg-primary-50")}
+          >
+            /btw
+          </Button>
+        )}
         <textarea
           aria-label="메시지"
           rows={Math.min(8, Math.max(2, text.split("\n").length))}

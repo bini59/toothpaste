@@ -864,8 +864,40 @@ pub struct ChatCompactionRow {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
+pub struct ChatResetMetrics {
+    pub total: i64,
+    pub manual: i64,
+    pub auto: i64,
+    pub avg_before_context_tokens: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChatBtwMetrics {
+    pub total: i64,
+    pub fork: i64,
+    pub lightweight: i64,
+    pub failed: i64,
+    pub fork_ratio: Option<f64>,
+    pub lightweight_ratio: Option<f64>,
+    pub measured: i64,
+    pub total_tokens: Option<i64>,
+    pub fork_tokens: Option<i64>,
+    pub lightweight_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub fork_cache_read_tokens: Option<i64>,
+    pub lightweight_cache_read_tokens: Option<i64>,
+    pub non_cache_tokens: Option<i64>,
+    pub fork_non_cache_tokens: Option<i64>,
+    pub lightweight_non_cache_tokens: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ChatCompactionsResponse {
     pub rows: Vec<ChatCompactionRow>,
+    pub resets: Option<ChatResetMetrics>,
+    pub btw: Option<ChatBtwMetrics>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
