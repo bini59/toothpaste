@@ -15,7 +15,7 @@ use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
     div, prelude::FluentBuilder as _, rems,
 };
-use tp_core::{DEFAULT_OWNER_NAME, ServerProfile, profile_web_url};
+use tp_core::{DEFAULT_OWNER_NAME, ServerProfile};
 
 pub fn render_start_view(
     shell: &DesktopShell,
@@ -47,8 +47,6 @@ pub fn render_start_view(
         ("5. 첫 프로젝트 추가", project_ok),
     ];
     let all_done = steps.iter().all(|(_, ok)| *ok == Some(true));
-
-    let onboard_web_url = profile.map(|p| profile_web_url(p, Some("#projects")));
 
     v_flex()
         .id("start-view-scroll")
@@ -152,18 +150,14 @@ pub fn render_start_view(
                     section_card(
                         "첫 프로젝트 추가",
                         Some("GitHub 레포와 티켓 출처(Asana, GitHub 이슈, Notion)를 연결하세요.".to_string()),
-                        onboard_web_url.map(|url| {
-                            Button::new("start-open-projects-web")
+                        profile.map(|_| {
+                            Button::new("start-open-onboard-modal")
                                 .primary()
-                                .icon(IconName::ExternalLink)
-                                .label(if projects_count > 0 {
-                                    "프로젝트 보기"
-                                } else {
-                                    "프로젝트 추가"
-                                })
-                                .on_click(move |_, _, cx| {
-                                    cx.open_url(&url);
-                                })
+                                .icon(IconName::Plus)
+                                .label("프로젝트 추가")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_onboard_modal(window, cx);
+                                }))
                                 .into_any_element()
                         }),
                         palette,

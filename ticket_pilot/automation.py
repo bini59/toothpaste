@@ -42,7 +42,7 @@ def _reap_handle(handle, aid, history, *, clock, runner, on_timeout):
 
 def _advance_parallel_review(
     schedule, summary, history, *, name, prompt, every, tick_at, only, force, wake,
-    clock, runner, precheck, launch, on_timeout, max_parallel, review_targets,
+    clock, runner, precheck, launch, on_timeout, max_parallel, review_targets, on_failure=None,
 ):
     aid = "review"
     legacy_alive = False
@@ -52,8 +52,21 @@ def _advance_parallel_review(
         if alive:
             legacy_alive = True
         else:
-            finished_statuses.append(status)
-            summary.pop("handle", None)
+            retry = on_failure(aid, legacy_handle, summary) if (status != "completed" and on_failure is not None) else None
+            if isinstance(retry, str):
+                summary["handle"] = retry
+                legacy_alive = True
+                history.append({
+                    "automationId": aid,
+                    "name": name,
+                    "startedAt": clock().isoformat(timespec="seconds"),
+                    "status": "running",
+                    "handle": retry,
+                })
+            else:
+                finished_statuses.append(retry["status"] if isinstance(retry, dict) and retry.get("status") else status)
+                summary.pop("handle", None)
+                summary.pop("fallback_tried", None)
 
     still_alive = []
     for entry in summary.get("handles") or ():
@@ -63,7 +76,25 @@ def _advance_parallel_review(
         if alive:
             still_alive.append(dict(entry))
         else:
-            finished_statuses.append(status)
+            entry_copy = dict(entry)
+            retry = on_failure(aid, entry["handle"], entry_copy) if (status != "completed" and on_failure is not None) else None
+            if isinstance(retry, str):
+                entry_copy["handle"] = retry
+                still_alive.append(entry_copy)
+                row = {
+                    "automationId": aid,
+                    "name": name,
+                    "startedAt": clock().isoformat(timespec="seconds"),
+                    "status": "running",
+                    "handle": retry,
+                }
+                if entry_copy.get("pr_url"):
+                    row["prUrl"] = entry_copy["pr_url"]
+                if entry_copy.get("head_sha"):
+                    row["headSha"] = entry_copy["head_sha"]
+                history.append(row)
+            else:
+                finished_statuses.append(retry["status"] if isinstance(retry, dict) and retry.get("status") else status)
 
     if still_alive:
         summary["handles"] = still_alive
@@ -96,6 +127,7 @@ def _advance_parallel_review(
             if e.get("pr_url") and e.get("head_sha")
         }
         launched = 0
+        rate_limited = False
         for item in candidates:
             if slots <= 0:
                 break
@@ -105,6 +137,9 @@ def _advance_parallel_review(
             if pr_url and head_sha and key in in_flight:
                 continue
             handle = launch(aid, prompt, item)
+            if handle is None:
+                rate_limited = True
+                break
             entry = {"handle": handle}
             if pr_url:
                 entry["pr_url"] = pr_url
@@ -133,6 +168,8 @@ def _advance_parallel_review(
         if still_alive:
             summary["handles"] = still_alive
             summary["lastRunStatus"] = "running"
+        elif not legacy_alive and rate_limited and launched == 0:
+            summary["lastRunStatus"] = "rate_limited"
         elif not legacy_alive and launched == 0:
             summary["lastRunStatus"] = "skipped_precheck"
     elif code == 1:
@@ -156,6 +193,7 @@ def advance(
     wake=(),
     review_max_parallel=1,
     review_targets=None,
+    on_failure=None,
 ):
     """Advance each automation in order and return its dashboard snapshot and run history.
 
@@ -179,7 +217,7 @@ def advance(
                 schedule, summary, history, name=name, prompt=prompt, every=every, tick_at=tick_at,
                 only=only, force=force, wake=wake, clock=clock, runner=runner, precheck=precheck,
                 launch=launch, on_timeout=on_timeout, max_parallel=review_max_parallel,
-                review_targets=review_targets,
+                review_targets=review_targets, on_failure=on_failure,
             )
             continue
 
@@ -187,8 +225,16 @@ def advance(
             alive, status = _reap_handle(handle, aid, history, clock=clock, runner=runner, on_timeout=on_timeout)
             if alive:
                 continue
-            summary["lastRunStatus"] = status
+            retry = on_failure(aid, handle, summary) if (status != "completed" and on_failure is not None) else None
+            if isinstance(retry, str):
+                summary["handle"] = retry
+                summary["lastRunStatus"] = "running"
+                history.append({"automationId": aid, "name": name, "startedAt": clock().isoformat(timespec="seconds"),
+                                "status": "running", "handle": retry})
+                continue
+            summary["lastRunStatus"] = retry["status"] if isinstance(retry, dict) and retry.get("status") else status
             summary.pop("handle")
+            summary.pop("fallback_tried", None)
 
         if not _due(aid, schedule.get("lastRunAt"), every, tick_at, only, force, wake):
             continue
@@ -197,6 +243,9 @@ def advance(
         code = precheck(aid)
         if code == 0:
             handle = launch(aid, prompt)
+            if handle is None:
+                summary["lastRunStatus"] = "rate_limited"
+                continue
             summary["handle"] = handle
             summary["lastRunStatus"] = "running"
             summary["knownRuns"] = summary.get("knownRuns", 0) + 1

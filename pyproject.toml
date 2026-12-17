@@ -41,6 +41,7 @@ strict = [
   "scripts/run_unit_tests.py",
   "ticket_pilot/__init__.py",
   "ticket_pilot/agent_env.py",
+  "ticket_pilot/agent_fallback.py",
   "ticket_pilot/agents/base.py",
   "ticket_pilot/cli_common.py",
   "ticket_pilot/cli_config.py",

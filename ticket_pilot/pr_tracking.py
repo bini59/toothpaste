@@ -7,6 +7,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
+from . import agent_fallback
 from . import contracts
 from . import metrics_usage as MU
 from . import milestone_state as M
@@ -19,7 +20,7 @@ from .integrations.github import gh_json
 from .proc import run
 from .storage.db import db
 from .storage.queries import latest_run, repo_paths, run_pr  # noqa: F401
-from .storage.records import event, meta_set, now
+from .storage.records import event, meta_get, meta_set, now
 from .domain import (
     VIOLATION_PREFIX,
     BlockReason,
@@ -359,12 +360,56 @@ def agent_exits(con, *, run_ids=None) -> None:
         if code == 0 and pr and pr["state"] == PRState.OPEN and not timed_out and not limit_exceeded:
             st, msg, reason = WorkspaceStatus.IN_REVIEW, f"PR #{pr['number']} ready (agent exited)", None
         else:
+            exhausted_reset: str | None = None
+            if not timed_out and not limit_exceeded and agent_fallback.is_enabled():
+                is_rl, rl_code, reset_dt = agent_fallback.detect_rate_limit_handle(r["terminal"])
+                if is_rl:
+                    failed_tool = (
+                        R.settings_of(r["terminal"]).get("agent")
+                        or R.resolve(R.repo_extra(r["repo"]).get("agent"))["tool"]
+                    )
+                    agent_fallback.set_cooldown(con, failed_tool, until=reset_dt, reason=rl_code or "rate_limit")
+                    tried_key = f"run_fallback_tried:{r['id']}"
+                    tried = list(meta_get(con, tried_key) or [])
+                    if failed_tool not in tried:
+                        tried.append(failed_tool)
+                    fb = agent_fallback.select_provider(
+                        con, failed_tool, exclude=set(tried), force_switch=True, reason=rl_code or "rate_limit"
+                    )
+                    if fb.switched and fb.provider:
+                        saved_prompt = agent_fallback.read_saved_prompt(r["terminal"])
+                        if saved_prompt and r["worktree_path"] and os.path.isdir(r["worktree_path"]):
+                            rp = con.execute("SELECT path FROM repos WHERE name=?", (r["repo"],)).fetchone()
+                            new_handle = R.launch(
+                                r["worktree_path"], saved_prompt, r["worktree_name"],
+                                repo_path=rp["path"] if rp else None, agent={"tool": fb.provider},
+                                capture_final=True, repo=r["repo"], wake_targets=("review",),
+                            )
+                            tried.append(fb.provider)
+                            meta_set(con, tried_key, tried)
+                            con.execute(
+                                "UPDATE runs SET terminal=?, updated_at=? WHERE id=?",
+                                (new_handle, now(), r["id"]),
+                            )
+                            MU.register(con, new_handle, "work", r["ticket_gid"], track_ws_set=True)
+                            agent_fallback.record_fallback_event(
+                                con, failed_tool, fb.provider, rl_code or "rate_limit",
+                                scope="ticket_retry", ticket_gid=r["ticket_gid"], run_id=r["id"],
+                                extra={"repo": r["repo"]},
+                            )
+                            continue
+                    if fb.exhausted:
+                        exhausted_reset = fb.earliest_reset or ""
             said = R.last_message(r["terminal"], final_only=True, end=stopped_at)
             if timed_out:
                 how = f"agent stopped after {limit} min (agent_max_min) without marking the PR ready; log {log_path}"
                 reason = BlockReason.AGENT_TIMEOUT
             elif limit_exceeded:
                 how = f"agent stopped after exceeding {', '.join(exceeded)} without marking the PR ready; log {log_path}"
+                reason = BlockReason.AGENT_LIMIT
+            elif exhausted_reset is not None:
+                reset_note = f" (가장 빠른 복귀 시각: {exhausted_reset})" if exhausted_reset else ""
+                how = f"모든 에이전트 제공사가 한도에 도달했어요{reset_note}; log {log_path}"
                 reason = BlockReason.AGENT_LIMIT
             else:
                 how = f"agent exited (code {code}) without marking the PR ready; log {log_path}"
