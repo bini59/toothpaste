@@ -210,7 +210,15 @@ def rewrite(con, fix, apply: bool) -> dict:
     ponytail: all text columns, not a list of path columns. A new path column can never be missed, and the old paths
     in log text (events, ticket notes, chat messages) change too, which is harmless."""
     counts: dict = {}
+    vtabs = {
+        r[0]
+        for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND sql LIKE 'CREATE VIRTUAL TABLE%'"
+        )
+    }
     for (t,) in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall():
+        if t in vtabs or any(t.startswith(f"{v}_") for v in vtabs):
+            continue
         info = con.execute(f'PRAGMA table_info("{t}")').fetchall()
         cols = [c[1] for c in info]
         try:

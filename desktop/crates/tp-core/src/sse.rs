@@ -1,7 +1,7 @@
 use crate::error::CoreError;
 use crate::types::{
-    ChatStreamDone, ChatStreamEvent, ChatStreamReady, ChatStreamStatus, DashboardStreamEvent,
-    DashboardStreamPayload, SseFrame,
+    ChatBtwStreamDone, ChatBtwStreamEvent, ChatBtwStreamReady, ChatStreamDone, ChatStreamEvent,
+    ChatStreamReady, ChatStreamStatus, DashboardStreamEvent, DashboardStreamPayload, SseFrame,
 };
 use bytes::Bytes;
 use futures_util::Stream;
@@ -301,6 +301,57 @@ impl DashboardStream {
             Err(e) => return Some(Err(e)),
         };
         Some(parse_dashboard_event(&frame))
+    }
+}
+
+pub fn parse_btw_event(frame: &SseFrame) -> Result<ChatBtwStreamEvent, CoreError> {
+    match frame.event.as_str() {
+        "ready" => Ok(ChatBtwStreamEvent::Ready(serde_json::from_str::<
+            ChatBtwStreamReady,
+        >(&frame.data)?)),
+        "delta" => {
+            let raw: Value = serde_json::from_str(&frame.data)?;
+            let text = raw
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let turn = raw
+                .get("turn")
+                .and_then(Value::as_i64)
+                .or_else(|| raw.get("message_id").and_then(Value::as_i64));
+            Ok(ChatBtwStreamEvent::Delta { text, turn, raw })
+        }
+        "tool" => Ok(ChatBtwStreamEvent::Tool(serde_json::from_str(&frame.data)?)),
+        "status" => Ok(ChatBtwStreamEvent::Status(serde_json::from_str::<
+            ChatStreamStatus,
+        >(&frame.data)?)),
+        "log" => Ok(ChatBtwStreamEvent::Log(serde_json::from_str(&frame.data)?)),
+        "done" => Ok(ChatBtwStreamEvent::Done(serde_json::from_str::<
+            ChatBtwStreamDone,
+        >(&frame.data)?)),
+        _ => Ok(ChatBtwStreamEvent::Unknown {
+            event: frame.event.clone(),
+            data: frame.data.clone(),
+        }),
+    }
+}
+
+pub struct ChatBtwStream {
+    inner: SseStream,
+}
+
+impl ChatBtwStream {
+    pub fn new(inner: SseStream) -> Self {
+        Self { inner }
+    }
+
+    pub async fn next_event(&mut self) -> Option<Result<ChatBtwStreamEvent, CoreError>> {
+        let frame = match self.inner.next_frame().await? {
+            Ok(f) => f,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(parse_btw_event(&frame))
     }
 }
 

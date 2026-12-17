@@ -18,7 +18,7 @@ from ticket_pilot import server as S
 ROOT = Path(__file__).resolve().parent.parent
 TP = str(ROOT / "bin" / "tp")
 LINE = f"`{TP} guide`로 주제를 보고 `{TP} guide <주제>`로 읽으세요."
-TOPICS = ["start", "metrics", "ticket", "milestone", "review", "blocked", "deploy", "automations", "gardener", "agent", "update", "lan", "theme", "doctor", "desktop"]
+TOPICS = ["start", "metrics", "chat", "ticket", "milestone", "review", "blocked", "deploy", "automations", "gardener", "agent", "update", "lan", "theme", "doctor", "desktop"]
 
 
 def tp(*args):
@@ -33,6 +33,14 @@ class GuideCliTest(unittest.TestCase):
         for k in TOPICS:
             self.assertRegex(p.stdout, rf"(?m)^  {k} +\S")
         self.assertIn("마일스톤: 하위 태스크를 모아", p.stdout)
+
+    def test_chat_topic(self):
+        p = tp("chat")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(p.stdout.startswith("## chat · 프로젝트 채팅\n"))
+        for needle in ("새 주제로 전환", "프로젝트 상시 메모리", "4,000자", "/btw", "메모리에 반영", "tp chat search", "포크 · 폴백"):
+            self.assertIn(needle, p.stdout)
+        self.assertNotIn("## ", p.stdout[3:])
 
     def test_one_topic(self):
         p = tp("milestone")

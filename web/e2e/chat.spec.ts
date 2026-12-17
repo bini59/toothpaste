@@ -1,17 +1,17 @@
 import { expect, test } from "@playwright/test";
 
 test.describe("Project chat SSE streaming flow", () => {
-  test("creates a conversation, streams assistant output over SSE, and persists messages", async ({ page }) => {
+  test("opens the main project timeline, streams assistant output over SSE, and persists messages", async ({ page }) => {
     await page.goto("/#projects/demo/chat");
 
-    await expect(page.getByRole("heading", { name: "새 대화" })).toBeVisible();
+    await expect(page.getByRole("heading", { level: 2, name: "Demo Project" })).toBeVisible();
     const input = page.getByLabel("메시지");
     await input.fill("스트리밍 테스트 메시지");
 
     const streamReq = page.waitForResponse((res) => res.url().includes("/api/chat/stream") && res.status() === 200);
     await page.getByRole("button", { name: "보내기" }).click();
 
-    await expect(page).toHaveURL(/#projects\/demo\/chat\/c[0-9a-f]+$/);
+    await expect(page).toHaveURL(/#projects\/demo\/chat$/);
     await expect(page.locator("[data-md]", { hasText: "스트리밍 테스트 메시지" })).toBeVisible();
     await streamReq;
 
@@ -73,7 +73,7 @@ test.describe("Project chat SSE streaming flow", () => {
 
     // Fullscreen modal opens, renders isolated iframe, supports code view, and closes on Esc.
     await htmlCard.getByRole("button", { name: "크게 보기" }).click();
-    const dialog = page.locator("dialog[open]");
+    const dialog = page.locator('dialog[open][aria-label="index.html 아티팩트 보기"]');
     await expect(dialog).toBeVisible();
     await expect(dialog.locator("iframe")).toHaveAttribute("sandbox", "allow-scripts");
     await expect(dialog.frameLocator("iframe").getByRole("heading", { name: "인포그래픽 리포트" })).toBeVisible();
