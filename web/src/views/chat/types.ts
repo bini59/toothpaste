@@ -6,6 +6,7 @@ export interface ChatConversation {
   tool: string | null;
   created_at: string;
   updated_at: string;
+  is_main?: boolean;
   running?: number;
   unread?: number;
   /** the last assistant message seen (chat_conversations.read_id) */

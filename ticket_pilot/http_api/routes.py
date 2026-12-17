@@ -63,6 +63,9 @@ ROUTES = {
         "/api/onboard/asana-projects": Route(settings.get_asana_projects, Query.OPTIONAL),
         "/api/onboard/clone": Route(settings.get_clone, Query.OPTIONAL),
         "/api/chat/conversations": Route(chat.get_conversations, Query.REQUIRED),
+        "/api/chat/main": Route(chat.get_main, Query.REQUIRED),
+        "/api/chat/memory": Route(chat.get_memory, Query.REQUIRED),
+        "/api/chat/search": Route(chat.get_search, Query.REQUIRED),
         "/api/chat/messages": Route(chat.get_messages, Query.REQUIRED),
         "/api/chat/stream": Route(chat.get_stream, Query.REQUIRED),
         "/api/chat/file": Route(chat.get_file, Query.REQUIRED),
@@ -178,6 +181,9 @@ ROUTES = {
         "/api/routines/builder/stop": Route(routines.post_builder_stop),
         "/api/routines/builder/apply": Route(routines.post_builder_apply),
     },
+    "PUT": {
+        "/api/chat/memory": Route(chat.put_memory),
+    },
 }
 
 # Authentication historically examines the path before method or query matching.
@@ -189,7 +195,7 @@ def match(method: str, target: str) -> Route | None:
     path, has_query, _ = target.partition("?")
     if method == "GET" and path.startswith("/api/onboard/"):
         path = urlsplit(target).path  # the onboarding handlers matched the parsed URL path
-    route = ROUTES[method].get(path)
+    route = ROUTES.get(method, {}).get(path)
     if route is None or (has_query and route.query is Query.EXACT) or (not has_query and route.query is Query.REQUIRED):
         return None
     return route

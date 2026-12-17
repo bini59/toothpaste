@@ -61,7 +61,7 @@ class H(BaseHTTPRequestHandler):
             self._cors_headers_sent = True
             self.send_header("Access-Control-Allow-Origin", self._cors_origin)
             self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
             self.send_header("Access-Control-Allow-Private-Network", "true")
             self.send_header("Access-Control-Expose-Headers", "Content-Disposition")
             self.send_header("Vary", "Origin")
@@ -108,7 +108,7 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def _deny(self, code: int, msg: str) -> bool:
-        if self.command == "POST":  # drain first: closing with unread data resets the socket before the reply arrives
+        if self.command in ("POST", "PUT"):  # drain first: closing with unread data resets the socket before the reply arrives
             try:
                 self.rfile.read(max(0, min(int(self.headers.get("Content-Length") or 0), MAX_BODY)))
             except (ValueError, OSError):
@@ -169,11 +169,11 @@ class H(BaseHTTPRequestHandler):
             path = self.path.split("?", 1)[0]
             auth_header = self.headers.get("Authorization")
             via_bearer = L.has_bearer_header(auth_header)
-            if self.command == "POST":
+            if self.command in ("POST", "PUT"):
                 if via_bearer:
                     if origin and not (same_origin or cors_origin):
                         return self._deny(403, "forbidden")
-                elif path in routes.PUBLIC_POST_PATHS:
+                elif self.command == "POST" and path in routes.PUBLIC_POST_PATHS:
                     if origin is not None and not (same_origin or cors_origin):
                         return self._deny(403, "forbidden")
                 elif not same_origin:
@@ -273,7 +273,7 @@ class H(BaseHTTPRequestHandler):
                     return self._send(503, {"error": DB_BUSY_ERROR})
                 return self._send(500, {"error": str(e)})
 
-    def do_POST(self):
+    def _handle_write(self):
         if docker() and DU.maintenance():
             self._set_cors_if_allowed()
             self._deny(503, MAINTENANCE_ERROR)
@@ -297,6 +297,12 @@ class H(BaseHTTPRequestHandler):
                     return self._send(503, {"error": MAINTENANCE_ERROR})
                 return self._post(body)
         return self._post(body)
+
+    def do_POST(self):
+        return self._handle_write()
+
+    def do_PUT(self):
+        return self._handle_write()
 
     def _post(self, body):
         try:

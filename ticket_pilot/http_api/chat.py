@@ -24,6 +24,58 @@ def get_conversations(req):
         return req._send(404, {"error": str(e)})
 
 
+def get_main(req):
+    project = (req.query().get("project") or [""])[0]
+    if not project:
+        return req._send(400, {"error": "project 파라미터가 필요해요"})
+    try:
+        return req._send(200, {"conversation": CH.main_conversation(project)})
+    except SystemExit as e:
+        return req._send(404, {"error": str(e)})
+
+
+def get_memory(req):
+    project = (req.query().get("project") or [""])[0]
+    if not project:
+        return req._send(400, {"error": "project 파라미터가 필요해요"})
+    try:
+        return req._send(200, CH.get_memory(project))
+    except SystemExit as e:
+        return req._send(404, {"error": str(e)})
+
+
+def put_memory(req, body):
+    if not isinstance(body, dict):
+        return req._send(400, {"error": "잘못된 요청이에요"})
+    project = body.get("project") if body.get("project") is not None else body.get("project_id")
+    if not isinstance(project, str) or not project.strip():
+        return req._send(400, {"error": "project 파라미터가 필요해요"})
+    content = body.get("content")
+    if not isinstance(content, str):
+        return req._send(400, {"error": "content 파라미터는 문자열이어야 해요"})
+    mem = CH.set_memory(project.strip(), content, updated_by=req.actor)
+    return req._send(200, {"ok": True, **mem})
+
+
+def get_search(req):
+    q = req.query()
+    project = (q.get("project") or [""])[0]
+    if not project:
+        return req._send(400, {"error": "project 파라미터가 필요해요"})
+    query = (q.get("q") or [""])[0]
+    limit_raw = (q.get("limit") or [""])[0]
+    limit = CH.SEARCH_DEFAULT_LIMIT
+    if limit_raw != "":
+        if not limit_raw.isascii() or not limit_raw.isdigit() or int(limit_raw) <= 0:
+            return req._send(400, {"error": "limit은 1 이상의 정수여야 해요"})
+        limit = int(limit_raw)
+    try:
+        results = CH.search_messages(query, project=project, limit=limit)
+    except SystemExit as e:
+        return req._send(404, {"error": str(e)})
+    return req._send(200, {"project_id": project, "query": query, "results": results})
+
+
 def get_messages(req):
     try:
         return req._send(200, CH.messages((req.query().get("id") or [""])[0]))
