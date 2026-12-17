@@ -9,9 +9,9 @@ use crate::board_view::{
     render_project_board_view,
 };
 use crate::chat_view::{
-    CachedArtifactSource, CachedAttachmentImage, ChatViewState, ConversationsLoadedAction,
-    ImageViewerEntry, ImageViewerModal, ProjectsLoadedAction, image_format_from_mime_or_name,
-    render_chat_view, render_image_viewer_modal,
+    CachedArtifactSource, CachedAttachmentImage, CachedSvgPreview, ChatViewState,
+    ConversationsLoadedAction, ImageViewerEntry, ImageViewerModal, ProjectsLoadedAction,
+    image_format_from_mime_or_name, render_chat_view, render_image_viewer_modal,
 };
 use crate::command_palette::{
     CommandPaletteState, current_palette_results, render_command_palette,
@@ -39,6 +39,7 @@ use crate::settings_view::{
     render_settings_view,
 };
 use crate::start_update_view::{render_server_update_view, render_start_view};
+use crate::svg_preview::{RasterizedSvg, SVG_PREVIEW_MAX_INPUT_BYTES, rasterize_svg_preview};
 use crate::switcher::{
     ActiveConnectionIndicator, ConnectionDotTone, SidebarMoreIndicator, more_menu_bottom_offset,
     render_sidebar_footer, render_switcher_dropdown, render_switcher_trigger,
@@ -56,9 +57,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle,
-    Image, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _,
-    PathPromptOptions, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
-    SystemNotification, Window, div, prelude::FluentBuilder as _, px, rems,
+    Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement as _, PathPromptOptions, Pixels, Render, StatefulInteractiveElement as _,
+    Styled as _, Subscription, SystemNotification, Window, div, prelude::FluentBuilder as _, px,
+    rems,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -93,7 +95,8 @@ use tp_core::{
     apply_downloaded_update, build_artifact_preview_html, build_chat_send_files,
     build_compatibility_dismiss_key, build_repo_garden_patch, config_scope_kind,
     decode_hash_segment,
-    encode_hash_segment, evaluate_server_capabilities, find_milestone, infer_content_type,
+    encode_hash_segment, evaluate_server_capabilities, find_milestone, html_artifact_kind,
+    infer_content_type,
     is_image_filename, latest_readable_assistant_message_id, mark_inbox_target_read,
     mark_multi_profile_all_read, mark_multi_profile_info_read, merge_scoped_inbox,
     normalize_profile_url, normalize_ui_scale_percent, parse_ticket_history,
@@ -603,6 +606,12 @@ pub(crate) enum ShellAsyncEvent {
         name: String,
         content_type: String,
         result: Result<Vec<u8>, String>,
+    },
+    ChatSvgPreviewLoaded {
+        profile_id: String,
+        url: String,
+        source: Option<String>,
+        result: Result<RasterizedSvg, String>,
     },
     ChatArtifactSourceLoaded {
         profile_id: String,
@@ -1833,7 +1842,7 @@ impl DesktopShell {
                             max_offset_y,
                         );
                         self.chat_state.apply_timeline_scroll_action(scroll_action);
-                        // Pre-fetch image attachment bytes for inline thumbnails
+                        // Pre-fetch image attachment bytes and SVG inline previews
                         for msg in &thread.messages {
                             for att in &msg.attachments {
                                 if att.image && !self.chat_state.cached_images.contains_key(&att.url)
@@ -1844,6 +1853,11 @@ impl DesktopShell {
                                         att.content_type.clone(),
                                         cx,
                                     );
+                                } else if !att.image
+                                    && html_artifact_kind(att) == Some(HtmlArtifactKind::Svg)
+                                    && !self.chat_state.cached_svg_previews.contains_key(&att.url)
+                                {
+                                    self.fetch_chat_svg_preview(att.url.clone(), att.size, cx);
                                 }
                             }
                         }
@@ -2497,6 +2511,55 @@ impl DesktopShell {
                         self.chat_state
                             .cached_images
                             .insert(url, CachedAttachmentImage::Error(err));
+                    }
+                }
+                let (offset_y, max_offset_y) = self.chat_state.timeline_scroll_metrics();
+                let scroll_action = self
+                    .chat_state
+                    .scroll_tracker
+                    .on_content_resized(offset_y, max_offset_y);
+                self.chat_state.apply_timeline_scroll_action(scroll_action);
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatSvgPreviewLoaded {
+                profile_id,
+                url,
+                source,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                if result.is_ok()
+                    && let Some(src) = source
+                    && !matches!(
+                        self.chat_state.cached_artifacts.get(&url),
+                        Some(CachedArtifactSource::Ready(_))
+                    )
+                {
+                    self.chat_state
+                        .cached_artifacts
+                        .insert(url.clone(), CachedArtifactSource::Ready(src));
+                }
+                match result {
+                    Ok(rasterized) => {
+                        let image = Arc::new(Image::from_bytes(
+                            ImageFormat::Png,
+                            rasterized.png_bytes,
+                        ));
+                        self.chat_state.cached_svg_previews.insert(
+                            url,
+                            CachedSvgPreview::Ready {
+                                image,
+                                width: rasterized.width,
+                                height: rasterized.height,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        self.chat_state
+                            .cached_svg_previews
+                            .insert(url, CachedSvgPreview::Fallback(err));
                     }
                 }
                 let (offset_y, max_offset_y) = self.chat_state.timeline_scroll_metrics();
@@ -7017,6 +7080,71 @@ impl DesktopShell {
             });
         }
         cx.notify();
+    }
+
+    pub(crate) fn fetch_chat_svg_preview(
+        &mut self,
+        url: String,
+        advertised_size: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if advertised_size > SVG_PREVIEW_MAX_INPUT_BYTES as u64 {
+            self.chat_state.cached_svg_previews.insert(
+                url,
+                CachedSvgPreview::Fallback(format!(
+                    "SVG 파일이 인라인 미리보기 크기 제한({SVG_PREVIEW_MAX_INPUT_BYTES}B)을 초과했어요"
+                )),
+            );
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.chat_state
+            .cached_svg_previews
+            .insert(url.clone(), CachedSvgPreview::Loading);
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            match client
+                .fetch_attachment_bytes(&url, SVG_PREVIEW_MAX_INPUT_BYTES)
+                .await
+            {
+                Ok(bytes) => {
+                    let source = Some(String::from_utf8_lossy(&bytes).into_owned());
+                    let result = tokio::task::spawn_blocking(move || rasterize_svg_preview(&bytes))
+                        .await
+                        .unwrap_or_else(|err| Err(format!("SVG 렌더 작업 실패: {err}")));
+                    let _ = tx.send(ShellAsyncEvent::ChatSvgPreviewLoaded {
+                        profile_id,
+                        url,
+                        source,
+                        result,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(ShellAsyncEvent::ChatSvgPreviewLoaded {
+                        profile_id,
+                        url,
+                        source: None,
+                        result: Err(err.to_string()),
+                    });
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    /// Open a full-size view for an HTML/SVG artifact attachment.
+    /// Currently delegates to external browser preview; the follow-up in-app
+    /// webview viewer ticket connects into this entry point.
+    pub(crate) fn open_chat_artifact_full_view(
+        &mut self,
+        url: String,
+        name: String,
+        kind: HtmlArtifactKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_chat_artifact_in_browser(url, name, kind, cx);
     }
 
     pub(crate) fn preview_chat_artifact_in_browser(

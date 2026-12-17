@@ -21,6 +21,7 @@ mod settings_actions;
 mod settings_view;
 mod shell;
 mod start_update_view;
+mod svg_preview;
 mod switcher;
 mod theme;
 mod tickets_view;
