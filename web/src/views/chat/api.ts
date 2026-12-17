@@ -1,11 +1,26 @@
-import { getJson, postJson } from "../../api";
-import type { ChatConversation, ChatThread, Upload } from "./types";
+import { deleteJson, getJson, postJson, putJson } from "../../api";
+import type {
+  BtwPromoteResponse,
+  BtwSendResponse,
+  ChatConversation,
+  ChatSearchResponse,
+  ChatThread,
+  ProjectMemory,
+  Upload,
+} from "./types";
 
 export async function getConversations(projectId: string, signal: AbortSignal): Promise<ChatConversation[]> {
   const { conversations } = await getJson<{ conversations: ChatConversation[] }>(
     `/api/chat/conversations?project=${encodeURIComponent(projectId)}`, signal,
   );
   return conversations;
+}
+
+export async function getMainConversation(projectId: string, signal: AbortSignal): Promise<ChatConversation> {
+  const { conversation } = await getJson<{ conversation: ChatConversation }>(
+    `/api/chat/main?project=${encodeURIComponent(projectId)}`, signal,
+  );
+  return conversation;
 }
 
 export function getThread(id: string, signal: AbortSignal) {
@@ -17,21 +32,79 @@ export function chatStreamUrl(id: string, turn?: number | null): string {
   return typeof turn === "number" && Number.isInteger(turn) && turn > 0 ? `${base}&turn=${turn}` : base;
 }
 
+export function btwStreamUrl(threadId: string, messageId?: number | null): string {
+  const base = `/api/chat/btw/stream?thread_id=${encodeURIComponent(threadId)}`;
+  return typeof messageId === "number" && Number.isInteger(messageId) && messageId > 0
+    ? `${base}&message_id=${messageId}`
+    : base;
+}
+
 export const markRead = (id: string, upto: number) => postJson("/api/chat/read", { id, upto });
 export const sendMessage = (id: string, text: string, files: Upload[]) =>
   postJson<{ ok: boolean; turn?: number }>("/api/chat/send", { id, text, files });
-export const renameConversation = (id: string, title: string) => postJson("/api/chat/rename", { id, title });
 export const stopConversation = (id: string) => postJson("/api/chat/stop", { id });
-export const deleteConversation = (id: string) => postJson("/api/chat/delete", { id });
+export const resetConversation = (project: string, id?: string) =>
+  postJson<{ ok: boolean; id: string; message_id: number; conversation: ChatConversation }>(
+    "/api/chat/reset",
+    id ? { project, id } : { project },
+  );
 
-export async function startConversation(project: string, repo: string | undefined, text: string, files: Upload[]) {
-  const { id } = await postJson<{ id: string }>("/api/chat/new", { project, repo });
-  try {
-    await sendMessage(id, text, files);
-    return id;
-  } catch (error) {
-    // A rejected first message would otherwise leave an empty conversation.
-    await deleteConversation(id).catch(() => {});
-    throw error;
-  }
+export function getProjectMemory(projectId: string, signal?: AbortSignal): Promise<ProjectMemory> {
+  return getJson<ProjectMemory>(`/api/chat/memory?project=${encodeURIComponent(projectId)}`, signal);
+}
+
+export function updateProjectMemory(project: string, content: string): Promise<ProjectMemory & { ok: boolean }> {
+  return putJson<ProjectMemory & { ok: boolean }>("/api/chat/memory", { project, content });
+}
+
+export function searchChatMessages(
+  projectId: string,
+  query: string,
+  limit = 30,
+  signal?: AbortSignal,
+): Promise<ChatSearchResponse> {
+  const q = new URLSearchParams({
+    project: projectId,
+    q: query,
+    limit: String(limit),
+  });
+  return getJson<ChatSearchResponse>(`/api/chat/search?${q.toString()}`, signal);
+}
+
+export function btwSend(
+  project: string,
+  text: string,
+  threadId?: string | null,
+  files?: Upload[],
+): Promise<BtwSendResponse> {
+  return postJson<BtwSendResponse>("/api/chat/btw/send", {
+    project,
+    text,
+    ...(threadId ? { thread_id: threadId } : {}),
+    ...(files?.length ? { files } : {}),
+  });
+}
+
+export function btwStop(threadId: string): Promise<{ ok: boolean; thread_id: string }> {
+  return postJson<{ ok: boolean; thread_id: string }>("/api/chat/btw/stop", { thread_id: threadId });
+}
+
+export function btwDelete(threadId: string): Promise<{ ok: boolean; thread_id: string }> {
+  return deleteJson<{ ok: boolean; thread_id: string }>(
+    `/api/chat/btw?thread_id=${encodeURIComponent(threadId)}`,
+  );
+}
+
+export function btwPromote(params: {
+  threadId: string;
+  messageId: number;
+  project: string;
+  mode?: "append" | "replace";
+}): Promise<BtwPromoteResponse> {
+  return postJson<BtwPromoteResponse>("/api/chat/btw/promote", {
+    thread_id: params.threadId,
+    message_id: params.messageId,
+    project: params.project,
+    mode: params.mode ?? "append",
+  });
 }

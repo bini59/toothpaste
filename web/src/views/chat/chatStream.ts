@@ -256,17 +256,25 @@ function parseDoneEvent(raw: string): ChatStreamDoneEvent | null {
     return null;
   }
   if (!isRecord(parsed)) return null;
-  const conversation_id = typeof parsed.conversation_id === "string" ? parsed.conversation_id : "";
+  const conversation_id =
+    typeof parsed.conversation_id === "string"
+      ? parsed.conversation_id
+      : typeof parsed.thread_id === "string"
+        ? parsed.thread_id
+        : "";
   const status = typeof parsed.status === "string" && VALID_DONE_STATUS.has(parsed.status as ChatStreamDoneEvent["status"])
     ? (parsed.status as ChatStreamDoneEvent["status"])
     : null;
   if (!conversation_id || !status) return null;
-  const turn = typeof parsed.turn === "number" ? parsed.turn : null;
+  const turn = typeof parsed.turn === "number" ? parsed.turn : typeof parsed.message_id === "number" ? parsed.message_id : null;
   const failed = Boolean(parsed.failed);
   const message = isRecord(parsed.message) && typeof parsed.message.id === "number"
     ? (parsed.message as unknown as ChatMessage)
     : null;
-  return { conversation_id, turn, status, failed, message };
+  const messages = Array.isArray(parsed.messages)
+    ? (parsed.messages.filter((m) => isRecord(m) && typeof m.id === "number") as unknown as ChatMessage[])
+    : undefined;
+  return { conversation_id, turn, status, failed, message, ...(messages ? { messages } : {}) };
 }
 
 /** Apply a terminal SSE done event to the cached ChatThread snapshot. */
@@ -322,6 +330,7 @@ export interface ChatTurnStreamOptions {
   maxRetryMs?: number;
   onState: (state: ChatLiveTurn, meta: ChatTurnStreamMeta) => void;
   onDone: (done: ChatStreamDoneEvent) => void;
+  onMessages?: (messages: ChatMessage[]) => void;
 }
 
 export interface ChatTurnStream {
@@ -343,6 +352,7 @@ export function createChatTurnStream(opts: ChatTurnStreamOptions): ChatTurnStrea
     maxRetryMs = CHAT_STREAM_RETRY_MAX_MS,
     onState,
     onDone,
+    onMessages,
   } = opts;
 
   let state = initial;
@@ -390,6 +400,10 @@ export function createChatTurnStream(opts: ChatTurnStreamOptions): ChatTurnStrea
     const wasLive = state.connection === "live";
     if (eventName === "ready") {
       attempt = 0;
+      if (onMessages && isRecord(parsed) && Array.isArray(parsed.messages)) {
+        const msgs = parsed.messages.filter((m) => isRecord(m) && typeof m.id === "number") as unknown as ChatMessage[];
+        onMessages(msgs);
+      }
     }
     const next = applyStreamEvent(state, eventName, parsed);
     if (next !== state || eventName === "ready") {
