@@ -3,9 +3,9 @@ import { apiFetch } from "../../api";
 import type { AgentConf, GlobalConf } from "../../types";
 import { Block, Section } from "./Form";
 
-const ROLES = ["work", "review", "check"] as const;
+const ROLES = ["work", "review", "check", "chat"] as const;
 type Role = typeof ROLES[number];
-const ROLE_LABELS: Record<Role, string> = { work: "투입", review: "리뷰", check: "검사" };
+const ROLE_LABELS: Record<Role, string> = { work: "투입", review: "리뷰", check: "검사", chat: "대화" };
 const FIELDS = [
   ["tool", "도구"],
   ["model", "모델"],
@@ -56,7 +56,7 @@ export function AgentPreview({ draft }: { draft: Draft }) {
 
   return (
     <Section title="적용 설정 미리보기"
-      desc={repo ? "이 레포의 티켓 작업과 프로젝트 채팅에 적용돼요." : "투입은 레포별 설정이 비어 있을 때 적용돼요."}
+      desc={repo ? "이 레포의 티켓 작업에 적용돼요." : "투입은 레포별 설정이 비어 있을 때, 대화는 대화별 설정이 비어 있을 때 적용돼요."}
       aside={!current && preview && <span role="status" className="text-xs text-text-muted">미리보기 갱신 중…</span>}>
       <Block>
         <div aria-live="polite" aria-busy={!current}>

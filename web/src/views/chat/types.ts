@@ -1,6 +1,6 @@
 import type { AgentConf } from "../../types/config";
 
-interface ChatEffectiveAgent {
+export interface ChatEffectiveAgent {
   tool: string;
   model: string | null;
   effort: string | null;
