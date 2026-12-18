@@ -46,6 +46,36 @@ impl AgentConf {
             && !self.ultracode.unwrap_or(false)
     }
 
+    /// Return a trimmed copy, or `None` if no fields are set.
+    pub fn normalized(&self) -> Option<Self> {
+        let tool = self
+            .tool
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let model = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let effort = self
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let ultracode = self.ultracode.filter(|&v| v);
+        let out = Self {
+            tool,
+            model,
+            effort,
+            ultracode,
+        };
+        if out.is_empty() { None } else { Some(out) }
+    }
+
     pub fn summary_label(&self) -> String {
         let mut parts = Vec::new();
         if let Some(t) = self.tool.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
