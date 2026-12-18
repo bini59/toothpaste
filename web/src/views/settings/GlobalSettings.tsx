@@ -139,7 +139,7 @@ function NotificationSection({
 }
 
 const OLD_SECTIONS: Record<string, string> = { dispatch: "agents", review: "agents", github: "git", paths: "git", issues: "git", hidden: "asana", mode: "advanced", update: "advanced" };
-type Role = "work" | "review" | "check";
+type Role = "work" | "review" | "check" | "chat";
 const globalHref = (key: string) => `#settings${key ? `/${key}` : ""}`;
 
 function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: string; onReload: () => void }) {
@@ -213,7 +213,7 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
         {shown === "agents" && (
           <div className="flex flex-col gap-4">
             <Accounts a={accounts} error={accErr} onRefresh={() => { loadAccounts(true); onReload(); }}>
-              <Row label="기본 도구" desc="아래 카드에서 도구를 비우면 이 도구를 써요 · 티켓 작업과 프로젝트 채팅에서는 레포별 설정이 먼저 적용돼요">
+              <Row label="기본 도구" desc="아래 카드에서 도구를 비우면 이 도구를 써요 · 티켓 작업에서는 레포별 설정이, 프로젝트 채팅에서는 대화 카드와 대화별 선택이 먼저 적용돼요">
                 <Select className={selectCls} value={d.agent} onChange={(e) => set((x) => void (x.agent = e.target.value))}>
                   {c.agents.map((a) => <option key={a} value={a} disabled={!!accounts?.tools[a] && !accounts.tools[a].logged_in && d.agent !== a}>{a}</option>)}
                 </Select>
@@ -246,6 +246,7 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
               {numField("검사 명령 제한 시간 (분)", (g) => g.check.timeout_min, (g, v) => void (g.check.timeout_min = v as number), "검사 명령 하나가 이 시간을 넘기면 실패로 봐요")}
               {numField("동시에 검사하는 PR 수", (g) => g.check.max_parallel, (g, v) => void (g.check.max_parallel = v as number))}
             </>)}
+            {role("chat", "대화", "프로젝트 채팅의 기본 에이전트예요. 각 대화창에서도 모델과 추론 강도를 바꿀 수 있어요.", null)}
           </div>
         )}
         {shown === "skills" && <Skills />}
