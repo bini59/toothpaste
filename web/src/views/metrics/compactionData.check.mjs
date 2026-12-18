@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { compactionTrend, sum, tokens } from "./compactionData.ts";
+import { compactionTrend, pct, sum, tokens } from "./compactionData.ts";
 
 const row = (fields) => ({
   id: 1, title: null, finished_at: "2026-11-16T00:00:00Z", failed: false, continued: false,
@@ -30,4 +30,7 @@ assert.deepEqual(monthly.usage.at(-1)?.values, [60, -40]);
 assert.equal(sum([], "net_savings_tokens"), null);
 assert.equal(tokens(null, true), "—");
 assert.equal(tokens(-40, true), "-40");
+assert.equal(pct(null), "—");
+assert.equal(pct(0.6667), "67%");
+assert.equal(pct(0), "0%");
 console.log("compaction trend checks ok");

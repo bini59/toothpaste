@@ -24,6 +24,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "agent": "codex",
     # per-role agent cards (TP-168): {work|review|check: {tool, model, effort, ultracode}}; empty = "agent" above
     "agents": {},
+    # automatic cross-provider fallback on rate limit / quota exhaustion (TOOTHPASTE-491); disabled by default
+    "agent_fallback": {
+        "enabled": False,
+        "order": ["claude", "codex", "agy"],
+        "utilization_threshold": 98,
+        "cooldown_minutes": 30,
+    },
     "agent_instructions": "",  # extra prompt guidance for tp agents, in addition to each CLI's native files
     # local runner (runner.py): new ticket worktrees go to <worktree_root>/<repo>/<ticket>, on <branch_prefix><ticket>
     "worktree_root": "~/tp-work/worktrees",
@@ -53,6 +60,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "garden": {"enabled": False},
     # 수신함 브라우저 푸시 알림 최소 중요도 (TOOTHPASTE-285): urgent | action | info (기본 action 이상)
     "notifications": {"push_min_priority": "action"},
+    # 프로젝트 채팅 자동 압축/리셋 임계치 (TOOTHPASTE-481): 유휴 시간(분) 및 컨텍스트 토큰 임계치
+    "chat": {"compact_min_tokens": 60_000, "compact_idle_min": 50},
     # 로컬망 공유 (TP-152): enabled = launchd/install.sh binds the dashboard to 0.0.0.0; LAN users log in with GitHub
     # and must be active members of org. Only a 127.0.0.1 request changes it (server.H._config)
     "lan_share": {"enabled": False, "org": ""},  # org: asked for when sharing is turned on

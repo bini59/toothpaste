@@ -12,6 +12,35 @@ export type Compaction = {
   turns: number;
   measured: number;
 };
+export type ResetMetrics = {
+  total: number;
+  manual: number;
+  auto: number;
+  avg_before_context_tokens: number | null;
+};
+export type BtwMetrics = {
+  total: number;
+  fork: number;
+  lightweight: number;
+  failed: number;
+  fork_ratio: number | null;
+  lightweight_ratio: number | null;
+  measured: number;
+  total_tokens: number | null;
+  fork_tokens: number | null;
+  lightweight_tokens: number | null;
+  cache_read_tokens: number | null;
+  fork_cache_read_tokens: number | null;
+  lightweight_cache_read_tokens: number | null;
+  non_cache_tokens: number | null;
+  fork_non_cache_tokens: number | null;
+  lightweight_non_cache_tokens: number | null;
+};
+export type CompactionsResponse = {
+  rows: Compaction[];
+  resets?: ResetMetrics;
+  btw?: BtwMetrics;
+};
 export const periods = [
   { value: "7", label: "7일" },
   { value: "30", label: "30일" },
@@ -25,6 +54,7 @@ const DAY = 86_400_000;
 export const fmt = new Intl.NumberFormat("ko-KR");
 const signed = new Intl.NumberFormat("ko-KR", { signDisplay: "exceptZero" });
 export const tokens = (n: number | null, delta = false) => n === null ? "—" : (delta ? signed : fmt).format(n);
+export const pct = (ratio: number | null) => ratio === null ? "—" : `${Math.round(ratio * 100)}%`;
 
 export const sum = (rows: Compaction[], key: TokenKey) =>
   rows.some((row) => row[key] !== null) ? rows.reduce((total, row) => total + (row[key] ?? 0), 0) : null;

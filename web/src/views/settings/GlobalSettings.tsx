@@ -13,6 +13,7 @@ import { ModeSection } from "../Mode";
 import { NotionAccounts } from "../NotionSource";
 import { Update } from "../Update";
 import { Accounts, useAgentAccounts } from "./Accounts";
+import { AgentFallbackSection } from "./AgentFallbackSection";
 import { AgentFields } from "./AgentFields";
 import { AgentInstructions, useInstructionFileEditor } from "./AgentInstructions";
 import { AgentMcp } from "./AgentMcp";
@@ -68,7 +69,7 @@ function ThemeSection({ value, onPick }: { value: string; onPick: (id: string) =
 }
 
 const GLOBAL_SECTIONS: SectionDef[] = [
-  ["agents", "에이전트", ["agent", "agents", "agent_instructions", "max_active_runs", "agent_max_min", "agent_max_tool_calls", "agent_max_tokens", "agent_asana_write", "review", "check"]],
+  ["agents", "에이전트", ["agent", "agents", "agent_fallback", "agent_instructions", "max_active_runs", "agent_max_min", "agent_max_tool_calls", "agent_max_tokens", "agent_asana_write", "review", "check"]],
   ["skills", "스킬", []],
   ["mcp", "MCP", []],
   ["git", "Git · GitHub", ["git_user", "branch_prefix", "worktree_root", "clone_root", "github_issues"]],
@@ -219,6 +220,14 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
               </Row>
             </Accounts>
             <AgentPreview draft={{ agent: d.agent, agents: d.agents || {} }} />
+            <AgentFallbackSection
+              value={d.agent_fallback}
+              status={c.agent_fallback}
+              agents={c.agents}
+              accounts={accounts}
+              onChange={(next) => set((x) => void (x.agent_fallback = next))}
+              onReload={onReload}
+            />
             <AgentInstructions editor={instructionFile} value={d.agent_instructions ?? ""}
               onChange={(v) => set((x) => void (x.agent_instructions = v))} />
             {role("work", "투입", "티켓 작업 에이전트: 새 티켓, 리뷰 수정, 충돌 해결, 답장 뒤 재실행.", <>

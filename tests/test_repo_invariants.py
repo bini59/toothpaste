@@ -1079,12 +1079,9 @@ def check_ci_workflows(test_yml: str, staging_yml: str) -> list[str]:
     return errors
 
 
-def _extract_rust_fn_body(source: str, fn_name: str) -> str | None:
-    """Extract the brace-balanced body of `fn <fn_name>(...) { ... }` from Rust source."""
-    m = re.search(rf"\bfn\s+{re.escape(fn_name)}\s*\(", source)
-    if not m:
-        return None
-    brace_start = source.find("{", m.end())
+def _extract_rust_braced_body(source: str, start_idx: int) -> str | None:
+    """Extract the brace-balanced body `{ ... }` starting at or after `start_idx`."""
+    brace_start = source.find("{", start_idx)
     if brace_start == -1:
         return None
     depth = 0
@@ -1115,6 +1112,22 @@ def _extract_rust_fn_body(source: str, fn_name: str) -> str | None:
                 return source[brace_start + 1 : i]
         i += 1
     return None
+
+
+def _extract_rust_fn_body(source: str, fn_name: str) -> str | None:
+    """Extract the brace-balanced body of `fn <fn_name>(...) { ... }` from Rust source."""
+    m = re.search(rf"\bfn\s+{re.escape(fn_name)}\s*\(", source)
+    if not m:
+        return None
+    return _extract_rust_braced_body(source, m.end())
+
+
+def _extract_rust_enum_body(source: str, enum_name: str) -> str | None:
+    """Extract the brace-balanced body of `enum <enum_name> { ... }` from Rust source."""
+    m = re.search(rf"\benum\s+{re.escape(enum_name)}\b", source)
+    if not m:
+        return None
+    return _extract_rust_braced_body(source, m.end())
 
 
 def _strip_rust_line_comments(text: str) -> str:
@@ -1400,6 +1413,310 @@ def check_nav_guide_sync(nav_routes: list[tuple[str, str]], guide_text: str) -> 
     for key, label in nav_routes:
         if label not in guide_text and f"#{key}" not in guide_text:
             errors.append(f"docs/guide.md: missing navigation route '#{key}' ({label})")
+    return errors
+
+
+def _extract_rust_enum_variants(enum_body: str) -> list[str]:
+    """Return top-level variant identifiers from a Rust enum body."""
+    cleaned = _strip_rust_line_comments(enum_body)
+    variants: list[str] = []
+    brace_depth = 0
+    paren_depth = 0
+    bracket_depth = 0
+    token_buf: list[str] = []
+    at_variant_start = True
+
+    for ch in cleaned:
+        if brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+            if ch == "{":
+                brace_depth += 1
+                at_variant_start = False
+                continue
+            if ch == "(":
+                paren_depth += 1
+                at_variant_start = False
+                continue
+            if ch == "[":
+                bracket_depth += 1
+                continue
+            if ch == ",":
+                if token_buf:
+                    ident = "".join(token_buf).strip()
+                    if ident and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ident):
+                        variants.append(ident)
+                    token_buf.clear()
+                at_variant_start = True
+                continue
+            if at_variant_start:
+                if ch.isspace():
+                    if token_buf:
+                        ident = "".join(token_buf).strip()
+                        if ident and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ident):
+                            variants.append(ident)
+                        token_buf.clear()
+                        at_variant_start = False
+                elif ch.isalnum() or ch == "_":
+                    token_buf.append(ch)
+                elif ch == "#":
+                    # Leading attribute `#[...]`: bracket_depth handles skipping its body.
+                    continue
+                else:
+                    if token_buf:
+                        ident = "".join(token_buf).strip()
+                        if ident and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ident):
+                            variants.append(ident)
+                        token_buf.clear()
+                    at_variant_start = False
+        else:
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+            elif ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]":
+                bracket_depth = max(0, bracket_depth - 1)
+
+    if token_buf:
+        ident = "".join(token_buf).strip()
+        if ident and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ident):
+            variants.append(ident)
+    return variants
+
+
+def _extract_variant_match_fallback(fn_body: str, pattern: str) -> dict[str, str]:
+    """Extract `_ => "<value>"` from `Self::<Variant> ... => match ... { ... }` without cross-arm bleed."""
+    out: dict[str, str] = {}
+    for m in re.finditer(r"Self::([A-Za-z_][A-Za-z0-9_]*)(?:\s*(?:\{[^}]*\}|\([^)]*\)))?\s*=>\s*match\b", fn_body):
+        match_body = _extract_rust_braced_body(fn_body, m.end())
+        if match_body is None:
+            continue
+        fallback = re.search(rf"_\s*=>\s*\"({pattern})\"", match_body)
+        if fallback:
+            out.setdefault(m.group(1), fallback.group(1))
+    return out
+
+
+def extract_desktop_nav_routes(shell_rs: str) -> list[tuple[str, str, str | None]]:
+    """Extract native desktop NavRoute variants with Korean labels and #hashes from shell.rs."""
+    nav_body = _extract_rust_enum_body(shell_rs, "NavRoute")
+    if nav_body is None:
+        return []
+    nav_variants = [v for v in _extract_rust_enum_variants(nav_body) if v != "WebRoute"]
+    if not nav_variants:
+        return []
+
+    mon_body = _extract_rust_enum_body(shell_rs, "MonitoringSection")
+    mon_variants = _extract_rust_enum_variants(mon_body) if mon_body else []
+
+    titlebar_body = _strip_rust_line_comments(_extract_rust_fn_body(shell_rs, "titlebar_label") or "")
+    hash_body = _strip_rust_line_comments(_extract_rust_fn_body(shell_rs, "hash") or "")
+
+    direct_labels: dict[str, str] = {}
+    for m in re.finditer(
+        r'Self::([A-Za-z_][A-Za-z0-9_]*)(?:\s*(?:\{[^}]*\}|\([^)]*\)))?\s*=>\s*"([^"]+)"',
+        titlebar_body,
+    ):
+        direct_labels.setdefault(m.group(1), m.group(2))
+    for variant, label in _extract_variant_match_fallback(titlebar_body, r'[^"]+').items():
+        direct_labels.setdefault(variant, label)
+
+    mon_labels: dict[str, str] = {}
+    for m in re.finditer(r'MonitoringSection::([A-Za-z_][A-Za-z0-9_]*)\s*=>\s*"([^"]+)"', titlebar_body):
+        raw_label = m.group(2)
+        mon_labels[m.group(1)] = raw_label.split("·")[-1].strip() if "·" in raw_label else raw_label
+
+    direct_hashes: dict[str, str] = {}
+    for m in re.finditer(
+        r'Self::([A-Za-z_][A-Za-z0-9_]*)(?:\s*(?:\{[^}]*\}|\([^)]*\)))?\s*=>\s*"(#[a-z0-9_-]+)"',
+        hash_body,
+    ):
+        direct_hashes.setdefault(m.group(1), m.group(2))
+    for variant, route_hash in _extract_variant_match_fallback(hash_body, r"#[a-z0-9_-]+").items():
+        direct_hashes.setdefault(variant, route_hash)
+
+    mon_hashes: dict[str, str] = {}
+    for m in re.finditer(r'MonitoringSection::([A-Za-z_][A-Za-z0-9_]*)\s*=>\s*"(#[a-z0-9_-]+)"', hash_body):
+        mon_hashes[m.group(1)] = m.group(2)
+
+    routes: list[tuple[str, str, str | None]] = []
+    for variant in nav_variants:
+        if variant == "Monitoring":
+            if mon_variants:
+                for sec in mon_variants:
+                    routes.append((f"Monitoring::{sec}", mon_labels.get(sec, ""), mon_hashes.get(sec)))
+            else:
+                routes.append(("Monitoring", direct_labels.get("Monitoring", "모니터링"), direct_hashes.get("Monitoring")))
+        elif variant == "Project":
+            routes.append(("Project", "프로젝트 채팅", None))
+        else:
+            routes.append((variant, direct_labels.get(variant, ""), direct_hashes.get(variant)))
+    return routes
+
+
+def _extract_desktop_guide_blocks(guide_text: str) -> tuple[str | None, str | None, str | None]:
+    """Return (desktop_section, supported_block, web_only_body) from docs/guide.md."""
+    sec_m = re.search(r"^## desktop\b.*?(?=^## |\Z)", guide_text, re.M | re.S)
+    if not sec_m:
+        return None, None, None
+    desktop_sec = sec_m.group(0)
+    bullet_starts = list(re.finditer(r"^- \*\*([^*\n]+)\*\*:", desktop_sec, re.M))
+    supported_block: str | None = None
+    web_only_body: str | None = None
+    for idx, bm in enumerate(bullet_starts):
+        end = bullet_starts[idx + 1].start() if idx + 1 < len(bullet_starts) else len(desktop_sec)
+        heading = bm.group(1)
+        block = desktop_sec[bm.start() : end]
+        body = desktop_sec[bm.end() : end]
+        if "웹 대시보드 대비" in heading and "지원" in heading:
+            supported_block = block
+        elif "웹 대시보드 전용" in heading or ("웹 대시보드 대비" in heading and "제한" in heading):
+            web_only_body = body
+    return desktop_sec, supported_block, web_only_body
+
+
+def check_desktop_nav_guide_sync(
+    desktop_routes: list[tuple[str, str, str | None]],
+    guide_text: str,
+) -> list[str]:
+    """Verify native desktop NavRoute variants are documented as supported and not listed as web-only."""
+    if not desktop_routes:
+        return ["desktop/crates/tp-desktop/src/shell.rs: no native NavRoute variants extracted"]
+    desktop_sec, supported_block, web_only_body = _extract_desktop_guide_blocks(guide_text)
+    if desktop_sec is None:
+        return ["docs/guide.md: missing '## desktop' section"]
+    errors: list[str] = []
+    if supported_block is None:
+        errors.append("docs/guide.md: missing desktop supported features bullet under '## desktop'")
+    if web_only_body is None:
+        errors.append("docs/guide.md: missing desktop web-only / limitations bullet under '## desktop'")
+    if supported_block is None or web_only_body is None:
+        return errors
+
+    for variant, label, route_hash in desktop_routes:
+        if not label:
+            errors.append(f"desktop/crates/tp-desktop/src/shell.rs: missing titlebar_label for native NavRoute '{variant}'")
+            continue
+        if label not in supported_block:
+            errors.append(f"docs/guide.md: desktop supported section missing native NavRoute '{variant}' ({label!r})")
+        if re.search(rf"(?<![가-힣A-Za-z0-9_]){re.escape(label)}", web_only_body):
+            errors.append(
+                f"docs/guide.md: desktop web-only section still lists native NavRoute '{variant}' ({label!r})"
+            )
+        if route_hash and re.search(rf"{re.escape(route_hash)}(?![A-Za-z0-9_/-])", web_only_body):
+            errors.append(
+                f"docs/guide.md: desktop web-only section still references native NavRoute '{variant}' ({route_hash})"
+            )
+    return errors
+
+
+def _const_int(node: ast.AST) -> int | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    return None
+
+
+def extract_chat_compact_defaults(chat_src: str, config_io_src: str) -> tuple[dict[str, int], dict[str, int]]:
+    """Extract COMPACT_* constants from ticket_pilot/chat.py and DEFAULT_SETTINGS['chat'] from config_io.py."""
+    chat_tree = ast.parse(chat_src, "ticket_pilot/chat.py")
+    const_map = {
+        "COMPACT_MIN_TOKENS": "compact_min_tokens",
+        "COMPACT_IDLE_MIN": "compact_idle_min",
+    }
+    chat_consts: dict[str, int] = {}
+    for node in chat_tree.body:
+        val_node: ast.AST | None = None
+        target_name: str | None = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target_name = node.targets[0].id
+            val_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            val_node = node.value
+        if target_name in const_map and val_node is not None:
+            iv = _const_int(val_node)
+            if iv is not None:
+                chat_consts[const_map[target_name]] = iv
+
+    cfg_tree = ast.parse(config_io_src, "ticket_pilot/storage/config_io.py")
+    config_chat_defaults: dict[str, int] = {}
+    for node in cfg_tree.body:
+        val_node = None
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "DEFAULT_SETTINGS" for t in node.targets
+        ):
+            val_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "DEFAULT_SETTINGS":
+            val_node = node.value
+        if isinstance(val_node, ast.Dict):
+            for k_node, v_node in zip(val_node.keys, val_node.values, strict=True):
+                if k_node is not None and _const_str(k_node) == "chat" and isinstance(v_node, ast.Dict):
+                    for ck, cv in zip(v_node.keys, v_node.values, strict=True):
+                        if ck is not None and (key := _const_str(ck)) is not None and (iv := _const_int(cv)) is not None:
+                            config_chat_defaults[key] = iv
+                    break
+            break
+
+    return chat_consts, config_chat_defaults
+
+
+def _parse_korean_int(raw: str) -> int | None:
+    text = raw.strip()
+    m_man = re.match(r"(\d+(?:,\d{3})*|\d+)\s*만(?!\s*[\d.,천백십])", text)
+    if m_man:
+        return int(m_man.group(1).replace(",", "")) * 10_000
+    m_num = re.match(r"(\d+(?:,\d{3})*|\d+)(?!\s*[\d.,만천백십])", text)
+    if m_num:
+        return int(m_num.group(1).replace(",", ""))
+    return None
+
+
+def check_chat_defaults_guide_sync(
+    chat_consts: dict[str, int],
+    config_chat_defaults: dict[str, int],
+    guide_text: str,
+) -> list[str]:
+    """Verify chat compaction/idle default constants and DEFAULT_SETTINGS['chat'] stay synced with docs/guide.md."""
+    errors: list[str] = []
+    required_keys = ("compact_min_tokens", "compact_idle_min")
+    for key in required_keys:
+        if key not in chat_consts:
+            errors.append(f"ticket_pilot/chat.py: missing integer constant for '{key}'")
+        if key not in config_chat_defaults:
+            errors.append(f"ticket_pilot/storage/config_io.py: DEFAULT_SETTINGS['chat'] missing '{key}'")
+    if errors:
+        return errors
+
+    for key in required_keys:
+        if chat_consts[key] != config_chat_defaults[key]:
+            errors.append(
+                f"chat default mismatch for '{key}': chat.py={chat_consts[key]} vs "
+                f"config_io.py={config_chat_defaults[key]}"
+            )
+
+    for key, expected_val in sorted(config_chat_defaults.items()):
+        key_re = re.compile(rf"`?(?:global\.)?chat\.{re.escape(key)}`?")
+        if not key_re.search(guide_text):
+            errors.append(f"docs/guide.md: missing documentation for default setting 'chat.{key}' (default {expected_val})")
+            continue
+        default_re = re.compile(rf"`?(?:global\.)?chat\.{re.escape(key)}`?\s*\(\s*기본\s*([^)]+)\)")
+        matches = list(default_re.finditer(guide_text))
+        if not matches:
+            errors.append(
+                f"docs/guide.md: missing default value annotation '(기본 ...)' for 'chat.{key}' (expected {expected_val})"
+            )
+            continue
+        for m in matches:
+            parsed = _parse_korean_int(m.group(1))
+            if parsed != expected_val:
+                errors.append(
+                    f"docs/guide.md: default value for 'chat.{key}' is {m.group(1).strip()!r} "
+                    f"(parsed={parsed}), expected {expected_val}"
+                )
     return errors
 
 
@@ -2325,12 +2642,24 @@ class RepoInvariantsTest(unittest.TestCase):
         nav_routes = extract_nav_routes(nav_ts, lib_ts)
         self.assertEqual(check_nav_guide_sync(nav_routes, guide_text), [])
 
+        shell_rs = (ROOT / "desktop" / "crates" / "tp-desktop" / "src" / "shell.rs").read_text(encoding="utf-8")
+        desktop_routes = extract_desktop_nav_routes(shell_rs)
+        self.assertEqual(check_desktop_nav_guide_sync(desktop_routes, guide_text), [])
+
+        chat_src = (TICKET_PILOT_DIR / "chat.py").read_text(encoding="utf-8")
+        config_io_src = (TICKET_PILOT_DIR / "storage" / "config_io.py").read_text(encoding="utf-8")
+        chat_consts, config_chat_defaults = extract_chat_compact_defaults(chat_src, config_io_src)
+        self.assertEqual(check_chat_defaults_guide_sync(chat_consts, config_chat_defaults, guide_text), [])
+
     def test_guide_sync_negative_self_tests(self):
         guide_text = (ROOT / "docs" / "guide.md").read_text(encoding="utf-8")
         pipeline_src = (TICKET_PILOT_DIR / "pipeline.py").read_text(encoding="utf-8")
         lib_ts = (ROOT / "web" / "src" / "lib.ts").read_text(encoding="utf-8")
         cli_src = (TICKET_PILOT_DIR / "cli.py").read_text(encoding="utf-8")
         nav_ts = (ROOT / "web" / "src" / "app" / "navigation.ts").read_text(encoding="utf-8")
+        shell_rs = (ROOT / "desktop" / "crates" / "tp-desktop" / "src" / "shell.rs").read_text(encoding="utf-8")
+        chat_src = (TICKET_PILOT_DIR / "chat.py").read_text(encoding="utf-8")
+        config_io_src = (TICKET_PILOT_DIR / "storage" / "config_io.py").read_text(encoding="utf-8")
         extra_cli = {
             "cli_config": (TICKET_PILOT_DIR / "cli_config.py").read_text(encoding="utf-8"),
             "cli_gardener": (TICKET_PILOT_DIR / "cli_gardener.py").read_text(encoding="utf-8"),
@@ -2353,6 +2682,40 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertTrue(check_nav_guide_sync([*nav_routes, ("secret_tab", "미문서화화면")], guide_text))
         bad_palette = nav_ts.replace("metrics/chat-compactions", "metrics/undocumented-view").replace("채팅 압축", "미문서화팔레트")
         self.assertTrue(check_nav_guide_sync(extract_nav_routes(bad_palette, lib_ts), guide_text))
+
+        desktop_routes = extract_desktop_nav_routes(shell_rs)
+        self.assertTrue(
+            check_desktop_nav_guide_sync([*desktop_routes, ("FutureView", "미문서화네이티브화면", "#future")], guide_text)
+        )
+        stale_web_only_guide = guide_text.replace(
+            "- **웹 대시보드 전용 기능**:",
+            "- **웹 대시보드 전용 기능**:\n  - **보조 화면**: 작업실, 모니터링/지표, 도움말은 웹에서 열려요.",
+            1,
+        )
+        stale_desktop_errs = check_desktop_nav_guide_sync(desktop_routes, stale_web_only_guide)
+        self.assertTrue(any("Office" in e for e in stale_desktop_errs))
+        self.assertTrue(any("Monitoring::Hub" in e for e in stale_desktop_errs))
+        self.assertTrue(any("Help" in e for e in stale_desktop_errs))
+
+        chat_consts, config_chat_defaults = extract_chat_compact_defaults(chat_src, config_io_src)
+        self.assertTrue(
+            check_chat_defaults_guide_sync(
+                {**chat_consts, "compact_min_tokens": 100_000},
+                config_chat_defaults,
+                guide_text,
+            )
+        )
+        self.assertTrue(
+            check_chat_defaults_guide_sync(
+                {**chat_consts, "compact_min_tokens": 100_000},
+                {**config_chat_defaults, "compact_min_tokens": 100_000},
+                guide_text,
+            )
+        )
+        stale_chat_guide = guide_text.replace("60,000토큰", "10만 토큰", 1)
+        self.assertTrue(check_chat_defaults_guide_sync(chat_consts, config_chat_defaults, stale_chat_guide))
+        missing_key_guide = guide_text.replace("chat.compact_idle_min", "chat.removed_key")
+        self.assertTrue(check_chat_defaults_guide_sync(chat_consts, config_chat_defaults, missing_key_guide))
 
     def test_pyright_config_and_new_file_strictness(self):
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))

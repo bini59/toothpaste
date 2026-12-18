@@ -27,6 +27,7 @@ from subprocess import TimeoutExpired
 from . import accounts, agents, antigravity, chat_usage, wake
 from . import runtime
 from .agent_env import AUTOMATION_ROLES, agent_path, node_bin, resolve_with_sources  # noqa: F401
+from .agents import claude as claude_agent
 from .agents import stream as agent_stream
 from .asana_write import rules as asana_rules
 from .config_runtime import feature_base, project_map, settings
@@ -266,6 +267,8 @@ def command(a: dict, log: Path) -> list[str]:
         return cmd
     if a["tool"] == "claude":
         cmd = [*CLAUDE, "--resume" if a.get("resume") else "--session-id", a["session"]]
+        if a.get("fork_session") and a.get("resume") and not a.get("compact"):
+            cmd += ["--fork-session"]
         if a.get("compact"):
             # Claude's PostCompact hook supplies the actual summary. Stdout may contain status text.
             save = ("import json, pathlib, sys; "
@@ -307,7 +310,7 @@ def _raw_launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_
                 images: list[str] | None = None, add_dirs: list[str] | None = None, role: str = "work",
                 compact: bool = False, chat_turn: tuple[str, int] | None = None, capture_final: bool = False,
                 repo: str | None = None, wake_targets: tuple[str, ...] | list[str] = (),
-                stream_events: bool = False, *, use_raw_env: bool = False) -> str:
+                stream_events: bool = False, fork_session: bool = False, *, use_raw_env: bool = False) -> str:
     """Start the agent (agent = a repo's agent settings, see resolve()) in cwd with the prompt on stdin, detached;
     returns the handle "<pid> <log>". setup (a repo's worktree setup script) runs first in the same wrapper; its
     failure is logged, the agent still runs. resume = a session id of the same tool to continue. split_stderr
@@ -323,6 +326,7 @@ def _raw_launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_
     a["add_dirs"] = add_dirs
     a["compact"] = compact
     a["stream_events"] = bool(stream_events) and not compact
+    a["fork_session"] = bool(fork_session) and bool(resume) and a["tool"] == "claude" and not compact
     LOGS.mkdir(parents=True, exist_ok=True)
     clk = active_clock()
     log = LOGS / f"{re.sub(r'[^A-Za-z0-9._-]+', '-', tag)}-{clk.now():%Y%m%d-%H%M%S-%f}.log"
@@ -331,7 +335,7 @@ def _raw_launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_
     st = settings()
     prompt = (prompt.replace("{{ASANA}}", asana_rules()).replace("{{TP}}", str(ROOT / "bin" / "tp"))
               .replace("{{OWNER}}", st.get("owner_name", "the user")))
-    if not compact:  # Claude needs the /compact command at the start of stdin.
+    if not compact and not prompt.startswith("# Additional ticket-pilot instructions\n"):  # Claude needs the /compact command at the start of stdin.
         scopes = {"Global": st.get("agent_instructions")}
         if repo:
             scopes["Repository"] = repo_extra(repo).get("agent_instructions")
@@ -347,9 +351,13 @@ def _raw_launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_
     cmd = command(a, log)
     transcript_home = os.environ.get({"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}.get(a["tool"], ""))
     started_ts = clk.time()
+    meta_session = None if a["fork_session"] else (a.get("session") or resume)
     meta = {"agent": a["tool"], "model": a["model"], "effort": a["effort"], "ultracode": a["ultracode"],
-            "session": a.get("session") or resume, "cmd": cmd, "cwd": cwd, "started": started_ts,
+            "session": meta_session, "cmd": cmd, "cwd": cwd, "started": started_ts,
             "transcript_home": transcript_home, "stream_events": a["stream_events"]}
+    if a["fork_session"]:
+        meta["fork_session"] = True
+        meta["parent_session"] = resume
     Path(f"{log}.json").write_text(json.dumps(meta))
     if compact:
         cmd = [sys.executable, chat_usage.__file__, str(log), *cmd]
@@ -411,19 +419,19 @@ def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path:
            images: list[str] | None = None, add_dirs: list[str] | None = None, role: str = "work",
            compact: bool = False, chat_turn: tuple[str, int] | None = None, capture_final: bool = False,
            repo: str | None = None, wake_targets: tuple[str, ...] | list[str] = (),
-           stream_events: bool = False) -> str:
+           stream_events: bool = False, fork_session: bool = False) -> str:
     if (eff := active_effects()) is not None:
         return eff.agent.launch(
             cwd, prompt, tag, setup=setup, repo_path=repo_path, agent=agent, resume=resume,
             split_stderr=split_stderr, images=images, add_dirs=add_dirs, role=role, compact=compact,
             chat_turn=chat_turn, capture_final=capture_final, repo=repo, wake_targets=wake_targets,
-            stream_events=stream_events,
+            stream_events=stream_events, fork_session=fork_session,
         )
     return _raw_launch(
         cwd, prompt, tag, setup=setup, repo_path=repo_path, agent=agent, resume=resume,
         split_stderr=split_stderr, images=images, add_dirs=add_dirs, role=role, compact=compact,
         chat_turn=chat_turn, capture_final=capture_final, repo=repo, wake_targets=wake_targets,
-        stream_events=stream_events,
+        stream_events=stream_events, fork_session=fork_session,
     )
 
 
@@ -568,6 +576,8 @@ def log_session(log: Path, meta: dict) -> tuple[str | None, str | None]:
         except OSError:
             pass
         return "agy", sid if isinstance(sid, str) and antigravity.CONVERSATION.fullmatch(sid) else None
+    if not sid and log and meta.get("agent") == "claude" and meta.get("fork_session"):
+        sid = claude_agent.stream_session_id(log, exclude=meta.get("parent_session"))
     if not sid and log and meta.get("agent") == "codex":
         sid = codex_header_session(log)
         if not sid and meta.get("stream_events"):

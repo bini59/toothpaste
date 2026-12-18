@@ -9,6 +9,7 @@ pub mod inbox;
 pub mod milestone;
 pub mod monitoring;
 pub mod notifications;
+pub mod onboard;
 pub mod palette;
 pub mod profile;
 pub mod release;
@@ -61,14 +62,15 @@ pub use chat::{
     ChatLiveTurn, ChatScrollAction, ChatScrollTracker, ChatStreamConnection, ChatStreamPhase,
     ChatStreamTool, ChatThreadSyncAction, ChatToolStatus, ConversationDateGroup,
     ConversationGroupSection, DraftAttachment, HTML_ARTIFACT_MAX_BYTES, HtmlArtifactKind,
-    MarkdownSegment, active_turn_role, apply_done_to_thread, build_artifact_preview_html,
+    MarkdownSegment, PROJECT_MEMORY_MAX_CHARS, SearchSnippetPart, active_turn_role,
+    apply_done_to_thread, archived_conversations, build_artifact_preview_html,
     build_chat_send_files, chat_bubble_alignment, classify_conversation_date_group,
     conversation_matches_query, encode_base64, filter_and_group_conversations,
     format_artifact_size, has_web_only_features, html_artifact_kind, infer_content_type,
     is_html_artifact_attachment, is_html_artifact_code, is_image_filename, is_timeline_near_bottom,
-    latest_readable_assistant_message_id, new_chat_repo_path_ok, parse_markdown_segments,
-    plan_chat_thread_sync, project_supports_new_chat_repo_picker, resolve_new_chat_repo,
-    validate_draft_attachments,
+    latest_readable_assistant_message_id, new_chat_repo_path_ok, parse_btw_command,
+    parse_markdown_segments, parse_search_snippet_highlights, plan_chat_thread_sync,
+    project_supports_new_chat_repo_picker, resolve_new_chat_repo, validate_draft_attachments,
 };
 pub use client::TpClient;
 pub use error::CoreError;
@@ -105,8 +107,8 @@ pub use milestone::{
     short_milestone_repo,
 };
 pub use monitoring::{
-    CONFIG_HISTORY_PAGE_SIZE, CORE_OVERVIEW_SPECS, ChatCompactionRow, ChatCompactionsResponse,
-    CiMeasureRowSpec, CiPeriod, CiStats, CiWorkflow, CompactionBucket, CompactionPeriod,
+    CONFIG_HISTORY_PAGE_SIZE, CORE_OVERVIEW_SPECS, ChatBtwMetrics, ChatCompactionRow,
+    ChatCompactionsResponse, ChatResetMetrics, CiMeasureRowSpec, CiPeriod, CiStats, CiWorkflow, CompactionBucket, CompactionPeriod,
     CompactionSummary, ConfigHistoryFilter, ConfigHistoryKind, ConfigHistoryPage,
     ConfigHistoryResponse, ConfigHistoryRow, EventRow, EventsResponse, GuideResponse, GuideSection,
     HistoryDateRange, METRICS_COMPARE_TOOLS, MetricComparison, MetricCounts, MetricMarkRequest,
@@ -128,6 +130,13 @@ pub use monitoring::{
 pub use notifications::{
     NativeNotificationTracker, PendingNativeNotification, TrayBadgeSummary,
     resolve_notification_deeplink, summarize_tray_badge,
+};
+pub use onboard::{
+    ConfigUpdateItem, ONBOARD_REPO_ROLES, ONBOARD_UNSORTED_PROJECT_ID, OnboardAsanaProject,
+    OnboardAsanaProjectsResponse, OnboardCheckPathRequest, OnboardCloneJob, OnboardCloneRequest,
+    OnboardCloneStatus, OnboardGithubRepo, OnboardGithubReposResponse, OnboardPathCheck,
+    default_repo_name_from_github, is_valid_project_id, is_valid_repo_name, slugify_project_id,
+    validate_project_id, validate_repo_name,
 };
 pub use palette::{
     PaletteInput, PaletteItem, PaletteKind, PaletteTarget, build_palette_items,
@@ -164,26 +173,29 @@ pub use profile::{
 };
 pub use session::{ActiveProfileSession, ActiveProfileStreamEvent};
 pub use settings::{
-    AgentAccount, AgentAccounts, AgentInstructionFileResponse, AgentLoginState, AgentModel,
-    AgentModelsState, AsanaStatus, AsanaWorkspace, BackupInfo, CheckCmd, ConfigBundle,
+    AgentAccount, AgentAccounts, AgentFallbackClearResponse, AgentFallbackConf,
+    AgentFallbackCooldown, AgentFallbackStatus, AgentInstructionFileResponse, AgentLoginState,
+    AgentModel, AgentModelsState, AsanaStatus, AsanaWorkspace, BackupInfo, CheckCmd, ConfigBundle,
     ConfigChange, ConfigRepoInfo, ConfigSaveFlow, ConfigSavePhase, ConfigSaveResponse, ConfigState,
-    DEFAULT_OWNER_NAME, DockerUpdateState, GitHubDevice, GitHubDevicePollResult, GitHubStatus,
-    GlobalCheckConf, GlobalConf, GlobalDeployConf, GlobalReleaseConf, GlobalReviewConf,
-    GlobalUpdateConf, LanSession, LanShareResponse, LanStatus, McpMutationRequest, McpServer,
-    McpServerList, ModeCheck, ModeInfo, ModePreviewResponse, ModeStartResponse, ModeState,
-    NotionAccounts, NotionChoice, NotionConnectResponse, NotionConnection, NotionFilters,
-    NotionPreview, NotionPreviewTicket, NotionProperty, NotificationsGlobalConf,
-    PendingConfigSave, ProjectConf, ProjectRepoEntry, RepoConf, RepoDeployEcs, RepoDeployProd,
-    RepoDeployRule, RepoDeployStaging, RepoDevConf, RepoReviewConf, ServerUpdateInfo,
-    ServerUpdateJobRef, ServerUpdateStartResponse, SkillActionRequest, SkillDetail, SkillEntry,
-    SkillLocation, SkillsInventory, TrialResult, TrialRun, TunnelStatus, UpdateLogEnd,
-    UpdateReleaseNote, diff_json_object, extract_config_validation_errors,
-    hideable_project_candidates, normalize_cors_origin_input, parse_mode_log_end,
-    parse_update_log_end, project_repo_add_candidates, repo_dependency_candidates,
-    serialize_repo_draft, validate_notion_filters,
+    DEFAULT_AGENT_FALLBACK_COOLDOWN_MIN, DEFAULT_AGENT_FALLBACK_ORDER,
+    DEFAULT_AGENT_FALLBACK_THRESHOLD, DEFAULT_OWNER_NAME, DockerUpdateState, GitHubDevice,
+    GitHubDevicePollResult, GitHubStatus, GlobalCheckConf, GlobalConf, GlobalDeployConf,
+    GlobalReleaseConf, GlobalReviewConf, GlobalUpdateConf, LanSession, LanShareResponse, LanStatus,
+    McpMutationRequest, McpServer, McpServerList, ModeCheck, ModeInfo, ModePreviewResponse,
+    ModeStartResponse, ModeState, NotionAccounts, NotionChoice, NotionConnectResponse,
+    NotionConnection, NotionFilters, NotionPreview, NotionPreviewTicket, NotionProperty,
+    NotificationsGlobalConf, PendingConfigSave, ProjectConf, ProjectRepoEntry, RepoConf,
+    RepoDeployEcs, RepoDeployProd, RepoDeployRule, RepoDeployStaging, RepoDevConf, RepoReviewConf,
+    ServerUpdateInfo, ServerUpdateJobRef, ServerUpdateStartResponse, SkillActionRequest,
+    SkillDetail, SkillEntry, SkillLocation, SkillsInventory, TrialResult, TrialRun, TunnelStatus,
+    UpdateLogEnd, UpdateReleaseNote, diff_json_object, extract_config_validation_errors,
+    hideable_project_candidates, move_fallback_provider, normalize_cors_origin_input,
+    parse_mode_log_end, parse_update_log_end, project_repo_add_candidates,
+    repo_dependency_candidates, serialize_repo_draft, validate_notion_filters,
 };
 pub use sse::{
-    ChatStream, DashboardStream, SseParser, SseStream, parse_chat_event, parse_dashboard_event,
+    ChatBtwStream, ChatStream, DashboardStream, SseParser, SseStream, parse_btw_event,
+    parse_chat_event, parse_dashboard_event,
 };
 pub use types::*;
 pub use updater::{

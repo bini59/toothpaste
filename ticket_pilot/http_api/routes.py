@@ -63,8 +63,12 @@ ROUTES = {
         "/api/onboard/asana-projects": Route(settings.get_asana_projects, Query.OPTIONAL),
         "/api/onboard/clone": Route(settings.get_clone, Query.OPTIONAL),
         "/api/chat/conversations": Route(chat.get_conversations, Query.REQUIRED),
+        "/api/chat/main": Route(chat.get_main, Query.REQUIRED),
+        "/api/chat/memory": Route(chat.get_memory, Query.REQUIRED),
+        "/api/chat/search": Route(chat.get_search, Query.REQUIRED),
         "/api/chat/messages": Route(chat.get_messages, Query.REQUIRED),
         "/api/chat/stream": Route(chat.get_stream, Query.REQUIRED),
+        "/api/chat/btw/stream": Route(chat.get_btw_stream, Query.REQUIRED),
         "/api/chat/file": Route(chat.get_file, Query.REQUIRED),
         "/api/chat/inbox": Route(chat.get_inbox, Query.OPTIONAL),
         "/api/chat/compactions": Route(chat.get_compactions, Query.OPTIONAL),
@@ -116,6 +120,7 @@ ROUTES = {
            for act in ("login", "login/code", "login/cancel", "token", "apikey", "logout")},
         "/api/config": Route(settings.post_config),  # changes touching lan_share also require admin
         "/api/config/agent-preview": Route(settings.post_agent_preview),
+        "/api/agent-fallback/clear": Route(settings.post_agent_fallback_clear),
         "/api/config/import": Route(settings.post_import),
         "/api/config/agent-instruction-file": Route(settings.post_instruction_file, admin_error=AGENT_INSTRUCTIONS_403),
         "/api/config/check-run": Route(settings.post_check_run),
@@ -134,9 +139,13 @@ ROUTES = {
         "/api/chat/file-token": Route(chat.post_file_token),
         "/api/chat/rename": Route(chat.post_rename),
         "/api/chat/stop": Route(chat.post_stop),
+        "/api/chat/reset": Route(chat.post_reset),
         "/api/chat/read": Route(chat.post_read),
         "/api/chat/read-all": Route(chat.post_read_all),
         "/api/chat/delete": Route(chat.post_delete),
+        "/api/chat/btw/send": Route(chat.post_btw_send),
+        "/api/chat/btw/stop": Route(chat.post_btw_stop),
+        "/api/chat/btw/promote": Route(chat.post_btw_promote),
         "/api/notifications/read": Route(chat.post_notifications_read),
         "/api/notifications/read-all": Route(chat.post_notifications_read_all),
         "/api/push/subscribe": Route(push.post_subscribe),
@@ -178,6 +187,12 @@ ROUTES = {
         "/api/routines/builder/stop": Route(routines.post_builder_stop),
         "/api/routines/builder/apply": Route(routines.post_builder_apply),
     },
+    "PUT": {
+        "/api/chat/memory": Route(chat.put_memory),
+    },
+    "DELETE": {
+        "/api/chat/btw": Route(chat.delete_btw, Query.OPTIONAL),
+    },
 }
 
 # Authentication historically examines the path before method or query matching.
@@ -189,7 +204,7 @@ def match(method: str, target: str) -> Route | None:
     path, has_query, _ = target.partition("?")
     if method == "GET" and path.startswith("/api/onboard/"):
         path = urlsplit(target).path  # the onboarding handlers matched the parsed URL path
-    route = ROUTES[method].get(path)
+    route = ROUTES.get(method, {}).get(path)
     if route is None or (has_query and route.query is Query.EXACT) or (not has_query and route.query is Query.REQUIRED):
         return None
     return route

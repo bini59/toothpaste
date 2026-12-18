@@ -15,6 +15,11 @@ from .storage import migrations
 from .config_schema import (
     AGENTS,
     AGENT_EFFORTS,
+    AGENT_FALLBACK_COOLDOWN_MAX,
+    AGENT_FALLBACK_COOLDOWN_MIN,
+    AGENT_FALLBACK_KEYS,
+    AGENT_FALLBACK_THRESHOLD_MAX,
+    AGENT_FALLBACK_THRESHOLD_MIN,
     AGENT_KEYS,
     AGENT_MAX_TOKENS_MAX,
     AGENT_MAX_TOOL_CALLS_MAX,
@@ -104,6 +109,31 @@ def _validate_global(st: dict, pm: dict, err: list[str], *, models_loader=None) 
         ags = {}
     work = ags.get("work")
     work_tool = (work.get("tool") if isinstance(work, dict) else None) or st.get("agent")  # an empty repo tool follows it
+    fb = st.get("agent_fallback")
+    if isinstance(fb, dict):
+        extra = set(fb) - AGENT_FALLBACK_KEYS
+        need(not extra, "global.agent_fallback", f"알 수 없는 키 {', '.join(sorted(extra))}")
+        need(isinstance(fb.get("enabled"), bool), "global.agent_fallback.enabled", "true 또는 false여야 해요")
+        order = fb.get("order")
+        if isinstance(order, list) and all(isinstance(x, str) for x in order):
+            bad = [x for x in order if x not in AGENTS]
+            need(not bad, "global.agent_fallback.order",
+                 f"{', '.join(AGENTS)} 중 하나여야 해요: {', '.join(bad)}")
+            need(len(set(order)) == len(order), "global.agent_fallback.order", "같은 제공사가 중복돼 있어요")
+        else:
+            err.append("global.agent_fallback.order: 제공사 이름 목록이어야 해요")
+        need(
+            _int(fb.get("utilization_threshold"), AGENT_FALLBACK_THRESHOLD_MIN, AGENT_FALLBACK_THRESHOLD_MAX),
+            "global.agent_fallback.utilization_threshold",
+            f"{AGENT_FALLBACK_THRESHOLD_MIN}~{AGENT_FALLBACK_THRESHOLD_MAX} 사이 정수여야 해요",
+        )
+        need(
+            _int(fb.get("cooldown_minutes"), AGENT_FALLBACK_COOLDOWN_MIN, AGENT_FALLBACK_COOLDOWN_MAX),
+            "global.agent_fallback.cooldown_minutes",
+            f"{AGENT_FALLBACK_COOLDOWN_MIN}~{AGENT_FALLBACK_COOLDOWN_MAX} 사이 정수여야 해요",
+        )
+    else:
+        err.append("global.agent_fallback: 객체여야 해요")
     need(isinstance(st.get("asana_enabled", True), bool), "global.asana_enabled", "true 또는 false여야 해요")
     need(_text(st.get("asana_tag")), "global.asana_tag", "비어 있으면 안 돼요")
     need(_text(st.get("milestone_tag")), "global.milestone_tag", "비어 있으면 안 돼요")
@@ -200,6 +230,16 @@ def _validate_global(st: dict, pm: dict, err: list[str], *, models_loader=None) 
              f"{', '.join(NOTIFICATION_PRIORITIES)} 중 하나여야 해요")
     else:
         err.append("global.notifications: 객체여야 해요")
+    ch = st.get("chat")
+    if isinstance(ch, dict):
+        need(not set(ch) - {"compact_min_tokens", "compact_idle_min"}, "global.chat",
+             "compact_min_tokens, compact_idle_min만 쓸 수 있어요")
+        need(_int(ch.get("compact_min_tokens"), 1_000, 2_000_000), "global.chat.compact_min_tokens",
+             "1,000~2,000,000 사이 정수여야 해요")
+        need(_int(ch.get("compact_idle_min"), 1, 1440), "global.chat.compact_idle_min",
+             "1~1440분 사이 정수여야 해요")
+    else:
+        err.append("global.chat: 객체여야 해요")
     need(_int((st.get("deploy") or {}).get("deploy_timeout_min"), 5, 240), "global.deploy.deploy_timeout_min",
          "5~240분 사이 정수여야 해요")
     gi = st.get("github_issues")

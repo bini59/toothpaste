@@ -5,7 +5,7 @@ import {
   type ServerMeta,
 } from "./app/profiles";
 import type {
-  AgentAccounts, AgentModelsState, AutomationsResponse, ConfigChange, ConfigState, DevCheck, DevConflict, DevServer,
+  AgentAccounts, AgentFallbackStatus, AgentModelsState, AutomationsResponse, ConfigChange, ConfigState, DevCheck, DevConflict, DevServer,
   GardenerFindingsResponse, GardenerOverviewResponse, GardenerProposal, GardenerProposalStatus, GardenerRun,
   GardenerRunLogResponse, GardenerRunStatus, GardenerRunsResponse, HistoryRow, LanMe, RepoInfo, ReviewFinding,
   ReviewFindingStatus, Routine, RoutineBuilderChat, RoutineBuilderMessagesResponse, RoutineCreatePayload,
@@ -326,6 +326,26 @@ export async function postJson<T>(path: string, body: unknown): Promise<T> {
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || "실패");
   return j as T;
+}
+/** PUT that returns the response body */
+export async function putJson<T>(path: string, body: unknown): Promise<T> {
+  const r = await apiFetch(path, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || "실패");
+  return j as T;
+}
+/** DELETE that returns the response body */
+export async function deleteJson<T>(path: string): Promise<T> {
+  const r = await apiFetch(path, { method: "DELETE" });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || "실패");
+  return j as T;
+}
+
+export async function clearAgentFallbackCooldown(
+  provider?: string,
+): Promise<{ ok: true; cleared: string[]; agent_fallback: AgentFallbackStatus }> {
+  return postJson("/api/agent-fallback/clear", provider ? { provider } : {});
 }
 
 // ---------------------------------------------------------------- 사용자 정의 자동화(루틴) (/api/routines*)

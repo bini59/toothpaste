@@ -9,8 +9,10 @@ use crate::board_view::{
     render_project_board_view,
 };
 use crate::chat_view::{
-    CachedArtifactSource, CachedAttachmentImage, ChatViewState, ConversationsLoadedAction,
-    ImageViewerEntry, ImageViewerModal, ProjectsLoadedAction, image_format_from_mime_or_name,
+    ArtifactPreviewLoadingTarget, CachedArtifactSource, CachedAttachmentImage, CachedSvgPreview,
+    ChatViewState, ConversationsLoadedAction, ImageViewerEntry, ImageViewerModal,
+    MainComposerBtwAction, ProjectsLoadedAction, image_format_from_mime_or_name,
+    render_chat_archive_modal, render_chat_memory_modal, render_chat_search_modal,
     render_chat_view, render_image_viewer_modal,
 };
 use crate::command_palette::{
@@ -31,6 +33,7 @@ use crate::milestones_view::{
 };
 use crate::monitoring_view::{MetricsSubTab, MonitoringViewState, render_monitoring_view};
 use crate::office_view::{OfficeViewState, render_office_view};
+use crate::onboard_modal::{OnboardModalState, render_onboard_modal};
 use crate::profile_modal::{DeviceFlowState, ProbeState, ProfileModalState, render_profile_modal};
 use crate::project_settings_view::{ProjectSettingsState, render_project_settings_view};
 use crate::release_view::{ReleaseViewState, render_release_view};
@@ -39,8 +42,9 @@ use crate::settings_view::{
     render_settings_view,
 };
 use crate::start_update_view::{render_server_update_view, render_start_view};
+use crate::svg_preview::{RasterizedSvg, SVG_PREVIEW_MAX_INPUT_BYTES, rasterize_svg_preview};
 use crate::switcher::{
-    ActiveConnectionIndicator, ConnectionDotTone, SidebarMoreIndicator, more_menu_bottom_offset,
+    ActiveConnectionIndicator, ConnectionDotTone, SidebarMoreIndicator, more_menu_top_offset,
     render_sidebar_footer, render_switcher_dropdown, render_switcher_trigger,
 };
 use crate::theme::{ThemePreference, TpTheme, apply_tp_theme, profile_color_tokens};
@@ -48,17 +52,24 @@ use crate::tickets_view::{TicketsViewState, render_tickets_view};
 use crate::tray::{TrayAction, TrayController};
 use crate::ui::{PillTone, pill_badge, server_color_badge, text_secondary_size};
 use crate::usage_card::{UsageCardState, render_usage_card};
+use crate::webview_preview::{
+    PreviewArtifactRequest, PreviewContentKind, WebViewPreviewController, WebViewPreviewError,
+    is_webview_runtime_available,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle,
-    Image, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _,
-    PathPromptOptions, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
-    SystemNotification, Window, div, prelude::FluentBuilder as _, px, rems,
+    Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    NavigationDirection,
+    ParentElement as _, PathPromptOptions, Pixels, Render, StatefulInteractiveElement as _,
+    Styled as _, Subscription, SystemNotification, Window, div, prelude::FluentBuilder as _, px,
+    rems,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -66,10 +77,11 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tp_core::{
     ActiveProfileSession, ActiveProfileStreamEvent, AgentUsage, ApiClientConfig, AppUpdater,
-    ApproveRequest, CHAT_FALLBACK_POLL_DELAY_MS, COMPOSER_MAX_FILE_BYTES, ChatCompactionRow,
-    ChatDraftKey, ChatDraftTarget, ChatLiveTurn, ChatMessagesResponse, ChatScrollAction,
-    ChatStreamConnection,
-    ChatStreamEvent, ChatThreadSyncAction, CompactionPeriod, ConfigHistoryKind, ConfigHistoryRow,
+    ApproveRequest, CHAT_FALLBACK_POLL_DELAY_MS, COMPOSER_MAX_FILE_BYTES, ChatBtwPromoteRequest,
+    ChatBtwPromoteResponse, ChatBtwSendResponse, ChatBtwStreamEvent, ChatCompactionsResponse,
+    ChatDraftKey, ChatDraftTarget, ChatLiveTurn, ChatMessagesResponse, ChatResetResponse,
+    ChatScrollAction, ChatSearchResponse, ChatStreamConnection, ChatStreamEvent,
+    ChatThreadSyncAction, CompactionPeriod, ConfigHistoryKind, ConfigHistoryRow,
     Conversation, CoreError, DEFAULT_UI_SCALE_PERCENT, DashboardState, DeployRequest, DevCheck,
     DeviceLoginPollResult, DownloadProgress, DownloadedUpdate, DraftAttachment,
     EvaluateCapabilitiesOptions, EventRow, GardenMode, GardenerFindingsResponse,
@@ -82,7 +94,8 @@ use tp_core::{
     MetricsReport, MultiInboxHub,
     MultiInboxProfileInput, MultiInboxSnapshot, NativeNotificationTracker, PaletteTarget,
     ProfileConnectionStatus,
-    ProfileStore, Project, ReplyRequest, Review, ReviewFindingStatus, Routine,
+    ProfileStore, Project, ProjectMemory, ProjectMemorySaveResponse, ReplyRequest, Review,
+    ReviewFindingStatus, Routine,
     RoutineBuilderApplyResponse, RoutineBuilderCreateResponse, RoutineBuilderMessage,
     RoutineBuilderMessagesResponse,
     RoutineCreatePayload, RoutineDetailResponse, RoutineDraft, RoutineRunDetailResponse,
@@ -93,10 +106,12 @@ use tp_core::{
     apply_downloaded_update, build_artifact_preview_html, build_chat_send_files,
     build_compatibility_dismiss_key, build_repo_garden_patch, config_scope_kind,
     decode_hash_segment,
-    encode_hash_segment, evaluate_server_capabilities, find_milestone, infer_content_type,
+    encode_hash_segment, evaluate_server_capabilities, find_milestone, format_artifact_size,
+    html_artifact_kind,
+    infer_content_type,
     is_image_filename, latest_readable_assistant_message_id, mark_inbox_target_read,
     mark_multi_profile_all_read, mark_multi_profile_info_read, merge_scoped_inbox,
-    normalize_profile_url, normalize_ui_scale_percent, parse_ticket_history,
+    normalize_profile_url, normalize_ui_scale_percent, parse_btw_command, parse_ticket_history,
     plan_chat_thread_sync, plan_open_inbox_item, preflight_update_install, profile_web_url,
     sort_projects_with_stars, step_ui_scale_down, step_ui_scale_up, summarize_profile_switcher,
     summarize_tray_badge, validate_draft_attachments,
@@ -524,6 +539,64 @@ pub(crate) enum ShellAsyncEvent {
         seq: u64,
         conversation_id: String,
     },
+    ChatMainLoaded {
+        profile_id: String,
+        project_id: String,
+        req_seq: u64,
+        target_conversation_id: Option<String>,
+        result: Result<Conversation, String>,
+    },
+    ChatResetDone {
+        profile_id: String,
+        project_id: String,
+        result: Result<ChatResetResponse, String>,
+    },
+    ChatMemoryLoaded {
+        profile_id: String,
+        project_id: String,
+        req_seq: u64,
+        result: Result<ProjectMemory, String>,
+    },
+    ChatMemorySaved {
+        profile_id: String,
+        project_id: String,
+        result: Result<ProjectMemorySaveResponse, String>,
+    },
+    ChatFtsSearchLoaded {
+        profile_id: String,
+        project_id: String,
+        req_seq: u64,
+        result: Result<ChatSearchResponse, String>,
+    },
+    ChatBtwSendDone {
+        profile_id: String,
+        project_id: String,
+        session_seq: u64,
+        optimistic_id: i64,
+        client: TpClient,
+        result: Result<ChatBtwSendResponse, String>,
+    },
+    ChatBtwStreamEventReceived {
+        seq: u64,
+        thread_id: String,
+        event: ChatBtwStreamEvent,
+    },
+    ChatBtwStreamDisconnected {
+        seq: u64,
+        thread_id: String,
+    },
+    ChatBtwStopDone {
+        profile_id: String,
+        thread_id: String,
+        error: Option<String>,
+    },
+    ChatBtwPromoteDone {
+        profile_id: String,
+        project_id: String,
+        session_seq: u64,
+        message_id: i64,
+        result: Result<ChatBtwPromoteResponse, String>,
+    },
     AppUpdateCheckDone {
         result: Result<UpdateCheckResult, String>,
     },
@@ -604,14 +677,34 @@ pub(crate) enum ShellAsyncEvent {
         content_type: String,
         result: Result<Vec<u8>, String>,
     },
+    ChatSvgPreviewLoaded {
+        profile_id: String,
+        url: String,
+        source: Option<String>,
+        result: Result<RasterizedSvg, String>,
+    },
     ChatArtifactSourceLoaded {
         profile_id: String,
         url: String,
         result: Result<String, String>,
     },
-    ChatArtifactPreviewReady {
+    ChatArtifactPreviewContentLoaded {
         profile_id: String,
-        path: PathBuf,
+        conversation_id: Option<String>,
+        req_seq: u64,
+        url: String,
+        name: String,
+        kind: HtmlArtifactKind,
+        mode: ArtifactPreviewMode,
+        fallback_notice: Option<String>,
+        result: Result<String, String>,
+    },
+    ChatArtifactBrowserPreviewReady {
+        profile_id: String,
+        conversation_id: Option<String>,
+        req_seq: u64,
+        fallback_notice: Option<String>,
+        result: Result<PathBuf, String>,
     },
     ChatAttachmentNotice {
         profile_id: String,
@@ -762,7 +855,7 @@ pub(crate) enum ShellAsyncEvent {
     ChatCompactionsLoaded {
         profile_id: String,
         period: CompactionPeriod,
-        result: Result<Vec<ChatCompactionRow>, String>,
+        result: Result<ChatCompactionsResponse, String>,
     },
     MonitoringReviewsLoaded {
         profile_id: String,
@@ -855,17 +948,20 @@ pub struct DesktopShell {
     allow_close_quit: bool,
     notification_tracker: NativeNotificationTracker,
     tray_controller: TrayController,
-    focus_handle: FocusHandle,
+    webview_preview: WebViewPreviewController,
+    pub(crate) focus_handle: FocusHandle,
+    needs_root_focus: bool,
     sidebar_collapsed: bool,
-    switcher_open: bool,
-    more_menu_open: bool,
+    pub(crate) switcher_open: bool,
+    pub(crate) more_menu_open: bool,
     compat_modal_open: bool,
     dismissed_compat_keys: HashSet<String>,
     pub(crate) update_state: AppUpdateState,
     dismissed_update_tag: Option<String>,
 
     modal: Option<ProfileModalState>,
-    next_modal_id: u64,
+    pub(crate) onboard_modal: Option<OnboardModalState>,
+    pub(crate) next_modal_id: u64,
     url_input: Entity<InputState>,
     name_input: Entity<InputState>,
     board_reply_input: Entity<TextareaState>,
@@ -874,6 +970,9 @@ pub struct DesktopShell {
     chat_composer_input: Entity<TextareaState>,
     pub(crate) chat_rename_input: Entity<InputState>,
     pub(crate) chat_search_input: Entity<InputState>,
+    pub(crate) chat_memory_input: Entity<TextareaState>,
+    pub(crate) chat_fts_search_input: Entity<InputState>,
+    pub(crate) chat_btw_input: Entity<TextareaState>,
     palette_input: Entity<InputState>,
     pub(crate) tickets_search_input: Entity<InputState>,
     dev_port_input: Entity<InputState>,
@@ -1092,7 +1191,7 @@ impl DesktopShell {
         let chat_composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder(format!(
-                    "메시지를 입력하세요… (Enter / {} 전송, Shift+Enter 줄바꿈)",
+                    "메시지를 입력하세요… (Enter / {} 전송, /btw <질문> 임시 패널)",
                     crate::ui::send_shortcut_label()
                 ))
                 .submit_on_enter(true)
@@ -1100,7 +1199,24 @@ impl DesktopShell {
         let chat_rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("대화 제목을 입력하세요"));
         let chat_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("제목 · 내용 검색"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("아카이브 제목 · 내용 필터"));
+        let chat_memory_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("프로젝트의 핵심 결정사항, 아키텍처, 자주 참고할 규칙을 입력하세요 (최대 4,000자)…")
+                .submit_on_enter(false)
+        });
+        let chat_fts_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("메인 타임라인 및 이전 대화 아카이브에서 검색…")
+        });
+        let chat_btw_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(format!(
+                    "/btw 질문을 입력하세요… (Enter / {} 전송)",
+                    crate::ui::send_shortcut_label()
+                ))
+                .submit_on_enter(true)
+        });
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("화면, 프로젝트, 티켓(키·제목), 마일스톤, 서버 프로필 검색…")
@@ -1196,6 +1312,45 @@ impl DesktopShell {
                     this.chat_state.conversation_search_query =
                         entity.read(cx).value().to_string();
                     cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &chat_memory_input,
+            |this, entity, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change)
+                    && this.chat_state.memory_modal.loaded
+                    && !this.chat_state.memory_modal.syncing_input
+                    && !this.chat_state.memory_modal.pending_input_sync
+                {
+                    this.chat_state.memory_modal.content = entity.read(cx).value().to_string();
+                    this.chat_state.memory_modal.notice = None;
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &chat_fts_search_input,
+            window,
+            |this, entity, ev: &InputEvent, _window, cx| match ev {
+                InputEvent::Change => {
+                    this.chat_state.search_modal.query = entity.read(cx).value().to_string();
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.submit_chat_fts_search(cx);
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &chat_btw_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary, shift } = ev
+                    && (*secondary || !*shift)
+                {
+                    this.submit_btw_composer(window, cx);
                 }
             },
         ));
@@ -1389,7 +1544,9 @@ impl DesktopShell {
             allow_close_quit: false,
             notification_tracker,
             tray_controller,
+            webview_preview: WebViewPreviewController::new(),
             focus_handle,
+            needs_root_focus: true,
             sidebar_collapsed: false,
             switcher_open: false,
             more_menu_open: false,
@@ -1398,6 +1555,7 @@ impl DesktopShell {
             update_state: AppUpdateState::new(),
             dismissed_update_tag: None,
             modal: None,
+            onboard_modal: None,
             next_modal_id: 0,
             url_input,
             name_input,
@@ -1407,6 +1565,9 @@ impl DesktopShell {
             chat_composer_input,
             chat_rename_input,
             chat_search_input,
+            chat_memory_input,
+            chat_fts_search_input,
+            chat_btw_input,
             palette_input,
             tickets_search_input,
             dev_port_input,
@@ -1833,7 +1994,7 @@ impl DesktopShell {
                             max_offset_y,
                         );
                         self.chat_state.apply_timeline_scroll_action(scroll_action);
-                        // Pre-fetch image attachment bytes for inline thumbnails
+                        // Pre-fetch image attachment bytes and SVG inline previews
                         for msg in &thread.messages {
                             for att in &msg.attachments {
                                 if att.image && !self.chat_state.cached_images.contains_key(&att.url)
@@ -1844,6 +2005,11 @@ impl DesktopShell {
                                         att.content_type.clone(),
                                         cx,
                                     );
+                                } else if !att.image
+                                    && html_artifact_kind(att) == Some(HtmlArtifactKind::Svg)
+                                    && !self.chat_state.cached_svg_previews.contains_key(&att.url)
+                                {
+                                    self.fetch_chat_svg_preview(att.url.clone(), att.size, cx);
                                 }
                             }
                         }
@@ -2060,6 +2226,374 @@ impl DesktopShell {
                     live.record_disconnect();
                 }
                 self.load_chat_thread(conversation_id, cx);
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatMainLoaded {
+                profile_id,
+                project_id,
+                req_seq,
+                target_conversation_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.chat_state.selected_project_id.as_deref() != Some(project_id.as_str())
+                    || self.chat_state.main_req_seq != req_seq
+                {
+                    return;
+                }
+                match result {
+                    Ok(conv) => {
+                        let main_id = conv.id.clone();
+                        self.chat_state.main_conversation_id = Some(main_id.clone());
+                        let on_project_chat = matches!(
+                            &self.route,
+                            NavRoute::Project {
+                                project_id: pid,
+                                tab: ProjectTab::Chat,
+                                ..
+                            } if pid == &project_id
+                        );
+                        let should_select_main = on_project_chat
+                            && target_conversation_id.is_none()
+                            && self.chat_state.pending_conversation_target.is_none()
+                            && (self.chat_state.selected_conversation_id.is_none()
+                                || self.chat_state.selected_conversation_id.as_deref()
+                                    == Some(main_id.as_str()));
+                        if should_select_main
+                            && (self.chat_state.selected_conversation_id.as_deref()
+                                != Some(main_id.as_str())
+                                || self.chat_state.thread.is_none())
+                        {
+                            self.select_chat_conversation(main_id, cx);
+                            self.sync_pending_chat_composer(window, cx);
+                        }
+                    }
+                    Err(err) => {
+                        if self.chat_state.thread.is_none() {
+                            self.chat_state.thread_error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatResetDone {
+                profile_id,
+                project_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                self.chat_state.resetting = false;
+                if self.chat_state.selected_project_id.as_deref() != Some(project_id.as_str()) {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(res) => {
+                        self.chat_state.send_error = None;
+                        self.chat_state.main_conversation_id = Some(res.id.clone());
+                        self.chat_state.reset_notice =
+                            Some("새 주제로 전환했어요. 다음 메시지부터 새 세션으로 이어집니다.".to_string());
+                        if self.chat_state.selected_conversation_id.as_deref()
+                            == Some(res.id.as_str())
+                        {
+                            self.load_chat_thread(res.id, cx);
+                        } else {
+                            self.select_chat_conversation(res.id, cx);
+                            self.sync_pending_chat_composer(window, cx);
+                        }
+                    }
+                    Err(err) => {
+                        self.chat_state.send_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatMemoryLoaded {
+                profile_id,
+                project_id,
+                req_seq,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || !self.chat_state.memory_modal.open
+                    || self.chat_state.memory_modal.project_id.as_deref()
+                        != Some(project_id.as_str())
+                    || self.chat_state.memory_modal.req_seq != req_seq
+                {
+                    return;
+                }
+                self.chat_state.memory_modal.loading = false;
+                match result {
+                    Ok(mem) => {
+                        self.chat_state.memory_modal.loaded = true;
+                        self.chat_state.memory_modal.error = None;
+                        self.chat_state.memory_modal.content = mem.content;
+                        self.chat_state.memory_modal.max_length = mem.max_length;
+                        self.chat_state.memory_modal.updated_at = mem.updated_at;
+                        self.chat_state.memory_modal.updated_by = mem.updated_by;
+                        self.chat_state.memory_modal.pending_input_sync = true;
+                        self.sync_pending_chat_memory_input(window, cx);
+                    }
+                    Err(err) => {
+                        self.chat_state.memory_modal.loaded = false;
+                        self.chat_state.memory_modal.error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatMemorySaved {
+                profile_id,
+                project_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.chat_state.memory_modal.project_id.as_deref()
+                        != Some(project_id.as_str())
+                {
+                    return;
+                }
+                self.chat_state.memory_modal.saving = false;
+                match result {
+                    Ok(saved) => {
+                        self.chat_state.memory_modal.error = None;
+                        self.chat_state.memory_modal.content = saved.content;
+                        self.chat_state.memory_modal.max_length = saved.max_length;
+                        self.chat_state.memory_modal.updated_at = saved.updated_at;
+                        self.chat_state.memory_modal.updated_by = saved.updated_by;
+                        self.chat_state.memory_modal.notice =
+                            Some("프로젝트 메모리를 저장했어요.".to_string());
+                        self.chat_state.memory_modal.pending_input_sync = true;
+                        self.sync_pending_chat_memory_input(window, cx);
+                    }
+                    Err(err) => {
+                        self.chat_state.memory_modal.error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatFtsSearchLoaded {
+                profile_id,
+                project_id,
+                req_seq,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.chat_state.search_modal.project_id.as_deref()
+                        != Some(project_id.as_str())
+                    || self.chat_state.search_modal.req_seq != req_seq
+                {
+                    return;
+                }
+                self.chat_state.search_modal.loading = false;
+                self.chat_state.search_modal.searched = true;
+                match result {
+                    Ok(resp) => {
+                        self.chat_state.search_modal.error = None;
+                        self.chat_state.search_modal.results = resp.results;
+                    }
+                    Err(err) => {
+                        self.chat_state.search_modal.error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatBtwSendDone {
+                profile_id,
+                project_id,
+                session_seq,
+                optimistic_id,
+                client,
+                result,
+            } => {
+                let is_current = self.active_profile_id.as_deref() == Some(profile_id.as_str())
+                    && self.chat_state.btw.open
+                    && self.chat_state.btw.project_id.as_deref() == Some(project_id.as_str())
+                    && self.chat_state.btw.session_seq == session_seq;
+                if !is_current {
+                    if let Ok(res) = result {
+                        let orphan_tid = res.thread_id;
+                        self.runtime.spawn(async move {
+                            let _ = client.delete_btw(&orphan_tid).await;
+                        });
+                    }
+                    return;
+                }
+                self.chat_state.btw.sending = false;
+                match result {
+                    Ok(res) => {
+                        self.chat_state.btw.error = None;
+                        self.chat_state.btw.thread_id = Some(res.thread_id.clone());
+                        if !res.mode.trim().is_empty() {
+                            self.chat_state.btw.mode = Some(res.mode);
+                        }
+                        let initial = ChatLiveTurn {
+                            turn: Some(res.message_id),
+                            role: Some("assistant".to_string()),
+                            connection: ChatStreamConnection::Connecting,
+                            ..ChatLiveTurn::default()
+                        };
+                        self.start_btw_stream(
+                            res.thread_id,
+                            Some(res.message_id),
+                            initial,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        self.chat_state
+                            .btw
+                            .messages
+                            .retain(|m| m.id != optimistic_id);
+                        self.chat_state.btw.error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatBtwStreamEventReceived {
+                seq,
+                thread_id,
+                event,
+            } => {
+                if self.chat_state.btw.stream_seq != seq
+                    || self.chat_state.btw.thread_id.as_deref() != Some(thread_id.as_str())
+                {
+                    return;
+                }
+                match event {
+                    ChatBtwStreamEvent::Ready(ref ready) => {
+                        if !ready.mode.trim().is_empty() {
+                            self.chat_state.btw.mode = Some(ready.mode.clone());
+                        }
+                        if !ready.messages.is_empty() {
+                            self.chat_state.btw.messages = ready.messages.clone();
+                        }
+                        if ready.running {
+                            let live = self
+                                .chat_state
+                                .btw
+                                .live_turn
+                                .get_or_insert_with(ChatLiveTurn::default);
+                            live.apply_btw_event(&event);
+                        } else {
+                            self.chat_state.btw.live_turn = None;
+                        }
+                        self.chat_state.btw.scroll_handle.scroll_to_bottom();
+                    }
+                    ChatBtwStreamEvent::Done(done) => {
+                        self.chat_state.btw.abort_stream();
+                        self.chat_state.btw.live_turn = None;
+                        self.chat_state.btw.stopping = false;
+                        if !done.messages.is_empty() {
+                            self.chat_state.btw.messages = done.messages;
+                        } else if let Some(msg) = done.message {
+                            if let Some(existing) = self
+                                .chat_state
+                                .btw
+                                .messages
+                                .iter_mut()
+                                .find(|m| m.id == msg.id)
+                            {
+                                *existing = msg;
+                            } else {
+                                self.chat_state.btw.messages.push(msg);
+                            }
+                        }
+                        self.chat_state.btw.scroll_handle.scroll_to_bottom();
+                    }
+                    other => {
+                        if let Some(live) = self.chat_state.btw.live_turn.as_mut()
+                            && live.apply_btw_event(&other)
+                        {
+                            self.chat_state.btw.scroll_handle.scroll_to_bottom();
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatBtwStreamDisconnected { seq, thread_id } => {
+                if self.chat_state.btw.stream_seq != seq
+                    || self.chat_state.btw.thread_id.as_deref() != Some(thread_id.as_str())
+                {
+                    return;
+                }
+                let had_live = self.chat_state.btw.live_turn.is_some();
+                self.chat_state.btw.stream_abort = None;
+                self.chat_state.btw.live_turn = None;
+                self.chat_state.btw.stopping = false;
+                if had_live && self.chat_state.btw.error.is_none() {
+                    self.chat_state.btw.error = Some(
+                        "임시 대화 스트림 연결이 끊어졌어요. 다시 시도해 주세요.".to_string(),
+                    );
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatBtwStopDone {
+                profile_id,
+                thread_id,
+                error,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.chat_state.btw.thread_id.as_deref() != Some(thread_id.as_str())
+                {
+                    return;
+                }
+                self.chat_state.btw.stopping = false;
+                if let Some(err) = error {
+                    self.chat_state.btw.error = Some(err);
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatBtwPromoteDone {
+                profile_id,
+                project_id,
+                session_seq,
+                message_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                let same_btw_session = self.chat_state.btw.project_id.as_deref()
+                    == Some(project_id.as_str())
+                    && self.chat_state.btw.session_seq == session_seq;
+                if same_btw_session {
+                    self.chat_state.btw.promoting_message_id = None;
+                }
+                match result {
+                    Ok(promoted) => {
+                        if same_btw_session {
+                            self.chat_state.btw.error = None;
+                            self.chat_state.btw.promoted_message_ids.insert(message_id);
+                            self.chat_state.btw.notice = Some(if promoted.truncated {
+                                "프로젝트 메모리에 반영했어요 (4,000자 한도에 맞춰 일부 생략됨)."
+                                    .to_string()
+                            } else {
+                                "프로젝트 메모리에 반영했어요.".to_string()
+                            });
+                        }
+                        if self.chat_state.memory_modal.open
+                            && !self.chat_state.memory_modal.loading
+                            && self.chat_state.memory_modal.project_id.as_deref()
+                                == Some(project_id.as_str())
+                        {
+                            self.chat_state.memory_modal.loaded = true;
+                            self.chat_state.memory_modal.error = None;
+                            self.chat_state.memory_modal.content = promoted.content;
+                            self.chat_state.memory_modal.max_length = promoted.max_length;
+                            self.chat_state.memory_modal.updated_at = promoted.updated_at;
+                            self.chat_state.memory_modal.updated_by = promoted.updated_by;
+                            self.chat_state.memory_modal.pending_input_sync = true;
+                            self.sync_pending_chat_memory_input(window, cx);
+                        }
+                    }
+                    Err(err) => {
+                        if same_btw_session {
+                            self.chat_state.btw.error = Some(err);
+                        }
+                    }
+                }
                 cx.notify();
             }
             ShellAsyncEvent::AppUpdateCheckDone { result } => {
@@ -2452,10 +2986,25 @@ impl DesktopShell {
                         self.chat_state.thread = None;
                         let next_id = self
                             .chat_state
-                            .conversations
-                            .first()
-                            .map(|c| c.id.clone());
+                            .main_conversation_id
+                            .clone()
+                            .filter(|id| id != &conversation_id)
+                            .or_else(|| {
+                                self.chat_state
+                                    .conversations
+                                    .iter()
+                                    .find(|c| c.is_main)
+                                    .map(|c| c.id.clone())
+                            })
+                            .or_else(|| {
+                                self.chat_state
+                                    .conversations
+                                    .first()
+                                    .map(|c| c.id.clone())
+                            });
                         self.chat_state.selected_conversation_id = None;
+                        self.chat_state.invalidate_artifact_preview_requests();
+                        self.webview_preview.cancel_pending_open();
                         if let Some(next) = next_id {
                             self.select_chat_conversation(next, cx);
                         } else {
@@ -2507,6 +3056,55 @@ impl DesktopShell {
                 self.chat_state.apply_timeline_scroll_action(scroll_action);
                 cx.notify();
             }
+            ShellAsyncEvent::ChatSvgPreviewLoaded {
+                profile_id,
+                url,
+                source,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                    return;
+                }
+                if result.is_ok()
+                    && let Some(src) = source
+                    && !matches!(
+                        self.chat_state.cached_artifacts.get(&url),
+                        Some(CachedArtifactSource::Ready(_))
+                    )
+                {
+                    self.chat_state
+                        .cached_artifacts
+                        .insert(url.clone(), CachedArtifactSource::Ready(src));
+                }
+                match result {
+                    Ok(rasterized) => {
+                        let image = Arc::new(Image::from_bytes(
+                            ImageFormat::Png,
+                            rasterized.png_bytes,
+                        ));
+                        self.chat_state.cached_svg_previews.insert(
+                            url,
+                            CachedSvgPreview::Ready {
+                                image,
+                                width: rasterized.width,
+                                height: rasterized.height,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        self.chat_state
+                            .cached_svg_previews
+                            .insert(url, CachedSvgPreview::Fallback(err));
+                    }
+                }
+                let (offset_y, max_offset_y) = self.chat_state.timeline_scroll_metrics();
+                let scroll_action = self
+                    .chat_state
+                    .scroll_tracker
+                    .on_content_resized(offset_y, max_offset_y);
+                self.chat_state.apply_timeline_scroll_action(scroll_action);
+                cx.notify();
+            }
             ShellAsyncEvent::ChatArtifactSourceLoaded {
                 profile_id,
                 url,
@@ -2529,11 +3127,95 @@ impl DesktopShell {
                 }
                 cx.notify();
             }
-            ShellAsyncEvent::ChatArtifactPreviewReady { profile_id, path } => {
-                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+            ShellAsyncEvent::ChatArtifactPreviewContentLoaded {
+                profile_id,
+                conversation_id,
+                req_seq,
+                url,
+                name,
+                kind,
+                mode,
+                fallback_notice,
+                result,
+            } => {
+                if !self.chat_state.is_artifact_preview_request_current(
+                    self.active_profile_id.as_deref(),
+                    &profile_id,
+                    conversation_id.as_deref(),
+                    req_seq,
+                ) {
                     return;
                 }
-                cx.open_with_system(&path);
+                match result {
+                    Ok(source) => {
+                        if !matches!(
+                            self.chat_state.cached_artifacts.get(&url),
+                            Some(CachedArtifactSource::Ready(_))
+                        ) {
+                            self.chat_state
+                                .cached_artifacts
+                                .insert(url, CachedArtifactSource::Ready(source.clone()));
+                        }
+                        match mode {
+                            ArtifactPreviewMode::InAppWebView => {
+                                self.open_loaded_artifact_in_webview(
+                                    profile_id,
+                                    conversation_id,
+                                    req_seq,
+                                    name,
+                                    kind,
+                                    source,
+                                    cx,
+                                );
+                            }
+                            ArtifactPreviewMode::ExternalBrowser => {
+                                self.spawn_artifact_browser_preview_file(
+                                    profile_id,
+                                    conversation_id,
+                                    req_seq,
+                                    name,
+                                    kind,
+                                    source,
+                                    fallback_notice,
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.chat_state.finish_artifact_preview_request(req_seq);
+                        self.chat_state.send_error = Some(format!("아티팩트 불러오기 실패: {err}"));
+                        cx.notify();
+                    }
+                }
+            }
+            ShellAsyncEvent::ChatArtifactBrowserPreviewReady {
+                profile_id,
+                conversation_id,
+                req_seq,
+                fallback_notice,
+                result,
+            } => {
+                if !self.chat_state.is_artifact_preview_request_current(
+                    self.active_profile_id.as_deref(),
+                    &profile_id,
+                    conversation_id.as_deref(),
+                    req_seq,
+                ) {
+                    return;
+                }
+                self.chat_state.finish_artifact_preview_request(req_seq);
+                match result {
+                    Ok(path) => {
+                        if let Some(notice) = fallback_notice {
+                            self.chat_state.attachment_notice = Some(notice);
+                        }
+                        cx.open_with_system(&path);
+                    }
+                    Err(err) => {
+                        self.chat_state.send_error = Some(err);
+                    }
+                }
+                cx.notify();
             }
             ShellAsyncEvent::ChatAttachmentNotice { profile_id, notice } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
@@ -3313,8 +3995,10 @@ impl DesktopShell {
                 }
                 self.monitoring_state.compactions_loading = false;
                 match result {
-                    Ok(rows) => {
-                        self.monitoring_state.compactions = rows;
+                    Ok(resp) => {
+                        self.monitoring_state.compactions = resp.rows;
+                        self.monitoring_state.compactions_resets = resp.resets;
+                        self.monitoring_state.compactions_btw = resp.btw;
                         self.monitoring_state.compactions_loaded = true;
                         self.monitoring_state.compactions_error = None;
                     }
@@ -3562,6 +4246,8 @@ impl DesktopShell {
         self.blocked_state.reset_for_profile_switch();
         self.palette_state.reset();
         self.usage_state.reset_for_profile_switch();
+        self.cleanup_btw_thread_on_server();
+        self.webview_preview.close(cx);
         let composer_text = self.chat_composer_input.read(cx).value().to_string();
         finalize_chat_drafts_for_session_switch(
             &mut self.chat_state,
@@ -3569,6 +4255,12 @@ impl DesktopShell {
             deleted_profile_id,
         );
         self.sync_pending_chat_composer(window, cx);
+        self.chat_memory_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.chat_fts_search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.chat_btw_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.milestones_state.reset_for_profile_switch();
         self.release_state.reset_for_profile_switch();
         self.automations_state.reset_for_profile_switch();
@@ -3787,6 +4479,7 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) {
         self.compat_modal_open = false;
+        self.onboard_modal = None;
         if reset_scoped_route_params {
             self.route_history.clear();
         }
@@ -3898,6 +4591,22 @@ impl DesktopShell {
         self.apply_route(target, false, cx);
     }
 
+    pub(crate) fn navigate_back_from_global_action(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.palette_state.open {
+            self.palette_state.open = false;
+            self.needs_root_focus = true;
+        }
+        self.navigate_back(cx)
+    }
+
+    pub(crate) fn navigate_forward_from_global_action(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.palette_state.open {
+            self.palette_state.open = false;
+            self.needs_root_focus = true;
+        }
+        self.navigate_forward(cx)
+    }
+
     fn on_navigate_back(&mut self, _: &NavigateBack, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette_state.open {
             self.close_command_palette(window, cx);
@@ -3924,6 +4633,9 @@ impl DesktopShell {
     fn apply_route(&mut self, route: NavRoute, record_history: bool, cx: &mut Context<Self>) {
         self.switcher_open = false;
         self.more_menu_open = false;
+        if self.route != route {
+            self.needs_root_focus = true;
+        }
         if record_history {
             self.route_history.push(&self.route, &route);
         }
@@ -3958,10 +4670,13 @@ impl DesktopShell {
             }
             self.ensure_chat_loaded(Some(project_id), conversation_id, cx);
         } else {
+            self.cleanup_btw_thread_on_server();
+            self.chat_state.btw.reset();
             self.chat_state.abort_stream();
             self.chat_state.live_turn = None;
             self.chat_state.clear_pending_navigation();
             self.chat_state.clear_transient_ui();
+            self.webview_preview.cancel_pending_open();
             self.route = route;
         }
         self.sync_dev_server_poll();
@@ -5246,7 +5961,7 @@ impl DesktopShell {
         }
     }
 
-    fn load_projects(
+    pub(crate) fn load_projects(
         &mut self,
         target_project_id: Option<String>,
         target_conversation_id: Option<String>,
@@ -5331,11 +6046,20 @@ impl DesktopShell {
         self.chat_state.pending_conversation_target = target_conversation_id.clone();
         let changed = self.chat_state.selected_project_id.as_deref() != Some(project_id.as_str());
         if changed {
+            self.cleanup_btw_thread_on_server();
+            self.chat_state.btw.reset();
+            self.chat_state.memory_modal.reset();
+            self.chat_state.search_modal.reset();
+            self.chat_state.archive_modal_open = false;
+            self.chat_state.resetting = false;
+            self.chat_state.reset_notice = None;
             self.chat_state.abort_stream();
             self.chat_state.clear_transient_ui();
+            self.webview_preview.cancel_pending_open();
             self.chat_state.selected_project_id = Some(project_id.clone());
             self.chat_state.conversations.clear();
             self.chat_state.selected_conversation_id = None;
+            self.chat_state.main_conversation_id = None;
             if !self.chat_state.conversation_search_query.is_empty() {
                 self.chat_state.conversation_search_query.clear();
                 self.chat_state.pending_clear_search_input = true;
@@ -5362,12 +6086,511 @@ impl DesktopShell {
         } else {
             None
         };
+        self.load_chat_main(project_id.clone(), target_conversation_id.clone(), cx);
         self.load_chat_conversations(project_id, target_conversation_id, cx);
         if let Some(cid) = resume_cid
             && self.chat_state.stream_abort.is_none()
         {
             self.load_chat_thread(cid, cx);
         }
+    }
+
+    fn load_chat_main(
+        &mut self,
+        project_id: String,
+        target_conversation_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.chat_state.main_req_seq = self.chat_state.main_req_seq.wrapping_add(1);
+        let req_seq = self.chat_state.main_req_seq;
+        let tx = self.event_tx.clone();
+        let pid = project_id.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_main_conversation(&pid)
+                .await
+                .map(|r| r.conversation)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ChatMainLoaded {
+                profile_id,
+                project_id: pid,
+                req_seq,
+                target_conversation_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn return_to_main_chat_timeline(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(main_id) = self.chat_state.main_conversation_id.clone() {
+            self.select_chat_conversation(main_id, cx);
+            self.sync_pending_chat_composer(window, cx);
+            cx.notify();
+        } else if let Some(pid) = self.chat_state.selected_project_id.clone() {
+            self.chat_state.selected_conversation_id = None;
+            self.chat_state.invalidate_artifact_preview_requests();
+            self.webview_preview.cancel_pending_open();
+            self.chat_state.pending_conversation_target = None;
+            self.load_chat_main(pid, None, cx);
+        }
+    }
+
+    pub(crate) fn reset_active_chat_session(&mut self, cx: &mut Context<Self>) {
+        if !self.chat_state.can_reset() {
+            return;
+        }
+        let Some(project_id) = self.chat_state.selected_project_id.clone() else {
+            return;
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let conv_id = self
+            .chat_state
+            .main_conversation_id
+            .clone()
+            .or_else(|| self.chat_state.selected_conversation_id.clone());
+        self.chat_state.resetting = true;
+        self.chat_state.reset_notice = None;
+        self.chat_state.send_error = None;
+        let tx = self.event_tx.clone();
+        let pid = project_id.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .reset_chat_session(Some(&pid), conv_id.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ChatResetDone {
+                profile_id,
+                project_id: pid,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn sync_pending_chat_memory_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.chat_state.memory_modal.pending_input_sync {
+            return;
+        }
+        self.chat_state.memory_modal.pending_input_sync = false;
+        let content = self.chat_state.memory_modal.content.clone();
+        self.chat_state.memory_modal.syncing_input = true;
+        self.chat_memory_input
+            .update(cx, |input, cx| input.set_value(content, window, cx));
+        self.chat_state.memory_modal.syncing_input = false;
+    }
+
+    pub(crate) fn open_chat_memory_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project_id) = self.chat_state.selected_project_id.clone() else {
+            return;
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.chat_state.memory_modal.open = true;
+        self.chat_state.memory_modal.project_id = Some(project_id.clone());
+        self.chat_state.memory_modal.req_seq =
+            self.chat_state.memory_modal.req_seq.wrapping_add(1);
+        let req_seq = self.chat_state.memory_modal.req_seq;
+        self.chat_state.memory_modal.loading = true;
+        self.chat_state.memory_modal.loaded = false;
+        self.chat_state.memory_modal.saving = false;
+        self.chat_state.memory_modal.content.clear();
+        self.chat_state.memory_modal.updated_at = None;
+        self.chat_state.memory_modal.updated_by = None;
+        self.chat_state.memory_modal.error = None;
+        self.chat_state.memory_modal.notice = None;
+        self.chat_state.memory_modal.pending_input_sync = false;
+        self.chat_state.memory_modal.syncing_input = true;
+        self.chat_memory_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.chat_state.memory_modal.syncing_input = false;
+        let tx = self.event_tx.clone();
+        let pid = project_id.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_project_memory(&pid)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ChatMemoryLoaded {
+                profile_id,
+                project_id: pid,
+                req_seq,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_chat_memory_modal(&mut self, cx: &mut Context<Self>) {
+        self.chat_state.memory_modal.open = false;
+        self.chat_state.memory_modal.error = None;
+        self.chat_state.memory_modal.notice = None;
+        cx.notify();
+    }
+
+    pub(crate) fn save_chat_memory(&mut self, cx: &mut Context<Self>) {
+        if !self.chat_state.memory_modal.can_save() {
+            return;
+        }
+        let Some(project_id) = self.chat_state.memory_modal.project_id.clone() else {
+            return;
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let content = self.chat_memory_input.read(cx).value().to_string();
+        self.chat_state.memory_modal.content = content.clone();
+        if self.chat_state.memory_modal.is_over_limit() {
+            return;
+        }
+        self.chat_state.memory_modal.saving = true;
+        self.chat_state.memory_modal.error = None;
+        self.chat_state.memory_modal.notice = None;
+        let tx = self.event_tx.clone();
+        let pid = project_id.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .save_project_memory(&pid, &content)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ChatMemorySaved {
+                profile_id,
+                project_id: pid,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_chat_search_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project_id) = self.chat_state.selected_project_id.clone() else {
+            return;
+        };
+        let changed = self.chat_state.search_modal.project_id.as_deref() != Some(project_id.as_str());
+        if changed {
+            self.chat_state.search_modal.reset();
+            self.chat_fts_search_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.chat_state.search_modal.open = true;
+        self.chat_state.search_modal.project_id = Some(project_id);
+        self.chat_fts_search_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn close_chat_search_modal(&mut self, cx: &mut Context<Self>) {
+        self.chat_state.search_modal.open = false;
+        cx.notify();
+    }
+
+    pub(crate) fn submit_chat_fts_search(&mut self, cx: &mut Context<Self>) {
+        let Some(project_id) = self
+            .chat_state
+            .search_modal
+            .project_id
+            .clone()
+            .or_else(|| self.chat_state.selected_project_id.clone())
+        else {
+            return;
+        };
+        let query = self.chat_fts_search_input.read(cx).value().trim().to_string();
+        self.chat_state.search_modal.query = query.clone();
+        if query.is_empty() {
+            self.chat_state.search_modal.results.clear();
+            self.chat_state.search_modal.searched = false;
+            self.chat_state.search_modal.error = None;
+            cx.notify();
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.chat_state.search_modal.req_seq =
+            self.chat_state.search_modal.req_seq.wrapping_add(1);
+        let req_seq = self.chat_state.search_modal.req_seq;
+        self.chat_state.search_modal.loading = true;
+        self.chat_state.search_modal.error = None;
+        let tx = self.event_tx.clone();
+        let pid = project_id.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .search_chat_messages(&pid, &query, Some(30))
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ChatFtsSearchLoaded {
+                profile_id,
+                project_id: pid,
+                req_seq,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_chat_search_result(
+        &mut self,
+        conversation_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_state.search_modal.open = false;
+        self.select_chat_conversation(conversation_id, cx);
+        self.sync_pending_chat_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_chat_archive_modal(&mut self, cx: &mut Context<Self>) {
+        if self.chat_state.selected_project_id.is_none() {
+            return;
+        }
+        self.chat_state.archive_modal_open = true;
+        if let Some(pid) = self.chat_state.selected_project_id.clone() {
+            self.load_chat_conversations(pid, None, cx);
+        }
+        cx.notify();
+    }
+
+    fn cleanup_btw_thread_on_server(&mut self) {
+        let Some(thread_id) = self.chat_state.btw.thread_id.take() else {
+            return;
+        };
+        self.chat_state.btw.abort_stream();
+        if let Ok((_, client)) = self.active_client() {
+            self.runtime.spawn(async move {
+                let _ = client.delete_btw(&thread_id).await;
+            });
+        }
+    }
+
+    pub(crate) fn toggle_btw_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_state.btw.open {
+            self.close_btw_panel(window, cx);
+        } else {
+            self.open_btw_panel(window, cx);
+        }
+    }
+
+    pub(crate) fn open_btw_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project_id) = self.chat_state.selected_project_id.clone() else {
+            return;
+        };
+        if self.chat_state.btw.project_id.as_deref() != Some(project_id.as_str()) {
+            self.cleanup_btw_thread_on_server();
+            self.chat_state.btw.reset();
+            self.chat_btw_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.chat_state.btw.open = true;
+        self.chat_state.btw.project_id = Some(project_id);
+        self.chat_btw_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn close_btw_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cleanup_btw_thread_on_server();
+        self.chat_state.btw.reset();
+        self.chat_btw_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn submit_btw_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chat_state.btw.can_send() {
+            return;
+        }
+        let text = self.chat_btw_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if self.active_client().is_err() {
+            return;
+        }
+        self.chat_btw_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.send_btw_question(text, cx);
+    }
+
+    fn send_btw_question(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(project_id) = self
+            .chat_state
+            .btw
+            .project_id
+            .clone()
+            .or_else(|| self.chat_state.selected_project_id.clone())
+        else {
+            return;
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let thread_id = self.chat_state.btw.thread_id.clone();
+        let session_seq = self.chat_state.btw.session_seq;
+        self.chat_state.btw.open = true;
+        self.chat_state.btw.project_id = Some(project_id.clone());
+        self.chat_state.btw.sending = true;
+        self.chat_state.btw.error = None;
+        self.chat_state.btw.notice = None;
+        let optimistic_id = -(self.chat_state.btw.messages.len() as i64 + 1);
+        self.chat_state.btw.messages.push(tp_core::ChatMessage {
+            id: optimistic_id,
+            role: "user".to_string(),
+            text: Some(text.clone()),
+            ts: chrono::Utc::now().to_rfc3339(),
+            ..tp_core::ChatMessage::default()
+        });
+        self.chat_state.btw.scroll_handle.scroll_to_bottom();
+
+        let tx = self.event_tx.clone();
+        let pid = project_id.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .send_btw_message(Some(&pid), thread_id.as_deref(), &text, &[])
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ChatBtwSendDone {
+                profile_id,
+                project_id: pid,
+                session_seq,
+                optimistic_id,
+                client,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    fn start_btw_stream(
+        &mut self,
+        thread_id: String,
+        message_id: Option<i64>,
+        initial: ChatLiveTurn,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((_, client)) = self.active_client() else {
+            return;
+        };
+        self.chat_state.btw.abort_stream();
+        let seq = self.chat_state.btw.stream_seq;
+        self.chat_state.btw.live_turn = Some(initial);
+        let tx = self.event_tx.clone();
+        let tid = thread_id.clone();
+        let handle = self.runtime.spawn(async move {
+            match client.connect_btw_stream(&tid, message_id).await {
+                Ok(mut stream) => {
+                    while let Some(item) = stream.next_event().await {
+                        match item {
+                            Ok(event) => {
+                                let is_done = matches!(event, ChatBtwStreamEvent::Done(_));
+                                if tx
+                                    .send(ShellAsyncEvent::ChatBtwStreamEventReceived {
+                                        seq,
+                                        thread_id: tid.clone(),
+                                        event,
+                                    })
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                if is_done {
+                                    return;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = tx.send(ShellAsyncEvent::ChatBtwStreamDisconnected {
+                        seq,
+                        thread_id: tid,
+                    });
+                }
+                Err(_) => {
+                    let _ = tx.send(ShellAsyncEvent::ChatBtwStreamDisconnected {
+                        seq,
+                        thread_id: tid,
+                    });
+                }
+            }
+        });
+        self.chat_state.btw.stream_abort = Some(handle.abort_handle());
+        cx.notify();
+    }
+
+    pub(crate) fn stop_btw_turn(&mut self, cx: &mut Context<Self>) {
+        if self.chat_state.btw.stopping {
+            return;
+        }
+        let Some(thread_id) = self.chat_state.btw.thread_id.clone() else {
+            return;
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.chat_state.btw.stopping = true;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let error = client.stop_btw(&thread_id).await.err().map(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ChatBtwStopDone {
+                profile_id,
+                thread_id,
+                error,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn promote_btw_message(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        if self.chat_state.btw.promoting_message_id.is_some() {
+            return;
+        }
+        let Some(project_id) = self.chat_state.btw.project_id.clone() else {
+            return;
+        };
+        let Some(thread_id) = self.chat_state.btw.thread_id.clone() else {
+            return;
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.chat_state.btw.promoting_message_id = Some(message_id);
+        self.chat_state.btw.error = None;
+        self.chat_state.btw.notice = None;
+        let req = ChatBtwPromoteRequest {
+            thread_id: Some(thread_id),
+            message_id: Some(message_id),
+            project: Some(project_id.clone()),
+            text: None,
+            mode: Some("append".to_string()),
+        };
+        let session_seq = self.chat_state.btw.session_seq;
+        let tx = self.event_tx.clone();
+        let pid = project_id.clone();
+        self.runtime.spawn(async move {
+            let result = client.promote_btw(&req).await.map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ChatBtwPromoteDone {
+                profile_id,
+                project_id: pid,
+                session_seq,
+                message_id,
+                result,
+            });
+        });
+        cx.notify();
     }
 
     fn load_chat_conversations(
@@ -5443,6 +6666,7 @@ impl DesktopShell {
         if changed {
             self.chat_state.abort_stream();
             self.chat_state.clear_transient_ui();
+            self.webview_preview.cancel_pending_open();
             self.chat_state.selected_conversation_id = Some(conversation_id.clone());
             self.chat_state.thread = None;
             self.chat_state.live_turn = None;
@@ -5496,39 +6720,6 @@ impl DesktopShell {
         });
     }
 
-    /// Switch into local "새 대화" draft mode without calling `create_conversation`.
-    /// The server conversation is created lazily when the user sends the first message.
-    pub(crate) fn start_new_chat_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project_id) = self.chat_state.selected_project_id.clone() else {
-            return;
-        };
-        self.chat_state.pending_conversation_target = None;
-        self.chat_state.new_draft_mode = true;
-        if self.chat_state.selected_conversation_id.is_some()
-            || self.chat_state.thread.is_some()
-            || self.chat_state.live_turn.is_some()
-        {
-            self.chat_state.abort_stream();
-            self.chat_state.clear_transient_ui();
-            self.chat_state.selected_conversation_id = None;
-            self.chat_state.thread = None;
-            self.chat_state.thread_loading = false;
-            self.chat_state.thread_error = None;
-            self.chat_state.live_turn = None;
-            self.chat_state.send_error = None;
-            let scroll_action = self.chat_state.scroll_tracker.reset();
-            self.chat_state.apply_timeline_scroll_action(scroll_action);
-        }
-        self.route = NavRoute::Project {
-            project_id,
-            tab: ProjectTab::Chat,
-            conversation_id: None,
-        };
-        self.sync_active_chat_draft_state(cx);
-        self.sync_pending_chat_composer(window, cx);
-        cx.notify();
-    }
-
     pub(crate) fn select_new_chat_repo(&mut self, repo: String, cx: &mut Context<Self>) {
         self.sync_active_chat_draft_state(cx);
         if let Some(key) = self.current_chat_draft_key()
@@ -5543,11 +6734,53 @@ impl DesktopShell {
     pub(crate) fn submit_chat_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_active_chat_draft_state(cx);
         self.sync_pending_chat_composer(window, cx);
+        let raw_text = self.chat_composer_input.read(cx).value().to_string();
+        let text = raw_text.trim().to_string();
+        if self.chat_state.draft_attachments.is_empty()
+            && let Some(btw_question) = parse_btw_command(&text).map(str::to_string)
+        {
+            match self.chat_state.plan_main_composer_btw(&btw_question) {
+                MainComposerBtwAction::Ignore => {}
+                MainComposerBtwAction::RejectBusy => {
+                    self.chat_state.btw.open = true;
+                    self.chat_state.send_error = Some(
+                        "현재 /btw 응답이 진행 중이에요. 응답이 끝나거나 중단한 뒤 다시 전송해 주세요."
+                            .to_string(),
+                    );
+                    cx.notify();
+                }
+                MainComposerBtwAction::OpenOnly => {
+                    if let Some(key) = self.chat_state.active_draft_key.clone() {
+                        self.chat_state.drafts.clear(&key);
+                    }
+                    self.chat_state.send_error = None;
+                    self.chat_state.syncing_composer_input = true;
+                    self.chat_composer_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    self.chat_state.syncing_composer_input = false;
+                    self.open_btw_panel(window, cx);
+                }
+                MainComposerBtwAction::OpenAndSend(question) => {
+                    if self.active_client().is_err() {
+                        return;
+                    }
+                    if let Some(key) = self.chat_state.active_draft_key.clone() {
+                        self.chat_state.drafts.clear(&key);
+                    }
+                    self.chat_state.send_error = None;
+                    self.chat_state.syncing_composer_input = true;
+                    self.chat_composer_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    self.chat_state.syncing_composer_input = false;
+                    self.open_btw_panel(window, cx);
+                    self.send_btw_question(question, cx);
+                }
+            }
+            return;
+        }
         if !self.chat_state.can_send() {
             return;
         }
-        let raw_text = self.chat_composer_input.read(cx).value().to_string();
-        let text = raw_text.trim().to_string();
         if text.is_empty() && self.chat_state.draft_attachments.is_empty() {
             return;
         }
@@ -5567,7 +6800,19 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        let send_key = match self.chat_state.selected_conversation_id.as_deref() {
+        let target_cid = self
+            .chat_state
+            .selected_conversation_id
+            .clone()
+            .or_else(|| self.chat_state.main_conversation_id.clone());
+        if target_cid.is_none() && !self.chat_state.new_draft_mode {
+            self.chat_state.send_error = Some(
+                "메인 타임라인을 불러오는 중이에요. 잠시 후 다시 시도해 주세요.".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let send_key = match target_cid.as_deref() {
             Some(cid) => ChatDraftKey::conversation(&profile_id, &project_id, cid),
             None => ChatDraftKey::new_draft(&profile_id, &project_id),
         };
@@ -5580,7 +6825,7 @@ impl DesktopShell {
         self.chat_state.drafts.mark_sending(send_key.clone());
         self.chat_state.send_error = None;
 
-        if let Some(cid) = self.chat_state.selected_conversation_id.clone() {
+        if let Some(cid) = target_cid {
             let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<i64, String>>();
             let cid_req = cid.clone();
             self.runtime.spawn(async move {
@@ -6739,6 +7984,9 @@ impl DesktopShell {
             && self.modal.is_none()
             && !self.compat_modal_open
             && self.chat_state.image_viewer.is_none()
+            && !self.chat_state.memory_modal.open
+            && !self.chat_state.search_modal.open
+            && !self.chat_state.archive_modal_open
             && self.chat_state.can_send()
     }
 
@@ -7019,13 +8267,131 @@ impl DesktopShell {
         cx.notify();
     }
 
+    pub(crate) fn fetch_chat_svg_preview(
+        &mut self,
+        url: String,
+        advertised_size: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if advertised_size > SVG_PREVIEW_MAX_INPUT_BYTES as u64 {
+            self.chat_state.cached_svg_previews.insert(
+                url,
+                CachedSvgPreview::Fallback(format!(
+                    "SVG 파일이 인라인 미리보기 크기 제한({SVG_PREVIEW_MAX_INPUT_BYTES}B)을 초과했어요"
+                )),
+            );
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        self.chat_state
+            .cached_svg_previews
+            .insert(url.clone(), CachedSvgPreview::Loading);
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            match client
+                .fetch_attachment_bytes(&url, SVG_PREVIEW_MAX_INPUT_BYTES)
+                .await
+            {
+                Ok(bytes) => {
+                    let source = Some(String::from_utf8_lossy(&bytes).into_owned());
+                    let result = tokio::task::spawn_blocking(move || rasterize_svg_preview(&bytes))
+                        .await
+                        .unwrap_or_else(|err| Err(format!("SVG 렌더 작업 실패: {err}")));
+                    let _ = tx.send(ShellAsyncEvent::ChatSvgPreviewLoaded {
+                        profile_id,
+                        url,
+                        source,
+                        result,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(ShellAsyncEvent::ChatSvgPreviewLoaded {
+                        profile_id,
+                        url,
+                        source: None,
+                        result: Err(err.to_string()),
+                    });
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    /// Open a full-size view for an HTML/SVG artifact attachment in the sandboxed
+    /// in-app WebView viewer, automatically falling back to the external OS browser
+    /// when a native WebView runtime is unavailable or fails to initialize.
+    pub(crate) fn open_chat_artifact_full_view(
+        &mut self,
+        url: String,
+        name: String,
+        kind: HtmlArtifactKind,
+        advertised_size: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = validate_artifact_preview_size(advertised_size) {
+            self.chat_state.send_error = Some(err);
+            cx.notify();
+            return;
+        }
+        match plan_in_app_artifact_preview(is_webview_runtime_available()) {
+            Ok(plan) => {
+                self.start_chat_artifact_preview(
+                    url,
+                    name,
+                    kind,
+                    advertised_size,
+                    plan.mode,
+                    ArtifactPreviewLoadingTarget::InAppWebView,
+                    plan.fallback_notice,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.chat_state.send_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
     pub(crate) fn preview_chat_artifact_in_browser(
         &mut self,
         url: String,
         name: String,
         kind: HtmlArtifactKind,
+        advertised_size: u64,
         cx: &mut Context<Self>,
     ) {
+        self.start_chat_artifact_preview(
+            url,
+            name,
+            kind,
+            advertised_size,
+            ArtifactPreviewMode::ExternalBrowser,
+            ArtifactPreviewLoadingTarget::ExternalBrowser,
+            None,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_chat_artifact_preview(
+        &mut self,
+        url: String,
+        name: String,
+        kind: HtmlArtifactKind,
+        advertised_size: u64,
+        mode: ArtifactPreviewMode,
+        loading_target: ArtifactPreviewLoadingTarget,
+        fallback_notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = validate_artifact_preview_size(advertised_size) {
+            self.chat_state.send_error = Some(err);
+            cx.notify();
+            return;
+        }
         let cached_src = match self.chat_state.cached_artifacts.get(&url) {
             Some(CachedArtifactSource::Ready(s)) => Some(s.clone()),
             _ => None,
@@ -7033,50 +8399,141 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        let tx = self.event_tx.clone();
-        self.runtime.spawn(async move {
-            let src = match cached_src {
-                Some(s) => Ok(s),
-                None => client
-                    .fetch_attachment_bytes(&url, HTML_ARTIFACT_MAX_BYTES as usize)
-                    .await
-                    .map_err(|e| e.to_string())
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
-            };
-            match src {
-                Ok(text) => {
-                    let html = build_artifact_preview_html(&text, kind);
-                    let safe_stem: String = name
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                        .collect();
-                    let ts = chrono::Utc::now().timestamp_millis();
-                    let path = std::env::temp_dir()
-                        .join(format!("tp-artifact-{safe_stem}-{ts}.html"));
-                    match std::fs::write(&path, html.as_bytes()) {
-                        Ok(()) => {
-                            let _ = tx.send(ShellAsyncEvent::ChatArtifactPreviewReady {
-                                profile_id,
-                                path,
-                            });
-                        }
-                        Err(err) => {
-                            let _ = tx.send(ShellAsyncEvent::ChatAttachmentError {
-                                profile_id,
-                                error: format!("미리보기 임시 파일 생성 실패: {err}"),
-                            });
-                        }
-                    }
-                }
-                Err(err) => {
-                    let _ = tx.send(ShellAsyncEvent::ChatAttachmentError {
+        let conversation_id = self.chat_state.selected_conversation_id.clone();
+        let req_seq = self
+            .chat_state
+            .begin_artifact_preview_request(&url, loading_target);
+        self.webview_preview.cancel_pending_open();
+        self.chat_state.send_error = None;
+
+        if let Some(source) = cached_src {
+            match mode {
+                ArtifactPreviewMode::InAppWebView => {
+                    self.open_loaded_artifact_in_webview(
                         profile_id,
-                        error: format!("아티팩트 불러오기 실패: {err}"),
-                    });
+                        conversation_id,
+                        req_seq,
+                        name,
+                        kind,
+                        source,
+                        cx,
+                    );
+                }
+                ArtifactPreviewMode::ExternalBrowser => {
+                    self.spawn_artifact_browser_preview_file(
+                        profile_id,
+                        conversation_id,
+                        req_seq,
+                        name,
+                        kind,
+                        source,
+                        fallback_notice,
+                    );
                 }
             }
+            cx.notify();
+            return;
+        }
+
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_attachment_bytes(&url, HTML_ARTIFACT_MAX_BYTES as usize)
+                .await
+                .map_err(|e| e.to_string())
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+            let _ = tx.send(ShellAsyncEvent::ChatArtifactPreviewContentLoaded {
+                profile_id,
+                conversation_id,
+                req_seq,
+                url,
+                name,
+                kind,
+                mode,
+                fallback_notice,
+                result,
+            });
         });
         cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_loaded_artifact_in_webview(
+        &mut self,
+        profile_id: String,
+        conversation_id: Option<String>,
+        req_seq: u64,
+        name: String,
+        kind: HtmlArtifactKind,
+        source: String,
+        cx: &mut Context<Self>,
+    ) {
+        let request = PreviewArtifactRequest {
+            filename: name.clone(),
+            content: source.clone(),
+            kind: preview_content_kind_for_artifact(kind),
+        };
+        let open_task = self.webview_preview.open_or_update(request, cx);
+        cx.spawn(async move |this, cx| {
+            let open_res = open_task.await;
+            let _ = this.update(cx, |shell, cx| {
+                if !shell.chat_state.is_artifact_preview_request_current(
+                    shell.active_profile_id.as_deref(),
+                    &profile_id,
+                    conversation_id.as_deref(),
+                    req_seq,
+                ) {
+                    return;
+                }
+                match resolve_webview_open_outcome(open_res) {
+                    WebViewOpenOutcome::Opened => {
+                        shell.chat_state.finish_artifact_preview_request(req_seq);
+                        cx.notify();
+                    }
+                    WebViewOpenOutcome::FallbackToExternalBrowser { notice } => {
+                        shell.spawn_artifact_browser_preview_file(
+                            profile_id,
+                            conversation_id,
+                            req_seq,
+                            name,
+                            kind,
+                            source,
+                            Some(notice),
+                        );
+                    }
+                    WebViewOpenOutcome::Failed(err) => {
+                        shell.chat_state.finish_artifact_preview_request(req_seq);
+                        shell.chat_state.send_error = Some(err);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_artifact_browser_preview_file(
+        &self,
+        profile_id: String,
+        conversation_id: Option<String>,
+        req_seq: u64,
+        name: String,
+        kind: HtmlArtifactKind,
+        source: String,
+        fallback_notice: Option<String>,
+    ) {
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = write_artifact_browser_preview_file(&name, &source, kind);
+            let _ = tx.send(ShellAsyncEvent::ChatArtifactBrowserPreviewReady {
+                profile_id,
+                conversation_id,
+                req_seq,
+                fallback_notice,
+                result,
+            });
+        });
     }
 
     pub(crate) fn download_chat_attachment(
@@ -8254,7 +9711,6 @@ impl DesktopShell {
             let result = client
                 .fetch_chat_compactions(period_q)
                 .await
-                .map(|r| r.rows)
                 .map_err(|e| e.to_string());
             let _ = tx.send(ShellAsyncEvent::ChatCompactionsLoaded {
                 profile_id,
@@ -8438,6 +9894,7 @@ impl Render for DesktopShell {
         }
         self.sync_pending_settings_inputs(window, cx);
         self.sync_pending_chat_composer(window, cx);
+        self.sync_pending_chat_memory_input(window, cx);
         if matches!(
             self.route,
             NavRoute::Project {
@@ -8624,6 +10081,11 @@ impl Render for DesktopShell {
             })
             .child(main_body);
 
+        let onboard_modal_overlay = self
+            .onboard_modal
+            .as_ref()
+            .map(|modal| render_onboard_modal(self, modal, window, cx));
+
         let modal_overlay = self.modal.as_ref().map(|modal| {
             render_profile_modal(
                 modal,
@@ -8685,12 +10147,33 @@ impl Render for DesktopShell {
             .as_ref()
             .map(|modal| render_image_viewer_modal(modal, &palette, cx));
 
+        let chat_memory_overlay = self.chat_state.memory_modal.open.then(|| {
+            render_chat_memory_modal(&self.chat_state, &self.chat_memory_input, &palette, cx)
+        });
+
+        let chat_search_overlay = self.chat_state.search_modal.open.then(|| {
+            render_chat_search_modal(&self.chat_state, &self.chat_fts_search_input, &palette, cx)
+        });
+
+        let chat_archive_overlay = self.chat_state.archive_modal_open.then(|| {
+            render_chat_archive_modal(&self.chat_state, &self.chat_search_input, &palette, cx)
+        });
+
         let palette_overlay = self
             .palette_state
             .open
             .then(|| render_command_palette(self, &self.palette_input, window, cx));
 
         let rem_size = window.rem_size();
+
+        if self.needs_root_focus {
+            self.needs_root_focus = false;
+            if !self.palette_state.open && self.onboard_modal.is_none() && self.modal.is_none() {
+                window.focus(&self.focus_handle, cx);
+            }
+        } else if window.focused(cx).is_none() {
+            window.focus(&self.focus_handle, cx);
+        }
 
         div()
             .id("desktop-shell-root")
@@ -8704,13 +10187,47 @@ impl Render for DesktopShell {
                     }
                 }),
             )
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| {
+                    this.on_navigate_back(&NavigateBack, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| {
+                    this.on_navigate_forward(&NavigateForward, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key.as_str() == "escape" {
-                    if this.more_menu_open {
+                    if this.onboard_modal.is_some() {
+                        this.close_onboard_modal(window, cx);
+                        cx.stop_propagation();
+                    } else if this.more_menu_open {
                         this.close_more_menu(cx);
                         cx.stop_propagation();
                     } else if this.switcher_open {
                         this.close_switcher(cx);
+                        cx.stop_propagation();
+                    } else if this.chat_state.image_viewer.is_some() {
+                        this.chat_state.image_viewer = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    } else if this.chat_state.memory_modal.open {
+                        this.close_chat_memory_modal(cx);
+                        cx.stop_propagation();
+                    } else if this.chat_state.search_modal.open {
+                        this.close_chat_search_modal(cx);
+                        cx.stop_propagation();
+                    } else if this.chat_state.archive_modal_open {
+                        this.chat_state.archive_modal_open = false;
+                        cx.notify();
+                        cx.stop_propagation();
+                    } else if this.chat_state.btw.open {
+                        this.close_btw_panel(window, cx);
                         cx.stop_propagation();
                     }
                 }
@@ -8771,6 +10288,10 @@ impl Render for DesktopShell {
                             .when_some(board_override_overlay, |body, ov| body.child(ov))
                             .when_some(board_review_overlay, |body, ov| body.child(ov))
                             .when_some(chat_image_viewer_overlay, |body, ov| body.child(ov))
+                            .when_some(onboard_modal_overlay, |body, ov| body.child(ov))
+                            .when_some(chat_memory_overlay, |body, ov| body.child(ov))
+                            .when_some(chat_search_overlay, |body, ov| body.child(ov))
+                            .when_some(chat_archive_overlay, |body, ov| body.child(ov))
                             .when_some(modal_overlay, |body, ov| body.child(ov))
                             .when_some(palette_overlay, |body, ov| body.child(ov)),
                     ),
@@ -9002,7 +10523,7 @@ impl DesktopShell {
         if active_profile.is_some() {
             projects_section = projects_section.child(
                 h_flex()
-                    .pt_4()
+                    .pt_3()
                     .pb_1()
                     .px_3()
                     .justify_between()
@@ -9016,16 +10537,17 @@ impl DesktopShell {
                     )
                     .child(
                         div()
-                            .id("sidebar-projects-refresh")
+                            .id("sidebar-projects-add")
                             .cursor_pointer()
                             .rounded_md()
                             .p_1()
                             .text_color(palette.text_muted)
                             .hover(|s| s.bg(palette.grey.s100).text_color(palette.text_main))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_sidebar_projects(cx);
+                            .tooltip(|window, cx| Tooltip::new("프로젝트 추가").build(window, cx))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_onboard_modal(window, cx);
                             }))
-                            .child(Icon::new(IconName::RefreshCw).size(rems(0.85))),
+                            .child(Icon::new(IconName::Plus).size(rems(0.85))),
                     ),
             );
 
@@ -9085,7 +10607,7 @@ impl DesktopShell {
                             .gap_1()
                             .rounded_lg()
                             .px_2()
-                            .py_1p5()
+                            .py_1()
                             .bg(if active {
                                 palette.primary_scale.s50
                             } else {
@@ -9189,6 +10711,19 @@ impl DesktopShell {
             }
         }
 
+        let server_update_version = self
+            .dashboard_state
+            .as_ref()
+            .and_then(|s| s.meta.version.update.clone())
+            .filter(|v| !v.trim().is_empty());
+        let more_indicator = SidebarMoreIndicator {
+            active: self.route.is_more_menu_route(),
+            open: self.more_menu_open,
+            gardener_pending: self.gardener_state.pending_proposals_count(),
+            server_update_version,
+            active_label: self.route.more_menu_active_label().map(str::to_string),
+        };
+
         v_flex()
             .w(rems(17.0))
             .flex_shrink_0()
@@ -9208,7 +10743,7 @@ impl DesktopShell {
                     .min_h_0()
                     .overflow_y_scrollbar()
                     .p_3()
-                    .gap_1p5()
+                    .gap_1()
                     .child(
                         h_flex()
                             .id("sidebar-cmd-palette-trigger")
@@ -9335,6 +10870,7 @@ impl DesktopShell {
                             this.open_automations_list(cx);
                         }),
                     ))
+                    .child(render_sidebar_more_trigger(&more_indicator, theme, cx))
                     .child(projects_section),
             )
             .when_some(
@@ -9344,27 +10880,12 @@ impl DesktopShell {
                     .and_then(|u| render_usage_card(u, &palette)),
                 |col, card| col.child(card),
             )
-            .child({
-                let server_update_version = self
-                    .dashboard_state
-                    .as_ref()
-                    .and_then(|s| s.meta.version.update.clone())
-                    .filter(|v| !v.trim().is_empty());
-                let more_indicator = SidebarMoreIndicator {
-                    active: self.route.is_more_menu_route(),
-                    open: self.more_menu_open,
-                    gardener_pending: self.gardener_state.pending_proposals_count(),
-                    server_update_version,
-                    active_label: self.route.more_menu_active_label().map(str::to_string),
-                };
-                render_sidebar_footer(
-                    switcher_summary,
-                    matches!(self.route, NavRoute::Settings),
-                    self.update_state.update_available,
-                    &more_indicator,
-                    cx,
-                )
-            })
+            .child(render_sidebar_footer(
+                switcher_summary,
+                matches!(self.route, NavRoute::Settings),
+                self.update_state.update_available,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -9397,7 +10918,7 @@ impl DesktopShell {
                 v_flex()
                     .id("sidebar-more-menu")
                     .absolute()
-                    .bottom(more_menu_bottom_offset(rem_size))
+                    .top(more_menu_top_offset(rem_size))
                     .left(rems(0.75))
                     .w(rems(15.5))
                     .rounded_xl()
@@ -10085,7 +11606,7 @@ fn sidebar_nav_item(
         .gap_2p5()
         .rounded_lg()
         .px_3()
-        .py_2p5()
+        .py_1p5()
         .bg(if active {
             palette.primary_scale.s50
         } else {
@@ -10104,6 +11625,66 @@ fn sidebar_nav_item(
                 .items_center()
                 .child(Icon::new(icon).size(rems(1.1)))
                 .child(div().text_sm().font_medium().child(label.to_string())),
+        )
+        .when_some(trailing, |row, el| row.child(el))
+        .into_any_element()
+}
+
+fn render_sidebar_more_trigger(
+    more: &SidebarMoreIndicator,
+    theme: &TpTheme,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = theme.palette;
+    let highlighted = more.active || more.open;
+    let tooltip = more.tooltip();
+    let label = more.display_label();
+    let trailing: Option<AnyElement> = if more.gardener_pending > 0 {
+        Some(pill_badge(
+            more.gardener_pending.to_string(),
+            PillTone::Warning,
+            &palette,
+            None,
+        ))
+    } else if more.badge_tone() == Some(PillTone::Info) {
+        Some(pill_badge("새 버전", PillTone::Info, &palette, None))
+    } else {
+        None
+    };
+
+    h_flex()
+        .id("nav-more")
+        .cursor_pointer()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2p5()
+        .rounded_lg()
+        .px_3()
+        .py_1p5()
+        .bg(if highlighted {
+            palette.primary_scale.s50
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .text_color(if highlighted {
+            palette.primary
+        } else {
+            palette.text_main
+        })
+        .hover(|s| if highlighted { s } else { s.bg(palette.grey.s50) })
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.toggle_more_menu(window, cx);
+        }))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_2p5()
+                .items_center()
+                .child(Icon::new(IconName::Ellipsis).size(rems(1.1)))
+                .child(div().truncate().text_sm().font_medium().child(label)),
         )
         .when_some(trailing, |row, el| row.child(el))
         .into_any_element()
@@ -10534,6 +12115,111 @@ pub(crate) fn resolve_profile_id_by_shortcut<'a>(
         return None;
     }
     Some(target.profile.id.as_str())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArtifactPreviewMode {
+    InAppWebView,
+    ExternalBrowser,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArtifactPreviewPlan {
+    pub(crate) mode: ArtifactPreviewMode,
+    pub(crate) fallback_notice: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WebViewOpenOutcome {
+    Opened,
+    FallbackToExternalBrowser { notice: String },
+    Failed(String),
+}
+
+pub(crate) fn preview_content_kind_for_artifact(kind: HtmlArtifactKind) -> PreviewContentKind {
+    match kind {
+        HtmlArtifactKind::Html => PreviewContentKind::Html,
+        HtmlArtifactKind::Svg => PreviewContentKind::Svg,
+    }
+}
+
+pub(crate) fn validate_artifact_preview_size(advertised_size: u64) -> Result<(), String> {
+    if advertised_size > HTML_ARTIFACT_MAX_BYTES {
+        return Err(format!(
+            "아티팩트 파일이 미리보기 크기 제한({})을 초과했어요. 다운로드 후 열어주세요.",
+            format_artifact_size(HTML_ARTIFACT_MAX_BYTES)
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn artifact_preview_fallback_notice(err: &WebViewPreviewError) -> String {
+    match err {
+        WebViewPreviewError::UnsupportedPlatform => {
+            "이 환경에서는 인앱 웹뷰를 지원하지 않아 외부 브라우저로 열었어요.".to_string()
+        }
+        WebViewPreviewError::RuntimeUnavailable(_) => {
+            "시스템 웹뷰 런타임을 찾을 수 없어 외부 브라우저로 열었어요.".to_string()
+        }
+        WebViewPreviewError::WindowCreationFailed(_)
+        | WebViewPreviewError::InitializationFailed(_)
+        | WebViewPreviewError::RenderFailed(_) => {
+            "인앱 웹뷰를 열지 못해 외부 브라우저로 열었어요.".to_string()
+        }
+    }
+}
+
+pub(crate) fn plan_in_app_artifact_preview(
+    runtime_check: Result<(), WebViewPreviewError>,
+) -> Result<ArtifactPreviewPlan, String> {
+    match runtime_check {
+        Ok(()) => Ok(ArtifactPreviewPlan {
+            mode: ArtifactPreviewMode::InAppWebView,
+            fallback_notice: None,
+        }),
+        Err(err) if err.should_fallback_to_external_browser() => Ok(ArtifactPreviewPlan {
+            mode: ArtifactPreviewMode::ExternalBrowser,
+            fallback_notice: Some(artifact_preview_fallback_notice(&err)),
+        }),
+        Err(err) => Err(format!("인앱 미리보기 초기화 실패: {err}")),
+    }
+}
+
+pub(crate) fn resolve_webview_open_outcome(
+    result: Result<(), WebViewPreviewError>,
+) -> WebViewOpenOutcome {
+    match result {
+        Ok(()) => WebViewOpenOutcome::Opened,
+        Err(err) if err.should_fallback_to_external_browser() => {
+            WebViewOpenOutcome::FallbackToExternalBrowser {
+                notice: artifact_preview_fallback_notice(&err),
+            }
+        }
+        Err(err) => WebViewOpenOutcome::Failed(format!("인앱 미리보기 열기 실패: {err}")),
+    }
+}
+
+pub(crate) fn write_artifact_browser_preview_file(
+    name: &str,
+    source: &str,
+    kind: HtmlArtifactKind,
+) -> Result<PathBuf, String> {
+    let html = build_artifact_preview_html(source, kind);
+    let safe_stem: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ts = chrono::Utc::now().timestamp_millis();
+    let path = std::env::temp_dir().join(format!("tp-artifact-{safe_stem}-{ts}.html"));
+    std::fs::write(&path, html.as_bytes())
+        .map_err(|err| format!("미리보기 임시 파일 생성 실패: {err}"))?;
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -11634,5 +13320,100 @@ mod tests {
             Some("keep p2")
         );
         assert!(state.active_draft_key.is_none());
+    }
+
+    #[test]
+    fn artifact_preview_plan_uses_webview_when_available_and_falls_back_on_runtime_errors() {
+        let ok_plan =
+            plan_in_app_artifact_preview(Ok(())).expect("available runtime should plan webview");
+        assert_eq!(ok_plan.mode, ArtifactPreviewMode::InAppWebView);
+        assert!(ok_plan.fallback_notice.is_none());
+
+        let linux_plan = plan_in_app_artifact_preview(Err(
+            WebViewPreviewError::UnsupportedPlatform,
+        ))
+        .expect("unsupported platform should fall back to external browser");
+        assert_eq!(linux_plan.mode, ArtifactPreviewMode::ExternalBrowser);
+        assert!(
+            linux_plan
+                .fallback_notice
+                .as_deref()
+                .is_some_and(|msg| msg.contains("외부 브라우저"))
+        );
+
+        let missing_webview2_plan = plan_in_app_artifact_preview(Err(
+            WebViewPreviewError::RuntimeUnavailable("WebView2 missing".to_string()),
+        ))
+        .expect("missing runtime should fall back to external browser");
+        assert_eq!(
+            missing_webview2_plan.mode,
+            ArtifactPreviewMode::ExternalBrowser
+        );
+        assert!(
+            missing_webview2_plan
+                .fallback_notice
+                .as_deref()
+                .is_some_and(|msg| msg.contains("외부 브라우저"))
+        );
+    }
+
+    #[test]
+    fn webview_open_outcome_falls_back_to_external_browser_on_init_or_render_failure() {
+        assert_eq!(resolve_webview_open_outcome(Ok(())), WebViewOpenOutcome::Opened);
+
+        for err in [
+            WebViewPreviewError::UnsupportedPlatform,
+            WebViewPreviewError::RuntimeUnavailable("WebView2 not installed".to_string()),
+            WebViewPreviewError::WindowCreationFailed("headless".to_string()),
+            WebViewPreviewError::InitializationFailed("init failed".to_string()),
+            WebViewPreviewError::RenderFailed("load_html failed".to_string()),
+        ] {
+            match resolve_webview_open_outcome(Err(err)) {
+                WebViewOpenOutcome::FallbackToExternalBrowser { notice } => {
+                    assert!(
+                        notice.contains("외부 브라우저"),
+                        "fallback notice should mention external browser: {notice}"
+                    );
+                }
+                other => panic!("expected external browser fallback, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn artifact_preview_size_validation_and_kind_mapping_work() {
+        assert!(validate_artifact_preview_size(0).is_ok());
+        assert!(validate_artifact_preview_size(HTML_ARTIFACT_MAX_BYTES).is_ok());
+        let err = validate_artifact_preview_size(HTML_ARTIFACT_MAX_BYTES + 1)
+            .expect_err("oversized artifact must be rejected");
+        assert!(err.contains("크기 제한"));
+
+        assert_eq!(
+            preview_content_kind_for_artifact(HtmlArtifactKind::Html),
+            PreviewContentKind::Html
+        );
+        assert_eq!(
+            preview_content_kind_for_artifact(HtmlArtifactKind::Svg),
+            PreviewContentKind::Svg
+        );
+    }
+
+    #[test]
+    fn write_artifact_browser_preview_file_writes_wrapped_svg_and_sanitizes_name() {
+        let path = write_artifact_browser_preview_file(
+            "chart/v1?.svg",
+            "<svg viewBox=\"0 0 10 10\"></svg>",
+            HtmlArtifactKind::Svg,
+        )
+        .expect("should write temp preview file");
+        let content = std::fs::read_to_string(&path).expect("should read written file");
+        let _ = std::fs::remove_file(&path);
+        assert!(content.contains("<svg viewBox=\"0 0 10 10\"></svg>"));
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("filename");
+        assert!(filename.starts_with("tp-artifact-chart_v1__svg-"));
+        assert!(filename.ends_with(".html"));
     }
 }

@@ -11,12 +11,16 @@ chrono.workspace = true
 dirs.workspace = true
 gpui-kit.workspace = true
 reqwest.workspace = true
+resvg = "0.49"
 serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tp-core.workspace = true
+url.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tray-icon = { version = "0.28", default-features = false }
+wry.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 resvg = "0.49"

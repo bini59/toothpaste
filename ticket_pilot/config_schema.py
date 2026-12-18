@@ -22,6 +22,11 @@ UNSORTED = migrations.UNSORTED
 AGENT_MAX_TOOL_CALLS_MAX = 10_000
 AGENT_MAX_TOKENS_MAX = 1_000_000_000
 REVIEW_MAX_PARALLEL_MAX = 8
+AGENT_FALLBACK_KEYS = frozenset({"enabled", "order", "utilization_threshold", "cooldown_minutes"})
+AGENT_FALLBACK_THRESHOLD_MIN = 50
+AGENT_FALLBACK_THRESHOLD_MAX = 100
+AGENT_FALLBACK_COOLDOWN_MIN = 5
+AGENT_FALLBACK_COOLDOWN_MAX = 720
 
 MODES = ("staging", "direct", "promote", "all")
 MERGES = ("merge", "squash")

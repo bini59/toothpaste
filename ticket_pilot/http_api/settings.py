@@ -2,9 +2,12 @@
 import json
 from contextlib import closing
 
-from .. import agent_instructions, chat, config, guide, lan, notion, notion_tickets, notifications, onboard, release, staging, themes
+from .. import agent_fallback, agent_instructions, chat, config, guide, lan, notion, notion_tickets, notifications, onboard, release, staging, themes
 from ..config_runtime import project_map, settings
+from ..config_schema import AGENTS
+from ..storage.connection import close_db
 from ..storage.db import db
+from ..storage.records import event
 from . import Forbidden
 
 
@@ -141,6 +144,25 @@ def post_config(req, body):
 
 def post_agent_preview(req, body):
     return req._send(200, config.preview_agents(body))
+
+
+def post_agent_fallback_clear(req, body):
+    if body is not None and not isinstance(body, dict):
+        return req._send(400, {"error": "요청 본문이 올바르지 않아요"})
+    provider = (body or {}).get("provider")
+    if provider is not None and (not isinstance(provider, str) or provider not in AGENTS):
+        return req._send(400, {"error": f"provider는 {', '.join(AGENTS)} 중 하나여야 해요"})
+    con = db()
+    try:
+        cleared = agent_fallback.clear_cooldown(con, provider=provider)
+        if cleared:
+            event(con, "agent_fallback_clear", f"쿨다운 해제: {', '.join(cleared)}",
+                  data={"cleared": cleared, "actor": req.actor})
+            con.commit()
+        state = agent_fallback.status(con)
+    finally:
+        close_db(con)
+    return req._send(200, {"ok": True, "cleared": cleared, "agent_fallback": state})
 
 
 def post_import(req, body):

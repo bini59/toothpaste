@@ -63,6 +63,18 @@ impl SidebarMoreIndicator {
         }
     }
 
+    pub fn display_label(&self) -> String {
+        match self
+            .active_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(label) => format!("더보기 · {label}"),
+            None => "더보기".to_string(),
+        }
+    }
+
     pub fn tooltip(&self) -> String {
         let mut parts = vec!["더보기".to_string()];
         if let Some(label) = self
@@ -97,8 +109,11 @@ fn switcher_dropdown_top_offset(rem_size: Pixels) -> Pixels {
     sidebar_header_top_padding() + rems(4.75).to_pixels(rem_size)
 }
 
-pub fn more_menu_bottom_offset(rem_size: Pixels) -> Pixels {
-    rems(3.25).to_pixels(rem_size)
+/// Vertical offset for the `…` (더보기) popover so it opens directly below
+/// the top-nav `…` trigger (below the switcher header, quick-jump bar, and
+/// the 5 primary nav items + `…` row).
+pub fn more_menu_top_offset(rem_size: Pixels) -> Pixels {
+    sidebar_header_top_padding() + rems(21.25).to_pixels(rem_size)
 }
 
 pub fn render_switcher_trigger(
@@ -576,14 +591,13 @@ pub fn format_profile_dot_tooltip(entry: &ProfileSwitcherEntry, index: usize) ->
 }
 
 /// Arc-style compact single-row sidebar footer:
-/// - Left: Settings icon button + More (`…`) menu button
+/// - Left: Settings icon button
 /// - Center: Server profile switcher dots
 /// - Right: Add profile (`+`) icon button
 pub fn render_sidebar_footer(
     summary: &ProfileSwitcherSummary,
     settings_active: bool,
     update_available: bool,
-    more: &SidebarMoreIndicator,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let theme = TpTheme::global(cx).clone();
@@ -594,12 +608,6 @@ pub fn render_sidebar_footer(
     } else {
         "설정".to_string()
     };
-    let more_highlighted = more.active || more.open;
-    let more_tooltip = more.tooltip();
-    let more_dot_color = more.badge_tone().map(|tone| match tone {
-        PillTone::Warning => palette.warning.s500,
-        _ => palette.info.s500,
-    });
 
     let dots: Vec<AnyElement> = summary
         .entries
@@ -680,102 +688,50 @@ pub fn render_sidebar_footer(
         .px_3()
         .py_2()
         .child(
-            h_flex()
+            div()
+                .id("sidebar-footer-settings")
+                .cursor_pointer()
+                .relative()
                 .flex_shrink_0()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .id("sidebar-footer-settings")
-                        .cursor_pointer()
-                        .relative()
-                        .flex_shrink_0()
-                        .rounded_lg()
-                        .p_1p5()
-                        .bg(if settings_active {
-                            palette.primary_scale.s50
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .text_color(if settings_active {
-                            palette.primary
-                        } else {
-                            palette.text_muted
-                        })
-                        .hover(|s| {
-                            if settings_active {
-                                s
-                            } else {
-                                s.bg(palette.grey.s100).text_color(palette.text_main)
-                            }
-                        })
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(settings_tooltip.clone()).build(window, cx)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_settings(cx);
-                        }))
-                        .child(Icon::new(IconName::Settings).size(rems(1.0)))
-                        .when(update_available, |el| {
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .top(px(2.))
-                                    .right(px(2.))
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .bg(palette.info.s500)
-                                    .border_1()
-                                    .border_color(palette.surface),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .id("sidebar-footer-more")
-                        .cursor_pointer()
-                        .relative()
-                        .flex_shrink_0()
-                        .rounded_lg()
-                        .p_1p5()
-                        .bg(if more_highlighted {
-                            palette.primary_scale.s50
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .text_color(if more_highlighted {
-                            palette.primary
-                        } else {
-                            palette.text_muted
-                        })
-                        .hover(|s| {
-                            if more_highlighted {
-                                s
-                            } else {
-                                s.bg(palette.grey.s100).text_color(palette.text_main)
-                            }
-                        })
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(more_tooltip.clone()).build(window, cx)
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_more_menu(window, cx);
-                        }))
-                        .child(Icon::new(IconName::Ellipsis).size(rems(1.0)))
-                        .when_some(more_dot_color, |el, color| {
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .top(px(2.))
-                                    .right(px(2.))
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .bg(color)
-                                    .border_1()
-                                    .border_color(palette.surface),
-                            )
-                        }),
-                ),
+                .rounded_lg()
+                .p_1p5()
+                .bg(if settings_active {
+                    palette.primary_scale.s50
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .text_color(if settings_active {
+                    palette.primary
+                } else {
+                    palette.text_muted
+                })
+                .hover(|s| {
+                    if settings_active {
+                        s
+                    } else {
+                        s.bg(palette.grey.s100).text_color(palette.text_main)
+                    }
+                })
+                .tooltip(move |window, cx| {
+                    Tooltip::new(settings_tooltip.clone()).build(window, cx)
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_settings(cx);
+                }))
+                .child(Icon::new(IconName::Settings).size(rems(1.0)))
+                .when(update_available, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(2.))
+                            .right(px(2.))
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(palette.info.s500)
+                            .border_1()
+                            .border_color(palette.surface),
+                    )
+                }),
         )
         .child(
             h_flex()
@@ -859,8 +815,10 @@ mod tests {
     }
 
     #[test]
-    fn more_menu_bottom_offset_clears_sidebar_footer() {
-        assert_eq!(more_menu_bottom_offset(px(16.)), px(52.));
+    fn more_menu_top_offset_clears_top_nav_items() {
+        let offset = more_menu_top_offset(px(16.));
+        assert!(offset > switcher_dropdown_top_offset(px(16.)));
+        assert_eq!(offset, px(12.) + px(340.));
     }
 
     #[test]
@@ -873,6 +831,7 @@ mod tests {
             active_label: None,
         };
         assert_eq!(idle.badge_tone(), None);
+        assert_eq!(idle.display_label(), "더보기");
         assert_eq!(idle.tooltip(), "더보기");
 
         let gardener = SidebarMoreIndicator {
@@ -883,6 +842,7 @@ mod tests {
             active_label: Some("정원사".to_string()),
         };
         assert_eq!(gardener.badge_tone(), Some(PillTone::Warning));
+        assert_eq!(gardener.display_label(), "더보기 · 정원사");
         assert_eq!(
             gardener.tooltip(),
             "더보기 · 정원사 · 정원사 제안 3건 · 서버 업데이트 v1.2.3"
@@ -896,6 +856,7 @@ mod tests {
             active_label: None,
         };
         assert_eq!(update_only.badge_tone(), Some(PillTone::Info));
+        assert_eq!(update_only.display_label(), "더보기");
         assert_eq!(update_only.tooltip(), "더보기 · 서버 업데이트 v2.0.0");
     }
 
