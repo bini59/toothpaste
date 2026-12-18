@@ -2370,6 +2370,7 @@ fn render_thread_pane(
                 .child(
                     h_flex()
                         .items_center()
+                        .flex_wrap()
                         .gap_1p5()
                         .child(
                             Button::new("chat-attach-file")
@@ -2404,15 +2405,6 @@ fn render_thread_pane(
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_btw_panel(window, cx);
                                 })),
-                        )
-                        .child(
-                            div()
-                                .text_size(text_secondary_size())
-                                .text_color(palette.text_muted)
-                                .child(format!(
-                                    "Enter / {} 전송 · /btw 임시 질문",
-                                    crate::ui::send_shortcut_label()
-                                )),
                         ),
                 )
                 .child(
