@@ -513,6 +513,7 @@ pub struct GlobalSettingsState {
     pub accounts_loading: bool,
     pub accounts_error: Option<String>,
     pub agent_models: Option<AgentModelsState>,
+    pub agent_models_loading: bool,
     pub active_login_tool: Option<String>,
     pub login_state: Option<AgentLoginState>,
     pub login_secret_kind: Option<String>,
@@ -611,6 +612,7 @@ impl GlobalSettingsState {
             accounts_loading: false,
             accounts_error: None,
             agent_models: None,
+            agent_models_loading: false,
             active_login_tool: None,
             login_state: None,
             login_secret_kind: None,
@@ -692,6 +694,7 @@ impl GlobalSettingsState {
         self.accounts_loading = false;
         self.accounts_error = None;
         self.agent_models = None;
+        self.agent_models_loading = false;
         self.active_login_tool = None;
         self.login_state = None;
         self.login_secret_kind = None;
@@ -2801,11 +2804,16 @@ fn render_role_agent_picker(
         .and_then(|m| m.agent_models.get(&effective_tool))
         .cloned()
         .unwrap_or_default();
-    let efforts = cfg
-        .agent_efforts
-        .get(&effective_tool)
-        .cloned()
-        .unwrap_or_default();
+    let efforts = st
+        .agent_models
+        .as_ref()
+        .map(|m| m.efforts_for(&effective_tool, role_conf.model.as_deref(), &cfg.agent_efforts))
+        .unwrap_or_else(|| {
+            cfg.agent_efforts
+                .get(&effective_tool)
+                .cloned()
+                .unwrap_or_default()
+        });
 
     let mut card = section_card(title, Some(desc.to_string()), None, palette);
 
@@ -2871,6 +2879,11 @@ fn render_role_agent_picker(
                 .gap_1p5()
                 .flex_wrap()
                 .child({
+                    let default_efforts = cfg
+                        .agent_efforts
+                        .get(&effective_tool)
+                        .cloned()
+                        .unwrap_or_default();
                     let btn = Button::new(format!("role-{role}-model-default"))
                         .label("기본값");
                     let btn = if cur_model.is_empty() {
@@ -2886,12 +2899,26 @@ fn render_role_agent_picker(
                             .entry(role.to_string())
                             .or_default();
                         entry.model = None;
+                        if let Some(cur_ef) = entry.effort.as_deref()
+                            && !default_efforts.is_empty()
+                            && !default_efforts.iter().any(|v| v == cur_ef)
+                        {
+                            entry.effort = None;
+                        }
                         cx.notify();
                     }))
                 })
                 .children(models.iter().enumerate().map(|(i, m)| {
                     let selected = cur_model == m.id;
                     let mid = m.id.clone();
+                    let valid_efforts = if m.efforts.is_empty() {
+                        cfg.agent_efforts
+                            .get(&effective_tool)
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        m.efforts.clone()
+                    };
                     let btn = Button::new(format!("role-{role}-model-{i}"))
                         .label(m.name.clone());
                     let btn = if selected { btn.primary() } else { btn.secondary() };
@@ -2903,6 +2930,12 @@ fn render_role_agent_picker(
                             .entry(role.to_string())
                             .or_default();
                         entry.model = Some(mid.clone());
+                        if let Some(cur_ef) = entry.effort.as_deref()
+                            && !valid_efforts.is_empty()
+                            && !valid_efforts.iter().any(|v| v == cur_ef)
+                        {
+                            entry.effort = None;
+                        }
                         cx.notify();
                     }))
                 }))
@@ -3344,6 +3377,16 @@ pub fn render_settings_view(
                             palette,
                         ),
                     ],
+                    cx,
+                ))
+                .child(render_role_agent_picker(
+                    "chat",
+                    "대화",
+                    "프로젝트 채팅과 /btw 임시 대화의 기본 에이전트예요. 각 대화창에서 별도로 바꿀 수도 있어요.",
+                    shell,
+                    cfg,
+                    palette,
+                    Vec::new(),
                     cx,
                 ))
                 .into_any_element()
