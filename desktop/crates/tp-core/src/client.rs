@@ -39,7 +39,7 @@ use crate::types::{
     ApproveRequest, AssignRequest, ChatBtwDeleteResponse, ChatBtwPromoteRequest,
     ChatBtwPromoteResponse, ChatBtwSendResponse, ChatBtwStopResponse, ChatMainResponse,
     ChatMessagesResponse, ChatNewResponse, ChatReadAllRequest, ChatResetResponse,
-    ChatSearchResponse, ChatSendFile, ChatSendResponse, CheckOverrideRequest,
+    ChatSearchResponse, ChatSendFile, ChatSendResponse, ChatSetAgentResponse, CheckOverrideRequest,
     ConversationsResponse, DashboardState, DeployRequest, DevCheck, DevConflict, DevServer,
     DevStartRequest, DevStartResponse, DeviceLoginPollResult, DeviceLoginStart, DropRequest,
     ExternalMilestoneSubtask, FileTokenResponse, InboxResponse, LanMe, LanMeOutcome,
@@ -648,11 +648,46 @@ impl TpClient {
         project: &str,
         repo: Option<&str>,
     ) -> Result<ChatNewResponse, CoreError> {
+        self.create_conversation_with_agent(project, repo, None)
+            .await
+    }
+
+    pub async fn create_conversation_with_agent(
+        &self,
+        project: &str,
+        repo: Option<&str>,
+        agent: Option<&crate::automations::AgentConf>,
+    ) -> Result<ChatNewResponse, CoreError> {
         let mut body = json!({ "project": project });
         if let Some(repo) = repo.map(str::trim).filter(|s| !s.is_empty()) {
             body["repo"] = Value::String(repo.to_string());
         }
+        if let Some(clean_agent) = agent.and_then(crate::automations::AgentConf::normalized) {
+            body["agent"] = serde_json::to_value(clean_agent)?;
+        }
         self.post_json("/api/chat/new", &body).await
+    }
+
+    pub async fn set_chat_agent(
+        &self,
+        conversation_id: Option<&str>,
+        project: Option<&str>,
+        agent: Option<&crate::automations::AgentConf>,
+    ) -> Result<ChatSetAgentResponse, CoreError> {
+        let mut body = serde_json::Map::new();
+        if let Some(cid) = conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("id".to_string(), Value::String(cid.to_string()));
+        }
+        if let Some(pid) = project.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("project".to_string(), Value::String(pid.to_string()));
+        }
+        let agent_val = match agent.and_then(crate::automations::AgentConf::normalized) {
+            Some(clean) => serde_json::to_value(clean)?,
+            None => Value::Null,
+        };
+        body.insert("agent".to_string(), agent_val);
+        self.post_json("/api/chat/agent", &Value::Object(body))
+            .await
     }
 
     pub async fn send_chat_message(
@@ -661,15 +696,26 @@ impl TpClient {
         text: &str,
         files: &[ChatSendFile],
     ) -> Result<ChatSendResponse, CoreError> {
-        self.post_json(
-            "/api/chat/send",
-            &json!({
-                "id": conversation_id,
-                "text": text,
-                "files": files,
-            }),
-        )
-        .await
+        self.send_chat_message_with_agent(conversation_id, text, files, None)
+            .await
+    }
+
+    pub async fn send_chat_message_with_agent(
+        &self,
+        conversation_id: &str,
+        text: &str,
+        files: &[ChatSendFile],
+        agent: Option<&crate::automations::AgentConf>,
+    ) -> Result<ChatSendResponse, CoreError> {
+        let mut body = json!({
+            "id": conversation_id,
+            "text": text,
+            "files": files,
+        });
+        if let Some(clean_agent) = agent.and_then(crate::automations::AgentConf::normalized) {
+            body["agent"] = serde_json::to_value(clean_agent)?;
+        }
+        self.post_json("/api/chat/send", &body).await
     }
 
     pub async fn rename_conversation(

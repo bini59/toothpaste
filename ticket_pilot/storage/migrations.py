@@ -131,7 +131,9 @@ _COLUMNS = {
     # TP-91: conversations belong to a project (several repos), not a repo
     # TP-103: read_id = the last assistant message the owner saw (unread = finished replies after it)
     # TOOTHPASTE-480: is_main = 1 marks the project's single main conversation (0 = read-only archive)
-    "chat_conversations": {"project_id": "TEXT", "read_id": "INTEGER", "is_main": "INTEGER NOT NULL DEFAULT 0"},
+    # TOOTHPASTE-521: agent_json = optional per-conversation agent override JSON ({tool, model, effort, ultracode})
+    "chat_conversations": {"project_id": "TEXT", "read_id": "INTEGER", "is_main": "INTEGER NOT NULL DEFAULT 0",
+                           "agent_json": "TEXT"},
     # TOOTHPASTE-123: metric token totals split into input / cache read / cache write / output (tokens = the sum).
     # Executions measured before the split are read again by metrics_usage.collect; split_unreadable = 1 once that
     # re-read found no session file or a different total (the row keeps its earlier total only). Review shares keep

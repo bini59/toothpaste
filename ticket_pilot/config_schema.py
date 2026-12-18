@@ -39,7 +39,7 @@ AGENT_EFFORTS = {"codex": ("low", "medium", "high", "xhigh", "max", "ultra"),
                  "claude": ("low", "medium", "high", "xhigh", "max"),
                  "agy": ("low", "medium", "high", "xhigh", "max")}
 AGENT_KEYS = {"tool", "model", "effort", "ultracode"}
-AGENT_ROLES = ("work", "review", "check")  # global.agents cards (runner.resolve role)
+AGENT_ROLES = ("work", "review", "check", "chat")  # global.agents cards (runner.resolve role)
 # claude has no model list command (and tp must not use its OAuth token): the aliases `claude --model` takes
 CLAUDE_MODELS = [{"id": "opus", "name": "Opus (최신)"}, {"id": "sonnet", "name": "Sonnet (최신)"},
                  {"id": "fable", "name": "Fable (최신)"}, {"id": "haiku", "name": "Haiku (최신)"}]

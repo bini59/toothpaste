@@ -76,8 +76,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tp_core::{
-    ActiveProfileSession, ActiveProfileStreamEvent, AgentUsage, ApiClientConfig, AppUpdater,
-    ApproveRequest, CHAT_FALLBACK_POLL_DELAY_MS, COMPOSER_MAX_FILE_BYTES, ChatBtwPromoteRequest,
+    ActiveProfileSession, ActiveProfileStreamEvent, AgentConf, AgentUsage, ApiClientConfig,
+    AppUpdater, ApproveRequest, CHAT_FALLBACK_POLL_DELAY_MS, COMPOSER_MAX_FILE_BYTES,
+    ChatBtwPromoteRequest,
     ChatBtwPromoteResponse, ChatBtwSendResponse, ChatBtwStreamEvent, ChatCompactionsResponse,
     ChatDraftKey, ChatDraftTarget, ChatLiveTurn, ChatMessagesResponse, ChatResetResponse,
     ChatScrollAction, ChatSearchResponse, ChatStreamConnection, ChatStreamEvent,
@@ -104,7 +105,8 @@ use tp_core::{
     SystemJobsResponse, TickAutomationsResponse, TicketHistoryDetail, TpClient,
     UpdateCheckResult, UpsertProfileInput, active_turn_role, apply_done_to_thread,
     apply_downloaded_update, build_artifact_preview_html, build_chat_send_files,
-    build_compatibility_dismiss_key, build_repo_garden_patch, config_scope_kind,
+    build_compatibility_dismiss_key, build_repo_garden_patch, chat_agent_select_effort,
+    chat_agent_select_model, chat_agent_select_tool, config_scope_kind,
     decode_hash_segment,
     encode_hash_segment, evaluate_server_capabilities, find_milestone, format_artifact_size,
     html_artifact_kind,
@@ -524,6 +526,12 @@ pub(crate) enum ShellAsyncEvent {
         profile_id: String,
         conversation_id: String,
         result: Result<i64, String>,
+    },
+    ChatAgentUpdated {
+        profile_id: String,
+        conversation_id: String,
+        req_seq: u64,
+        result: Result<Conversation, String>,
     },
     ChatStopDone {
         profile_id: String,
@@ -2128,6 +2136,33 @@ impl DesktopShell {
                     Err(err) => {
                         if is_active_conversation {
                             self.chat_state.send_error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatAgentUpdated {
+                profile_id,
+                conversation_id,
+                req_seq,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.chat_state.agent_req_seq != req_seq
+                {
+                    return;
+                }
+                self.chat_state.agent_updating = false;
+                match result {
+                    Ok(updated) => {
+                        self.chat_state.agent_error = None;
+                        self.chat_state.apply_conversation_agent_updated(&updated);
+                    }
+                    Err(err) => {
+                        if self.chat_state.active_target_conversation_id()
+                            == Some(conversation_id.as_str())
+                        {
+                            self.chat_state.agent_error = Some(err);
                         }
                     }
                 }
@@ -5893,6 +5928,7 @@ impl DesktopShell {
         target_conversation_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_chat_agent_catalog_loaded(cx);
         let Some(active_id) = self.active_profile_id.clone() else {
             return;
         };
@@ -5928,6 +5964,7 @@ impl DesktopShell {
 
     pub(crate) fn refresh_chat_view(&mut self, cx: &mut Context<Self>) {
         self.refresh_active_profile_meta();
+        self.ensure_chat_agent_catalog_loaded(cx);
         let (route_pid, route_cid) = match &self.route {
             NavRoute::Project {
                 project_id,
@@ -6044,6 +6081,7 @@ impl DesktopShell {
     ) {
         self.chat_state.pending_projects_target = None;
         self.chat_state.pending_conversation_target = target_conversation_id.clone();
+        self.ensure_chat_agent_catalog_loaded(cx);
         let changed = self.chat_state.selected_project_id.as_deref() != Some(project_id.as_str());
         if changed {
             self.cleanup_btw_thread_on_server();
@@ -6053,6 +6091,10 @@ impl DesktopShell {
             self.chat_state.archive_modal_open = false;
             self.chat_state.resetting = false;
             self.chat_state.reset_notice = None;
+            self.chat_state.agent_req_seq = self.chat_state.agent_req_seq.wrapping_add(1);
+            self.chat_state.agent_updating = false;
+            self.chat_state.agent_error = None;
+            self.chat_state.agent_picker_open = false;
             self.chat_state.abort_stream();
             self.chat_state.clear_transient_ui();
             self.webview_preview.cancel_pending_open();
@@ -6666,6 +6708,8 @@ impl DesktopShell {
         if changed {
             self.chat_state.abort_stream();
             self.chat_state.clear_transient_ui();
+            self.chat_state.agent_req_seq = self.chat_state.agent_req_seq.wrapping_add(1);
+            self.chat_state.agent_updating = false;
             self.webview_preview.cancel_pending_open();
             self.chat_state.selected_conversation_id = Some(conversation_id.clone());
             self.chat_state.thread = None;
@@ -6729,6 +6773,119 @@ impl DesktopShell {
             self.chat_state.send_error = None;
             cx.notify();
         }
+    }
+
+    fn ensure_chat_agent_catalog_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.global_settings_state.config.is_none() && !self.global_settings_state.loading {
+            self.load_global_config(cx);
+        }
+        if self.global_settings_state.agent_models.is_none()
+            && !self.global_settings_state.agent_models_loading
+        {
+            self.load_agent_models(false, cx);
+        }
+    }
+
+    pub(crate) fn toggle_chat_agent_picker(&mut self, cx: &mut Context<Self>) {
+        if !self.chat_state.agent_picker_open {
+            if !self.chat_state.can_change_agent() {
+                return;
+            }
+            self.ensure_chat_agent_catalog_loaded(cx);
+            self.chat_state.agent_error = None;
+            self.chat_state.agent_picker_open = true;
+        } else {
+            self.chat_state.agent_picker_open = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_chat_agent_tool(&mut self, tool: Option<String>, cx: &mut Context<Self>) {
+        let next = chat_agent_select_tool(tool.as_deref());
+        self.apply_chat_agent_selection(next, cx);
+    }
+
+    pub(crate) fn select_chat_agent_model(
+        &mut self,
+        model: Option<String>,
+        valid_efforts: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let global_conf = self
+            .global_settings_state
+            .config
+            .as_ref()
+            .map(|c| &c.config.global);
+        let current_override = self.chat_state.active_agent_override();
+        let effective = self.chat_state.effective_chat_agent(global_conf);
+        let next = chat_agent_select_model(
+            current_override.as_ref(),
+            &effective,
+            model.as_deref(),
+            &valid_efforts,
+        );
+        self.apply_chat_agent_selection(next, cx);
+    }
+
+    pub(crate) fn select_chat_agent_effort(
+        &mut self,
+        effort: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let global_conf = self
+            .global_settings_state
+            .config
+            .as_ref()
+            .map(|c| &c.config.global);
+        let current_override = self.chat_state.active_agent_override();
+        let effective = self.chat_state.effective_chat_agent(global_conf);
+        let next = chat_agent_select_effort(current_override.as_ref(), &effective, effort.as_deref());
+        self.apply_chat_agent_selection(next, cx);
+    }
+
+    fn apply_chat_agent_selection(&mut self, next_agent: Option<AgentConf>, cx: &mut Context<Self>) {
+        if !self.chat_state.can_change_agent() {
+            return;
+        }
+        let Some(project_id) = self.chat_state.selected_project_id.clone() else {
+            return;
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let target_cid = self
+            .chat_state
+            .active_target_conversation_id()
+            .map(str::to_string);
+
+        if let Some(cid) = target_cid {
+            self.chat_state.agent_req_seq = self.chat_state.agent_req_seq.wrapping_add(1);
+            let req_seq = self.chat_state.agent_req_seq;
+            self.chat_state.agent_updating = true;
+            self.chat_state.agent_error = None;
+            let tx = self.event_tx.clone();
+            let cid_req = cid.clone();
+            let pid_req = project_id.clone();
+            self.runtime.spawn(async move {
+                let result = client
+                    .set_chat_agent(Some(&cid_req), Some(&pid_req), next_agent.as_ref())
+                    .await
+                    .map(|r| r.conversation)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(ShellAsyncEvent::ChatAgentUpdated {
+                    profile_id,
+                    conversation_id: cid_req,
+                    req_seq,
+                    result,
+                });
+            });
+        } else {
+            self.sync_active_chat_draft_state(cx);
+            let key = ChatDraftKey::new_draft(&profile_id, &project_id);
+            self.chat_state.drafts.set_selected_agent(key, next_agent);
+            self.chat_state.agent_error = None;
+        }
+        cx.notify();
     }
 
     pub(crate) fn submit_chat_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6824,6 +6981,7 @@ impl DesktopShell {
         );
         self.chat_state.drafts.mark_sending(send_key.clone());
         self.chat_state.send_error = None;
+        self.chat_state.agent_picker_open = false;
 
         if let Some(cid) = target_cid {
             let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<i64, String>>();
@@ -6871,12 +7029,17 @@ impl DesktopShell {
             cx.notify();
         } else {
             let selected_repo = self.chat_state.active_new_draft_repo();
+            let selected_agent = self.chat_state.active_new_draft_agent();
             let (done_tx, done_rx) =
                 tokio::sync::oneshot::channel::<Result<(String, Result<i64, String>), String>>();
             let pid_req = project_id.clone();
             self.runtime.spawn(async move {
                 let outcome = match client
-                    .create_conversation(&pid_req, selected_repo.as_deref())
+                    .create_conversation_with_agent(
+                        &pid_req,
+                        selected_repo.as_deref(),
+                        selected_agent.as_ref(),
+                    )
                     .await
                 {
                     Ok(created) => {

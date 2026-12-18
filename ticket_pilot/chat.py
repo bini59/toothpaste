@@ -30,6 +30,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 from . import agent_fallback
+from . import config_schema
+from . import config_validation
 from . import notion_tickets
 from . import runner as R
 from .config_runtime import project_map, settings
@@ -81,6 +83,71 @@ MAX_FILES = 10
 IMAGES = {"image/png", "image/jpeg", "image/gif", "image/webp"}  # what codex --image and the thumbnails take
 _ARTIFACT_TYPES = {".html": "text/html", ".htm": "text/html", ".svg": "image/svg+xml"}
 _BAD_NAME = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|]')
+_AGENT_UNSET = object()
+
+
+def validate_agent_config(agent: dict | str | None) -> dict | None:
+    """Validate and normalize a per-conversation chat agent override ({tool, model, effort, ultracode})."""
+    if agent is None:
+        return None
+    if isinstance(agent, str):
+        if not agent.strip():
+            return None
+        try:
+            agent = json.loads(agent)
+        except ValueError as e:
+            raise SystemExit(f"agent JSON이 올바르지 않아요: {e}") from None
+    if not isinstance(agent, dict):
+        raise SystemExit("agent는 {tool, model, effort, ultracode} 객체여야 해요")
+    extra = set(agent) - config_schema.AGENT_KEYS
+    if extra:
+        raise SystemExit(f"agent: 알 수 없는 키 {', '.join(sorted(extra))}")
+    normalized = {k: (None if v == "" else v) for k, v in agent.items()}
+    cleaned = {k: v for k, v in normalized.items() if v is not None}
+    if not cleaned:
+        return None
+    st = settings()
+    inherit = ((st.get("agents") or {}).get("chat") or {}).get("tool") or st.get("agent")
+    errs = config_validation._agent_conf_errors("agent", normalized, inherit, models={})
+    if errs:
+        raise SystemExit("; ".join(errs))
+    out: dict = {}
+    for k in ("tool", "model", "effort"):
+        if cleaned.get(k):
+            out[k] = cleaned[k]
+    if cleaned.get("ultracode") is True:
+        out["ultracode"] = True
+    return out or None
+
+
+def _parse_agent_json(raw: str | None) -> dict | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        val = json.loads(raw)
+    except ValueError:
+        return None
+    return val if isinstance(val, dict) and val else None
+
+
+def _resolve_chat_agent(conf: dict | None) -> dict:
+    try:
+        return R.resolve(conf, "chat")
+    except TypeError:
+        return R.resolve(conf)
+
+
+def _describe_chat_agent(conf: dict | None) -> str:
+    try:
+        return R.describe(conf, "chat")
+    except TypeError:
+        return R.describe(conf)
+
+
+def _conversation_agent(conv: dict) -> tuple[dict | None, dict]:
+    override = _parse_agent_json(conv.get("agent_json"))
+    effective = _resolve_chat_agent(override)
+    return override, effective
 
 
 def _mime_type(name: str) -> str:
@@ -92,8 +159,8 @@ def _mime_type(name: str) -> str:
 
 def _layout() -> list[dict]:
     """Projects in settings order with their repos (default repo first), then 미분류 (UNSORTED) with the repos no
-    project links. A repo in two projects is in both. repo/path/agent = the default repo the chat runs in."""
-    return project_layout(pm=project_map(), describe_fn=R.describe)
+    project links. A repo in two projects is in both. repo/path = the default repo the chat runs in; agent = chat default."""
+    return project_layout(pm=project_map(), describe_fn=lambda _conf: _describe_chat_agent(None))
 
 
 def _focus(p: dict, repo: str | None) -> dict:
@@ -137,14 +204,17 @@ def projects() -> list[dict]:
     layout = _layout()
     stats: dict = {}
     for c in con.execute(
-            f"""SELECT c.id, c.repo, c.project_id, c.updated_at, {UNREAD} AS unread,
+            f"""SELECT c.id, c.repo, c.project_id, c.updated_at, COALESCE(c.is_main, 0) AS is_main, c.agent_json,
+                       {UNREAD} AS unread,
                       EXISTS(SELECT 1 FROM chat_messages m WHERE m.conversation_id=c.id AND m.role IN ('assistant', 'compaction')
                              AND m.text IS NULL) AS running FROM chat_conversations c"""):
-        st = stats.setdefault(_owner(c, layout), {"conversations": 0, "running": 0, "unread": 0, "last_at": None})
+        st = stats.setdefault(_owner(c, layout), {"conversations": 0, "running": 0, "unread": 0, "last_at": None, "main_agent": None})
         st["conversations"] += 1
         st["running"] += c["running"]
         st["unread"] += c["unread"]
         st["last_at"] = max(st["last_at"] or "", c["updated_at"] or "") or None
+        if c["is_main"]:
+            st["main_agent"] = _parse_agent_json(c["agent_json"])
     out = []
     for p in layout:
         st = stats.get(p["id"]) or {}
@@ -152,7 +222,8 @@ def projects() -> list[dict]:
             continue
         for r in p["repos"]:
             r.pop("agent_conf")
-        out.append({**p, "conversations": st.get("conversations") or 0, "running": st.get("running") or 0,
+        out.append({**p, "agent": _describe_chat_agent(st.get("main_agent")),
+                    "conversations": st.get("conversations") or 0, "running": st.get("running") or 0,
                     "unread": st.get("unread") or 0, "last_at": st.get("last_at")})
     return out
 
@@ -333,7 +404,7 @@ def title_of(text: str) -> str:
     return " ".join(text.split())[:60] or "새 대화"
 
 
-_CONV_SUMMARY_SQL = f"""SELECT c.id, c.repo, c.project_id, c.title, c.tool, c.created_at, c.updated_at,
+_CONV_SUMMARY_SQL = f"""SELECT c.id, c.repo, c.project_id, c.title, c.tool, c.agent_json, c.created_at, c.updated_at,
           COALESCE(c.is_main, 0) AS is_main,
           EXISTS(SELECT 1 FROM chat_messages m WHERE m.conversation_id=c.id AND m.role IN ('assistant', 'compaction')
                  AND m.text IS NULL) AS running, {UNREAD} AS unread,
@@ -345,6 +416,10 @@ _CONV_SUMMARY_SQL = f"""SELECT c.id, c.repo, c.project_id, c.title, c.tool, c.cr
 def _serialize_conversation(row) -> dict:
     d = dict(row)
     d["is_main"] = bool(d.get("is_main"))
+    override, effective = _conversation_agent(d)
+    d.pop("agent_json", None)
+    d["agent"] = override
+    d["effective_agent"] = effective
     return d
 
 
@@ -537,18 +612,40 @@ def search_messages(
     return out
 
 
-def create(project: str, repo: str | None = None) -> str:
+def create(project: str, repo: str | None = None, *, agent: dict | str | None = None) -> str:
     """A new conversation of project, in its default repo or repo (one of its repos; 미분류 picks one this way)."""
     p = _project(project)
     if repo and not any(r["name"] == repo for r in p["repos"]):
         raise SystemExit(f"{p['name']}에 없는 레포예요: {repo}")
     p = _focus(p, repo)
+    clean_agent = validate_agent_config(agent)
+    agent_json = json.dumps(clean_agent, ensure_ascii=False) if clean_agent else None
     con = db()
     ident = "c" + uuid.uuid4().hex[:16]
-    con.execute("INSERT INTO chat_conversations(id,project_id,repo,title,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-                (ident, p["id"], p["repo"], "새 대화", now(), now()))
+    con.execute("INSERT INTO chat_conversations(id,project_id,repo,title,agent_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                (ident, p["id"], p["repo"], "새 대화", agent_json, now(), now()))
     con.commit()
     return ident
+
+
+def set_agent(*, ident: str | None = None, project: str | None = None, agent: dict | str | None = None) -> dict:
+    """Set or clear (None/{}) a conversation's per-conversation agent override."""
+    clean_agent = validate_agent_config(agent)
+    if ident is None:
+        if not project:
+            raise SystemExit("project 또는 id가 필요해요")
+        target_id = str(main_conversation(project)["id"])
+    else:
+        target_id = ident
+    agent_json = json.dumps(clean_agent, ensure_ascii=False) if clean_agent else None
+    con = db()
+    conv = _conv(con, target_id)
+    if project is not None and _owner(conv, _layout()) != project:
+        raise SystemExit("해당 프로젝트의 대화가 아니에요")
+    con.execute("UPDATE chat_conversations SET agent_json=? WHERE id=?", (agent_json, target_id))
+    con.commit()
+    summary = con.execute(f"{_CONV_SUMMARY_SQL} WHERE c.id=?", (target_id,)).fetchone()
+    return {"ok": True, "id": target_id, "conversation": _serialize_conversation(summary)}
 
 
 def rename(ident: str, title: str) -> None:
@@ -787,7 +884,7 @@ def _provider_handoff_context(con, ident: str, old_tool: str | None, new_tool: s
     return f"Earlier conversation handoff (switched agent provider {prev_label} -> {new_tool}; background only):\n{joined}"
 
 
-def send(ident: str, text: str, files: list | None = None) -> int:
+def send(ident: str, text: str, files: list | None = None, *, agent: object = _AGENT_UNSET) -> int:
     """Records the owner's message (and its attachments, see _save) and starts the agent turn; returns the assistant
     message id."""
     text = (text or "").strip()
@@ -802,8 +899,13 @@ def send(ident: str, text: str, files: list | None = None) -> int:
         raise SystemExit(f"{p['repo']} 체크아웃이 없어요: {p['path'] or '경로 미설정'} (설정에서 경로를 확인해 주세요)")
     _finalize_ids(con, [ident])
     _check_idle(con, ident)  # checked again under the lock; this one skips the upload
-    agent = p["repos"][0]["agent_conf"]
-    primary_tool = R.resolve(agent)["tool"]
+    if agent is not _AGENT_UNSET:
+        override = validate_agent_config(agent)  # type: ignore[arg-type]
+        agent_json_update: tuple[bool, str | None] = (True, json.dumps(override, ensure_ascii=False) if override else None)
+    else:
+        override = _parse_agent_json(c.get("agent_json"))
+        agent_json_update = (False, None)
+    primary_tool = _resolve_chat_agent(override)["tool"]
     fb = agent_fallback.select_provider(con, primary_tool)
     if fb.exhausted:
         wait_msg = "모든 에이전트 제공사가 한도에 도달했어요"
@@ -814,11 +916,13 @@ def send(ident: str, text: str, files: list | None = None) -> int:
         con.commit()
         raise SystemExit(wait_msg)
     tool = fb.provider if fb.switched and fb.provider else primary_tool
-    launch_agent = {"tool": tool} if fb.switched and fb.provider else agent
+    launch_agent = {"tool": tool} if fb.switched and fb.provider else override
     prepared = _prepare_files(files or [])
     with _attachment_transaction(con) as rollback:
         c = _conv(con, ident)
         _check_idle(con, ident)
+        if agent_json_update[0]:
+            con.execute("UPDATE chat_conversations SET agent_json=? WHERE id=?", (agent_json_update[1], ident))
         atts = _save(ident, prepared, rollback)
         # A session lives in the checkout it started in. A different repo or tool starts a new session.
         resume = c["session"] if c["session"] and c["tool"] == tool and c["repo"] == p["repo"] else None
@@ -862,8 +966,8 @@ def send(ident: str, text: str, files: list | None = None) -> int:
     launch_prompt = msg if resume else prompt(p, msg, memory=mem_content, include_search_hint=is_main)
     try:
         handle = R.launch(p["path"], launch_prompt, f"chat-{p['id']}-{ident}", agent=launch_agent,
-                          resume=resume, split_stderr=True, images=images, add_dirs=dirs, chat_turn=(ident, turn),
-                          repo=p["repo"], stream_events=True)
+                          resume=resume, split_stderr=True, images=images, add_dirs=dirs, role="chat",
+                          chat_turn=(ident, turn), repo=p["repo"], stream_events=True)
     except Exception as e:  # noqa: BLE001
         con.execute("UPDATE chat_messages SET text=?, failed=1, finished_at=? WHERE id=?",
                     (f"(에이전트를 시작하지 못했어요: {e})", now(), turn))
@@ -893,7 +997,7 @@ def _retry_chat_fallback(con, row) -> tuple[bool, str | None]:
     if not conv_row:
         return False, None
     c = dict(conv_row)
-    failed_tool = R.settings_of(row["handle"]).get("agent") or c.get("tool") or R.resolve(None)["tool"]
+    failed_tool = R.settings_of(row["handle"]).get("agent") or c.get("tool") or _resolve_chat_agent(None)["tool"]
     agent_fallback.set_cooldown(con, failed_tool, until=reset_dt, reason=rl_code or "rate_limit")
     tried_key = f"chat_fallback_tried:{row['id']}"
     tried = list(meta_get(con, tried_key) or [])
@@ -939,7 +1043,7 @@ def _retry_chat_fallback(con, row) -> tuple[bool, str | None]:
             new_handle = R.launch(
                 p["path"], prompt(p, msg, memory=mem_content, include_search_hint=is_main), f"chat-{p['id']}-{ident}",
                 agent={"tool": fb.provider}, resume=None, split_stderr=True,
-                images=images, add_dirs=dirs, chat_turn=(ident, row["id"]),
+                images=images, add_dirs=dirs, role="chat", chat_turn=(ident, row["id"]),
                 repo=p["repo"], stream_events=True,
             )
         except Exception:  # noqa: BLE001
@@ -1155,7 +1259,7 @@ def compact_idle(con) -> None:
             tag = f"chat-compact-{c['id']}"
             try:
                 handle = R.launch(path, _compact_prompt(existing_mem), tag, agent=agent, resume=c["session"],
-                                  split_stderr=True, compact=True)
+                                  split_stderr=True, role="chat", compact=True)
             except OSError as e:
                 print(f"{tag}: could not start summarization: {e}", flush=True)
                 con.execute("""INSERT INTO chat_messages(conversation_id,role,ts,text,failed,finished_at,before_context_tokens)
@@ -1429,8 +1533,7 @@ def messages(ident: str) -> dict:
     con = db()
     _conv(con, ident)
     _finalize_ids(con, [ident])
-    c = _conv(con, ident)
-    c["is_main"] = bool(c.get("is_main"))
+    c = _serialize_conversation(_conv(con, ident))
     rows = []
     busy = None
     for raw in con.execute(
@@ -1713,7 +1816,7 @@ def btw_send(
     con = db()
     try:
         main_row = con.execute(
-            "SELECT repo FROM chat_conversations WHERE project_id=? AND is_main=1 LIMIT 1",
+            "SELECT repo, agent_json FROM chat_conversations WHERE project_id=? AND is_main=1 LIMIT 1",
             (p_base["id"],),
         ).fetchone()
         p = _focus(p_base, preferred_repo or (main_row["repo"] if main_row else None))
@@ -1721,8 +1824,8 @@ def btw_send(
             raise SystemExit(f"{p['name']}에 연결된 레포가 없어요 (설정에서 레포를 추가해 주세요)")
         if not p["path_ok"]:
             raise SystemExit(f"{p['repo']} 체크아웃이 없어요: {p['path'] or '경로 미설정'} (설정에서 경로를 확인해 주세요)")
-        agent = p["repos"][0]["agent_conf"]
-        tool = R.resolve(agent)["tool"]
+        agent = _parse_agent_json(main_row["agent_json"]) if main_row else None
+        tool = _resolve_chat_agent(agent)["tool"]
         if existing is None:
             mode, reason, main_conv = _evaluate_btw_strategy(con, p, tool)
         else:
@@ -1845,6 +1948,7 @@ def btw_send(
             split_stderr=True,
             images=images,
             add_dirs=dirs,
+            role="chat",
             repo=p["repo"],
             stream_events=True,
             fork_session=fork_session,

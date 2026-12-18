@@ -335,11 +335,44 @@ def post_file_token(req, body):
 
 
 def post_new(req, body):
-    return req._send(200, {"ok": True, "id": CH.create(body["project"], body.get("repo") or None)})
+    agent = body.get("agent") if isinstance(body, dict) else None
+    ident = CH.create(body["project"], body.get("repo") or None, agent=agent)
+    return req._send(200, {"ok": True, "id": ident})
+
+
+def post_agent(req, body):
+    if not isinstance(body, dict):
+        return req._send(400, {"error": "잘못된 요청이에요"})
+    ident = body.get("id")
+    project = body.get("project") if body.get("project") is not None else body.get("project_id")
+    if ident is not None and (not isinstance(ident, str) or not ident.strip()):
+        return req._send(400, {"error": "잘못된 대화 id예요"})
+    if project is not None and (not isinstance(project, str) or not project.strip()):
+        return req._send(400, {"error": "project 파라미터가 올바르지 않아요"})
+    ident_clean = ident.strip() if isinstance(ident, str) else None
+    project_clean = project.strip() if isinstance(project, str) else None
+    if not ident_clean and not project_clean:
+        return req._send(400, {"error": "project 또는 id 파라미터가 필요해요"})
+    if "agent" in body:
+        agent = body.get("agent")
+    else:
+        allowed_flat = {"id", "project", "project_id", "tool", "model", "effort", "ultracode"}
+        extra = sorted(set(body) - allowed_flat)
+        if extra:
+            return req._send(400, {"error": f"알 수 없는 파라미터예요: {', '.join(extra)}"})
+        agent = {k: body[k] for k in ("tool", "model", "effort", "ultracode") if k in body}
+        if not agent:
+            return req._send(400, {"error": "agent 파라미터가 필요해요"})
+    res = CH.set_agent(ident=ident_clean, project=project_clean, agent=agent)
+    con = db()
+    event(con, "chat", f"chat {res['id']}: agent updated")
+    con.commit()
+    return req._send(200, res)
 
 
 def post_send(req, body):
-    turn = CH.send(body["id"], body.get("text") or "", body.get("files") or None)
+    send_kwargs = {"agent": body["agent"]} if isinstance(body, dict) and "agent" in body else {}
+    turn = CH.send(body["id"], body.get("text") or "", body.get("files") or None, **send_kwargs)
     con = db()
     event(con, "chat", f"chat {body['id']}: message sent")
     con.commit()
