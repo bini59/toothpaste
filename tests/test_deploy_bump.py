@@ -1,5 +1,6 @@
 """Tests for patch/minor/major deploy bump selection, PR label sync, and npm version bumps."""
 import json
+import os
 import sqlite3
 import subprocess
 import tempfile
@@ -8,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 import _fast_db
-from ticket_pilot import cli, config_runtime, deploy, server, wake
+from ticket_pilot import cli, config_runtime, deploy, server, update, wake
 from ticket_pilot.http_api import tickets as http_tickets
 from ticket_pilot.storage import config_io
 from ticket_pilot.storage import db as storage_db
@@ -23,6 +24,10 @@ class DeployBumpTest(unittest.TestCase):
         self.con = sqlite3.connect(self.db_path)
         self.con.row_factory = sqlite3.Row
         storage_db._migrate(self.con)
+        deploy.clear_repo_version_cache()
+        update.clear_git_cache()
+        self.addCleanup(deploy.clear_repo_version_cache)
+        self.addCleanup(update.clear_git_cache)
         config_io.write_config(
             self.con,
             {
@@ -351,6 +356,107 @@ class DeployBumpTest(unittest.TestCase):
         self.con.commit()
         state2 = server._state(self.con)
         self.assertEqual(state2["meta"]["repo_versions"]["shop"], "v1.2.4")
+
+    def test_state_caches_git_tag_and_update_version_probes(self):
+        tp_dir = self.root / "tp"
+        tp_dir.mkdir()
+        subprocess.run(["git", "init", str(tp_dir)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(tp_dir), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(tp_dir), "config", "user.email", "test@example.com"], check=True)
+        (tp_dir / "README.md").write_text("v1\n")
+        subprocess.run(["git", "-C", str(tp_dir), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(tp_dir), "commit", "-m", "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(tp_dir), "tag", "v0.5.49"], check=True)
+        # Create a newer tag on a detached/other commit so merge-base --is-ancestor returns 1.
+        subprocess.run(["git", "-C", str(tp_dir), "checkout", "-b", "future"], check=True, capture_output=True)
+        (tp_dir / "README.md").write_text("v2\n")
+        subprocess.run(["git", "-C", str(tp_dir), "commit", "-am", "next"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(tp_dir), "tag", "v0.5.50"], check=True)
+        subprocess.run(["git", "-C", str(tp_dir), "checkout", "-"], check=True, capture_output=True)
+
+        via_dir = self.root / "via-app"
+        via_dir.mkdir()
+        subprocess.run(["git", "init", str(via_dir)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(via_dir), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(via_dir), "config", "user.email", "test@example.com"], check=True)
+        (via_dir / "README.md").write_text("y\n")
+        subprocess.run(["git", "-C", str(via_dir), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(via_dir), "commit", "-m", "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(via_dir), "tag", "v0.2.0"], check=True)
+
+        shop_dir = self.root / "shop"
+        shop_dir.mkdir()
+        subprocess.run(["git", "init", str(shop_dir)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(shop_dir), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(shop_dir), "config", "user.email", "test@example.com"], check=True)
+        (shop_dir / "package.json").write_text('{"name":"shop","version":"1.2.3"}\n')
+        subprocess.run(["git", "-C", str(shop_dir), "add", "package.json"], check=True)
+        subprocess.run(["git", "-C", str(shop_dir), "commit", "-m", "pkg"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(shop_dir), "branch", "-M", "main"], check=True, capture_output=True)
+
+        records.meta_set(self.con, "update_check", {"latest": "v0.5.50", "at": "2026-12-15T00:00:00"})
+        self.con.commit()
+
+        git_calls: list[list[str]] = []
+        real_run = subprocess.run
+
+        def spy_run(cmd, *args, **kwargs):
+            if cmd and cmd[0] == "git":
+                git_calls.append(list(cmd))
+            return real_run(cmd, *args, **kwargs)
+
+        now_t = [5000.0]
+        with mock.patch.dict(os.environ, {"TP_RELEASE_VERSION": ""}), \
+                mock.patch.object(http_tickets, "ROOT", tp_dir), \
+                mock.patch.object(deploy, "ROOT", tp_dir), \
+                mock.patch.object(update, "ROOT", tp_dir), \
+                mock.patch.object(deploy.subprocess, "run", side_effect=spy_run), \
+                mock.patch.object(update.subprocess, "run", side_effect=spy_run), \
+                mock.patch.object(deploy.time, "monotonic", side_effect=lambda: now_t[0]), \
+                mock.patch.object(update.time, "monotonic", side_effect=lambda: now_t[0]):
+            # First call warms caches.
+            st1 = server._state(self.con)
+            self.assertEqual(st1["meta"]["repo_versions"]["via-app"], "v0.2.0")
+            self.assertEqual(st1["meta"]["repo_versions"]["shop"], "v1.2.3")
+            self.assertEqual(st1["meta"]["version"], {"current": "v0.5.49", "update": "v0.5.50"})
+            self.assertTrue(any("tag" in c for c in git_calls))
+            self.assertTrue(any("merge-base" in c for c in git_calls))
+
+            # Second call hits cache: zero git subprocesses executed.
+            git_calls.clear()
+            st2 = server._state(self.con)
+            self.assertEqual(git_calls, [])
+            self.assertEqual(st2["meta"]["repo_versions"], st1["meta"]["repo_versions"])
+            self.assertEqual(st2["meta"]["version"], st1["meta"]["version"])
+
+            # Creating a new tag invalidates the tag cache via refs/tags mtime.
+            real_run(["git", "-C", str(via_dir), "tag", "v0.3.0"], check=True)
+            st3 = server._state(self.con)
+            self.assertEqual(st3["meta"]["repo_versions"]["via-app"], "v0.3.0")
+            self.assertTrue(any("tag" in c and str(via_dir) in c for c in git_calls))
+
+            # Moving HEAD in tp_dir invalidates update.current() and update.newer() immediately.
+            git_calls.clear()
+            real_run(["git", "-C", str(tp_dir), "merge", "--ff-only", "v0.5.50"], check=True, capture_output=True)
+            st4 = server._state(self.con)
+            self.assertEqual(st4["meta"]["version"], {"current": "v0.5.50", "update": None})
+            self.assertTrue(any("merge-base" in c for c in git_calls))
+
+            # Explicit invalidation forces re-probe even within TTL.
+            git_calls.clear()
+            deploy.clear_repo_version_cache()
+            update.clear_git_cache()
+            st5 = server._state(self.con)
+            self.assertEqual(st5["meta"]["repo_versions"]["via-app"], "v0.3.0")
+            self.assertTrue(any("tag" in c for c in git_calls))
+            self.assertTrue(any("merge-base" in c for c in git_calls))
+
+            # TTL expiry forces re-probe on the next call.
+            git_calls.clear()
+            now_t[0] += max(deploy.REPO_VERSION_CACHE_TTL_S, update.GIT_CACHE_TTL_S) + 1.0
+            server._state(self.con)
+            self.assertTrue(any("tag" in c for c in git_calls))
+            self.assertTrue(any("merge-base" in c for c in git_calls))
 
 
 if __name__ == "__main__":

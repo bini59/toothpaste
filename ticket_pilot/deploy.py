@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -90,6 +91,73 @@ LIVE = (ReleaseStatus.REQUESTED, ReleaseStatus.RUNNING, ReleaseStatus.DEPLOYING)
 LOCK_MIN = 15
 POLL_S = 0  # non-blocking: yield immediately when checks/mergeability are pending and reschedule via wake
 _FAILED_CHECK = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+REPO_VERSION_CACHE_TTL_S = 60.0
+_repo_version_cache_lock = threading.Lock()
+_git_tag_cache: dict[str, tuple[float, tuple[int | None, int | None] | None, str | None]] = {}
+_pkg_version_cache: dict[tuple[str, str], tuple[float, tuple[int | None, ...], str | None]] = {}
+
+
+def clear_repo_version_cache(path: str | None = None) -> None:
+    """Clear cached git tag / package.json lookups used by current_repo_versions()."""
+    with _repo_version_cache_lock:
+        if path is None:
+            _git_tag_cache.clear()
+            _pkg_version_cache.clear()
+            return
+        _git_tag_cache.pop(path, None)
+        for key in [k for k in _pkg_version_cache if k[0] == path]:
+            _pkg_version_cache.pop(key, None)
+
+
+def _stat_mtime_ns(path: Path) -> int | None:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _git_tags_stamp(repo_dir: Path) -> tuple[int | None, int | None] | None:
+    dirs = UP.resolve_git_dirs(repo_dir)
+    if dirs is None:
+        return None
+    _, common = dirs
+    return (_stat_mtime_ns(common / "refs" / "tags"), _stat_mtime_ns(common / "packed-refs"))
+
+
+def _latest_git_tag(path: str) -> str | None:
+    repo_dir = Path(path)
+    if not os.path.isdir(path) or not (repo_dir / ".git").exists():
+        return None
+    stamp = _git_tags_stamp(repo_dir)
+    now_mono = time.monotonic()
+    with _repo_version_cache_lock:
+        cached = _git_tag_cache.get(path)
+        if cached is not None and cached[1] == stamp and now_mono - cached[0] < REPO_VERSION_CACHE_TTL_S:
+            return cached[2]
+    tag: str | None = None
+    try:
+        p = subprocess.run(["git", "-C", path, "tag", "-l", "v*"], capture_output=True, text=True, timeout=2, check=False)
+        if p.returncode == 0:
+            tag = UP.latest(p.stdout.split())
+    except (OSError, subprocess.SubprocessError):
+        return None
+    with _repo_version_cache_lock:
+        _git_tag_cache[path] = (time.monotonic(), stamp, tag)
+    return tag
+
+
+def _pkg_version_stamp(repo_dir: Path, target: str) -> tuple[int | None, ...]:
+    pkg_mtime = _stat_mtime_ns(repo_dir / "package.json")
+    dirs = UP.resolve_git_dirs(repo_dir)
+    if dirs is not None:
+        _, common = dirs
+        return (
+            pkg_mtime,
+            _stat_mtime_ns(common / "refs" / "remotes" / "origin" / target),
+            _stat_mtime_ns(common / "refs" / "heads" / target),
+            _stat_mtime_ns(common / "packed-refs"),
+        )
+    return (pkg_mtime,)
 
 
 def normalize_bump(bump: str | None) -> str:
@@ -132,6 +200,14 @@ def _read_package_version(path: str | None, target: str) -> str | None:
     if not path or not os.path.isdir(path):
         return None
     repo_dir = Path(path)
+    stamp = _pkg_version_stamp(repo_dir, target)
+    cache_key = (path, target)
+    now_mono = time.monotonic()
+    with _repo_version_cache_lock:
+        cached = _pkg_version_cache.get(cache_key)
+        if cached is not None and cached[1] == stamp and now_mono - cached[0] < REPO_VERSION_CACHE_TTL_S:
+            return cached[2]
+    found: str | None = None
     if (repo_dir / ".git").exists():
         for rev in (f"origin/{target}:package.json", f"{target}:package.json"):
             try:
@@ -139,18 +215,22 @@ def _read_package_version(path: str | None, target: str) -> str | None:
                 if p.returncode == 0:
                     m = _PACKAGE_VERSION_RE.search(p.stdout)
                     if m:
-                        return m.group(1)
+                        found = m.group(1)
+                        break
             except (OSError, subprocess.SubprocessError):
                 pass
-    pj = repo_dir / "package.json"
-    if pj.is_file():
-        try:
-            m = _PACKAGE_VERSION_RE.search(pj.read_text())
-            if m:
-                return m.group(1)
-        except OSError:
-            pass
-    return None
+    if found is None:
+        pj = repo_dir / "package.json"
+        if pj.is_file():
+            try:
+                m = _PACKAGE_VERSION_RE.search(pj.read_text())
+                if m:
+                    found = m.group(1)
+            except OSError:
+                pass
+    with _repo_version_cache_lock:
+        _pkg_version_cache[cache_key] = (time.monotonic(), stamp, found)
+    return found
 
 
 def current_repo_versions(con, rules: dict, repo_rows: list[dict]) -> dict[str, str]:
@@ -168,13 +248,8 @@ def current_repo_versions(con, rules: dict, repo_rows: list[dict]) -> dict[str, 
             continue
         candidates: list[str] = []
         if prod.get("release"):
-            if path and os.path.isdir(path) and (Path(path) / ".git").exists():
-                try:
-                    p = subprocess.run(["git", "-C", path, "tag", "-l", "v*"], capture_output=True, text=True, timeout=2, check=False)
-                    if p.returncode == 0 and (tag := UP.latest(p.stdout.split())):
-                        candidates.append(tag)
-                except (OSError, subprocess.SubprocessError):
-                    pass
+            if path and (tag := _latest_git_tag(path)):
+                candidates.append(tag)
             try:
                 is_self = githubs.get(name) == PUBLIC_REPOSITORY or (
                     bool(path) and os.path.isdir(path) and Path(path).resolve() == root_resolved
@@ -401,6 +476,8 @@ def deploy_tick(log=print) -> int:
         finally:
             con.execute("UPDATE releases SET lock_until=NULL WHERE id=?", (rel["id"],))
             con.commit()
+        if res == "done":
+            clear_repo_version_cache()
         log(f"deploy #{rel['id']} {rel['mode']} {rel['repo']}: {res}")
         moved += 1
     restage(con)
@@ -699,6 +776,7 @@ def _merge(con, rel, rr, st, log) -> str:
             v = st["tag"]["version"]
             _gh(["release", "create", f"v{v}", "--repo", rel["github"], "--target", st["tag"]["sha"], "--title", f"v{v}",
                  "--notes", st["tag"]["notes"]])
+            clear_repo_version_cache()
             notes.append(f"v{v} 태그·릴리스 생성")
         except Exception as e:  # noqa: BLE001
             notes.append(f"태그/릴리스 실패: {e!s:.160}")
