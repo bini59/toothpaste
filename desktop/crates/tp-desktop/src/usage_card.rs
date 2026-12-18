@@ -7,7 +7,10 @@ use gpui_kit::{
 };
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
-use tp_core::{AgentUsage, UsageMeterTone, UsageMeterView, UsageRowView, build_usage_card_rows};
+use tp_core::{
+    AgentUsage, RequestSeq, RequestToken, UsageMeterTone, UsageMeterView, UsageRowView,
+    build_usage_card_rows,
+};
 
 pub const USAGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
@@ -28,8 +31,8 @@ pub enum UsageCardDisplay<'a> {
 pub struct UsageCardState {
     pub cache: HashMap<String, CachedUsage>,
     pub loading_profiles: HashSet<String>,
-    in_flight_seq: HashMap<String, u64>,
-    next_req_seq: u64,
+    in_flight_req: HashMap<String, RequestToken>,
+    req_seq: RequestSeq,
 }
 
 impl UsageCardState {
@@ -50,36 +53,35 @@ impl UsageCardState {
         }
     }
 
-    pub fn begin_load(&mut self, profile_id: &str) -> Option<u64> {
+    pub fn begin_load(&mut self, profile_id: &str) -> Option<RequestToken> {
         if !self.loading_profiles.insert(profile_id.to_string()) {
             return None;
         }
-        self.next_req_seq = self.next_req_seq.wrapping_add(1);
-        let req_seq = self.next_req_seq;
-        self.in_flight_seq.insert(profile_id.to_string(), req_seq);
-        Some(req_seq)
+        let token = self.req_seq.begin();
+        self.in_flight_req.insert(profile_id.to_string(), token);
+        Some(token)
     }
 
     pub fn finish_load(
         &mut self,
         profile_id: String,
-        req_seq: u64,
+        req_token: RequestToken,
         result: Result<AgentUsage, String>,
     ) -> bool {
-        self.finish_load_at(profile_id, req_seq, result, Instant::now())
+        self.finish_load_at(profile_id, req_token, result, Instant::now())
     }
 
     pub fn finish_load_at(
         &mut self,
         profile_id: String,
-        req_seq: u64,
+        req_token: RequestToken,
         result: Result<AgentUsage, String>,
         now: Instant,
     ) -> bool {
-        if self.in_flight_seq.get(&profile_id).copied() != Some(req_seq) {
+        if self.in_flight_req.get(&profile_id).copied() != Some(req_token) {
             return false;
         }
-        self.in_flight_seq.remove(&profile_id);
+        self.in_flight_req.remove(&profile_id);
         self.loading_profiles.remove(&profile_id);
         match result {
             Ok(usage) => {
@@ -107,7 +109,7 @@ impl UsageCardState {
     pub fn remove_profile(&mut self, profile_id: &str) {
         self.cache.remove(profile_id);
         self.loading_profiles.remove(profile_id);
-        self.in_flight_seq.remove(profile_id);
+        self.in_flight_req.remove(profile_id);
     }
 
     pub fn usage_for(&self, profile_id: Option<&str>) -> Option<&AgentUsage> {

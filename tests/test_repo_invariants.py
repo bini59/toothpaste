@@ -1210,6 +1210,48 @@ def check_desktop_shell_navigation_invariants(shell_rs: str) -> list[str]:
     return errors
 
 
+_RAW_DESKTOP_SEQ_FIELD_RE = re.compile(
+    r"\b([a-zA-Z0-9_]*_seq|seq)\s*:\s*(?:Option<\s*u64\s*>|HashMap<[^>,]+,\s*u64\s*>|u64\b)"
+)
+_MANUAL_DESKTOP_SEQ_BUMP_RE = re.compile(
+    r"\b([a-zA-Z0-9_]*_seq|seq)\s*=\s*[^;]*?\.wrapping_add\s*\("
+)
+
+
+def check_desktop_request_seq_invariants(src_files: dict[str, str]) -> list[str]:
+    """Forbid raw `*_seq: u64` fields and manual `.wrapping_add(...)` seq bumps in tp-desktop."""
+    errors: list[str] = []
+    for rel_path, content in sorted(src_files.items()):
+        code = _strip_rust_line_comments(content)
+        for m in _RAW_DESKTOP_SEQ_FIELD_RE.finditer(code):
+            line_no = code.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"{rel_path}:{line_no}: raw request sequence `{m.group(0)}` must use tp_core::RequestSeq/RequestSlot/RequestToken"
+            )
+        for m in _MANUAL_DESKTOP_SEQ_BUMP_RE.finditer(code):
+            line_no = code.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"{rel_path}:{line_no}: manual sequence increment `{m.group(1)} = ...wrapping_add(...)` must use RequestSeq/RequestSlot"
+            )
+    return errors
+
+
+def check_web_multi_inbox_fetch_slot_invariant(multi_inbox_ts: str) -> list[str]:
+    """Ensure web/src/app/multiInbox.ts encapsulates fetch sequencing inside InFlightFetchSlot."""
+    errors: list[str] = []
+    if "createInFlightFetchSlot" not in multi_inbox_ts:
+        errors.append("web/src/app/multiInbox.ts: must encapsulate fetch sequencing with createInFlightFetchSlot()")
+    if re.search(r"\bfetchSeq\b", multi_inbox_ts):
+        errors.append(
+            "web/src/app/multiInbox.ts: raw `fetchSeq` field/mutation is forbidden; use InFlightFetchSlot (invalidateInFlight/beginFetch)"
+        )
+    if re.search(r"\bworker\.inFlight\b", multi_inbox_ts):
+        errors.append(
+            "web/src/app/multiInbox.ts: direct `worker.inFlight` access is forbidden; manage AbortController inside InFlightFetchSlot"
+        )
+    return errors
+
+
 def _extract_strenum_values(domain_src: str, enum_name: str) -> list[str]:
     tree = ast.parse(domain_src, "ticket_pilot/domain.py")
     for node in tree.body:
@@ -2616,6 +2658,37 @@ class RepoInvariantsTest(unittest.TestCase):
         errs = check_desktop_shell_navigation_invariants(bad_profile_switch)
         self.assertTrue(any("finish_save_modal_profile" in e for e in errs))
         self.assertTrue(any("remove_profile()" in e for e in errs))
+
+    def test_desktop_request_seq_and_web_fetch_slot_invariants(self):
+        tp_desktop_src = ROOT / "desktop" / "crates" / "tp-desktop" / "src"
+        src_files = {
+            f"desktop/crates/tp-desktop/src/{p.name}": p.read_text(encoding="utf-8")
+            for p in sorted(tp_desktop_src.glob("*.rs"))
+        }
+        self.assertEqual(check_desktop_request_seq_invariants(src_files), [])
+
+        bad_desktop = {
+            "desktop/crates/tp-desktop/src/example.rs": (
+                "pub struct BadState { pub probe_seq: u64, pub poll_seq: Option<u64>, in_flight_seq: HashMap<String, u64> }\n"
+                "impl BadState { fn bump(&mut self) { self.probe_seq = self.probe_seq.wrapping_add(1); } }\n"
+            ),
+            "desktop/crates/tp-desktop/src/slot.rs": "pub struct BadSlot { pub seq: u64 }\n",
+        }
+        desktop_errs = check_desktop_request_seq_invariants(bad_desktop)
+        self.assertTrue(any("probe_seq: u64" in e for e in desktop_errs))
+        self.assertTrue(any("poll_seq: Option<u64>" in e for e in desktop_errs))
+        self.assertTrue(any("in_flight_seq: HashMap<String, u64>" in e for e in desktop_errs))
+        self.assertTrue(any("wrapping_add" in e for e in desktop_errs))
+        self.assertTrue(any("seq: u64" in e for e in desktop_errs))
+
+        multi_inbox_ts = (ROOT / "web" / "src" / "app" / "multiInbox.ts").read_text(encoding="utf-8")
+        self.assertEqual(check_web_multi_inbox_fetch_slot_invariant(multi_inbox_ts), [])
+
+        bad_multi_inbox = "interface ProfileWorker { inFlight: AbortController | null; fetchSeq: number; }\nconst x = worker.inFlight;\n"
+        web_errs = check_web_multi_inbox_fetch_slot_invariant(bad_multi_inbox)
+        self.assertTrue(any("createInFlightFetchSlot" in e for e in web_errs))
+        self.assertTrue(any("fetchSeq" in e for e in web_errs))
+        self.assertTrue(any("worker.inFlight" in e for e in web_errs))
 
     def test_guide_sync_with_stages_cli_and_navigation(self):
         guide_text = (ROOT / "docs" / "guide.md").read_text(encoding="utf-8")

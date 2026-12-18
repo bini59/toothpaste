@@ -13,6 +13,7 @@ pub mod onboard;
 pub mod palette;
 pub mod profile;
 pub mod release;
+pub mod request_slot;
 pub mod session;
 pub mod settings;
 pub mod sse;
@@ -163,6 +164,7 @@ pub use release::{
     parse_release_prs, pending_diff_items, preview_next_version, release_at_from_state,
     release_bump, release_status_meta,
 };
+pub use request_slot::{RequestSeq, RequestSlot, RequestToken};
 pub use profile::{
     ApiClientConfig, ConfigBackend, DEFAULT_KEYRING_SERVICE, DEFAULT_MINIMIZE_TO_TRAY,
     DEFAULT_NATIVE_NOTIFICATIONS_ENABLED, DEFAULT_UI_SCALE_PERCENT, FileConfigBackend,

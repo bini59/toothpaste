@@ -20,7 +20,7 @@ use tp_core::{
     ConfigChange, ConfigUpdateItem, CoreError, NotionAccounts, NotionChoice, NotionFilters,
     NotionPreview, NotionProperty, ONBOARD_REPO_ROLES, OnboardAsanaProjectsResponse,
     OnboardCheckPathRequest, OnboardCloneJob, OnboardCloneRequest, OnboardCloneStatus,
-    OnboardGithubRepo, OnboardGithubReposResponse, OnboardPathCheck,
+    OnboardGithubRepo, OnboardGithubReposResponse, OnboardPathCheck, RequestSlot, RequestToken,
     default_repo_name_from_github, format_config_value, slugify_project_id,
     validate_notion_filters, validate_project_id, validate_repo_name,
 };
@@ -106,32 +106,30 @@ pub struct OnboardInputs {
 #[derive(Default)]
 pub struct NotionPreviewSlot {
     pub preview: Option<NotionPreview>,
-    pub busy: bool,
-    pub seq: u64,
+    slot: RequestSlot<()>,
 }
 
 impl NotionPreviewSlot {
-    pub fn invalidate(&mut self) {
-        self.seq = self.seq.wrapping_add(1);
-        self.preview = None;
-        self.busy = false;
+    pub fn is_busy(&self) -> bool {
+        self.slot.is_in_flight()
     }
 
-    pub fn begin(&mut self) -> u64 {
-        self.invalidate();
-        self.busy = true;
-        self.seq
+    pub fn invalidate(&mut self) {
+        self.slot.invalidate();
+        self.preview = None;
+    }
+
+    pub fn begin(&mut self) -> RequestToken {
+        self.preview = None;
+        self.slot.begin()
     }
 
     pub fn apply(
         &mut self,
-        seq: u64,
+        token: RequestToken,
         res: Result<NotionPreview, String>,
     ) -> Option<Result<(), String>> {
-        if self.seq != seq {
-            return None;
-        }
-        self.busy = false;
+        self.slot.finish(token)?;
         match res {
             Ok(prev) => {
                 self.preview = Some(prev);
@@ -156,8 +154,7 @@ pub struct OnboardModalState {
 
     // Step 2: Source config (Asana / Notion)
     pub asana_response: Option<OnboardAsanaProjectsResponse>,
-    pub asana_loading: bool,
-    pub asana_req_seq: u64,
+    pub asana_req: RequestSlot<()>,
     pub asana_search: String,
     pub asana_gid: String,
 
@@ -174,8 +171,7 @@ pub struct OnboardModalState {
 
     // Step 3: Repos
     pub github_repos: Option<OnboardGithubReposResponse>,
-    pub github_repos_loading: bool,
-    pub github_req_seq: u64,
+    pub github_req: RequestSlot<()>,
     pub repo_search: String,
     pub selected_gh: Option<OnboardGithubRepo>,
     pub repo_name: String,
@@ -186,8 +182,7 @@ pub struct OnboardModalState {
     pub checked_path: String,
     pub clone_job: Option<OnboardCloneJob>,
     pub clone_poll_abort: Option<AbortHandle>,
-    pub repo_busy: bool,
-    pub repo_req_seq: u64,
+    pub repo_req: RequestSlot<()>,
     pub repo_error: Option<String>,
     pub added_repos: Vec<OnboardAddedRepo>,
     pub default_repo: String,
@@ -312,8 +307,7 @@ impl OnboardModalState {
     }
 
     pub fn invalidate_repo_requests(&mut self) {
-        self.repo_req_seq = self.repo_req_seq.wrapping_add(1);
-        self.repo_busy = false;
+        self.repo_req.invalidate();
     }
 
     pub fn reset_repo_check(&mut self) {
@@ -530,8 +524,7 @@ impl DesktopShell {
             custom_id_edited: false,
             source: None,
             asana_response: None,
-            asana_loading: false,
-            asana_req_seq: 0,
+            asana_req: RequestSlot::default(),
             asana_search: String::new(),
             asana_gid: String::new(),
             notion: NotionFilters::empty(),
@@ -545,8 +538,7 @@ impl DesktopShell {
             notion_error: None,
             notion_advanced_open: false,
             github_repos: None,
-            github_repos_loading: false,
-            github_req_seq: 0,
+            github_req: RequestSlot::default(),
             repo_search: String::new(),
             selected_gh: None,
             repo_name: String::new(),
@@ -557,8 +549,7 @@ impl DesktopShell {
             checked_path: String::new(),
             clone_job: None,
             clone_poll_abort: None,
-            repo_busy: false,
-            repo_req_seq: 0,
+            repo_req: RequestSlot::default(),
             repo_error: None,
             added_repos: Vec::new(),
             default_repo: String::new(),
@@ -630,9 +621,7 @@ impl DesktopShell {
             return;
         };
         let instance_id = m.instance_id;
-        m.asana_req_seq = m.asana_req_seq.wrapping_add(1);
-        let req_seq = m.asana_req_seq;
-        m.asana_loading = true;
+        let req_token = m.asana_req.begin();
         if refresh {
             m.asana_response = None;
         }
@@ -647,11 +636,13 @@ impl DesktopShell {
                     let Some(m) = this
                         .onboard_modal
                         .as_mut()
-                        .filter(|m| m.instance_id == instance_id && m.asana_req_seq == req_seq)
+                        .filter(|m| m.instance_id == instance_id)
                     else {
                         return;
                     };
-                    m.asana_loading = false;
+                    if m.asana_req.finish(req_token).is_none() {
+                        return;
+                    }
                     m.asana_response = Some(match res {
                         Ok(data) => data,
                         Err(e) => OnboardAsanaProjectsResponse {
@@ -674,9 +665,7 @@ impl DesktopShell {
             return;
         };
         let instance_id = m.instance_id;
-        m.github_req_seq = m.github_req_seq.wrapping_add(1);
-        let req_seq = m.github_req_seq;
-        m.github_repos_loading = true;
+        let req_token = m.github_req.begin();
         if refresh {
             m.github_repos = None;
         }
@@ -691,11 +680,13 @@ impl DesktopShell {
                     let Some(m) = this
                         .onboard_modal
                         .as_mut()
-                        .filter(|m| m.instance_id == instance_id && m.github_req_seq == req_seq)
+                        .filter(|m| m.instance_id == instance_id)
                     else {
                         return;
                     };
-                    m.github_repos_loading = false;
+                    if m.github_req.finish(req_token).is_none() {
+                        return;
+                    }
                     m.github_repos = Some(match res {
                         Ok(data) => data,
                         Err(e) => OnboardGithubReposResponse {
@@ -964,9 +955,7 @@ impl DesktopShell {
         if trimmed.is_empty() {
             return;
         }
-        m.repo_req_seq = m.repo_req_seq.wrapping_add(1);
-        let req_seq = m.repo_req_seq;
-        m.repo_busy = true;
+        let req_token = m.repo_req.begin();
         m.repo_error = None;
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
@@ -980,12 +969,16 @@ impl DesktopShell {
                     if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
                         return;
                     }
-                    let Some(m) = this.onboard_modal.as_mut().filter(|m| {
-                        m.instance_id == instance_id && m.repo_req_seq == req_seq
-                    }) else {
+                    let Some(m) = this
+                        .onboard_modal
+                        .as_mut()
+                        .filter(|m| m.instance_id == instance_id)
+                    else {
                         return;
                     };
-                    m.repo_busy = false;
+                    if m.repo_req.finish(req_token).is_none() {
+                        return;
+                    }
                     if m.selected_gh.as_ref().map(|g| g.full_name.as_str())
                         != Some(github.as_str())
                     {
@@ -1022,9 +1015,7 @@ impl DesktopShell {
         let name = m.repo_name.clone();
         m.abort_clone_polling();
         m.reset_repo_check();
-        m.repo_req_seq = m.repo_req_seq.wrapping_add(1);
-        let req_seq = m.repo_req_seq;
-        m.repo_busy = true;
+        let req_token = m.repo_req.begin();
         let _ = window;
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
@@ -1039,12 +1030,16 @@ impl DesktopShell {
                         return;
                     }
                     let follow_up = {
-                        let Some(m) = this.onboard_modal.as_mut().filter(|m| {
-                            m.instance_id == instance_id && m.repo_req_seq == req_seq
-                        }) else {
+                        let Some(m) = this
+                            .onboard_modal
+                            .as_mut()
+                            .filter(|m| m.instance_id == instance_id)
+                        else {
                             return;
                         };
-                        m.repo_busy = false;
+                        if m.repo_req.finish(req_token).is_none() {
+                            return;
+                        }
                         if m.checkout_mode != CheckoutMode::Clone
                             || m.repo_name != name
                             || m.selected_gh.as_ref().map(|g| g.full_name.as_str())
@@ -1784,7 +1779,7 @@ fn render_asana_source_config(
                     Button::new("onboard-asana-refresh")
                         .secondary()
                         .icon(IconName::RefreshCw)
-                        .loading(state.asana_loading)
+                        .loading(state.asana_req.is_in_flight())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.onboard_load_asana_projects(true, cx);
                         })),
@@ -2473,8 +2468,8 @@ fn render_notion_preview_block(
                         "onboard-notion-preview"
                     })
                     .secondary()
-                    .loading(state.notion_preview.busy)
-                    .disabled(validation.is_some() || state.notion_preview.busy)
+                    .loading(state.notion_preview.is_busy())
+                    .disabled(validation.is_some() || state.notion_preview.is_busy())
                     .label("티켓 미리보기")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.onboard_preview_notion_tickets(include_repos, cx);
@@ -2775,7 +2770,7 @@ fn render_step_repos(
                     Button::new("onboard-gh-refresh")
                         .secondary()
                         .icon(IconName::RefreshCw)
-                        .loading(state.github_repos_loading)
+                        .loading(state.github_req.is_in_flight())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.onboard_load_github_repos(true, cx);
                         })),
@@ -2838,7 +2833,7 @@ fn render_step_repos(
                             palette.surface
                         })
                         .hover(|s| if is_sel { s } else { s.bg(palette.grey.s50) })
-                        .when(!cloning && !state.repo_busy, |el| {
+                        .when(!cloning && !state.repo_req.is_in_flight(), |el| {
                             el.on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(m) = this.onboard_modal.as_mut() {
                                     m.abort_clone_polling();
@@ -2932,7 +2927,7 @@ fn render_step_repos(
                             .child(field_label("레포 이름", palette))
                             .child(
                                 Input::new(&state.inputs.repo_name)
-                                    .disabled(cloning || state.repo_busy),
+                                    .disabled(cloning || state.repo_req.is_in_flight()),
                             )
                             .when_some(name_err, |c, err| {
                                 c.child(
@@ -2964,7 +2959,7 @@ fn render_step_repos(
                             .child({
                                 let active = state.checkout_mode == CheckoutMode::Clone;
                                 let btn = Button::new("onboard-mode-clone")
-                                    .disabled(cloning || state.repo_busy)
+                                    .disabled(cloning || state.repo_req.is_in_flight())
                                     .label("자동 클론");
                                 let btn = if active {
                                     btn.primary()
@@ -2989,7 +2984,7 @@ fn render_step_repos(
                             .child({
                                 let active = state.checkout_mode == CheckoutMode::Path;
                                 let btn = Button::new("onboard-mode-path")
-                                    .disabled(cloning || state.repo_busy)
+                                    .disabled(cloning || state.repo_req.is_in_flight())
                                     .label("기존 경로 입력");
                                 let btn = if active {
                                     btn.primary()
@@ -3019,7 +3014,7 @@ fn render_step_repos(
                                 Button::new("onboard-start-clone")
                                     .primary()
                                     .loading(cloning)
-                                    .disabled(state.repo_busy || name_err.is_some() || cloning)
+                                    .disabled(state.repo_req.is_in_flight() || name_err.is_some() || cloning)
                                     .label(format!("{} 클론", gh.full_name))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.onboard_start_clone(window, cx);
@@ -3067,8 +3062,8 @@ fn render_step_repos(
                             .child(
                                 Button::new("onboard-check-path")
                                     .secondary()
-                                    .loading(state.repo_busy)
-                                    .disabled(state.repo_busy || path_trimmed.is_empty())
+                                    .loading(state.repo_req.is_in_flight())
+                                    .disabled(state.repo_req.is_in_flight() || path_trimmed.is_empty())
                                     .label("확인")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.onboard_check_path(p_check.clone(), cx);
@@ -3483,22 +3478,20 @@ mod tests {
                 count: 99,
                 tickets: Vec::new(),
             }),
-            busy: false,
-            seq: 0,
+            ..NotionPreviewSlot::default()
         };
 
-        let seq = slot.begin();
-        assert_eq!(seq, 1);
-        assert!(slot.busy);
+        let token = slot.begin();
+        assert!(slot.is_busy());
         assert!(slot.preview.is_none());
 
         let preview = NotionPreview {
             count: 2,
             tickets: Vec::new(),
         };
-        let outcome = slot.apply(seq, Ok(preview.clone()));
+        let outcome = slot.apply(token, Ok(preview.clone()));
         assert_eq!(outcome, Some(Ok(())));
-        assert!(!slot.busy);
+        assert!(!slot.is_busy());
         assert_eq!(slot.preview, Some(preview));
     }
 
@@ -3506,35 +3499,35 @@ mod tests {
     fn notion_preview_slot_ignores_stale_or_invalidated_responses() {
         let mut slot = NotionPreviewSlot::default();
 
-        let seq1 = slot.begin();
-        assert!(slot.busy);
-        let seq2 = slot.begin();
-        assert_ne!(seq1, seq2);
-        assert!(slot.busy);
+        let token1 = slot.begin();
+        assert!(slot.is_busy());
+        let token2 = slot.begin();
+        assert_ne!(token1, token2);
+        assert!(slot.is_busy());
 
-        // Stale response for seq1 must be discarded while seq2 remains busy.
+        // Stale response for token1 must be discarded while token2 remains busy.
         let stale = slot.apply(
-            seq1,
+            token1,
             Ok(NotionPreview {
                 count: 1,
                 tickets: Vec::new(),
             }),
         );
         assert!(stale.is_none());
-        assert!(slot.busy);
+        assert!(slot.is_busy());
         assert!(slot.preview.is_none());
 
-        // Invalidating after begin must also discard seq2 responses (both Ok and Err).
+        // Invalidating after begin must also discard token2 responses (both Ok and Err).
         slot.invalidate();
-        assert!(!slot.busy);
-        assert!(slot.apply(seq2, Err("boom".to_string())).is_none());
+        assert!(!slot.is_busy());
+        assert!(slot.apply(token2, Err("boom".to_string())).is_none());
         assert!(slot.preview.is_none());
 
         // A fresh request applies error and clears busy.
-        let seq3 = slot.begin();
-        let err_outcome = slot.apply(seq3, Err("network error".to_string()));
+        let token3 = slot.begin();
+        let err_outcome = slot.apply(token3, Err("network error".to_string()));
         assert_eq!(err_outcome, Some(Err("network error".to_string())));
-        assert!(!slot.busy);
+        assert!(!slot.is_busy());
         assert!(slot.preview.is_none());
     }
 }

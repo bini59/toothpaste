@@ -21,6 +21,7 @@ ticket-pilot (`bin/tp`, `web/`): ticket -> worktree + headless agent -> PR -> AI
 | 아키텍처 계층 단방향 import·순환 의존성(SCC>1)·lazy/동적 import 차단 | `tests/test_repo_invariants.py` (`check_architecture_layer_boundaries`, `check_import_graph_acyclic_and_no_lazy_imports`) |
 | `staging-ci` & `test` 워크플로 게이트·OSS·Docker/mode·`tp-desktop` 테스트 검증 | `.github/workflows/staging-ci.yml`, `test.yml`, `check_ci_workflows` |
 | 데스크톱 인박스 네비게이션(`set_route`·조기 반환 금지)·프로필 전환(`activate_profile_session`) 통합 | `tests/test_repo_invariants.py` (`check_desktop_shell_navigation_invariants`), `desktop/crates/tp-desktop/src/shell.rs` |
+| 비동기 요청 시퀀스 캡슐화(`RequestSeq`/`RequestSlot`/`RequestToken`, `InFlightFetchSlot`) — raw `*_seq: u64`·수동 `wrapping_add`·직접 `fetchSeq` 조작 금지 | `desktop/crates/tp-core/src/request_slot.rs`, `web/src/app/multiInbox.ts`, `tests/test_repo_invariants.py` (`check_desktop_request_seq_invariants`, `check_web_multi_inbox_fetch_slot_invariant`) |
 | Web 타입·린트·미사용 코드·hermetic 빌드 | `web/tsconfig.json`, `web/biome.json`, `web/knip.json`, `npm run check` |
 
 - **Offline sync test**:

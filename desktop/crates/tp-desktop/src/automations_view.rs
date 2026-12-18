@@ -20,7 +20,7 @@ use gpui_kit::{
 use std::collections::BTreeSet;
 use tp_core::{
     BUILDER_CREATE_EXAMPLES, BUILDER_EDIT_EXAMPLES, DEFAULT_ROUTINE_TIMEOUT_MIN,
-    DEFAULT_ROUTINE_TIMEZONE, Routine, RoutineBuilderBusy, RoutineBuilderChat,
+    DEFAULT_ROUTINE_TIMEZONE, RequestSeq, Routine, RoutineBuilderBusy, RoutineBuilderChat,
     RoutineBuilderMessage, RoutineDraft, RoutineNotifyMode, RoutineRun, RoutineRunDetailResponse,
     RoutineRunStatus, RoutineScheduleKind, RoutineScheduleSpec, RoutineStats, ServerProfile,
     WEEKDAY_LABELS, format_duration_korean, format_routine_schedule,
@@ -383,12 +383,17 @@ pub struct AutomationsViewState {
     pub form: RoutineFormFields,
     pub last_applied_draft: Option<RoutineDraft>,
     pub pending_hydrate_draft: Option<RoutineDraft>,
-    pub builder_poll_seq: u64,
+    pub builder_poll_req: RequestSeq,
 }
 
 impl AutomationsViewState {
     pub fn reset_for_profile_switch(&mut self) {
-        *self = Self::default();
+        let mut poll_req = std::mem::take(&mut self.builder_poll_req);
+        poll_req.invalidate();
+        *self = Self {
+            builder_poll_req: poll_req,
+            ..Self::default()
+        };
     }
 
     pub fn is_builder_busy(&self) -> bool {
