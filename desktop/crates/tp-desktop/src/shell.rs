@@ -479,9 +479,44 @@ impl std::fmt::Debug for SettingsCallback {
     }
 }
 
+pub(crate) const CODE_BLOCK_COPY_FEEDBACK_SECS: u64 = 2;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CopiedCodeBlockState {
+    key: Option<String>,
+    generation: u64,
+}
+
+impl CopiedCodeBlockState {
+    pub(crate) fn mark(&mut self, key: String) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.key = Some(key);
+        self.generation
+    }
+
+    pub(crate) fn clear_if_generation(&mut self, generation: u64) -> bool {
+        if self.generation == generation && self.key.is_some() {
+            self.key = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn active_key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.key = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum ShellAsyncEvent {
     InboxSnapshot(MultiInboxSnapshot),
+    ClearCopiedCodeBlock(u64),
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     TrayAction(TrayAction),
     NativeNotificationClicked(String),
@@ -931,6 +966,7 @@ pub struct DesktopShell {
     pub(crate) monitoring_state: MonitoringViewState,
     pub(crate) office_state: OfficeViewState,
     pub(crate) help_state: HelpViewState,
+    pub(crate) copied_code_block: CopiedCodeBlockState,
     pub(crate) global_settings_state: GlobalSettingsState,
     pub(crate) project_settings_state: ProjectSettingsState,
     dev_poll_abort: Option<tokio::task::AbortHandle>,
@@ -1529,6 +1565,7 @@ impl DesktopShell {
             monitoring_state: MonitoringViewState::new(),
             office_state: OfficeViewState::default(),
             help_state: HelpViewState::default(),
+            copied_code_block: CopiedCodeBlockState::default(),
             global_settings_state,
             project_settings_state,
             dev_poll_abort: None,
@@ -1651,6 +1688,11 @@ impl DesktopShell {
                 self.tray_controller.update_badge(&tray_summary);
                 self.inbox_snapshot = snap;
                 cx.notify();
+            }
+            ShellAsyncEvent::ClearCopiedCodeBlock(generation) => {
+                if self.copied_code_block.clear_if_generation(generation) {
+                    cx.notify();
+                }
             }
             ShellAsyncEvent::TrayAction(action) => match action {
                 TrayAction::Open => {
@@ -4268,6 +4310,7 @@ impl DesktopShell {
         self.monitoring_state.reset_for_profile_switch();
         self.office_state.reset_for_profile_switch();
         self.help_state.reset_for_profile_switch();
+        self.copied_code_block.reset();
         self.global_settings_state.reset_for_profile_switch();
         self.project_settings_state.reset_for_profile_switch();
         self.monitoring_log_search_input
@@ -8048,6 +8091,25 @@ impl DesktopShell {
                 Some("클립보드에 이미지나 파일이 없어요.".to_string());
             cx.notify();
         }
+    }
+
+    pub(crate) fn copy_code_block(
+        &mut self,
+        key: String,
+        code: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        let generation = self.copied_code_block.mark(key);
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(
+                CODE_BLOCK_COPY_FEEDBACK_SECS,
+            ))
+            .await;
+            let _ = tx.send(ShellAsyncEvent::ClearCopiedCodeBlock(generation));
+        });
+        cx.notify();
     }
 
     fn add_chat_draft_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -12615,6 +12677,35 @@ mod tests {
         assert_eq!(drafts[1].bytes, vec![4, 5]);
         assert!(drafts[1].is_image);
         assert_eq!(paths, vec![PathBuf::from("/tmp/doc.pdf")]);
+    }
+
+    #[test]
+    fn copied_code_block_state_tracks_active_key_and_ignores_stale_clear() {
+        let mut state = CopiedCodeBlockState::default();
+        assert_eq!(state.active_key(), None);
+        assert!(!state.clear_if_generation(0));
+
+        let gen1 = state.mark("chat-msg-0".to_string());
+        assert_eq!(state.active_key(), Some("chat-msg-0"));
+
+        let gen2 = state.mark("help-code-0-cli-1".to_string());
+        assert_ne!(gen1, gen2);
+        assert_eq!(state.active_key(), Some("help-code-0-cli-1"));
+
+        // Stale timer from the first copy must not clear the newer state.
+        assert!(!state.clear_if_generation(gen1));
+        assert_eq!(state.active_key(), Some("help-code-0-cli-1"));
+
+        // Matching timer clears the active key once.
+        assert!(state.clear_if_generation(gen2));
+        assert_eq!(state.active_key(), None);
+        assert!(!state.clear_if_generation(gen2));
+
+        // Reset invalidates pending generations.
+        let gen3 = state.mark("chat-live-0".to_string());
+        state.reset();
+        assert_eq!(state.active_key(), None);
+        assert!(!state.clear_if_generation(gen3));
     }
 
     #[test]
