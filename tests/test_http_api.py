@@ -597,6 +597,8 @@ class DashboardHTTPTest(unittest.TestCase):
                        "sources": {"tool": "global", "model": "role", "effort": "cli", "ultracode": "cli"}},
             "check": {"values": {"tool": "codex", "model": None, "effort": None, "ultracode": False},
                       "sources": {"tool": "global", "model": "cli", "effort": "cli", "ultracode": "cli"}},
+            "chat": {"values": {"tool": "codex", "model": None, "effort": None, "ultracode": False},
+                     "sources": {"tool": "global", "model": "cli", "effort": "cli", "ultracode": "cli"}},
         })
         for empty in (None, {}, {"model": None, "ultracode": False}):
             with self.subTest(empty=empty):

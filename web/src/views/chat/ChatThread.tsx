@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type DragEvent } from "react";
 import { Archive, BookOpen, Paperclip, RefreshCw, Square } from "lucide-react";
 import type { Project } from "../../types";
 import { Badge, Button, cn } from "../../ui";
+import { ChatAgentSelector } from "./ChatAgentSelector";
 import { hasDraggedFiles, hasOpenModalDialog, isLeavingDropZone, parseBtwCommand } from "./chatHelpers";
 import { ChatSearchBar } from "./ChatSearchBar";
 import { Composer, type ComposerHandle } from "./Composer";
@@ -36,13 +37,13 @@ export function ChatThread({
   onToggleBtw,
   onSelectSearchResult,
 }: ChatThreadProps) {
-  const { thread, busy, compacting, liveTurn, reconnectStream, loadError, error, sending, send, stop, reset } =
+  const { thread, busy, compacting, liveTurn, reconnectStream, loadError, error, sending, savingAgent, send, setAgent, stop, reset } =
     useChatThread(id, project.id, onChanged);
   const [resetting, setResetting] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const composerRef = useRef<ComposerHandle>(null);
 
-  const composerLocked = !thread || busy || !project.path_ok || sending !== null;
+  const composerLocked = !thread || busy || !project.path_ok || sending !== null || savingAgent;
   useEffect(() => {
     if (composerLocked) setDragOver(false);
   }, [composerLocked]);
@@ -118,7 +119,9 @@ export function ChatThread({
       <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2.5">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <h2 className="truncate text-sm font-bold text-text-main">{c.title || project.name}</h2>
-          {c.tool && <Badge status="draft">{c.tool}</Badge>}
+          {(c.effective_agent?.tool || c.tool) && (
+            <Badge status="draft">{c.effective_agent?.tool || c.tool}</Badge>
+          )}
           {busy && !compacting && liveTurn && (
             liveTurn.connection === "live" ? (
               <Badge status="info">
@@ -188,9 +191,19 @@ export function ChatThread({
         </p>
       )}
 
+      <ChatAgentSelector
+        conversation={c}
+        busy={busy}
+        compacting={compacting}
+        sending={sending !== null}
+        saving={savingAgent}
+        pathOk={project.path_ok}
+        onChange={setAgent}
+      />
+
       <Composer
         ref={composerRef}
-        disabled={busy || !project.path_ok}
+        disabled={busy || !project.path_ok || savingAgent}
         busy={sending !== null}
         onSend={handleSend}
         onBtwClick={onToggleBtw}

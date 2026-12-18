@@ -1,3 +1,4 @@
+use crate::automations::AgentConf;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -666,6 +667,39 @@ pub struct ProjectsResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
+pub struct ChatEffectiveAgent {
+    pub tool: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub ultracode: bool,
+}
+
+impl ChatEffectiveAgent {
+    pub fn summary_label(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        let tool = self.tool.trim();
+        if !tool.is_empty() {
+            parts.push(tool);
+        }
+        if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(m);
+        }
+        if let Some(e) = self.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(e);
+        }
+        if self.ultracode && tool == "claude" {
+            parts.push("ultracode");
+        }
+        if parts.is_empty() {
+            "기본 에이전트".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct Conversation {
     pub id: String,
     pub repo: String,
@@ -680,6 +714,18 @@ pub struct Conversation {
     pub preview: Option<String>,
     pub session: Option<String>,
     pub is_main: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentConf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_agent: Option<ChatEffectiveAgent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChatSetAgentResponse {
+    pub ok: bool,
+    pub id: String,
+    pub conversation: Conversation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

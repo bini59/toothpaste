@@ -1,4 +1,5 @@
 import { deleteJson, getJson, postJson, putJson } from "../../api";
+import type { AgentConf } from "../../types/config";
 import type {
   BtwPromoteResponse,
   BtwSendResponse,
@@ -40,6 +41,8 @@ export function btwStreamUrl(threadId: string, messageId?: number | null): strin
 }
 
 export const markRead = (id: string, upto: number) => postJson("/api/chat/read", { id, upto });
+export const setConversationAgent = (id: string, project: string, agent: AgentConf | null) =>
+  postJson<{ ok: boolean; id: string; conversation: ChatConversation }>("/api/chat/agent", { id, project, agent });
 export const sendMessage = (id: string, text: string, files: Upload[]) =>
   postJson<{ ok: boolean; turn?: number }>("/api/chat/send", { id, text, files });
 export const stopConversation = (id: string) => postJson("/api/chat/stop", { id });

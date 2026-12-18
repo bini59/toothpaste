@@ -1,6 +1,7 @@
+use crate::automations::AgentConf;
 use crate::types::{
-    ChatAttachment, ChatBtwStreamEvent, ChatBusyProgress, ChatMessagesResponse, ChatSendFile,
-    ChatStreamDone, ChatStreamEvent, Conversation, Project,
+    ChatAttachment, ChatBtwStreamEvent, ChatBusyProgress, ChatEffectiveAgent, ChatMessagesResponse,
+    ChatSendFile, ChatStreamDone, ChatStreamEvent, Conversation, Project,
 };
 use chrono::{DateTime, Datelike, Duration, TimeZone};
 use serde_json::Value;
@@ -724,11 +725,15 @@ pub struct ChatDraft {
     pub text: String,
     pub attachments: Vec<DraftAttachment>,
     pub selected_repo: Option<String>,
+    pub selected_agent: Option<AgentConf>,
 }
 
 impl ChatDraft {
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.attachments.is_empty() && self.selected_repo.is_none()
+        self.text.is_empty()
+            && self.attachments.is_empty()
+            && self.selected_repo.is_none()
+            && self.selected_agent.as_ref().is_none_or(AgentConf::is_empty)
     }
 }
 
@@ -775,7 +780,16 @@ impl ChatDraftStore {
         }
     }
 
-    /// Save composer text and attachments for `key`, preserving `selected_repo`.
+    pub fn set_selected_agent(&mut self, key: ChatDraftKey, agent: Option<AgentConf>) {
+        let normalized = agent.and_then(|a| a.normalized());
+        let entry = self.drafts.entry(key.clone()).or_default();
+        entry.selected_agent = normalized;
+        if entry.is_empty() {
+            self.drafts.remove(&key);
+        }
+    }
+
+    /// Save composer text and attachments for `key`, preserving `selected_repo` and `selected_agent`.
     pub fn save_composer(
         &mut self,
         key: ChatDraftKey,
@@ -799,6 +813,7 @@ impl ChatDraftStore {
     pub fn move_composer_draft(&mut self, from: &ChatDraftKey, to: ChatDraftKey) {
         if let Some(mut old) = self.drafts.remove(from) {
             old.selected_repo = None;
+            old.selected_agent = None;
             if !old.is_empty() {
                 self.drafts.insert(to, old);
             }
@@ -884,6 +899,103 @@ pub fn new_chat_repo_path_ok(project: &Project, selected_repo: Option<&str>) -> 
         return r.path_ok;
     }
     project.path_ok
+}
+
+/// Build the next per-conversation agent override after selecting a provider/tool.
+/// Passing `None` or an empty string resets the conversation back to the global chat default.
+pub fn chat_agent_select_tool(tool: Option<&str>) -> Option<AgentConf> {
+    let clean_tool = tool.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(AgentConf {
+        tool: Some(clean_tool.to_string()),
+        model: None,
+        effort: None,
+        ultracode: None,
+    })
+}
+
+/// Build the next per-conversation agent override after selecting a model (or `None` for CLI default).
+/// Preserves the current/effective tool, and keeps effort only if it remains valid for the new model.
+pub fn chat_agent_select_model(
+    current_override: Option<&AgentConf>,
+    effective: &ChatEffectiveAgent,
+    model: Option<&str>,
+    valid_efforts: &[String],
+) -> Option<AgentConf> {
+    let tool = current_override
+        .and_then(|c| c.tool.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let t = effective.tool.trim();
+            (!t.is_empty()).then_some(t)
+        })
+        .map(str::to_string);
+    let clean_model = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let prev_effort = current_override
+        .and_then(|c| c.effort.as_deref())
+        .or(effective.effort.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effort = prev_effort
+        .filter(|ef| valid_efforts.is_empty() || valid_efforts.iter().any(|v| v == ef))
+        .map(str::to_string);
+    let ultracode = current_override
+        .and_then(|c| c.ultracode)
+        .or_else(|| effective.ultracode.then_some(true))
+        .filter(|&v| v)
+        .filter(|_| tool.as_deref() == Some("claude"));
+
+    AgentConf {
+        tool,
+        model: clean_model,
+        effort,
+        ultracode,
+    }
+    .normalized()
+}
+
+/// Build the next per-conversation agent override after selecting an effort (or `None` for CLI default).
+/// Preserves the current/effective tool and model.
+pub fn chat_agent_select_effort(
+    current_override: Option<&AgentConf>,
+    effective: &ChatEffectiveAgent,
+    effort: Option<&str>,
+) -> Option<AgentConf> {
+    let tool = current_override
+        .and_then(|c| c.tool.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let t = effective.tool.trim();
+            (!t.is_empty()).then_some(t)
+        })
+        .map(str::to_string);
+    let model = current_override
+        .and_then(|c| c.model.as_deref())
+        .or(effective.model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_effort = effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let ultracode = current_override
+        .and_then(|c| c.ultracode)
+        .or_else(|| effective.ultracode.then_some(true))
+        .filter(|&v| v)
+        .filter(|_| tool.as_deref() == Some("claude"));
+
+    AgentConf {
+        tool,
+        model,
+        effort: clean_effort,
+        ultracode,
+    }
+    .normalized()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

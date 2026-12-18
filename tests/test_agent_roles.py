@@ -23,7 +23,7 @@ class ResolveTest(unittest.TestCase):
 
     def test_empty_cards_follow_global_agent(self):
         s = st(agent="claude")
-        for role in ("work", "review", "check"):
+        for role in ("work", "review", "check", "chat"):
             self.assertEqual(self.resolve(s, role=role), {"tool": "claude", "model": None, "effort": None, "ultracode": False})
 
     def test_repo_over_role_over_global(self):
@@ -37,6 +37,26 @@ class ResolveTest(unittest.TestCase):
         self.assertEqual(self.resolve(s, {}, "review")["model"], "sonnet")
         self.assertEqual(self.resolve(s, None, "check")["tool"], "codex")  # no check card: global
         self.assertEqual(self.resolve(s, {"model": None}, "check")["tool"], "codex")  # all-empty repo entry = none
+
+    def test_chat_role_independent_of_work_and_supports_override(self):
+        s = st(agent="codex", agents={
+            "work": {"tool": "codex", "model": "gpt-5", "effort": "high"},
+            "chat": {"tool": "claude", "model": "sonnet", "effort": "medium"},
+        })
+        self.assertEqual(
+            self.resolve(s, None, "chat"),
+            {"tool": "claude", "model": "sonnet", "effort": "medium", "ultracode": False},
+        )
+        # Conversation override without tool inherits global.agents.chat.tool
+        self.assertEqual(
+            self.resolve(s, {"model": "opus", "effort": "high"}, "chat"),
+            {"tool": "claude", "model": "opus", "effort": "high", "ultracode": False},
+        )
+        # Conversation override with explicit tool wins as a whole
+        self.assertEqual(
+            self.resolve(s, {"tool": "codex", "model": "gpt-5.4"}, "chat"),
+            {"tool": "codex", "model": "gpt-5.4", "effort": None, "ultracode": False},
+        )
 
     def test_each_automation_runs_its_roles_tool(self):
         s = st(agent="codex", agents={"review": {"tool": "claude"}, "check": {"tool": "claude", "model": "haiku"}})
@@ -66,13 +86,16 @@ class ValidateTest(unittest.TestCase):
     def test_valid(self):
         self.assertEqual(self.errors({}), [])
         self.assertEqual(self.errors({"work": {"tool": "claude", "model": "opus", "effort": "high", "ultracode": True},
-                                      "check": {"effort": "low"}}), [])
+                                      "check": {"effort": "low"},
+                                      "chat": {"tool": "claude", "model": "sonnet", "effort": "medium"}}), [])
         self.assertEqual(self.errors({"work": {"tool": "agy", "model": "gemini-4-neon-high"}}), [])
 
     def test_invalid(self):
         self.assertTrue(any("global.agents:" in e for e in self.errors([])))
-        self.assertTrue(any("global.agents:" in e for e in self.errors({"chat": {"tool": "codex"}})))
+        self.assertTrue(any("global.agents:" in e for e in self.errors({"unknown": {"tool": "codex"}})))
         self.assertTrue(any("global.agents.review.tool" in e for e in self.errors({"review": {"tool": "gemini"}})))
+        self.assertTrue(any("global.agents.chat.tool" in e for e in self.errors({"chat": {"tool": "gemini"}})))
+        self.assertTrue(any("global.agents.chat.ultracode" in e for e in self.errors({"chat": {"tool": "codex", "ultracode": True}})))
         self.assertTrue(any("global.agents.work.ultracode" in e for e in self.errors({"work": {"tool": "codex", "ultracode": True}})))
         self.assertTrue(any("global.agents.check:" in e for e in self.errors({"check": "claude"})))
         self.assertTrue(any("global.agents.review.effort" in e for e in self.errors(

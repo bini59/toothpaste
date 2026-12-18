@@ -869,9 +869,13 @@ impl DesktopShell {
     }
 
     pub(crate) fn load_agent_models(&mut self, refresh: bool, _cx: &mut Context<Self>) {
+        if !refresh && self.global_settings_state.agent_models_loading {
+            return;
+        }
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
+        self.global_settings_state.agent_models_loading = true;
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
             let res = client.fetch_agent_models(refresh).await;
@@ -879,6 +883,7 @@ impl DesktopShell {
                 if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
                     return;
                 }
+                this.global_settings_state.agent_models_loading = false;
                 if let Ok(m) = res {
                     this.global_settings_state.agent_models = Some(m);
                     cx.notify();

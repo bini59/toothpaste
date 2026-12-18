@@ -1,24 +1,27 @@
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tp_core::{
-    ActiveProfileSession, ActiveProfileStreamEvent, ApiClientConfig, ApproveRequest,
-    ChatReadAllItem, ChatReadAllRequest, ChatSendFile, ChatStreamEvent, CompatibilityStatus,
-    CoreError, DEFAULT_UI_SCALE_PERCENT, DashboardStreamEvent, DeployRequest,
+    AGENT_ROLE_CHAT, ActiveProfileSession, ActiveProfileStreamEvent, AgentConf, AgentModel,
+    AgentModelsState, ApiClientConfig, ApproveRequest, ChatDraftKey, ChatDraftStore,
+    ChatEffectiveAgent, ChatReadAllItem, ChatReadAllRequest, ChatSendFile, ChatStreamEvent,
+    CompatibilityStatus, CoreError, DEFAULT_UI_SCALE_PERCENT, DashboardStreamEvent, DeployRequest,
     DeviceLoginPollResult, EvaluateCapabilitiesOptions, FileConfigBackend, FileTokenStore,
-    InboxDestination, InboxFilter, InboxNotification, InboxPriorityFilter, InboxResponse,
-    InboxScope, InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT,
-    MemoryConfigBackend, MemoryTokenStore, MultiInboxHub, MultiInboxProfileInput,
-    NotificationPriority, ProfileColor, ProfileConnectionStatus, ProfileInboxBadge,
-    ProfileInboxState, ProfileStore, ReplyRequest, ServerMeta, ServerMetaProbe, ServerProfile,
-    SseParser, TokenStore, TpClient, UpsertProfileInput, build_compatibility_dismiss_key,
-    compare_versions, evaluate_server_capabilities, is_loopback_url, mark_inbox_target_read,
-    mark_multi_profile_all_read, mark_multi_profile_info_read, merge_multi_profile_inbox,
-    merge_scoped_inbox, normalize_profile_url, normalize_ui_scale_percent, notification_kind_label,
-    parse_semver, plan_open_inbox_item, profile_web_url, resolve_inbox_destination,
-    resolve_notification_priority, sanitize_inbox_href, step_ui_scale_down, step_ui_scale_up,
-    summarize_profile_inbox, summarize_profile_switcher,
+    GlobalConf, InboxDestination, InboxFilter, InboxNotification, InboxPriorityFilter,
+    InboxResponse, InboxScope, InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT,
+    MIN_UI_SCALE_PERCENT, MemoryConfigBackend, MemoryTokenStore, MultiInboxHub,
+    MultiInboxProfileInput, NotificationPriority, ProfileColor, ProfileConnectionStatus,
+    ProfileInboxBadge, ProfileInboxState, ProfileStore, ReplyRequest, ServerMeta, ServerMetaProbe,
+    ServerProfile, SseParser, TokenStore, TpClient, UpsertProfileInput,
+    build_compatibility_dismiss_key, chat_agent_select_effort, chat_agent_select_model,
+    chat_agent_select_tool, compare_versions, evaluate_server_capabilities, is_loopback_url,
+    mark_inbox_target_read, mark_multi_profile_all_read, mark_multi_profile_info_read,
+    merge_multi_profile_inbox, merge_scoped_inbox, normalize_profile_url,
+    normalize_ui_scale_percent, notification_kind_label, parse_semver, plan_open_inbox_item,
+    profile_web_url, resolve_inbox_destination, resolve_notification_priority, sanitize_inbox_href,
+    step_ui_scale_down, step_ui_scale_up, summarize_profile_inbox, summarize_profile_switcher,
 };
 
 #[derive(Debug, Clone)]
@@ -5584,4 +5587,321 @@ fn chat_reset_alignment_btw_command_and_archive_helpers() {
     let archives = archived_conversations(&convs);
     assert_eq!(archives.len(), 1);
     assert_eq!(archives[0].id, "old-1");
+}
+
+#[test]
+fn global_chat_agent_resolution_and_picker_transitions() {
+    let mut global = GlobalConf {
+        agent: "codex".to_string(),
+        ..GlobalConf::default()
+    };
+    assert!(global.chat_agent_conf().is_none());
+    let eff_fallback = global.resolve_chat_agent(None);
+    assert_eq!(eff_fallback.tool, "codex");
+    assert_eq!(eff_fallback.model, None);
+    assert_eq!(eff_fallback.effort, None);
+    assert_eq!(eff_fallback.summary_label(), "codex");
+
+    // Set global.agents.chat independently of global.agents.work
+    global.agents.insert(
+        "work".to_string(),
+        AgentConf {
+            tool: Some("codex".to_string()),
+            model: Some("gpt-5.4".to_string()),
+            effort: Some("high".to_string()),
+            ultracode: None,
+        },
+    );
+    global.agents.insert(
+        AGENT_ROLE_CHAT.to_string(),
+        AgentConf {
+            tool: Some("claude".to_string()),
+            model: Some("sonnet".to_string()),
+            effort: Some("medium".to_string()),
+            ultracode: Some(true),
+        },
+    );
+    assert_eq!(
+        global.chat_agent_conf().and_then(|c| c.tool.as_deref()),
+        Some("claude")
+    );
+    let eff_chat = global.resolve_chat_agent(None);
+    assert_eq!(eff_chat.tool, "claude");
+    assert_eq!(eff_chat.model.as_deref(), Some("sonnet"));
+    assert_eq!(eff_chat.effort.as_deref(), Some("medium"));
+    assert!(eff_chat.ultracode);
+    assert_eq!(eff_chat.summary_label(), "claude · sonnet · medium · ultracode");
+
+    // Per-conversation override takes precedence; ultracode disabled on non-claude tools
+    let override_codex = AgentConf {
+        tool: Some("codex".to_string()),
+        model: Some("gpt-5.4".to_string()),
+        effort: Some("xhigh".to_string()),
+        ultracode: Some(true),
+    };
+    let eff_override = global.resolve_chat_agent(Some(&override_codex));
+    assert_eq!(eff_override.tool, "codex");
+    assert_eq!(eff_override.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(eff_override.effort.as_deref(), Some("xhigh"));
+    assert!(!eff_override.ultracode);
+
+    // Picker transition helpers
+    assert_eq!(chat_agent_select_tool(None), None);
+    assert_eq!(
+        chat_agent_select_tool(Some("agy")),
+        Some(AgentConf {
+            tool: Some("agy".to_string()),
+            model: None,
+            effort: None,
+            ultracode: None,
+        })
+    );
+
+    // Selecting a model while inheriting global chat default pins effective tool, preserves ultracode on claude, and drops incompatible effort
+    let next_model = chat_agent_select_model(
+        None,
+        &eff_chat,
+        Some("opus"),
+        &["low".to_string(), "high".to_string()],
+    );
+    assert_eq!(
+        next_model,
+        Some(AgentConf {
+            tool: Some("claude".to_string()),
+            model: Some("opus".to_string()),
+            effort: None,
+            ultracode: Some(true),
+        })
+    );
+
+    // Selecting effort preserves tool, model & ultracode
+    let next_effort = chat_agent_select_effort(next_model.as_ref(), &eff_chat, Some("high"));
+    assert_eq!(
+        next_effort,
+        Some(AgentConf {
+            tool: Some("claude".to_string()),
+            model: Some("opus".to_string()),
+            effort: Some("high".to_string()),
+            ultracode: Some(true),
+        })
+    );
+
+    // AgentModelsState::efforts_for prefers model-specific efforts over tool fallback
+    let mut models_state = AgentModelsState::default();
+    models_state.agent_models.insert(
+        "codex".to_string(),
+        vec![AgentModel {
+            id: "gpt-5.4".to_string(),
+            name: "GPT-5.4".to_string(),
+            efforts: vec!["medium".to_string(), "xhigh".to_string()],
+            default_effort: Some("medium".to_string()),
+        }],
+    );
+    let mut fallback_efforts = HashMap::new();
+    fallback_efforts.insert(
+        "codex".to_string(),
+        vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+    );
+    assert_eq!(
+        models_state.efforts_for("codex", Some("gpt-5.4"), &fallback_efforts),
+        vec!["medium".to_string(), "xhigh".to_string()]
+    );
+    assert_eq!(
+        models_state.efforts_for("codex", None, &fallback_efforts),
+        vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+    );
+
+    // ChatDraftStore stores and clears selected_agent cleanly
+    let mut drafts = ChatDraftStore::default();
+    let key = ChatDraftKey::new_draft("prof-1", "proj-1");
+    drafts.set_selected_agent(key.clone(), next_effort.clone());
+    assert_eq!(
+        drafts.get(&key).and_then(|d| d.selected_agent.clone()),
+        next_effort
+    );
+    drafts.set_selected_agent(key.clone(), None);
+    assert!(drafts.get(&key).is_none());
+}
+
+#[tokio::test]
+async fn chat_agent_client_endpoints_and_conversation_fields() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_requests: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_requests);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen_clone);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = req.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let body_val: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                seen.lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), body_val.clone()));
+
+                let (status, resp_body) = match (method.as_str(), path.as_str()) {
+                    ("GET", p) if p.starts_with("/api/chat/main?") => (
+                        "200 OK",
+                        r#"{"conversation":{"id":"c-main-1","repo":"r1","project_id":"p1","title":"Main","is_main":true,"agent":{"tool":"claude","model":"opus","effort":"high"},"effective_agent":{"tool":"claude","model":"opus","effort":"high","ultracode":false},"created_at":"2026-12-18T00:00:00Z","updated_at":"2026-12-18T00:00:00Z"}}"#.to_string(),
+                    ),
+                    ("POST", "/api/chat/agent") => {
+                        if body_val.get("agent").is_some_and(Value::is_null) {
+                            (
+                                "200 OK",
+                                r#"{"ok":true,"id":"c-main-1","conversation":{"id":"c-main-1","repo":"r1","project_id":"p1","title":"Main","is_main":true,"agent":null,"effective_agent":{"tool":"codex","model":"gpt-5.4","effort":"medium","ultracode":false},"created_at":"2026-12-18T00:00:00Z","updated_at":"2026-12-18T00:00:00Z"}}"#.to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"ok":true,"id":"c-main-1","conversation":{"id":"c-main-1","repo":"r1","project_id":"p1","title":"Main","is_main":true,"agent":{"tool":"agy","model":"neon","effort":"high"},"effective_agent":{"tool":"agy","model":"neon","effort":"high","ultracode":false},"created_at":"2026-12-18T00:00:00Z","updated_at":"2026-12-18T00:00:00Z"}}"#.to_string(),
+                            )
+                        }
+                    }
+                    ("POST", "/api/chat/new") => (
+                        "200 OK",
+                        r#"{"ok":true,"id":"c-new-99"}"#.to_string(),
+                    ),
+                    ("POST", "/api/chat/send") => (
+                        "200 OK",
+                        r#"{"ok":true,"turn":42}"#.to_string(),
+                    ),
+                    _ => ("404 Not Found", r#"{"error":"not found"}"#.to_string()),
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let client = TpClient::new(ApiClientConfig {
+        base_url: format!("http://{addr}"),
+        token: None,
+    })
+    .unwrap();
+
+    // 1. Deserialize agent & effective_agent from conversation response
+    let main_resp = client.fetch_main_conversation("p1").await.unwrap();
+    assert_eq!(
+        main_resp.conversation.agent,
+        Some(AgentConf {
+            tool: Some("claude".to_string()),
+            model: Some("opus".to_string()),
+            effort: Some("high".to_string()),
+            ultracode: None,
+        })
+    );
+    assert_eq!(
+        main_resp.conversation.effective_agent,
+        Some(ChatEffectiveAgent {
+            tool: "claude".to_string(),
+            model: Some("opus".to_string()),
+            effort: Some("high".to_string()),
+            ultracode: false,
+        })
+    );
+
+    // 2. Update conversation agent via POST /api/chat/agent
+    let agy_conf = AgentConf {
+        tool: Some("agy".to_string()),
+        model: Some("neon".to_string()),
+        effort: Some("high".to_string()),
+        ultracode: None,
+    };
+    let updated = client
+        .set_chat_agent(Some("c-main-1"), Some("p1"), Some(&agy_conf))
+        .await
+        .unwrap();
+    assert!(updated.ok);
+    assert_eq!(updated.id, "c-main-1");
+    assert_eq!(updated.conversation.agent, Some(agy_conf.clone()));
+    assert_eq!(
+        updated
+            .conversation
+            .effective_agent
+            .as_ref()
+            .map(ChatEffectiveAgent::summary_label)
+            .as_deref(),
+        Some("agy · neon · high")
+    );
+
+    // 3. Clear conversation agent override (agent: null -> falls back to global chat default)
+    let cleared = client
+        .set_chat_agent(Some("c-main-1"), Some("p1"), None)
+        .await
+        .unwrap();
+    assert!(cleared.ok);
+    assert_eq!(cleared.conversation.agent, None);
+    assert_eq!(
+        cleared
+            .conversation
+            .effective_agent
+            .as_ref()
+            .map(|e| e.tool.as_str()),
+        Some("codex")
+    );
+
+    // 4. Create new conversation with explicit agent override
+    let created = client
+        .create_conversation_with_agent("p1", Some("repo-a"), Some(&agy_conf))
+        .await
+        .unwrap();
+    assert!(created.ok);
+    assert_eq!(created.id, "c-new-99");
+
+    // 5. Send message with explicit agent override
+    let sent = client
+        .send_chat_message_with_agent("c-new-99", "hello", &[], Some(&agy_conf))
+        .await
+        .unwrap();
+    assert!(sent.ok);
+    assert_eq!(sent.turn, 42);
+
+    // Verify wire payloads
+    let reqs = seen_requests.lock().unwrap();
+    let set_reqs: Vec<&Value> = reqs
+        .iter()
+        .filter(|(m, p, _)| m == "POST" && p == "/api/chat/agent")
+        .map(|(_, _, b)| b)
+        .collect();
+    assert_eq!(set_reqs.len(), 2);
+    assert_eq!(set_reqs[0]["id"], "c-main-1");
+    assert_eq!(set_reqs[0]["project"], "p1");
+    assert_eq!(set_reqs[0]["agent"]["tool"], "agy");
+    assert_eq!(set_reqs[0]["agent"]["model"], "neon");
+    assert_eq!(set_reqs[0]["agent"]["effort"], "high");
+    assert!(set_reqs[1]["agent"].is_null());
+
+    let new_req = reqs
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == "/api/chat/new")
+        .map(|(_, _, b)| b)
+        .expect("POST /api/chat/new");
+    assert_eq!(new_req["project"], "p1");
+    assert_eq!(new_req["repo"], "repo-a");
+    assert_eq!(new_req["agent"]["tool"], "agy");
+    assert_eq!(new_req["agent"]["model"], "neon");
+
+    let send_req = reqs
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == "/api/chat/send")
+        .map(|(_, _, b)| b)
+        .expect("POST /api/chat/send");
+    assert_eq!(send_req["id"], "c-new-99");
+    assert_eq!(send_req["agent"]["tool"], "agy");
 }
