@@ -51,7 +51,7 @@ use crate::theme::{ThemePreference, TpTheme, apply_tp_theme, profile_color_token
 use crate::tickets_view::{TicketsViewState, render_tickets_view};
 use crate::tray::{TrayAction, TrayController};
 use crate::ui::{PillTone, pill_badge, server_color_badge, text_secondary_size};
-use crate::usage_card::{UsageCardState, render_usage_card};
+use crate::usage_card::{UsageCardState, render_usage_card_section};
 use crate::webview_preview::{
     PreviewArtifactRequest, PreviewContentKind, WebViewPreviewController, WebViewPreviewError,
     is_webview_runtime_available,
@@ -677,6 +677,7 @@ pub(crate) enum ShellAsyncEvent {
     },
     UsageLoaded {
         profile_id: String,
+        req_seq: u64,
         result: Result<AgentUsage, String>,
     },
     TicketHistoryLoaded {
@@ -2891,17 +2892,21 @@ impl DesktopShell {
                 }
                 cx.notify();
             }
-            ShellAsyncEvent::UsageLoaded { profile_id, result } => {
-                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
-                    return;
+            ShellAsyncEvent::UsageLoaded {
+                profile_id,
+                req_seq,
+                result,
+            } => {
+                let updated = if self.store.get(&profile_id).is_some() {
+                    self.usage_state
+                        .finish_load(profile_id.clone(), req_seq, result)
+                } else {
+                    self.usage_state.remove_profile(&profile_id);
+                    false
+                };
+                if updated && self.active_profile_id.as_deref() == Some(profile_id.as_str()) {
+                    cx.notify();
                 }
-                self.usage_state.loading = false;
-                self.usage_state.loaded_profile_id = Some(profile_id);
-                self.usage_state.last_fetched_at = Some(std::time::Instant::now());
-                if let Ok(usage) = result {
-                    self.usage_state.usage = Some(usage);
-                }
-                cx.notify();
             }
             ShellAsyncEvent::TicketHistoryLoaded {
                 profile_id,
@@ -4287,7 +4292,9 @@ impl DesktopShell {
         self.tickets_state.reset_for_profile_switch();
         self.blocked_state.reset_for_profile_switch();
         self.palette_state.reset();
-        self.usage_state.reset_for_profile_switch();
+        if let Some(deleted_id) = deleted_profile_id {
+            self.usage_state.remove_profile(deleted_id);
+        }
         self.cleanup_btw_thread_on_server();
         self.webview_preview.close(cx);
         let composer_text = self.chat_composer_input.read(cx).value().to_string();
@@ -4531,6 +4538,9 @@ impl DesktopShell {
         self.sync_dev_server_poll();
         if profile_id.is_some() {
             self.load_projects(None, None, false, cx);
+            if self.usage_state.should_refresh(profile_id) {
+                self.load_agent_usage(cx);
+            }
             if reload_active_route {
                 self.reload_active_route_data(cx);
             }
@@ -5215,6 +5225,9 @@ impl DesktopShell {
                 self.active_profile_id = Some(saved.id.clone());
                 self.refresh_cached_profile_inputs();
                 self.sync_hub_profiles();
+                if url_changed || modal.token_modified {
+                    self.usage_state.remove_profile(&saved.id);
+                }
                 self.activate_profile_session(
                     Some(&saved.id),
                     changed_profile || url_changed,
@@ -5267,6 +5280,7 @@ impl DesktopShell {
             );
         } else {
             self.chat_state.drafts.remove_profile(&editing_id);
+            self.usage_state.remove_profile(&editing_id);
         }
         cx.notify();
     }
@@ -7455,17 +7469,20 @@ impl DesktopShell {
     }
 
     pub(crate) fn load_agent_usage(&mut self, cx: &mut Context<Self>) {
-        if self.usage_state.loading {
-            return;
-        }
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        self.usage_state.loading = true;
+        let Some(req_seq) = self.usage_state.begin_load(&profile_id) else {
+            return;
+        };
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
             let result = client.fetch_agent_usage().await.map_err(|e| e.to_string());
-            let _ = tx.send(ShellAsyncEvent::UsageLoaded { profile_id, result });
+            let _ = tx.send(ShellAsyncEvent::UsageLoaded {
+                profile_id,
+                req_seq,
+                result,
+            });
         });
         cx.notify();
     }
@@ -10936,10 +10953,11 @@ impl DesktopShell {
                     .child(projects_section),
             )
             .when_some(
-                self.usage_state
-                    .usage
-                    .as_ref()
-                    .and_then(|u| render_usage_card(u, &palette)),
+                render_usage_card_section(
+                    &self.usage_state,
+                    self.active_profile_id.as_deref(),
+                    &palette,
+                ),
                 |col, card| col.child(card),
             )
             .child(render_sidebar_footer(
