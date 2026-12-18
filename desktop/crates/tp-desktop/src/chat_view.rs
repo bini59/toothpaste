@@ -2086,6 +2086,7 @@ pub fn render_chat_archive_modal(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_thread_pane(
     state: &ChatViewState,
     web_url: Option<String>,
@@ -3768,6 +3769,7 @@ fn render_live_turn_bubble(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_markdown_body(
     mut container: gpui_kit::Div,
     scope: &str,
