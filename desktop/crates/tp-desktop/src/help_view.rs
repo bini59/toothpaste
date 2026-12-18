@@ -1,6 +1,6 @@
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
-use crate::ui::{text_badge_size, text_secondary_size};
+use crate::ui::{selectable_code_block, text_badge_size, text_secondary_size};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
@@ -267,6 +267,7 @@ fn render_guide_section_card(
     let palette = &theme.palette;
     let mut col = v_flex()
         .w_full()
+        .min_w_0()
         .gap_2p5()
         .child(
             div()
@@ -292,6 +293,8 @@ fn render_guide_section_card(
                     format!("help-code-copy-{sec_idx}-{}-{seg_idx}", sec.slug).into();
                 let scroll_id: SharedString =
                     format!("help-code-body-{sec_idx}-{}-{seg_idx}", sec.slug).into();
+                let text_id: SharedString =
+                    format!("help-code-text-{sec_idx}-{}-{seg_idx}", sec.slug).into();
                 col = col.child(
                     v_flex()
                         .w_full()
@@ -348,12 +351,16 @@ fn render_guide_section_card(
                         .child(
                             div()
                                 .id(scroll_id)
+                                .w_full()
+                                .min_w_0()
                                 .p_3()
                                 .overflow_x_scrollbar()
-                                .font_family(theme.typography.mono_family.clone())
-                                .text_size(text_badge_size())
-                                .text_color(palette.text_main)
-                                .child(code),
+                                .child(selectable_code_block(
+                                    text_id,
+                                    &code,
+                                    theme,
+                                    text_badge_size(),
+                                )),
                         ),
                 );
             }

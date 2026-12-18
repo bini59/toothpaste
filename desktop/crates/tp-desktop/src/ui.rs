@@ -1,9 +1,10 @@
-use crate::theme::{TpPalette, profile_color_tokens};
+use crate::theme::{TpPalette, TpTheme, profile_color_tokens};
 use chrono::{DateTime, Utc};
+use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{IconName, StyledExt as _, h_flex};
 use gpui_kit::{
-    AnyElement, Hsla, IntoElement, ParentElement as _, Rems, Styled as _, div,
-    prelude::FluentBuilder as _, rems,
+    AnyElement, ElementId, Hsla, IntoElement, ParentElement as _, Rems, StyleRefinement,
+    Styled as _, div, prelude::FluentBuilder as _, rems,
 };
 use tp_core::ProfileColor;
 
@@ -97,6 +98,57 @@ pub fn paste_shortcut_label() -> &'static str {
     }
 }
 
+/// Wrap raw code text in a CommonMark fenced code block so `TextView::markdown`
+/// preserves indentation, newlines, and literal markdown characters verbatim
+/// while allowing mouse drag selection and Cmd/Ctrl+C copy.
+pub fn markdown_fenced_code_block(code: &str) -> String {
+    let mut max_backticks = 0usize;
+    let mut current_run = 0usize;
+    for byte in code.bytes() {
+        if byte == b'`' {
+            current_run += 1;
+            if current_run > max_backticks {
+                max_backticks = current_run;
+            }
+        } else {
+            current_run = 0;
+        }
+    }
+    let fence = "`".repeat(max_backticks.max(2) + 1);
+    if code.is_empty() {
+        format!("{fence}\n{fence}")
+    } else {
+        format!("{fence}\n{code}\n{fence}")
+    }
+}
+
+/// Render code block text inside a selectable `TextView` that preserves
+/// monospace typography, whitespace/indentation, and unwrapped horizontal
+/// layout for scrolling containers.
+pub fn selectable_code_block(
+    id: impl Into<ElementId>,
+    code: &str,
+    theme: &TpTheme,
+    font_size: Rems,
+) -> AnyElement {
+    let code_block_style = StyleRefinement::default()
+        .p_0()
+        .border_0()
+        .rounded_none()
+        .bg(gpui_kit::transparent_black())
+        .w_auto()
+        .min_w_full()
+        .font_family(theme.typography.mono_family.clone())
+        .text_size(font_size)
+        .text_color(theme.palette.text_main)
+        .whitespace_nowrap();
+
+    TextView::markdown(id, markdown_fenced_code_block(code))
+        .selectable(true)
+        .style(TextViewStyle::default().code_block(code_block_style))
+        .into_any_element()
+}
+
 pub fn format_relative_time(raw: &str) -> String {
     format_relative_time_from(raw, Utc::now())
 }
@@ -179,5 +231,26 @@ mod tests {
         } else {
             assert_eq!(paste_shortcut_label(), "Ctrl+V");
         }
+    }
+
+    #[test]
+    fn markdown_fenced_code_block_preserves_multiline_indentation_and_backticks() {
+        assert_eq!(markdown_fenced_code_block(""), "```\n```");
+        assert_eq!(
+            markdown_fenced_code_block("fn main() {\n    println!(\"hi\");\n}"),
+            "```\nfn main() {\n    println!(\"hi\");\n}\n```"
+        );
+        assert_eq!(
+            markdown_fenced_code_block("inline `code` and ``double``"),
+            "```\ninline `code` and ``double``\n```"
+        );
+        assert_eq!(
+            markdown_fenced_code_block("```rust\nlet x = 1;\n```"),
+            "````\n```rust\nlet x = 1;\n```\n````"
+        );
+        assert_eq!(
+            markdown_fenced_code_block("````\nnested\n````"),
+            "`````\n````\nnested\n````\n`````"
+        );
     }
 }

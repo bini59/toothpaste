@@ -1,6 +1,8 @@
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
-use crate::ui::{PillTone, format_relative_time, pill_badge, text_secondary_size};
+use crate::ui::{
+    PillTone, format_relative_time, pill_badge, selectable_code_block, text_secondary_size,
+};
 use chrono::Local;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
@@ -3798,6 +3800,7 @@ fn render_markdown_body(
                 let html_id: gpui_kit::SharedString = format!("{id_prefix}-html").into();
                 let copy_id: gpui_kit::SharedString = format!("{id_prefix}-copy").into();
                 let scroll_id: gpui_kit::SharedString = format!("{id_prefix}-code").into();
+                let text_id: gpui_kit::SharedString = format!("{id_prefix}-code-text").into();
                 let copy_key = format!("{scope}:{id_prefix}-{elem_idx}");
                 let is_copied = copied_code_block_key == Some(copy_key.as_str());
                 let copy_text = code.clone();
@@ -3871,10 +3874,12 @@ fn render_markdown_body(
                                 .id((scroll_id, elem_idx))
                                 .p_3p5()
                                 .overflow_x_scrollbar()
-                                .font_family(theme.typography.mono_family.clone())
-                                .text_size(text_secondary_size())
-                                .text_color(palette.text_main)
-                                .child(code),
+                                .child(selectable_code_block(
+                                    (text_id, elem_idx),
+                                    &code,
+                                    theme,
+                                    text_secondary_size(),
+                                )),
                         ),
                 );
             }
