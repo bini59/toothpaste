@@ -267,8 +267,10 @@ class ChatBtwBackendAndHTTPTest(unittest.TestCase):
         self.assertNotIn("오래된 질문 0", launched[0]["prompt"])
 
     def test_token_guardrail_non_claude_codex_and_agy_use_lightweight_fallback(self):
-        self._seed_main_chat("proj-codex", "codexrepo", "codex", "codex-sid-1", finished_ago_seconds=10)
-        self._seed_main_chat("proj-agy", "agyrepo", "agy", "agy-sid-1", finished_ago_seconds=10)
+        codex_id = self._seed_main_chat("proj-codex", "codexrepo", "codex", "codex-sid-1", finished_ago_seconds=10)
+        agy_id = self._seed_main_chat("proj-agy", "agyrepo", "agy", "agy-sid-1", finished_ago_seconds=10)
+        self.assertEqual(self.call("POST", "/api/chat/agent", {"id": codex_id, "agent": {"tool": "codex"}})[0], 200)
+        self.assertEqual(self.call("POST", "/api/chat/agent", {"id": agy_id, "agent": {"tool": "agy"}})[0], 200)
         launched: list[dict] = []
 
         def fake_launch(cwd, prompt, tag, **kwargs):

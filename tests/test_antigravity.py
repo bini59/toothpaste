@@ -240,8 +240,8 @@ class TestAntigravity(unittest.TestCase):
         con.executescript(schema.SCHEMA)
         storage_db._migrate(con)
         agent = {"tool": "agy", "model": NEON}
-        config = {**config_io.DEFAULT_SETTINGS, "agents": dict.fromkeys(("work", "review"), agent)}
-        pm = {"repos": {"r": {"path": str(self.work), "agent": agent}}, "projects": [
+        config = {**config_io.DEFAULT_SETTINGS, "agents": dict.fromkeys(("work", "review", "chat"), agent)}
+        pm = {"repos": {"r": {"path": str(self.work)}}, "projects": [
             {"id": "p", "name": "Project", "source": "none", "repos": [{"repo": "r", "default": True}]}]}
         with mock.patch.object(runner, "settings", return_value=config), mock.patch.object(chat, "db", return_value=con), \
                 mock.patch.object(chat, "project_map", return_value=pm), \

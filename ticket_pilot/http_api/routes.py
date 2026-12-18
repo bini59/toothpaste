@@ -135,6 +135,7 @@ ROUTES = {
         "/api/notion/properties": Route(settings.post_notion_properties),
         "/api/notion/rows": Route(settings.post_notion_rows),
         "/api/chat/new": Route(chat.post_new),
+        "/api/chat/agent": Route(chat.post_agent),
         "/api/chat/send": Route(chat.post_send),
         "/api/chat/file-token": Route(chat.post_file_token),
         "/api/chat/rename": Route(chat.post_rename),
@@ -188,6 +189,7 @@ ROUTES = {
         "/api/routines/builder/apply": Route(routines.post_builder_apply),
     },
     "PUT": {
+        "/api/config": Route(settings.post_config),
         "/api/chat/memory": Route(chat.put_memory),
     },
     "DELETE": {
