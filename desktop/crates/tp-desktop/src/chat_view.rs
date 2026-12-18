@@ -2383,20 +2383,6 @@ fn render_thread_pane(
                                 })),
                         )
                         .child(
-                            Button::new("chat-paste-clipboard")
-                                .secondary()
-                                .icon(IconName::Copy)
-                                .disabled(!can_send)
-                                .label("클립보드 이미지")
-                                .tooltip(format!(
-                                    "{}로 이미지 붙여넣기",
-                                    crate::ui::paste_shortcut_label()
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.paste_chat_clipboard_attachments(cx);
-                                })),
-                        )
-                        .child(
                             Button::new("chat-btw-composer-btn")
                                 .secondary()
                                 .disabled(state.selected_project_id.is_none())
