@@ -119,7 +119,7 @@ def _state(con) -> dict:
 def version(con) -> dict:
     """Sidebar version + 업데이트 item: `update` is the latest release tag tp tick saw (every 6 h) when not in HEAD."""
     tag = (meta_get(con, "update_check") or {}).get("latest")
-    return {"current": UP.current(), "update": tag if tag and UP.newer(ROOT, tag) else None}
+    return {"current": UP.current(ROOT), "update": tag if tag and UP.newer(ROOT, tag) else None}
 
 
 def factory_repo(name: str) -> dict:

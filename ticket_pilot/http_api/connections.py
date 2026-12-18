@@ -1,9 +1,12 @@
 """Dashboard login, account connections and LAN sharing HTTP handlers."""
+import copy
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -42,9 +45,22 @@ from ..storage.db import db
 from ..storage.records import current_actor, event, set_actor
 
 
-def agent_usage() -> dict:
-    """Use the same current authentication check as 활성 계정 before reading any cached quota."""
-    accounts = A.detect(versions=False, refresh=True)["tools"]
+AGENT_USAGE_TTL_S = 60.0
+_agent_usage_lock = threading.Lock()
+_agent_usage_cache: tuple[float, dict] | None = None
+_agent_usage_gen = 0
+
+
+def clear_agent_usage_cache() -> None:
+    """Invalidate the cached /api/agents/usage payload."""
+    global _agent_usage_cache, _agent_usage_gen
+    with _agent_usage_lock:
+        _agent_usage_cache = None
+        _agent_usage_gen += 1
+
+
+def _fetch_agent_usage(*, refresh: bool = False) -> dict:
+    accounts = A.detect(versions=False, refresh=refresh)["tools"]
     out = {}
     if accounts["agy"]["logged_in"]:
         exe = shutil.which("agy", path=runner.agent_path())
@@ -61,6 +77,24 @@ def agent_usage() -> dict:
             out["codex"] = {"error": "unsupported_auth"} if "API 키" in accounts["codex"]["account"] else CU.cached(con)
     finally:
         con.close()
+    return out
+
+
+def agent_usage(*, refresh: bool = False) -> dict:
+    """Use the same current authentication check as 활성 계정 before reading any cached quota."""
+    global _agent_usage_cache, _agent_usage_gen
+    with _agent_usage_lock:
+        if refresh:
+            _agent_usage_gen += 1
+        gen = _agent_usage_gen
+        if not refresh and _agent_usage_cache is not None:
+            cached_at, cached_data = _agent_usage_cache
+            if time.monotonic() - cached_at < AGENT_USAGE_TTL_S:
+                return copy.deepcopy(cached_data)
+    out = _fetch_agent_usage(refresh=refresh)
+    with _agent_usage_lock:
+        if _agent_usage_gen == gen:
+            _agent_usage_cache = (time.monotonic(), copy.deepcopy(out))
     return out
 
 
@@ -225,6 +259,8 @@ def get_github_status(req):
 
 def get_accounts(req):
     refresh = req.query().get("refresh", [""])[0] == "1"
+    if refresh:
+        clear_agent_usage_cache()
     d = A.detect(refresh=refresh)
     if not req.admin:  # LAN visitors: no owner email / plan
         for v in d["tools"].values():
@@ -233,7 +269,8 @@ def get_accounts(req):
 
 
 def get_agent_usage(req):
-    return req._send(200, agent_usage())
+    refresh = req.query().get("refresh", [""])[0] == "1"
+    return req._send(200, agent_usage(refresh=refresh))
 
 
 def get_codex_login(req):
@@ -243,6 +280,7 @@ def get_codex_login(req):
         return req._send(400, {"state": "failed", "error": f"로그인 상태를 확인하지 못했어요: {e}"})
     if done:
         G.clear_models_cache()
+        clear_agent_usage_cache()
         con = db()
         event(con, "agent_login", "codex 로그인 (CLI 로그인)")
         con.commit()
@@ -306,7 +344,10 @@ def post_agent_login(req, body, *, tool: str, act: str):
             A.cancel(tool)
             return req._send(200, {"ok": True})
         if act == "login":
-            return req._send(200, {"codex": A.codex_start, "claude": A.claude_start, "agy": A.agy_start}[tool]())
+            res = {"codex": A.codex_start, "claude": A.claude_start, "agy": A.agy_start}[tool]()
+            if isinstance(res, dict) and res.get("state") == "done":
+                clear_agent_usage_cache()
+            return req._send(200, res)
         if act == "logout":
             A.logout(tool)
             msg = f"{tool} 로그아웃" + (" (tp에 저장한 토큰·키만 지움)" if tool == "claude" else "")
@@ -324,6 +365,7 @@ def post_agent_login(req, body, *, tool: str, act: str):
             msg = f"claude 로그인 ({'API 키' if kind == A.API_KEY else 'tp 토큰'})"
     except RuntimeError as e:
         return req._send(400, {"error": str(e)})
+    clear_agent_usage_cache()
     con = db()
     event(con, "agent_login", msg)
     con.commit()
