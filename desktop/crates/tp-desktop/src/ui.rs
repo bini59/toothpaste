@@ -90,14 +90,6 @@ pub fn send_shortcut_label() -> &'static str {
     }
 }
 
-pub fn paste_shortcut_label() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "⌘V"
-    } else {
-        "Ctrl+V"
-    }
-}
-
 /// Wrap raw code text in a CommonMark fenced code block so `TextView::markdown`
 /// preserves indentation, newlines, and literal markdown characters verbatim
 /// while allowing mouse drag selection and Cmd/Ctrl+C copy.
@@ -221,15 +213,6 @@ mod tests {
             assert_eq!(send_shortcut_label(), "Cmd+Enter");
         } else {
             assert_eq!(send_shortcut_label(), "Ctrl+Enter");
-        }
-    }
-
-    #[test]
-    fn paste_shortcut_label_matches_platform_modifier() {
-        if cfg!(target_os = "macos") {
-            assert_eq!(paste_shortcut_label(), "⌘V");
-        } else {
-            assert_eq!(paste_shortcut_label(), "Ctrl+V");
         }
     }
 

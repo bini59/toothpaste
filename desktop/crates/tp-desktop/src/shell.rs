@@ -8080,19 +8080,6 @@ impl DesktopShell {
         }
     }
 
-    pub(crate) fn paste_chat_clipboard_attachments(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = cx.read_from_clipboard() else {
-            self.chat_state.send_error = Some("클립보드가 비어 있어요.".to_string());
-            cx.notify();
-            return;
-        };
-        if !self.apply_chat_clipboard_item(&item, cx) {
-            self.chat_state.send_error =
-                Some("클립보드에 이미지나 파일이 없어요.".to_string());
-            cx.notify();
-        }
-    }
-
     pub(crate) fn copy_code_block(
         &mut self,
         key: String,
