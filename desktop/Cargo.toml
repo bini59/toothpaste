@@ -24,6 +24,7 @@ dirs = "7"
 keyring = "4.2"
 sha2 = "0.11"
 hex = "0.4"
+wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 
 [workspace.lints.clippy]
 all = "warn"

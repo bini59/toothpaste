@@ -75,6 +75,35 @@ pub enum CachedArtifactSource {
 }
 
 #[derive(Debug, Clone)]
+pub enum CachedSvgPreview {
+    Loading,
+    Ready {
+        image: Arc<Image>,
+        #[allow(dead_code)]
+        width: u32,
+        #[allow(dead_code)]
+        height: u32,
+    },
+    #[allow(dead_code)]
+    Fallback(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvgInlineDisplay {
+    Loading,
+    InlinePreview,
+    FallbackCard,
+}
+
+pub fn resolve_svg_inline_display(cached: Option<&CachedSvgPreview>) -> SvgInlineDisplay {
+    match cached {
+        Some(CachedSvgPreview::Ready { .. }) => SvgInlineDisplay::InlinePreview,
+        Some(CachedSvgPreview::Loading) => SvgInlineDisplay::Loading,
+        Some(CachedSvgPreview::Fallback(_)) | None => SvgInlineDisplay::FallbackCard,
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ImageViewerEntry {
     pub name: String,
     pub image: Arc<Image>,
@@ -284,6 +313,12 @@ pub fn build_draft_images(attachments: &[DraftAttachment]) -> Vec<Option<Arc<Ima
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactPreviewLoadingTarget {
+    InAppWebView,
+    ExternalBrowser,
+}
+
 #[derive(Debug, Default)]
 pub struct ChatViewState {
     pub loaded_profile_id: Option<String>,
@@ -346,9 +381,12 @@ pub struct ChatViewState {
     // Remote attachment caches & modals
     pub cached_images: HashMap<String, CachedAttachmentImage>,
     pub cached_artifacts: HashMap<String, CachedArtifactSource>,
+    pub cached_svg_previews: HashMap<String, CachedSvgPreview>,
     pub expanded_artifact_code: HashSet<String>,
     pub image_viewer: Option<ImageViewerModal>,
     pub attachment_notice: Option<String>,
+    pub artifact_preview_req_seq: u64,
+    pub artifact_preview_loading: Option<(String, ArtifactPreviewLoadingTarget)>,
 
     // Independent timeline scroll state & tail-following tracker
     pub timeline_scroll_handle: ScrollHandle,
@@ -533,10 +571,58 @@ impl ChatViewState {
         self.delete_busy = false;
         self.image_viewer = None;
         self.attachment_notice = None;
+        self.invalidate_artifact_preview_requests();
         self.expanded_artifact_code.clear();
         self.archive_modal_open = false;
         self.memory_modal.reset();
         self.search_modal.reset();
+    }
+
+    pub fn begin_artifact_preview_request(
+        &mut self,
+        url: &str,
+        target: ArtifactPreviewLoadingTarget,
+    ) -> u64 {
+        self.artifact_preview_req_seq = self.artifact_preview_req_seq.wrapping_add(1);
+        self.artifact_preview_loading = Some((url.to_string(), target));
+        self.artifact_preview_req_seq
+    }
+
+    pub fn invalidate_artifact_preview_requests(&mut self) {
+        self.artifact_preview_req_seq = self.artifact_preview_req_seq.wrapping_add(1);
+        self.artifact_preview_loading = None;
+    }
+
+    pub fn is_artifact_preview_request_current(
+        &self,
+        active_profile_id: Option<&str>,
+        event_profile_id: &str,
+        event_conversation_id: Option<&str>,
+        req_seq: u64,
+    ) -> bool {
+        active_profile_id == Some(event_profile_id)
+            && self.selected_conversation_id.as_deref() == event_conversation_id
+            && self.artifact_preview_req_seq == req_seq
+    }
+
+    pub fn finish_artifact_preview_request(&mut self, req_seq: u64) {
+        if self.artifact_preview_req_seq == req_seq {
+            self.artifact_preview_loading = None;
+        }
+    }
+
+    pub fn is_artifact_preview_loading(
+        &self,
+        url: &str,
+        target: Option<ArtifactPreviewLoadingTarget>,
+    ) -> bool {
+        match (&self.artifact_preview_loading, target) {
+            (Some((loading_url, loading_target)), Some(expected)) => {
+                loading_url == url && *loading_target == expected
+            }
+            (Some((loading_url, _)), None) => loading_url == url,
+            (None, _) => false,
+        }
     }
 
     pub fn begin_projects_load(
@@ -636,6 +722,7 @@ impl ChatViewState {
                     self.selected_project_id = None;
                     self.conversations.clear();
                     self.selected_conversation_id = None;
+                    self.invalidate_artifact_preview_requests();
                     if !self.conversation_search_query.is_empty() {
                         self.conversation_search_query.clear();
                         self.pending_clear_search_input = true;
@@ -717,6 +804,7 @@ impl ChatViewState {
                 } else if self.conversations.is_empty() && self.main_conversation_id.is_none() {
                     self.abort_stream();
                     self.selected_conversation_id = None;
+                    self.invalidate_artifact_preview_requests();
                     self.thread = None;
                     self.live_turn = None;
                     let action = self.scroll_tracker.reset();
@@ -778,9 +866,11 @@ impl ChatViewState {
         self.draft_images.clear();
         self.cached_images.clear();
         self.cached_artifacts.clear();
+        self.cached_svg_previews.clear();
         self.expanded_artifact_code.clear();
         self.image_viewer = None;
         self.attachment_notice = None;
+        self.invalidate_artifact_preview_requests();
         let action = self.scroll_tracker.reset();
         self.apply_timeline_scroll_action(action);
     }
@@ -2846,15 +2936,28 @@ fn render_chat_message(
             .unwrap_or_else(|| "에이전트".to_string())
     };
     let time_label = format_relative_time(&msg.ts);
-    let has_artifact = msg
+    let mut svg_inline_atts: Vec<&ChatAttachment> = Vec::new();
+    let mut artifact_atts: Vec<&ChatAttachment> = Vec::new();
+    for att in msg
         .attachments
         .iter()
-        .any(|a| !a.image && is_html_artifact_attachment(a));
+        .filter(|a| !a.image && is_html_artifact_attachment(a))
+    {
+        if html_artifact_kind(att) == Some(HtmlArtifactKind::Svg)
+            && resolve_svg_inline_display(state.cached_svg_previews.get(&att.url))
+                != SvgInlineDisplay::FallbackCard
+        {
+            svg_inline_atts.push(att);
+        } else {
+            artifact_atts.push(att);
+        }
+    }
+    let has_artifact_card = !artifact_atts.is_empty();
 
     let mut card = v_flex()
         .min_w_0()
         .max_w(relative(CHAT_BUBBLE_MAX_WIDTH_RATIO))
-        .when(has_artifact, |c| c.w_full())
+        .when(has_artifact_card, |c| c.w_full())
         .gap_2p5()
         .rounded_xl()
         .border_1()
@@ -2906,11 +3009,6 @@ fn render_chat_message(
 
     if !msg.attachments.is_empty() {
         let image_atts: Vec<&ChatAttachment> = msg.attachments.iter().filter(|a| a.image).collect();
-        let artifact_atts: Vec<&ChatAttachment> = msg
-            .attachments
-            .iter()
-            .filter(|a| !a.image && is_html_artifact_attachment(a))
-            .collect();
         let other_atts: Vec<&ChatAttachment> = msg
             .attachments
             .iter()
@@ -3005,6 +3103,97 @@ fn render_chat_message(
             card = card.child(img_row);
         }
 
+        // 1b. Inline rasterized SVG previews (click to open full artifact view; fallback -> card)
+        if !svg_inline_atts.is_empty() {
+            let mut svg_row = h_flex().flex_wrap().items_start().gap_2().pt_1();
+            for (svg_idx, att) in svg_inline_atts.iter().enumerate() {
+                let att_url = att.url.clone();
+                let att_name = att.name.clone();
+                let cached = state.cached_svg_previews.get(&att.url);
+                let id_key = msg_idx * 1000 + svg_idx;
+                let tile: AnyElement = match cached {
+                    Some(CachedSvgPreview::Ready { image, .. }) => {
+                        let open_url = att_url.clone();
+                        let open_name = att_name.clone();
+                        let open_size = att.size;
+                        let is_preview_loading = state.is_artifact_preview_loading(&att.url, None);
+                        v_flex()
+                            .id(("chat-svg-thumb", id_key))
+                            .cursor_pointer()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.background)
+                            .overflow_hidden()
+                            .hover(|s| s.border_color(palette.primary))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_chat_artifact_full_view(
+                                    open_url.clone(),
+                                    open_name.clone(),
+                                    HtmlArtifactKind::Svg,
+                                    open_size,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(hsla(0.0, 0.0, 1.0, 1.0))
+                                    .p_2()
+                                    .child(
+                                        img(image.clone())
+                                            .h(px(140.0))
+                                            .max_w(px(260.0))
+                                            .object_fit(ObjectFit::Contain),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1p5()
+                                    .border_t_1()
+                                    .border_color(palette.border)
+                                    .px_2()
+                                    .py_1()
+                                    .max_w(px(276.0))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .text_size(rems(0.7))
+                                            .text_color(palette.text_muted)
+                                            .truncate()
+                                            .child(att_name),
+                                    )
+                                    .child(pill_badge(
+                                        if is_preview_loading { "여는 중…" } else { "SVG" },
+                                        PillTone::Info,
+                                        &palette,
+                                        None,
+                                    )),
+                            )
+                            .into_any_element()
+                    }
+                    _ => div()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.background)
+                        .px_3()
+                        .py_4()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(format!("{att_name} 미리보기 불러오는 중…"))
+                        .into_any_element(),
+                };
+                svg_row = svg_row.child(tile);
+            }
+            card = card.child(svg_row);
+        }
+
         // 2. HTML / SVG artifact cards
         for (art_idx, att) in artifact_atts.iter().enumerate() {
             if let Some(kind) = html_artifact_kind(att) {
@@ -3091,12 +3280,23 @@ fn render_html_artifact_card(
     let palette = theme.palette;
     let expanded = state.expanded_artifact_code.contains(&att.url);
     let cached = state.cached_artifacts.get(&att.url);
+    let is_in_app_loading = state.is_artifact_preview_loading(
+        &att.url,
+        Some(ArtifactPreviewLoadingTarget::InAppWebView),
+    );
+    let is_browser_loading = state.is_artifact_preview_loading(
+        &att.url,
+        Some(ArtifactPreviewLoadingTarget::ExternalBrowser),
+    );
 
     let url_toggle = att.url.clone();
     let url_dl = att.url.clone();
     let name_dl = att.name.clone();
+    let url_browser = att.url.clone();
+    let name_browser = att.name.clone();
     let url_preview = att.url.clone();
     let name_preview = att.name.clone();
+    let att_size = att.size;
 
     v_flex()
         .w_full()
@@ -3165,15 +3365,40 @@ fn render_html_artifact_card(
                                 })),
                         )
                         .child(
-                            Button::new(("artifact-preview", id_key))
-                                .primary()
+                            Button::new(("artifact-open-browser", id_key))
+                                .secondary()
                                 .icon(IconName::ExternalLink)
-                                .label("브라우저 미리보기")
+                                .loading(is_browser_loading)
+                                .label(if is_browser_loading {
+                                    "여는 중…"
+                                } else {
+                                    "브라우저에서 열기"
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.preview_chat_artifact_in_browser(
+                                        url_browser.clone(),
+                                        name_browser.clone(),
+                                        kind,
+                                        att_size,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(("artifact-preview", id_key))
+                                .primary()
+                                .loading(is_in_app_loading)
+                                .label(if is_in_app_loading {
+                                    "여는 중…"
+                                } else {
+                                    "미리보기"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_chat_artifact_full_view(
                                         url_preview.clone(),
                                         name_preview.clone(),
                                         kind,
+                                        att_size,
                                         cx,
                                     );
                                 })),
@@ -4045,6 +4270,42 @@ mod tests {
     }
 
     #[test]
+    fn resolve_svg_inline_display_maps_states_and_clears_on_profile_switch() {
+        assert_eq!(
+            resolve_svg_inline_display(None),
+            SvgInlineDisplay::FallbackCard
+        );
+        assert_eq!(
+            resolve_svg_inline_display(Some(&CachedSvgPreview::Loading)),
+            SvgInlineDisplay::Loading
+        );
+        assert_eq!(
+            resolve_svg_inline_display(Some(&CachedSvgPreview::Fallback("bad svg".to_string()))),
+            SvgInlineDisplay::FallbackCard
+        );
+        let ready = CachedSvgPreview::Ready {
+            image: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                vec![0x89, b'P', b'N', b'G'],
+            )),
+            width: 100,
+            height: 80,
+        };
+        assert_eq!(
+            resolve_svg_inline_display(Some(&ready)),
+            SvgInlineDisplay::InlinePreview
+        );
+
+        let mut state = ChatViewState::default();
+        state
+            .cached_svg_previews
+            .insert("/api/chat/file?name=a.svg".to_string(), ready);
+        assert_eq!(state.cached_svg_previews.len(), 1);
+        state.reset_for_profile_switch();
+        assert!(state.cached_svg_previews.is_empty());
+    }
+
+    #[test]
     fn single_main_timeline_archive_readonly_and_reset_guards() {
         let mut state = ChatViewState::default();
         state.selected_project_id = Some("proj-a".to_string());
@@ -4252,5 +4513,102 @@ mod tests {
         assert_eq!(action2, ConversationsLoadedAction::ClearConversation);
         assert!(state.selected_conversation_id.is_none());
         assert!(state.thread.is_none());
+    }
+
+    #[test]
+    fn artifact_preview_request_guard_rejects_stale_profile_conversation_and_superseded_requests() {
+        let mut state = ChatViewState::default();
+        state.selected_conversation_id = Some("conv-1".to_string());
+
+        let seq1 = state.begin_artifact_preview_request(
+            "/api/chat/file?id=1",
+            ArtifactPreviewLoadingTarget::InAppWebView,
+        );
+        assert!(state.is_artifact_preview_loading(
+            "/api/chat/file?id=1",
+            Some(ArtifactPreviewLoadingTarget::InAppWebView),
+        ));
+        assert!(!state.is_artifact_preview_loading(
+            "/api/chat/file?id=1",
+            Some(ArtifactPreviewLoadingTarget::ExternalBrowser),
+        ));
+        assert!(state.is_artifact_preview_request_current(
+            Some("prof-1"),
+            "prof-1",
+            Some("conv-1"),
+            seq1,
+        ));
+
+        // Wrong profile must be rejected
+        assert!(!state.is_artifact_preview_request_current(
+            Some("prof-2"),
+            "prof-1",
+            Some("conv-1"),
+            seq1,
+        ));
+        assert!(!state.is_artifact_preview_request_current(None, "prof-1", Some("conv-1"), seq1));
+
+        // Wrong conversation must be rejected
+        assert!(!state.is_artifact_preview_request_current(
+            Some("prof-1"),
+            "prof-1",
+            Some("conv-2"),
+            seq1,
+        ));
+
+        // Starting a newer request supersedes seq1
+        let seq2 = state.begin_artifact_preview_request(
+            "/api/chat/file?id=2",
+            ArtifactPreviewLoadingTarget::ExternalBrowser,
+        );
+        assert_ne!(seq1, seq2);
+        assert!(!state.is_artifact_preview_request_current(
+            Some("prof-1"),
+            "prof-1",
+            Some("conv-1"),
+            seq1,
+        ));
+        assert!(state.is_artifact_preview_request_current(
+            Some("prof-1"),
+            "prof-1",
+            Some("conv-1"),
+            seq2,
+        ));
+
+        // Finishing stale seq1 must not clear seq2's loading state
+        state.finish_artifact_preview_request(seq1);
+        assert!(state.is_artifact_preview_loading(
+            "/api/chat/file?id=2",
+            Some(ArtifactPreviewLoadingTarget::ExternalBrowser),
+        ));
+        assert!(!state.is_artifact_preview_loading(
+            "/api/chat/file?id=2",
+            Some(ArtifactPreviewLoadingTarget::InAppWebView),
+        ));
+
+        // Conversation switch (`clear_transient_ui`) invalidates seq2 and clears loading state
+        state.clear_transient_ui();
+        assert!(state.artifact_preview_loading.is_none());
+        assert!(!state.is_artifact_preview_request_current(
+            Some("prof-1"),
+            "prof-1",
+            Some("conv-1"),
+            seq2,
+        ));
+
+        // Profile switch (`reset_for_profile_switch`) invalidates active request and clears loading state
+        state.selected_conversation_id = Some("conv-1".to_string());
+        let seq3 = state.begin_artifact_preview_request(
+            "/api/chat/file?id=3",
+            ArtifactPreviewLoadingTarget::InAppWebView,
+        );
+        state.reset_for_profile_switch();
+        assert!(state.artifact_preview_loading.is_none());
+        assert!(!state.is_artifact_preview_request_current(
+            Some("prof-1"),
+            "prof-1",
+            Some("conv-1"),
+            seq3,
+        ));
     }
 }
