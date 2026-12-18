@@ -1,6 +1,6 @@
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
-use crate::ui::{text_badge_size, text_secondary_size};
+use crate::ui::{selectable_code_block, text_badge_size, text_secondary_size};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Disableable as _, IconName, StyledExt as _, h_flex, v_flex};
@@ -208,16 +208,21 @@ pub fn render_help_view(
         .gap_4();
 
     if st.show_all {
-        for sec in &st.sections {
-            doc_col = doc_col.child(render_guide_section_card(sec, &palette));
+        for (sec_idx, sec) in st.sections.iter().enumerate() {
+            doc_col = doc_col.child(render_guide_section_card(sec, sec_idx, &theme));
         }
-    } else if let Some(active_sec) = st
+    } else if let Some((sec_idx, active_sec)) = st
         .selected_slug
         .as_deref()
-        .and_then(|slug| st.sections.iter().find(|s| s.slug == slug))
-        .or_else(|| st.sections.first())
+        .and_then(|slug| {
+            st.sections
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.slug == slug)
+        })
+        .or_else(|| st.sections.first().map(|s| (0, s)))
     {
-        doc_col = doc_col.child(render_guide_section_card(active_sec, &palette));
+        doc_col = doc_col.child(render_guide_section_card(active_sec, sec_idx, &theme));
     }
 
     v_flex()
@@ -244,9 +249,15 @@ pub fn render_help_view(
         .into_any_element()
 }
 
-fn render_guide_section_card(sec: &GuideSection, palette: &TpPalette) -> AnyElement {
+fn render_guide_section_card(
+    sec: &GuideSection,
+    sec_idx: usize,
+    theme: &TpTheme,
+) -> AnyElement {
+    let palette = &theme.palette;
     let mut col = v_flex()
         .w_full()
+        .min_w_0()
         .gap_2p5()
         .child(
             div()
@@ -259,12 +270,17 @@ fn render_guide_section_card(sec: &GuideSection, palette: &TpPalette) -> AnyElem
                 .child(sec.heading.clone()),
         );
 
-    for seg in parse_markdown_segments(&sec.body) {
+    for (seg_idx, seg) in parse_markdown_segments(&sec.body).into_iter().enumerate() {
         match seg {
             MarkdownSegment::CodeBlock { language, code, .. } => {
+                let scroll_id: SharedString =
+                    format!("help-code-scroll-{sec_idx}-{}", sec.slug).into();
+                let text_id: SharedString =
+                    format!("help-code-text-{sec_idx}-{}", sec.slug).into();
                 col = col.child(
                     v_flex()
                         .w_full()
+                        .min_w_0()
                         .rounded_lg()
                         .border_1()
                         .border_color(palette.border)
@@ -274,6 +290,7 @@ fn render_guide_section_card(sec: &GuideSection, palette: &TpPalette) -> AnyElem
                         .when_some(language.filter(|l| !l.is_empty()), |b, lang| {
                             b.child(
                                 div()
+                                    .font_family(theme.typography.mono_family.clone())
                                     .text_size(rems(0.6875))
                                     .font_semibold()
                                     .text_color(palette.text_muted)
@@ -282,9 +299,16 @@ fn render_guide_section_card(sec: &GuideSection, palette: &TpPalette) -> AnyElem
                         })
                         .child(
                             div()
-                                .text_size(text_badge_size())
-                                .text_color(palette.text_main)
-                                .child(code),
+                                .id((scroll_id, seg_idx))
+                                .w_full()
+                                .min_w_0()
+                                .overflow_x_scrollbar()
+                                .child(selectable_code_block(
+                                    (text_id, seg_idx),
+                                    &code,
+                                    theme,
+                                    text_badge_size(),
+                                )),
                         ),
                 );
             }
