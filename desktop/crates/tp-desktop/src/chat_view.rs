@@ -1,6 +1,8 @@
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
-use crate::ui::{PillTone, format_relative_time, pill_badge, text_secondary_size};
+use crate::ui::{
+    PillTone, format_relative_time, pill_badge, selectable_code_block, text_secondary_size,
+};
 use chrono::Local;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
@@ -11,10 +13,10 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, Entity, Image, ImageFormat, InteractiveElement as _, IntoElement,
-    MouseButton, ObjectFit, ParentElement as _, ScrollHandle, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, div, hsla, img, point, prelude::FluentBuilder as _, px,
-    relative, rems,
+    AnyElement, Context, Entity, ExternalPaths, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, MouseButton, ObjectFit, ParentElement as _, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, hsla, img, point,
+    prelude::FluentBuilder as _, px, relative, rems,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -638,6 +640,14 @@ impl ChatViewState {
         true
     }
 
+    pub fn can_accept_file_drop(&self) -> bool {
+        self.can_send()
+            && self.image_viewer.is_none()
+            && !self.memory_modal.open
+            && !self.search_modal.open
+            && !self.archive_modal_open
+    }
+
     /// Flush the current composer text & attachments into the previous `active_draft_key`,
     /// switch `active_draft_key` to `next_key`, restore `draft_attachments` & `draft_images`,
     /// and mark `pending_composer_sync` when the key changed.
@@ -1036,6 +1046,9 @@ pub fn render_chat_view(
 
     let web_hash = state.current_web_hash();
     let web_url = profile.map(|p| profile_web_url(p, Some(&web_hash)));
+    let copied_code_block_key = shell.copied_code_block.active_key();
+
+    let can_accept_drop = shell.can_handle_chat_file_drop();
 
     // Single main timeline (or read-only archived conversation)
     let thread_pane = render_thread_pane(
@@ -1046,6 +1059,8 @@ pub fn render_chat_view(
         composer_input,
         &shell.chat_rename_input,
         &theme,
+        copied_code_block_key,
+        can_accept_drop,
         cx,
     );
 
@@ -1055,6 +1070,7 @@ pub fn render_chat_view(
             &shell.chat_btw_input,
             web_url.as_deref(),
             &theme,
+            copied_code_block_key,
             cx,
         )
     });
@@ -1077,10 +1093,16 @@ fn render_btw_side_panel(
     btw_input: &Entity<TextareaState>,
     web_url: Option<&str>,
     theme: &TpTheme,
+    copied_code_block_key: Option<&str>,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
     let btw = &state.btw;
+    let btw_scope = format!(
+        "btw:{}:{}",
+        btw.project_id.as_deref().unwrap_or("none"),
+        btw.session_seq
+    );
     let is_streaming = btw.live_turn.is_some();
     let can_send = btw.can_send();
 
@@ -1224,11 +1246,14 @@ fn render_btw_side_panel(
                 )
                 .child(render_markdown_body(
                     v_flex().w_full().min_w_0().gap_2(),
+                    &btw_scope,
                     "chat-btw-msg",
-                    idx,
+                    idx * 1000,
                     body_text,
                     web_url,
                     theme,
+                    copied_code_block_key,
+                    cx,
                 ))
                 .when(!is_user && !msg.failed && !body_text.trim().is_empty(), |col| {
                     col.child(
@@ -1328,11 +1353,14 @@ fn render_btw_side_panel(
                 } else {
                     render_markdown_body(
                         v_flex().w_full().min_w_0().gap_2(),
+                        &btw_scope,
                         "chat-btw-live-text",
                         0,
                         &live.text,
                         web_url,
                         theme,
+                        copied_code_block_key,
+                        cx,
                     )
                     .into_any_element()
                 }),
@@ -2200,6 +2228,8 @@ fn render_thread_pane(
     composer_input: &Entity<TextareaState>,
     rename_input: &Entity<InputState>,
     theme: &TpTheme,
+    copied_code_block_key: Option<&str>,
+    can_accept_drop: bool,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
@@ -2278,6 +2308,7 @@ fn render_thread_pane(
                     state,
                     web_url.as_deref(),
                     theme,
+                    copied_code_block_key,
                     cx,
                 ));
             }
@@ -2300,8 +2331,10 @@ fn render_thread_pane(
         timeline_content = timeline_content.child(render_live_turn_bubble(
             live,
             state.stopping,
+            state.selected_conversation_id.as_deref().unwrap_or("none"),
             web_url.as_deref(),
             theme,
+            copied_code_block_key,
             cx,
         ));
     }
@@ -2695,12 +2728,17 @@ fn render_thread_pane(
     });
 
     let shell_weak_for_paste = cx.entity().downgrade();
+    let drop_bg = palette.primary_scale.s50;
+    let drop_border = palette.primary;
     let composer = v_flex()
         .flex_shrink_0()
         .gap_2p5()
         .border_t_1()
         .border_color(palette.border)
         .bg(palette.surface)
+        .when(can_accept_drop, |el| {
+            el.group_drag_over::<ExternalPaths>("chat-drop-zone", move |style| style.bg(drop_bg))
+        })
         .px_5()
         .py_4()
         .when_some(state.send_error.clone(), |col, err| {
@@ -2770,6 +2808,7 @@ fn render_thread_pane(
                 .child(
                     h_flex()
                         .items_center()
+                        .flex_wrap()
                         .gap_1p5()
                         .child(
                             Button::new("chat-attach-file")
@@ -2779,20 +2818,6 @@ fn render_thread_pane(
                                 .label("파일 첨부")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pick_chat_attachments(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("chat-paste-clipboard")
-                                .secondary()
-                                .icon(IconName::Copy)
-                                .disabled(!can_send)
-                                .label("클립보드 이미지")
-                                .tooltip(format!(
-                                    "{}로 이미지 붙여넣기",
-                                    crate::ui::paste_shortcut_label()
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.paste_chat_clipboard_attachments(cx);
                                 })),
                         )
                         .child(
@@ -2826,16 +2851,7 @@ fn render_thread_pane(
                             } else {
                                 btn.secondary()
                             }
-                        })
-                        .child(
-                            div()
-                                .text_size(text_secondary_size())
-                                .text_color(palette.text_muted)
-                                .child(format!(
-                                    "Enter / {} 전송 · /btw 임시 질문",
-                                    crate::ui::send_shortcut_label()
-                                )),
-                        ),
+                        }),
                 )
                 .child(
                     h_flex()
@@ -3281,16 +3297,33 @@ fn render_thread_pane(
     };
 
     v_flex()
+        .id("chat-drop-zone")
+        .group("chat-drop-zone")
         .flex_1()
         .h_full()
         .min_h_0()
         .min_w_0()
         .overflow_hidden()
         .bg(palette.background)
+        .can_drop(move |dragged, _window, _cx| {
+            dragged
+                .downcast_ref::<ExternalPaths>()
+                .is_some_and(|paths| can_accept_external_paths_drop(can_accept_drop, paths))
+        })
+        .drag_over::<ExternalPaths>(move |style, _paths, _window, _cx| {
+            style.bg(drop_bg).border_2().border_color(drop_border)
+        })
+        .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+            this.handle_chat_dropped_paths(paths, cx);
+        }))
         .child(header_bar)
         .child(timeline)
         .child(footer)
         .into_any_element()
+}
+
+pub fn can_accept_external_paths_drop(can_accept: bool, paths: &ExternalPaths) -> bool {
+    can_accept && !paths.paths().is_empty()
 }
 
 pub(crate) fn should_render_thread_message(msg: &ChatMessage, has_live_turn: bool) -> bool {
@@ -3309,6 +3342,7 @@ fn render_chat_message(
     state: &ChatViewState,
     web_url: Option<&str>,
     theme: &TpTheme,
+    copied_code_block_key: Option<&str>,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
@@ -3456,7 +3490,17 @@ fn render_chat_message(
                 ),
         );
 
-    card = render_markdown_body(card, "chat-msg", msg_idx * 1000, body_text, web_url, theme);
+    card = render_markdown_body(
+        card,
+        state.selected_conversation_id.as_deref().unwrap_or("none"),
+        "chat-msg",
+        msg_idx * 1000,
+        body_text,
+        web_url,
+        theme,
+        copied_code_block_key,
+        cx,
+    );
 
     if !msg.attachments.is_empty() {
         let image_atts: Vec<&ChatAttachment> = msg.attachments.iter().filter(|a| a.image).collect();
@@ -4038,8 +4082,10 @@ pub fn render_image_viewer_modal(
 fn render_live_turn_bubble(
     live: &ChatLiveTurn,
     stopping: bool,
+    conv_scope: &str,
     web_url: Option<&str>,
     theme: &TpTheme,
+    copied_code_block_key: Option<&str>,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
@@ -4149,7 +4195,17 @@ fn render_live_turn_bubble(
                 .child("응답을 생성하고 있어요…"),
         );
     } else {
-        card = render_markdown_body(card, "chat-live", 0, &live.text, web_url, theme);
+        card = render_markdown_body(
+            card,
+            conv_scope,
+            "chat-live",
+            0,
+            &live.text,
+            web_url,
+            theme,
+            copied_code_block_key,
+            cx,
+        );
     }
 
     div()
@@ -4163,13 +4219,17 @@ fn render_live_turn_bubble(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_markdown_body(
     mut container: gpui_kit::Div,
+    scope: &str,
     id_prefix: &'static str,
     base_id: usize,
     source: &str,
     web_url: Option<&str>,
     theme: &TpTheme,
+    copied_code_block_key: Option<&str>,
+    cx: &mut Context<DesktopShell>,
 ) -> gpui_kit::Div {
     let palette = theme.palette;
     let segments = parse_markdown_segments(source);
@@ -4193,14 +4253,21 @@ fn render_markdown_body(
                 code,
                 is_html_artifact,
             } => {
-                let lang_label = language.unwrap_or_else(|| "code".to_string());
+                let lang_label = language
+                    .filter(|l| !l.trim().is_empty())
+                    .unwrap_or_else(|| "code".to_string());
                 let open_url = if is_html_artifact {
                     web_url.map(str::to_string)
                 } else {
                     None
                 };
                 let html_id: gpui_kit::SharedString = format!("{id_prefix}-html").into();
+                let copy_id: gpui_kit::SharedString = format!("{id_prefix}-copy").into();
                 let scroll_id: gpui_kit::SharedString = format!("{id_prefix}-code").into();
+                let text_id: gpui_kit::SharedString = format!("{id_prefix}-code-text").into();
+                let copy_key = format!("{scope}:{id_prefix}-{elem_idx}");
+                let is_copied = copied_code_block_key == Some(copy_key.as_str());
+                let copy_text = code.clone();
                 container = container.child(
                     v_flex()
                         .min_w_0()
@@ -4213,6 +4280,7 @@ fn render_markdown_body(
                             h_flex()
                                 .justify_between()
                                 .items_center()
+                                .gap_2()
                                 .px_3p5()
                                 .py_1p5()
                                 .border_b_1()
@@ -4220,34 +4288,62 @@ fn render_markdown_body(
                                 .bg(palette.grey.s50)
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .font_family(theme.typography.mono_family.clone())
                                         .text_size(text_secondary_size())
                                         .font_semibold()
                                         .text_color(palette.text_muted)
                                         .child(lang_label),
                                 )
-                                .when_some(open_url, |row, url| {
-                                    row.child(
-                                        Button::new((html_id.clone(), elem_idx))
-                                            .link()
-                                            .small()
-                                            .icon(IconName::ExternalLink)
-                                            .label("HTML 아티팩트 · 웹에서 열기")
-                                            .on_click(move |_, _, cx| {
-                                                cx.open_url(&url);
-                                            }),
-                                    )
-                                }),
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .flex_shrink_0()
+                                        .when_some(open_url, |row, url| {
+                                            row.child(
+                                                Button::new((html_id.clone(), elem_idx))
+                                                    .link()
+                                                    .small()
+                                                    .icon(IconName::ExternalLink)
+                                                    .label("HTML 아티팩트 · 웹에서 열기")
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.open_url(&url);
+                                                    }),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new((copy_id, elem_idx))
+                                                .ghost()
+                                                .small()
+                                                .icon(if is_copied {
+                                                    IconName::Check
+                                                } else {
+                                                    IconName::Copy
+                                                })
+                                                .label(if is_copied { "복사됨" } else { "복사" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.copy_code_block(
+                                                        copy_key.clone(),
+                                                        copy_text.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                ),
                         )
                         .child(
                             div()
                                 .id((scroll_id, elem_idx))
                                 .p_3p5()
                                 .overflow_x_scrollbar()
-                                .font_family(theme.typography.mono_family.clone())
-                                .text_size(text_secondary_size())
-                                .text_color(palette.text_main)
-                                .child(code),
+                                .child(selectable_code_block(
+                                    (text_id, elem_idx),
+                                    &code,
+                                    theme,
+                                    text_secondary_size(),
+                                )),
                         ),
                 );
             }
@@ -5061,6 +5157,61 @@ mod tests {
             Some("conv-1"),
             seq3,
         ));
+    }
+
+    #[test]
+    fn file_drop_gate_follows_sendability_and_modal_state() {
+        let mut state = ChatViewState::default();
+        // No project selected -> cannot accept file drops
+        assert!(!state.can_accept_file_drop());
+
+        state.selected_project_id = Some("proj-1".to_string());
+        state.selected_conversation_id = Some("main-1".to_string());
+        state.main_conversation_id = Some("main-1".to_string());
+        assert!(state.can_accept_file_drop());
+
+        // Archive view -> read-only, cannot accept drops
+        state.selected_conversation_id = Some("arch-1".to_string());
+        assert!(!state.can_accept_file_drop());
+        state.selected_conversation_id = Some("main-1".to_string());
+        assert!(state.can_accept_file_drop());
+
+        // Modal overlays block drops over the chat panel
+        state.memory_modal.open = true;
+        assert!(!state.can_accept_file_drop());
+        state.memory_modal.open = false;
+
+        state.search_modal.open = true;
+        assert!(!state.can_accept_file_drop());
+        state.search_modal.open = false;
+
+        state.archive_modal_open = true;
+        assert!(!state.can_accept_file_drop());
+        state.archive_modal_open = false;
+
+        state.image_viewer = Some(ImageViewerModal {
+            items: Vec::new(),
+            index: 0,
+        });
+        assert!(!state.can_accept_file_drop());
+        state.image_viewer = None;
+
+        // Streaming turn blocks drops
+        state.live_turn = Some(ChatLiveTurn::default());
+        assert!(!state.can_accept_file_drop());
+        state.live_turn = None;
+        assert!(state.can_accept_file_drop());
+
+        // ExternalPaths helper requires both can_accept and at least one path
+        let empty_paths = ExternalPaths::default();
+        let non_empty_paths = ExternalPaths(
+            [std::path::PathBuf::from("/tmp/example.png")]
+                .into_iter()
+                .collect(),
+        );
+        assert!(!can_accept_external_paths_drop(true, &empty_paths));
+        assert!(!can_accept_external_paths_drop(false, &non_empty_paths));
+        assert!(can_accept_external_paths_drop(true, &non_empty_paths));
     }
 
     #[test]

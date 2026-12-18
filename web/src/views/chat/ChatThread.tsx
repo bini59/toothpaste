@@ -1,9 +1,9 @@
-import { useRef, useState } from "react";
-import { Archive, BookOpen, RefreshCw, Square } from "lucide-react";
+import { useEffect, useRef, useState, type DragEvent } from "react";
+import { Archive, BookOpen, Paperclip, RefreshCw, Square } from "lucide-react";
 import type { Project } from "../../types";
 import { Badge, Button, cn } from "../../ui";
 import { ChatAgentSelector } from "./ChatAgentSelector";
-import { parseBtwCommand } from "./chatHelpers";
+import { hasDraggedFiles, hasOpenModalDialog, isLeavingDropZone, parseBtwCommand } from "./chatHelpers";
 import { ChatSearchBar } from "./ChatSearchBar";
 import { Composer, type ComposerHandle } from "./Composer";
 import { Messages } from "./Messages";
@@ -40,7 +40,13 @@ export function ChatThread({
   const { thread, busy, compacting, liveTurn, reconnectStream, loadError, error, sending, savingAgent, send, setAgent, stop, reset } =
     useChatThread(id, project.id, onChanged);
   const [resetting, setResetting] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const composerRef = useRef<ComposerHandle>(null);
+
+  const composerLocked = !thread || busy || !project.path_ok || sending !== null || savingAgent;
+  useEffect(() => {
+    if (composerLocked) setDragOver(false);
+  }, [composerLocked]);
 
   const handleReset = async () => {
     if (busy || resetting) return;
@@ -62,7 +68,7 @@ export function ChatThread({
 
   if (!thread) return <div className="p-4 text-sm text-text-muted">{loadError || "불러오는 중…"}</div>;
   const c = thread.conversation;
-  const composerLocked = busy || !project.path_ok || sending !== null || savingAgent;
+  const showDropHighlight = dragOver && !composerLocked;
   const attachDisabledReason = compacting
     ? "대화를 압축하는 중에는 첨부할 수 없어요"
     : busy || sending !== null
@@ -71,8 +77,45 @@ export function ChatThread({
         ? "레포 경로를 확인할 수 없어 첨부할 수 없어요"
         : undefined;
 
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    if (composerLocked || hasOpenModalDialog()) {
+      e.dataTransfer.dropEffect = "none";
+      setDragOver(false);
+      return;
+    }
+    e.dataTransfer.dropEffect = "copy";
+    setDragOver(true);
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (isLeavingDropZone(e.currentTarget, e.relatedTarget)) {
+      setDragOver(false);
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    setDragOver(false);
+    if (composerLocked || hasOpenModalDialog()) return;
+    if (e.dataTransfer.files.length > 0) {
+      composerRef.current?.dropFiles(e.dataTransfer.files);
+    }
+  };
+
   return (
-    <>
+    <div
+      data-chat-drop-zone="true"
+      className={cn(
+        "relative flex min-h-0 min-w-0 flex-1 flex-col transition-colors",
+        showDropHighlight && "bg-primary-50",
+      )}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2.5">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <h2 className="truncate text-sm font-bold text-text-main">{c.title || project.name}</h2>
@@ -165,6 +208,7 @@ export function ChatThread({
         onSend={handleSend}
         onBtwClick={onToggleBtw}
         btwActive={btwOpen}
+        dropHandledByParent
         placeholder={
           compacting
             ? "대화를 압축하는 중이에요"
@@ -173,6 +217,20 @@ export function ChatThread({
               : "메시지 (Enter 보내기 · Shift+Enter 줄바꿈 · /btw 임시 질문)"
         }
       />
-    </>
+
+      {showDropHighlight && (
+        <div
+          aria-hidden="true"
+          data-chat-drop-overlay="true"
+          className="pointer-events-none absolute inset-2 z-20 flex items-center justify-center rounded-xl border-2 border-dashed border-primary"
+        >
+          <div className="absolute inset-0 rounded-[10px] bg-primary-50 opacity-75" />
+          <div className="relative flex items-center gap-2 rounded-lg border border-primary-200 bg-surface px-4 py-2.5 text-sm font-semibold text-primary-700 shadow-sm">
+            <Paperclip className="h-4 w-4" />
+            <span>파일이나 이미지를 놓으면 첨부돼요</span>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
