@@ -64,12 +64,11 @@ use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle,
-    Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    NavigationDirection,
-    ParentElement as _, PathPromptOptions, Pixels, Render, StatefulInteractiveElement as _,
-    Styled as _, Subscription, SystemNotification, Window, div, prelude::FluentBuilder as _, px,
-    rems,
+    AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths,
+    FocusHandle, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, NavigationDirection, ParentElement as _, PathPromptOptions, Pixels, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification, Window, div,
+    prelude::FluentBuilder as _, px, rems,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -8026,11 +8025,27 @@ impl DesktopShell {
             && !self.more_menu_open
             && self.modal.is_none()
             && !self.compat_modal_open
-            && self.chat_state.image_viewer.is_none()
-            && !self.chat_state.memory_modal.open
-            && !self.chat_state.search_modal.open
-            && !self.chat_state.archive_modal_open
-            && self.chat_state.can_send()
+            && self.chat_state.can_accept_file_drop()
+    }
+
+    pub(crate) fn can_handle_chat_file_drop(&self) -> bool {
+        self.can_handle_chat_clipboard_paste()
+    }
+
+    pub(crate) fn handle_chat_dropped_paths(
+        &mut self,
+        paths: &ExternalPaths,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_handle_chat_file_drop() {
+            return false;
+        }
+        let files: Vec<PathBuf> = paths.paths().to_vec();
+        if files.is_empty() {
+            return false;
+        }
+        self.add_chat_draft_paths(files, cx);
+        true
     }
 
     fn apply_chat_clipboard_item(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {

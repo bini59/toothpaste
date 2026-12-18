@@ -38,6 +38,9 @@ test("chat helpers, /btw stream messages, and SSR rendering for timeline/memory/
   try {
     const { btwStreamUrl } = await vite.ssrLoadModule("/src/views/chat/api.ts");
     const {
+      hasDraggedFiles,
+      hasOpenModalDialog,
+      isLeavingDropZone,
       memoryCounterState,
       parseBtwCommand,
       parseSearchSnippet,
@@ -217,6 +220,30 @@ test("chat helpers, /btw stream messages, and SSR rendering for timeline/memory/
     assert.match(btwHtml, /임시 사이드 질문/);
     assert.match(btwHtml, /세션 포크/);
     assert.match(btwHtml, /메모리에 반영/);
+    assert.match(btwHtml, /data-btw-drop-zone="true"/);
+
+    // 7. Drag-and-drop helpers for full-thread file attachment drop zones
+    assert.equal(hasDraggedFiles(null), false);
+    assert.equal(hasDraggedFiles({ types: ["text/plain"], files: [] }), false);
+    assert.equal(hasDraggedFiles({ types: ["Files"], files: [] }), true);
+    assert.equal(hasDraggedFiles({ types: ["text/uri-list", "Files"] }), true);
+    assert.equal(hasDraggedFiles({ types: [], files: [{}] }), true);
+
+    assert.equal(isLeavingDropZone({ contains: () => true }, null), true);
+    const prevNode = globalThis.Node;
+    class FakeNode {}
+    globalThis.Node = FakeNode;
+    try {
+      const child = new FakeNode();
+      const outside = new FakeNode();
+      assert.equal(isLeavingDropZone({ contains: (n) => n === child }, child), false);
+      assert.equal(isLeavingDropZone({ contains: (n) => n === child }, outside), true);
+    } finally {
+      globalThis.Node = prevNode;
+    }
+    assert.equal(hasOpenModalDialog(undefined), false);
+    assert.equal(hasOpenModalDialog({ querySelector: () => null }), false);
+    assert.equal(hasOpenModalDialog({ querySelector: (sel) => (sel === "dialog[open]" ? {} : null) }), true);
   } finally {
     await vite.close();
   }
