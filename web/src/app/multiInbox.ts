@@ -484,6 +484,50 @@ export interface MultiInboxController {
   dispose: () => void;
 }
 
+type FetchToken = { readonly __brand: "FetchToken" };
+
+interface InFlightFetchSlot {
+  begin(): { token: FetchToken; controller: AbortController };
+  invalidate(): void;
+  isCurrent(token: FetchToken): boolean;
+  finish(token: FetchToken, controller: AbortController): void;
+}
+
+function createInFlightFetchSlot(): InFlightFetchSlot {
+  let activeController: AbortController | null = null;
+  let activeToken: FetchToken | null = null;
+
+  const invalidate = () => {
+    activeToken = null;
+    if (activeController) {
+      const ctrl = activeController;
+      activeController = null;
+      ctrl.abort();
+    }
+  };
+
+  return {
+    begin() {
+      invalidate();
+      const token = { __brand: "FetchToken" } as FetchToken;
+      const controller = new AbortController();
+      activeToken = token;
+      activeController = controller;
+      return { token, controller };
+    },
+    invalidate,
+    isCurrent(token) {
+      return activeToken === token;
+    },
+    finish(token, controller) {
+      if (activeToken === token && activeController === controller) {
+        activeToken = null;
+        activeController = null;
+      }
+    },
+  };
+}
+
 interface ProfileWorker {
   profile: ServerProfile;
   isActive: boolean;
@@ -493,8 +537,7 @@ interface ProfileWorker {
   sse: StreamSource | null;
   pollTimer: ReturnType<typeof setTimeout> | null;
   debounceTimer: ReturnType<typeof setTimeout> | null;
-  inFlight: AbortController | null;
-  fetchSeq: number;
+  fetchSlot: InFlightFetchSlot;
   offlineAttempt: number;
   disposed: boolean;
 }
@@ -565,14 +608,11 @@ export function createMultiInboxController(options: MultiInboxControllerOptions 
     }
   };
 
-  const abortInFlight = (worker: ProfileWorker) => {
-    worker.fetchSeq += 1;
-    if (worker.inFlight) {
-      const ctrl = worker.inFlight;
-      worker.inFlight = null;
-      ctrl.abort();
-    }
+  const invalidateInFlight = (worker: ProfileWorker) => {
+    worker.fetchSlot.invalidate();
   };
+
+  const beginFetch = (worker: ProfileWorker) => worker.fetchSlot.begin();
 
   const closeSse = (worker: ProfileWorker) => {
     if (worker.sse) {
@@ -586,7 +626,7 @@ export function createMultiInboxController(options: MultiInboxControllerOptions 
     worker.disposed = true;
     clearPollTimer(worker);
     clearDebounceTimer(worker);
-    abortInFlight(worker);
+    invalidateInFlight(worker);
     closeSse(worker);
   };
 
@@ -605,7 +645,7 @@ export function createMultiInboxController(options: MultiInboxControllerOptions 
     if (worker.disposed) return;
     clearPollTimer(worker);
     clearDebounceTimer(worker);
-    abortInFlight(worker);
+    invalidateInFlight(worker);
     closeSse(worker);
     worker.offlineAttempt = 0;
     const defaultMsg = worker.profile.token.trim() ? "인증 만료" : "로그인 필요";
@@ -690,10 +730,7 @@ export function createMultiInboxController(options: MultiInboxControllerOptions 
 
     clearPollTimer(worker);
     clearDebounceTimer(worker);
-    abortInFlight(worker);
-    const seq = ++worker.fetchSeq;
-    const ctrl = new AbortController();
-    worker.inFlight = ctrl;
+    const { token, controller: ctrl } = beginFetch(worker);
     const timeoutId = setTimer(() => ctrl.abort(new DOMException("요청 시간 초과", "TimeoutError")), fetchTimeoutMs);
 
     if (worker.state.status === "idle") {
@@ -707,7 +744,7 @@ export function createMultiInboxController(options: MultiInboxControllerOptions 
         { notifyUnauthorized: false },
       );
       const res = await client.fetch("/api/chat/inbox", { signal: ctrl.signal });
-      if (worker.disposed || worker.fetchSeq !== seq) return;
+      if (worker.disposed || !worker.fetchSlot.isCurrent(token)) return;
 
       if (res.status === 401) {
         markUnauthorized(worker, worker.profile.token.trim() ? "인증 만료" : "로그인 필요");
@@ -719,7 +756,7 @@ export function createMultiInboxController(options: MultiInboxControllerOptions 
       }
 
       const data = (await res.json()) as InboxResponse;
-      if (worker.disposed || worker.fetchSeq !== seq) return;
+      if (worker.disposed || !worker.fetchSlot.isCurrent(token)) return;
 
       worker.offlineAttempt = 0;
       const badge = summarizeProfileInbox(data);
@@ -741,7 +778,7 @@ export function createMultiInboxController(options: MultiInboxControllerOptions 
       const nextDelay = worker.sse && worker.state.streamConnected ? safetyNetMs : pollIntervalMs;
       schedulePoll(worker, nextDelay);
     } catch (e) {
-      if (worker.disposed || worker.fetchSeq !== seq) return;
+      if (worker.disposed || !worker.fetchSlot.isCurrent(token)) return;
       closeSse(worker);
       const msg = e instanceof Error && e.message ? e.message : "연결 실패";
       setWorkerState(worker, emptyStateFor(worker.profile.id, "offline", msg));
@@ -750,9 +787,7 @@ export function createMultiInboxController(options: MultiInboxControllerOptions 
       schedulePoll(worker, delay);
     } finally {
       clearTimer(timeoutId);
-      if (worker.inFlight === ctrl) {
-        worker.inFlight = null;
-      }
+      worker.fetchSlot.finish(token, ctrl);
     }
   };
 
@@ -791,8 +826,7 @@ export function createMultiInboxController(options: MultiInboxControllerOptions 
             sse: null,
             pollTimer: null,
             debounceTimer: null,
-            inFlight: null,
-            fetchSeq: 0,
+            fetchSlot: createInFlightFetchSlot(),
             offlineAttempt: 0,
             disposed: false,
           };
@@ -841,7 +875,7 @@ export function createMultiInboxController(options: MultiInboxControllerOptions 
       const worker = workers.get(profileId);
       if (!worker || worker.disposed) return;
       clearDebounceTimer(worker);
-      abortInFlight(worker);
+      invalidateInFlight(worker);
       worker.offlineAttempt = 0;
       const badge = summarizeProfileInbox(data);
       setWorkerState(worker, {

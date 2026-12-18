@@ -26,9 +26,9 @@ use tp_core::{
     ChatDraftKey, ChatDraftStore, ChatDraftTarget, ChatEffectiveAgent, ChatLiveTurn, ChatMessage,
     ChatMessagesResponse, ChatScrollAction, ChatScrollTracker, ChatSearchResult,
     ChatStreamConnection, ChatToolStatus, ConfigState, Conversation, DraftAttachment, GlobalConf,
-    HtmlArtifactKind, MarkdownSegment, PROJECT_MEMORY_MAX_CHARS, Project, ServerProfile,
-    archived_conversations, chat_bubble_alignment, encode_hash_segment,
-    filter_and_group_conversations, format_artifact_size, html_artifact_kind,
+    HtmlArtifactKind, MarkdownSegment, PROJECT_MEMORY_MAX_CHARS, Project, RequestSeq, RequestSlot,
+    RequestToken, ServerProfile, archived_conversations, chat_bubble_alignment,
+    encode_hash_segment, filter_and_group_conversations, format_artifact_size, html_artifact_kind,
     is_html_artifact_attachment, new_chat_repo_path_ok, parse_markdown_segments,
     parse_search_snippet_highlights, profile_web_url, project_supports_new_chat_repo_picker,
     resolve_new_chat_repo,
@@ -131,7 +131,7 @@ pub enum MainComposerBtwAction {
 pub struct MemoryModalState {
     pub open: bool,
     pub project_id: Option<String>,
-    pub req_seq: u64,
+    pub req: RequestSeq,
     pub loading: bool,
     pub loaded: bool,
     pub saving: bool,
@@ -173,7 +173,7 @@ impl MemoryModalState {
     pub fn reset(&mut self) {
         self.open = false;
         self.project_id = None;
-        self.req_seq = self.req_seq.wrapping_add(1);
+        self.req.invalidate();
         self.loading = false;
         self.loaded = false;
         self.saving = false;
@@ -197,7 +197,7 @@ pub struct SearchModalState {
     pub error: Option<String>,
     pub results: Vec<ChatSearchResult>,
     pub searched: bool,
-    pub req_seq: u64,
+    pub req: RequestSeq,
 }
 
 impl SearchModalState {
@@ -209,7 +209,7 @@ impl SearchModalState {
         self.error = None;
         self.results.clear();
         self.searched = false;
-        self.req_seq = self.req_seq.wrapping_add(1);
+        self.req.invalidate();
     }
 }
 
@@ -217,13 +217,13 @@ impl SearchModalState {
 pub struct BtwPanelState {
     pub open: bool,
     pub project_id: Option<String>,
-    pub session_seq: u64,
+    pub session: RequestSeq,
     pub thread_id: Option<String>,
     pub mode: Option<String>,
     pub messages: Vec<ChatMessage>,
     pub live_turn: Option<ChatLiveTurn>,
     pub stream_abort: Option<AbortHandle>,
-    pub stream_seq: u64,
+    pub stream: RequestSeq,
     pub sending: bool,
     pub stopping: bool,
     pub promoting_message_id: Option<i64>,
@@ -235,10 +235,17 @@ pub struct BtwPanelState {
 
 impl BtwPanelState {
     pub fn abort_stream(&mut self) {
-        self.stream_seq = self.stream_seq.wrapping_add(1);
+        self.stream.invalidate();
         if let Some(handle) = self.stream_abort.take() {
             handle.abort();
         }
+    }
+
+    pub fn begin_stream(&mut self) -> RequestToken {
+        if let Some(handle) = self.stream_abort.take() {
+            handle.abort();
+        }
+        self.stream.begin()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -255,7 +262,7 @@ impl BtwPanelState {
 
     pub fn reset(&mut self) {
         self.abort_stream();
-        self.session_seq = self.session_seq.wrapping_add(1);
+        self.session.invalidate();
         self.open = false;
         self.project_id = None;
         self.thread_id = None;
@@ -325,21 +332,21 @@ pub enum ArtifactPreviewLoadingTarget {
 #[derive(Debug, Default)]
 pub struct ChatViewState {
     pub loaded_profile_id: Option<String>,
-    pub projects_req_seq: u64,
+    pub projects_req: RequestSeq,
     pub pending_projects_target: Option<PendingProjectsTarget>,
     pub projects: Vec<Project>,
     pub projects_loading: bool,
     pub projects_error: Option<String>,
     pub selected_project_id: Option<String>,
 
-    pub conversations_req_seq: u64,
+    pub conversations_req: RequestSeq,
     pub pending_conversation_target: Option<String>,
     pub conversations: Vec<Conversation>,
     pub conversations_loading: bool,
     pub conversations_error: Option<String>,
     pub selected_conversation_id: Option<String>,
     pub main_conversation_id: Option<String>,
-    pub main_req_seq: u64,
+    pub main_req: RequestSeq,
     pub conversation_search_query: String,
     pub pending_clear_search_input: bool,
     /// True when the user explicitly clicked "새 대화" to compose a new (uncreated) thread.
@@ -360,7 +367,7 @@ pub struct ChatViewState {
     pub live_turn: Option<ChatLiveTurn>,
     pub stream_abort: Option<AbortHandle>,
     pub fallback_poll_abort: Option<AbortHandle>,
-    pub stream_seq: u64,
+    pub stream: RequestSeq,
 
     pub send_error: Option<String>,
     pub stopping: bool,
@@ -368,7 +375,7 @@ pub struct ChatViewState {
     // Per-conversation agent/model selector
     pub agent_picker_open: bool,
     pub agent_updating: bool,
-    pub agent_req_seq: u64,
+    pub agent_req: RequestSeq,
     pub agent_error: Option<String>,
 
     // Conversation management (rename / delete)
@@ -394,8 +401,7 @@ pub struct ChatViewState {
     pub expanded_artifact_code: HashSet<String>,
     pub image_viewer: Option<ImageViewerModal>,
     pub attachment_notice: Option<String>,
-    pub artifact_preview_req_seq: u64,
-    pub artifact_preview_loading: Option<(String, ArtifactPreviewLoadingTarget)>,
+    pub artifact_preview: RequestSlot<(String, ArtifactPreviewLoadingTarget)>,
 
     // Independent timeline scroll state & tail-following tracker
     pub timeline_scroll_handle: ScrollHandle,
@@ -436,11 +442,19 @@ impl ChatViewState {
     }
 
     pub fn abort_stream(&mut self) {
-        self.stream_seq = self.stream_seq.wrapping_add(1);
+        self.stream.invalidate();
         if let Some(handle) = self.stream_abort.take() {
             handle.abort();
         }
         self.abort_fallback_poll();
+    }
+
+    pub fn begin_stream(&mut self) -> RequestToken {
+        if let Some(handle) = self.stream_abort.take() {
+            handle.abort();
+        }
+        self.abort_fallback_poll();
+        self.stream.begin()
     }
 
     pub fn selected_project(&self) -> Option<&Project> {
@@ -709,7 +723,7 @@ impl ChatViewState {
         self.archive_modal_open = false;
         self.agent_picker_open = false;
         self.agent_updating = false;
-        self.agent_req_seq = self.agent_req_seq.wrapping_add(1);
+        self.agent_req.invalidate();
         self.agent_error = None;
         self.memory_modal.reset();
         self.search_modal.reset();
@@ -719,15 +733,12 @@ impl ChatViewState {
         &mut self,
         url: &str,
         target: ArtifactPreviewLoadingTarget,
-    ) -> u64 {
-        self.artifact_preview_req_seq = self.artifact_preview_req_seq.wrapping_add(1);
-        self.artifact_preview_loading = Some((url.to_string(), target));
-        self.artifact_preview_req_seq
+    ) -> RequestToken {
+        self.artifact_preview.begin_with((url.to_string(), target))
     }
 
     pub fn invalidate_artifact_preview_requests(&mut self) {
-        self.artifact_preview_req_seq = self.artifact_preview_req_seq.wrapping_add(1);
-        self.artifact_preview_loading = None;
+        self.artifact_preview.invalidate();
     }
 
     pub fn is_artifact_preview_request_current(
@@ -735,17 +746,15 @@ impl ChatViewState {
         active_profile_id: Option<&str>,
         event_profile_id: &str,
         event_conversation_id: Option<&str>,
-        req_seq: u64,
+        req_token: RequestToken,
     ) -> bool {
         active_profile_id == Some(event_profile_id)
             && self.selected_conversation_id.as_deref() == event_conversation_id
-            && self.artifact_preview_req_seq == req_seq
+            && self.artifact_preview.is_current(req_token)
     }
 
-    pub fn finish_artifact_preview_request(&mut self, req_seq: u64) {
-        if self.artifact_preview_req_seq == req_seq {
-            self.artifact_preview_loading = None;
-        }
+    pub fn finish_artifact_preview_request(&mut self, req_token: RequestToken) {
+        let _ = self.artifact_preview.finish(req_token);
     }
 
     pub fn is_artifact_preview_loading(
@@ -753,7 +762,7 @@ impl ChatViewState {
         url: &str,
         target: Option<ArtifactPreviewLoadingTarget>,
     ) -> bool {
-        match (&self.artifact_preview_loading, target) {
+        match (self.artifact_preview.in_flight(), target) {
             (Some((loading_url, loading_target)), Some(expected)) => {
                 loading_url == url && *loading_target == expected
             }
@@ -767,7 +776,7 @@ impl ChatViewState {
         target_project_id: Option<String>,
         target_conversation_id: Option<String>,
         select_for_chat: bool,
-    ) -> u64 {
+    ) -> RequestToken {
         if select_for_chat || target_project_id.is_some() || target_conversation_id.is_some() {
             self.pending_projects_target = Some(PendingProjectsTarget {
                 project_id: target_project_id,
@@ -775,21 +784,21 @@ impl ChatViewState {
                 select_for_chat,
             });
         }
-        self.projects_req_seq = self.projects_req_seq.wrapping_add(1);
+        let token = self.projects_req.begin();
         self.projects_loading = true;
         self.projects_error = None;
-        self.projects_req_seq
+        token
     }
 
     pub fn resolve_projects_loaded(
         &mut self,
         active_profile_id: Option<&str>,
         event_profile_id: &str,
-        req_seq: u64,
+        req_token: RequestToken,
         route_chat_target: Option<(&str, Option<&str>)>,
         result: Result<Vec<Project>, String>,
     ) -> ProjectsLoadedAction {
-        if active_profile_id != Some(event_profile_id) || self.projects_req_seq != req_seq {
+        if active_profile_id != Some(event_profile_id) || !self.projects_req.is_current(req_token) {
             return ProjectsLoadedAction::Ignore;
         }
         self.projects_loading = false;
@@ -878,14 +887,17 @@ impl ChatViewState {
         }
     }
 
-    pub fn begin_conversations_load(&mut self, target_conversation_id: Option<String>) -> u64 {
+    pub fn begin_conversations_load(
+        &mut self,
+        target_conversation_id: Option<String>,
+    ) -> RequestToken {
         if target_conversation_id.is_some() {
             self.pending_conversation_target = target_conversation_id;
         }
-        self.conversations_req_seq = self.conversations_req_seq.wrapping_add(1);
+        let token = self.conversations_req.begin();
         self.conversations_loading = true;
         self.conversations_error = None;
-        self.conversations_req_seq
+        token
     }
 
     pub fn resolve_conversations_loaded(
@@ -893,13 +905,13 @@ impl ChatViewState {
         active_profile_id: Option<&str>,
         event_profile_id: &str,
         project_id: &str,
-        req_seq: u64,
+        req_token: RequestToken,
         on_project_chat: bool,
         result: Result<Vec<Conversation>, String>,
     ) -> ConversationsLoadedAction {
         if active_profile_id != Some(event_profile_id)
             || self.selected_project_id.as_deref() != Some(project_id)
-            || self.conversations_req_seq != req_seq
+            || !self.conversations_req.is_current(req_token)
         {
             return ConversationsLoadedAction::Ignore;
         }
@@ -964,20 +976,20 @@ impl ChatViewState {
     pub fn reset_for_profile_switch(&mut self) {
         self.abort_stream();
         self.loaded_profile_id = None;
-        self.projects_req_seq = self.projects_req_seq.wrapping_add(1);
+        self.projects_req.invalidate();
         self.pending_projects_target = None;
         self.projects.clear();
         self.projects_loading = false;
         self.projects_error = None;
         self.selected_project_id = None;
-        self.conversations_req_seq = self.conversations_req_seq.wrapping_add(1);
+        self.conversations_req.invalidate();
         self.pending_conversation_target = None;
         self.conversations.clear();
         self.conversations_loading = false;
         self.conversations_error = None;
         self.selected_conversation_id = None;
         self.main_conversation_id = None;
-        self.main_req_seq = self.main_req_seq.wrapping_add(1);
+        self.main_req.invalidate();
         self.conversation_search_query.clear();
         self.pending_clear_search_input = false;
         self.new_draft_mode = false;
@@ -986,7 +998,7 @@ impl ChatViewState {
         self.archive_modal_open = false;
         self.agent_picker_open = false;
         self.agent_updating = false;
-        self.agent_req_seq = self.agent_req_seq.wrapping_add(1);
+        self.agent_req.invalidate();
         self.agent_error = None;
         self.memory_modal.reset();
         self.search_modal.reset();
@@ -1101,7 +1113,7 @@ fn render_btw_side_panel(
     let btw_scope = format!(
         "btw:{}:{}",
         btw.project_id.as_deref().unwrap_or("none"),
-        btw.session_seq
+        btw.session.current()
     );
     let is_streaming = btw.live_turn.is_some();
     let can_send = btw.can_send();
@@ -5135,7 +5147,7 @@ mod tests {
 
         // Conversation switch (`clear_transient_ui`) invalidates seq2 and clears loading state
         state.clear_transient_ui();
-        assert!(state.artifact_preview_loading.is_none());
+        assert!(!state.artifact_preview.is_in_flight());
         assert!(!state.is_artifact_preview_request_current(
             Some("prof-1"),
             "prof-1",
@@ -5150,7 +5162,7 @@ mod tests {
             ArtifactPreviewLoadingTarget::InAppWebView,
         );
         state.reset_for_profile_switch();
-        assert!(state.artifact_preview_loading.is_none());
+        assert!(!state.artifact_preview.is_in_flight());
         assert!(!state.is_artifact_preview_request_current(
             Some("prof-1"),
             "prof-1",

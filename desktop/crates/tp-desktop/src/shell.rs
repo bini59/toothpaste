@@ -87,7 +87,7 @@ use tp_core::{
     EvaluateCapabilitiesOptions, EventRow, GardenMode, GardenerFindingsResponse,
     GardenerOverviewResponse,
     GardenerProposalApproveResponse, GardenerProposalDismissResponse, GardenerProseAuditResponse,
-    GardenerRunLogResponse, GardenerRunStatus, GardenerRunTriggerResponse,
+    GardenerRunLogResponse, GardenerRunStatus, GardenerRunTriggerResponse, RequestToken,
     GardenerRunsResponse,
     HTML_ARTIFACT_MAX_BYTES, HtmlArtifactKind, InboxDestination, InboxPriorityFilter, InboxScope,
     InboxTarget, LanMeOutcome, MetricMarker,
@@ -542,13 +542,13 @@ pub(crate) enum ShellAsyncEvent {
     },
     ChatProjectsLoaded {
         profile_id: String,
-        req_seq: u64,
+        req_seq: RequestToken,
         result: Result<Vec<Project>, String>,
     },
     ChatConversationsLoaded {
         profile_id: String,
         project_id: String,
-        req_seq: u64,
+        req_seq: RequestToken,
         result: Result<Vec<Conversation>, String>,
     },
     ChatThreadLoaded {
@@ -564,7 +564,7 @@ pub(crate) enum ShellAsyncEvent {
     ChatAgentUpdated {
         profile_id: String,
         conversation_id: String,
-        req_seq: u64,
+        req_seq: RequestToken,
         result: Result<Conversation, String>,
     },
     ChatStopDone {
@@ -573,18 +573,18 @@ pub(crate) enum ShellAsyncEvent {
         error: Option<String>,
     },
     ChatStreamEventReceived {
-        seq: u64,
+        seq: RequestToken,
         conversation_id: String,
         event: ChatStreamEvent,
     },
     ChatStreamDisconnected {
-        seq: u64,
+        seq: RequestToken,
         conversation_id: String,
     },
     ChatMainLoaded {
         profile_id: String,
         project_id: String,
-        req_seq: u64,
+        req_seq: RequestToken,
         target_conversation_id: Option<String>,
         result: Result<Conversation, String>,
     },
@@ -596,7 +596,7 @@ pub(crate) enum ShellAsyncEvent {
     ChatMemoryLoaded {
         profile_id: String,
         project_id: String,
-        req_seq: u64,
+        req_seq: RequestToken,
         result: Result<ProjectMemory, String>,
     },
     ChatMemorySaved {
@@ -607,24 +607,24 @@ pub(crate) enum ShellAsyncEvent {
     ChatFtsSearchLoaded {
         profile_id: String,
         project_id: String,
-        req_seq: u64,
+        req_seq: RequestToken,
         result: Result<ChatSearchResponse, String>,
     },
     ChatBtwSendDone {
         profile_id: String,
         project_id: String,
-        session_seq: u64,
+        session_seq: RequestToken,
         optimistic_id: i64,
         client: TpClient,
         result: Result<ChatBtwSendResponse, String>,
     },
     ChatBtwStreamEventReceived {
-        seq: u64,
+        seq: RequestToken,
         thread_id: String,
         event: ChatBtwStreamEvent,
     },
     ChatBtwStreamDisconnected {
-        seq: u64,
+        seq: RequestToken,
         thread_id: String,
     },
     ChatBtwStopDone {
@@ -635,7 +635,7 @@ pub(crate) enum ShellAsyncEvent {
     ChatBtwPromoteDone {
         profile_id: String,
         project_id: String,
-        session_seq: u64,
+        session_seq: RequestToken,
         message_id: i64,
         result: Result<ChatBtwPromoteResponse, String>,
     },
@@ -684,12 +684,12 @@ pub(crate) enum ShellAsyncEvent {
     },
     UsageLoaded {
         profile_id: String,
-        req_seq: u64,
+        req_seq: RequestToken,
         result: Result<AgentUsage, String>,
     },
     TicketHistoryLoaded {
         profile_id: String,
-        req_seq: u64,
+        req_seq: RequestToken,
         result: Result<TicketHistoryDetail, String>,
     },
     BlockedActionDone {
@@ -734,7 +734,7 @@ pub(crate) enum ShellAsyncEvent {
     ChatArtifactPreviewContentLoaded {
         profile_id: String,
         conversation_id: Option<String>,
-        req_seq: u64,
+        req_seq: RequestToken,
         url: String,
         name: String,
         kind: HtmlArtifactKind,
@@ -745,7 +745,7 @@ pub(crate) enum ShellAsyncEvent {
     ChatArtifactBrowserPreviewReady {
         profile_id: String,
         conversation_id: Option<String>,
-        req_seq: u64,
+        req_seq: RequestToken,
         fallback_notice: Option<String>,
         result: Result<PathBuf, String>,
     },
@@ -803,7 +803,7 @@ pub(crate) enum ShellAsyncEvent {
     RoutineBuilderMessagesLoaded {
         profile_id: String,
         chat_id: String,
-        poll_seq: Option<u64>,
+        poll_seq: Option<RequestToken>,
         result: Result<RoutineBuilderMessagesResponse, String>,
     },
     RoutineBuilderSendDone {
@@ -2190,7 +2190,7 @@ impl DesktopShell {
                 result,
             } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str())
-                    || self.chat_state.agent_req_seq != req_seq
+                    || !self.chat_state.agent_req.is_current(req_seq)
                 {
                     return;
                 }
@@ -2239,7 +2239,7 @@ impl DesktopShell {
                 conversation_id,
                 event,
             } => {
-                if self.chat_state.stream_seq != seq
+                if !self.chat_state.stream.is_current(seq)
                     || self.chat_state.selected_conversation_id.as_deref()
                         != Some(conversation_id.as_str())
                 {
@@ -2292,7 +2292,7 @@ impl DesktopShell {
                 seq,
                 conversation_id,
             } => {
-                if self.chat_state.stream_seq != seq
+                if !self.chat_state.stream.is_current(seq)
                     || self.chat_state.selected_conversation_id.as_deref()
                         != Some(conversation_id.as_str())
                 {
@@ -2314,7 +2314,7 @@ impl DesktopShell {
             } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str())
                     || self.chat_state.selected_project_id.as_deref() != Some(project_id.as_str())
-                    || self.chat_state.main_req_seq != req_seq
+                    || !self.chat_state.main_req.is_current(req_seq)
                 {
                     return;
                 }
@@ -2397,7 +2397,7 @@ impl DesktopShell {
                     || !self.chat_state.memory_modal.open
                     || self.chat_state.memory_modal.project_id.as_deref()
                         != Some(project_id.as_str())
-                    || self.chat_state.memory_modal.req_seq != req_seq
+                    || !self.chat_state.memory_modal.req.is_current(req_seq)
                 {
                     return;
                 }
@@ -2459,7 +2459,7 @@ impl DesktopShell {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str())
                     || self.chat_state.search_modal.project_id.as_deref()
                         != Some(project_id.as_str())
-                    || self.chat_state.search_modal.req_seq != req_seq
+                    || !self.chat_state.search_modal.req.is_current(req_seq)
                 {
                     return;
                 }
@@ -2487,7 +2487,7 @@ impl DesktopShell {
                 let is_current = self.active_profile_id.as_deref() == Some(profile_id.as_str())
                     && self.chat_state.btw.open
                     && self.chat_state.btw.project_id.as_deref() == Some(project_id.as_str())
-                    && self.chat_state.btw.session_seq == session_seq;
+                    && self.chat_state.btw.session.is_current(session_seq);
                 if !is_current {
                     if let Ok(res) = result {
                         let orphan_tid = res.thread_id;
@@ -2533,7 +2533,7 @@ impl DesktopShell {
                 thread_id,
                 event,
             } => {
-                if self.chat_state.btw.stream_seq != seq
+                if !self.chat_state.btw.stream.is_current(seq)
                     || self.chat_state.btw.thread_id.as_deref() != Some(thread_id.as_str())
                 {
                     return;
@@ -2590,7 +2590,7 @@ impl DesktopShell {
                 cx.notify();
             }
             ShellAsyncEvent::ChatBtwStreamDisconnected { seq, thread_id } => {
-                if self.chat_state.btw.stream_seq != seq
+                if !self.chat_state.btw.stream.is_current(seq)
                     || self.chat_state.btw.thread_id.as_deref() != Some(thread_id.as_str())
                 {
                     return;
@@ -2634,7 +2634,7 @@ impl DesktopShell {
                 }
                 let same_btw_session = self.chat_state.btw.project_id.as_deref()
                     == Some(project_id.as_str())
-                    && self.chat_state.btw.session_seq == session_seq;
+                    && self.chat_state.btw.session.is_current(session_seq);
                 if same_btw_session {
                     self.chat_state.btw.promoting_message_id = None;
                 }
@@ -2948,7 +2948,7 @@ impl DesktopShell {
                 result,
             } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str())
-                    || self.blocked_state.history_req_seq != req_seq
+                    || !self.blocked_state.history_req.is_current(req_seq)
                 {
                     return;
                 }
@@ -3590,7 +3590,7 @@ impl DesktopShell {
                     return;
                 }
                 if let Some(seq) = poll_seq
-                    && seq != self.automations_state.builder_poll_seq
+                    && !self.automations_state.builder_poll_req.is_current(seq)
                 {
                     return;
                 }
@@ -5000,7 +5000,7 @@ impl DesktopShell {
             return;
         };
         let normalized = probe_start.normalized_url;
-        let seq = probe_start.seq;
+        let probe_token = probe_start.token;
         let existing_token = probe_start.existing_token;
         self.url_input.update(cx, |input, cx| {
             input.set_value(normalized.clone(), window, cx)
@@ -5023,9 +5023,12 @@ impl DesktopShell {
                 let Some(modal) = shell.modal.as_mut() else {
                     return;
                 };
-                if modal.instance_id != modal_id || modal.probe_seq != seq {
+                if modal.instance_id != modal_id {
                     return;
                 }
+                let Some(meta) = modal.probe_slot.finish(probe_token) else {
+                    return;
+                };
                 match result {
                     Ok(outcome) => {
                         if outcome.token_cleared {
@@ -5056,18 +5059,13 @@ impl DesktopShell {
                                 local_no_auth: outcome.local_no_auth,
                             };
                         }
-                        if save_after {
-                            if outcome.token_cleared {
-                                modal.saving = false;
-                            } else {
-                                shell.finish_save_modal_profile(&outcome.url, window, cx);
-                            }
+                        if meta.save_after && !outcome.token_cleared {
+                            shell.finish_save_modal_profile(&outcome.url, window, cx);
                         }
                     }
                     Err(msg) => {
                         modal.probe = ProbeState::Error(msg.clone());
-                        modal.saving = false;
-                        if save_after {
+                        if meta.save_after {
                             modal.save_error = Some(msg);
                         }
                     }
@@ -5093,9 +5091,8 @@ impl DesktopShell {
         };
         modal.url = normalized.clone();
         modal.abort_polling();
-        modal.device_seq = modal.device_seq.wrapping_add(1);
         let modal_id = modal.instance_id;
-        let device_seq = modal.device_seq;
+        let device_token = modal.device_req.begin();
         modal.device = DeviceFlowState::Starting;
         self.url_input.update(cx, |input, cx| {
             input.set_value(normalized.clone(), window, cx)
@@ -5130,7 +5127,7 @@ impl DesktopShell {
                     return;
                 };
                 if modal.instance_id != modal_id
-                    || modal.device_seq != device_seq
+                    || !modal.device_req.is_current(device_token)
                     || modal.url != base_url_for_poll
                 {
                     return;
@@ -5273,7 +5270,6 @@ impl DesktopShell {
                 window.focus(&self.focus_handle, cx);
             }
             Err(err) => {
-                modal.saving = false;
                 modal.save_error = Some(err.to_string());
                 self.modal = Some(modal);
             }
@@ -6147,7 +6143,7 @@ impl DesktopShell {
             self.chat_state.archive_modal_open = false;
             self.chat_state.resetting = false;
             self.chat_state.reset_notice = None;
-            self.chat_state.agent_req_seq = self.chat_state.agent_req_seq.wrapping_add(1);
+            self.chat_state.agent_req.invalidate();
             self.chat_state.agent_updating = false;
             self.chat_state.agent_error = None;
             self.chat_state.agent_picker_open = false;
@@ -6202,8 +6198,7 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        self.chat_state.main_req_seq = self.chat_state.main_req_seq.wrapping_add(1);
-        let req_seq = self.chat_state.main_req_seq;
+        let req_seq = self.chat_state.main_req.begin();
         let tx = self.event_tx.clone();
         let pid = project_id.clone();
         self.runtime.spawn(async move {
@@ -6300,9 +6295,7 @@ impl DesktopShell {
         };
         self.chat_state.memory_modal.open = true;
         self.chat_state.memory_modal.project_id = Some(project_id.clone());
-        self.chat_state.memory_modal.req_seq =
-            self.chat_state.memory_modal.req_seq.wrapping_add(1);
-        let req_seq = self.chat_state.memory_modal.req_seq;
+        let req_seq = self.chat_state.memory_modal.req.begin();
         self.chat_state.memory_modal.loading = true;
         self.chat_state.memory_modal.loaded = false;
         self.chat_state.memory_modal.saving = false;
@@ -6418,9 +6411,7 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        self.chat_state.search_modal.req_seq =
-            self.chat_state.search_modal.req_seq.wrapping_add(1);
-        let req_seq = self.chat_state.search_modal.req_seq;
+        let req_seq = self.chat_state.search_modal.req.begin();
         self.chat_state.search_modal.loading = true;
         self.chat_state.search_modal.error = None;
         let tx = self.event_tx.clone();
@@ -6538,7 +6529,7 @@ impl DesktopShell {
             return;
         };
         let thread_id = self.chat_state.btw.thread_id.clone();
-        let session_seq = self.chat_state.btw.session_seq;
+        let session_seq = self.chat_state.btw.session.current();
         self.chat_state.btw.open = true;
         self.chat_state.btw.project_id = Some(project_id.clone());
         self.chat_state.btw.sending = true;
@@ -6583,8 +6574,7 @@ impl DesktopShell {
         let Ok((_, client)) = self.active_client() else {
             return;
         };
-        self.chat_state.btw.abort_stream();
-        let seq = self.chat_state.btw.stream_seq;
+        let seq = self.chat_state.btw.begin_stream();
         self.chat_state.btw.live_turn = Some(initial);
         let tx = self.event_tx.clone();
         let tid = thread_id.clone();
@@ -6675,7 +6665,7 @@ impl DesktopShell {
             text: None,
             mode: Some("append".to_string()),
         };
-        let session_seq = self.chat_state.btw.session_seq;
+        let session_seq = self.chat_state.btw.session.current();
         let tx = self.event_tx.clone();
         let pid = project_id.clone();
         self.runtime.spawn(async move {
@@ -6764,7 +6754,7 @@ impl DesktopShell {
         if changed {
             self.chat_state.abort_stream();
             self.chat_state.clear_transient_ui();
-            self.chat_state.agent_req_seq = self.chat_state.agent_req_seq.wrapping_add(1);
+            self.chat_state.agent_req.invalidate();
             self.chat_state.agent_updating = false;
             self.webview_preview.cancel_pending_open();
             self.chat_state.selected_conversation_id = Some(conversation_id.clone());
@@ -6915,8 +6905,7 @@ impl DesktopShell {
             .map(str::to_string);
 
         if let Some(cid) = target_cid {
-            self.chat_state.agent_req_seq = self.chat_state.agent_req_seq.wrapping_add(1);
-            let req_seq = self.chat_state.agent_req_seq;
+            let req_seq = self.chat_state.agent_req.begin();
             self.chat_state.agent_updating = true;
             self.chat_state.agent_error = None;
             let tx = self.event_tx.clone();
@@ -7250,8 +7239,7 @@ impl DesktopShell {
         let Ok((_, client)) = self.active_client() else {
             return;
         };
-        self.chat_state.abort_stream();
-        let seq = self.chat_state.stream_seq;
+        let seq = self.chat_state.begin_stream();
         self.chat_state.live_turn = Some(initial);
         let tx = self.event_tx.clone();
         let cid = conversation_id.clone();
@@ -7840,8 +7828,7 @@ impl DesktopShell {
         };
         let Some(project_id) = self.resolve_selected_blocked_project_id() else {
             self.blocked_state.selected_project_id = None;
-            self.blocked_state.history_req_seq =
-                self.blocked_state.history_req_seq.wrapping_add(1);
+            self.blocked_state.history_req.invalidate();
             self.blocked_state.loading = false;
             self.blocked_state.history = None;
             self.blocked_state.error = None;
@@ -7852,8 +7839,7 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        self.blocked_state.history_req_seq = self.blocked_state.history_req_seq.wrapping_add(1);
-        let req_seq = self.blocked_state.history_req_seq;
+        let req_seq = self.blocked_state.history_req.begin();
         self.blocked_state.loading = true;
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
@@ -8706,7 +8692,7 @@ impl DesktopShell {
         &mut self,
         profile_id: String,
         conversation_id: Option<String>,
-        req_seq: u64,
+        req_seq: RequestToken,
         name: String,
         kind: HtmlArtifactKind,
         source: String,
@@ -8761,7 +8747,7 @@ impl DesktopShell {
         &self,
         profile_id: String,
         conversation_id: Option<String>,
-        req_seq: u64,
+        req_seq: RequestToken,
         name: String,
         kind: HtmlArtifactKind,
         source: String,
@@ -9313,9 +9299,7 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        self.automations_state.builder_poll_seq =
-            self.automations_state.builder_poll_seq.wrapping_add(1);
-        let seq = self.automations_state.builder_poll_seq;
+        let seq = self.automations_state.builder_poll_req.begin();
         let tx = self.event_tx.clone();
         let cid = chat_id.clone();
         self.runtime.spawn(async move {

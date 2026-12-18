@@ -15,8 +15,8 @@ use gpui_kit::{
 use tokio::task::AbortHandle;
 use tp_core::{
     CapabilityReport, CompatibilityStatus, DeviceLoginStart, EvaluateCapabilitiesOptions,
-    ProfileColor, ServerMeta, ServerProfile, evaluate_server_capabilities, is_loopback_url,
-    normalize_profile_url,
+    ProfileColor, RequestSeq, RequestSlot, RequestToken, ServerMeta, ServerProfile,
+    evaluate_server_capabilities, is_loopback_url, normalize_profile_url,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,10 +53,15 @@ pub enum DeviceFlowState {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeRequestMeta {
+    pub save_after: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModalProbeStart {
     pub normalized_url: String,
-    pub seq: u64,
+    pub token: RequestToken,
     pub existing_token: Option<String>,
 }
 
@@ -75,10 +80,9 @@ pub struct ProfileModalState {
     pub probe: ProbeState,
     pub device: DeviceFlowState,
     pub save_error: Option<String>,
-    pub saving: bool,
     pub confirm_delete: bool,
-    pub probe_seq: u64,
-    pub device_seq: u64,
+    pub probe_slot: RequestSlot<ProbeRequestMeta>,
+    pub device_req: RequestSeq,
     pub poll_abort: Option<AbortHandle>,
 }
 
@@ -104,10 +108,9 @@ impl ProfileModalState {
             probe: ProbeState::Idle,
             device: DeviceFlowState::Idle,
             save_error: None,
-            saving: false,
             confirm_delete: false,
-            probe_seq: 0,
-            device_seq: 0,
+            probe_slot: RequestSlot::new(),
+            device_req: RequestSeq::new(),
             poll_abort: None,
         }
     }
@@ -155,12 +158,15 @@ impl ProfileModalState {
             probe,
             device: DeviceFlowState::Idle,
             save_error: None,
-            saving: false,
             confirm_delete: false,
-            probe_seq: 0,
-            device_seq: 0,
+            probe_slot: RequestSlot::new(),
+            device_req: RequestSeq::new(),
             poll_abort: None,
         }
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.probe_slot.in_flight().is_some_and(|m| m.save_after)
     }
 
     pub fn editing_profile(&self) -> Option<&ServerProfile> {
@@ -182,10 +188,9 @@ impl ProfileModalState {
         }
         self.url = next_url.to_string();
         self.save_error = None;
-        self.saving = false;
         self.probe = ProbeState::Idle;
-        self.probe_seq = self.probe_seq.wrapping_add(1);
-        self.device_seq = self.device_seq.wrapping_add(1);
+        self.probe_slot.invalidate();
+        self.device_req.invalidate();
         self.abort_polling();
         self.device = DeviceFlowState::Idle;
 
@@ -206,7 +211,7 @@ impl ProfileModalState {
             Err(err) => {
                 let msg = err.to_string();
                 self.probe = ProbeState::Error(msg.clone());
-                self.saving = false;
+                self.probe_slot.invalidate();
                 if save_after {
                     self.save_error = Some(msg.clone());
                 }
@@ -214,15 +219,13 @@ impl ProfileModalState {
             }
         };
         self.url = normalized.clone();
-        self.probe_seq = self.probe_seq.wrapping_add(1);
-        let seq = self.probe_seq;
+        let token = self.probe_slot.begin_with(ProbeRequestMeta { save_after });
         self.probe = ProbeState::Checking;
-        self.saving = save_after;
         let existing_token =
             (!self.token.is_empty() && self.token_url == normalized).then(|| self.token.clone());
         Ok(ModalProbeStart {
             normalized_url: normalized,
-            seq,
+            token,
             existing_token,
         })
     }
@@ -730,8 +733,8 @@ pub fn render_profile_modal(
                 .child(
                     Button::new("profile-modal-save")
                         .primary()
-                        .loading(state.saving)
-                        .disabled(state.saving)
+                        .loading(state.is_saving())
+                        .disabled(state.is_saving())
                         .label("저장 후 전환")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.save_modal_profile(window, cx);
@@ -937,29 +940,33 @@ mod tests {
 
         // Save-triggered probe enters checking + saving state.
         let save_probe = state.begin_probe(true).expect("valid url");
-        assert!(state.saving);
+        assert!(state.is_saving());
         assert_eq!(state.probe, ProbeState::Checking);
-        assert_eq!(save_probe.seq, 1);
+        assert!(state.probe_slot.is_current(save_probe.token));
 
-        // Editing URL while save probe is in flight cancels saving and bumps probe_seq.
+        // Editing URL while save probe is in flight cancels saving and invalidates token.
         state.on_url_changed("https://fixed.example.com");
-        assert!(!state.saving);
+        assert!(!state.is_saving());
         assert_eq!(state.probe, ProbeState::Idle);
-        assert!(state.probe_seq > save_probe.seq);
+        assert!(!state.probe_slot.is_current(save_probe.token));
 
         // Starting a manual probe (save_after = false) while saving is true also clears saving.
         let save_probe2 = state.begin_probe(true).expect("valid url");
-        assert!(state.saving);
+        assert!(state.is_saving());
         let manual_probe = state.begin_probe(false).expect("valid url");
-        assert!(!state.saving);
+        assert!(!state.is_saving());
         assert_eq!(state.probe, ProbeState::Checking);
-        assert!(manual_probe.seq > save_probe2.seq);
+        assert!(!state.probe_slot.is_current(save_probe2.token));
+        assert!(state.probe_slot.is_current(manual_probe.token));
+        assert_ne!(manual_probe.token, save_probe2.token);
 
         // Manual probe on an invalid URL while saving is true also clears saving.
-        state.saving = true;
+        let save_probe3 = state.begin_probe(true).expect("valid url");
+        assert!(state.is_saving());
         state.url = "not a url".to_string();
         assert!(state.begin_probe(false).is_err());
-        assert!(!state.saving);
+        assert!(!state.is_saving());
+        assert!(!state.probe_slot.is_current(save_probe3.token));
         assert!(matches!(state.probe, ProbeState::Error(_)));
         assert!(state.save_error.is_none());
     }
