@@ -1,3 +1,12 @@
+import type { AgentConf } from "../../types/config";
+
+interface ChatEffectiveAgent {
+  tool: string;
+  model: string | null;
+  effort: string | null;
+  ultracode: boolean;
+}
+
 export interface ChatConversation {
   id: string;
   repo: string;
@@ -13,6 +22,8 @@ export interface ChatConversation {
   read_id?: number | null;
   preview?: string;
   session?: string | null;
+  agent?: AgentConf | null;
+  effective_agent?: ChatEffectiveAgent;
 }
 
 export interface ChatMessage {

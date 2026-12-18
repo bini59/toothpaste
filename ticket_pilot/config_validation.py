@@ -105,7 +105,7 @@ def _validate_global(st: dict, pm: dict, err: list[str], *, models_loader=None) 
             err.extend(_agent_conf_errors(f"global.agents.{role}", ags.get(role), st.get("agent"),
                                           models_loader=models_loader))
     else:
-        err.append("global.agents: {work, review, check} 객체여야 해요")
+        err.append(f"global.agents: {{{', '.join(AGENT_ROLES)}}} 객체여야 해요")
         ags = {}
     work = ags.get("work")
     work_tool = (work.get("tool") if isinstance(work, dict) else None) or st.get("agent")  # an empty repo tool follows it

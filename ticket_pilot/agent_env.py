@@ -71,10 +71,11 @@ def resolve_with_sources(conf: Mapping[str, Any] | None, role: str, st: Mapping[
 
 
 def resolve(conf: Mapping[str, Any] | None, role: str = "work") -> dict[str, Any]:
-    """Agent settings {tool, model, effort, ultracode}: repo settings (repo.<name>.agent, ticket work and project chat)
-    > the role card (global agents.<role>: work | review | check) > the global agent tool. The first non-empty one
-    gives model/effort/ultracode as a whole; an empty tool there falls back to the role card's tool, then the global
-    agent (the 설정 page offers the models of that tool). Empty model/effort = the CLI's own config."""
+    """Agent settings {tool, model, effort, ultracode}: explicit override (repo.<name>.agent for ticket work,
+    or conversation agent for project chat) > the role card (global agents.<role>: work | review | check | chat)
+    > the global agent tool. The first non-empty one gives model/effort/ultracode as a whole; an empty tool there
+    falls back to the role card's tool, then the global agent (the 설정 page offers the models of that tool).
+    Empty model/effort = the CLI's own config."""
     return resolve_with_sources(conf, role, settings())[0]
 
 

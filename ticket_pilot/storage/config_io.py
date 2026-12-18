@@ -22,7 +22,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "asana_keychain_service": "ticket-pilot-asana",
     "max_active_runs": 3,
     "agent": "codex",
-    # per-role agent cards (TP-168): {work|review|check: {tool, model, effort, ultracode}}; empty = "agent" above
+    # per-role agent cards (TP-168): {work|review|check|chat: {tool, model, effort, ultracode}}; empty = "agent" above
     "agents": {},
     # automatic cross-provider fallback on rate limit / quota exhaustion (TOOTHPASTE-491); disabled by default
     "agent_fallback": {
