@@ -2,6 +2,7 @@ import { useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from
 import { FileText, Paperclip, X } from "lucide-react";
 import { Button, cn } from "../../ui";
 import { AnnotatedImageViewer } from "./AnnotatedImageViewer";
+import { hasDraggedFiles, hasOpenModalDialog, isLeavingDropZone } from "./chatHelpers";
 import {
   COMPOSER_MAX_TOTAL,
   validateAddAttachments,
@@ -16,6 +17,7 @@ export type { ComposerAttachResult };
 export interface ComposerHandle {
   addFiles: (files: FileList | File[]) => ComposerAttachResult;
   replaceFile: (index: number, file: File) => ComposerAttachResult;
+  dropFiles: (files: FileList | File[]) => void;
 }
 
 const b64 = (f: File) => new Promise<string>((ok, fail) => {
@@ -39,9 +41,19 @@ export interface ComposerProps {
   placeholder: string;
   onBtwClick?: () => void;
   btwActive?: boolean;
+  dropHandledByParent?: boolean;
 }
 
-export function Composer({ ref, disabled, busy, onSend, placeholder, onBtwClick, btwActive = false }: ComposerProps) {
+export function Composer({
+  ref,
+  disabled,
+  busy,
+  onSend,
+  placeholder,
+  onBtwClick,
+  btwActive = false,
+  dropHandledByParent = false,
+}: ComposerProps) {
   const [text, setText] = useState("");
   const [files, setFiles] = useState<Attachment[]>([]);
   const [error, setError] = useState("");
@@ -99,13 +111,13 @@ export function Composer({ ref, disabled, busy, onSend, placeholder, onBtwClick,
     updateFiles(next);
     return { ok: true };
   };
-  useImperativeHandle(ref, () => ({ addFiles, replaceFile }));
   const add = (list: FileList | File[]) => {
     const res = addFiles(list);
     if (!res.ok && !locked) {
       setError(res.error);
     }
   };
+  useImperativeHandle(ref, () => ({ addFiles, replaceFile, dropFiles: add }));
   const remove = (i: number) => {
     const current = mountedFiles.current;
     if (locked || !current?.[i]) return;
@@ -150,10 +162,39 @@ export function Composer({ ref, disabled, busy, onSend, placeholder, onBtwClick,
   const viewerOpen = previewIndex !== null && previewImages.length > 0;
   return (
     <div
-      className={cn("border-t border-border p-3", drag && "bg-primary-50")}
-      onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDrag(true); } }}
-      onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDrag(false); }}
-      onDrop={(e) => { e.preventDefault(); setDrag(false); add(e.dataTransfer.files); }}
+      className={cn("border-t border-border p-3", !dropHandledByParent && drag && !locked && "bg-primary-50")}
+      onDragOver={
+        dropHandledByParent
+          ? undefined
+          : (e) => {
+              if (!hasDraggedFiles(e.dataTransfer)) return;
+              e.preventDefault();
+              if (locked || hasOpenModalDialog()) {
+                e.dataTransfer.dropEffect = "none";
+                setDrag(false);
+                return;
+              }
+              e.dataTransfer.dropEffect = "copy";
+              setDrag(true);
+            }
+      }
+      onDragLeave={
+        dropHandledByParent
+          ? undefined
+          : (e) => {
+              if (isLeavingDropZone(e.currentTarget, e.relatedTarget)) setDrag(false);
+            }
+      }
+      onDrop={
+        dropHandledByParent
+          ? undefined
+          : (e) => {
+              if (!hasDraggedFiles(e.dataTransfer)) return;
+              e.preventDefault();
+              setDrag(false);
+              if (!locked && !hasOpenModalDialog() && e.dataTransfer.files.length > 0) add(e.dataTransfer.files);
+            }
+      }
     >
       {error && <p role="alert" className="mb-2 text-sm text-danger-700">{error}</p>}
       {files.length > 0 && (

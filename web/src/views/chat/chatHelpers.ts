@@ -95,3 +95,29 @@ export function splitMainAndArchive(
   const archives = conversations.filter((c) => !c.is_main && c.id !== resolvedMainId);
   return { main, archives };
 }
+
+/** Return true when a drag event carries external files/images rather than plain text or links. */
+export function hasDraggedFiles(
+  dataTransfer: { types?: ArrayLike<string> | null; files?: ArrayLike<File> | null } | null | undefined,
+): boolean {
+  if (!dataTransfer) return false;
+  if (dataTransfer.types && Array.from(dataTransfer.types).includes("Files")) return true;
+  return Boolean(dataTransfer.files && dataTransfer.files.length > 0);
+}
+
+/** Return true when a dragleave event actually exits the drop-zone container (avoiding child flicker). */
+export function isLeavingDropZone(
+  currentTarget: { contains(node: Node | null): boolean },
+  relatedTarget: EventTarget | null,
+): boolean {
+  if (!relatedTarget) return true;
+  if (typeof Node !== "undefined" && relatedTarget instanceof Node) {
+    return !currentTarget.contains(relatedTarget);
+  }
+  return true;
+}
+
+/** Return true when a native modal `<dialog open>` (e.g. ImageViewer, MemoryModal, ArchiveDrawer) is currently open. */
+export function hasOpenModalDialog(doc: Pick<Document, "querySelector"> | undefined = typeof document !== "undefined" ? document : undefined): boolean {
+  return Boolean(doc?.querySelector("dialog[open]"));
+}
