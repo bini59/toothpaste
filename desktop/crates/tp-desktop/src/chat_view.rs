@@ -905,6 +905,7 @@ pub fn render_chat_view(
 
     let web_hash = state.current_web_hash();
     let web_url = profile.map(|p| profile_web_url(p, Some(&web_hash)));
+    let copied_code_block_key = shell.copied_code_block.active_key();
 
     // Single main timeline (or read-only archived conversation)
     let thread_pane = render_thread_pane(
@@ -913,6 +914,7 @@ pub fn render_chat_view(
         composer_input,
         &shell.chat_rename_input,
         &theme,
+        copied_code_block_key,
         cx,
     );
 
@@ -922,6 +924,7 @@ pub fn render_chat_view(
             &shell.chat_btw_input,
             web_url.as_deref(),
             &theme,
+            copied_code_block_key,
             cx,
         )
     });
@@ -944,10 +947,16 @@ fn render_btw_side_panel(
     btw_input: &Entity<TextareaState>,
     web_url: Option<&str>,
     theme: &TpTheme,
+    copied_code_block_key: Option<&str>,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
     let btw = &state.btw;
+    let btw_scope = format!(
+        "btw:{}:{}",
+        btw.project_id.as_deref().unwrap_or("none"),
+        btw.session_seq
+    );
     let is_streaming = btw.live_turn.is_some();
     let can_send = btw.can_send();
 
@@ -1091,11 +1100,14 @@ fn render_btw_side_panel(
                 )
                 .child(render_markdown_body(
                     v_flex().w_full().min_w_0().gap_2(),
+                    &btw_scope,
                     "chat-btw-msg",
-                    idx,
+                    idx * 1000,
                     body_text,
                     web_url,
                     theme,
+                    copied_code_block_key,
+                    cx,
                 ))
                 .when(!is_user && !msg.failed && !body_text.trim().is_empty(), |col| {
                     col.child(
@@ -1195,11 +1207,14 @@ fn render_btw_side_panel(
                 } else {
                     render_markdown_body(
                         v_flex().w_full().min_w_0().gap_2(),
+                        &btw_scope,
                         "chat-btw-live-text",
                         0,
                         &live.text,
                         web_url,
                         theme,
+                        copied_code_block_key,
+                        cx,
                     )
                     .into_any_element()
                 }),
@@ -2064,6 +2079,7 @@ fn render_thread_pane(
     composer_input: &Entity<TextareaState>,
     rename_input: &Entity<InputState>,
     theme: &TpTheme,
+    copied_code_block_key: Option<&str>,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
@@ -2142,6 +2158,7 @@ fn render_thread_pane(
                     state,
                     web_url.as_deref(),
                     theme,
+                    copied_code_block_key,
                     cx,
                 ));
             }
@@ -2164,8 +2181,10 @@ fn render_thread_pane(
         timeline_content = timeline_content.child(render_live_turn_bubble(
             live,
             state.stopping,
+            state.selected_conversation_id.as_deref().unwrap_or("none"),
             web_url.as_deref(),
             theme,
+            copied_code_block_key,
             cx,
         ));
     }
@@ -2858,6 +2877,7 @@ fn render_chat_message(
     state: &ChatViewState,
     web_url: Option<&str>,
     theme: &TpTheme,
+    copied_code_block_key: Option<&str>,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
@@ -3005,7 +3025,17 @@ fn render_chat_message(
                 ),
         );
 
-    card = render_markdown_body(card, "chat-msg", msg_idx * 1000, body_text, web_url, theme);
+    card = render_markdown_body(
+        card,
+        state.selected_conversation_id.as_deref().unwrap_or("none"),
+        "chat-msg",
+        msg_idx * 1000,
+        body_text,
+        web_url,
+        theme,
+        copied_code_block_key,
+        cx,
+    );
 
     if !msg.attachments.is_empty() {
         let image_atts: Vec<&ChatAttachment> = msg.attachments.iter().filter(|a| a.image).collect();
@@ -3587,8 +3617,10 @@ pub fn render_image_viewer_modal(
 fn render_live_turn_bubble(
     live: &ChatLiveTurn,
     stopping: bool,
+    conv_scope: &str,
     web_url: Option<&str>,
     theme: &TpTheme,
+    copied_code_block_key: Option<&str>,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
@@ -3698,7 +3730,17 @@ fn render_live_turn_bubble(
                 .child("응답을 생성하고 있어요…"),
         );
     } else {
-        card = render_markdown_body(card, "chat-live", 0, &live.text, web_url, theme);
+        card = render_markdown_body(
+            card,
+            conv_scope,
+            "chat-live",
+            0,
+            &live.text,
+            web_url,
+            theme,
+            copied_code_block_key,
+            cx,
+        );
     }
 
     div()
@@ -3714,11 +3756,14 @@ fn render_live_turn_bubble(
 
 fn render_markdown_body(
     mut container: gpui_kit::Div,
+    scope: &str,
     id_prefix: &'static str,
     base_id: usize,
     source: &str,
     web_url: Option<&str>,
     theme: &TpTheme,
+    copied_code_block_key: Option<&str>,
+    cx: &mut Context<DesktopShell>,
 ) -> gpui_kit::Div {
     let palette = theme.palette;
     let segments = parse_markdown_segments(source);
@@ -3742,14 +3787,20 @@ fn render_markdown_body(
                 code,
                 is_html_artifact,
             } => {
-                let lang_label = language.unwrap_or_else(|| "code".to_string());
+                let lang_label = language
+                    .filter(|l| !l.trim().is_empty())
+                    .unwrap_or_else(|| "code".to_string());
                 let open_url = if is_html_artifact {
                     web_url.map(str::to_string)
                 } else {
                     None
                 };
                 let html_id: gpui_kit::SharedString = format!("{id_prefix}-html").into();
+                let copy_id: gpui_kit::SharedString = format!("{id_prefix}-copy").into();
                 let scroll_id: gpui_kit::SharedString = format!("{id_prefix}-code").into();
+                let copy_key = format!("{scope}:{id_prefix}-{elem_idx}");
+                let is_copied = copied_code_block_key == Some(copy_key.as_str());
+                let copy_text = code.clone();
                 container = container.child(
                     v_flex()
                         .min_w_0()
@@ -3762,6 +3813,7 @@ fn render_markdown_body(
                             h_flex()
                                 .justify_between()
                                 .items_center()
+                                .gap_2()
                                 .px_3p5()
                                 .py_1p5()
                                 .border_b_1()
@@ -3769,24 +3821,50 @@ fn render_markdown_body(
                                 .bg(palette.grey.s50)
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .font_family(theme.typography.mono_family.clone())
                                         .text_size(text_secondary_size())
                                         .font_semibold()
                                         .text_color(palette.text_muted)
                                         .child(lang_label),
                                 )
-                                .when_some(open_url, |row, url| {
-                                    row.child(
-                                        Button::new((html_id.clone(), elem_idx))
-                                            .link()
-                                            .small()
-                                            .icon(IconName::ExternalLink)
-                                            .label("HTML 아티팩트 · 웹에서 열기")
-                                            .on_click(move |_, _, cx| {
-                                                cx.open_url(&url);
-                                            }),
-                                    )
-                                }),
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .flex_shrink_0()
+                                        .when_some(open_url, |row, url| {
+                                            row.child(
+                                                Button::new((html_id.clone(), elem_idx))
+                                                    .link()
+                                                    .small()
+                                                    .icon(IconName::ExternalLink)
+                                                    .label("HTML 아티팩트 · 웹에서 열기")
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.open_url(&url);
+                                                    }),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new((copy_id, elem_idx))
+                                                .ghost()
+                                                .small()
+                                                .icon(if is_copied {
+                                                    IconName::Check
+                                                } else {
+                                                    IconName::Copy
+                                                })
+                                                .label(if is_copied { "복사됨" } else { "복사" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.copy_code_block(
+                                                        copy_key.clone(),
+                                                        copy_text.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                ),
                         )
                         .child(
                             div()

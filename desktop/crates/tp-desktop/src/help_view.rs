@@ -3,7 +3,7 @@ use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{text_badge_size, text_secondary_size};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Disableable as _, IconName, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, rems,
@@ -207,17 +207,30 @@ pub fn render_help_view(
         .p_5()
         .gap_4();
 
+    let copied_code_block_key = shell.copied_code_block.active_key();
     if st.show_all {
-        for sec in &st.sections {
-            doc_col = doc_col.child(render_guide_section_card(sec, &palette));
+        for (sec_idx, sec) in st.sections.iter().enumerate() {
+            doc_col = doc_col.child(render_guide_section_card(
+                sec_idx,
+                sec,
+                &theme,
+                copied_code_block_key,
+                cx,
+            ));
         }
-    } else if let Some(active_sec) = st
+    } else if let Some((sec_idx, active_sec)) = st
         .selected_slug
         .as_deref()
-        .and_then(|slug| st.sections.iter().find(|s| s.slug == slug))
-        .or_else(|| st.sections.first())
+        .and_then(|slug| st.sections.iter().enumerate().find(|(_, s)| s.slug == slug))
+        .or_else(|| st.sections.first().map(|s| (0, s)))
     {
-        doc_col = doc_col.child(render_guide_section_card(active_sec, &palette));
+        doc_col = doc_col.child(render_guide_section_card(
+            sec_idx,
+            active_sec,
+            &theme,
+            copied_code_block_key,
+            cx,
+        ));
     }
 
     v_flex()
@@ -244,7 +257,14 @@ pub fn render_help_view(
         .into_any_element()
 }
 
-fn render_guide_section_card(sec: &GuideSection, palette: &TpPalette) -> AnyElement {
+fn render_guide_section_card(
+    sec_idx: usize,
+    sec: &GuideSection,
+    theme: &TpTheme,
+    copied_code_block_key: Option<&str>,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let palette = &theme.palette;
     let mut col = v_flex()
         .w_full()
         .gap_2p5()
@@ -259,29 +279,78 @@ fn render_guide_section_card(sec: &GuideSection, palette: &TpPalette) -> AnyElem
                 .child(sec.heading.clone()),
         );
 
-    for seg in parse_markdown_segments(&sec.body) {
+    for (seg_idx, seg) in parse_markdown_segments(&sec.body).into_iter().enumerate() {
         match seg {
             MarkdownSegment::CodeBlock { language, code, .. } => {
+                let lang_label = language
+                    .filter(|l| !l.trim().is_empty())
+                    .unwrap_or_else(|| "code".to_string());
+                let copy_key = format!("help-code-{sec_idx}-{}-{seg_idx}", sec.slug);
+                let is_copied = copied_code_block_key == Some(copy_key.as_str());
+                let copy_text = code.clone();
+                let copy_id: SharedString =
+                    format!("help-code-copy-{sec_idx}-{}-{seg_idx}", sec.slug).into();
+                let scroll_id: SharedString =
+                    format!("help-code-body-{sec_idx}-{}-{seg_idx}", sec.slug).into();
                 col = col.child(
                     v_flex()
                         .w_full()
+                        .min_w_0()
                         .rounded_lg()
                         .border_1()
                         .border_color(palette.border)
-                        .bg(palette.grey.s50)
-                        .p_3()
-                        .gap_1()
-                        .when_some(language.filter(|l| !l.is_empty()), |b, lang| {
-                            b.child(
-                                div()
-                                    .text_size(rems(0.6875))
-                                    .font_semibold()
-                                    .text_color(palette.text_muted)
-                                    .child(lang),
-                            )
-                        })
+                        .bg(palette.grey.s100)
+                        .overflow_hidden()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_1p5()
+                                .border_b_1()
+                                .border_color(palette.border)
+                                .bg(palette.grey.s50)
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(theme.typography.mono_family.clone())
+                                        .text_size(rems(0.6875))
+                                        .font_semibold()
+                                        .text_color(palette.text_muted)
+                                        .child(lang_label),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .child(
+                                            Button::new(copy_id)
+                                                .ghost()
+                                                .small()
+                                                .icon(if is_copied {
+                                                    IconName::Check
+                                                } else {
+                                                    IconName::Copy
+                                                })
+                                                .label(if is_copied { "복사됨" } else { "복사" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.copy_code_block(
+                                                        copy_key.clone(),
+                                                        copy_text.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                ),
+                        )
                         .child(
                             div()
+                                .id(scroll_id)
+                                .p_3()
+                                .overflow_x_scrollbar()
+                                .font_family(theme.typography.mono_family.clone())
                                 .text_size(text_badge_size())
                                 .text_color(palette.text_main)
                                 .child(code),
