@@ -12,7 +12,7 @@ ticket-pilot (`bin/tp`, `web/`): ticket -> worktree + headless agent -> PR -> AI
 
 | 규칙 | 강제 장치 |
 |---|---|
-| `STAGE_ORDER`·CLI·네비게이션 ↔ `docs/guide.md` 동기화 | `tests/test_repo_invariants.py` (`test_guide_sync_with_stages_cli_and_navigation`) |
+| `STAGE_ORDER`·CLI·웹/데스크톱 네비게이션·채팅 기본 설정 ↔ `docs/guide.md` 동기화 | `tests/test_repo_invariants.py` (`test_guide_sync_with_stages_cli_and_navigation`, `check_desktop_nav_guide_sync`, `check_chat_defaults_guide_sync`) |
 | `prompts/automation_*.md` 금지 명령 차단(머지·push·배포·worktree 삭제) | `tests/test_repo_invariants.py` (`check_worktree_remove_prompt`) |
 | Python stdlib 전용 런타임 & 신규 파일 pyright strict | `tests/test_repo_invariants.py` (`check_stdlib_imports`, `check_pyright_config`) |
 | Python dead code(미사용 심볼) & 레거시 Orca 코드 금지 | `tests/test_repo_invariants.py` (`check_dead_python_symbols`, `check_no_legacy_orca`) |
