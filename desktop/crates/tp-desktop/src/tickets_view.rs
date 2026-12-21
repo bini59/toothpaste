@@ -1,7 +1,9 @@
 use crate::board_view::tone_to_pill;
 use crate::shell::{DesktopShell, NavRoute};
 use crate::theme::{TpPalette, TpTheme};
-use crate::ui::{format_relative_time, pill_badge, server_color_badge, text_secondary_size};
+use crate::ui::{
+    format_relative_time, pill_badge, server_color_badge, text_secondary_size, toggle_switch,
+};
 use chrono::Utc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -134,10 +136,10 @@ pub fn render_tickets_view(
 
     if scoped_project.is_some() {
         let inc = state.filter.include_done;
-        top_controls = top_controls.child(filter_chip(
+        top_controls = top_controls.child(toggle_switch(
             "tickets-include-done",
-            if inc { "완료 포함 ✓" } else { "완료 포함" },
             inc,
+            "완료 포함",
             &palette,
             cx.listener(|this, _, _, cx| {
                 this.tickets_state.filter.include_done = !this.tickets_state.filter.include_done;

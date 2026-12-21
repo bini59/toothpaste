@@ -2,7 +2,8 @@ use crate::shell::{DesktopShell, display_app_version};
 use crate::start_update_view::render_server_update_card;
 use crate::theme::{ThemePreference, TpPalette, TpTheme};
 use crate::ui::{
-    PillTone, format_relative_time, pill_badge, server_color_badge, text_secondary_size,
+    PillTone, SegmentedOption, format_relative_time, pill_badge, segmented_control,
+    server_color_badge, text_secondary_size, toggle_switch, toggle_switch_disabled,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
@@ -1594,16 +1595,18 @@ pub fn render_asana_connect_card(
     let aside = st.asana.as_ref().map(|_| {
         h_flex()
             .flex_wrap()
+            .items_center()
             .gap_2()
-            .child(
-                Button::new("asana-toggle-enabled")
-                    .secondary()
-                    .disabled(st.asana_busy)
-                    .label(if enabled { "Asana 사용 안 함" } else { "Asana 사용" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_asana_enabled(!enabled, cx);
-                    })),
-            )
+            .child(toggle_switch_disabled(
+                "asana-toggle-enabled",
+                enabled,
+                st.asana_busy,
+                if enabled { "Asana 사용" } else { "Asana 꺼짐" },
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.set_asana_enabled(!enabled, cx);
+                }),
+            ))
             .when(enabled && connected && !st.asana_replacing, |row| {
                 row.child(
                     Button::new("asana-replace")
@@ -2040,23 +2043,25 @@ pub fn render_skills_panel(
                         .child(
                             h_flex()
                                 .flex_wrap()
+                                .items_center()
                                 .gap_2()
-                                .child(
-                                    Button::new("skill-detail-toggle")
-                                        .secondary()
-                                        .disabled(st.skill_busy || rev_meta.is_none())
-                                        .label(if sk.enabled { "비활성화" } else { "활성화" })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.mutate_selected_skill(
-                                                &sk_toggle,
-                                                r1.as_deref(),
-                                                "toggle",
-                                                rev_meta.clone(),
-                                                None,
-                                                cx,
-                                            );
-                                        })),
-                                )
+                                .child(toggle_switch_disabled(
+                                    "skill-detail-toggle",
+                                    sk.enabled,
+                                    st.skill_busy || rev_meta.is_none(),
+                                    if sk.enabled { "활성" } else { "비활성" },
+                                    palette,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.mutate_selected_skill(
+                                            &sk_toggle,
+                                            r1.as_deref(),
+                                            "toggle",
+                                            rev_meta.clone(),
+                                            None,
+                                            cx,
+                                        );
+                                    }),
+                                ))
                                 .child(
                                     Button::new("skill-detail-delete")
                                         .secondary()
@@ -2522,20 +2527,16 @@ fn render_agent_fallback_card(
             "켜면 주 제공사가 쿨다운 중이거나 사용량이 임계치에 도달했을 때 아래 우선순위의 다음 제공사로 자동 전환해요."
                 .to_string(),
         ),
-        {
-            let btn = Button::new("global-agent-fallback-toggle")
-                .label(if enabled { "켜짐" } else { "꺼짐" });
-            let btn = if enabled {
-                btn.primary()
-            } else {
-                btn.secondary()
-            };
-            btn.on_click(cx.listener(move |this, _, _, cx| {
+        toggle_switch(
+            "global-agent-fallback-toggle",
+            enabled,
+            if enabled { "켜짐" } else { "꺼짐" },
+            palette,
+            cx.listener(move |this, _, _, cx| {
                 this.global_settings_state.draft.agent_fallback.enabled = !enabled;
                 cx.notify();
-            }))
-            .into_any_element()
-        },
+            }),
+        ),
         palette,
     ));
 
@@ -3078,24 +3079,33 @@ pub fn render_settings_view(
                     .child(setting_row(
                         "앱 테마",
                         Some("시스템 설정을 따르거나 라이트/다크로 고정해요.".to_string()),
-                        h_flex()
-                            .gap_2()
-                            .children([
-                                (ThemePreference::System, "시스템"),
-                                (ThemePreference::Light, "라이트"),
-                                (ThemePreference::Dark, "다크"),
-                            ].into_iter().map(|(tp, label)| {
-                                let btn = Button::new(format!("app-theme-{label}")).label(label);
-                                let btn = if pref == tp { btn.primary() } else { btn.secondary() };
-                                btn.on_click(cx.listener(move |this, _, window, cx| {
-                                    this.set_theme_preference(tp, window, cx);
-                                }))
-                            }))
-                            .into_any_element(),
+                        {
+                            let shell_weak = cx.entity().downgrade();
+                            segmented_control(
+                                "app-theme",
+                                &[
+                                    SegmentedOption::new(ThemePreference::System, "시스템"),
+                                    SegmentedOption::new(ThemePreference::Light, "라이트"),
+                                    SegmentedOption::new(ThemePreference::Dark, "다크"),
+                                ],
+                                &pref,
+                                palette,
+                                move |tp, _, window, cx| {
+                                    let _ = shell_weak.update(cx, |this, cx| {
+                                        this.set_theme_preference(tp, window, cx);
+                                    });
+                                },
+                            )
+                        },
                         palette,
                     )),
                 )
                 .when(st.config.is_some(), |col| {
+                    let server_theme_key = match server_theme.as_str() {
+                        "light" => "light",
+                        "dark" => "dark",
+                        _ => "auto",
+                    };
                     col.child(
                         section_card(
                             "서버 웹 대시보드 테마",
@@ -3106,22 +3116,26 @@ pub fn render_settings_view(
                         .child(setting_row(
                             "기본 테마",
                             None,
-                            h_flex()
-                                .gap_2()
-                                .children([
-                                    ("auto", "auto (시스템)"),
-                                    ("light", "light"),
-                                    ("dark", "dark"),
-                                ].into_iter().map(|(id, label)| {
-                                    let val = id.to_string();
-                                    let btn = Button::new(format!("srv-theme-{id}")).label(label);
-                                    let btn = if server_theme == id { btn.primary() } else { btn.secondary() };
-                                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.global_settings_state.draft.theme = val.clone();
-                                        cx.notify();
-                                    }))
-                                }))
-                                .into_any_element(),
+                            {
+                                let shell_weak = cx.entity().downgrade();
+                                segmented_control(
+                                    "srv-theme",
+                                    &[
+                                        SegmentedOption::new("auto", "auto (시스템)"),
+                                        SegmentedOption::new("light", "light"),
+                                        SegmentedOption::new("dark", "dark"),
+                                    ],
+                                    &server_theme_key,
+                                    palette,
+                                    move |id, _, _, cx| {
+                                        let _ = shell_weak.update(cx, |this, cx| {
+                                            this.global_settings_state.draft.theme =
+                                                id.to_string();
+                                            cx.notify();
+                                        });
+                                    },
+                                )
+                            },
                             palette,
                         )),
                     )
@@ -3162,37 +3176,29 @@ pub fn render_settings_view(
                             "연결된 모든 서버에서 최소 중요도(push_min_priority) 이상인 새 알림과 미읽음 채팅이 오면 OS 알림을 띄우고, 클릭 시 해당 서버·화면으로 바로 이동해요."
                                 .to_string(),
                         ),
-                        {
-                            let btn = Button::new("desktop-native-notifications")
-                                .label(if native_notif_on { "켜짐" } else { "꺼짐" });
-                            let btn = if native_notif_on {
-                                btn.primary()
-                            } else {
-                                btn.secondary()
-                            };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                        toggle_switch(
+                            "desktop-native-notifications",
+                            native_notif_on,
+                            if native_notif_on { "켜짐" } else { "꺼짐" },
+                            palette,
+                            cx.listener(move |this, _, _, cx| {
                                 this.set_native_notifications_enabled(!native_notif_on, cx);
-                            }))
-                            .into_any_element()
-                        },
+                            }),
+                        ),
                         palette,
                     ))
                     .child(setting_row(
                         tray_label,
                         Some(tray_desc.to_string()),
-                        {
-                            let btn = Button::new("desktop-minimize-to-tray")
-                                .label(if tray_on { "켜짐" } else { "꺼짐" });
-                            let btn = if tray_on {
-                                btn.primary()
-                            } else {
-                                btn.secondary()
-                            };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                        toggle_switch(
+                            "desktop-minimize-to-tray",
+                            tray_on,
+                            if tray_on { "켜짐" } else { "꺼짐" },
+                            palette,
+                            cx.listener(move |this, _, _, cx| {
                                 this.set_minimize_to_tray(!tray_on, cx);
-                            }))
-                            .into_any_element()
-                        },
+                            }),
+                        ),
                         palette,
                     )),
                 )
@@ -3207,24 +3213,34 @@ pub fn render_settings_view(
                         .child(setting_row(
                             "최소 중요도",
                             Some("기본값은 조치 필요 이상이에요.".to_string()),
-                            h_flex()
-                                .gap_2()
-                                .children([
-                                    (NotificationPriority::Info, "모든 알림 (정보 이상)"),
-                                    (NotificationPriority::Action, "조치 필요 이상"),
-                                    (NotificationPriority::Urgent, "긴급만"),
-                                ].into_iter().map(|(p, label)| {
-                                    let btn = Button::new(format!("notif-prio-{label}")).label(label);
-                                    let btn = if cur == p { btn.primary() } else { btn.secondary() };
-                                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.global_settings_state.draft.notifications =
-                                            Some(tp_core::NotificationsGlobalConf {
-                                                push_min_priority: Some(p),
-                                            });
-                                        cx.notify();
-                                    }))
-                                }))
-                                .into_any_element(),
+                            {
+                                let shell_weak = cx.entity().downgrade();
+                                segmented_control(
+                                    "notif-prio",
+                                    &[
+                                        SegmentedOption::new(
+                                            NotificationPriority::Info,
+                                            "모든 알림 (정보 이상)",
+                                        ),
+                                        SegmentedOption::new(
+                                            NotificationPriority::Action,
+                                            "조치 필요 이상",
+                                        ),
+                                        SegmentedOption::new(NotificationPriority::Urgent, "긴급만"),
+                                    ],
+                                    &cur,
+                                    palette,
+                                    move |p, _, _, cx| {
+                                        let _ = shell_weak.update(cx, |this, cx| {
+                                            this.global_settings_state.draft.notifications =
+                                                Some(tp_core::NotificationsGlobalConf {
+                                                    push_min_priority: Some(p),
+                                                });
+                                            cx.notify();
+                                        });
+                                    },
+                                )
+                            },
                             palette,
                         )),
                     )
@@ -3318,16 +3334,16 @@ pub fn render_settings_view(
                         setting_row(
                             "Asana 쓰기 허용",
                             Some("끄면 채팅·티켓 에이전트가 Asana를 읽기 전용으로만 써요.".to_string()),
-                            {
-                                let btn = Button::new("global-asana-write-toggle")
-                                    .label(if asana_write { "허용됨" } else { "읽기 전용" });
-                                let btn = if asana_write { btn.primary() } else { btn.secondary() };
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                            toggle_switch(
+                                "global-asana-write-toggle",
+                                asana_write,
+                                if asana_write { "허용됨" } else { "읽기 전용" },
+                                palette,
+                                cx.listener(move |this, _, _, cx| {
                                     this.global_settings_state.draft.agent_asana_write = !asana_write;
                                     cx.notify();
-                                }))
-                                .into_any_element()
-                            },
+                                }),
+                            ),
                             palette,
                         ),
                     ],
@@ -4102,16 +4118,16 @@ pub fn render_settings_view(
             .child(setting_row(
                 "정원사 자동화 활성화",
                 Some("켜면 각 레포 설정에서 개별적으로 켠 레포만 주기적으로 분석해요.".to_string()),
-                {
-                    let btn = Button::new("global-garden-toggle")
-                        .label(if enabled { "켜짐" } else { "꺼짐" });
-                    let btn = if enabled { btn.primary() } else { btn.secondary() };
-                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                toggle_switch(
+                    "global-garden-toggle",
+                    enabled,
+                    if enabled { "켜짐" } else { "꺼짐" },
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
                         this.global_settings_state.draft.garden.enabled = !enabled;
                         cx.notify();
-                    }))
-                    .into_any_element()
-                },
+                    }),
+                ),
                 palette,
             ))
             .into_any_element()
@@ -4139,16 +4155,16 @@ pub fn render_settings_view(
                     .child(setting_row(
                         "새 릴리즈 자동 적용",
                         None,
-                        {
-                            let btn = Button::new("global-update-auto")
-                                .label(if auto_upd { "켜짐" } else { "꺼짐" });
-                            let btn = if auto_upd { btn.primary() } else { btn.secondary() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                        toggle_switch(
+                            "global-update-auto",
+                            auto_upd,
+                            if auto_upd { "켜짐" } else { "꺼짐" },
+                            palette,
+                            cx.listener(move |this, _, _, cx| {
                                 this.global_settings_state.draft.update.auto = !auto_upd;
                                 cx.notify();
-                            }))
-                            .into_any_element()
-                        },
+                            }),
+                        ),
                         palette,
                     ))
                     .child(setting_row(
@@ -4533,18 +4549,19 @@ fn render_lan_and_cors_card(
                     .gap_2()
                     .items_center()
                     .child(div().flex_1().child(Input::new(&st.inputs.lan_org)))
-                    .child(
-                        Button::new("lan-toggle-share")
-                            .primary()
-                            .loading(st.lan_busy)
-                            .label(if lan.enabled { "공유 끄기" } else { "공유 켜기" })
-                            .on_click(cx.listener({
-                                let next = !lan.enabled;
-                                move |this, _, _, cx| {
-                                    this.save_lan_share(next, cx);
-                                }
-                            })),
-                    )
+                    .child(toggle_switch_disabled(
+                        "lan-toggle-share",
+                        lan.enabled,
+                        st.lan_busy,
+                        if lan.enabled { "공유 켜짐" } else { "공유 꺼짐" },
+                        palette,
+                        cx.listener({
+                            let next = !lan.enabled;
+                            move |this, _, _, cx| {
+                                this.save_lan_share(next, cx);
+                            }
+                        }),
+                    ))
                     .into_any_element(),
                 palette,
             ));

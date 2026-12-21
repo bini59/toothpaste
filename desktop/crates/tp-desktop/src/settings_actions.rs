@@ -68,6 +68,7 @@ impl DesktopShell {
                 .cloned()
                 .unwrap_or_default();
             self.project_settings_state.repo_draft = orig.clone();
+            self.project_settings_state.prefer_local_checks = false;
             self.project_settings_state
                 .inputs
                 .sync_from_repo(&orig, window, cx);
@@ -177,6 +178,7 @@ impl DesktopShell {
             self.project_settings_state.project_id = project_id.to_string();
             self.project_settings_state.project_synced = false;
             self.project_settings_state.repo_synced = false;
+            self.project_settings_state.prefer_local_checks = false;
             self.project_settings_state.save_flow.reset();
             self.project_settings_state.confirm_delete = false;
             self.project_settings_state.delete_error = None;
@@ -257,6 +259,7 @@ impl DesktopShell {
         if self.project_settings_state.selected_repo != repo {
             self.project_settings_state.selected_repo = repo.to_string();
             self.project_settings_state.repo_synced = false;
+            self.project_settings_state.prefer_local_checks = false;
             self.project_settings_state.repo_info = None;
             self.project_settings_state.save_flow.reset();
             self.project_settings_state
@@ -495,6 +498,7 @@ impl DesktopShell {
                     .cloned()
                     .unwrap_or_default();
                 self.project_settings_state.repo_draft = orig.clone();
+                self.project_settings_state.prefer_local_checks = false;
                 self.project_settings_state
                     .inputs
                     .sync_from_repo(&orig, window, cx);

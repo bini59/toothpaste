@@ -3,7 +3,7 @@ use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
     PillTone, format_relative_time, pill_badge, server_color_badge, text_badge_size,
-    text_secondary_size,
+    text_secondary_size, toggle_switch, toggle_switch_disabled,
 };
 use chrono::{DateTime, Local, Utc};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -918,22 +918,20 @@ fn render_routine_list(
                                 .gap_2()
                                 .max_w_full()
                                 .min_w_0()
-                                .child(
-                                    Button::new(gpui_kit::SharedString::from(format!(
-                                        "rt-toggle-{}",
-                                        r.id
-                                    )))
-                                    .when(r.enabled, |b| b.primary())
-                                    .disabled(busy)
-                                    .label(if r.enabled { "ON" } else { "OFF" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                .child(toggle_switch_disabled(
+                                    gpui_kit::SharedString::from(format!("rt-toggle-{}", r.id)),
+                                    r.enabled,
+                                    busy,
+                                    if r.enabled { "활성" } else { "꺼짐" },
+                                    palette,
+                                    cx.listener(move |this, _, _, cx| {
                                         this.toggle_routine_enabled(
                                             rid_toggle.clone(),
                                             !enabled,
                                             cx,
                                         );
-                                    })),
-                                )
+                                    }),
+                                ))
                                 .child(
                                     Button::new(gpui_kit::SharedString::from(format!(
                                         "rt-run-{}",
@@ -1221,18 +1219,19 @@ fn render_routine_detail(
                         .gap_2()
                         .max_w_full()
                         .min_w_0()
-                        .child(
-                            Button::new("rt-detail-toggle")
-                                .when(routine.enabled, |b| b.primary())
-                                .disabled(busy)
-                                .label(if routine.enabled { "활성 ON" } else { "활성 OFF" })
-                                .on_click(cx.listener({
-                                    let id = rid.clone();
-                                    move |this, _, _, cx| {
-                                        this.toggle_routine_enabled(id.clone(), !enabled, cx);
-                                    }
-                                })),
-                        )
+                        .child(toggle_switch_disabled(
+                            "rt-detail-toggle",
+                            routine.enabled,
+                            busy,
+                            if routine.enabled { "활성" } else { "꺼짐" },
+                            palette,
+                            cx.listener({
+                                let id = rid.clone();
+                                move |this, _, _, cx| {
+                                    this.toggle_routine_enabled(id.clone(), !enabled, cx);
+                                }
+                            }),
+                        ))
                         .child(
                             Button::new("rt-detail-run")
                                 .disabled(busy || routine.running)
@@ -1973,15 +1972,16 @@ fn render_routine_builder(
                         .text_color(palette.text_main)
                         .child("자동화 설정 초안"),
                 )
-                .child(
-                    Button::new("rf-enabled-toggle")
-                        .when(fields.enabled, |b| b.primary())
-                        .label(if fields.enabled { "활성화 ON" } else { "활성화 OFF" })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.automations_state.form.enabled = !this.automations_state.form.enabled;
-                            cx.notify();
-                        })),
-                ),
+                .child(toggle_switch(
+                    "rf-enabled-toggle",
+                    fields.enabled,
+                    if fields.enabled { "활성" } else { "꺼짐" },
+                    palette,
+                    cx.listener(|this, _, _, cx| {
+                        this.automations_state.form.enabled = !this.automations_state.form.enabled;
+                        cx.notify();
+                    }),
+                )),
         )
         .when_some(state.builder_notice.as_ref(), |col, msg| {
             col.child(
