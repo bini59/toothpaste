@@ -181,6 +181,25 @@ def post_clone(req, body):
     return req._send(200, onboard.start_clone(body.get("github"), body.get("name")))
 
 
+def post_create_repo(req, body):
+    if not isinstance(body, dict):
+        return req._send(400, {"error": "요청 본문이 올바르지 않아요"})
+    unknown = sorted(set(body) - onboard.CREATE_REPO_OPTIONS)
+    if unknown:
+        return req._send(400, {"error": f"허용되지 않은 옵션이에요: {', '.join(unknown)}"})
+    try:
+        result = onboard.create_repo(
+            body.get("name"),
+            owner=body.get("owner"),
+            description=body.get("description"),
+            private=body["private"] if "private" in body else True,
+            init_readme=body["init_readme"] if "init_readme" in body else False,
+        )
+    except onboard.OnboardError as e:
+        return req._send(e.status, {"error": str(e)})
+    return req._send(200, result)
+
+
 def post_notion_connect(req, _body):
     origin = req.headers.get("Origin")
     if not lan.origin_ok(origin, req.headers.get("Host")):
