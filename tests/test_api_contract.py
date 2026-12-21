@@ -1,15 +1,19 @@
-"""Automated Backend<->Frontend API contract tests (TOOTHPASTE-300)."""
+"""Automated Backend<->Frontend & Desktop(tp-core) API contract tests (TOOTHPASTE-300, TOOTHPASTE-541)."""
 from __future__ import annotations
 
+import ast
 import http.client
+import inspect
 import json
 import os
 import re
 import tempfile
+import textwrap
 import threading
 import unittest
 from contextlib import closing
 from dataclasses import dataclass
+from enum import StrEnum
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -20,7 +24,7 @@ from ticket_pilot import runtime
 from ticket_pilot.storage import config_io
 from ticket_pilot.storage import db as storage_db
 from ticket_pilot.gardener import common as gardener_common
-from ticket_pilot.http_api import operations
+from ticket_pilot.http_api import connections, operations, routes
 from ticket_pilot.storage import connection
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -29,6 +33,18 @@ CHAT_TYPES_TS = ROOT / "web" / "src" / "views" / "chat" / "types.ts"
 TIMELINE_TSX = ROOT / "web" / "src" / "views" / "blocked" / "Timeline.tsx"
 LIB_TS = ROOT / "web" / "src" / "lib.ts"
 STAGE_BADGE_TSX = ROOT / "web" / "src" / "components" / "StageBadge.tsx"
+
+TP_CORE_SRC = ROOT / "desktop" / "crates" / "tp-core" / "src"
+TP_DESKTOP_SRC = ROOT / "desktop" / "crates" / "tp-desktop" / "src"
+TP_CORE_TYPES_RS = TP_CORE_SRC / "types.rs"
+TP_CORE_BOARD_RS = TP_CORE_SRC / "board.rs"
+TP_CORE_MONITORING_RS = TP_CORE_SRC / "monitoring.rs"
+TP_CORE_RELEASE_RS = TP_CORE_SRC / "release.rs"
+TP_CORE_AUTOMATIONS_RS = TP_CORE_SRC / "automations.rs"
+TP_CORE_GARDENER_RS = TP_CORE_SRC / "gardener.rs"
+TP_CORE_SETTINGS_RS = TP_CORE_SRC / "settings.rs"
+TP_CORE_CLIENT_RS = TP_CORE_SRC / "client.rs"
+TP_DESKTOP_START_VIEW_RS = TP_DESKTOP_SRC / "start_update_view.rs"
 
 
 def _strip_ts_comments(source: str) -> str:
@@ -989,6 +1005,584 @@ class ContractValidatorNegativeSelfTest(unittest.TestCase):
 
         ts_stages = set(extract_ts_string_union(self.reg.types["Stage"]))
         self.assertNotEqual(ts_stages - {"open"}, {s.value for s in domain.Stage})
+
+    def test_rejects_desktop_enum_drift_and_client_param_mistakes(self):
+        # 1. Enum drift in define_domain_enum!
+        orig_types_rs = TP_CORE_TYPES_RS.read_text(encoding="utf-8")
+        bad_types_rs = orig_types_rs.replace(
+            'Changes => "changes"',
+            'RequestChanges => "request_changes"',
+        )
+        self.assertNotEqual(bad_types_rs, orig_types_rs)
+        verdicts = extract_rust_macro_domain_enum(bad_types_rs, "ReviewVerdict")
+        self.assertNotEqual(set(verdicts), {e.value for e in domain.ReviewVerdict})
+
+        # 2. PR #429 finding 79: fetch_repo_check_log sending run_id/idx instead of run/name
+        orig_client_rs = TP_CORE_CLIENT_RS.read_text(encoding="utf-8")
+        bad_client_rs = orig_client_rs.replace(
+            'let mut params = vec![("run", run_str.as_str())];\n        if let Some(check_name) = name.filter(|s| !s.is_empty()) {\n            params.push(("name", check_name));\n        }',
+            'let params = vec![("run_id", run_str.as_str()), ("idx", "0")];',
+        )
+        self.assertNotEqual(bad_client_rs, orig_client_rs)
+        errs = validate_tp_client_routes_and_params(bad_client_rs)
+        self.assertTrue(
+            any("fetch_repo_check_log" in e and "run_id" in e and "idx" in e for e in errs),
+            errs,
+        )
+
+        # 3. PR #429 finding 79: fetch_agent_instruction_file / save_agent_instruction_file missing `file`
+        bad_inst_client = orig_client_rs.replace(
+            'params.push(("file", file));',
+            "",
+        ).replace(
+            '"file": file,',
+            "",
+        )
+        self.assertNotEqual(bad_inst_client, orig_client_rs)
+        inst_errs = validate_tp_client_parameter_contracts(bad_inst_client)
+        self.assertTrue(any("fetch_agent_instruction_file" in e and "file" in e for e in inst_errs), inst_errs)
+        self.assertTrue(any("save_agent_instruction_file" in e and "file" in e for e in inst_errs), inst_errs)
+
+        # 4. PR #429 finding 80: start_update_view checking workspace.is_some() instead of is_ready()
+        orig_start_rs = TP_DESKTOP_START_VIEW_RS.read_text(encoding="utf-8")
+        bad_start_rs = orig_start_rs.replace(
+            "a.is_ready()",
+            "a.workspace.is_some()",
+        )
+        self.assertNotEqual(bad_start_rs, orig_start_rs)
+        self.assertTrue(
+            any("is_ready" in e for e in validate_desktop_empty_string_guards(
+                TP_CORE_SETTINGS_RS.read_text(encoding="utf-8"),
+                bad_start_rs,
+            ))
+        )
+
+
+def _strip_rust_comments(source: str) -> str:
+    """Remove // and /* ... */ comments while keeping string/raw-string/char literals intact."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        # Raw string literal: r"...", r#"..."#, r##"..."##
+        if ch == "r" and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")):
+            j = i + 1
+            while j < n and source[j] == "#":
+                j += 1
+            if j < n and source[j] == '"':
+                hashes = j - (i + 1)
+                end_delim = '"' + ("#" * hashes)
+                end = source.find(end_delim, j + 1)
+                stop = n if end == -1 else end + len(end_delim)
+                out.append(source[i:stop])
+                i = stop
+                continue
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = source[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(source[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == '"':
+                    break
+            continue
+        if ch == "'":
+            # Char literal ('a', '"', '{', '\n') vs lifetime ('a)
+            if i + 2 < n and source[i + 1] == "\\":
+                end = source.find("'", i + 3)
+                if end != -1 and end - i <= 10:
+                    out.append(source[i : end + 1])
+                    i = end + 1
+                    continue
+            if i + 2 < n and source[i + 2] == "'":
+                out.append(source[i : i + 3])
+                i += 3
+                continue
+        if ch == "/" and i + 1 < n:
+            nxt = source[i + 1]
+            if nxt == "/":
+                while i < n and source[i] != "\n":
+                    i += 1
+                continue
+            if nxt == "*":
+                end = source.find("*/", i + 2)
+                i = n if end == -1 else end + 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _find_rust_braced_block(clean: str, start: int) -> tuple[int, int]:
+    open_idx = clean.index("{", start)
+    depth = 0
+    i = open_idx
+    n = len(clean)
+    while i < n:
+        ch = clean[i]
+        if ch == "r" and (i == 0 or not (clean[i - 1].isalnum() or clean[i - 1] == "_")):
+            j = i + 1
+            while j < n and clean[j] == "#":
+                j += 1
+            if j < n and clean[j] == '"':
+                hashes = j - (i + 1)
+                end_delim = '"' + ("#" * hashes)
+                end = clean.find(end_delim, j + 1)
+                i = n if end == -1 else end + len(end_delim)
+                continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if clean[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if clean[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'":
+            if i + 2 < n and clean[i + 1] == "\\":
+                end = clean.find("'", i + 3)
+                if end != -1 and end - i <= 10:
+                    i = end + 1
+                    continue
+            if i + 2 < n and clean[i + 2] == "'":
+                i += 3
+                continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return open_idx, i
+        i += 1
+    raise ValueError(f"Unmatched '{{' at offset {start}")
+
+
+def extract_rust_macro_domain_enum(source: str, enum_name: str) -> list[str]:
+    clean = _strip_rust_comments(source)
+    m = re.search(rf"\bpub\s+enum\s+{re.escape(enum_name)}\s*\{{", clean)
+    if not m:
+        raise ValueError(f"Could not find macro domain enum {enum_name}")
+    open_idx, close_idx = _find_rust_braced_block(clean, m.start())
+    body = clean[open_idx + 1 : close_idx]
+    return re.findall(r'\b[A-Za-z_][A-Za-z0-9_]*\s*=>\s*"([^"]+)"', body)
+
+
+def extract_rust_serde_enum(source: str, enum_name: str) -> list[str]:
+    clean = _strip_rust_comments(source)
+    m = re.search(rf"(?:#\[[^\]]*\]\s*)*pub\s+enum\s+{re.escape(enum_name)}\s*\{{", clean)
+    if not m:
+        raise ValueError(f"Could not find serde enum {enum_name}")
+    attrs = m.group(0)
+    rename_m = re.search(r'rename_all\s*=\s*"([^"]+)"', attrs)
+    rename_all = rename_m.group(1) if rename_m else None
+    open_idx, close_idx = _find_rust_braced_block(clean, m.end() - 1)
+    body = clean[open_idx + 1 : close_idx]
+    values: list[str] = []
+    for line in body.split(","):
+        item = line.strip()
+        if not item:
+            continue
+        explicit = re.search(r'#\[serde\([^)]*rename\s*=\s*"([^"]+)"', item)
+        ident_part = re.sub(r"#\[[^\]]*\]", "", item).strip()
+        if not ident_part:
+            continue
+        if explicit:
+            values.append(explicit.group(1))
+            continue
+        variant = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", ident_part)
+        if not variant:
+            continue
+        name = variant.group(1)
+        if rename_all == "snake_case":
+            values.append(re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower())
+        elif rename_all == "lowercase":
+            values.append(name.lower())
+        elif rename_all == "kebab-case":
+            values.append(re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower())
+        elif rename_all == "SCREAMING_SNAKE_CASE":
+            values.append(re.sub(r"(?<!^)(?=[A-Z])", "_", name).upper())
+        else:
+            values.append(name)
+    return values
+
+
+def extract_rust_str_array_const(source: str, const_name: str) -> list[str]:
+    clean = _strip_rust_comments(source)
+    m = re.search(rf"pub\s+const\s+{re.escape(const_name)}\b[^=]*=\s*&\[(.*?)\];", clean, re.S)
+    if not m:
+        raise ValueError(f"Could not find const array {const_name}")
+    return re.findall(r'"([^"]+)"', m.group(1))
+
+
+def extract_rust_tuple_keys_const(source: str, const_name: str) -> list[str]:
+    clean = _strip_rust_comments(source)
+    m = re.search(rf"pub\s+const\s+{re.escape(const_name)}\b[^=]*=\s*&\[(.*?)\];", clean, re.S)
+    if not m:
+        raise ValueError(f"Could not find const tuple array {const_name}")
+    return re.findall(r'\(\s*"([^"]+)"\s*,', m.group(1))
+
+
+def extract_rust_review_verdict_filters(source: str) -> list[str]:
+    clean = _strip_rust_comments(source)
+    m = re.search(r"pub\s+const\s+REVIEW_VERDICT_FILTERS\b[^=]*=\s*&\[(.*?)\];", clean, re.S)
+    if not m:
+        raise ValueError("Could not find REVIEW_VERDICT_FILTERS")
+    return re.findall(r"Some\(\s*ReviewVerdict::([A-Za-z_][A-Za-z0-9_]*)\s*\)", m.group(1))
+
+
+def _extract_python_handler_query_keys(handler) -> set[str]:
+    src = textwrap.dedent(inspect.getsource(handler))
+    tree = ast.parse(src)
+    query_vars: set[str] = {"q", "qs", "query", "params"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            if isinstance(node.value.func, ast.Attribute) and node.value.func.attr == "query":
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        query_vars.add(target.id)
+
+    def _is_query_expr(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Name) and expr.id in query_vars:
+            return True
+        return (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "query"
+        )
+
+    keys: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name) and fn.id.startswith("_query_") and len(node.args) >= 2:
+                if isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                    keys.add(node.args[1].value)
+            if isinstance(fn, ast.Attribute) and fn.attr == "get" and node.args:
+                if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    if _is_query_expr(fn.value):
+                        keys.add(node.args[0].value)
+        elif isinstance(node, ast.Subscript) and _is_query_expr(node.value):
+            slc = node.slice
+            if isinstance(slc, ast.Constant) and isinstance(slc.value, str):
+                keys.add(slc.value)
+        elif isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.In):
+            if _is_query_expr(node.comparators[0]):
+                if isinstance(node.left, ast.Constant) and isinstance(node.left.value, str):
+                    keys.add(node.left.value)
+    return keys
+
+
+def extract_tp_client_methods(client_rs: str) -> dict[str, str]:
+    clean = _strip_rust_comments(client_rs)
+    fn_re = re.compile(r"\bpub\s+async\s+fn\s+(\w+)\s*\(")
+    methods: dict[str, str] = {}
+    for impl_m in re.finditer(r"\bimpl\s+TpClient\s*\{", clean):
+        open_idx, close_idx = _find_rust_braced_block(clean, impl_m.start())
+        body = clean[open_idx + 1 : close_idx]
+        for m in fn_re.finditer(body):
+            name = m.group(1)
+            fn_open, fn_close = _find_rust_braced_block(body, m.end())
+            methods[name] = body[fn_open + 1 : fn_close]
+    return methods
+
+
+def validate_tp_client_routes_and_params(client_rs: str) -> list[str]:
+    methods = extract_tp_client_methods(client_rs)
+    verb_map = {
+        "get_json": "GET",
+        "open_sse": "GET",
+        "delete_json": "DELETE",
+        "post_json": "POST",
+        "post_json_with_origin": "POST",
+        "post_config_json": "POST",
+        "put_json": "PUT",
+    }
+    errors: list[str] = []
+    for name, chunk in methods.items():
+        qkeys_in_fn: set[str] = set()
+        for qm in re.finditer(r"format_query_path\([^,]+,\s*&\[([^\]]*)\]", chunk, re.S):
+            qkeys_in_fn.update(re.findall(r'\(\s*"([a-zA-Z0-9_]+)"', qm.group(1)))
+        for vm in re.finditer(r"params\s*=\s*vec!\[([^\]]*)\]", chunk, re.S):
+            qkeys_in_fn.update(re.findall(r'\(\s*"([a-zA-Z0-9_]+)"', vm.group(1)))
+        for pm in re.finditer(r'params\.push\(\(\s*"([a-zA-Z0-9_]+)"', chunk):
+            qkeys_in_fn.add(pm.group(1))
+        has_dynamic_query = "format_query_path" in chunk
+
+        calls: list[tuple[str, str, bool, set[str]]] = []
+        for cm in re.finditer(
+            r"self\s*\.\s*(get_json|open_sse|delete_json|post_json|post_json_with_origin|post_config_json|put_json)"
+            r"(?:::<[^>]+>)?\s*\(([^;]+)",
+            chunk,
+        ):
+            verb = verb_map[cm.group(1)]
+            args = cm.group(2)
+            direct = re.search(r'"(/api/[^"]+)"', args)
+            if direct:
+                raw_p = direct.group(1)
+                base, sep, qs = raw_p.partition("?")
+                keys = {kv.split("=", 1)[0] for kv in qs.split("&") if kv} if sep else set()
+                calls.append((verb, base, bool(sep), keys))
+            elif re.search(r"\bpath\b", args):
+                for raw_p in re.findall(r'"(/api/[^"]+)"', chunk):
+                    base, sep, qs = raw_p.partition("?")
+                    keys = set(qkeys_in_fn)
+                    if sep:
+                        keys.update(kv.split("=", 1)[0] for kv in qs.split("&") if kv)
+                    calls.append((verb, base, bool(sep) or has_dynamic_query, keys))
+        for bm in re.finditer(
+            r"self\s*\.\s*build_request\(\s*Method::(GET|POST|PUT|DELETE)\s*,\s*([^,)]+)",
+            chunk,
+        ):
+            verb, path_arg = bm.group(1), bm.group(2).strip()
+            lit_m = re.fullmatch(r'"(/api/[^"]+)"', path_arg)
+            if lit_m:
+                raw_p = lit_m.group(1)
+                base, sep, qs = raw_p.partition("?")
+                keys = {kv.split("=", 1)[0] for kv in qs.split("&") if kv} if sep else set()
+                calls.append((verb, base, bool(sep), keys))
+            elif path_arg == "path":
+                for raw_p in re.findall(r'"(/api/[^"]+)"', chunk):
+                    base, sep, qs = raw_p.partition("?")
+                    keys = set(qkeys_in_fn)
+                    if sep:
+                        keys.update(kv.split("=", 1)[0] for kv in qs.split("&") if kv)
+                    calls.append((verb, base, bool(sep) or has_dynamic_query, keys))
+
+        for verb, base, has_q, keys in calls:
+            if "{tool}" in base:
+                tools = ("codex",) if verb == "GET" else ("claude", "codex", "agy")
+                targets = [base.replace("{tool}", t) for t in tools]
+            else:
+                targets = [base]
+            for path in targets:
+                route = routes.ROUTES.get(verb, {}).get(path)
+                if route is None:
+                    errors.append(f"TpClient::{name}: unknown route {verb} {path}")
+                    continue
+                if route.query is routes.Query.EXACT and has_q:
+                    errors.append(
+                        f"TpClient::{name}: {verb} {path} is Query.EXACT but sends query {sorted(keys)}"
+                    )
+                if route.query is routes.Query.REQUIRED and not has_q:
+                    errors.append(
+                        f"TpClient::{name}: {verb} {path} is Query.REQUIRED but sends no query"
+                    )
+                if keys and verb in ("GET", "DELETE"):
+                    accepted = _extract_python_handler_query_keys(route.handler)
+                    unknown = keys - accepted
+                    if unknown:
+                        errors.append(
+                            f"TpClient::{name}: {verb} {path} sends unknown query param(s) "
+                            f"{sorted(unknown)} (handler accepts {sorted(accepted)})"
+                        )
+    return errors
+
+
+def validate_tp_client_parameter_contracts(client_rs: str) -> list[str]:
+    """Verify exact query/body parameter contracts for endpoints with prior mismatches."""
+    methods = extract_tp_client_methods(client_rs)
+    errors: list[str] = []
+
+    check_log = methods.get("fetch_repo_check_log", "")
+    if '"run"' not in check_log or '"name"' not in check_log:
+        errors.append('TpClient::fetch_repo_check_log must send query params "run" and "name"')
+    if '"run_id"' in check_log or '"idx"' in check_log:
+        errors.append('TpClient::fetch_repo_check_log must not send legacy "run_id" or "idx" params')
+
+    get_inst = methods.get("fetch_agent_instruction_file", "")
+    if '"file"' not in get_inst:
+        errors.append('TpClient::fetch_agent_instruction_file must send query param "file"')
+
+    save_inst = methods.get("save_agent_instruction_file", "")
+    for key in ("file", "content", "revision"):
+        if f'"{key}"' not in save_inst:
+            errors.append(f'TpClient::save_agent_instruction_file must send body field "{key}"')
+
+    lan_me = methods.get("lan_me", "")
+    if "me.local" not in lan_me or "me.login" not in lan_me or "is_empty()" not in lan_me:
+        errors.append(
+            "TpClient::lan_me must handle HTTP 200 responses by checking me.local or non-empty me.login"
+        )
+    return errors
+
+
+def validate_desktop_empty_string_guards(settings_rs: str, start_update_rs: str) -> list[str]:
+    """Verify finding 80: Asana workspace empty string serialization is never treated as selected."""
+    errors: list[str] = []
+    if "pub fn active_workspace" not in settings_rs or "trim()" not in settings_rs or "is_empty()" not in settings_rs:
+        errors.append("AsanaStatus::active_workspace must trim and reject empty workspace strings")
+    if "pub fn is_ready" not in settings_rs or "active_workspace().is_some()" not in settings_rs:
+        errors.append("AsanaStatus::is_ready must gate readiness on active_workspace().is_some()")
+    if "workspace.is_some()" in _strip_rust_comments(start_update_rs):
+        errors.append("start_update_view.rs must not check workspace.is_some() directly; use is_ready()")
+    if "is_ready()" not in _strip_rust_comments(start_update_rs):
+        errors.append("start_update_view.rs must call AsanaStatus::is_ready()")
+    return errors
+
+
+class DesktopDomainAndRouteContractTest(unittest.TestCase):
+    def test_python_enums_match_tp_core_enums(self):
+        types_rs = TP_CORE_TYPES_RS.read_text(encoding="utf-8")
+        board_rs = TP_CORE_BOARD_RS.read_text(encoding="utf-8")
+        monitoring_rs = TP_CORE_MONITORING_RS.read_text(encoding="utf-8")
+        release_rs = TP_CORE_RELEASE_RS.read_text(encoding="utf-8")
+        automations_rs = TP_CORE_AUTOMATIONS_RS.read_text(encoding="utf-8")
+        gardener_rs = TP_CORE_GARDENER_RS.read_text(encoding="utf-8")
+
+        # Exact order parity for Stage / STAGE_ORDER
+        rs_stages = extract_rust_macro_domain_enum(types_rs, "Stage")
+        self.assertEqual(rs_stages, [s.value for s in domain.Stage])
+        self.assertEqual(rs_stages, [s.value for s in pipeline.STAGE_ORDER])
+
+        macro_pairs = [
+            ("RunState", domain.RunState),
+            ("RunOrigin", domain.RunOrigin),
+            ("WorkspaceStatus", domain.WorkspaceStatus),
+            ("BlockReason", domain.BlockReason),
+            ("PrState", domain.PRState),
+            ("PrMergeable", domain.PRMergeable),
+            ("CheckStatus", domain.CheckStatus),
+            ("ReviewVerdict", domain.ReviewVerdict),
+            ("StagingDiffVerdict", domain.StagingDiffVerdict),
+            ("ReleaseStatus", domain.ReleaseStatus),
+        ]
+        for rs_name, py_enum in macro_pairs:
+            with self.subTest(rs_name=rs_name):
+                rs_vals = extract_rust_macro_domain_enum(types_rs, rs_name)
+                self.assertEqual(set(rs_vals), {e.value for e in py_enum})
+                self.assertEqual(len(rs_vals), len(set(rs_vals)))
+
+        serde_pairs = [
+            (types_rs, "NotificationPriority", domain.NotificationPriority),
+            (automations_rs, "RoutineScheduleKind", domain.RoutineScheduleKind),
+            (automations_rs, "RoutineNotifyMode", domain.RoutineNotifyMode),
+            (automations_rs, "RoutineRunStatus", domain.RoutineRunStatus),
+            (automations_rs, "RoutineRunTrigger", domain.TriggerSource),
+            (gardener_rs, "GardenerRunTrigger", domain.TriggerSource),
+            (gardener_rs, "GardenerRunStatus", domain.GardenerRunStatus),
+            (gardener_rs, "GardenerProposalStatus", domain.GardenerProposalStatus),
+            (gardener_rs, "ReviewFindingStatus", domain.ReviewFindingStatus),
+            (gardener_rs, "GardenMode", gardener_common.GARDEN_MODES),
+            (gardener_rs, "GardenInterval", gardener_common.GARDEN_INTERVALS),
+        ]
+        for src, rs_name, expected in serde_pairs:
+            with self.subTest(rs_name=rs_name):
+                rs_vals = extract_rust_serde_enum(src, rs_name)
+                expected_vals = (
+                    {e.value for e in expected}
+                    if isinstance(expected, type) and issubclass(expected, StrEnum)
+                    else set(expected)
+                )
+                self.assertEqual(set(rs_vals), expected_vals)
+                self.assertEqual(len(rs_vals), len(set(rs_vals)))
+
+        # Constant sets in board.rs / release.rs / gardener.rs / monitoring.rs
+        self.assertEqual(set(extract_rust_str_array_const(board_rs, "BLOCKED_STAGES")), {s.value for s in domain.BLOCKED_STAGES})
+        self.assertEqual(set(extract_rust_str_array_const(board_rs, "DROPPABLE_STAGES")), {s.value for s in domain.DROPPABLE_STAGES})
+        self.assertEqual(set(extract_rust_str_array_const(release_rs, "LIVE_RELEASE_STATUSES")), {s.value for s in domain.ACTIVE_RELEASE_STATUSES})
+        self.assertEqual(set(extract_rust_tuple_keys_const(gardener_rs, "FINDING_CATEGORIES")), set(review_findings.FINDING_CATEGORIES))
+
+        filter_variants = extract_rust_review_verdict_filters(monitoring_rs)
+        expected_variants = [
+            "".join(part.capitalize() for part in v.name.split("_"))
+            for v in domain.ReviewVerdict
+        ]
+        self.assertEqual(filter_variants, expected_variants)
+
+    def test_tp_client_routes_methods_and_query_params_match_backend(self):
+        client_rs = TP_CORE_CLIENT_RS.read_text(encoding="utf-8")
+        self.assertEqual(validate_tp_client_routes_and_params(client_rs), [])
+        self.assertEqual(validate_tp_client_parameter_contracts(client_rs), [])
+        self.assertEqual(
+            validate_desktop_empty_string_guards(
+                TP_CORE_SETTINGS_RS.read_text(encoding="utf-8"),
+                TP_DESKTOP_START_VIEW_RS.read_text(encoding="utf-8"),
+            ),
+            [],
+        )
+
+    def test_http_empty_string_and_required_param_contracts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            _fast_db.seed_empty_db(root / "tp.db")
+            with (
+                mock.patch.dict(os.environ, TP_MODE="host", ASANA_PAT="fake-token"),
+                mock.patch.object(runtime, "DB_PATH", root / "tp.db"),
+                mock.patch.object(connection, "_main_connections", {}),
+                mock.patch.object(server, "ROOT", root),
+                mock.patch.object(operations, "ROOT", root),
+                mock.patch.object(config, "backup_dir", return_value=root / "backups"),
+                mock.patch.object(connections, "_asana_me", return_value={"connected": True, "name": "Test", "workspaces": []}),
+            ):
+                config_io.config_cache_clear()
+                self.addCleanup(config_io.config_cache_clear)
+                self.addCleanup(
+                    lambda: [connection.close_db(c) for c in list(connection._main_connections.values())]
+                )
+                config.update_many(
+                    [{"scope": "global", "value": {"asana_enabled": True, "asana_workspace_gid": ""}}],
+                    actor="cli",
+                )
+                with ThreadingHTTPServer(("127.0.0.1", 0), server.H) as srv:
+                    t = threading.Thread(target=srv.serve_forever, args=(0.005,), daemon=True)
+                    t.start()
+                    try:
+                        # /api/asana/status serializes empty string when workspace is unset (finding 80)
+                        with closing(http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)) as conn:
+                            conn.request("GET", "/api/asana/status")
+                            resp = conn.getresponse()
+                            body = json.loads(resp.read())
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(body["workspace"], "")
+
+                        # /api/config/check-log expects `run`/`name`, not `run_id`/`idx` (finding 79)
+                        with closing(http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)) as conn:
+                            conn.request("GET", "/api/config/check-log?run_id=1&idx=0")
+                            resp = conn.getresponse()
+                            resp.read()
+                        self.assertEqual(resp.status, 404)
+
+                        # /api/config/agent-instruction-file POST requires `file`, `content`, `revision`
+                        with closing(http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)) as conn:
+                            payload = json.dumps({"content": "hi", "revision": "r1"}).encode()
+                            conn.request("POST", "/api/config/agent-instruction-file", body=payload, headers={"Content-Type": "application/json"})
+                            resp = conn.getresponse()
+                            resp.read()
+                        self.assertEqual(resp.status, 400)
+                    finally:
+                        srv.shutdown()
+                        t.join(timeout=2)
+
+            # /api/lan/me returns 200 {login: None} when unauthenticated in Docker mode (PR #370)
+            with (
+                mock.patch.dict(os.environ, TP_MODE="docker", TP_ADMINS="admin"),
+                mock.patch.object(runtime, "DB_PATH", root / "tp.db"),
+                mock.patch.object(connection, "_main_connections", {}),
+                mock.patch.object(server, "ROOT", root),
+            ):
+                with ThreadingHTTPServer(("127.0.0.1", 0), server.H) as srv:
+                    t = threading.Thread(target=srv.serve_forever, args=(0.005,), daemon=True)
+                    t.start()
+                    try:
+                        with closing(http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)) as conn:
+                            conn.request("GET", "/api/lan/me")
+                            resp = conn.getresponse()
+                            body = json.loads(resp.read())
+                        self.assertEqual(resp.status, 200)
+                        self.assertFalse(body["local"])
+                        self.assertIsNone(body["login"])
+                    finally:
+                        srv.shutdown()
+                        t.join(timeout=2)
 
 
 if __name__ == "__main__":

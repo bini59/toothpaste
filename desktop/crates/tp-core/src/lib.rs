@@ -47,7 +47,7 @@ pub use board::{
     build_board_snapshot, build_project_board_snapshot, compute_ticket_card_context,
     decode_hash_segment, encode_hash_segment, format_repo_badges, group_board_tickets,
     is_milestone_ticket, is_overdue, is_stale_done, milestone_repo, on_board, project_label,
-    stage_meta, ticket_in_project, ticket_repos, verdict_meta,
+    review_verdict_meta, stage_meta, ticket_in_project, ticket_repos, verdict_meta,
 };
 pub use capabilities::{
     CapabilityReport, CompatibilityStatus, EXPECTED_API_VERSION, EvaluateCapabilitiesOptions,

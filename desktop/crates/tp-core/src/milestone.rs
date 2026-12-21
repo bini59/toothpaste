@@ -2,7 +2,7 @@ use crate::board::{
     BLOCKED_STAGES, StageTone, is_milestone_ticket, milestone_repo, project_label,
     ticket_in_project,
 };
-use crate::types::{DashboardState, Project, Run, Ticket};
+use crate::types::{DashboardState, Project, Run, RunState, Stage, Ticket};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -290,7 +290,7 @@ pub fn extract_milestones(state: &DashboardState) -> Vec<MilestoneData> {
                     let tracked = (t.has_tag != 0 && t.assigned != 0)
                         || ((t.gid.starts_with("notion:") || t.gid.starts_with("gh:"))
                             && latest_run
-                                .is_some_and(|r| r.state.as_deref() != Some("abandoned")));
+                                .is_some_and(|r| r.state.as_deref() != Some(RunState::Abandoned.as_str())));
                     tracked
                         && t.completed == 0
                         && !MS_FINISHED_STAGES.contains(&t.stage.as_str())
@@ -299,7 +299,7 @@ pub fn extract_milestones(state: &DashboardState) -> Vec<MilestoneData> {
 
             let open_ms: Vec<&Ticket> = ms
                 .iter()
-                .filter(|t| t.completed == 0 && t.stage != "closed")
+                .filter(|t| t.completed == 0 && t.stage != Stage::Closed.as_str())
                 .collect();
             let has_open_ms = !open_ms.is_empty();
             let done_at = open_ms.iter().find_map(|t| t.ms_done_at.clone());

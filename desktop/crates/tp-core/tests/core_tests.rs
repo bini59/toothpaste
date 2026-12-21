@@ -3853,20 +3853,22 @@ fn review_verdict_filters_and_pr_url_parsing_match_backend_contract() {
     assert_eq!(
         tp_core::REVIEW_VERDICT_FILTERS,
         &[
-            ("", "전체"),
-            ("approve", "괜찮음"),
-            ("changes", "수정 필요"),
-            ("blocked", "막힘"),
+            None,
+            Some(tp_core::ReviewVerdict::Approve),
+            Some(tp_core::ReviewVerdict::Changes),
+            Some(tp_core::ReviewVerdict::Blocked),
         ]
     );
-    for &(key, label) in tp_core::REVIEW_VERDICT_FILTERS {
-        if key.is_empty() {
+    for &verdict in tp_core::REVIEW_VERDICT_FILTERS {
+        let Some(v) = verdict else {
             continue;
-        }
-        let (meta_label, _) = tp_core::verdict_meta(key)
-            .unwrap_or_else(|| panic!("verdict filter key `{key}` must exist in verdict_meta"));
-        assert_eq!(meta_label, label);
+        };
+        let (meta_label, _) = tp_core::verdict_meta(v.as_str())
+            .unwrap_or_else(|| panic!("verdict filter `{}` must exist in verdict_meta", v.as_str()));
+        assert_eq!(meta_label, tp_core::review_verdict_meta(v).0);
     }
+    assert_eq!(tp_core::ReviewVerdict::parse("request_changes"), None);
+    assert_eq!(tp_core::ReviewVerdict::parse("block"), None);
 
     assert_eq!(
         tp_core::pr_number_from_url("https://github.com/bini59/toothpaste/pull/428"),

@@ -18,7 +18,8 @@ use gpui_kit::{
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tp_core::{
     DashboardState, DeployRequest, DeployRule, DiffItem, PullRequest, Release, ServerProfile,
-    StagingDiff, Ticket, VersionBump, build_release_candidates, bump_tone, diff_verdict_meta,
+    StagingDiff, StagingDiffVerdict, Ticket, VersionBump, build_release_candidates, bump_tone,
+    diff_verdict_meta,
     is_live_release, live_release_of, note_level_meta, parse_deploy_rules, parse_diff_items,
     parse_release_prs, pending_diff_items, preview_next_version,
     release_at_from_state, release_bump, release_status_meta, stage_meta,
@@ -216,7 +217,7 @@ pub fn render_release_view(
     let diffs: Vec<&StagingDiff> = dashboard
         .staging_diffs
         .iter()
-        .filter(|d| d.verdict != "none")
+        .filter(|d| d.verdict != StagingDiffVerdict::None.as_str())
         .collect();
     let cands = build_release_candidates(dashboard, &rules);
 
@@ -762,7 +763,7 @@ fn render_staging_diffs_section(
         let pr_n = pending.iter().filter(|i| i.kind == "pr").count();
         let commit_n = pending.iter().filter(|i| i.kind == "commit").count();
         let (vl, vs) = diff_verdict_meta(&d.verdict);
-        let has_work = !pending.is_empty() || d.verdict == "error";
+        let has_work = !pending.is_empty() || d.verdict == StagingDiffVerdict::Error.as_str();
         let note_fresh = d.note_md.as_deref().is_some_and(|s| !s.is_empty())
             && d.note_head.is_some()
             && d.note_head == d.staging_head;
@@ -809,7 +810,7 @@ fn render_staging_diffs_section(
             ));
         }
 
-        let summary_el: AnyElement = if d.verdict == "error" {
+        let summary_el: AnyElement = if d.verdict == StagingDiffVerdict::Error.as_str() {
             div()
                 .w_full()
                 .min_w_0()

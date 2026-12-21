@@ -1252,6 +1252,71 @@ def check_web_multi_inbox_fetch_slot_invariant(multi_inbox_ts: str) -> list[str]
     return errors
 
 
+def _strip_rust_comments_keep_strings(text: str) -> str:
+    """Strip Rust // and /* ... */ comments while leaving string literals intact."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == '"':
+                    break
+            continue
+        if ch == "/" and i + 1 < n:
+            if text[i + 1] == "/":
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+            if text[i + 1] == "*":
+                end = text.find("*/", i + 2)
+                i = n if end == -1 else end + 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def check_desktop_api_and_enum_invariants(desktop_src_files: dict[str, str]) -> list[str]:
+    """Enforce shared tp-core domain enums and non-empty Option<String> checks in tp-desktop."""
+    errors: list[str] = []
+    for rel_path, source in sorted(desktop_src_files.items()):
+        code = _strip_rust_comments_keep_strings(source)
+        basename = Path(rel_path).name
+        if '"request_changes"' in code:
+            errors.append(
+                f'{rel_path}: forbidden raw verdict literal "request_changes"; use tp_core::ReviewVerdict'
+            )
+        if basename == "monitoring_view.rs":
+            if '"block"' in code:
+                errors.append(
+                    f'{rel_path}: forbidden raw verdict literal "block"; use tp_core::ReviewVerdict'
+                )
+            if "review_verdict_filter: Option<ReviewVerdict>" not in code:
+                errors.append(
+                    f"{rel_path}: review_verdict_filter must use Option<ReviewVerdict> instead of raw String"
+                )
+        if basename == "start_update_view.rs":
+            if re.search(
+                r"\bworkspace(?:\.as_deref\(\))?\.is_some\(\)|\bSome\([^)]*\)\s*=\s*&?[A-Za-z0-9_.]*\.workspace\b",
+                code,
+            ):
+                errors.append(
+                    f"{rel_path}: direct workspace.is_some() treats empty string Some(\"\") as selected; use AsanaStatus::is_ready()"
+                )
+    return errors
+
+
 def _extract_strenum_values(domain_src: str, enum_name: str) -> list[str]:
     tree = ast.parse(domain_src, "ticket_pilot/domain.py")
     for node in tree.body:
@@ -2689,6 +2754,29 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertTrue(any("createInFlightFetchSlot" in e for e in web_errs))
         self.assertTrue(any("fetchSeq" in e for e in web_errs))
         self.assertTrue(any("worker.inFlight" in e for e in web_errs))
+
+    def test_desktop_api_and_enum_invariants(self):
+        tp_desktop_src = ROOT / "desktop" / "crates" / "tp-desktop" / "src"
+        desktop_files = {
+            f"desktop/crates/tp-desktop/src/{p.name}": p.read_text(encoding="utf-8")
+            for p in sorted(tp_desktop_src.glob("*.rs"))
+        }
+        self.assertEqual(check_desktop_api_and_enum_invariants(desktop_files), [])
+
+        bad_files = {
+            "desktop/crates/tp-desktop/src/monitoring_view.rs": (
+                "pub struct MonitoringViewState { pub review_verdict_filter: String }\n"
+                'let filter_chips = [("request_changes", "수정 필요"), ("block", "막힘")];\n'
+            ),
+            "desktop/crates/tp-desktop/src/start_update_view.rs": (
+                "let asana_ok = st.asana.as_ref().map(|a| a.workspace.is_some());\n"
+            ),
+        }
+        errs = check_desktop_api_and_enum_invariants(bad_files)
+        self.assertTrue(any('"request_changes"' in e for e in errs), errs)
+        self.assertTrue(any('"block"' in e for e in errs), errs)
+        self.assertTrue(any("Option<ReviewVerdict>" in e for e in errs), errs)
+        self.assertTrue(any("workspace.is_some()" in e for e in errs), errs)
 
     def test_guide_sync_with_stages_cli_and_navigation(self):
         guide_text = (ROOT / "docs" / "guide.md").read_text(encoding="utf-8")
