@@ -3,7 +3,9 @@ use crate::settings_view::{
 };
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
-use crate::ui::{PillTone, pill_badge, text_secondary_size};
+use crate::ui::{
+    PillTone, SegmentedOption, pill_badge, segmented_control, text_secondary_size, toggle_switch,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -22,6 +24,60 @@ use tp_core::{
     RepoGardenConf, project_repo_add_candidates, repo_dependency_candidates, serialize_repo_draft,
     validate_notion_filters,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckMode {
+    None,
+    Local,
+    Ci,
+}
+
+pub fn derive_check_mode(ci: bool, checks: &[CheckCmd]) -> CheckMode {
+    if ci {
+        CheckMode::Ci
+    } else if checks.iter().any(|c| !c.off.unwrap_or(false)) {
+        CheckMode::Local
+    } else {
+        CheckMode::None
+    }
+}
+
+fn is_blank_check(c: &CheckCmd) -> bool {
+    c.name.trim().is_empty()
+        && c.cmd.trim().is_empty()
+        && c.dir.as_deref().unwrap_or("").trim().is_empty()
+        && c.reason.as_deref().unwrap_or("").trim().is_empty()
+}
+
+/// Apply mutually exclusive check mode while preserving configured local check commands.
+pub fn apply_check_mode(draft: &mut RepoConf, next: CheckMode, prefer_local: &mut bool) {
+    match next {
+        CheckMode::Ci => {
+            *prefer_local = false;
+            draft.ci = true;
+            draft.checks.retain(|c| !is_blank_check(c));
+            for c in &mut draft.checks {
+                if !c.off.unwrap_or(false) {
+                    c.off = Some(true);
+                }
+            }
+        }
+        CheckMode::Local => {
+            *prefer_local = true;
+            draft.ci = false;
+        }
+        CheckMode::None => {
+            *prefer_local = false;
+            draft.ci = false;
+            draft.checks.retain(|c| !is_blank_check(c));
+            for c in &mut draft.checks {
+                if !c.off.unwrap_or(false) {
+                    c.off = Some(true);
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProjectSettingsSection {
@@ -442,6 +498,7 @@ pub struct ProjectSettingsState {
     pub selected_repo: String,
     pub repo_draft: RepoConf,
     pub repo_synced: bool,
+    pub prefer_local_checks: bool,
     pub repo_info: Option<ConfigRepoInfo>,
     pub repo_info_loading: bool,
 
@@ -474,6 +531,7 @@ impl ProjectSettingsState {
             selected_repo: String::new(),
             repo_draft: RepoConf::default(),
             repo_synced: false,
+            prefer_local_checks: false,
             repo_info: None,
             repo_info_loading: false,
             save_flow: ConfigSaveFlow::default(),
@@ -497,6 +555,7 @@ impl ProjectSettingsState {
         self.project_synced = false;
         self.selected_repo.clear();
         self.repo_synced = false;
+        self.prefer_local_checks = false;
         self.repo_info = None;
         self.save_flow.reset();
         self.confirm_delete = false;
@@ -1806,17 +1865,17 @@ fn render_repo_basics_section(
     .child(setting_row(
         "자동 준비 (.env · install)",
         None,
-        {
-            let btn = Button::new("repo-auto-setup")
-                .label(if auto_setup { "켜짐" } else { "꺼짐" });
-            let btn = if auto_setup { btn.primary() } else { btn.secondary() };
-            btn.on_click(cx.listener(move |this, _, _, cx| {
+        toggle_switch(
+            "repo-auto-setup",
+            auto_setup,
+            if auto_setup { "켜짐" } else { "꺼짐" },
+            palette,
+            cx.listener(move |this, _, _, cx| {
                 this.project_settings_state.repo_draft.auto_setup =
                     if auto_setup { Some(false) } else { None };
                 cx.notify();
-            }))
-            .into_any_element()
-        },
+            }),
+        ),
         palette,
     ))
     .child(setting_row(
@@ -2065,6 +2124,14 @@ fn render_repo_checks_section(
     let palette = &theme.palette;
     let ps = &shell.project_settings_state;
     let ci = ps.repo_draft.ci;
+    let check_mode = if ci {
+        CheckMode::Ci
+    } else if ps.prefer_local_checks {
+        CheckMode::Local
+    } else {
+        derive_check_mode(ci, &ps.repo_draft.checks)
+    };
+    let has_enabled_checks = ps.repo_draft.checks.iter().any(|c| !c.off.unwrap_or(false));
     let r_trial = selected_repo.to_string();
     let last_run = cfg.check_runs.get(selected_repo);
 
@@ -2075,7 +2142,7 @@ fn render_repo_checks_section(
             Button::new("repo-check-trial")
                 .secondary()
                 .loading(ps.check_run_busy)
-                .disabled(ci || ps.repo_draft.checks.is_empty())
+                .disabled(ci || !has_enabled_checks)
                 .label("base 브랜치 시험 실행")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.start_repo_trial_check(&r_trial, cx);
@@ -2085,18 +2152,68 @@ fn render_repo_checks_section(
         palette,
     )
     .child(setting_row(
-        "GitHub Actions CI 사용",
-        Some("켜면 로컬 검사 명령 대신 GitHub PR 체크 결과를 읽어요.".to_string()),
-        {
-            let btn = Button::new("repo-ci-toggle")
-                .label(if ci { "CI 사용" } else { "로컬 검사" });
-            let btn = if ci { btn.primary() } else { btn.secondary() };
-            btn.on_click(cx.listener(move |this, _, _, cx| {
-                this.project_settings_state.repo_draft.ci = !ci;
-                cx.notify();
-            }))
-            .into_any_element()
-        },
+        "검사 모드",
+        Some("3가지 모드 중 하나를 골라요. 다른 모드로 바꿔도 기존 로컬 명령은 삭제하지 않고 꺼짐 상태로 보존해요.".to_string()),
+        v_flex()
+            .gap_1p5()
+            .child({
+                let shell_weak = cx.entity().downgrade();
+                segmented_control(
+                    "repo-check-mode",
+                    &[
+                        SegmentedOption::new(CheckMode::None, "검사 없음"),
+                        SegmentedOption::new(CheckMode::Local, "로컬 명령"),
+                        SegmentedOption::new(CheckMode::Ci, "GitHub CI 읽기"),
+                    ],
+                    &check_mode,
+                    palette,
+                    move |next, _, _, cx| {
+                        let _ = shell_weak.update(cx, |this, cx| {
+                            apply_check_mode(
+                                &mut this.project_settings_state.repo_draft,
+                                next,
+                                &mut this.project_settings_state.prefer_local_checks,
+                            );
+                            cx.notify();
+                        });
+                    },
+                )
+            })
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child(match check_mode {
+                        CheckMode::Ci => {
+                            "로컬 명령 대신 GitHub PR 체크 결과(gh pr checks)를 읽어요."
+                        }
+                        CheckMode::Local => {
+                            "아래 로컬 명령을 PR head마다 실행하고, 실패하면 에이전트에게 돌려보내요."
+                        }
+                        CheckMode::None => "로컬 검사를 실행하지 않고 AI 리뷰만 진행해요.",
+                    }),
+            )
+            .when(
+                check_mode != CheckMode::Local && !ps.repo_draft.checks.is_empty(),
+                |col| {
+                    let preserved = ps.repo_draft.checks.len();
+                    col.child(
+                        div()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(palette.info.s200)
+                            .bg(palette.info.s50)
+                            .px_2p5()
+                            .py_1p5()
+                            .text_xs()
+                            .text_color(palette.info.s800)
+                            .child(format!(
+                                "보존된 로컬 명령 {preserved}개는 삭제하지 않고 꺼짐 상태로 유지돼요. 로컬 명령 모드로 돌아오면 다시 켤 수 있어요."
+                            )),
+                    )
+                },
+            )
+            .into_any_element(),
         palette,
     ));
 
@@ -2187,20 +2304,26 @@ fn render_repo_checks_section(
                     )
                     .child(
                         h_flex()
-                            .gap_1p5()
-                            .child(
-                                Button::new(format!("chk-toggle-{i}"))
-                                    .secondary()
-                                    .label(if is_off { "켜기" } else { "끄기" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(item) =
-                                            this.project_settings_state.repo_draft.checks.get_mut(i)
-                                        {
-                                            item.off = if is_off { None } else { Some(true) };
+                            .items_center()
+                            .gap_2()
+                            .child(toggle_switch(
+                                format!("chk-toggle-{i}"),
+                                !is_off,
+                                if is_off { "꺼짐" } else { "켜짐" },
+                                palette,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(item) =
+                                        this.project_settings_state.repo_draft.checks.get_mut(i)
+                                    {
+                                        item.off = if is_off { None } else { Some(true) };
+                                        if is_off {
+                                            this.project_settings_state.repo_draft.ci = false;
+                                            this.project_settings_state.prefer_local_checks = true;
                                         }
-                                        cx.notify();
-                                    })),
-                            )
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
                             .child(
                                 Button::new(format!("chk-del-{i}"))
                                     .secondary()
@@ -2258,6 +2381,8 @@ fn render_repo_checks_section(
                             .trim()
                             .to_string();
                         if !name.is_empty() && !cmd.is_empty() {
+                            this.project_settings_state.repo_draft.ci = false;
+                            this.project_settings_state.prefer_local_checks = true;
                             this.project_settings_state.repo_draft.checks.push(CheckCmd {
                                 name,
                                 cmd,
@@ -2333,71 +2458,80 @@ fn render_repo_garden_section(
         None,
         {
             let cur = g.enabled;
-            let btn = Button::new("repo-garden-en")
-                .label(if cur { "켜짐" } else { "꺼짐" });
-            let btn = if cur { btn.primary() } else { btn.secondary() };
-            btn.on_click(cx.listener(move |this, _, _, cx| {
-                let entry = this
-                    .project_settings_state
-                    .repo_draft
-                    .garden
-                    .get_or_insert_with(RepoGardenConf::default);
-                entry.enabled = !cur;
-                cx.notify();
-            }))
-            .into_any_element()
+            toggle_switch(
+                "repo-garden-en",
+                cur,
+                if cur { "켜짐" } else { "꺼짐" },
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    let entry = this
+                        .project_settings_state
+                        .repo_draft
+                        .garden
+                        .get_or_insert_with(RepoGardenConf::default);
+                    entry.enabled = !cur;
+                    cx.notify();
+                }),
+            )
         },
         palette,
     ))
     .child(setting_row(
         "실행 모드",
         None,
-        h_flex()
-            .gap_2()
-            .children([
-                (GardenMode::Propose, "제안 승인 (propose)"),
-                (GardenMode::AutoTicket, "자동 발행 (auto_ticket)"),
-            ].into_iter().map(|(m, label)| {
-                let btn = Button::new(format!("repo-garden-mode-{label}")).label(label);
-                let btn = if g.mode == m { btn.primary() } else { btn.secondary() };
-                btn.on_click(cx.listener(move |this, _, _, cx| {
-                    let entry = this
-                        .project_settings_state
-                        .repo_draft
-                        .garden
-                        .get_or_insert_with(RepoGardenConf::default);
-                    entry.mode = m;
-                    cx.notify();
-                }))
-            }))
-            .into_any_element(),
+        {
+            let shell_weak = cx.entity().downgrade();
+            segmented_control(
+                "repo-garden-mode",
+                &[
+                    SegmentedOption::new(GardenMode::Propose, "제안 승인 (propose)"),
+                    SegmentedOption::new(GardenMode::AutoTicket, "자동 발행 (auto_ticket)"),
+                ],
+                &g.mode,
+                palette,
+                move |m, _, _, cx| {
+                    let _ = shell_weak.update(cx, |this, cx| {
+                        let entry = this
+                            .project_settings_state
+                            .repo_draft
+                            .garden
+                            .get_or_insert_with(RepoGardenConf::default);
+                        entry.mode = m;
+                        cx.notify();
+                    });
+                },
+            )
+        },
         palette,
     ))
     .child(setting_row(
         "주기",
         None,
-        h_flex()
-            .gap_1p5()
-            .flex_wrap()
-            .children([
-                (GardenInterval::Daily, "매일"),
-                (GardenInterval::Weekly, "매주"),
-                (GardenInterval::Biweekly, "격주"),
-                (GardenInterval::Monthly, "매월"),
-            ].into_iter().map(|(iv, label)| {
-                let btn = Button::new(format!("repo-garden-iv-{label}")).label(label);
-                let btn = if g.interval == iv { btn.primary() } else { btn.secondary() };
-                btn.on_click(cx.listener(move |this, _, _, cx| {
-                    let entry = this
-                        .project_settings_state
-                        .repo_draft
-                        .garden
-                        .get_or_insert_with(RepoGardenConf::default);
-                    entry.interval = iv;
-                    cx.notify();
-                }))
-            }))
-            .into_any_element(),
+        {
+            let shell_weak = cx.entity().downgrade();
+            segmented_control(
+                "repo-garden-iv",
+                &[
+                    SegmentedOption::new(GardenInterval::Daily, "매일"),
+                    SegmentedOption::new(GardenInterval::Weekly, "매주"),
+                    SegmentedOption::new(GardenInterval::Biweekly, "격주"),
+                    SegmentedOption::new(GardenInterval::Monthly, "매월"),
+                ],
+                &g.interval,
+                palette,
+                move |iv, _, _, cx| {
+                    let _ = shell_weak.update(cx, |this, cx| {
+                        let entry = this
+                            .project_settings_state
+                            .repo_draft
+                            .garden
+                            .get_or_insert_with(RepoGardenConf::default);
+                        entry.interval = iv;
+                        cx.notify();
+                    });
+                },
+            )
+        },
         palette,
     ))
     .child(setting_row(
@@ -2520,18 +2654,18 @@ fn render_repo_deploy_section(
     .child(setting_row(
         "배포 열차 참여",
         None,
-        {
-            let btn = Button::new("dep-train-toggle")
-                .label(if train { "참여" } else { "참여 안 함" });
-            let btn = if train { btn.primary() } else { btn.secondary() };
-            btn.on_click(cx.listener(move |this, _, _, cx| {
+        toggle_switch(
+            "dep-train-toggle",
+            train,
+            if train { "참여" } else { "참여 안 함" },
+            palette,
+            cx.listener(move |this, _, _, cx| {
                 if let Some(d) = this.project_settings_state.repo_draft.deploy.as_mut() {
                     d.train = Some(!train);
                 }
                 cx.notify();
-            }))
-            .into_any_element()
-        },
+            }),
+        ),
         palette,
     ))
     .child(setting_row(
@@ -2561,28 +2695,30 @@ fn render_repo_deploy_section(
         None,
         v_flex()
             .gap_2()
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .flex_wrap()
-                    .children([
-                        ("pipeline", "CodePipeline"),
-                        ("workflow", "GitHub Actions"),
-                        ("release", "GitHub Release"),
-                        ("", "확인 안 함"),
-                    ].into_iter().map(|(vk, label)| {
-                        let sel = verify_kind == vk;
-                        let v_str = vk.to_string();
-                        let btn = Button::new(format!("dep-verify-{vk}")).label(label);
-                        let btn = if sel { btn.primary() } else { btn.secondary() };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
+            .child({
+                let shell_weak = cx.entity().downgrade();
+                segmented_control(
+                    "dep-verify",
+                    &[
+                        SegmentedOption::new("pipeline", "CodePipeline"),
+                        SegmentedOption::new("workflow", "GitHub Actions"),
+                        SegmentedOption::new("release", "GitHub Release"),
+                        SegmentedOption::new("", "확인 안 함"),
+                    ],
+                    &verify_kind,
+                    palette,
+                    move |v_str, _, _, cx| {
+                        if verify_kind == v_str {
+                            return;
+                        }
+                        let _ = shell_weak.update(cx, |this, cx| {
                             if let Some(d) =
                                 this.project_settings_state.repo_draft.deploy.as_mut()
                             {
                                 d.prod.pipeline = None;
                                 d.prod.workflow = None;
                                 d.prod.release = None;
-                                match v_str.as_str() {
+                                match v_str {
                                     "pipeline" => d.prod.pipeline = Some(String::new()),
                                     "workflow" => d.prod.workflow = Some(String::new()),
                                     "release" => d.prod.release = Some(true),
@@ -2590,9 +2726,10 @@ fn render_repo_deploy_section(
                                 }
                             }
                             cx.notify();
-                        }))
-                    })),
-            )
+                        });
+                    },
+                )
+            })
             .when(matches!(verify_kind, "pipeline" | "workflow"), |col| {
                 col.child(Input::new(&ps.inputs.deploy_prod_verify))
             })
@@ -2743,5 +2880,52 @@ mod tests {
         assert!(!garden_obj.contains_key("max_prs"));
         assert!(!garden_obj.contains_key("min_occurrences"));
         assert!(!garden_obj.contains_key("min_merged_prs"));
+    }
+
+    fn make_check(name: &str, cmd: &str, off: Option<bool>) -> CheckCmd {
+        CheckCmd {
+            name: name.to_string(),
+            cmd: cmd.to_string(),
+            dir: None,
+            off,
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn check_mode_derives_and_enforces_mutual_exclusivity_without_deleting_checks() {
+        let mut draft = RepoConf {
+            ci: false,
+            checks: vec![make_check("test", "pytest", None)],
+            ..RepoConf::default()
+        };
+        assert_eq!(derive_check_mode(draft.ci, &draft.checks), CheckMode::Local);
+
+        // Switching to CI disables enabled checks instead of deleting them and removes blanks.
+        draft.checks.push(make_check("", "", None));
+        let mut prefer_local = true;
+        apply_check_mode(&mut draft, CheckMode::Ci, &mut prefer_local);
+        assert!(draft.ci);
+        assert!(!prefer_local);
+        assert_eq!(draft.checks.len(), 1);
+        assert_eq!(draft.checks[0].name, "test");
+        assert_eq!(draft.checks[0].off, Some(true));
+        assert_eq!(derive_check_mode(draft.ci, &draft.checks), CheckMode::Ci);
+
+        // Switching to Local clears ci and keeps prefer_local true even while checks are still off.
+        apply_check_mode(&mut draft, CheckMode::Local, &mut prefer_local);
+        assert!(!draft.ci);
+        assert!(prefer_local);
+        assert_eq!(draft.checks[0].off, Some(true));
+
+        // Switching to None clears ci, drops blanks, and turns off enabled checks without deleting them.
+        draft.checks[0].off = None;
+        draft.checks.push(make_check(" ", " ", None));
+        apply_check_mode(&mut draft, CheckMode::None, &mut prefer_local);
+        assert!(!draft.ci);
+        assert!(!prefer_local);
+        assert_eq!(draft.checks.len(), 1);
+        assert_eq!(draft.checks[0].off, Some(true));
+        assert_eq!(derive_check_mode(draft.ci, &draft.checks), CheckMode::None);
     }
 }

@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 from .. import runtime
 from ..storage import config_io
@@ -72,6 +73,10 @@ _TOPIC_QUERIES: dict[str, tuple[str, ...]] = {
         "SELECT id, project_id, repo, title, updated_at, read_id FROM chat_conversations ORDER BY id",
         "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN text IS NULL THEN 1 ELSE 0 END), "
         "COALESCE(MAX(finished_at), '') FROM chat_messages",
+        "SELECT id, title, draft_json, updated_at FROM global_chat_conversations ORDER BY id",
+        "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN text IS NULL THEN 1 ELSE 0 END), "
+        "COALESCE(MAX(finished_at), ''), SUM(CASE WHEN failed != 0 THEN 1 ELSE 0 END) "
+        "FROM global_chat_messages",
         "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN read_at IS NULL THEN 1 ELSE 0 END), "
         "COALESCE(MAX(read_at), '') FROM notifications",
         "SELECT v FROM config_global WHERE ns = 'settings' AND k = 'notifications'",
@@ -190,7 +195,7 @@ def _capture_baseline() -> dict[str, bytes]:
 class StreamHub:
     """Broadcasts lightweight DB change topics to active SSE clients."""
 
-    def __init__(self, srv) -> None:
+    def __init__(self, srv: Any) -> None:
         self._server = srv
         self._lock = threading.Lock()
         self._clients: set[_Client] = set()
@@ -204,6 +209,9 @@ class StreamHub:
     @property
     def closed(self) -> bool:
         return self._closed.is_set()
+
+    def server_is_stopping(self) -> bool:
+        return self._server_is_stopping()
 
     def _server_is_stopping(self) -> bool:
         if self._closed.is_set():
@@ -350,7 +358,7 @@ class StreamHub:
                 self.close()
 
 
-def hub_for(srv) -> StreamHub:
+def hub_for(srv: Any) -> StreamHub:
     hub = getattr(srv, "stream_hub", None)
     if hub is not None:
         return hub
@@ -362,7 +370,7 @@ def hub_for(srv) -> StreamHub:
         return hub
 
 
-def notify(srv) -> None:
+def notify(srv: Any) -> None:
     if srv is None:
         return
     hub = getattr(srv, "stream_hub", None) or getattr(srv, "_stream_hub", None)
@@ -370,12 +378,16 @@ def notify(srv) -> None:
         hub.notify()
 
 
-def _write_frame(req, payload: bytes) -> None:
+def write_frame(req: Any, payload: bytes) -> None:
     req.wfile.write(payload)
     req.wfile.flush()
 
 
-def _peer_closed(sock) -> bool:
+def _write_frame(req: Any, payload: bytes) -> None:
+    write_frame(req, payload)
+
+
+def peer_closed(sock: Any) -> bool:
     if not hasattr(sock, "fileno") or not hasattr(sock, "recv"):
         return False
     try:
@@ -393,6 +405,10 @@ def _peer_closed(sock) -> bool:
         return False
     except OSError:
         return True
+
+
+def _peer_closed(sock: Any) -> bool:
+    return peer_closed(sock)
 
 
 def get_stream(req) -> None:

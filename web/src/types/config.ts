@@ -251,6 +251,7 @@ export interface RepoInfo {
   path_ok: boolean;
   review_md: boolean;
   base_ref: string | null;
+  workflows: string[];
 }
 export interface ConfigState {
   config: { global: GlobalConf; repo: Record<string, RepoConf>; project: Record<string, ProjectConf> };
@@ -287,4 +288,50 @@ export interface CloneJob {
   path: string;
   status: "running" | "done" | "error" | "exists";
   error: string | null;
+}
+/** POST /api/onboard/create-repo request payload */
+export interface CreateRepoRequest {
+  name: string;
+  owner?: string | null;
+  description?: string | null;
+  private?: boolean;
+  init_readme?: boolean;
+}
+/** POST /api/onboard/create-repo response payload */
+export interface CreateRepoResult {
+  github: string;
+  path: string;
+  clone: CloneJob;
+}
+/** New GitHub repo intent inside a project-draft block */
+export interface ProjectDraftCreateRepo {
+  owner?: string | null;
+  name: string;
+  description?: string | null;
+  private?: boolean;
+  init_readme?: boolean;
+  role?: string | null;
+  default?: boolean;
+}
+/** Existing repo entry or nested create_repo entry inside a project-draft block */
+export interface ProjectDraftRepo {
+  repo?: string;
+  name?: string;
+  github?: string;
+  description?: string | null;
+  path?: string;
+  role?: string | null;
+  default?: boolean;
+  create_repo?: ProjectDraftCreateRepo | null;
+}
+/** Project creation draft injected from the global chat (#chat) `project-draft` block */
+export interface ProjectDraft {
+  name?: string;
+  id?: string;
+  description?: string | null;
+  source?: ProjectSource | null;
+  asana_gid?: string | null;
+  notion?: Partial<NotionFilters> | null;
+  repos?: ProjectDraftRepo[];
+  create_repo?: ProjectDraftCreateRepo | null;
 }

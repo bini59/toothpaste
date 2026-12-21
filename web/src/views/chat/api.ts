@@ -24,8 +24,21 @@ export async function getMainConversation(projectId: string, signal: AbortSignal
   return conversation;
 }
 
-export function getThread(id: string, signal: AbortSignal) {
-  return getJson<ChatThread>(`/api/chat/messages?id=${encodeURIComponent(id)}`, signal);
+export const DEFAULT_CHAT_PAGE_LIMIT = 50;
+
+export function getThread(
+  id: string,
+  signal: AbortSignal,
+  opts?: { limit?: number; before?: number },
+) {
+  const q = new URLSearchParams({ id });
+  if (typeof opts?.limit === "number" && Number.isInteger(opts.limit) && opts.limit > 0) {
+    q.set("limit", String(opts.limit));
+  }
+  if (typeof opts?.before === "number" && Number.isInteger(opts.before) && opts.before > 0) {
+    q.set("before", String(opts.before));
+  }
+  return getJson<ChatThread>(`/api/chat/messages?${q.toString()}`, signal);
 }
 
 export function chatStreamUrl(id: string, turn?: number | null): string {

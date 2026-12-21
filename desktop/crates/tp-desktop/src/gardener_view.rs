@@ -3,7 +3,7 @@ use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
     PillTone, format_relative_time, pill_badge, server_color_badge, text_badge_size,
-    text_secondary_size,
+    text_secondary_size, toggle_switch, toggle_switch_disabled,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -230,19 +230,20 @@ pub fn render_gardener_view(
                 .items_center()
                 .flex_wrap()
                 .gap_2()
-                .child(
-                    Button::new("garden-global-toggle")
-                        .when(global_enabled, |b| b.primary())
-                        .disabled(data.is_none() || state.global_busy)
-                        .label(if global_enabled {
-                            "전역 정원사 ON"
-                        } else {
-                            "전역 정원사 OFF"
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_gardener_global(!global_enabled, cx);
-                        })),
-                )
+                .child(toggle_switch_disabled(
+                    "garden-global-toggle",
+                    global_enabled,
+                    data.is_none() || state.global_busy,
+                    if global_enabled {
+                        "전역 정원사 켜짐"
+                    } else {
+                        "전역 정원사 꺼짐"
+                    },
+                    &palette,
+                    cx.listener(move |this, _, _, cx| {
+                        this.toggle_gardener_global(!global_enabled, cx);
+                    }),
+                ))
                 .child(
                     Button::new("garden-refresh-btn")
                         .icon(IconName::RefreshCw)
@@ -717,14 +718,13 @@ fn render_repo_controls(
                             .gap_2()
                             .max_w_full()
                             .min_w_0()
-                            .child(
-                                Button::new(gpui_kit::SharedString::from(format!(
-                                    "g-toggle-{repo}"
-                                )))
-                                .when(enabled, |b| b.primary())
-                                .disabled(busy)
-                                .label(if enabled { "ON" } else { "OFF" })
-                                .on_click(cx.listener({
+                            .child(toggle_switch_disabled(
+                                gpui_kit::SharedString::from(format!("g-toggle-{repo}")),
+                                enabled,
+                                busy,
+                                if enabled { "켜짐" } else { "꺼짐" },
+                                palette,
+                                cx.listener({
                                     let r = repo.clone();
                                     move |this, _, _, cx| {
                                         this.patch_gardener_repo_config(
@@ -734,8 +734,8 @@ fn render_repo_controls(
                                             cx,
                                         );
                                     }
-                                })),
-                            )
+                                }),
+                            ))
                             .child(
                                 Button::new(gpui_kit::SharedString::from(format!(
                                     "g-mode-{repo}"
@@ -1353,26 +1353,19 @@ fn render_proposals_section(
                                             .p_2p5()
                                             .child(Input::new(&shell.gardener_dismiss_input))
                                             .when(finding_count > 0, |c| {
-                                                c.child(
-                                                    Button::new(gpui_kit::SharedString::from(
-                                                        format!("gp-wontfix-{pid}"),
-                                                    ))
-                                                    .small()
-                                                    .when(state.dismiss_wontfix, |b| b.primary())
-                                                    .label(format!(
-                                                        "{} 연결 지적 {finding_count}건도 wontfix",
-                                                        if state.dismiss_wontfix {
-                                                            "☑"
-                                                        } else {
-                                                            "☐"
-                                                        }
-                                                    ))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                c.child(toggle_switch(
+                                                    gpui_kit::SharedString::from(format!(
+                                                        "gp-wontfix-{pid}"
+                                                    )),
+                                                    state.dismiss_wontfix,
+                                                    format!("연결 지적 {finding_count}건도 wontfix"),
+                                                    palette,
+                                                    cx.listener(|this, _, _, cx| {
                                                         this.gardener_state.dismiss_wontfix =
                                                             !this.gardener_state.dismiss_wontfix;
                                                         cx.notify();
-                                                    })),
-                                                )
+                                                    }),
+                                                ))
                                             })
                                             .child(
                                                 h_flex()

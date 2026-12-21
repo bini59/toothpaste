@@ -42,6 +42,8 @@ from .schema import (
     CHAT_FTS_TABLE,
     CHAT_FTS_TRIGGERS,
     GARDENER_TABLES,
+    GLOBAL_CHAT_TABLES,
+    NOTION_KEY_TABLES,
     PROJECT_MEMORY_TABLES,
     PROJECT_TABLES,
     PUSH_SUBSCRIPTION_TABLES,
@@ -55,7 +57,7 @@ UNSORTED = "unsorted"
 TOKEN_COLUMNS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
 
 
-def project_slug(name, gid=None) -> str:
+def project_slug(name: object, gid: object = None) -> str:
     s = re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")[:40].strip("-")
     return s or (f"asana-{gid}" if gid else "project")
 
@@ -227,6 +229,12 @@ _PROJECT_MEMORY_OBJECTS = frozenset(
 _CHAT_BTW_METRICS_OBJECTS = frozenset(
     re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", CHAT_BTW_METRICS_TABLES, re.I)
 )
+_GLOBAL_CHAT_OBJECTS = frozenset(
+    re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", GLOBAL_CHAT_TABLES, re.I)
+)
+_NOTION_KEY_OBJECTS = frozenset(
+    re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", NOTION_KEY_TABLES, re.I)
+)
 _CHAT_FTS_TRIGGER_NAMES = frozenset(name for name, _ in CHAT_FTS_TRIGGERS)
 _EVENTS_INDEXES = frozenset({"events_tick_id", "events_run_id"})
 _CHAT_MAIN_INDEX = "chat_conversations_project_main"
@@ -267,6 +275,14 @@ def _ensure_project_memory_tables(con):
 
 def _ensure_chat_btw_metrics_tables(con):
     _ensure_tables(con, CHAT_BTW_METRICS_TABLES, _CHAT_BTW_METRICS_OBJECTS)
+
+
+def _ensure_global_chat_tables(con):
+    _ensure_tables(con, GLOBAL_CHAT_TABLES, _GLOBAL_CHAT_OBJECTS)
+
+
+def _ensure_notion_key_tables(con):
+    _ensure_tables(con, NOTION_KEY_TABLES, _NOTION_KEY_OBJECTS)
 
 
 def _chat_fts_ready(con) -> bool:
@@ -404,6 +420,7 @@ _EXPECTED_CHECKS: dict[str, tuple[str, ...]] = {
         sql_check_in("status", RoutineRunStatus, nullable=False),
     ),
     "routine_builder_messages": ("CHECK (role IN ('user', 'assistant'))",),
+    "global_chat_messages": ("CHECK (role IN ('user', 'assistant'))",),
     "review_findings": (sql_check_in("status", ReviewFindingStatus, nullable=False),),
     "gardener_runs": (
         sql_check_in("trigger", TriggerSource, nullable=False),
@@ -423,6 +440,7 @@ _EXPECTED_FKS: dict[str, set[tuple[str, str, str]]] = {
     "routine_runs": {("routine_id", "routines", "CASCADE")},
     "routine_builder_chats": {("routine_id", "routines", "SET NULL")},
     "routine_builder_messages": {("chat_id", "routine_builder_chats", "CASCADE")},
+    "global_chat_messages": {("conversation_id", "global_chat_conversations", "CASCADE")},
     "review_findings": {("review_id", "reviews", "CASCADE")},
     "gardener_proposals": {("run_id", "gardener_runs", "SET NULL")},
 }
@@ -448,6 +466,8 @@ _REBUILD_ORDER = (
     "routine_runs",
     "routine_builder_chats",
     "routine_builder_messages",
+    "global_chat_conversations",
+    "global_chat_messages",
     "gardener_runs",
     "gardener_proposals",
 )
@@ -513,6 +533,7 @@ def _sanitize_legacy_data(con) -> None:
     con.execute(f"UPDATE routine_runs SET trigger='schedule' WHERE trigger NOT IN ({_enum_vals(TriggerSource)})")
     con.execute(f"UPDATE routine_runs SET status='failed' WHERE status NOT IN ({_enum_vals(RoutineRunStatus)})")
     con.execute("UPDATE routine_builder_messages SET role='assistant' WHERE role NOT IN ('user', 'assistant')")
+    con.execute("UPDATE global_chat_messages SET role='assistant' WHERE role NOT IN ('user', 'assistant')")
     con.execute(f"UPDATE review_findings SET status='open' WHERE status NOT IN ({_enum_vals(ReviewFindingStatus)})")
     con.execute(f"UPDATE gardener_runs SET trigger='schedule' WHERE trigger NOT IN ({_enum_vals(TriggerSource)})")
     con.execute(f"UPDATE gardener_runs SET status='failed' WHERE status NOT IN ({_enum_vals(GardenerRunStatus)})")
@@ -533,6 +554,7 @@ def _sanitize_legacy_data(con) -> None:
     con.execute("DELETE FROM routine_runs WHERE routine_id NOT IN (SELECT id FROM routines)")
     con.execute("UPDATE routine_builder_chats SET routine_id=NULL WHERE routine_id IS NOT NULL AND routine_id NOT IN (SELECT id FROM routines)")
     con.execute("DELETE FROM routine_builder_messages WHERE chat_id NOT IN (SELECT id FROM routine_builder_chats)")
+    con.execute("DELETE FROM global_chat_messages WHERE conversation_id NOT IN (SELECT id FROM global_chat_conversations)")
     con.execute("DELETE FROM review_findings WHERE review_id NOT IN (SELECT id FROM reviews)")
     con.execute("UPDATE gardener_proposals SET run_id=NULL WHERE run_id IS NOT NULL AND run_id NOT IN (SELECT id FROM gardener_runs)")
 
@@ -629,6 +651,8 @@ def migrate_schema(con, refresh_project_map):
     _ensure_push_subscription_tables(con)
     _ensure_project_memory_tables(con)
     _ensure_chat_btw_metrics_tables(con)
+    _ensure_global_chat_tables(con)
+    _ensure_notion_key_tables(con)
     if next(_missing_columns(con), None) is not None:
         with _write(con):
             added = set()

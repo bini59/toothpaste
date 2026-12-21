@@ -8,6 +8,7 @@ use crate::ui::{
 use chrono::{DateTime, Local};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
@@ -18,7 +19,8 @@ use gpui_kit::{
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tp_core::{
     DashboardState, DeployRequest, DeployRule, DiffItem, PullRequest, Release, ServerProfile,
-    StagingDiff, Ticket, VersionBump, build_release_candidates, bump_tone, diff_verdict_meta,
+    StagingDiff, StagingDiffVerdict, Ticket, VersionBump, build_release_candidates, bump_tone,
+    diff_verdict_meta,
     is_live_release, live_release_of, note_level_meta, parse_deploy_rules, parse_diff_items,
     parse_release_prs, pending_diff_items, preview_next_version,
     release_at_from_state, release_bump, release_status_meta, stage_meta,
@@ -216,7 +218,7 @@ pub fn render_release_view(
     let diffs: Vec<&StagingDiff> = dashboard
         .staging_diffs
         .iter()
-        .filter(|d| d.verdict != "none")
+        .filter(|d| d.verdict != StagingDiffVerdict::None.as_str())
         .collect();
     let cands = build_release_candidates(dashboard, &rules);
 
@@ -762,7 +764,7 @@ fn render_staging_diffs_section(
         let pr_n = pending.iter().filter(|i| i.kind == "pr").count();
         let commit_n = pending.iter().filter(|i| i.kind == "commit").count();
         let (vl, vs) = diff_verdict_meta(&d.verdict);
-        let has_work = !pending.is_empty() || d.verdict == "error";
+        let has_work = !pending.is_empty() || d.verdict == StagingDiffVerdict::Error.as_str();
         let note_fresh = d.note_md.as_deref().is_some_and(|s| !s.is_empty())
             && d.note_head.is_some()
             && d.note_head == d.staging_head;
@@ -809,7 +811,7 @@ fn render_staging_diffs_section(
             ));
         }
 
-        let summary_el: AnyElement = if d.verdict == "error" {
+        let summary_el: AnyElement = if d.verdict == StagingDiffVerdict::Error.as_str() {
             div()
                 .w_full()
                 .min_w_0()
@@ -1477,14 +1479,19 @@ fn render_ticket_deploys_section(
         let pr_url = pr.url.clone();
         let base_str = pr.base.as_deref().unwrap_or("-");
 
+        let key_tooltip = t.key.clone();
         let ticket_key_el: AnyElement = if !t.url.trim().is_empty() {
             let t_url = t.url.clone();
             div()
                 .id(("rel-cand-ticket", idx))
                 .cursor_pointer()
+                .min_w_0()
+                .max_w_full()
+                .truncate()
                 .text_size(text_secondary_size())
                 .font_semibold()
                 .text_color(palette.primary)
+                .tooltip(move |window, cx| Tooltip::new(key_tooltip.clone()).build(window, cx))
                 .on_click(move |_, _, cx| {
                     cx.open_url(&t_url);
                 })
@@ -1492,9 +1499,14 @@ fn render_ticket_deploys_section(
                 .into_any_element()
         } else {
             div()
+                .id(("rel-cand-ticket-text", idx))
+                .min_w_0()
+                .max_w_full()
+                .truncate()
                 .text_size(text_secondary_size())
                 .font_semibold()
                 .text_color(palette.text_main)
+                .tooltip(move |window, cx| Tooltip::new(key_tooltip.clone()).build(window, cx))
                 .child(t.key.clone())
                 .into_any_element()
         };
@@ -1531,6 +1543,7 @@ fn render_ticket_deploys_section(
                                 .items_center()
                                 .gap_2()
                                 .min_w_0()
+                                .max_w_full()
                                 .child(ticket_key_el)
                                 .child(pill_badge(
                                     st_label,

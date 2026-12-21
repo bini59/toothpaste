@@ -5,7 +5,7 @@ from enum import Enum, auto
 from functools import partial
 from urllib.parse import urlsplit
 
-from . import agent_mcp, chat, connections, gardener, operations, push, routines, settings, skills, stream, tickets
+from . import agent_mcp, chat, connections, gardener, global_chat, operations, push, routines, settings, skills, stream, tickets
 
 
 class Query(Enum):
@@ -72,6 +72,9 @@ ROUTES = {
         "/api/chat/file": Route(chat.get_file, Query.REQUIRED),
         "/api/chat/inbox": Route(chat.get_inbox, Query.OPTIONAL),
         "/api/chat/compactions": Route(chat.get_compactions, Query.OPTIONAL),
+        "/api/global-chat/conversations": Route(global_chat.get_conversations, Query.OPTIONAL),
+        "/api/global-chat/messages": Route(global_chat.get_messages, Query.REQUIRED),
+        "/api/global-chat/stream": Route(global_chat.get_stream, Query.REQUIRED),
         "/api/state": Route(tickets.get_state),
         "/api/stream": Route(stream.get_stream),
         "/api/tickets/history": Route(tickets.get_history, Query.OPTIONAL),
@@ -126,6 +129,7 @@ ROUTES = {
         "/api/config/check-run": Route(settings.post_check_run),
         "/api/onboard/check-path": Route(settings.post_check_path),
         "/api/onboard/clone": Route(settings.post_clone),
+        "/api/onboard/create-repo": Route(settings.post_create_repo),
         "/api/notion/connect": Route(settings.post_notion_connect, admin_error=NOTION_ADMIN_403),  # also checks Origin
         "/api/notion/finish": Route(settings.post_notion_finish, admin_error=NOTION_ADMIN_403),
         "/api/notion/accounts": Route(settings.post_notion_accounts),
@@ -147,6 +151,11 @@ ROUTES = {
         "/api/chat/btw/send": Route(chat.post_btw_send),
         "/api/chat/btw/stop": Route(chat.post_btw_stop),
         "/api/chat/btw/promote": Route(chat.post_btw_promote),
+        "/api/global-chat/new": Route(global_chat.post_new),
+        "/api/global-chat/send": Route(global_chat.post_send),
+        "/api/global-chat/stop": Route(global_chat.post_stop),
+        "/api/global-chat/rename": Route(global_chat.post_rename),
+        "/api/global-chat/delete": Route(global_chat.post_delete),
         "/api/notifications/read": Route(chat.post_notifications_read),
         "/api/notifications/read-all": Route(chat.post_notifications_read_all),
         "/api/push/subscribe": Route(push.post_subscribe),

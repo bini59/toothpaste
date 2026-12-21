@@ -20,16 +20,16 @@ use tp_core::{
     ChatResetMetrics, CiStats, CompactionPeriod,
     ConfigHistoryFilter, ConfigHistoryKind, ConfigHistoryRow, EventRow, HistoryDateRange,
     MetricPeriod, MetricSeriesSpec, MetricsDeltaTone, MetricsReport, MetricsToolFilter,
-    MetricsUnit, REVIEW_RUN_SPEC, REVIEW_VERDICT_FILTERS, Review, ServerProfile, SystemJob,
-    SystemJobLog, SystemJobsResponse, TREND_METRIC_SPECS, TickAutomationsResponse,
+    MetricsUnit, REVIEW_RUN_SPEC, REVIEW_VERDICT_FILTERS, Review, ReviewVerdict, ServerProfile,
+    SystemJob, SystemJobLog, SystemJobsResponse, TREND_METRIC_SPECS, TickAutomationsResponse,
     WAIT_TOTAL_SPEC, WORK_RUN_SPEC, available_config_history_actors,
     available_config_history_scopes, bucket_compactions, ci_measure_specs_for,
     compute_period_delta, config_actor_label, default_day_range, filter_config_history,
     format_byte_size, format_config_value, format_int_commas, format_metric_value,
     format_signed_int_commas, format_timestamp_value, paginate_config_history,
-    parse_history_date_ymd, pr_number_from_url, short_utc_day, slice_metric_buckets,
-    spread_summary_line, summarize_compactions, system_job_source_label, system_job_status_label,
-    verdict_meta,
+    parse_history_date_ymd, pr_number_from_url, review_verdict_meta, short_utc_day,
+    slice_metric_buckets, spread_summary_line, summarize_compactions, system_job_source_label,
+    system_job_status_label, verdict_meta,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -121,7 +121,7 @@ pub struct MonitoringViewState {
     pub reviews_loaded: bool,
     pub reviews_loading: bool,
     pub reviews_error: Option<String>,
-    pub review_verdict_filter: String,
+    pub review_verdict_filter: Option<ReviewVerdict>,
     pub expanded_review_ids: HashSet<i64>,
 
     // Log (events + tick automations)
@@ -2618,19 +2618,19 @@ fn render_reviews_section(
 
     let mut filters = h_flex().w_full().flex_wrap().items_center().justify_between().gap_2();
     let mut chip_row = h_flex().flex_wrap().gap_2();
-    for &(key, label) in REVIEW_VERDICT_FILTERS {
-        let active = st.review_verdict_filter == key;
-        let next = key.to_string();
+    for &filter_verdict in REVIEW_VERDICT_FILTERS {
+        let active = st.review_verdict_filter == filter_verdict;
+        let (key, label) = match filter_verdict {
+            None => ("all", "전체"),
+            Some(v) => (v.as_str(), review_verdict_meta(v).0),
+        };
         chip_row = chip_row.child(
-            Button::new(SharedString::from(format!(
-                "rev-filter-{}",
-                if key.is_empty() { "all" } else { key }
-            )))
+            Button::new(SharedString::from(format!("rev-filter-{key}")))
                 .label(label)
                 .small()
                 .map(|b| if active { b.primary() } else { b.outline() })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.monitoring_state.review_verdict_filter = next.clone();
+                    this.monitoring_state.review_verdict_filter = filter_verdict;
                     cx.notify();
                 })),
         );
@@ -2670,8 +2670,9 @@ fn render_reviews_section(
     let filtered: Vec<&Review> = st
         .reviews
         .iter()
-        .filter(|r| {
-            st.review_verdict_filter.is_empty() || r.verdict == st.review_verdict_filter
+        .filter(|r| match st.review_verdict_filter {
+            None => true,
+            Some(expected) => ReviewVerdict::parse(&r.verdict) == Some(expected),
         })
         .collect();
 

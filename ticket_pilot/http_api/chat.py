@@ -77,8 +77,24 @@ def get_search(req):
 
 
 def get_messages(req):
+    q = req.query(keep_blank_values=True)
+    ident = (q.get("id") or [""])[0]
+    limit = None
+    if "limit" in q:
+        limit_raw = (q.get("limit") or [""])[0]
+        if not limit_raw.isascii() or not limit_raw.isdigit() or int(limit_raw) <= 0:
+            return req._send(400, {"error": "limit은 1 이상의 정수여야 해요"})
+        limit = int(limit_raw)
+    before = None
+    if "before" in q:
+        before_raw = (q.get("before") or [""])[0]
+        if not before_raw.isascii() or not before_raw.isdigit() or int(before_raw) <= 0:
+            return req._send(400, {"error": "before는 1 이상의 정수여야 해요"})
+        before = int(before_raw)
+        if before > (1 << 63) - 1:
+            return req._send(400, {"error": "before 값이 허용 범위를 벗어났어요"})
     try:
-        return req._send(200, CH.messages((req.query().get("id") or [""])[0]))
+        return req._send(200, CH.messages(ident, limit=limit, before=before))
     except SystemExit as e:
         return req._send(404, {"error": str(e)})
 

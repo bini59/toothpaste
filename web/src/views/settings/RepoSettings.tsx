@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { ArrowDown, ArrowUp, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
-import { Badge, Button, Input, cn } from "../../ui";
+import { Badge, Button, Input, SegmentedControl, Switch, cn, type SegmentedOption } from "../../ui";
 import { apiFetch, ConfigError, postConfig, triggerGardenerProseAudit } from "../../api";
 import { Select } from "../../components/Select";
 import { Table } from "../../components/Table";
@@ -243,7 +243,20 @@ function TrialPanel({ name, c, info, infoLoading, dirty, onReload }: { name: str
   );
 }
 
+type CheckMode = "none" | "local" | "ci";
+
+const CHECK_MODE_OPTIONS: readonly SegmentedOption<CheckMode>[] = [
+  { value: "none", label: "검사 없음" },
+  { value: "local", label: "로컬 명령" },
+  { value: "ci", label: "GitHub CI 읽기" },
+];
+
+/** @testonly */
+export const deriveCheckMode = (ci: boolean, checks: CheckCmd[]): CheckMode =>
+  ci ? "ci" : checks.some((ck) => !ck.off) ? "local" : "none";
+
 function Checks({ name, d, set, c, info, infoLoading, onReload }: { name: string; d: RepoDraft; set: (f: (d: RepoDraft) => void) => void; c: ConfigState; info: RepoInfo | null; infoLoading: boolean; onReload: () => void }) {
+  const [preferLocal, setPreferLocal] = useState(false);
   const upd = (i: number, k: keyof CheckCmd, v: string | boolean) =>
     set((x) => {
       const ck = x.checks[i] as unknown as Record<string, unknown>;
@@ -254,45 +267,189 @@ function Checks({ name, d, set, c, info, infoLoading, onReload }: { name: string
     const [item] = x.checks.splice(i, 1);
     if (item) x.checks.splice(i + by, 0, item);
   });
-  const dirty = !same(d.checks, c.config.repo[name]?.checks) || d.ci !== c.config.repo[name]?.ci;
+  const saved = c.config.repo[name];
+  const savedChecks = saved?.checks ?? [];
+  const savedEnabledCount = savedChecks.filter((ck) => !ck.off).length;
+  const savedMode = deriveCheckMode(!!saved?.ci, savedChecks);
+  const dirty = !same(d.checks, savedChecks) || d.ci !== !!saved?.ci;
+  const mode: CheckMode = d.ci ? "ci" : preferLocal ? "local" : deriveCheckMode(d.ci, d.checks);
+  const enabledCount = d.checks.filter((ck) => !ck.off).length;
+  const workflows = info?.workflows ?? [];
+
+  const appliedBadge = savedMode === "ci"
+    ? { status: "info" as Status, text: "적용 중: GitHub CI 읽기" }
+    : savedMode === "local"
+      ? { status: "success" as Status, text: `적용 중: 로컬 명령 (${savedEnabledCount}개)` }
+      : { status: "draft" as Status, text: "적용 중: 검사 없음" };
+
+  const savedCi = !!saved?.ci;
+  const ciPending = d.ci !== savedCi;
+  const incompleteSavedChecks = d.checks.filter((ck) => !ck.name?.trim() || !ck.cmd?.trim()).length;
+
+  const isBlankCheck = (ck: CheckCmd) =>
+    !(ck.name?.trim() || ck.cmd?.trim() || ck.dir?.trim() || ck.reason?.trim());
+
+  const selectMode = (next: CheckMode) => {
+    if (next === "ci") {
+      setPreferLocal(false);
+      set((x) => {
+        x.ci = true;
+        x.checks = x.checks.filter((ck) => !isBlankCheck(ck));
+        for (const ck of x.checks) {
+          if (!ck.off) ck.off = true;
+        }
+      });
+    } else if (next === "local") {
+      setPreferLocal(true);
+      set((x) => {
+        x.ci = false;
+      });
+    } else {
+      setPreferLocal(false);
+      set((x) => {
+        x.ci = false;
+        x.checks = x.checks.filter((ck) => !isBlankCheck(ck));
+        for (const ck of x.checks) {
+          if (!ck.off) ck.off = true;
+        }
+      });
+    }
+  };
+
   return (
-    <Section title="검사" desc="PR head마다 tp check가 돌리는 명령이에요. 실패하면 에이전트에게 돌아가요.">
-      <CheckRow label="GitHub 검사 결과 읽기" desc={<>로컬 명령 대신 gh pr checks 결과를 읽어요 · <Key k="ci" /></>} checked={d.ci} onChange={(v) => set((x) => void (x.ci = v))} />
-      <Block>
-        <div className="space-y-2">
-          {d.checks.map((ck, i) => (
-            <div key={i} className={cn("rounded-lg border border-border p-2.5", ck.off && "bg-grey-50")}>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="flex flex-col">
-                  <button type="button" aria-label="위로" disabled={i === 0} className="text-text-muted hover:text-text-main disabled:opacity-30" onClick={() => move(i, -1)}>
-                    <ArrowUp className="h-3.5 w-3.5" />
-                  </button>
-                  <button type="button" aria-label="아래로" disabled={i === d.checks.length - 1} className="text-text-muted hover:text-text-main disabled:opacity-30" onClick={() => move(i, 1)}>
-                    <ArrowDown className="h-3.5 w-3.5" />
-                  </button>
-                </span>
-                <Input aria-label="이름" placeholder="이름" className={cn(inputCls, "w-32")} value={ck.name || ""} onChange={(e) => upd(i, "name", e.target.value)} />
-                <Input aria-label="명령" placeholder="명령 (예: pnpm run lint)" className={cn(inputCls, "min-w-[220px] flex-1 font-mono")} value={ck.cmd || ""} onChange={(e) => upd(i, "cmd", e.target.value)} />
-                <Input aria-label="dir" placeholder="dir (선택)" className={cn(inputCls, "w-28")} value={ck.dir || ""} onChange={(e) => upd(i, "dir", e.target.value)} />
-                <Check label="켜짐" checked={!ck.off} onChange={(v) => upd(i, "off", !v)} />
-                <Button size="sm" variant="secondary" aria-label="검사 삭제" onClick={() => set((x) => void x.checks.splice(i, 1))}>
-                  <Trash2 className="h-4 w-4" />
-                </Button>
-              </div>
-              {ck.off && (
-                <Input aria-label="꺼둔 이유" placeholder="꺼둔 이유 (예: staging에서도 이미 실패 중)" className={cn(inputCls, "mt-2")} value={ck.reason || ""} onChange={(e) => upd(i, "reason", e.target.value)} />
-              )}
-            </div>
-          ))}
-          {!d.checks.length && <p className="text-sm text-text-muted">검사 명령이 없어요{d.ci ? " (CI 결과를 읽어요)" : " · 검사 없이 AI 리뷰만 해요"}.</p>}
+    <Section
+      title="검사"
+      desc="PR head마다 tp check가 실행하거나 읽을 검사 방식이에요. 실패하면 에이전트에게 돌아가요."
+      aside={
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Badge status={appliedBadge.status}>{appliedBadge.text}</Badge>
+          {dirty && <Badge status="warning">미저장 변경</Badge>}
         </div>
-        <Button size="sm" variant="secondary" className="mt-3" onClick={() => set((x) => void x.checks.push({ name: "", cmd: "" }))}>
-          <Plus className="h-4 w-4" /> 검사 추가
-        </Button>
-      </Block>
-      <Block>
-        <TrialPanel name={name} c={c} info={info} infoLoading={infoLoading} dirty={dirty} onReload={onReload} />
-      </Block>
+      }
+    >
+      <Row
+        group
+        label="검사 모드"
+        desc={<>3가지 모드 중 하나를 골라요 · <Key k="ci" /> / <Key k="checks" /></>}
+      >
+        <div className="flex flex-col gap-2">
+          <SegmentedControl
+            aria-label="검사 모드"
+            options={CHECK_MODE_OPTIONS}
+            value={mode}
+            onChange={selectMode}
+          />
+          <p className="text-xs text-text-muted">
+            {mode === "ci" && "로컬 명령 대신 gh pr checks 결과를 읽어요."}
+            {mode === "local" && "아래 로컬 명령을 PR head마다 실행하고, 실패하면 에이전트에게 돌려보내요."}
+            {mode === "none" && "tp 검사 없이 AI 리뷰만 해요."}
+          </p>
+        </div>
+      </Row>
+      {workflows.length > 0 && (
+        <Block>
+          <div
+            role="status"
+            className={cn(
+              "rounded-lg border p-3 text-xs leading-relaxed",
+              d.ci
+                ? "border-info-200 bg-info-50 text-info-800"
+                : "border-warning-200 bg-warning-50 text-warning-800",
+            )}
+          >
+            <p className="font-medium">
+              {d.ci
+                ? ciPending
+                  ? "감지된 GitHub 워크플로 (저장하면 tp가 gh pr checks 결과를 읽어요)"
+                  : "감지된 GitHub 워크플로 (tp가 gh pr checks 결과를 읽어요)"
+                : ciPending
+                  ? "로컬 체크아웃에서 GitHub 워크플로가 감지됐어요 (저장하면 tp가 결과를 읽지 않아요)"
+                  : "로컬 체크아웃에서 GitHub 워크플로가 감지됐어요 (현재 tp는 결과를 읽지 않아요)"}
+              <span className="ml-1.5 font-normal text-text-muted">· 로컬 체크아웃 기준</span>
+            </p>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {workflows.map((wf) => (
+                <Badge key={wf} status={d.ci ? "info" : "warning"} className="font-mono">{wf}</Badge>
+              ))}
+            </div>
+          </div>
+        </Block>
+      )}
+      {mode === "local" ? (
+        <>
+          <Block>
+            <div className="space-y-2">
+              {enabledCount === 0 && (
+                <p role="status" className="rounded-lg border border-warning-200 bg-warning-50 p-3 text-xs leading-relaxed text-warning-800">
+                  명령을 추가하거나 켜야 검사가 동작해요(현재 실질적으로 검사 없음)
+                </p>
+              )}
+              {d.checks.map((ck, i) => (
+                <div key={i} className={cn("rounded-lg border border-border p-2.5", ck.off && "bg-grey-50")}>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="flex flex-col">
+                      <button type="button" aria-label="위로" disabled={i === 0} className="text-text-muted hover:text-text-main disabled:opacity-30" onClick={() => move(i, -1)}>
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </button>
+                      <button type="button" aria-label="아래로" disabled={i === d.checks.length - 1} className="text-text-muted hover:text-text-main disabled:opacity-30" onClick={() => move(i, 1)}>
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </button>
+                    </span>
+                    <Input aria-label="이름" placeholder="이름" className={cn(inputCls, "w-32", ck.off && "opacity-70")} value={ck.name || ""} onChange={(e) => upd(i, "name", e.target.value)} />
+                    <Input aria-label="명령" placeholder="명령 (예: pnpm run lint)" className={cn(inputCls, "min-w-[220px] flex-1 font-mono", ck.off && "opacity-70")} value={ck.cmd || ""} onChange={(e) => upd(i, "cmd", e.target.value)} />
+                    <Input aria-label="dir" placeholder="dir (선택)" className={cn(inputCls, "w-28", ck.off && "opacity-70")} value={ck.dir || ""} onChange={(e) => upd(i, "dir", e.target.value)} />
+                    <Switch
+                      checked={!ck.off}
+                      label={ck.off ? "꺼짐" : "켜짐"}
+                      aria-label={ck.name?.trim() ? `${ck.name.trim()} 켜짐 여부` : `검사 ${i + 1} 켜짐 여부`}
+                      onChange={(v) => {
+                        setPreferLocal(true);
+                        upd(i, "off", !v);
+                      }}
+                    />
+                    <Button size="sm" variant="secondary" aria-label="검사 삭제" onClick={() => set((x) => void x.checks.splice(i, 1))}>
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
+                  </div>
+                  {ck.off && (
+                    <Input aria-label="꺼둔 이유" placeholder="꺼둔 이유 (예: staging에서도 이미 실패 중)" className={cn(inputCls, "mt-2")} value={ck.reason || ""} onChange={(e) => upd(i, "reason", e.target.value)} />
+                  )}
+                </div>
+              ))}
+              {!d.checks.length && <p className="text-sm text-text-muted">등록된 로컬 검사 명령이 없어요.</p>}
+            </div>
+            <Button size="sm" variant="secondary" className="mt-3" onClick={() => {
+              setPreferLocal(true);
+              set((x) => void x.checks.push({ name: "", cmd: "" }));
+            }}>
+              <Plus className="h-4 w-4" /> 검사 추가
+            </Button>
+          </Block>
+          <Block>
+            <TrialPanel name={name} c={c} info={info} infoLoading={infoLoading} dirty={dirty} onReload={onReload} />
+          </Block>
+        </>
+      ) : (
+        <Block>
+          <p className="text-xs leading-relaxed text-text-muted">
+            {mode === "ci"
+              ? "GitHub CI 읽기 모드에서는 로컬 명령을 실행하지 않고 PR의 GitHub 검사 결과(gh pr checks)를 읽어요."
+              : "검사 없음 모드에서는 tp check를 실행하지 않고 AI 리뷰만 진행해요."}
+            {d.checks.length > 0 && (
+              <>
+                {" "}보존된 로컬 명령 {d.checks.length}개는 삭제하지 않고 꺼진 상태로 유지돼요
+                {savedEnabledCount > 0 ? ` (저장하면 켜져 있던 ${savedEnabledCount}개가 꺼짐 처리돼요)` : ""}.
+                {" "}<strong>로컬 명령</strong>으로 돌아오면 다시 켜거나 편집할 수 있어요.
+              </>
+            )}
+          </p>
+          {incompleteSavedChecks > 0 && (
+            <p role="status" className="mt-2 text-xs text-warning-800">
+              이름 또는 명령이 비어 있는 로컬 명령이 {incompleteSavedChecks}개 있어요. 저장하기 전에 <strong>로컬 명령</strong>에서 채우거나 삭제해 주세요.
+            </p>
+          )}
+        </Block>
+      )}
     </Section>
   );
 }
@@ -547,6 +704,7 @@ export function RepoSettings({ name, c, s, shown, isDefault, instructionFile, on
   const saved = c.config.repo[name] ?? EMPTY_REPO;
   const orig = useMemo(() => toRepoDraft(saved), [saved]);
   const { draft: d, edit: set, reset } = useConfigDraft(orig);
+  const [checksResetCount, setChecksResetCount] = useState(0);
   const { info, loading: infoLoading, reload: reloadRepoInfo } = useRepoInfo(name, shown === "basics" || shown === "checks" || shown === "review");
   const { models: agentModels, neonReason: agyNeonReason, loading: modelsLoading, error: modelsErr, reload: reloadModels } = useAgentModels(shown === "agent");
   const handleReload = () => { onReload(); reloadRepoInfo(); };
@@ -567,11 +725,11 @@ export function RepoSettings({ name, c, s, shown, isDefault, instructionFile, on
           onChange={(v) => set((x) => void (x.agent_instructions = v || null))} />
       </div>}
       {shown === "skills" && <Skills repo={name} />}
-      {shown === "checks" && <Checks name={name} d={d} set={set} c={c} info={info} infoLoading={infoLoading} onReload={handleReload} />}
+      {shown === "checks" && <Checks key={`${name}:${checksResetCount}`} name={name} d={d} set={set} c={c} info={info} infoLoading={infoLoading} onReload={handleReload} />}
       {shown === "review" && <Review d={d} set={set} c={c} info={info} infoLoading={infoLoading} />}
       {shown === "garden" && <Garden name={name} d={d} set={set} c={c} onReload={handleReload} />}
       {shown === "deploy" && <Deploy d={d} set={set} c={c} s={s} />}
-      <SaveBar dirty={!same(d, orig)} onReset={reset} onSaved={handleReload}
+      <SaveBar dirty={!same(d, orig)} onReset={() => { reset(); setChecksResetCount((n) => n + 1); }} onSaved={() => { setChecksResetCount((n) => n + 1); handleReload(); }}
         run={(dry) => postConfig("/api/config", { scope: `repo.${name}`, value: d, dry_run: dry })} />
     </>
   );

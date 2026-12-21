@@ -1,4 +1,4 @@
-use crate::types::{DashboardState, Project, PullRequest, Run, Ticket};
+use crate::types::{DashboardState, Project, PullRequest, ReviewVerdict, Run, Stage, Ticket};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -137,43 +137,46 @@ pub const BOARD_COLUMNS: &[BoardColumnSpec] = &[
 ];
 
 pub fn stage_meta(stage: &str) -> (&'static str, StageTone) {
-    match stage {
-        "conflict" => ("충돌 대기", StageTone::Danger),
-        "rework" => ("수정 대기", StageTone::Warning),
-        "queued" => ("투입 대기", StageTone::Info),
-        "needs_repo" => ("레포 선택 필요", StageTone::Warning),
-        "unmapped" => ("매핑 없음", StageTone::Warning),
-        "waiting_dep" => ("선행 작업 대기", StageTone::Warning),
-        "ms_hold" => ("작업 완료 대기", StageTone::Warning),
-        "collecting" => ("하위작업 진행 중", StageTone::Info),
-        "dispatched" => ("투입됨", StageTone::Info),
-        "in_progress" => ("작업 중", StageTone::Info),
-        "blocked" => ("막힘", StageTone::Danger),
-        "milestone_error" => ("마일스톤 연결 확인", StageTone::Danger),
-        "needs_staging" => ("staging 설정 필요", StageTone::Danger),
-        "agent_done" => ("에이전트 완료", StageTone::Success),
-        "pr_open" => ("리뷰 대기", StageTone::Info),
-        "reviewed" => ("리뷰 완료", StageTone::Success),
-        "approving" => ("staging 머지 중", StageTone::Info),
-        "milestone" => ("마일스톤에 합침", StageTone::Success),
-        "deploying" => ("배포 중", StageTone::Info),
-        "staged" => ("배포 대기", StageTone::Info),
-        "merged" => ("배포 대기", StageTone::Info),
-        "done" => ("완료", StageTone::Success),
-        "closed" => ("닫힘", StageTone::Neutral),
-        "skipped" => ("건너뜀", StageTone::Neutral),
-        "open" => ("미투입", StageTone::Neutral),
-        _ => ("알 수 없음", StageTone::Neutral),
+    match Stage::parse(stage) {
+        Some(Stage::Conflict) => ("충돌 대기", StageTone::Danger),
+        Some(Stage::Rework) => ("수정 대기", StageTone::Warning),
+        Some(Stage::Queued) => ("투입 대기", StageTone::Info),
+        Some(Stage::NeedsRepo) => ("레포 선택 필요", StageTone::Warning),
+        Some(Stage::Unmapped) => ("매핑 없음", StageTone::Warning),
+        Some(Stage::WaitingDep) => ("선행 작업 대기", StageTone::Warning),
+        Some(Stage::MsHold) => ("작업 완료 대기", StageTone::Warning),
+        Some(Stage::Collecting) => ("하위작업 진행 중", StageTone::Info),
+        Some(Stage::Dispatched) => ("투입됨", StageTone::Info),
+        Some(Stage::InProgress) => ("작업 중", StageTone::Info),
+        Some(Stage::Blocked) => ("막힘", StageTone::Danger),
+        Some(Stage::MilestoneError) => ("마일스톤 연결 확인", StageTone::Danger),
+        Some(Stage::NeedsStaging) => ("staging 설정 필요", StageTone::Danger),
+        Some(Stage::AgentDone) => ("에이전트 완료", StageTone::Success),
+        Some(Stage::PrOpen) => ("리뷰 대기", StageTone::Info),
+        Some(Stage::Reviewed) => ("리뷰 완료", StageTone::Success),
+        Some(Stage::Approving) => ("staging 머지 중", StageTone::Info),
+        Some(Stage::Milestone) => ("마일스톤에 합침", StageTone::Success),
+        Some(Stage::Deploying) => ("배포 중", StageTone::Info),
+        Some(Stage::Staged) => ("배포 대기", StageTone::Info),
+        Some(Stage::Merged) => ("배포 대기", StageTone::Info),
+        Some(Stage::Done) => ("완료", StageTone::Success),
+        Some(Stage::Closed) => ("닫힘", StageTone::Neutral),
+        Some(Stage::Skipped) => ("건너뜀", StageTone::Neutral),
+        Some(Stage::Open) => ("미투입", StageTone::Neutral),
+        None => ("알 수 없음", StageTone::Neutral),
+    }
+}
+
+pub fn review_verdict_meta(verdict: ReviewVerdict) -> (&'static str, StageTone) {
+    match verdict {
+        ReviewVerdict::Approve => ("괜찮음", StageTone::Success),
+        ReviewVerdict::Changes => ("수정 필요", StageTone::Warning),
+        ReviewVerdict::Blocked => ("막힘", StageTone::Danger),
     }
 }
 
 pub fn verdict_meta(verdict: &str) -> Option<(&'static str, StageTone)> {
-    match verdict {
-        "approve" => Some(("괜찮음", StageTone::Success)),
-        "changes" => Some(("수정 필요", StageTone::Warning)),
-        "blocked" => Some(("막힘", StageTone::Danger)),
-        _ => None,
-    }
+    ReviewVerdict::parse(verdict).map(review_verdict_meta)
 }
 
 pub fn is_milestone_ticket(gid: &str) -> bool {

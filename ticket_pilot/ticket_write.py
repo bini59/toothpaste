@@ -14,6 +14,7 @@ import urllib.parse
 
 from . import asana_write, milestone_state as milestone, notion, notion_tickets, notion_write, wake
 from . import config_runtime
+from .domain import parse_notion_milestone_key
 from .gardener.common import repo_config
 from .integrations import asana
 from .integrations import github
@@ -40,6 +41,8 @@ class CreateParser(argparse.ArgumentParser):
 def _resolve_gid(con, ref, source, *, for_milestone=False, error_code="parent_not_found", label="부모"):
     """Board keys (including ms: tickets) and native IDs both work before the next sync."""
     rows = con.execute("SELECT gid FROM tickets WHERE gid=? OR key=? COLLATE NOCASE", (ref, ref)).fetchall()
+    if not rows and source == "notion":
+        rows = con.execute("SELECT gid FROM notion_ticket_keys WHERE key=? COLLATE NOCASE", (ref,)).fetchall()
     matches = set()
     for gid, in rows or [(ref,)]:
         if for_milestone and milestone.is_ms(gid) and ":" in gid[3:]:
@@ -47,6 +50,11 @@ def _resolve_gid(con, ref, source, *, for_milestone=False, error_code="parent_no
         if ((source == "asana" and gid.isdigit()) or (source == "github" and gid.startswith("gh:"))
                 or (source == "notion" and gid.startswith("notion:"))):
             matches.add(gid)
+    if not matches and source == "notion":
+        if for_milestone and (ms := parse_notion_milestone_key(ref)):
+            matches.add(f"notion:{ms[0]}")
+        elif page_id := notion_write.parse_page_id(ref):
+            matches.add(f"notion:{page_id}")
     if len(matches) > 1:
         raise CreateError(error_code, f"티켓 키가 여러 개 일치해요. {label} gid를 지정하세요: {ref}")
     return next(iter(matches), ref)

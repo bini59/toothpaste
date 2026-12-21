@@ -1,11 +1,14 @@
 use crate::board_view::tone_to_pill;
 use crate::shell::{DesktopShell, NavRoute};
 use crate::theme::{TpPalette, TpTheme};
-use crate::ui::{format_relative_time, pill_badge, server_color_badge, text_secondary_size};
+use crate::ui::{
+    format_relative_time, pill_badge, server_color_badge, text_secondary_size, toggle_switch,
+};
 use chrono::Utc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
@@ -133,10 +136,10 @@ pub fn render_tickets_view(
 
     if scoped_project.is_some() {
         let inc = state.filter.include_done;
-        top_controls = top_controls.child(filter_chip(
+        top_controls = top_controls.child(toggle_switch(
             "tickets-include-done",
-            if inc { "완료 포함 ✓" } else { "완료 포함" },
             inc,
+            "완료 포함",
             &palette,
             cx.listener(|this, _, _, cx| {
                 this.tickets_state.filter.include_done = !this.tickets_state.filter.include_done;
@@ -401,22 +404,40 @@ fn render_ticket_row(
             div()
                 .w(rems(6.5))
                 .flex_shrink_0()
+                .min_w_0()
+                .overflow_hidden()
                 .text_xs()
                 .font_semibold()
-                .child(if let Some(url) = ticket_url {
-                    div()
-                        .id(("tickets-key-link", idx))
-                        .cursor_pointer()
-                        .text_color(palette.primary)
-                        .hover(|s| s.underline())
-                        .on_click(move |_, _, cx| cx.open_url(&url))
-                        .child(t.key.clone())
-                        .into_any_element()
-                } else {
-                    div()
-                        .text_color(palette.text_main)
-                        .child(t.key.clone())
-                        .into_any_element()
+                .child({
+                    let key_tooltip = t.key.clone();
+                    if let Some(url) = ticket_url {
+                        div()
+                            .id(("tickets-key-link", idx))
+                            .cursor_pointer()
+                            .min_w_0()
+                            .max_w_full()
+                            .truncate()
+                            .text_color(palette.primary)
+                            .hover(|s| s.underline())
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(key_tooltip.clone()).build(window, cx)
+                            })
+                            .on_click(move |_, _, cx| cx.open_url(&url))
+                            .child(t.key.clone())
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id(("tickets-key-text", idx))
+                            .min_w_0()
+                            .max_w_full()
+                            .truncate()
+                            .text_color(palette.text_main)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(key_tooltip.clone()).build(window, cx)
+                            })
+                            .child(t.key.clone())
+                            .into_any_element()
+                    }
                 }),
         )
         .child(

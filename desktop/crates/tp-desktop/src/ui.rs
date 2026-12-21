@@ -3,9 +3,11 @@ use chrono::{DateTime, Utc};
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{IconName, StyledExt as _, h_flex};
 use gpui_kit::{
-    AnyElement, ElementId, Hsla, IntoElement, ParentElement as _, Rems, StyleRefinement,
-    Styled as _, div, prelude::FluentBuilder as _, rems,
+    AnyElement, App, ClickEvent, ElementId, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Rems, SharedString, StatefulInteractiveElement as _, StyleRefinement,
+    Styled as _, Window, div, prelude::FluentBuilder as _, rems,
 };
+use std::rc::Rc;
 use tp_core::ProfileColor;
 
 /// 13px at 100% scale (scales with window rem size).
@@ -79,6 +81,257 @@ pub fn server_color_badge(name: &str, color: ProfileColor, palette: &TpPalette) 
         .font_semibold()
         .child(div().size(rems(0.45)).rounded_full().bg(tokens.dot))
         .child(name.to_string())
+        .into_any_element()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToggleSwitchStyle {
+    pub track_bg: Hsla,
+    pub track_hover_bg: Hsla,
+    pub track_border: Hsla,
+    pub thumb_bg: Hsla,
+    pub thumb_border: Hsla,
+    pub label_color: Hsla,
+    pub thumb_on_right: bool,
+    pub opacity: f32,
+}
+
+pub fn toggle_switch_style(
+    checked: bool,
+    disabled: bool,
+    palette: &TpPalette,
+) -> ToggleSwitchStyle {
+    let (track_bg, track_hover_bg, track_border) = if checked {
+        (
+            palette.primary,
+            if palette.is_dark {
+                palette.primary_scale.s400
+            } else {
+                palette.primary_scale.s500
+            },
+            palette.primary,
+        )
+    } else {
+        (palette.grey.s300, palette.grey.s400, palette.grey.s400)
+    };
+    let thumb_border = if checked {
+        if palette.is_dark {
+            palette.primary_scale.s200
+        } else {
+            palette.primary_scale.s700
+        }
+    } else {
+        palette.grey.s400
+    };
+    let label_color = if checked {
+        palette.text_main
+    } else {
+        palette.text_muted
+    };
+    ToggleSwitchStyle {
+        track_bg,
+        track_hover_bg,
+        track_border,
+        thumb_bg: palette.white,
+        thumb_border,
+        label_color,
+        thumb_on_right: checked,
+        opacity: if disabled { 0.5 } else { 1.0 },
+    }
+}
+
+/// Shared pill-shaped slider switch driven strictly by `TpPalette` tokens.
+pub fn toggle_switch(
+    id: impl Into<ElementId>,
+    checked: bool,
+    label: impl Into<SharedString>,
+    palette: &TpPalette,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    toggle_switch_disabled(id, checked, false, label, palette, on_toggle)
+}
+
+/// Shared pill-shaped slider switch with explicit disabled state.
+pub fn toggle_switch_disabled(
+    id: impl Into<ElementId>,
+    checked: bool,
+    disabled: bool,
+    label: impl Into<SharedString>,
+    palette: &TpPalette,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let style = toggle_switch_style(checked, disabled, palette);
+    let label = label.into();
+    let has_label = !label.is_empty();
+    let element_id = id.into();
+    let group_name: SharedString = format!("tp-switch-{element_id:?}").into();
+    let track = h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .w(rems(2.375))
+        .h(rems(1.375))
+        .p(rems(0.125))
+        .rounded_full()
+        .border_1()
+        .border_color(style.track_border)
+        .bg(style.track_bg)
+        .when(style.thumb_on_right, |t| t.justify_end())
+        .when(!style.thumb_on_right, |t| t.justify_start())
+        .when(!disabled, |t| {
+            t.group_hover(group_name.clone(), |s| s.bg(style.track_hover_bg))
+        })
+        .child(
+            div()
+                .flex_shrink_0()
+                .size(rems(1.0))
+                .rounded_full()
+                .border_1()
+                .border_color(style.thumb_border)
+                .bg(style.thumb_bg),
+        );
+
+    h_flex()
+        .id(element_id)
+        .self_start()
+        .group(group_name)
+        .items_center()
+        .gap_2()
+        .when(!disabled, |el| el.cursor_pointer())
+        .when(disabled, |el| el.opacity(style.opacity))
+        .when(!disabled, |el| {
+            el.on_click(move |ev, window, cx| on_toggle(ev, window, cx))
+        })
+        .child(track)
+        .when(has_label, |el| {
+            el.child(
+                div()
+                    .whitespace_nowrap()
+                    .text_size(text_secondary_size())
+                    .when(checked, |d| d.font_semibold())
+                    .text_color(style.label_color)
+                    .child(label),
+            )
+        })
+        .into_any_element()
+}
+
+#[derive(Debug, Clone)]
+pub struct SegmentedOption<T> {
+    pub value: T,
+    pub label: SharedString,
+}
+
+impl<T> SegmentedOption<T> {
+    pub fn new(value: T, label: impl Into<SharedString>) -> Self {
+        Self {
+            value,
+            label: label.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SegmentedControlStyle {
+    pub container_bg: Hsla,
+    pub container_border: Hsla,
+    pub active_bg: Hsla,
+    pub active_fg: Hsla,
+    pub active_border: Hsla,
+    pub inactive_fg: Hsla,
+    pub inactive_hover_bg: Hsla,
+    pub inactive_hover_fg: Hsla,
+}
+
+pub fn segmented_control_style(palette: &TpPalette) -> SegmentedControlStyle {
+    SegmentedControlStyle {
+        container_bg: palette.grey.s100,
+        container_border: if palette.is_dark {
+            palette.grey.s200
+        } else {
+            palette.border
+        },
+        active_bg: palette.primary,
+        active_fg: palette.white,
+        active_border: palette.primary,
+        inactive_fg: palette.text_muted,
+        inactive_hover_bg: palette.grey.s200,
+        inactive_hover_fg: palette.text_main,
+    }
+}
+
+/// Shared segmented control for mutually exclusive modes.
+pub fn segmented_control<T: Clone + PartialEq + 'static>(
+    id: impl Into<SharedString>,
+    options: &[SegmentedOption<T>],
+    selected: &T,
+    palette: &TpPalette,
+    on_select: impl Fn(T, &ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    segmented_control_disabled(id, options, selected, false, palette, on_select)
+}
+
+/// Shared segmented control with explicit disabled state.
+pub fn segmented_control_disabled<T: Clone + PartialEq + 'static>(
+    id: impl Into<SharedString>,
+    options: &[SegmentedOption<T>],
+    selected: &T,
+    disabled: bool,
+    palette: &TpPalette,
+    on_select: impl Fn(T, &ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let base_id: SharedString = id.into();
+    let style = segmented_control_style(palette);
+    let on_select = Rc::new(on_select);
+
+    h_flex()
+        .id(base_id.clone())
+        .self_start()
+        .flex_wrap()
+        .items_center()
+        .gap_0p5()
+        .rounded_lg()
+        .border_1()
+        .border_color(style.container_border)
+        .bg(style.container_bg)
+        .p(rems(0.1875))
+        .when(disabled, |el| el.opacity(0.5))
+        .children(options.iter().enumerate().map(|(idx, opt)| {
+            let active = &opt.value == selected;
+            let val = opt.value.clone();
+            let cb = Rc::clone(&on_select);
+            let item_id: ElementId = SharedString::from(format!("{base_id}-{idx}")).into();
+            div()
+                .id(item_id)
+                .rounded_md()
+                .px_2p5()
+                .py(rems(0.25))
+                .border_1()
+                .text_size(text_badge_size())
+                .whitespace_nowrap()
+                .when(active, |el| {
+                    el.bg(style.active_bg)
+                        .border_color(style.active_border)
+                        .text_color(style.active_fg)
+                        .font_semibold()
+                })
+                .when(!active, |el| {
+                    el.border_color(gpui_kit::transparent_black())
+                        .text_color(style.inactive_fg)
+                        .font_medium()
+                        .when(!disabled, |el| {
+                            el.hover(|s| {
+                                s.bg(style.inactive_hover_bg)
+                                    .text_color(style.inactive_hover_fg)
+                            })
+                        })
+                })
+                .when(!disabled, |el| {
+                    el.cursor_pointer().on_click(move |ev, window, cx| {
+                        cb(val.clone(), ev, window, cx);
+                    })
+                })
+                .child(opt.label.clone())
+        }))
         .into_any_element()
 }
 
@@ -235,5 +488,41 @@ mod tests {
             markdown_fenced_code_block("````\nnested\n````"),
             "`````\n````\nnested\n````\n`````"
         );
+    }
+
+    #[test]
+    fn toggle_switch_style_contrasts_on_off_and_disabled_across_themes() {
+        for palette in [crate::theme::light_palette(), crate::theme::dark_palette()] {
+            let on = toggle_switch_style(true, false, &palette);
+            let off = toggle_switch_style(false, false, &palette);
+            let off_disabled = toggle_switch_style(false, true, &palette);
+
+            assert!(on.thumb_on_right);
+            assert!(!off.thumb_on_right);
+            assert_eq!(on.track_bg, palette.primary);
+            assert_eq!(off.track_bg, palette.grey.s300);
+            assert_ne!(on.track_bg, off.track_bg);
+            assert_ne!(on.track_hover_bg, on.track_bg);
+            assert_ne!(off.track_hover_bg, off.track_bg);
+            assert_eq!(on.label_color, palette.text_main);
+            assert_eq!(off.label_color, palette.text_muted);
+            assert_ne!(on.label_color, off.label_color);
+            assert_eq!(on.opacity, 1.0);
+            assert_eq!(off_disabled.opacity, 0.5);
+        }
+    }
+
+    #[test]
+    fn segmented_control_style_contrasts_active_and_inactive_across_themes() {
+        for palette in [crate::theme::light_palette(), crate::theme::dark_palette()] {
+            let style = segmented_control_style(&palette);
+            assert_eq!(style.container_bg, palette.grey.s100);
+            assert_eq!(style.active_bg, palette.primary);
+            assert_eq!(style.active_fg, palette.white);
+            assert_ne!(style.container_border, style.container_bg);
+            assert_ne!(style.active_bg, style.container_bg);
+            assert_ne!(style.active_fg, style.inactive_fg);
+            assert_ne!(style.inactive_hover_bg, style.container_bg);
+        }
     }
 }

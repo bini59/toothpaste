@@ -73,6 +73,8 @@ export interface ChatThread {
   conversation: ChatConversation;
   messages: ChatMessage[];
   busy: ChatBusy | null;
+  has_more?: boolean;
+  next_before?: number | null;
 }
 
 export interface ChatLiveTurn {
@@ -95,6 +97,7 @@ export interface ChatStreamDoneEvent {
   failed: boolean;
   message: ChatMessage | null;
   messages?: ChatMessage[];
+  draft?: unknown;
 }
 
 export interface ProjectMemory {

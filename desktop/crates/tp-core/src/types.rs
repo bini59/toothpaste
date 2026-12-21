@@ -2,6 +2,196 @@ use crate::automations::AgentConf;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::str::FromStr;
+
+// ------------------------------------------------------------ Shared Domain Enums
+// Mirror `ticket_pilot/domain.py` (verified 1:1 by `tests/test_api_contract.py`).
+
+macro_rules! define_domain_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident {
+            $($variant:ident => $wire:literal),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum $name {
+            $(
+                #[serde(rename = $wire)]
+                $variant,
+            )+
+        }
+
+        impl $name {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire,)+
+                }
+            }
+
+            pub fn parse(value: &str) -> Option<Self> {
+                match value {
+                    $($wire => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = ();
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::parse(s).ok_or(())
+            }
+        }
+    };
+}
+
+define_domain_enum! {
+    /// Pipeline ticket stages (exact order matches `ticket_pilot/domain.py::Stage`).
+    pub enum Stage {
+        Conflict => "conflict",
+        Rework => "rework",
+        Queued => "queued",
+        NeedsRepo => "needs_repo",
+        Unmapped => "unmapped",
+        WaitingDep => "waiting_dep",
+        MilestoneError => "milestone_error",
+        NeedsStaging => "needs_staging",
+        MsHold => "ms_hold",
+        Collecting => "collecting",
+        Dispatched => "dispatched",
+        InProgress => "in_progress",
+        Blocked => "blocked",
+        AgentDone => "agent_done",
+        PrOpen => "pr_open",
+        Reviewed => "reviewed",
+        Approving => "approving",
+        Milestone => "milestone",
+        Deploying => "deploying",
+        Staged => "staged",
+        Merged => "merged",
+        Done => "done",
+        Closed => "closed",
+        Skipped => "skipped",
+        Open => "open",
+    }
+}
+
+define_domain_enum! {
+    /// Run lifecycle states (`ticket_pilot/domain.py::RunState`).
+    pub enum RunState {
+        Active => "active",
+        Finished => "finished",
+        Abandoned => "abandoned",
+    }
+}
+
+define_domain_enum! {
+    /// Run origins (`ticket_pilot/domain.py::RunOrigin`).
+    pub enum RunOrigin {
+        Dispatch => "dispatch",
+        Adopt => "adopt",
+        Milestone => "milestone",
+    }
+}
+
+define_domain_enum! {
+    /// Workspace statuses (`ticket_pilot/domain.py::WorkspaceStatus`).
+    pub enum WorkspaceStatus {
+        Todo => "todo",
+        InProgress => "in-progress",
+        InReview => "in-review",
+        Completed => "completed",
+    }
+}
+
+define_domain_enum! {
+    /// Blocked run reasons (`ticket_pilot/domain.py::BlockReason`).
+    pub enum BlockReason {
+        Blocked => "blocked",
+        Violation => "violation",
+        AgentExit => "agent_exit",
+        AgentTimeout => "agent_timeout",
+        AgentLimit => "agent_limit",
+        ReworkCap => "rework_cap",
+        CheckFail => "check_fail",
+    }
+}
+
+define_domain_enum! {
+    /// Pull request states (`ticket_pilot/domain.py::PRState`).
+    pub enum PrState {
+        Open => "OPEN",
+        Merged => "MERGED",
+        Closed => "CLOSED",
+    }
+}
+
+define_domain_enum! {
+    /// Pull request mergeability (`ticket_pilot/domain.py::PRMergeable`).
+    pub enum PrMergeable {
+        Mergeable => "MERGEABLE",
+        Conflicting => "CONFLICTING",
+    }
+}
+
+define_domain_enum! {
+    /// Local/CI check statuses (`ticket_pilot/domain.py::CheckStatus`).
+    pub enum CheckStatus {
+        Running => "running",
+        Pass => "pass",
+        Fail => "fail",
+        Flaky => "flaky",
+        Timeout => "timeout",
+        Error => "error",
+        CiPending => "ci_pending",
+    }
+}
+
+define_domain_enum! {
+    /// AI review verdicts (`ticket_pilot/domain.py::ReviewVerdict`).
+    pub enum ReviewVerdict {
+        Approve => "approve",
+        Changes => "changes",
+        Blocked => "blocked",
+    }
+}
+
+define_domain_enum! {
+    /// Staging diff verdicts (`ticket_pilot/domain.py::StagingDiffVerdict`).
+    pub enum StagingDiffVerdict {
+        Ready => "ready",
+        Building => "building",
+        Broken => "broken",
+        None => "none",
+        Error => "error",
+    }
+}
+
+define_domain_enum! {
+    /// Release statuses (`ticket_pilot/domain.py::ReleaseStatus`).
+    pub enum ReleaseStatus {
+        Requested => "requested",
+        Pending => "pending",
+        Running => "running",
+        Deploying => "deploying",
+        Done => "done",
+        Aborted => "aborted",
+        Failed => "failed",
+        Cancelled => "cancelled",
+        Empty => "empty",
+    }
+}
 
 pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -882,6 +1072,8 @@ pub struct ChatMessagesResponse {
     pub conversation: Conversation,
     pub messages: Vec<ChatMessage>,
     pub busy: Option<ChatBusyProgress>,
+    pub has_more: bool,
+    pub next_before: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -29,6 +29,7 @@ from ticket_pilot import (
     dispatch,
     mcp_config,
     notifications,
+    onboard,
     pipeline,
     pr_tracking,
     review,
@@ -388,6 +389,29 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertEqual(body["resets"]["total"], 0)
         self.assertEqual(body["btw"]["total"], 0)
         self.assertEqual(self.call("GET", "/api/onboard/clone?id=bad")[:2], (404, {"error": "not found"}))
+
+    def test_onboard_create_repo_endpoint(self):
+        self.assertEqual(self.call("POST", "/api/onboard/create-repo?unused=1", {"name": "a"})[:2], (404, {"error": "not found"}))
+        self.assertEqual(self.call("POST", "/api/onboard/create-repo", ["bad"])[0], 400)
+        code, body, _ = self.call("POST", "/api/onboard/create-repo", {"name": "a", "template": "x/y"})
+        self.assertEqual(code, 400)
+        self.assertIn("template", body["error"])
+        self.assertEqual(self.call("POST", "/api/onboard/create-repo", {"name": "a", "private": None})[0], 400)
+        self.assertEqual(self.call("POST", "/api/onboard/create-repo", {"name": "a", "init_readme": None})[0], 400)
+        payload = {"github": "example/new-app", "path": "/tmp/new-app",
+                   "clone": {"id": 1, "github": "example/new-app", "path": "/tmp/new-app", "status": "running", "error": None}}
+        with mock.patch.object(onboard, "create_repo", return_value=payload) as create:
+            code, body, _ = self.call("POST", "/api/onboard/create-repo",
+                                      {"name": "new-app", "owner": "example", "description": "demo", "init_readme": True})
+        self.assertEqual((code, body), (200, payload))
+        create.assert_called_once_with("new-app", owner="example", description="demo", private=True, init_readme=True)
+        with mock.patch.object(onboard, "create_repo", return_value=payload) as create:
+            code, _, _ = self.call("POST", "/api/onboard/create-repo", {"name": "pub", "private": False})
+        self.assertEqual(code, 200)
+        create.assert_called_once_with("pub", owner=None, description=None, private=False, init_readme=False)
+        with mock.patch.object(onboard, "create_repo", side_effect=onboard.OnboardError("already exists", status=409)):
+            code, body, _ = self.call("POST", "/api/onboard/create-repo", {"name": "dup"})
+        self.assertEqual((code, body), (409, {"error": "already exists"}))
 
     def test_mcp_crud_uses_native_files_and_hides_values(self):
         profile = self.root / "profile"
@@ -1404,7 +1428,7 @@ class DashboardHTTPTest(unittest.TestCase):
         with mock.patch.object(config, "base_ref", return_value="origin/staging") as mocked_base:
             code, info, _ = self.call("GET", "/api/config/repo-info?repo=dashboard")
         self.assertEqual((code, info), (200, {
-            "repo": "dashboard", "path_ok": True, "review_md": True, "base_ref": "origin/staging",
+            "repo": "dashboard", "path_ok": True, "review_md": True, "base_ref": "origin/staging", "workflows": [],
         }))
         mocked_base.assert_called_once_with("dashboard")
         self.assertEqual(self.call("GET", "/api/config/repo-info?repo=missing")[0], 404)

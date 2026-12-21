@@ -475,6 +475,29 @@ CREATE TABLE IF NOT EXISTS chat_btw_metrics (
 CREATE INDEX IF NOT EXISTS chat_btw_metrics_finished ON chat_btw_metrics(finished_at DESC);
 """
 
+GLOBAL_CHAT_TABLES = """
+CREATE TABLE IF NOT EXISTS global_chat_conversations (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL DEFAULT '',
+  session TEXT,
+  tool TEXT,
+  draft_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS global_chat_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation_id TEXT NOT NULL REFERENCES global_chat_conversations(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+  text TEXT,
+  ts TEXT NOT NULL,
+  handle TEXT,
+  failed INTEGER NOT NULL DEFAULT 0,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS global_chat_messages_conv ON global_chat_messages(conversation_id, id);
+"""
+
 CHAT_FTS_TABLE = """
 CREATE VIRTUAL TABLE IF NOT EXISTS chat_messages_fts USING fts5(
   text,
@@ -515,12 +538,27 @@ END
     ),
 )
 
+NOTION_KEY_TABLES = """
+CREATE TABLE IF NOT EXISTS notion_key_counters (
+  prefix TEXT PRIMARY KEY,
+  next_num INTEGER NOT NULL CHECK (next_num >= 1)
+);
+CREATE TABLE IF NOT EXISTS notion_ticket_keys (
+  gid TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  key TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  created_at TEXT NOT NULL
+);
+"""
+
 SCHEMA = (
     _CORE_SCHEMA
+    + NOTION_KEY_TABLES
     + ROUTINE_TABLES
     + REVIEW_FINDINGS_TABLES
     + GARDENER_TABLES
     + PUSH_SUBSCRIPTION_TABLES
     + PROJECT_MEMORY_TABLES
     + CHAT_BTW_METRICS_TABLES
+    + GLOBAL_CHAT_TABLES
 )

@@ -274,7 +274,16 @@ function parseDoneEvent(raw: string): ChatStreamDoneEvent | null {
   const messages = Array.isArray(parsed.messages)
     ? (parsed.messages.filter((m) => isRecord(m) && typeof m.id === "number") as unknown as ChatMessage[])
     : undefined;
-  return { conversation_id, turn, status, failed, message, ...(messages ? { messages } : {}) };
+  const hasDraft = Object.hasOwn(parsed, "draft");
+  return {
+    conversation_id,
+    turn,
+    status,
+    failed,
+    message,
+    ...(messages ? { messages } : {}),
+    ...(hasDraft ? { draft: parsed.draft } : {}),
+  };
 }
 
 /** Apply a terminal SSE done event to the cached ChatThread snapshot. */

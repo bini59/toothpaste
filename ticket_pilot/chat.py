@@ -49,6 +49,8 @@ MAX_TEXT = 32000
 MEMORY_MAX_CHARS = PROJECT_MEMORY_MAX_CHARS
 SEARCH_DEFAULT_LIMIT = 20
 SEARCH_MAX_LIMIT = 100
+MESSAGES_DEFAULT_LIMIT = 50
+MESSAGES_MAX_LIMIT = 200
 REPLY_LIMIT = 200_000
 BTW_CACHE_WARM_WINDOW = timedelta(minutes=4)
 BTW_TTL = timedelta(minutes=30)
@@ -1529,18 +1531,52 @@ def turn_state(ident: str, turn_id: int | None = None, *, finalize: bool = True)
         _close_if_worker(con)
 
 
-def messages(ident: str) -> dict:
+def messages(ident: str, *, limit: int | None = None, before: int | None = None) -> dict:
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+        raise ValueError("limit은 1 이상의 정수여야 해요")
+    if before is not None and (isinstance(before, bool) or not isinstance(before, int) or before < 1):
+        raise ValueError("before는 1 이상의 정수여야 해요")
     con = db()
     _conv(con, ident)
     _finalize_ids(con, [ident])
     c = _serialize_conversation(_conv(con, ident))
+
+    effective_limit: int | None = None
+    if limit is not None:
+        effective_limit = min(limit, MESSAGES_MAX_LIMIT)
+    elif before is not None:
+        effective_limit = MESSAGES_DEFAULT_LIMIT
+
+    has_more = False
+    if effective_limit is None:
+        raw_rows = con.execute(
+            "SELECT id, role, text, ts, handle, failed, finished_at, attachments FROM chat_messages "
+            "WHERE conversation_id=? AND (role!='compaction' OR failed=0) ORDER BY id",
+            (ident,),
+        ).fetchall()
+    else:
+        if before is not None:
+            fetched = con.execute(
+                "SELECT id, role, text, ts, handle, failed, finished_at, attachments FROM chat_messages "
+                "WHERE conversation_id=? AND (role!='compaction' OR failed=0) AND id < ? "
+                "ORDER BY id DESC LIMIT ?",
+                (ident, before, effective_limit + 1),
+            ).fetchall()
+        else:
+            fetched = con.execute(
+                "SELECT id, role, text, ts, handle, failed, finished_at, attachments FROM chat_messages "
+                "WHERE conversation_id=? AND (role!='compaction' OR failed=0) "
+                "ORDER BY id DESC LIMIT ?",
+                (ident, effective_limit + 1),
+            ).fetchall()
+        if len(fetched) > effective_limit:
+            has_more = True
+            fetched = fetched[:effective_limit]
+        raw_rows = list(reversed(fetched))
+
     rows = []
     busy = None
-    for raw in con.execute(
-        "SELECT id, role, text, ts, handle, failed, finished_at, attachments FROM chat_messages "
-        "WHERE conversation_id=? AND (role!='compaction' OR failed=0) ORDER BY id",
-        (ident,),
-    ):
+    for raw in raw_rows:
         r = dict(raw)
         handle = r["handle"]
         m = _serialize_message(ident, r)
@@ -1552,7 +1588,32 @@ def messages(ident: str) -> dict:
             )
             busy = {"since": m["ts"], "turn": m["id"], **progress}
         rows.append(m)
-    return {"conversation": c, "messages": rows, "busy": busy}
+
+    if busy is None and effective_limit is not None:
+        running_raw = con.execute(
+            "SELECT id, role, text, ts, handle, failed, finished_at, attachments FROM chat_messages "
+            "WHERE conversation_id=? AND text IS NULL AND (role!='compaction' OR failed=0) "
+            "ORDER BY id DESC LIMIT 1",
+            (ident,),
+        ).fetchone()
+        if running_raw is not None:
+            rr = dict(running_raw)
+            handle = rr["handle"]
+            progress = (
+                turn_progress(handle)
+                if rr["role"] == "assistant" and handle
+                else {"text": "", "tools": [], "log": ""}
+            )
+            busy = {"since": rr["ts"], "turn": rr["id"], **progress}
+
+    next_before = rows[0]["id"] if (has_more and rows) else None
+    return {
+        "conversation": c,
+        "messages": rows,
+        "busy": busy,
+        "has_more": has_more,
+        "next_before": next_before,
+    }
 
 
 def _parse_iso_utc(raw: str | None) -> datetime | None:
