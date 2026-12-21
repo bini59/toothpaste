@@ -110,7 +110,7 @@ class NotionMilestones(NotionDashboard):
         self.assertEqual((task["source"], task["gid"], task["ok"]), ("notion", "notion:" + uid(1001), True))
         sub = command("ticket", "create", "--project", "example", "--title", "Child", "--parent", task["gid"])
         self.assertEqual(self.fixture.pages[TEAM_DB][-1]["properties"]["부모"], relation(uid(1001)))
-        self.assertEqual(sub["key"], notion_tickets.ticket_key(uid(1002)))
+        self.assertEqual(sub["key"], "EXAMPLE-2")
         self.assertEqual(command("ticket", "create", "--project", "example", "--title", "Wrong DB",
                                  "--milestone", task["key"], status=4)["code"], "parent_not_found")
 
@@ -177,7 +177,7 @@ class NotionMilestones(NotionDashboard):
         with mock.patch.object(self.fixture, "respond", wraps=self.fixture.respond) as respond:
             result = command("milestone", "create", "--project", "example", "--title", "Release without subtasks")
         parent = self.fixture.pages[DOCS_DB][-1]
-        self.assertEqual(result, {"ok": True, "source": "notion", "key": notion_tickets.ticket_key(parent["id"]),
+        self.assertEqual(result, {"ok": True, "source": "notion", "key": "EXAMPLE-1",
                                   "gid": "notion:" + parent["id"], "url": parent["url"], "subtasks": []})
         self.assertEqual([c.args[:2] for c in respond.call_args_list], [("GET", "/data_sources/" + DOCS_DB), ("POST", "/pages")])
 
@@ -221,7 +221,7 @@ class NotionMilestones(NotionDashboard):
         self.assertEqual([(e["title"], e["created"]) for e in result["warnings"]], [("created", identity)])
         self.assertEqual([(e["title"], e["code"]) for e in result["failed"]], [("", "invalid_argument")])
         self.assertEqual(result["subtasks"], [{"key": identity["key"], "url": child["url"]},
-                                              {"key": notion_tickets.ticket_key(saved["id"]), "url": saved["url"]}])
+                                              {"key": "EXAMPLE-2", "url": saved["url"]}])
         self.assertIsNone(self.ticket(identity["gid"]))
         self.assertEqual(len(self.fixture.writes), 3)
 
@@ -429,7 +429,7 @@ class NotionMilestones(NotionDashboard):
         self.assertEqual(set(errors), {"example", "peer"})
         self.assertTrue(all("다시 골라 주세요" in error for error in errors.values()))
         starts = [s.splitlines()[0] for s in self.dispatch_log() if "would create" in s]
-        self.assertEqual(starts, ["--- would create app/" + notion_tickets.ticket_key(uid(201)).lower()])
+        self.assertEqual(starts, ["--- would create app/" + self.ticket("notion:" + uid(201))["key"].lower()])
 
     def test_task_db_select_uses_ids_for_listing_dispatch_and_verified_status(self):
         self.use_task_db()
@@ -1133,7 +1133,7 @@ class NotionMilestones(NotionDashboard):
                 branch = milestone.ensure(self.con, child, repo)
             self.assertEqual(milestone.parse(gid), (self.parent_gid, repo))
             self.assertEqual(branch, "milestone/" + self.parent["id"])
-            self.assertEqual(self.ticket(gid)["key"], notion_tickets.ticket_key(self.parent["id"]) + "-" + repo)
+            self.assertEqual(self.ticket(gid)["key"], notion_tickets.lookup_ticket_key(self.con, self.parent_gid) + "-" + repo)
             self.assertEqual(self.ticket(gid)["url"], self.parent["url"])
             self.merged_pr(child["gid"], repo, branch)
             tickets[repo] = gid

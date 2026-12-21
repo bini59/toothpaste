@@ -7,6 +7,7 @@ use crate::ui::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
@@ -202,11 +203,18 @@ pub fn render_blocked_view(
                     }))
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
                             .items_center()
                             .flex_wrap()
                             .gap_1p5()
-                            .child(
+                            .child({
+                                let key_tooltip = t.key.clone();
                                 div()
+                                    .id(("blocked-list-key", idx))
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .truncate()
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(if active {
@@ -214,8 +222,11 @@ pub fn render_blocked_view(
                                     } else {
                                         palette.text_muted
                                     })
-                                    .child(t.key.clone()),
-                            )
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(key_tooltip.clone()).build(window, cx)
+                                    })
+                                    .child(t.key.clone())
+                            })
                             .child(pill_badge(
                                 stage_label,
                                 tone_to_pill(stage_tone),
@@ -374,36 +385,55 @@ fn render_history_pane(
                 .gap_2()
                 .child(
                     h_flex()
+                        .flex_1()
+                        .min_w_0()
                         .items_center()
                         .gap_2()
-                        .child(if let Some(url) = ticket_url {
-                            div()
-                                .id("blocked-detail-key-link")
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(palette.primary)
-                                .hover(|s| s.underline())
-                                .on_click(move |_, _, cx| cx.open_url(&url))
-                                .child(history.ticket.key.clone())
-                                .into_any_element()
-                        } else {
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(palette.text_muted)
-                                .child(history.ticket.key.clone())
-                                .into_any_element()
+                        .child({
+                            let key_tooltip = history.ticket.key.clone();
+                            if let Some(url) = ticket_url {
+                                div()
+                                    .id("blocked-detail-key-link")
+                                    .cursor_pointer()
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(palette.primary)
+                                    .hover(|s| s.underline())
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(key_tooltip.clone()).build(window, cx)
+                                    })
+                                    .on_click(move |_, _, cx| cx.open_url(&url))
+                                    .child(history.ticket.key.clone())
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id("blocked-detail-key-text")
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(palette.text_muted)
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(key_tooltip.clone()).build(window, cx)
+                                    })
+                                    .child(history.ticket.key.clone())
+                                    .into_any_element()
+                            }
                         })
-                        .child(pill_badge(
+                        .child(div().flex_shrink_0().child(pill_badge(
                             stage_label,
                             tone_to_pill(stage_tone),
                             palette,
                             None,
-                        )),
+                        ))),
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap_1p5()
                         .when(can_drop && !confirming_drop, |row| {
@@ -955,36 +985,55 @@ fn render_fallback_blocked_pane(
                 .gap_2()
                 .child(
                     h_flex()
+                        .flex_1()
+                        .min_w_0()
                         .items_center()
                         .gap_2()
-                        .child(if let Some(url) = ticket_url {
-                            div()
-                                .id("blocked-fallback-key-link")
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(palette.primary)
-                                .hover(|s| s.underline())
-                                .on_click(move |_, _, cx| cx.open_url(&url))
-                                .child(ticket.key.clone())
-                                .into_any_element()
-                        } else {
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(palette.text_muted)
-                                .child(ticket.key.clone())
-                                .into_any_element()
+                        .child({
+                            let key_tooltip = ticket.key.clone();
+                            if let Some(url) = ticket_url {
+                                div()
+                                    .id("blocked-fallback-key-link")
+                                    .cursor_pointer()
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(palette.primary)
+                                    .hover(|s| s.underline())
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(key_tooltip.clone()).build(window, cx)
+                                    })
+                                    .on_click(move |_, _, cx| cx.open_url(&url))
+                                    .child(ticket.key.clone())
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id("blocked-fallback-key-text")
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(palette.text_muted)
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(key_tooltip.clone()).build(window, cx)
+                                    })
+                                    .child(ticket.key.clone())
+                                    .into_any_element()
+                            }
                         })
-                        .child(pill_badge(
+                        .child(div().flex_shrink_0().child(pill_badge(
                             stage_label,
                             tone_to_pill(stage_tone),
                             palette,
                             None,
-                        )),
+                        ))),
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap_1p5()
                         .when(can_drop && !confirming_drop, |row| {

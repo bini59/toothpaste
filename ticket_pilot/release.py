@@ -61,6 +61,7 @@ from .release_ops import (  # noqa: F401
 from .review import review_overridden  # noqa: F401
 from .staging import active_release_pr_urls, restage
 from .storage.db import db
+from .storage.queries import find_ticket_row
 from .storage.records import current_actor, event, meta_get, now
 from .track import _ancestor, deployed_sha, track_rc
 
@@ -78,7 +79,7 @@ class _Retry(Exception):
 
 
 def _ticket(con, ticket_gid: str):
-    t = con.execute("SELECT * FROM tickets WHERE gid=? OR lower(key)=lower(?)", (ticket_gid, ticket_gid)).fetchone()
+    t = find_ticket_row(con, ticket_gid)
     if not t:
         raise SystemExit("ticket not found")
     return t

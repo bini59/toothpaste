@@ -147,7 +147,7 @@ def flush(con):
                         continue
                     if same_role and (not parent or milestone.all_repos_live(con, gid)):
                         if other_unfinished and other_unfinished["count"] > 0:
-                            ms_name = notion.page_title(page) or notion_tickets.ticket_key(page_id)
+                            ms_name = notion.page_title(page) or notion_tickets.lookup_ticket_key(con, gid, fallback_page_id=page_id)
                             n_other = other_unfinished["count"]
                             records.event(
                                 con,
@@ -171,7 +171,7 @@ def flush(con):
                             )
                         else:
                             pages.apply_properties(page, props)
-                            records.event(con, "notion_write", f"Notion 상태 반영 · {row['stage']} · {notion_tickets.ticket_key(page_id)}", gid)
+                            records.event(con, "notion_write", f"Notion 상태 반영 · {row['stage']} · {notion_tickets.lookup_ticket_key(con, gid, fallback_page_id=page_id)}", gid)
                 con.execute("DELETE FROM notion_status_queue WHERE id=?", (row["id"],))
             except (notion.NotionError, KeyError, TypeError, ValueError) as e:
                 updated = con.execute("UPDATE notion_status_queue SET last_error=?, next_attempt_at=? WHERE id=?",

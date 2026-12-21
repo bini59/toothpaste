@@ -46,6 +46,7 @@ from .release_checks import AwaitingTests, PUBLIC_REPOSITORY, merge_deployment_p
 from .runtime import ROOT
 from .staging import restage
 from .storage.db import db
+from .storage.queries import find_ticket_row
 from .storage.records import event, meta_get, now
 
 
@@ -291,7 +292,7 @@ def current_repo_versions(con, rules: dict, repo_rows: list[dict]) -> dict[str, 
 # ---------------------------------------------------------------- request (dashboard / CLI)
 
 def _ticket(con, ref):
-    return con.execute("SELECT * FROM tickets WHERE gid=? OR lower(key)=lower(?)", (ref, ref)).fetchone()
+    return find_ticket_row(con, ref)
 
 
 def _approved(con, pr) -> bool:
