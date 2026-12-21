@@ -11,7 +11,7 @@ import { ago, type Status } from "../../lib";
 import { Badge, Button, cn } from "../../ui";
 import type { Project } from "../../types";
 import { AnnotatedImageViewer } from "./AnnotatedImageViewer";
-import { createChatScrollTracker } from "./chatScroll";
+import { createChatScrollTracker, shouldLoadOlder } from "./chatScroll";
 import { isHtmlArtifactAttachment, type HtmlArtifactViewMode } from "./htmlArtifact";
 import { HtmlArtifactCard } from "./HtmlArtifactCard";
 import { HtmlArtifactViewer } from "./HtmlArtifactViewer";
@@ -386,6 +386,11 @@ export function Messages({
   thread,
   sending,
   liveTurn,
+  hasMore = false,
+  loadingOlder = false,
+  loadOlderError = "",
+  onLoadOlder,
+  onRetryLoadOlder,
   onReconnectStream,
   onAttachImage,
   attachDisabled = false,
@@ -396,6 +401,11 @@ export function Messages({
   thread: ChatThread;
   sending: Draft | null;
   liveTurn?: ChatLiveTurn | null;
+  hasMore?: boolean;
+  loadingOlder?: boolean;
+  loadOlderError?: string;
+  onLoadOlder?: () => void;
+  onRetryLoadOlder?: () => void;
   onReconnectStream?: () => void;
   onAttachImage?: (file: File) => ComposerAttachResult;
   attachDisabled?: boolean;
@@ -404,7 +414,14 @@ export function Messages({
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const topSentinelRef = useRef<HTMLDivElement>(null);
   const scrollTracker = useRef(createChatScrollTracker());
+  const initializedScrollRef = useRef(false);
+  const adjustingPrependRef = useRef(false);
+  const prevFirstIdRef = useRef<number | null>(null);
+  const prevLastIdRef = useRef<number | null>(null);
+  const prevSendingRef = useRef<Draft | null>(null);
+  const lastLayoutMetricsRef = useRef<{ scrollTop: number; scrollHeight: number }>({ scrollTop: 0, scrollHeight: 0 });
   const [viewer, setViewer] = useState<{ images: ViewerImage[]; index: number } | null>(null);
   const [artifactViewer, setArtifactViewer] = useState<{
     attachment: ChatAttachment;
@@ -414,6 +431,8 @@ export function Messages({
 
   const conversationId = thread.conversation.id;
   const count = thread.messages.length;
+  const firstId = thread.messages[0]?.id ?? null;
+  const lastId = thread.messages.at(-1)?.id ?? null;
   const lastText = thread.messages.at(-1)?.text;
   const liveText = liveTurn?.text ?? thread.busy?.text ?? "";
   const liveTools = liveTurn?.tools ?? thread.busy?.tools ?? [];
@@ -421,11 +440,30 @@ export function Messages({
   const liveStatusSig = liveTurn?.status ? `${liveTurn.status.phase}:${liveTurn.status.detail}` : "";
   const liveLogLen = (liveTurn?.log ?? thread.busy?.log ?? "").length;
 
+  const paginationRef = useRef({ hasMore, loadingOlder, loadOlderError, onLoadOlder });
+  paginationRef.current = { hasMore, loadingOlder, loadOlderError, onLoadOlder };
+
+  const captureScrollMetrics = useCallback(() => {
+    const el = scroller.current;
+    if (!el) return;
+    lastLayoutMetricsRef.current = { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight };
+  }, []);
+
+  const triggerLoadOlder = useCallback(() => {
+    const el = scroller.current;
+    const { hasMore: more, loadingOlder: loading, loadOlderError: err, onLoadOlder: load } = paginationRef.current;
+    if (!el || !load || !initializedScrollRef.current || adjustingPrependRef.current) return;
+    if (!shouldLoadOlder(el.scrollTop, more, loading, err)) return;
+    lastLayoutMetricsRef.current = { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight };
+    load();
+  }, []);
+
   const scrollToBottom = useCallback(() => {
     const el = scroller.current;
     if (!el) return;
     const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
     el.scrollTop = targetTop;
+    lastLayoutMetricsRef.current = { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight };
     scrollTracker.current.onProgrammaticScrollToBottom({
       scrollTop: el.scrollTop,
       clientHeight: el.clientHeight,
@@ -437,18 +475,64 @@ export function Messages({
   highlightRef.current = highlightMessageId;
 
   useLayoutEffect(() => {
+    const el = scroller.current;
     const changedConversation = scrollTracker.current.onConversationChange(conversationId);
-    scrollTracker.current.onMessageCountOrSendingChange();
-    void count;
-    void sending;
-    if (highlightRef.current) return;
-    scrollToBottom();
-    if (!changedConversation || typeof requestAnimationFrame !== "function") return;
-    const rafId = requestAnimationFrame(() => {
-      if (!highlightRef.current && scrollTracker.current.isPinned()) scrollToBottom();
-    });
-    return () => cancelAnimationFrame(rafId);
-  }, [conversationId, count, sending, scrollToBottom]);
+    const prevFirstId = prevFirstIdRef.current;
+    const prevLastId = prevLastIdRef.current;
+    const sentNewMessage = sending !== null && prevSendingRef.current === null;
+    prevFirstIdRef.current = firstId;
+    prevLastIdRef.current = lastId;
+    prevSendingRef.current = sending;
+
+    if (changedConversation) {
+      initializedScrollRef.current = false;
+      if (!highlightRef.current) {
+        scrollToBottom();
+      } else {
+        captureScrollMetrics();
+      }
+      initializedScrollRef.current = true;
+      if (highlightRef.current || typeof requestAnimationFrame !== "function") return;
+      const rafId = requestAnimationFrame(() => {
+        if (!highlightRef.current && scrollTracker.current.isPinned()) scrollToBottom();
+      });
+      return () => cancelAnimationFrame(rafId);
+    }
+
+    const prepended = firstId !== null && prevFirstId !== null && firstId < prevFirstId;
+    if (prepended && el) {
+      const { scrollTop: prevTop, scrollHeight: prevHeight } = lastLayoutMetricsRef.current;
+      const delta = el.scrollHeight - prevHeight;
+      adjustingPrependRef.current = true;
+      if (delta > 0) {
+        el.scrollTop = prevTop + delta;
+      }
+      lastLayoutMetricsRef.current = { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight };
+      scrollTracker.current.onOlderPrepended({
+        scrollTop: el.scrollTop,
+        clientHeight: el.clientHeight,
+        scrollHeight: el.scrollHeight,
+      });
+      adjustingPrependRef.current = false;
+      return;
+    }
+
+    const appended = lastId !== null && prevLastId !== null && lastId > prevLastId;
+    if (sentNewMessage || (appended && !highlightRef.current && scrollTracker.current.isPinned())) {
+      scrollTracker.current.onMessageCountOrSendingChange();
+      scrollToBottom();
+      return;
+    }
+
+    if (!highlightRef.current && (prevFirstId === null && firstId !== null)) {
+      scrollTracker.current.onMessageCountOrSendingChange();
+      scrollToBottom();
+      initializedScrollRef.current = true;
+      return;
+    }
+
+    captureScrollMetrics();
+  }, [conversationId, firstId, lastId, sending, scrollToBottom, captureScrollMetrics]);
 
   useEffect(() => {
     void lastText;
@@ -467,7 +551,7 @@ export function Messages({
     const content = contentRef.current;
     if (!el || !content) return;
     const observer = new ResizeObserver(() => {
-      if (highlightRef.current) return;
+      if (highlightRef.current || adjustingPrependRef.current) return;
       if (
         scrollTracker.current.onContentResized({
           scrollTop: el.scrollTop,
@@ -476,6 +560,8 @@ export function Messages({
         })
       ) {
         scrollToBottom();
+      } else {
+        lastLayoutMetricsRef.current = { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight };
       }
     });
     observer.observe(content);
@@ -483,19 +569,43 @@ export function Messages({
     return () => observer.disconnect();
   }, [scrollToBottom]);
 
+  useLayoutEffect(() => {
+    void loadingOlder;
+    if (!adjustingPrependRef.current) captureScrollMetrics();
+  }, [loadingOlder, captureScrollMetrics]);
+
+  useEffect(() => {
+    if (typeof IntersectionObserver === "undefined" || !hasMore || !paginationRef.current.onLoadOlder) return;
+    const el = scroller.current;
+    const sentinel = topSentinelRef.current;
+    if (!el || !sentinel) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          triggerLoadOlder();
+        }
+      },
+      { root: el, rootMargin: "200px 0px 0px 0px", threshold: 0 },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMore, triggerLoadOlder]);
+
   const handleScroll = () => {
     const el = scroller.current;
-    if (!el) return;
+    if (!el || adjustingPrependRef.current) return;
+    lastLayoutMetricsRef.current = { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight };
     scrollTracker.current.onScroll({
       scrollTop: el.scrollTop,
       clientHeight: el.clientHeight,
       scrollHeight: el.scrollHeight,
     });
+    triggerLoadOlder();
   };
 
   const handleMediaLoad = () => {
     const el = scroller.current;
-    if (!el) return;
+    if (!el || adjustingPrependRef.current) return;
     if (
       scrollTracker.current.onContentResized({
         scrollTop: el.scrollTop,
@@ -504,6 +614,8 @@ export function Messages({
       })
     ) {
       scrollToBottom();
+    } else {
+      lastLayoutMetricsRef.current = { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight };
     }
   };
 
@@ -529,6 +641,23 @@ export function Messages({
       className="min-h-0 flex-1 overflow-y-auto p-3 text-sm"
     >
       <div ref={contentRef} className="space-y-3">
+        {hasMore && <div ref={topSentinelRef} aria-hidden="true" className="h-px w-full" />}
+        {loadingOlder && (
+          <div role="status" className="flex items-center justify-center gap-1.5 py-1.5 text-xs text-text-muted">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            <span>이전 대화 불러오는 중…</span>
+          </div>
+        )}
+        {!loadingOlder && loadOlderError && (
+          <div role="alert" className="flex items-center justify-center gap-2 py-1.5 text-xs text-danger-700">
+            <span>{loadOlderError}</span>
+            {onRetryLoadOlder && (
+              <Button size="sm" variant="secondary" type="button" className="h-6 px-2 text-xs" onClick={onRetryLoadOlder}>
+                다시 시도
+              </Button>
+            )}
+          </div>
+        )}
         {count === 0 && sending === null && <Empty project={project} />}
         {thread.messages.map((message) => (
           <Message

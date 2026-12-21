@@ -363,6 +363,9 @@ pub struct ChatViewState {
     pub thread: Option<ChatMessagesResponse>,
     pub thread_loading: bool,
     pub thread_error: Option<String>,
+    pub loading_older: bool,
+    pub load_older_error: Option<String>,
+    pub load_older_req: RequestSeq,
 
     pub live_turn: Option<ChatLiveTurn>,
     pub stream_abort: Option<AbortHandle>,
@@ -431,6 +434,10 @@ impl ChatViewState {
             }
             ChatScrollAction::ScrollToBottom => {
                 self.timeline_scroll_handle.scroll_to_bottom();
+            }
+            ChatScrollAction::PreserveOffset { offset_y } => {
+                self.timeline_scroll_handle
+                    .set_offset(point(px(0.0), px(offset_y)));
             }
         }
     }
@@ -711,6 +718,12 @@ impl ChatViewState {
         self.pending_conversation_target = None;
     }
 
+    pub fn clear_older_pagination_state(&mut self) {
+        self.load_older_req.invalidate();
+        self.loading_older = false;
+        self.load_older_error = None;
+    }
+
     pub fn clear_transient_ui(&mut self) {
         self.renaming_conversation_id = None;
         self.rename_busy = false;
@@ -725,6 +738,7 @@ impl ChatViewState {
         self.agent_updating = false;
         self.agent_req.invalidate();
         self.agent_error = None;
+        self.clear_older_pagination_state();
         self.memory_modal.reset();
         self.search_modal.reset();
     }
@@ -875,6 +889,7 @@ impl ChatViewState {
                     }
                     self.pending_conversation_target = None;
                     self.thread = None;
+                    self.clear_older_pagination_state();
                     let action = self.scroll_tracker.reset();
                     self.apply_timeline_scroll_action(action);
                     ProjectsLoadedAction::ClearSelection
@@ -955,6 +970,7 @@ impl ChatViewState {
                     self.selected_conversation_id = None;
                     self.invalidate_artifact_preview_requests();
                     self.thread = None;
+                    self.clear_older_pagination_state();
                     self.live_turn = None;
                     let action = self.scroll_tracker.reset();
                     self.apply_timeline_scroll_action(action);
@@ -1000,11 +1016,15 @@ impl ChatViewState {
         self.agent_updating = false;
         self.agent_req.invalidate();
         self.agent_error = None;
+        self.load_older_req.invalidate();
+        self.loading_older = false;
+        self.load_older_error = None;
         self.memory_modal.reset();
         self.search_modal.reset();
         self.btw.reset();
         self.thread = None;
         self.thread_loading = false;
+        self.clear_older_pagination_state();
         self.thread_error = None;
         self.live_turn = None;
         self.send_error = None;
@@ -2283,6 +2303,53 @@ fn render_thread_pane(
                 .text_size(text_secondary_size())
                 .text_color(palette.danger.s800)
                 .child(err.clone()),
+        );
+    }
+
+    if let Some(thread) = &state.thread
+        && state.loading_older
+        && thread.has_more
+    {
+        timeline_content = timeline_content.child(
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .py_1p5()
+                .text_xs()
+                .text_color(palette.text_muted)
+                .child("이전 대화 불러오는 중…"),
+        );
+    } else if let Some(err) = &state.load_older_error {
+        let retry_err = err.clone();
+        timeline_content = timeline_content.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .py_1p5()
+                .text_xs()
+                .text_color(palette.danger.s700)
+                .child(format!("이전 대화를 불러오지 못했어요: {retry_err}"))
+                .child(
+                    div()
+                        .id("chat-load-older-retry")
+                        .cursor_pointer()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .px_2()
+                        .py_0p5()
+                        .text_xs()
+                        .text_color(palette.text_main)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.load_older_chat_messages(cx);
+                        }))
+                        .child("다시 시도"),
+                ),
         );
     }
 
@@ -5042,6 +5109,7 @@ mod tests {
             conversation: main_conv,
             messages: Vec::new(),
             busy: None,
+            ..tp_core::ChatMessagesResponse::default()
         });
 
         // Stale GET /api/chat/conversations returns [] after main conversation was created
@@ -5282,6 +5350,7 @@ mod tests {
             conversation: conv,
             messages: Vec::new(),
             busy: None,
+            ..ChatMessagesResponse::default()
         });
         assert_eq!(state.active_agent_override(), None);
         assert_eq!(state.effective_chat_agent(Some(&global)).tool, "claude");
@@ -5341,6 +5410,7 @@ mod tests {
             conversation: main_conv,
             messages: Vec::new(),
             busy: None,
+            ..ChatMessagesResponse::default()
         });
         assert!(state.can_change_agent());
 

@@ -162,3 +162,111 @@ test("RepoSettings Garden numeric inputs preserve null, zero, and explicit edits
     await vite.close();
   }
 });
+
+test("RepoSettings Checks tab renders mode slider, applied badge, switch toggles, and workflow notices", async () => {
+  const vite = await createServer({ appType: "custom", server: { middlewareMode: true, ws: false, watch: null } });
+  const clients = [];
+  try {
+    const { deriveCheckMode, RepoSettings } = await vite.ssrLoadModule("/src/views/settings/RepoSettings.tsx");
+    const { createQueryClient, queryKeys } = await vite.ssrLoadModule("/src/app/query.ts");
+
+    assert.equal(deriveCheckMode(false, []), "none");
+    assert.equal(deriveCheckMode(false, [{ name: "lint", cmd: "true", off: true }]), "none");
+    assert.equal(deriveCheckMode(false, [{ name: "lint", cmd: "true" }]), "local");
+    assert.equal(deriveCheckMode(true, []), "ci");
+    assert.equal(deriveCheckMode(true, [{ name: "lint", cmd: "true", off: true }]), "ci");
+
+    const renderChecks = ({ ci = false, checks = [], workflows = [] }) => {
+      const client = createQueryClient();
+      clients.push(client);
+      client.setQueryData(queryKeys.repoInfo("demo"), {
+        repo: "demo",
+        path_ok: true,
+        review_md: false,
+        base_ref: "origin/staging",
+        workflows,
+      });
+      const c = {
+        config: {
+          global: { garden: { enabled: false }, review: { max_rework_rounds: 3, max_parallel: 2 } },
+          repo: {
+            demo: {
+              path: "/tmp/demo",
+              github: "example/demo",
+              description: null,
+              worktree_base: null,
+              auto_setup: null,
+              setup: null,
+              dev: null,
+              depends_on: null,
+              agent: null,
+              agent_instructions: null,
+              checks,
+              ci,
+              review: {},
+              garden: null,
+              deploy: null,
+              links: [],
+            },
+          },
+        },
+        check_runs: {},
+      };
+      return renderToStaticMarkup(createElement(
+        QueryClientProvider,
+        { client },
+        createElement(
+          RepoSettings,
+          {
+            name: "demo",
+            c,
+            s: { meta: { modes: {} } },
+            shown: "checks",
+            isDefault: true,
+            instructionFile: {},
+            onReload: () => {},
+          },
+          (_values, content) => content,
+        ),
+      ));
+    };
+
+    const noneHtml = renderChecks({ workflows: ["staging-ci.yml", "test.yml"] });
+    assert.match(noneHtml, /role="group" aria-label="검사 모드"/);
+    assert.match(noneHtml, /적용 중: 검사 없음/);
+    assert.match(noneHtml, /aria-pressed="true"[^>]*>검사 없음<\/button>/);
+    assert.match(noneHtml, /로컬 체크아웃에서 GitHub 워크플로가 감지됐어요 \(현재 tp는 결과를 읽지 않아요\)/);
+    assert.match(noneHtml, /로컬 체크아웃 기준/);
+    assert.match(noneHtml, />staging-ci\.yml</);
+    assert.match(noneHtml, />test\.yml</);
+    assert.doesNotMatch(noneHtml, /base 브랜치에서 시험 실행/);
+
+    const localHtml = renderChecks({
+      checks: [
+        { name: "lint", cmd: "npm run lint" },
+        { name: "e2e", cmd: "npm run e2e", off: true, reason: "staging 실패 중" },
+      ],
+    });
+    assert.match(localHtml, /적용 중: 로컬 명령 \(1개\)/);
+    assert.match(localHtml, /aria-pressed="true"[^>]*>로컬 명령<\/button>/);
+    assert.match(localHtml, /role="switch"[^>]+aria-checked="true"[^>]+aria-label="lint 켜짐 여부"[^>]*>.*켜짐/);
+    assert.match(localHtml, /role="switch"[^>]+aria-checked="false"[^>]+aria-label="e2e 켜짐 여부"[^>]*>.*꺼짐/);
+    assert.match(localHtml, /aria-label="꺼둔 이유"/);
+    assert.match(localHtml, /base 브랜치에서 시험 실행/);
+    assert.doesNotMatch(localHtml, /GitHub 워크플로가 감지됐어요/);
+
+    const ciHtml = renderChecks({
+      ci: true,
+      checks: [{ name: "lint", cmd: "npm run lint", off: true }],
+      workflows: ["staging-ci.yml"],
+    });
+    assert.match(ciHtml, /적용 중: GitHub CI 읽기/);
+    assert.match(ciHtml, /aria-pressed="true"[^>]*>GitHub CI 읽기<\/button>/);
+    assert.match(ciHtml, /감지된 GitHub 워크플로 \(tp가 gh pr checks 결과를 읽어요\)/);
+    assert.match(ciHtml, /보존된 로컬 명령 1개는 삭제하지 않고 꺼진 상태로 유지돼요/);
+    assert.doesNotMatch(ciHtml, /base 브랜치에서 시험 실행/);
+  } finally {
+    for (const client of clients) client.clear();
+    await vite.close();
+  }
+});

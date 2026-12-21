@@ -225,10 +225,11 @@ def ensure(con: sqlite3.Connection, t: Mapping[str, Any] | sqlite3.Row, repo: st
         _gh(["api", "-X", "POST", f"repos/{gh}/git/refs", "-f", f"ref=refs/heads/{b}", "-f", f"sha={sha}"])
         event(con, "milestone", f"{t['parent_name'] or t['parent_gid']}: {repo} {b} created from {fb} ({sha[:7]})", gid)
     p = con.execute("SELECT * FROM tickets WHERE gid=?", (parent,)).fetchone()
-    if p:
+    if p and p["key"]:
         pkey = str(p["key"])
     elif parent.startswith("notion:"):
-        pkey = notion_ticket_key(parent.removeprefix("notion:"))
+        mapped = con.execute("SELECT key FROM notion_ticket_keys WHERE gid=?", (parent,)).fetchone()
+        pkey = str(mapped["key"]) if mapped and mapped["key"] else notion_ticket_key(parent.removeprefix("notion:"))
     else:
         pkey = parent if parent.startswith("gh:") else f"AS-{parent}"
     # A GitHub parent can live outside the synced projects. The canonical key names both repos.
@@ -361,7 +362,12 @@ def detail(con: sqlite3.Connection, parent_gid: str) -> dict[str, Any] | None:
     if not ms_rows and not subtask_rows:
         return None
     if parent_gid.startswith("notion:"):
-        key = notion_ticket_key(parent_gid.removeprefix("notion:"))
+        p_row = con.execute("SELECT key FROM tickets WHERE gid=?", (parent_gid,)).fetchone()
+        if p_row and p_row["key"]:
+            key = str(p_row["key"])
+        else:
+            m_row = con.execute("SELECT key FROM notion_ticket_keys WHERE gid=?", (parent_gid,)).fetchone()
+            key = str(m_row["key"]) if m_row and m_row["key"] else notion_ticket_key(parent_gid.removeprefix("notion:"))
     elif parent_gid.startswith("gh:"):
         key = parent_gid
     else:

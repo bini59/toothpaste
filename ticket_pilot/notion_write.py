@@ -4,11 +4,8 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import re
 import sqlite3
 import threading
-import urllib.parse
-import uuid
 from contextlib import contextmanager
 from datetime import date
 from functools import cached_property
@@ -16,6 +13,7 @@ from functools import cached_property
 from . import notion, notion_membership, notion_tickets
 from . import config_runtime
 from . import runtime
+from .domain import parse_notion_page_id
 from .storage import db as storage_db
 from .storage import records
 
@@ -50,38 +48,9 @@ def page_lock(page_id):
         yield
 
 
-_UUID_RE = re.compile(r"(?:^|[-/])([0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
-
-
 def parse_page_id(ref):
     """Extract a canonical Notion page UUID from NT-..., notion:..., bare UUID, or Notion page URL."""
-    text = (ref or "").strip()
-    if not text:
-        return None
-    parsed = urllib.parse.urlparse(text)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme in ("http", "https", "notion") and (
-        host == "notion.so" or host.endswith(".notion.so") or host == "notion.site" or host.endswith(".notion.site")
-    ):
-        for value in urllib.parse.parse_qs(parsed.query).get("p", ()):
-            try:
-                return str(uuid.UUID(value))
-            except ValueError:
-                pass
-        segment = parsed.path.rstrip("/").rsplit("/", 1)[-1]
-        if match := _UUID_RE.search(segment):
-            try:
-                return str(uuid.UUID(match.group(1)))
-            except ValueError:
-                pass
-        return None
-    raw = text[3:] if text[:3].upper() == "NT-" else text.removeprefix("notion:")
-    if len(raw) in (32, 36):
-        try:
-            return str(uuid.UUID(raw))
-        except ValueError:
-            pass
-    return None
+    return parse_notion_page_id(ref)
 
 
 def _milestone_query_filter(schema, cfg):
@@ -151,6 +120,22 @@ class ProjectPages:
     def find_parent(self, ref, *, milestone=False, label="부모 작업"):
         target_source = self.cfg["milestone_data_source_id"] if milestone else self.source
         page_id = parse_page_id(ref)
+        if not page_id and self.con is not None and (ref or "").strip():
+            key_ref = ref.strip()
+            local = {
+                gid for gid, in self.con.execute(
+                    """SELECT gid FROM tickets WHERE gid LIKE 'notion:%' AND lower(key)=lower(?)
+                       UNION
+                       SELECT gid FROM notion_ticket_keys WHERE lower(key)=lower(?)""",
+                    (key_ref, key_ref),
+                ).fetchall()
+            }
+            if len(local) == 1:
+                page_id = next(iter(local)).removeprefix("notion:")
+            elif len(local) > 1:
+                kind = "마일스톤" if milestone else label
+                choices = ", ".join(sorted(local)[:10])
+                raise notion.PageNotFound(f"{kind} 후보가 여러 개예요. gid를 지정하세요: {choices}")
         if not page_id:
             query = (ref or "").strip()
             kind = "마일스톤" if milestone else label
@@ -168,7 +153,10 @@ class ProjectPages:
                 db_label = "마일스톤 DB" if milestone and target_source != self.source else "작업 DB"
                 raise notion.PageNotFound(f"{db_label}에서 {kind}을 찾을 수 없어요: {ref}")
             if len(candidates) > 1:
-                choices = ", ".join(f"{r['name']} ({notion_tickets.ticket_key(r['id'])})" for r in candidates[:10])
+                choices = ", ".join(
+                    f"{r['name']} ({notion_tickets.lookup_ticket_key(self.con, 'notion:' + r['id'])})"
+                    for r in candidates[:10]
+                )
                 raise notion.PageNotFound(f"{kind} 후보가 여러 개예요. 티켓 키를 지정하세요: {choices}")
             page_id = candidates[0]["id"]
         try:
@@ -271,7 +259,8 @@ class ProjectPages:
             with self.con:
                 notion_tickets.page_edited(self.con, "notion:" + page_id, page, self.source, self.schema)
         except sqlite3.Error as e:
-            raise notion.NotionError(f"{notion_tickets.ticket_key(page_id)}의 로컬 DB 저장에 실패했어요. Notion 페이지를 확인하세요") from e
+            key = notion_tickets.lookup_ticket_key(self.con, "notion:" + page_id, fallback_page_id=page_id)
+            raise notion.NotionError(f"{key}의 로컬 DB 저장에 실패했어요. Notion 페이지를 확인하세요") from e
 
     def apply_properties(self, page, props):
         page_id = page["id"]
@@ -380,7 +369,7 @@ def list_milestones(con, cfg, query=None):
         if query and query.casefold() not in title.casefold():
             continue
         url = page.get("url") or "https://www.notion.so/" + page_id.replace("-", "")
-        items.append({"key": notion_tickets.ticket_key(page_id), "gid": "notion:" + page_id, "title": title, "url": url})
+        items.append({"key": notion_tickets.lookup_ticket_key(con, "notion:" + page_id), "gid": "notion:" + page_id, "title": title, "url": url})
     return items
 
 
@@ -394,6 +383,13 @@ def run(args, *, milestone=None, milestone_parent=False, with_subtasks=False, al
         if args.op != "create":
             ticket = con.execute("""SELECT gid, key, project_gid, url FROM tickets WHERE gid LIKE 'notion:%'
                                     AND (lower(key)=lower(?) OR gid=?)""", (args.ticket, args.ticket)).fetchone()
+            if not ticket:
+                ticket = con.execute("""SELECT t.gid, t.key, t.project_gid, t.url
+                                        FROM notion_ticket_keys k JOIN tickets t ON t.gid=k.gid
+                                        WHERE t.gid LIKE 'notion:%' AND lower(k.key)=lower(?)""", (args.ticket,)).fetchone()
+            if not ticket and (parsed_id := parse_page_id(args.ticket)):
+                ticket = con.execute("SELECT gid, key, project_gid, url FROM tickets WHERE gid=?",
+                                     (f"notion:{parsed_id}",)).fetchone()
             if not ticket:
                 raise notion.NotionError(f"Notion 티켓을 찾을 수 없어요: {args.ticket}")
             # Shared databases can have several projects; dispatch ownership does not select the chat's account.
@@ -415,8 +411,10 @@ def run(args, *, milestone=None, milestone_parent=False, with_subtasks=False, al
                 raise notion.NotionError("생성 응답의 페이지 ID를 확인할 수 없어요. 프로젝트 DB를 확인하세요")
             gid, key = "notion:" + page_id, notion_tickets.ticket_key(page_id)
             url = page.get("url") or "https://www.notion.so/" + page_id.replace("-", "")
+            unique_id = notion_tickets.extract_unique_id(page)
         else:
             gid, key, url = ticket["gid"], ticket["key"], ticket["url"]
+            unique_id = None
             page_id = gid.removeprefix("notion:")
             with page_lock(page_id):
                 page = pages.client.page(page_id, pages.source)
@@ -430,25 +428,33 @@ def run(args, *, milestone=None, milestone_parent=False, with_subtasks=False, al
                     pages.apply_properties(page, pages.status_change(page, args.value))
                 else:
                     pages.comment(page_id, args.text)
-        result = {"key": key, "gid": gid, "url": url}
+        fallback_result = {"key": key, "gid": gid, "url": url}
         actor = os.environ.get("TP_AGENT") or "cli"
         try:
             with con:
-                if args.op == "create" and not milestone_parent:
-                    # Return a usable key before sync, including when the page doesn't match the import filter.
-                    ts = records.now()
-                    inserted = con.execute("""INSERT INTO tickets(gid,key,name,url,project_gid,assigned,first_seen,last_seen)
-                                              VALUES(?,?,?,?,?,0,?,?) ON CONFLICT(gid) DO NOTHING""",
-                                           (gid, key, args.title, url, "notion:" + pid, ts, ts))
-                    if inserted.rowcount:
-                        notion_tickets.page_edited(con, gid, page, pages.source, pages.schema)
+                if args.op == "create":
+                    if not con.in_transaction:
+                        con.execute("BEGIN IMMEDIATE")
+                    key = notion_tickets.resolve_ticket_key(con, gid, pid, unique_id=unique_id)
+                    if not milestone_parent:
+                        # Return a usable key before sync, including when the page doesn't match the import filter.
+                        ts = records.now()
+                        inserted = con.execute("""INSERT INTO tickets(gid,key,name,url,project_gid,assigned,first_seen,last_seen)
+                                                  VALUES(?,?,?,?,?,0,?,?) ON CONFLICT(gid) DO NOTHING""",
+                                               (gid, key, args.title, url, "notion:" + pid, ts, ts))
+                        if inserted.rowcount:
+                            notion_tickets.page_edited(con, gid, page, pages.source, pages.schema)
+                        else:
+                            row = con.execute("SELECT key FROM tickets WHERE gid=?", (gid,)).fetchone()
+                            if row and row["key"]:
+                                key = str(row["key"])
                 records.event(con, "notion_write", f"{actor} · {pid} · {key} · {args.op}", gid)
         except sqlite3.Error as e:
-            message = f"Notion 요청은 처리됐어요 ({key} {url}). 로컬 DB 기록을 저장할 수 없어요"
+            message = f"Notion 요청은 처리됐어요 ({fallback_result['key']} {url}). 로컬 DB 기록을 저장할 수 없어요"
             if args.op == "create":
-                raise CreateRecordError(message, result) from e
+                raise CreateRecordError(message, fallback_result) from e
             raise notion.NotionError(message) from e
-        return result
+        return {"key": key, "gid": gid, "url": url}
     finally:
         if threading.current_thread() is not threading.main_thread():
             con.close()
@@ -475,15 +481,15 @@ def register(parsers):
         p.set_defaults(fn=command)
         p.add_argument("--project", required=op == "create", help="프로젝트 설정의 ID")
         if op != "create":
-            p.add_argument("ticket", help="Notion 티켓 키 (NT-…)")
+            p.add_argument("ticket", help="Notion 티켓 키 (예: APP-1, NT-…)")
         if op in ("create", "update"):
             p.add_argument("--title", required=op == "create")
             p.add_argument("--body", help="페이지 본문 전체 (Markdown)")
             p.add_argument("--assignee", help="me, 사용자 ID·이름 또는 none")
             p.add_argument("--due", help="YYYY-MM-DD 또는 none")
         if op == "create":
-            p.add_argument("--parent", help="같은 작업 DB에 있는 부모 티켓 키 (NT-…) 또는 제목")
-            p.add_argument("--depends-on", action="append", help="선행 작업 티켓 키 (NT-…) 또는 제목 (반복 가능)")
+            p.add_argument("--parent", help="같은 작업 DB에 있는 부모 티켓 키 (예: APP-1, NT-…) 또는 제목")
+            p.add_argument("--depends-on", action="append", help="선행 작업 티켓 키 (예: APP-1, NT-…) 또는 제목 (반복 가능)")
             p.add_argument("--tag", action="append", help="태그 이름 (반복 가능)")
             p.add_argument("--status", help="상태 선택지 이름 또는 ID")
         elif op == "status":

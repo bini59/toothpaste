@@ -4066,7 +4066,8 @@ async fn settings_config_fetch_save_and_400_validation_error_mapping() {
                     "repo": "toothpaste",
                     "path_ok": true,
                     "review_md": true,
-                    "base_ref": "origin/staging"
+                    "base_ref": "origin/staging",
+                    "workflows": ["staging-ci.yml", "test.yml"]
                 }),
             ),
             ("GET", "/api/agents/accounts?refresh=1") => MockReply::json(
@@ -4140,6 +4141,7 @@ async fn settings_config_fetch_save_and_400_validation_error_mapping() {
     let rinfo = client.fetch_repo_info("toothpaste").await.expect("repo_info");
     assert!(rinfo.path_ok && rinfo.review_md);
     assert_eq!(rinfo.base_ref.as_deref(), Some("origin/staging"));
+    assert_eq!(rinfo.workflows, vec!["staging-ci.yml", "test.yml"]);
 
     let accounts = client.fetch_agent_accounts(true).await.expect("accounts");
     assert!(accounts.admin);

@@ -10,7 +10,8 @@ import traceback
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Protocol
 
-from . import mode, notion_write
+from . import mode
+from .domain import parse_notion_milestone_key, parse_notion_page_id
 from .runtime import DOCKER_OFF, docker
 from .storage.db import db
 from .storage.records import event  # pyright: ignore[reportUnknownVariableType]
@@ -60,11 +61,16 @@ def not_docker(fn: Callable[[argparse.Namespace], Any]) -> Callable[[argparse.Na
 
 
 def milestone_parent_gid(con: sqlite3.Connection, ref: str) -> str | None:
-    if page_id := notion_write.parse_page_id(ref):  # pyright: ignore[reportUnknownMemberType]
+    if page_id := parse_notion_page_id(ref):
         return f"notion:{page_id}"
     text = (ref or "").strip()
     if not text:
         return None
+    if ms := parse_notion_milestone_key(text):
+        return f"notion:{ms[0]}"
+    mapped = con.execute("SELECT gid FROM notion_ticket_keys WHERE lower(key)=lower(?)", (text,)).fetchone()
+    if mapped:
+        return str(mapped["gid"])
     if text[:3].upper() == "AS-" and text[3:].isdigit():
         return text[3:]
     if text.isdigit():
