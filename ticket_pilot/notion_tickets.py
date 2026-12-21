@@ -9,11 +9,16 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from . import milestone_state as milestone, notion, notion_membership
-from .domain import ACTIVE_RELEASE_STATUSES, notion_ticket_key
+from .domain import (
+    ACTIVE_RELEASE_STATUSES,
+    normalize_notion_key_prefix,
+    notion_ticket_key,
+    parse_notion_milestone_key,
+)
 from .effects import active_effects
 from .runtime import ROOT
 from .storage.config_io import effective_config, read_config
-from .storage.records import event, meta_get, meta_set
+from .storage.records import event, meta_get, meta_set, now
 from .notion_membership import MILESTONE_KIND_FIELDS
 
 FETCH_MAX_WORKERS = 4
@@ -139,6 +144,114 @@ def uses_milestone_kind(con, ticket):
 ticket_key = notion_ticket_key
 
 
+def extract_unique_id(page):
+    """Return (prefix_or_none, number) from a Notion page's unique_id property, if present."""
+    props = page.get("properties") if isinstance(page, dict) else None
+    if not isinstance(props, dict):
+        return None
+    for prop in props.values():
+        if not isinstance(prop, dict) or prop.get("type") != "unique_id":
+            continue
+        value = prop.get("unique_id")
+        if not isinstance(value, dict):
+            continue
+        number = value.get("number")
+        if isinstance(number, bool) or not isinstance(number, int) or number < 0:
+            continue
+        prefix = value.get("prefix")
+        return (prefix.strip() if isinstance(prefix, str) and prefix.strip() else None, number)
+    return None
+
+
+def _key_in_use(con, candidate, gid):
+    return (
+        con.execute(
+            """SELECT 1 FROM tickets WHERE lower(key)=lower(?) AND gid!=?
+               UNION ALL
+               SELECT 1 FROM notion_ticket_keys WHERE lower(key)=lower(?) AND gid!=?
+               LIMIT 1""",
+            (candidate, gid, candidate, gid),
+        ).fetchone()
+        is not None
+    )
+
+
+def lookup_ticket_key(con, gid, *, fallback_page_id=None):
+    """Return the persisted key for a Notion gid, falling back to legacy NT-<uuid> without allocating."""
+    if con is not None:
+        row = con.execute("SELECT key FROM tickets WHERE gid=?", (gid,)).fetchone()
+        if row and row["key"]:
+            return str(row["key"])
+        mapped = con.execute("SELECT key FROM notion_ticket_keys WHERE gid=?", (gid,)).fetchone()
+        if mapped and mapped["key"]:
+            return str(mapped["key"])
+    return notion_ticket_key(fallback_page_id or gid.removeprefix("notion:"))
+
+
+def _has_legacy_milestone_key(con, parent_gid):
+    rows = con.execute(
+        "SELECT key FROM tickets WHERE gid LIKE 'ms:notion:%' AND parent_gid=?",
+        (parent_gid,),
+    ).fetchall()
+    return any(parse_notion_milestone_key(r["key"]) is not None for r in rows)
+
+
+def _has_existing_milestone_key(con, parent_gid):
+    if con.execute("SELECT 1 FROM tickets WHERE gid=? AND key IS NOT NULL AND key!=''", (parent_gid,)).fetchone():
+        return True
+    if con.execute("SELECT 1 FROM notion_ticket_keys WHERE gid=?", (parent_gid,)).fetchone():
+        return True
+    return _has_legacy_milestone_key(con, parent_gid)
+
+
+def resolve_ticket_key(con, gid, project_id, *, unique_id=None):
+    """Return the stable short key for a Notion gid, issuing and persisting one if unseen.
+
+    Existing rows in `tickets` (including legacy NT-<uuid> active tickets) keep their key unchanged.
+    """
+    existing = con.execute("SELECT key FROM tickets WHERE gid=?", (gid,)).fetchone()
+    if existing and existing["key"]:
+        return str(existing["key"])
+    mapped = con.execute("SELECT key FROM notion_ticket_keys WHERE gid=?", (gid,)).fetchone()
+    if mapped and mapped["key"]:
+        return str(mapped["key"])
+
+    if not con.in_transaction:
+        con.execute("BEGIN IMMEDIATE")
+    project_prefix = normalize_notion_key_prefix(project_id)
+    ts = now()
+    if unique_id is not None:
+        raw_prefix, number = unique_id
+        uid_prefix = normalize_notion_key_prefix(raw_prefix, default=project_prefix) if raw_prefix else project_prefix
+        candidate = f"{uid_prefix}-{number}"
+        if not _key_in_use(con, candidate, gid):
+            con.execute(
+                """INSERT INTO notion_ticket_keys(gid, project_id, key, created_at)
+                   VALUES(?, ?, ?, ?) ON CONFLICT(gid) DO NOTHING""",
+                (gid, project_id, candidate, ts),
+            )
+            winner = con.execute("SELECT key FROM notion_ticket_keys WHERE gid=?", (gid,)).fetchone()
+            return str(winner["key"]) if winner else candidate
+
+    con.execute(
+        "INSERT INTO notion_key_counters(prefix, next_num) VALUES(?, 1) ON CONFLICT(prefix) DO NOTHING",
+        (project_prefix,),
+    )
+    row = con.execute("SELECT next_num FROM notion_key_counters WHERE prefix=?", (project_prefix,)).fetchone()
+    n = int(row["next_num"]) if row else 1
+    while _key_in_use(con, f"{project_prefix}-{n}", gid):
+        n += 1
+    candidate = f"{project_prefix}-{n}"
+    con.execute("UPDATE notion_key_counters SET next_num=? WHERE prefix=?", (n + 1, project_prefix))
+    con.execute(
+        """INSERT INTO notion_ticket_keys(gid, project_id, key, created_at)
+           VALUES(?, ?, ?, ?) ON CONFLICT(gid) DO NOTHING""",
+        (gid, project_id, candidate, ts),
+    )
+    winner = con.execute("SELECT key FROM notion_ticket_keys WHERE gid=?", (gid,)).fetchone()
+    return str(winner["key"]) if winner else candidate
+
+
 def column(schema, cfg, role):
     kinds = FILTER_TYPES.get(role, (role,))
     if selected := cfg.get(f"{role}_property"):
@@ -262,6 +375,7 @@ def _milestone_page_record(page, project, cfg, schema, *, same_db, direct=False)
     return {
         "gid": f"notion:{page_id}",
         "key": ticket_key(page_id),
+        "unique_id": extract_unique_id(page),
         "name": notion.page_title(page) or "제목 없음",
         "url": page.get("url") or f"https://www.notion.so/{page_id.replace('-', '')}",
         "section": _milestone_status_name(page, cfg, schema, same_db=same_db),
@@ -427,7 +541,7 @@ def _fetch_milestone_subtasks(con, parent_gid, *, project_id=None, cfg=None, cli
                         ))
         items.append({
             "gid": f"notion:{cid}",
-            "key": ticket_key(cid),
+            "key": lookup_ticket_key(con, f"notion:{cid}"),
             "title": notion.page_title(page) or "제목 없음",
             "url": page.get("url") or f"https://www.notion.so/{cid.replace('-', '')}",
             "status": status_name,
@@ -575,6 +689,7 @@ def matches(con, project, work_tag, rules, *, track_runs=False, account=notion._
         if tagged_milestone and (parent := listing.parents[gid]["parent_gid"]) and parent not in dependencies:
             dependencies.append(parent)  # editing the parent's tag can invalidate this task's dispatch
         listing.rows[gid] = {**_page_fields(page, cfg, schema, work_tag), "gid": gid, "key": ticket_key(page_id),
+                             "unique_id": extract_unique_id(page),
                              "project_gid": f"notion:{project['id']}", "project_name": project["name"],
                              "ancestors": dependencies, "owners": owners,
                              "deps_json": json.dumps(deps, ensure_ascii=False), "open_deps": open_deps}
@@ -1029,6 +1144,8 @@ def sync(con, generation, listings, ts, new_tagged):
                 gid: {**info, "last_seen": ts} for gid, info in listing.milestone_pages.items()
             }
             for parent_gid, info in listing.milestone_pages.items():
+                if not _has_existing_milestone_key(con, parent_gid):
+                    resolve_ticket_key(con, parent_gid, p["id"], unique_id=info.get("unique_id"))
                 milestone.refresh_parent(con, parent_gid, info["name"], info["url"])
                 con.execute(
                     """UPDATE tickets SET last_seen=?
@@ -1056,9 +1173,13 @@ def sync(con, generation, listings, ts, new_tagged):
             else:
                 ancestors.pop(gid, None)
             old = con.execute("SELECT * FROM tickets WHERE gid=?", (gid,)).fetchone()
+            if not old and _has_legacy_milestone_key(con, gid):
+                key = row["key"]
+            else:
+                key = resolve_ticket_key(con, gid, p["id"], unique_id=row.get("unique_id"))
             already_tagged = old and (old["completed"] or (old["assigned"] and old["has_tag"]))
             if row["has_tag"] and gid not in run_owners and not already_tagged:
-                new_tagged.append(row["key"])
+                new_tagged.append(key)
             con.execute("""INSERT INTO tickets(gid,key,name,url,project_gid,project_name,notes,section,tags,has_tag,
                                                asana_modified_at,assigned,deps_json,open_deps,first_seen,last_seen,repo_override,due_on)
                            VALUES(:gid,:key,:name,:url,:project_gid,:project_name,:notes,:section,:tags,:has_tag,
@@ -1068,7 +1189,7 @@ def sync(con, generation, listings, ts, new_tagged):
                              has_tag=excluded.has_tag,asana_modified_at=excluded.asana_modified_at,assigned=1,
                              deps_json=excluded.deps_json,open_deps=excluded.open_deps,
                              last_seen=excluded.last_seen,repo_override=excluded.repo_override,due_on=excluded.due_on""",
-                        {**row, "repo_override": _repo_override(old, row["project_gid"], doc["project_map"]["repos"]),
+                        {**row, "key": key, "repo_override": _repo_override(old, row["project_gid"], doc["project_map"]["repos"]),
                          "project_name": p["name"], "ts": ts})
         for gid, parent in listing.parents.items():
             active = run_owners.get(gid) == "notion:" + p["id"]

@@ -38,7 +38,7 @@ class NotionWrites(NotionDashboard):
                           "--tag", "버그", "--assignee", "me", "--due", "2027-01-15")
         row = self.fixture.pages[TEAM_DB][-1]
         key = result["key"]
-        self.assertEqual(result, {"key": notion_tickets.ticket_key(row["id"]), "url": row["url"]})
+        self.assertEqual(result, {"key": "EXAMPLE-1", "url": row["url"]})
         self.assertEqual(self.fixture.markdown[row["id"]][1]["markdown"], "# 재현")
         self.assertEqual(row["properties"]["개발 담당"]["people"], [{"id": OWNER}])
         self.assertEqual(row["properties"]["기한"]["date"], {"start": "2027-01-15"})
@@ -173,7 +173,9 @@ class NotionWrites(NotionDashboard):
     def start_ticket(self):
         pipeline.sync()
         with self.fake_agent() as launch:
-            self.assertEqual(pipeline.dispatch(only=self.key), [self.key])
+            dispatched = pipeline.dispatch(only=self.key)
+            self.assertEqual(dispatched, [pipeline.find_ticket(self.con, self.key)["key"]])
+            self.assertRegex(dispatched[0], r"^EXAMPLE-\d+$")
             self.assertIn("ticket create --project example", launch.call_args.args[1])
         return pipeline.latest_run(self.con, self.gid)["id"]
 

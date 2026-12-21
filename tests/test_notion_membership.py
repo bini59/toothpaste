@@ -52,7 +52,7 @@ class NotionMembershipTest(NotionDashboard):
         result = self.create("--parent", notion_tickets.ticket_key(uid(101)), "--title", "재현 테스트",
                              "--assignee", "me", "--tag", "tp")
         child = self.fixture.pages[TEAM_DB][-1]
-        self.assertEqual(result, {"key": notion_tickets.ticket_key(child["id"]), "url": child["url"]})
+        self.assertEqual(result, {"key": "TOOTHPASTE-1", "url": child["url"]})
         payload = self.fixture.writes[-1][2]
         self.assertEqual(payload["parent"], {"type": "data_source_id", "data_source_id": TEAM_DB})
         self.assertEqual(payload["properties"]["parent"], {"relation": [{"id": uid(101)}]})
@@ -185,7 +185,7 @@ class NotionMembershipTest(NotionDashboard):
         self.assertEqual(owners, {"TP-17 로그인 오류": "notion:fallback", "팀 보드": "notion:toothpaste",
                                   "재현 테스트": "notion:toothpaste"})
         starts = {s.splitlines()[0] for s in self.dispatch_log() if "would create" in s}
-        self.assertEqual(starts, {f"--- would create app/{notion_tickets.ticket_key(p['id']).lower()}"
+        self.assertEqual(starts, {f"--- would create app/{pipeline.find_ticket(self.con, 'notion:' + p['id'])['key'].lower()}"
                                   for p in (child, grandchild)})
 
         self.fixture.props["수식"] = column
@@ -222,7 +222,7 @@ class NotionMembershipTest(NotionDashboard):
         owners = dict(self.con.execute("SELECT name, project_gid FROM tickets WHERE assigned=1"))
         self.assertEqual(owners, {"TP-17 로그인 오류": "notion:toothpaste", "팀 보드": "notion:toothpaste"})
         starts = [s.splitlines()[0] for s in self.dispatch_log() if "would create" in s]
-        self.assertEqual(starts, [f"--- would create app/{notion_tickets.ticket_key(uid(101)).lower()}"])
+        self.assertEqual(starts, [f"--- would create app/{pipeline.find_ticket(self.con, 'notion:' + uid(101))['key'].lower()}"])
 
         self.fixture.props["다른 프로젝트"] = column
         self.assert_imports(cfg, ["TP-17 로그인 오류", "팀 보드", "새 텍스트 작업"])
