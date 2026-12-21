@@ -563,10 +563,18 @@ class ConfigTest(unittest.TestCase):
             with mock.patch.object(G.shutil, "which", return_value=None):
                 state = G.agent_models_state()
                 self.assertEqual(state["agent_models"]["codex"][0]["id"], "gpt-test")
+        wf_dir = self.tmp / "shop" / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        (wf_dir / "z-deploy.yaml").write_text("name: deploy\n")
+        (wf_dir / "a-ci.yml").write_text("name: ci\n")
+        (wf_dir / "README.md").write_text("ignore\n")
+        (wf_dir / "nested.yml").mkdir()
         with mock.patch.object(G, "base_ref", return_value="origin/custom") as base_mock:
             info = G.repo_info("shop")
             self.assertEqual(info["base_ref"], "origin/custom")
+            self.assertEqual(info["workflows"], ["a-ci.yml", "z-deploy.yaml"])
             base_mock.assert_called_once_with("shop")
+        self.assertEqual(G.repo_info("site")["workflows"], [])
         api = G.api_state()
         self.assertEqual(Path(api["backups"]["dir"]).resolve(), (self.tmp / "backups").resolve())
         self.assertEqual(api["backups"]["count"], 1)

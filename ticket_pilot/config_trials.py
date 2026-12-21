@@ -138,13 +138,31 @@ def repo_info(repo: str, *, db_fn=None, base_ref_fn=None) -> dict | None:
     if r is None:
         return None
     p = Path(os.path.expanduser(r["path"])) if r.get("path") else None
+    path_ok = bool(p and p.is_dir())
     base = None
     try:
         base = (base_ref if base_ref_fn is None else base_ref_fn)(repo) if r.get("checks") else None
     except Exception:  # noqa: BLE001
         pass
-    return {"repo": repo, "path_ok": bool(p and p.is_dir()),
-            "review_md": bool(p and (p / "REVIEW.md").is_file()), "base_ref": base}
+    workflows: list[str] = []
+    if path_ok and p is not None:
+        wf_dir = p / ".github" / "workflows"
+        try:
+            entries = list(wf_dir.iterdir()) if wf_dir.is_dir() else []
+        except OSError:
+            entries = []
+        for entry in entries:
+            if entry.suffix.lower() not in (".yml", ".yaml"):
+                continue
+            try:
+                if entry.is_file():
+                    workflows.append(entry.name)
+            except OSError:
+                continue
+        workflows.sort()
+    return {"repo": repo, "path_ok": path_ok,
+            "review_md": bool(path_ok and p is not None and (p / "REVIEW.md").is_file()), "base_ref": base,
+            "workflows": workflows}
 
 
 def api_state(*, db_fn=None, backup_dir_fn=None) -> dict:

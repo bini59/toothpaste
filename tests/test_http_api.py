@@ -1428,7 +1428,7 @@ class DashboardHTTPTest(unittest.TestCase):
         with mock.patch.object(config, "base_ref", return_value="origin/staging") as mocked_base:
             code, info, _ = self.call("GET", "/api/config/repo-info?repo=dashboard")
         self.assertEqual((code, info), (200, {
-            "repo": "dashboard", "path_ok": True, "review_md": True, "base_ref": "origin/staging",
+            "repo": "dashboard", "path_ok": True, "review_md": True, "base_ref": "origin/staging", "workflows": [],
         }))
         mocked_base.assert_called_once_with("dashboard")
         self.assertEqual(self.call("GET", "/api/config/repo-info?repo=missing")[0], 404)
