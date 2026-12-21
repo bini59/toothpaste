@@ -1,6 +1,9 @@
 use crate::shell::{DesktopShell, NavRoute, ProjectTab};
 use crate::theme::{TpPalette, TpTheme};
-use crate::ui::{PillTone, format_relative_time, pill_badge, server_color_badge, text_secondary_size};
+use crate::ui::{
+    PillTone, SegmentedOption, format_relative_time, pill_badge, segmented_control,
+    server_color_badge, text_secondary_size,
+};
 use chrono::Utc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
@@ -301,19 +304,24 @@ fn render_board_inner(
                 }),
             ));
         }
-        filter_bar = filter_bar.child(
-            Button::new("board-split-toggle")
-                .secondary()
-                .label(if state.split_by_project {
-                    "한 보드로 보기"
-                } else {
-                    "프로젝트별로 나눠 보기"
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.board_state.split_by_project = !this.board_state.split_by_project;
-                    cx.notify();
-                })),
-        );
+        filter_bar = filter_bar.child({
+            let shell_weak = cx.entity().downgrade();
+            segmented_control(
+                "board-split-mode",
+                &[
+                    SegmentedOption::new(false, "통합 보드"),
+                    SegmentedOption::new(true, "프로젝트별"),
+                ],
+                &state.split_by_project,
+                &palette,
+                move |split, _, _, cx| {
+                    let _ = shell_weak.update(cx, |this, cx| {
+                        this.board_state.split_by_project = split;
+                        cx.notify();
+                    });
+                },
+            )
+        });
     }
     if snapshot.summary.hidden_milestone_subtasks > 0 {
         has_filter_bar = true;
