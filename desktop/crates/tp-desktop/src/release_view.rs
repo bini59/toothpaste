@@ -8,6 +8,7 @@ use crate::ui::{
 use chrono::{DateTime, Local};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
@@ -1478,14 +1479,19 @@ fn render_ticket_deploys_section(
         let pr_url = pr.url.clone();
         let base_str = pr.base.as_deref().unwrap_or("-");
 
+        let key_tooltip = t.key.clone();
         let ticket_key_el: AnyElement = if !t.url.trim().is_empty() {
             let t_url = t.url.clone();
             div()
                 .id(("rel-cand-ticket", idx))
                 .cursor_pointer()
+                .min_w_0()
+                .max_w_full()
+                .truncate()
                 .text_size(text_secondary_size())
                 .font_semibold()
                 .text_color(palette.primary)
+                .tooltip(move |window, cx| Tooltip::new(key_tooltip.clone()).build(window, cx))
                 .on_click(move |_, _, cx| {
                     cx.open_url(&t_url);
                 })
@@ -1493,9 +1499,14 @@ fn render_ticket_deploys_section(
                 .into_any_element()
         } else {
             div()
+                .id(("rel-cand-ticket-text", idx))
+                .min_w_0()
+                .max_w_full()
+                .truncate()
                 .text_size(text_secondary_size())
                 .font_semibold()
                 .text_color(palette.text_main)
+                .tooltip(move |window, cx| Tooltip::new(key_tooltip.clone()).build(window, cx))
                 .child(t.key.clone())
                 .into_any_element()
         };
@@ -1532,6 +1543,7 @@ fn render_ticket_deploys_section(
                                 .items_center()
                                 .gap_2()
                                 .min_w_0()
+                                .max_w_full()
                                 .child(ticket_key_el)
                                 .child(pill_badge(
                                     st_label,
