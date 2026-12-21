@@ -259,7 +259,8 @@ test("chatStreamUrl, pure SSE reducers, controller lifecycle, and Messages SSR r
     assert.equal(stream.getState().retryCount, 0);
     assert.equal(stream.getState().text, "First chunk polled + live");
 
-    // done closes socket and ignores subsequent error events (no reconnect scheduled).
+    // done closes socket and ignores subsequent error events (no reconnect scheduled), and preserves optional draft payload.
+    const draftPayload = { id: "demo", name: "Demo", source: "github", repos: [] };
     sources[2].emit("done", {
       data: JSON.stringify({
         conversation_id: "c1",
@@ -267,10 +268,12 @@ test("chatStreamUrl, pure SSE reducers, controller lifecycle, and Messages SSR r
         status: "completed",
         failed: false,
         message: finishedMsg,
+        draft: draftPayload,
       }),
     });
     assert.equal(sources[2].closed, true);
     assert.equal(doneCalls.length, 1);
+    assert.deepEqual(doneCalls[0].draft, draftPayload);
     sources[2].emit("error");
     assert.equal(sources.length, 3);
     assert.equal(timers.scheduled.length, 2);

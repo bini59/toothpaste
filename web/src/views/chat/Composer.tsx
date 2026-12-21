@@ -42,6 +42,7 @@ export interface ComposerProps {
   onBtwClick?: () => void;
   btwActive?: boolean;
   dropHandledByParent?: boolean;
+  allowAttachments?: boolean;
 }
 
 export function Composer({
@@ -53,6 +54,7 @@ export function Composer({
   onBtwClick,
   btwActive = false,
   dropHandledByParent = false,
+  allowAttachments = true,
 }: ComposerProps) {
   const [text, setText] = useState("");
   const [files, setFiles] = useState<Attachment[]>([]);
@@ -77,6 +79,9 @@ export function Composer({
   const addFiles = (list: FileList | File[]): ComposerAttachResult => {
     const picked = Array.from(list);
     if (!picked.length) return { ok: true };
+    if (!allowAttachments) {
+      return { ok: false, error: "지금은 파일 첨부를 지원하지 않아요" };
+    }
     const current = mountedFiles.current;
     if (!current || locked) {
       return { ok: false, error: "지금은 파일을 첨부할 수 없어요" };
@@ -164,7 +169,7 @@ export function Composer({
     <div
       className={cn("border-t border-border p-3", !dropHandledByParent && drag && !locked && "bg-primary-50")}
       onDragOver={
-        dropHandledByParent
+        dropHandledByParent || !allowAttachments
           ? undefined
           : (e) => {
               if (!hasDraggedFiles(e.dataTransfer)) return;
@@ -179,14 +184,14 @@ export function Composer({
             }
       }
       onDragLeave={
-        dropHandledByParent
+        dropHandledByParent || !allowAttachments
           ? undefined
           : (e) => {
               if (isLeavingDropZone(e.currentTarget, e.relatedTarget)) setDrag(false);
             }
       }
       onDrop={
-        dropHandledByParent
+        dropHandledByParent || !allowAttachments
           ? undefined
           : (e) => {
               if (!hasDraggedFiles(e.dataTransfer)) return;
@@ -222,10 +227,14 @@ export function Composer({
         </ul>
       )}
       <div className="flex items-end gap-2">
-        <input ref={picker} type="file" multiple hidden onChange={(e) => { if (e.target.files) add(e.target.files); e.target.value = ""; }} />
-        <Button variant="secondary" aria-label="파일 첨부" title="파일 첨부 (붙여넣기 · 끌어놓기도 돼요)" disabled={locked} onClick={() => picker.current?.click()}>
-          <Paperclip className="h-4 w-4" />
-        </Button>
+        {allowAttachments && (
+          <>
+            <input ref={picker} type="file" multiple hidden onChange={(e) => { if (e.target.files) add(e.target.files); e.target.value = ""; }} />
+            <Button variant="secondary" aria-label="파일 첨부" title="파일 첨부 (붙여넣기 · 끌어놓기도 돼요)" disabled={locked} onClick={() => picker.current?.click()}>
+              <Paperclip className="h-4 w-4" />
+            </Button>
+          </>
+        )}
         {onBtwClick && (
           <Button
             variant="secondary"
@@ -245,6 +254,7 @@ export function Composer({
           disabled={disabled}
           onChange={(e) => setText(e.target.value)}
           onPaste={(e) => {
+            if (!allowAttachments) return;
             // a screenshot comes as a file with no text; Office/iWork copies carry a PNG next to the text, keep the text
             if (e.clipboardData.files.length && !e.clipboardData.getData("text/plain")) {
               e.preventDefault();

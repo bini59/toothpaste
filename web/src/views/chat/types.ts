@@ -95,6 +95,7 @@ export interface ChatStreamDoneEvent {
   failed: boolean;
   message: ChatMessage | null;
   messages?: ChatMessage[];
+  draft?: unknown;
 }
 
 export interface ProjectMemory {

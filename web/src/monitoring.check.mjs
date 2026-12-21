@@ -100,7 +100,7 @@ try {
     const [expanded, rail, pinned] = [...sidebar.matchAll(/<nav\b.*?<\/nav>/gs)].map(([nav]) => nav);
     for (const nav of [expanded, rail]) {
       const links = hrefs(nav);
-      assert.deepEqual(links.slice(0, 8), ["inbox", "board", "milestones", "office", "release", "automations", "gardener", "projects"]);
+      assert.deepEqual(links.slice(0, 9), ["inbox", "chat", "board", "milestones", "office", "release", "automations", "gardener", "projects"]);
       assert(links.every((href) => !["monitoring", ...routes, ...compactionRoutes].includes(href)));
     }
     assert.deepEqual(hrefs(pinned), ["monitoring", "help"]);
@@ -119,6 +119,9 @@ try {
     assert.match(html, /<a\b[^>]+href="#automations"[^>]+aria-current="page"/);
     assert.match(html, /<header\b[\s\S]*?>자동화</);
   }
+  const chatHtml = render("#chat", false);
+  assert.match(chatHtml, /<a\b[^>]+href="#chat"[^>]+aria-current="page"/);
+  assert.match(chatHtml, /<header\b[\s\S]*?>전체 대화</);
   const autoEditHtml = render("#automations/r_123/edit", false);
   assert.match(autoEditHtml, /<header\b[\s\S]*?href="#automations"[^>]*>자동화<\/a>/);
   assert.match(autoEditHtml, /<header\b[\s\S]*?href="#automations\/r_123"[^>]*>r_123<\/a>/);
