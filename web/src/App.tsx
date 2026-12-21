@@ -43,6 +43,7 @@ import type { DeployRequest, LanMe } from "./types";
 import { Automations } from "./views/Automations";
 import { Board } from "./views/Board";
 import { Gardener } from "./views/Gardener";
+import { GlobalChat } from "./views/GlobalChat";
 import { Help } from "./views/Help";
 import { Inbox } from "./views/Inbox";
 import { logout } from "./views/Lan";
@@ -232,7 +233,9 @@ export default function App({
   const leaf = (k: Tab) => ({ label: TABS[k].label, icon: TABS[k].icon, href: `#${k}`, active: tab === k, onClick: closeMobile });
   const nReady = s ? deployable(s).length : 0;
   const nGardenerPending = gardenerQuery.data?.pending_proposals_count ?? 0;
-  const chatFull = !!s && tab === "projects" && (proj.section === "chat" || blockedView) && !!projects?.some((p) => p.id === proj.id);
+  const chatFull =
+    tab === "chat" ||
+    (!!s && tab === "projects" && (proj.section === "chat" || blockedView) && !!projects?.some((p) => p.id === proj.id));
   const stars = (projects ?? []).filter((p) => starred.includes(p.id));
   // no star yet: the 5 repos chatted in last (ISO timestamps sort as strings; never chatted in: settings order, last)
   const shortcuts = stars.length ? stars
@@ -259,6 +262,7 @@ export default function App({
       status: inboxBadge.status,
       icon: inboxBadge.urgent > 0 ? UrgentInbox : TABS.inbox.icon,
     },
+    leaf("chat"),
     leaf("board"),
     leaf("milestones"),
     leaf("office"),
@@ -432,6 +436,8 @@ export default function App({
           />
           {tab === "monitoring" ? (
             <Monitoring title={MONITORING} items={MONITORING_TABS} />
+          ) : tab === "chat" ? (
+            <GlobalChat sub={sub} projects={projects} onProjectsChanged={() => { load(); loadProjects(); }} />
           ) : tab === "automations" ? (
             <Automations sub={sub} projects={projects} />
           ) : tab === "gardener" ? (

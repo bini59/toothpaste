@@ -1,7 +1,7 @@
 import {
   Activity, Armchair, ArrowUpCircle, Brush, ChartNoAxesCombined, CircleHelp, ClipboardList, Flag,
   FolderGit2, GitPullRequest, History as HistoryIcon, Inbox as InboxIcon, LayoutDashboard, ListChecks,
-  Milestone, Minimize2, Package, Plus, Rocket, ScrollText, Settings as SettingsIcon, Sprout, Timer,
+  MessageSquare, Milestone, Minimize2, Package, Plus, Rocket, ScrollText, Settings as SettingsIcon, Sprout, Timer,
 } from "lucide-react";
 import { ROLES } from "../lib";
 import type { Project } from "../types";
@@ -10,6 +10,7 @@ const COMPACTIONS_ROUTE = "metrics/chat-compactions";
 export const MONITORING = "모니터링";
 export const TABS = {
   inbox: { label: "수신함", icon: InboxIcon, group: null },
+  chat: { label: "전체 대화", icon: MessageSquare, group: null },
   board: { label: "보드", icon: LayoutDashboard, group: null },
   milestones: { label: "마일스톤", icon: Milestone, group: null },
   office: { label: "작업실", icon: Armchair, group: null },
@@ -88,6 +89,11 @@ export const routineHref = (id: string) => `#automations/${encodeURIComponent(id
 export const routineEditHref = (id: string) => `#automations/${encodeURIComponent(id)}/edit`;
 export const routineRunHref = (routineId: string, runId: number) =>
   `#automations/${encodeURIComponent(routineId)}/runs/${runId}`;
+
+export const globalChatHref = (id?: string) => (id ? `#chat/${encodeURIComponent(id)}` : "#chat");
+export function parseGlobalChatSub(sub: string) {
+  return { id: sub.trim() };
+}
 
 export const gardenerHref = (repo?: string) => (repo ? `#gardener/${encodeURIComponent(repo)}` : "#gardener");
 export function parseGardenerSub(sub: string) {
