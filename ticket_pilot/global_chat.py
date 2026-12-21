@@ -126,7 +126,7 @@ def _was_stopped(handle: str | None) -> bool:
 
 
 def _tail(handle: str | None, n: int = 4000) -> str:
-    _, log = runner._parts(handle)
+    log = runner.log_path(handle)
     if not log:
         return ""
     try:
@@ -228,16 +228,14 @@ def _validate_repo_entry(raw: object, idx: int, *, strict: bool) -> dict[str, An
 
     github = _optional_str(raw_d.get("github"), f"{prefix}.github")
     create_raw = raw_d.get("create_repo")
-    has_github = github is not None
-    has_create = create_raw is not None
-    if has_github == has_create:
-        raise GlobalChatError(f"{prefix}에는 github 또는 create_repo 중 정확히 하나가 필요해요")
 
     normalized_github: str | None = None
     normalized_create: dict[str, Any] | None = None
     derived_repo: str
 
-    if has_github and github is not None:
+    if github is not None:
+        if create_raw is not None:
+            raise GlobalChatError(f"{prefix}에는 github 또는 create_repo 중 정확히 하나가 필요해요")
         m = GITHUB_FULL_RE.fullmatch(github)
         if (
             m is None
@@ -248,6 +246,8 @@ def _validate_repo_entry(raw: object, idx: int, *, strict: bool) -> dict[str, An
             raise GlobalChatError(f"{prefix}.github은 owner/name 형식이어야 해요")
         normalized_github = github
         derived_repo = m.group(2)
+    elif create_raw is None:
+        raise GlobalChatError(f"{prefix}에는 github 또는 create_repo 중 정확히 하나가 필요해요")
     else:
         normalized_create = _validate_create_repo(create_raw, idx, strict=strict)
         derived_repo = str(normalized_create["name"])
@@ -426,7 +426,7 @@ def extract_project_draft(text: str | None) -> dict[str, Any] | None:
         if not isinstance(parsed, dict):
             continue
         try:
-            return validate_project_draft(parsed, strict=False)
+            return validate_project_draft(cast(dict[str, Any], parsed), strict=False)
         except GlobalChatError:
             continue
     return None
@@ -824,7 +824,11 @@ def messages(
         m = _serialize_message(row)
         if m["text"] is None:
             handle = cast(str | None, row["handle"])
-            progress = runner.stream_snapshot(handle) if (m["role"] == "assistant" and handle) else {"text": "", "tools": [], "log": ""}
+            progress: dict[str, Any] = (
+                runner.stream_snapshot(handle)
+                if (m["role"] == "assistant" and handle)
+                else {"text": "", "tools": [], "log": ""}
+            )
             busy = {"since": m["ts"], "turn": m["id"], **progress}
         serialized.append(m)
     return {"chat": chat, "messages": serialized, "draft": chat["draft"], "busy": busy}
@@ -914,7 +918,7 @@ def turn_state(
 def send(
     con: sqlite3.Connection,
     chat_id: str,
-    text: str,
+    text: object,
     *,
     clock: datetime | ClockFn | None = None,
 ) -> dict[str, Any]:

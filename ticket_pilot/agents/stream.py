@@ -5,6 +5,7 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 TEXT_LIMIT = 200_000
 LOG_LIMIT = 4000
@@ -152,7 +153,7 @@ class TurnStreamReader:
         self._codex_stderr_exec_pending = False
         self._codex_stderr_seq = 0
 
-    def snapshot(self) -> dict:
+    def snapshot(self) -> dict[str, Any]:
         return {
             "text": self.text,
             "tools": [dict(t) for t in self.tools],
@@ -194,7 +195,7 @@ class TurnStreamReader:
             if t["status"] == "running":
                 self._upsert_tool(t["id"], t["name"], status, t["summary"], events)
 
-    def poll(self, *, eof: bool = False) -> list[dict]:
+    def poll(self, *, eof: bool = False) -> list[dict[str, Any]]:
         events: list[dict] = []
         for line in self._stream_tailer.read_lines(eof=eof):
             self._handle_stream_line(line, events)

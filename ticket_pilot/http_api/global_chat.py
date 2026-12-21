@@ -6,7 +6,7 @@ import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import closing
-from typing import Any
+from typing import Any, cast
 
 from .. import global_chat as GC
 from .. import lan as L
@@ -29,7 +29,7 @@ def _respond(req: Any, operation: Callable[[], dict[str, Any]]) -> Any:
 def _require_dict(body: object) -> dict[str, Any]:
     if not isinstance(body, dict):
         raise GC.GlobalChatError("요청 본문은 JSON 객체여야 해요")
-    return body
+    return cast(dict[str, Any], body)
 
 
 def _query_opt(query: dict[str, list[str]], key: str) -> str | None:
@@ -138,7 +138,7 @@ def get_stream(req: Any) -> Any:
         nonlocal seq
         seq += 1
         frame = f"{prefix}id: {seq}\nevent: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
-        stream._write_frame(req, frame)
+        stream.write_frame(req, frame)
 
     try:
         req.send_response(200)
@@ -152,7 +152,7 @@ def get_stream(req: Any) -> Any:
         reader = R.open_stream(handle) if (state["running"] and handle) else None
         if reader is not None:
             reader.poll(eof=False)
-        snap = reader.snapshot() if reader is not None else {"text": "", "tools": [], "log": ""}
+        snap: dict[str, Any] = reader.snapshot() if reader is not None else {"text": "", "tools": [], "log": ""}
 
         emit(
             "ready",
@@ -188,7 +188,7 @@ def get_stream(req: Any) -> Any:
         last_auth_check = last_activity
         last_db_check = last_activity
 
-        while not close_event.is_set() and not hub._server_is_stopping():
+        while not close_event.is_set() and not hub.server_is_stopping():
             if reader is not None and _emit_reader_events(emit, reader.poll(eof=False), active_turn):
                 last_activity = time.monotonic()
 
@@ -242,12 +242,12 @@ def get_stream(req: Any) -> Any:
                     )
                     break
 
-            if stream._peer_closed(req.connection):
+            if stream.peer_closed(req.connection):
                 break
 
             now = time.monotonic()
             if now - last_activity >= stream.HEARTBEAT_INTERVAL:
-                stream._write_frame(req, b": keep-alive\n\n")
+                stream.write_frame(req, b": keep-alive\n\n")
                 last_activity = now
 
             close_event.wait(timeout=STREAM_POLL_INTERVAL)

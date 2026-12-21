@@ -23,6 +23,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from subprocess import TimeoutExpired
+from typing import Any
 
 from . import accounts, agents, antigravity, chat_usage, wake
 from . import runtime
@@ -235,7 +236,7 @@ def checkout(repo: str, repo_path: str, name: str, branch: str) -> dict:
     return _raw_checkout(repo, repo_path, name, branch)
 
 
-def resolve(conf: dict | None, role: str = "work") -> dict:
+def resolve(conf: dict[str, Any] | None, role: str = "work") -> dict[str, Any]:
     """Resolve agent settings for a repo/role using runner.settings so test patches on runner.settings apply."""
     return resolve_with_sources(conf, role, settings())[0]
 
@@ -415,7 +416,7 @@ def _raw_launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_
 
 
 def launch(cwd: str, prompt: str, tag: str, setup: str | None = None, repo_path: str | None = None,
-           agent: dict | None = None, resume: str | None = None, split_stderr: bool = False,
+           agent: dict[str, Any] | None = None, resume: str | None = None, split_stderr: bool = False,
            images: list[str] | None = None, add_dirs: list[str] | None = None, role: str = "work",
            compact: bool = False, chat_turn: tuple[str, int] | None = None, capture_final: bool = False,
            repo: str | None = None, wake_targets: tuple[str, ...] | list[str] = (),
@@ -681,7 +682,7 @@ def resume_cmd(handle: str | None) -> str | None:
     return f"claude --resume {sid}" if agent == "claude" else f"codex resume {sid}"
 
 
-def settings_of(handle: str | None) -> dict:
+def settings_of(handle: str | None) -> dict[str, Any]:
     """tool/model/effort/ultracode a launched agent ran with (from <log>.json)."""
     _, log = _parts(handle)
     try:
@@ -761,7 +762,7 @@ def open_stream(handle: str | None) -> agent_stream.TurnStreamReader | None:
     return agent_stream.TurnStreamReader(log, meta.get("agent"))
 
 
-def stream_snapshot(handle: str | None) -> dict:
+def stream_snapshot(handle: str | None) -> dict[str, Any]:
     """Return the current streamed text, tools, and stderr log snapshot for a turn handle."""
     reader = open_stream(handle)
     if reader is None:

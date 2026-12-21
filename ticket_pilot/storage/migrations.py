@@ -56,7 +56,7 @@ UNSORTED = "unsorted"
 TOKEN_COLUMNS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
 
 
-def project_slug(name, gid=None) -> str:
+def project_slug(name: object, gid: object = None) -> str:
     s = re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")[:40].strip("-")
     return s or (f"asana-{gid}" if gid else "project")
 
