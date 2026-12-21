@@ -4,15 +4,17 @@ use crate::ui::{PillTone, format_relative_time, pill_badge, server_color_badge, 
 use chrono::Utc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarAxis};
 use gpui_kit::component::{
     Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, Entity, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, hsla,
+    AnyElement, App, Context, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Rems, RenderOnce, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, Window, div, hsla,
     prelude::FluentBuilder as _, px, relative, rems,
 };
+use std::rc::Rc;
 use tp_core::{
     BoardColumnData, BoardColumnId, BoardItem, BoardMilestoneGroup, DONE_KEEP_DAYS, DashboardState,
     Project, Review, ServerProfile, StageTone, Ticket, board_hidden_done_link,
@@ -147,6 +149,92 @@ pub fn render_project_board_view(
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     render_board_inner(shell, profile, Some(project), None, None, reply_input, cx)
+}
+
+/// Horizontal-only scrolling row for kanban columns that does NOT intercept
+/// plain vertical mouse-wheel events.
+///
+/// `gpui-component`'s `overflow_x_scrollbar()` installs `ScrollableMask::vertical_wheel`
+/// in the capture phase, which hijacks vertical wheel events into horizontal scrolling
+/// and stops propagation before an ancestor vertical scroller can receive them.
+#[derive(IntoElement)]
+struct HorizontalScrollRow {
+    id: ElementId,
+    gap: Rems,
+    pb: Rems,
+    children: Vec<AnyElement>,
+}
+
+impl HorizontalScrollRow {
+    fn new(id: impl Into<ElementId>, gap: Rems, pb: Rems) -> Self {
+        Self {
+            id: id.into(),
+            gap,
+            pb,
+            children: Vec::new(),
+        }
+    }
+
+    fn child(mut self, child: impl IntoElement) -> Self {
+        self.children.push(child.into_any_element());
+        self
+    }
+}
+
+impl RenderOnce for HorizontalScrollRow {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let scroll_handle = window
+            .use_keyed_state((self.id.clone(), "scroll-handle"), cx, |_, _| {
+                ScrollHandle::default()
+            })
+            .read(cx)
+            .clone();
+
+        let area_id = (self.id.clone(), "area");
+        let content_id = (self.id.clone(), "content");
+        let scrollbar_id = (self.id.clone(), "scrollbar");
+
+        let content = h_flex()
+            .id(content_id)
+            .flex_none()
+            .w_auto()
+            .min_w_full()
+            .items_start()
+            .gap(self.gap)
+            .pb(self.pb)
+            .children(self.children);
+
+        let scroll_area = Scrollbar::bind_scroll_parent(
+            div()
+                .id(area_id)
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&scroll_handle)
+                .child(content),
+            Rc::new(scroll_handle.clone()),
+            ScrollbarAxis::Horizontal,
+        );
+
+        div()
+            .id(self.id)
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .overflow_x_hidden()
+            .child(scroll_area)
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::horizontal(&scroll_handle)
+                        .id(scrollbar_id)
+                        .viewport_from_layout(),
+                ),
+            )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -403,25 +491,14 @@ fn render_board_inner(
             )
     });
 
-    // Horizontal scrolling kanban columns (or project-split lanes)
+    // Horizontal scrolling kanban columns (or project-split lanes) inside the
+    // single outer vertical board scroller (matching web `Board.tsx`).
     let board_content: AnyElement = if scoped_project.is_none() && state.split_by_project {
         let lanes = build_board_project_lanes(&snapshot);
-        let mut lanes_col = v_flex()
-            .id("board-lanes-scroll")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scrollbar()
-            .gap_5()
-            .pb_4();
+        let mut lanes_col = v_flex().w_full().flex_shrink_0().gap_5().pb_4();
         for (lane_idx, lane) in lanes.iter().enumerate() {
-            let mut lane_row = h_flex()
-                .id(("board-lane-cols", lane_idx))
-                .w_full()
-                .items_start()
-                .gap_3p5()
-                .pb_2()
-                .overflow_x_scrollbar();
+            let mut lane_row =
+                HorizontalScrollRow::new(("board-lane-cols", lane_idx), rems(0.875), rems(0.5));
             for (col_idx, col) in lane.columns.iter().enumerate() {
                 lane_row = lane_row.child(render_board_column(
                     lane_idx * 100 + col_idx,
@@ -442,6 +519,7 @@ fn render_board_inner(
             lanes_col = lanes_col.child(
                 v_flex()
                     .w_full()
+                    .flex_shrink_0()
                     .gap_2()
                     .child(
                         h_flex()
@@ -467,15 +545,8 @@ fn render_board_inner(
         }
         lanes_col.into_any_element()
     } else {
-        let mut columns_row = h_flex()
-            .id("board-columns-scroll")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .items_start()
-            .gap_3p5()
-            .pb_3()
-            .overflow_x_scrollbar();
+        let mut columns_row =
+            HorizontalScrollRow::new("board-columns-scroll", rems(0.875), rems(0.75));
 
         for (col_idx, col) in snapshot.columns.iter().enumerate() {
             columns_row = columns_row.child(render_board_column(
@@ -498,9 +569,12 @@ fn render_board_inner(
     };
 
     v_flex()
+        .id("board-view-scroll")
         .flex_1()
         .min_h_0()
         .min_w_0()
+        .w_full()
+        .overflow_y_scrollbar()
         .p_6()
         .gap_4()
         .when_some(header, |col, h| col.child(h))
@@ -679,12 +753,7 @@ fn render_board_column(
 ) -> AnyElement {
     let palette = theme.palette;
 
-    let mut cards = v_flex()
-        .id(("board-col-scroll", col_idx))
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scrollbar()
-        .gap_2p5();
+    let mut cards = v_flex().gap_2p5();
 
     if col.items.is_empty() {
         cards = cards.child(
@@ -779,8 +848,6 @@ fn render_board_column(
     v_flex()
         .w(rems(20.0))
         .flex_shrink_0()
-        .h_full()
-        .max_h_full()
         .rounded_xl()
         .bg(palette.grey.s100)
         .p_3p5()
