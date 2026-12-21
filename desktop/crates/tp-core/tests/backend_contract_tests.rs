@@ -347,6 +347,90 @@ async fn tp_client_matches_real_python_http_handlers() {
         .fetch_metrics(Some("week"), None, Some(14))
         .await
         .expect("fetch_metrics");
+
+    // 8. Global chat (/api/global-chat/*) CRUD + SSE stream contract
+    let initial_gc = client
+        .fetch_global_chat_conversations()
+        .await
+        .expect("fetch_global_chat_conversations");
+    assert!(initial_gc.conversations.is_empty());
+
+    let created_gc = client
+        .create_global_chat(Some("Contract Global Chat"))
+        .await
+        .expect("create_global_chat");
+    assert!(created_gc.ok);
+    assert_eq!(created_gc.id, created_gc.chat.id);
+    assert_eq!(created_gc.chat.title, "Contract Global Chat");
+
+    let list_gc = client
+        .fetch_global_chat_conversations()
+        .await
+        .expect("fetch_global_chat_conversations after create");
+    assert_eq!(list_gc.conversations.len(), 1);
+    assert_eq!(list_gc.conversations[0].id, created_gc.id);
+
+    let thread_gc = client
+        .fetch_global_chat_messages(&created_gc.id)
+        .await
+        .expect("fetch_global_chat_messages");
+    assert_eq!(thread_gc.chat.id, created_gc.id);
+    assert!(thread_gc.messages.is_empty());
+
+    let renamed_gc = client
+        .rename_global_chat(&created_gc.id, "Renamed Contract Chat")
+        .await
+        .expect("rename_global_chat");
+    assert!(renamed_gc.ok);
+    assert_eq!(renamed_gc.chat.title, "Renamed Contract Chat");
+
+    let stopped_gc = client
+        .stop_global_chat(&created_gc.id)
+        .await
+        .expect("stop_global_chat");
+    assert!(stopped_gc.ok);
+
+    let mut gc_stream = client
+        .connect_global_chat_stream(&created_gc.id, None)
+        .await
+        .expect("connect_global_chat_stream");
+    let ready_ev = gc_stream
+        .next_event()
+        .await
+        .expect("stream ready")
+        .expect("parse ready");
+    assert!(matches!(
+        ready_ev,
+        tp_core::GlobalChatStreamEvent::Ready(ref r) if r.conversation_id == created_gc.id
+    ));
+    let done_ev = gc_stream
+        .next_event()
+        .await
+        .expect("stream done")
+        .expect("parse done");
+    assert!(matches!(
+        done_ev,
+        tp_core::GlobalChatStreamEvent::Done(ref d) if d.conversation_id == created_gc.id && d.has_draft
+    ));
+
+    let deleted_gc = client
+        .delete_global_chat(&created_gc.id)
+        .await
+        .expect("delete_global_chat");
+    assert!(deleted_gc.ok);
+    assert_eq!(deleted_gc.id, created_gc.id);
+
+    // 9. /api/onboard/create-repo validation contract (without calling gh)
+    let bad_create = client
+        .create_onboard_repo(&tp_core::OnboardCreateRepoRequest {
+            name: "-invalid".to_string(),
+            owner: None,
+            description: None,
+            private: true,
+            init_readme: false,
+        })
+        .await;
+    assert!(matches!(bad_create, Err(tp_core::CoreError::Api { status: 400, .. })));
 }
 
 #[tokio::test]

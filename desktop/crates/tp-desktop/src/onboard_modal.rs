@@ -20,8 +20,11 @@ use tp_core::{
     ConfigChange, ConfigUpdateItem, CoreError, NotionAccounts, NotionChoice, NotionFilters,
     NotionPreview, NotionProperty, ONBOARD_REPO_ROLES, OnboardAsanaProjectsResponse,
     OnboardCheckPathRequest, OnboardCloneJob, OnboardCloneRequest, OnboardCloneStatus,
-    OnboardGithubRepo, OnboardGithubReposResponse, OnboardPathCheck, RequestSlot, RequestToken,
-    default_repo_name_from_github, format_config_value, slugify_project_id,
+    OnboardCreateRepoSpec, OnboardGithubRepo, OnboardGithubReposResponse, OnboardPathCheck,
+    ProjectDraft, RequestSlot, RequestToken, build_create_repo_request,
+    default_repo_name_from_github, extract_owner_suggestions, format_config_value,
+    normalize_draft_role, resolve_draft_create_repo_spec, slugify_project_id,
+    validate_create_repo_description, validate_create_repo_name, validate_create_repo_owner,
     validate_notion_filters, validate_project_id, validate_repo_name,
 };
 
@@ -82,6 +85,21 @@ pub enum CheckoutMode {
     Path,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoPickerMode {
+    Existing,
+    Create,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestedDraftRepo {
+    pub github: String,
+    pub name: String,
+    pub description: String,
+    pub role: String,
+    pub is_default: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnboardAddedRepo {
     pub name: String,
@@ -101,6 +119,9 @@ pub struct OnboardInputs {
     pub repo_name: Entity<InputState>,
     pub repo_desc: Entity<InputState>,
     pub repo_path: Entity<InputState>,
+    pub create_owner: Entity<InputState>,
+    pub create_name: Entity<InputState>,
+    pub create_desc: Entity<InputState>,
 }
 
 #[derive(Default)]
@@ -143,6 +164,9 @@ impl NotionPreviewSlot {
 pub struct OnboardModalState {
     pub instance_id: u64,
     pub step: usize,
+    pub from_draft: bool,
+    pub draft_description: Option<String>,
+    pub origin_global_chat: bool,
 
     // Step 0: Name & ID
     pub name: String,
@@ -172,10 +196,13 @@ pub struct OnboardModalState {
     // Step 3: Repos
     pub github_repos: Option<OnboardGithubReposResponse>,
     pub github_req: RequestSlot<()>,
+    pub repo_picker_mode: RepoPickerMode,
     pub repo_search: String,
     pub selected_gh: Option<OnboardGithubRepo>,
     pub repo_name: String,
     pub repo_desc: String,
+    pub pending_role: String,
+    pub pending_default: bool,
     pub checkout_mode: CheckoutMode,
     pub repo_path: String,
     pub path_check: Option<OnboardPathCheck>,
@@ -184,6 +211,17 @@ pub struct OnboardModalState {
     pub clone_poll_abort: Option<AbortHandle>,
     pub repo_req: RequestSlot<()>,
     pub repo_error: Option<String>,
+    pub create_owner: String,
+    pub create_name: String,
+    pub create_desc: String,
+    pub create_private: bool,
+    pub create_init_readme: bool,
+    pub create_role: String,
+    pub create_default: bool,
+    pub creating_repo: bool,
+    pub create_error: Option<String>,
+    pub suggested_repos: Vec<SuggestedDraftRepo>,
+    pub suggested_create_repos: Vec<OnboardCreateRepoSpec>,
     pub added_repos: Vec<OnboardAddedRepo>,
     pub default_repo: String,
 
@@ -322,6 +360,8 @@ impl OnboardModalState {
         self.selected_gh = None;
         self.repo_name.clear();
         self.repo_desc.clear();
+        self.pending_role = "app".to_string();
+        self.pending_default = false;
         self.repo_path.clear();
         self.clone_job = None;
         self.repo_search.clear();
@@ -347,6 +387,13 @@ impl OnboardModalState {
         self.added_repos.push(repo);
     }
 
+    pub fn add_repo_with_default(&mut self, repo: OnboardAddedRepo, make_default: bool) {
+        if make_default || self.default_repo.is_empty() {
+            self.default_repo = repo.name.clone();
+        }
+        self.added_repos.push(repo);
+    }
+
     pub fn remove_repo(&mut self, name: &str) {
         self.added_repos.retain(|r| r.name != name);
         if self.default_repo == name {
@@ -365,6 +412,25 @@ impl OnboardModalState {
 
 impl DesktopShell {
     pub(crate) fn open_onboard_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_onboard_modal_inner(None, false, window, cx);
+    }
+
+    pub(crate) fn open_onboard_modal_with_draft(
+        &mut self,
+        draft: ProjectDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_onboard_modal_inner(Some(draft), true, window, cx);
+    }
+
+    fn open_onboard_modal_inner(
+        &mut self,
+        draft: Option<ProjectDraft>,
+        origin_global_chat: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active_client().is_err() {
             return;
         }
@@ -385,6 +451,10 @@ impl DesktopShell {
         let repo_desc = cx.new(|cx| InputState::new(window, cx).placeholder("설명 (선택)"));
         let repo_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("~/tp-work/repos/my-repo"));
+        let create_owner =
+            cx.new(|cx| InputState::new(window, cx).placeholder("비워 두면 기본 GitHub 계정"));
+        let create_name = cx.new(|cx| InputState::new(window, cx).placeholder("예: my-new-repo"));
+        let create_desc = cx.new(|cx| InputState::new(window, cx).placeholder("레포 설명 (선택)"));
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe_in(
@@ -515,10 +585,49 @@ impl DesktopShell {
                 }
             },
         ));
+        subscriptions.push(cx.subscribe(
+            &create_owner,
+            |this, entity, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change)
+                    && let Some(m) = this.onboard_modal.as_mut()
+                {
+                    m.create_owner = entity.read(cx).value().to_string();
+                    m.create_error = None;
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &create_name,
+            |this, entity, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change)
+                    && let Some(m) = this.onboard_modal.as_mut()
+                {
+                    m.create_name = entity.read(cx).value().to_string();
+                    m.create_error = None;
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &create_desc,
+            |this, entity, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change)
+                    && let Some(m) = this.onboard_modal.as_mut()
+                {
+                    m.create_desc = entity.read(cx).value().to_string();
+                    m.create_error = None;
+                    cx.notify();
+                }
+            },
+        ));
 
-        self.onboard_modal = Some(OnboardModalState {
+        let mut modal_state = OnboardModalState {
             instance_id,
             step: 0,
+            from_draft: draft.is_some(),
+            draft_description: None,
+            origin_global_chat,
             name: String::new(),
             custom_id: String::new(),
             custom_id_edited: false,
@@ -539,10 +648,13 @@ impl DesktopShell {
             notion_advanced_open: false,
             github_repos: None,
             github_req: RequestSlot::default(),
+            repo_picker_mode: RepoPickerMode::Existing,
             repo_search: String::new(),
             selected_gh: None,
             repo_name: String::new(),
             repo_desc: String::new(),
+            pending_role: "app".to_string(),
+            pending_default: false,
             checkout_mode: CheckoutMode::Clone,
             repo_path: String::new(),
             path_check: None,
@@ -551,6 +663,17 @@ impl DesktopShell {
             clone_poll_abort: None,
             repo_req: RequestSlot::default(),
             repo_error: None,
+            create_owner: String::new(),
+            create_name: String::new(),
+            create_desc: String::new(),
+            create_private: true,
+            create_init_readme: false,
+            create_role: "app".to_string(),
+            create_default: false,
+            creating_repo: false,
+            create_error: None,
+            suggested_repos: Vec::new(),
+            suggested_create_repos: Vec::new(),
             added_repos: Vec::new(),
             default_repo: String::new(),
             dry_run_changes: None,
@@ -565,9 +688,61 @@ impl DesktopShell {
                 repo_name,
                 repo_desc,
                 repo_path,
+                create_owner,
+                create_name,
+                create_desc,
             },
             _subscriptions: subscriptions,
-        });
+        };
+
+        if let Some(d) = draft {
+            let configured_repos = self
+                .global_settings_state
+                .config
+                .as_ref()
+                .map(|c| &c.config.repo);
+            apply_project_draft_to_modal(&mut modal_state, &d, configured_repos);
+            let name_val = modal_state.name.clone();
+            let id_val = if modal_state.custom_id_edited {
+                modal_state.custom_id.clone()
+            } else {
+                slugify_project_id(&modal_state.name)
+            };
+            let contains_val = modal_state
+                .notion
+                .contains_text
+                .clone()
+                .unwrap_or_default();
+            let cr_owner = modal_state.create_owner.clone();
+            let cr_name = modal_state.create_name.clone();
+            let cr_desc = modal_state.create_desc.clone();
+            modal_state
+                .inputs
+                .project_name
+                .update(cx, |s, cx| s.set_value(name_val, window, cx));
+            modal_state
+                .inputs
+                .project_id
+                .update(cx, |s, cx| s.set_value(id_val, window, cx));
+            modal_state
+                .inputs
+                .notion_contains_text
+                .update(cx, |s, cx| s.set_value(contains_val, window, cx));
+            modal_state
+                .inputs
+                .create_owner
+                .update(cx, |s, cx| s.set_value(cr_owner, window, cx));
+            modal_state
+                .inputs
+                .create_name
+                .update(cx, |s, cx| s.set_value(cr_name, window, cx));
+            modal_state
+                .inputs
+                .create_desc
+                .update(cx, |s, cx| s.set_value(cr_desc, window, cx));
+        }
+
+        self.onboard_modal = Some(modal_state);
 
         // Focus project name input on open, matching web autoFocus.
         if let Some(m) = self.onboard_modal.as_ref() {
@@ -1178,6 +1353,109 @@ impl DesktopShell {
         cx.notify();
     }
 
+    pub(crate) fn onboard_create_repo(&mut self, existing_repos: Vec<String>, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let Some(m) = self.onboard_modal.as_mut() else {
+            return;
+        };
+        if m.creating_repo || m.is_cloning() {
+            return;
+        }
+        let taken = m.taken_repo_names(&existing_repos);
+        let payload = match build_create_repo_request(
+            &m.create_owner,
+            &m.create_name,
+            &m.create_desc,
+            m.create_private,
+            m.create_init_readme,
+            &taken,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                m.create_error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let instance_id = m.instance_id;
+        let local_name = payload.name.clone();
+        let desc = m.create_desc.trim().to_string();
+        let role = m.create_role.clone();
+        let is_default = m.create_default;
+        m.creating_repo = true;
+        m.create_error = None;
+        m.repo_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.create_onboard_repo(&payload).await;
+            let _ = tx.send(ShellAsyncEvent::SettingsCallback(SettingsCallback(
+                Box::new(move |this, cx| {
+                    if this.active_profile_id.as_deref() != Some(profile_id.as_str()) {
+                        return;
+                    }
+                    let follow_up = {
+                        let Some(m) = this
+                            .onboard_modal
+                            .as_mut()
+                            .filter(|m| m.instance_id == instance_id)
+                        else {
+                            return;
+                        };
+                        m.creating_repo = false;
+                        match res {
+                            Ok(created) => {
+                                let gh_repo = OnboardGithubRepo {
+                                    full_name: created.github.clone(),
+                                    description: (!desc.is_empty()).then(|| desc.clone()),
+                                    default_branch: None,
+                                };
+                                let path = created.path.clone();
+                                let job_id = created.clone.id;
+                                let status = created.clone.status.clone();
+                                m.abort_clone_polling();
+                                m.invalidate_repo_requests();
+                                m.repo_picker_mode = RepoPickerMode::Existing;
+                                m.checkout_mode = CheckoutMode::Clone;
+                                m.selected_gh = Some(gh_repo);
+                                m.repo_name = local_name.clone();
+                                m.repo_desc = desc.clone();
+                                m.pending_role = role.clone();
+                                m.pending_default = is_default;
+                                m.repo_path = path.clone();
+                                m.clone_job = Some(created.clone);
+                                m.suggested_create_repos.retain(|s| {
+                                    s.name != local_name
+                                });
+                                m.reset_repo_check();
+                                Some((status, job_id, path, local_name, desc))
+                            }
+                            Err(e) => {
+                                m.create_error = Some(e.to_string());
+                                None
+                            }
+                        }
+                    };
+                    if let Some((status, job_id, path, _lname, _desc)) = follow_up {
+                        this.onboard_load_github_repos(true, cx);
+                        match status {
+                            OnboardCloneStatus::Exists | OnboardCloneStatus::Done => {
+                                this.onboard_check_path(path, cx);
+                            }
+                            OnboardCloneStatus::Running => {
+                                this.onboard_start_clone_polling(instance_id, job_id, cx);
+                            }
+                            OnboardCloneStatus::Error | OnboardCloneStatus::Unknown => {}
+                        }
+                    }
+                    cx.notify();
+                }),
+            )));
+        });
+        cx.notify();
+    }
+
     pub(crate) fn onboard_run_config(&mut self, dry_run: bool, cx: &mut Context<Self>) {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
@@ -1188,6 +1466,8 @@ impl DesktopShell {
         let instance_id = m.instance_id;
         let updates = m.build_config_updates();
         let pid = m.effective_project_id();
+        let display_name = m.name.trim().to_string();
+        let origin_global_chat = m.origin_global_chat;
         m.busy = true;
         m.errors.clear();
         let tx = self.event_tx.clone();
@@ -1219,7 +1499,17 @@ impl DesktopShell {
                                 this.load_global_config(cx);
                                 this.load_projects(Some(pid.clone()), None, false, cx);
                                 if valid_instance {
-                                    this.open_project(pid, ProjectTab::Chat, None, cx);
+                                    if origin_global_chat {
+                                        let label = if display_name.is_empty() {
+                                            pid.clone()
+                                        } else {
+                                            display_name
+                                        };
+                                        this.global_chat_state.saved_project_banner =
+                                            Some((pid, label));
+                                    } else {
+                                        this.open_project(pid, ProjectTab::Chat, None, cx);
+                                    }
                                 }
                                 cx.notify();
                             }
@@ -1534,6 +1824,38 @@ pub fn render_onboard_modal(
                                 .gap_4()
                                 .px_6()
                                 .py_5()
+                                .when(state.from_draft, |col| {
+                                    let banner_text = match state
+                                        .draft_description
+                                        .as_deref()
+                                        .filter(|s| !s.trim().is_empty())
+                                    {
+                                        Some(desc) => format!(
+                                            "전체 대화의 project-draft 초안에서 항목을 채웠어요. 확인 후 필요하면 수정하세요. ({desc})"
+                                        ),
+                                        None => "전체 대화의 project-draft 초안에서 항목을 채웠어요. 확인 후 필요하면 수정하세요.".to_string(),
+                                    };
+                                    col.child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .rounded_lg()
+                                            .border_1()
+                                            .border_color(palette.info.s200)
+                                            .bg(palette.info.s50)
+                                            .px_3()
+                                            .py_2()
+                                            .text_size(text_secondary_size())
+                                            .text_color(palette.info.s800)
+                                            .child(pill_badge(
+                                                "AI 초안",
+                                                PillTone::Info,
+                                                &palette,
+                                                None,
+                                            ))
+                                            .child(div().flex_1().min_w_0().child(banner_text)),
+                                    )
+                                })
                                 .child(step_content),
                         ),
                 )
@@ -2754,28 +3076,229 @@ fn render_step_repos(
         );
     }
 
-    // 3. GitHub Repo Picker card
+    // 3. GitHub Repo Picker card (Existing repo link/clone vs Create new GitHub repo)
+    let mode_tabs = h_flex()
+        .gap_2()
+        .child({
+            let active = state.repo_picker_mode == RepoPickerMode::Existing;
+            let btn = Button::new("onboard-picker-existing")
+                .disabled(cloning || state.creating_repo)
+                .label("기존 레포 연결");
+            let btn = if active {
+                btn.primary()
+            } else {
+                btn.secondary()
+            };
+            btn.on_click(cx.listener(|this, _, _, cx| {
+                if let Some(m) = this.onboard_modal.as_mut() {
+                    m.repo_picker_mode = RepoPickerMode::Existing;
+                    m.create_error = None;
+                }
+                cx.notify();
+            }))
+        })
+        .child({
+            let active = state.repo_picker_mode == RepoPickerMode::Create;
+            let btn = Button::new("onboard-picker-create")
+                .disabled(cloning || state.creating_repo)
+                .label("새 GitHub 레포 만들기");
+            let btn = if active {
+                btn.primary()
+            } else {
+                btn.secondary()
+            };
+            btn.on_click(cx.listener(|this, _, _, cx| {
+                if let Some(m) = this.onboard_modal.as_mut() {
+                    m.repo_picker_mode = RepoPickerMode::Create;
+                    m.create_error = None;
+                }
+                cx.notify();
+            }))
+        });
+
     let mut picker = v_flex()
         .gap_3()
         .rounded_lg()
         .border_1()
         .border_color(palette.border)
         .p_3()
-        .child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(div().flex_1().child(Input::new(&state.inputs.repo_search)))
+        .child(mode_tabs);
+
+    // Draft suggested repos quick-pick banners
+    if !state.suggested_repos.is_empty() {
+        let pending_suggested: Vec<SuggestedDraftRepo> = state
+            .suggested_repos
+            .iter()
+            .filter(|s| {
+                !picked_github
+                    .iter()
+                    .any(|gh| gh.eq_ignore_ascii_case(&s.github))
+            })
+            .cloned()
+            .collect();
+        if !pending_suggested.is_empty() {
+            picker = picker.child(
+                v_flex()
+                    .gap_1p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.info.s200)
+                    .bg(palette.info.s50)
+                    .p_2p5()
+                    .child(
+                        div()
+                            .text_size(text_secondary_size())
+                            .font_semibold()
+                            .text_color(palette.info.s800)
+                            .child("초안에서 제안한 GitHub 레포"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .children(pending_suggested.into_iter().enumerate().map(|(i, sug)| {
+                                let label = format!("{} ({})", sug.github, sug.role);
+                                Button::new(("onboard-draft-sug-repo", i))
+                                    .secondary()
+                                    .icon(IconName::Plus)
+                                    .label(label)
+                                    .disabled(cloning || state.creating_repo)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(m) = this.onboard_modal.as_mut() {
+                                            m.abort_clone_polling();
+                                            m.invalidate_repo_requests();
+                                            m.repo_picker_mode = RepoPickerMode::Existing;
+                                            m.selected_gh = Some(OnboardGithubRepo {
+                                                full_name: sug.github.clone(),
+                                                description: (!sug.description.is_empty())
+                                                    .then(|| sug.description.clone()),
+                                                default_branch: None,
+                                            });
+                                            m.repo_name = sug.name.clone();
+                                            m.repo_desc = sug.description.clone();
+                                            m.pending_role = sug.role.clone();
+                                            m.pending_default = sug.is_default;
+                                            m.repo_path.clear();
+                                            m.clone_job = None;
+                                            m.reset_repo_check();
+                                            m.inputs.repo_name.update(cx, |s, cx| {
+                                                s.set_value(sug.name.clone(), window, cx)
+                                            });
+                                            m.inputs.repo_desc.update(cx, |s, cx| {
+                                                s.set_value(sug.description.clone(), window, cx)
+                                            });
+                                            m.inputs
+                                                .repo_path
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                        }
+                                        cx.notify();
+                                    }))
+                            })),
+                    ),
+            );
+        }
+    }
+
+    if !state.suggested_create_repos.is_empty() {
+        picker = picker.child(
+            v_flex()
+                .gap_1p5()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.primary_scale.s200)
+                .bg(palette.primary_scale.s50)
+                .p_2p5()
                 .child(
-                    Button::new("onboard-gh-refresh")
-                        .secondary()
-                        .icon(IconName::RefreshCw)
-                        .loading(state.github_req.is_in_flight())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.onboard_load_github_repos(true, cx);
-                        })),
+                    div()
+                        .text_size(text_secondary_size())
+                        .font_semibold()
+                        .text_color(palette.primary_scale.s800)
+                        .child("초안에서 제안한 새 GitHub 레포"),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .flex_wrap()
+                        .children(
+                            state
+                                .suggested_create_repos
+                                .iter()
+                                .cloned()
+                                .enumerate()
+                                .map(|(i, spec)| {
+                                    let gh_label = match spec.owner.as_deref() {
+                                        Some(o) if !o.trim().is_empty() => {
+                                            format!("{o}/{}", spec.name)
+                                        }
+                                        _ => spec.name.clone(),
+                                    };
+                                    Button::new(("onboard-draft-create-sug", i))
+                                        .secondary()
+                                        .icon(IconName::Plus)
+                                        .label(gh_label)
+                                        .disabled(cloning || state.creating_repo)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(m) = this.onboard_modal.as_mut() {
+                                                m.repo_picker_mode = RepoPickerMode::Create;
+                                                m.create_owner =
+                                                    spec.owner.clone().unwrap_or_default();
+                                                m.create_name = spec.name.clone();
+                                                m.create_desc =
+                                                    spec.description.clone().unwrap_or_default();
+                                                m.create_private = spec.private.unwrap_or(true);
+                                                m.create_init_readme =
+                                                    spec.init_readme.unwrap_or(false);
+                                                m.create_role =
+                                                    normalize_draft_role(spec.role.as_deref())
+                                                        .to_string();
+                                                m.create_default = spec.default.unwrap_or(false);
+                                                m.create_error = None;
+                                                let owner_v = m.create_owner.clone();
+                                                let name_v = m.create_name.clone();
+                                                let desc_v = m.create_desc.clone();
+                                                m.inputs.create_owner.update(cx, |s, cx| {
+                                                    s.set_value(owner_v, window, cx)
+                                                });
+                                                m.inputs.create_name.update(cx, |s, cx| {
+                                                    s.set_value(name_v, window, cx)
+                                                });
+                                                m.inputs.create_desc.update(cx, |s, cx| {
+                                                    s.set_value(desc_v, window, cx)
+                                                });
+                                            }
+                                            cx.notify();
+                                        }))
+                                }),
+                        ),
                 ),
         );
+    }
+
+    if state.repo_picker_mode == RepoPickerMode::Create {
+        picker = picker.child(render_create_repo_panel(
+            state,
+            existing_repos,
+            palette,
+            cx,
+        ));
+        return col.child(picker).into_any_element();
+    }
+
+    picker = picker.child(
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(div().flex_1().child(Input::new(&state.inputs.repo_search)))
+            .child(
+                Button::new("onboard-gh-refresh")
+                    .secondary()
+                    .icon(IconName::RefreshCw)
+                    .loading(state.github_req.is_in_flight())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.onboard_load_github_repos(true, cx);
+                    })),
+            ),
+    );
 
     if let Some(err) = state.github_repos.as_ref().and_then(|r| r.error.as_ref()) {
         picker = picker.child(hint_banner(
@@ -2845,6 +3368,8 @@ fn render_step_repos(
                                     m.selected_gh = Some(repo_click.clone());
                                     m.repo_name = short.clone();
                                     m.repo_desc = desc.clone();
+                                    m.pending_role = "app".to_string();
+                                    m.pending_default = false;
                                     m.repo_path.clear();
                                     m.clone_job = None;
                                     m.reset_repo_check();
@@ -3105,10 +3630,15 @@ fn render_step_repos(
                                         github: gh.full_name,
                                         description: m.repo_desc.clone(),
                                         path: m.repo_path.trim().to_string(),
-                                        role: "app".to_string(),
+                                        role: if m.pending_role.is_empty() {
+                                            "app".to_string()
+                                        } else {
+                                            m.pending_role.clone()
+                                        },
                                         registered: false,
                                     };
-                                    m.add_repo(entry);
+                                    let make_default = m.pending_default;
+                                    m.add_repo_with_default(entry, make_default);
                                     m.clear_selected_repo(window, cx);
                                 }
                                 cx.notify();
@@ -3130,6 +3660,470 @@ fn render_step_repos(
     }
 
     col.child(picker).into_any_element()
+}
+
+fn render_create_repo_panel(
+    state: &OnboardModalState,
+    existing_repos: &[String],
+    palette: &crate::theme::TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> AnyElement {
+    let taken = state.taken_repo_names(existing_repos);
+    let name_err = if state.create_name.is_empty() {
+        None
+    } else {
+        validate_create_repo_name(&state.create_name, &taken)
+    };
+    let owner_err = validate_create_repo_owner(&state.create_owner);
+    let desc_err = validate_create_repo_description(&state.create_desc);
+    let can_submit = !state.creating_repo
+        && !state.is_cloning()
+        && validate_create_repo_name(&state.create_name, &taken).is_none()
+        && owner_err.is_none()
+        && desc_err.is_none();
+
+    let owner_suggestions = state
+        .github_repos
+        .as_ref()
+        .map(|r| extract_owner_suggestions(&r.repos))
+        .unwrap_or_default();
+
+    let existing_repos_owned = existing_repos.to_vec();
+
+    v_flex()
+        .gap_3()
+        .child(
+            div()
+                .text_size(text_secondary_size())
+                .text_color(palette.text_muted)
+                .child("GitHub에 새 레포를 만든 뒤 설정의 클론 위치/<레포 이름>으로 자동 클론해요."),
+        )
+        .child(
+            h_flex()
+                .gap_3()
+                .items_start()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .gap_1()
+                        .child(field_label("Owner (선택)", palette))
+                        .child(
+                            Input::new(&state.inputs.create_owner).disabled(state.creating_repo),
+                        )
+                        .when_some(owner_err, |c, err| {
+                            c.child(
+                                div()
+                                    .text_size(text_secondary_size())
+                                    .text_color(palette.danger.s700)
+                                    .child(err),
+                            )
+                        }),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .gap_1()
+                        .child(field_label("레포 이름", palette))
+                        .child(
+                            Input::new(&state.inputs.create_name).disabled(state.creating_repo),
+                        )
+                        .when_some(name_err, |c, err| {
+                            c.child(
+                                div()
+                                    .text_size(text_secondary_size())
+                                    .text_color(palette.danger.s700)
+                                    .child(err),
+                            )
+                        }),
+                ),
+        )
+        .when(!owner_suggestions.is_empty(), |col| {
+            col.child(
+                h_flex()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(text_secondary_size())
+                            .text_color(palette.text_muted)
+                            .child("빠른 선택:"),
+                    )
+                    .children(owner_suggestions.into_iter().take(8).enumerate().map(
+                        |(i, owner)| {
+                            let active = state.create_owner.trim().eq_ignore_ascii_case(&owner);
+                            let btn = Button::new(("onboard-owner-sug", i))
+                                .label(owner.clone())
+                                .disabled(state.creating_repo);
+                            let btn = if active {
+                                btn.primary()
+                            } else {
+                                btn.secondary()
+                            };
+                            btn.on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(m) = this.onboard_modal.as_mut() {
+                                    m.create_owner = owner.clone();
+                                    m.create_error = None;
+                                    m.inputs.create_owner.update(cx, |s, cx| {
+                                        s.set_value(owner.clone(), window, cx)
+                                    });
+                                }
+                                cx.notify();
+                            }))
+                        },
+                    )),
+            )
+        })
+        .child(
+            v_flex()
+                .gap_1()
+                .child(field_label("설명 (선택, 최대 350자)", palette))
+                .child(Input::new(&state.inputs.create_desc).disabled(state.creating_repo))
+                .when_some(desc_err, |c, err| {
+                    c.child(
+                        div()
+                            .text_size(text_secondary_size())
+                            .text_color(palette.danger.s700)
+                            .child(err),
+                    )
+                }),
+        )
+        .child(
+            h_flex()
+                .gap_3()
+                .flex_wrap()
+                .items_center()
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(field_label("공개 범위", palette))
+                        .child({
+                            let btn = Button::new("onboard-create-private")
+                                .label("Private")
+                                .disabled(state.creating_repo);
+                            let btn = if state.create_private {
+                                btn.primary()
+                            } else {
+                                btn.secondary()
+                            };
+                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(m) = this.onboard_modal.as_mut() {
+                                    m.create_private = true;
+                                }
+                                cx.notify();
+                            }))
+                        })
+                        .child({
+                            let btn = Button::new("onboard-create-public")
+                                .label("Public")
+                                .disabled(state.creating_repo);
+                            let btn = if !state.create_private {
+                                btn.primary()
+                            } else {
+                                btn.secondary()
+                            };
+                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(m) = this.onboard_modal.as_mut() {
+                                    m.create_private = false;
+                                }
+                                cx.notify();
+                            }))
+                        }),
+                )
+                .child({
+                    let btn = Button::new("onboard-create-readme")
+                        .label(if state.create_init_readme {
+                            "README.md 생성: 예"
+                        } else {
+                            "README.md 생성: 아니오"
+                        })
+                        .disabled(state.creating_repo);
+                    let btn = if state.create_init_readme {
+                        btn.primary()
+                    } else {
+                        btn.secondary()
+                    };
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(m) = this.onboard_modal.as_mut() {
+                            m.create_init_readme = !m.create_init_readme;
+                        }
+                        cx.notify();
+                    }))
+                }),
+        )
+        .child(
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .flex_wrap()
+                .child(field_label("역할", palette))
+                .children(ONBOARD_REPO_ROLES.into_iter().enumerate().map(|(i, role)| {
+                    let active = state.create_role == role;
+                    let btn = Button::new(("onboard-create-role", i))
+                        .label(role)
+                        .disabled(state.creating_repo);
+                    let btn = if active {
+                        btn.primary()
+                    } else {
+                        btn.secondary()
+                    };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(m) = this.onboard_modal.as_mut() {
+                            m.create_role = role.to_string();
+                        }
+                        cx.notify();
+                    }))
+                })),
+        )
+        .when_some(state.create_error.clone(), |c, err| {
+            c.child(
+                div()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.danger.s200)
+                    .bg(palette.danger.s50)
+                    .px_3()
+                    .py_2()
+                    .text_size(text_secondary_size())
+                    .text_color(palette.danger.s700)
+                    .child(err),
+            )
+        })
+        .child(
+            Button::new("onboard-create-repo-submit")
+                .primary()
+                .loading(state.creating_repo)
+                .disabled(!can_submit)
+                .icon(IconName::Plus)
+                .label("새 레포 생성 및 클론")
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.onboard_create_repo(existing_repos_owned.clone(), cx);
+                })),
+        )
+        .into_any_element()
+}
+
+pub(crate) fn apply_project_draft_to_modal(
+    modal: &mut OnboardModalState,
+    draft: &ProjectDraft,
+    configured_repos: Option<&std::collections::HashMap<String, tp_core::RepoConf>>,
+) {
+    modal.from_draft = true;
+    modal.draft_description = draft
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if let Some(name) = draft.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        modal.name = name.to_string();
+    }
+    if let Some(id) = draft.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let auto = slugify_project_id(&modal.name);
+        if id != auto {
+            modal.custom_id = id.to_string();
+            modal.custom_id_edited = true;
+        }
+    }
+
+    if let Some(src) = draft.source.as_deref().map(str::trim) {
+        modal.source = match src {
+            "github" => Some(OnboardSource::Github),
+            "asana" => Some(OnboardSource::Asana),
+            "notion" => Some(OnboardSource::Notion),
+            "none" => Some(OnboardSource::None),
+            _ => modal.source,
+        };
+    }
+
+    if modal.source == Some(OnboardSource::Asana)
+        && let Some(gid) = draft
+            .asana_gid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        modal.asana_gid = gid.to_string();
+    }
+
+    if let Some(notion_val) = draft.notion.as_ref()
+        && let Ok(parsed) = serde_json::from_value::<NotionFilters>(notion_val.clone())
+    {
+        if !parsed.connection_id.is_empty() {
+            modal.notion.connection_id = parsed.connection_id;
+        }
+        if !parsed.data_source_id.is_empty() {
+            modal.notion.data_source_id = parsed.data_source_id;
+        }
+        if parsed.assignee.as_deref().is_some_and(|s| !s.is_empty()) {
+            modal.notion.assignee = parsed.assignee;
+        }
+        if parsed.contains_property.is_some() {
+            modal.notion.contains_property = parsed.contains_property;
+        }
+        if parsed.contains_text.is_some() {
+            modal.notion.contains_text = parsed.contains_text;
+        }
+        if parsed.people_property.is_some() {
+            modal.notion.people_property = parsed.people_property;
+        }
+        if parsed.tag_property.is_some() {
+            modal.notion.tag_property = parsed.tag_property;
+        }
+        if parsed.tag_option.is_some() {
+            modal.notion.tag_option = parsed.tag_option;
+        }
+        if parsed.status_property.is_some() {
+            modal.notion.status_property = parsed.status_property;
+        }
+        if parsed.status_option.is_some() {
+            modal.notion.status_option = parsed.status_option;
+        }
+        if let Some(patch_stages) = parsed.stage_statuses {
+            let mut merged = modal.notion.stage_statuses.clone().unwrap_or_default();
+            for (k, v) in patch_stages {
+                merged.insert(k, v);
+            }
+            modal.notion.stage_statuses = Some(merged);
+        }
+    }
+
+    let mut seen_reg = HashSet::new();
+    let mut seen_sug = HashSet::new();
+    let mut seen_create = HashSet::new();
+
+    for entry in &draft.repos {
+        if let Some(cr) = &entry.create_repo
+            && !cr.name.trim().is_empty()
+        {
+            let cr_name = cr.name.trim().to_string();
+            let cr_owner = cr
+                .owner
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let key = format!(
+                "{}/{}",
+                cr_owner.as_deref().unwrap_or(""),
+                cr_name
+            )
+            .to_ascii_lowercase();
+            if seen_create.insert(key) {
+                modal.suggested_create_repos.push(OnboardCreateRepoSpec {
+                    owner: cr_owner,
+                    name: cr_name,
+                    description: cr
+                        .description
+                        .clone()
+                        .or_else(|| entry.description.clone())
+                        .filter(|s| !s.trim().is_empty()),
+                    private: Some(cr.private.unwrap_or(true)),
+                    init_readme: Some(cr.init_readme.unwrap_or(false)),
+                    role: Some(
+                        normalize_draft_role(cr.role.as_deref().or(entry.role.as_deref()))
+                            .to_string(),
+                    ),
+                    default: Some(cr.default.unwrap_or(entry.default.unwrap_or(false))),
+                });
+            }
+            continue;
+        }
+
+        let matched_key = configured_repos.and_then(|map| {
+            let gh = entry.github.as_deref().map(str::trim).unwrap_or("");
+            if !gh.is_empty() {
+                for (k, conf) in map {
+                    if conf
+                        .github
+                        .as_deref()
+                        .is_some_and(|g| g.trim().eq_ignore_ascii_case(gh))
+                    {
+                        return Some(k.clone());
+                    }
+                }
+            }
+            let by_key = entry
+                .repo
+                .as_deref()
+                .or(entry.name.as_deref())
+                .map(str::trim)
+                .unwrap_or("");
+            if !by_key.is_empty()
+                && let Some(conf) = map.get(by_key)
+                && (gh.is_empty()
+                    || conf
+                        .github
+                        .as_deref()
+                        .is_some_and(|g| g.trim().eq_ignore_ascii_case(gh)))
+            {
+                return Some(by_key.to_string());
+            }
+            None
+        });
+
+        if let Some(key) = matched_key {
+            if seen_reg.insert(key.clone()) {
+                let conf = configured_repos.and_then(|m| m.get(&key));
+                let role = normalize_draft_role(entry.role.as_deref()).to_string();
+                let is_default = entry.default.unwrap_or(false);
+                modal.add_repo_with_default(
+                    OnboardAddedRepo {
+                        name: key,
+                        github: conf
+                            .and_then(|c| c.github.clone())
+                            .or_else(|| entry.github.clone())
+                            .unwrap_or_default(),
+                        description: conf
+                            .and_then(|c| c.description.clone())
+                            .or_else(|| entry.description.clone())
+                            .unwrap_or_default(),
+                        path: conf
+                            .and_then(|c| c.path.clone())
+                            .or_else(|| entry.path.clone())
+                            .unwrap_or_default(),
+                        role,
+                        registered: true,
+                    },
+                    is_default,
+                );
+            }
+            continue;
+        }
+
+        if let Some(gh) = entry.github.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && seen_sug.insert(gh.to_ascii_lowercase())
+        {
+            let derived = entry
+                .name
+                .as_deref()
+                .or(entry.repo.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| default_repo_name_from_github(gh));
+            modal.suggested_repos.push(SuggestedDraftRepo {
+                github: gh.to_string(),
+                name: derived,
+                description: entry.description.clone().unwrap_or_default(),
+                role: normalize_draft_role(entry.role.as_deref()).to_string(),
+                is_default: entry.default.unwrap_or(false),
+            });
+        }
+    }
+
+    if let Some(spec) = resolve_draft_create_repo_spec(draft) {
+        modal.repo_picker_mode = RepoPickerMode::Create;
+        modal.create_owner = spec.owner.unwrap_or_default();
+        modal.create_name = spec.name;
+        modal.create_desc = spec.description.unwrap_or_default();
+        modal.create_private = spec.private.unwrap_or(true);
+        modal.create_init_readme = spec.init_readme.unwrap_or(false);
+        modal.create_role = normalize_draft_role(spec.role.as_deref()).to_string();
+        modal.create_default = spec.default.unwrap_or(false);
+    }
 }
 
 fn render_step_confirm(
