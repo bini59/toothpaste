@@ -42,8 +42,8 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
       isPrivate: true,
       initReadme: false,
     });
-    assert.deepEqual(createRepoSpecToForm({ name: "my-app", owner: " bini59 ", description: " demo " }), {
-      owner: "bini59",
+    assert.deepEqual(createRepoSpecToForm({ name: "my-app", owner: " example ", description: " demo " }), {
+      owner: "example",
       name: "my-app",
       description: "demo",
       isPrivate: true,
@@ -62,7 +62,7 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
     assert.ok(validateCreateRepoName("taken", ["taken"]));
 
     assert.equal(validateCreateRepoOwner(""), "");
-    assert.equal(validateCreateRepoOwner("bini59"), "");
+    assert.equal(validateCreateRepoOwner("example"), "");
     assert.equal(validateCreateRepoOwner("my-org-1"), "");
     assert.ok(validateCreateRepoOwner("-bad"));
     assert.ok(validateCreateRepoOwner("bad-"));
@@ -75,13 +75,13 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
 
     // 3. Payload builder
     const ok = buildCreateRepoPayload(
-      { owner: " bini59 ", name: " new-app ", description: " hello ", isPrivate: true, initReadme: false },
+      { owner: " example ", name: " new-app ", description: " hello ", isPrivate: true, initReadme: false },
       ["existing"],
     );
     assert.deepEqual(ok, {
       ok: true,
       payload: {
-        owner: "bini59",
+        owner: "example",
         name: "new-app",
         description: "hello",
         private: true,
@@ -106,10 +106,10 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
     assert.deepEqual(
       extractOwnerSuggestions([
         { full_name: "acme/web", description: null, default_branch: "main" },
-        { full_name: "bini59/app", description: null, default_branch: "main" },
+        { full_name: "example/app", description: null, default_branch: "main" },
         { full_name: "Acme/api", description: null, default_branch: "main" },
       ]),
-      ["acme", "bini59"],
+      ["acme", "example"],
     );
 
     // 5. Role normalization & Notion merge
@@ -140,19 +140,19 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
       [
         { repo: "toothpaste", role: "backend", default: true },
         { github: "ACME/WEB", role: "frontend" },
-        { github: "bini59/new-service", role: "admin", description: "svc" },
-        { github: "bini59/new-service", role: "app" }, // deduped
+        { github: "example/new-service", role: "admin", description: "svc" },
+        { github: "example/new-service", role: "app" }, // deduped
         {
           repo: "new-api",
           role: "backend",
           default: false,
           description: "New API",
-          create_repo: { owner: "bini59", name: "new-api", private: true },
+          create_repo: { owner: "example", name: "new-api", private: true },
         },
         {
           repo: "new-api-dup",
           role: "app",
-          create_repo: { owner: "BINI59", name: "new-api", private: true },
+          create_repo: { owner: "EXAMPLE", name: "new-api", private: true },
         }, // deduped
       ],
       configured,
@@ -164,10 +164,10 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
     assert.equal(partitioned.registered[1].name, "web-app");
     assert.equal(partitioned.registered[1].role, "fe");
     assert.equal(partitioned.suggested.length, 1);
-    assert.equal(partitioned.suggested[0].github, "bini59/new-service");
+    assert.equal(partitioned.suggested[0].github, "example/new-service");
     assert.equal(partitioned.suggested[0].role, "admin");
     assert.equal(partitioned.createRepos.length, 1);
-    assert.equal(partitioned.createRepos[0].github, "bini59/new-api");
+    assert.equal(partitioned.createRepos[0].github, "example/new-api");
     assert.equal(partitioned.createRepos[0].role, "be");
     assert.equal(partitioned.createRepos[0].spec.description, "New API");
     assert.equal(partitioned.createRepos[0].spec.private, true);
@@ -200,7 +200,7 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
       name: "Demo",
       repos: [
         { repo: "toothpaste", role: "fe", default: true },
-        { repo: "api", role: "be", create_repo: { owner: "bini59", name: "api-v1", private: true } },
+        { repo: "api", role: "be", create_repo: { owner: "example", name: "api-v1", private: true } },
       ],
     };
     const nestedDraftV2 = {
@@ -208,7 +208,7 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
       repos: [
         { repo: "web-app", role: "be", default: true },
         { repo: "toothpaste", role: "admin" },
-        { repo: "api", role: "be", create_repo: { owner: "bini59", name: "api-v2", private: false } },
+        { repo: "api", role: "be", create_repo: { owner: "example", name: "api-v2", private: false } },
       ],
     };
     const nestedDraftRemoved = {
@@ -242,7 +242,7 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
     // Replacing registered repos drops removed ones, updates roles, adds new ones, and keeps non-registered local repos
     const withLocal = [
       ...addedV1,
-      { name: "local-created", github: "bini59/local-created", description: "", path: "/tmp/local", role: "app" },
+      { name: "local-created", github: "example/local-created", description: "", path: "/tmp/local", role: "app" },
     ];
     const addedV2 = reconcileDraftAddedRepos(withLocal, p2.registered, new Set(), true);
     assert.deepEqual(
@@ -280,7 +280,7 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
       config: {
         global: { asana_tag: "tp", clone_root: "/tmp/repos" },
         repo: {
-          "existing-repo": { path: "/tmp/repos/existing-repo", github: "bini59/existing-repo", description: "Existing" },
+          "existing-repo": { path: "/tmp/repos/existing-repo", github: "example/existing-repo", description: "Existing" },
         },
         project: {
           toothpaste: { name: "Toothpaste", source: "github", asana_gid: null, repos: [{ repo: "existing-repo", role: "app", default: true }] },
@@ -326,9 +326,9 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
             name: "Demo App",
             id: "demo-app",
             source: "github",
-            repos: [{ github: "bini59/new-ui", role: "fe" }],
+            repos: [{ github: "example/new-ui", role: "fe" }],
             create_repo: {
-              owner: "bini59",
+              owner: "example",
               name: "demo-app-api",
               description: "Backend API",
               private: true,
@@ -348,7 +348,7 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
     assert.ok(panelHtml.includes("닫기"));
     assert.ok(panelHtml.includes('value="Demo App"'));
     assert.ok(panelHtml.includes('value="demo-app"'));
-    assert.ok(panelHtml.includes('value="bini59"'));
+    assert.ok(panelHtml.includes('value="example"'));
     assert.ok(panelHtml.includes('value="demo-app-api"'));
     assert.ok(panelHtml.includes('value="Backend API"'));
     assert.ok(panelHtml.includes("비공개 (private)"));
@@ -374,7 +374,7 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
                   role: "backend",
                   default: true,
                   create_repo: {
-                    owner: "bini59",
+                    owner: "example",
                     name: "nested-api",
                     description: "Nested API",
                     private: false,

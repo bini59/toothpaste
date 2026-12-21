@@ -15,7 +15,6 @@ from unittest import mock
 
 import _fast_db
 from ticket_pilot import config, global_chat, runner, runtime, server, tick
-from ticket_pilot.http_api import stream
 from ticket_pilot.storage import config_io, connection
 from ticket_pilot.storage import db as storage_db
 
@@ -149,7 +148,7 @@ class ProjectDraftParserTest(unittest.TestCase):
                 {
                     "repo": "cli",
                     "create_repo": {
-                        "owner": "bini59",
+                        "owner": "example",
                         "name": "open-tool-cli",
                         "private": False,
                     },
@@ -515,7 +514,7 @@ class GlobalChatHTTPTest(GlobalChatTestBase):
         log_file = self.tmp / "gc-live.log"
         log_file.write_text("", encoding="utf-8")
         (Path(f"{log_file}.json")).write_text(json.dumps({"agent": "claude", "stream_events": True}), encoding="utf-8")
-        reply_text = '제안입니다.\n```project-draft\n{"name":"Streamed Proj","source":"github","repos":[{"github":"bini59/demo"}]}\n```'
+        reply_text = '제안입니다.\n```project-draft\n{"name":"Streamed Proj","source":"github","repos":[{"github":"example/demo"}]}\n```'
 
         with mock.patch.object(runner, "resolve", return_value={"tool": "claude"}), \
                 mock.patch.object(runner, "launch", return_value=f"99999 {log_file}"):

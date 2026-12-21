@@ -398,13 +398,13 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertIn("template", body["error"])
         self.assertEqual(self.call("POST", "/api/onboard/create-repo", {"name": "a", "private": None})[0], 400)
         self.assertEqual(self.call("POST", "/api/onboard/create-repo", {"name": "a", "init_readme": None})[0], 400)
-        payload = {"github": "bini59/new-app", "path": "/tmp/new-app",
-                   "clone": {"id": 1, "github": "bini59/new-app", "path": "/tmp/new-app", "status": "running", "error": None}}
+        payload = {"github": "example/new-app", "path": "/tmp/new-app",
+                   "clone": {"id": 1, "github": "example/new-app", "path": "/tmp/new-app", "status": "running", "error": None}}
         with mock.patch.object(onboard, "create_repo", return_value=payload) as create:
             code, body, _ = self.call("POST", "/api/onboard/create-repo",
-                                      {"name": "new-app", "owner": "bini59", "description": "demo", "init_readme": True})
+                                      {"name": "new-app", "owner": "example", "description": "demo", "init_readme": True})
         self.assertEqual((code, body), (200, payload))
-        create.assert_called_once_with("new-app", owner="bini59", description="demo", private=True, init_readme=True)
+        create.assert_called_once_with("new-app", owner="example", description="demo", private=True, init_readme=True)
         with mock.patch.object(onboard, "create_repo", return_value=payload) as create:
             code, _, _ = self.call("POST", "/api/onboard/create-repo", {"name": "pub", "private": False})
         self.assertEqual(code, 200)

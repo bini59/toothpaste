@@ -168,9 +168,9 @@ class CreateRepoTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
     def test_create_repo_defaults_parses_url_invalidates_cache_and_starts_clone(self):
-        OB._cache["github"] = (9e12, [{"full_name": "bini59/old", "description": None, "default_branch": "main"}])
-        created = mock.Mock(returncode=0, stdout="https://github.com/bini59/new-app\n", stderr="")
-        fake_job = {"id": 77, "github": "bini59/new-app", "path": str(Path(os.path.realpath(self.root)) / "new-app"),
+        OB._cache["github"] = (9e12, [{"full_name": "example/old", "description": None, "default_branch": "main"}])
+        created = mock.Mock(returncode=0, stdout="https://github.com/example/new-app\n", stderr="")
+        fake_job = {"id": 77, "github": "example/new-app", "path": str(Path(os.path.realpath(self.root)) / "new-app"),
                     "status": "running", "error": None}
         with mock.patch.object(OB.subprocess, "run", return_value=created) as run, \
              mock.patch.object(OB, "start_clone", return_value=fake_job) as sc:
@@ -178,8 +178,8 @@ class CreateRepoTest(unittest.TestCase):
         self.assertEqual(run.call_args[0][0], ["gh", "repo", "create", "new-app", "--private"])
         self.assertEqual(run.call_args.kwargs["env"], {"GH_TOKEN": "tok"})
         self.assertNotIn("github", OB._cache)
-        sc.assert_called_once_with("bini59/new-app", "new-app")
-        self.assertEqual(res, {"github": "bini59/new-app", "path": fake_job["path"], "clone": fake_job})
+        sc.assert_called_once_with("example/new-app", "new-app")
+        self.assertEqual(res, {"github": "example/new-app", "path": fake_job["path"], "clone": fake_job})
 
     def test_create_repo_with_owner_description_public_and_readme(self):
         created = mock.Mock(returncode=0, stdout="", stderr="")
@@ -250,7 +250,7 @@ class CreateRepoTest(unittest.TestCase):
         (self.root / "taken" / "keep.txt").write_text("safe")
         with mock.patch.object(OB.subprocess, "run") as run:
             with self.assertRaises(OB.OnboardError) as ctx:
-                OB.create_repo("taken", owner="bini59")
+                OB.create_repo("taken", owner="example")
         self.assertEqual(ctx.exception.status, 409)
         self.assertIn("덮어쓰지 않았어요", str(ctx.exception))
         run.assert_not_called()
@@ -281,7 +281,7 @@ class CreateRepoTest(unittest.TestCase):
         def create_and_race(*args, **kwargs):
             (self.root / "raced").mkdir()
             (self.root / "raced" / "keep.txt").write_text("race")
-            return mock.Mock(returncode=0, stdout="https://github.com/bini59/raced\n", stderr="")
+            return mock.Mock(returncode=0, stdout="https://github.com/example/raced\n", stderr="")
 
         with mock.patch.object(OB.subprocess, "run", side_effect=create_and_race), \
              mock.patch.object(OB.threading, "Thread") as th:
@@ -291,7 +291,7 @@ class CreateRepoTest(unittest.TestCase):
         self.assertEqual(res["clone"]["status"], "exists")
         self.assertEqual((self.root / "raced" / "keep.txt").read_text(), "race")
 
-        with mock.patch.object(OB.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="https://github.com/bini59/busy2\n", stderr="")), \
+        with mock.patch.object(OB.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="https://github.com/example/busy2\n", stderr="")), \
              mock.patch.object(OB, "start_clone", side_effect=SystemExit("already cloning")):
             with self.assertRaises(OB.OnboardError) as ctx:
                 OB.create_repo("busy2")
@@ -299,16 +299,16 @@ class CreateRepoTest(unittest.TestCase):
         self.assertIn("생성됐지만", str(ctx.exception))
 
     def test_create_repo_classifies_errors_and_keeps_cache(self):
-        OB._cache["github"] = (9e12, [{"full_name": "bini59/existing"}])
+        OB._cache["github"] = (9e12, [{"full_name": "example/existing"}])
         cases = (
             ("GraphQL: Name already exists on this account", "", 409, "이미 있어요"),
             ("HTTP 401: Bad credentials", "", 401, "인증에 실패"),
             ("API rate limit exceeded for user", "", 429, "요청 한도"),
             ("GraphQL: Resource not accessible by integration (403)", "", 403, "권한이 부족"),
             ("Could not resolve to an Organization with the login of 'ghost'.", "", 404, "owner를 찾지 못했어요"),
-            ("unexpected error for bini59/app-404", "", 502, "app-404"),
-            ("unexpected error for bini59/err-403", "", 502, "err-403"),
-            ("unexpected error for bini59/lab-401", "", 502, "lab-401"),
+            ("unexpected error for example/app-404", "", 502, "app-404"),
+            ("unexpected error for example/err-403", "", 502, "err-403"),
+            ("unexpected error for example/lab-401", "", 502, "lab-401"),
             ("", "stdout only boom", 502, "stdout only boom"),
             ("", "", 502, "exit 1"),
         )
@@ -317,7 +317,7 @@ class CreateRepoTest(unittest.TestCase):
                 failed = mock.Mock(returncode=1, stderr=stderr, stdout=stdout)
                 with mock.patch.object(OB.subprocess, "run", return_value=failed):
                     with self.assertRaises(OB.OnboardError) as ctx:
-                        OB.create_repo("dup", owner="bini59")
+                        OB.create_repo("dup", owner="example")
                 self.assertEqual(ctx.exception.status, status)
                 self.assertIn(needle, str(ctx.exception))
         self.assertIn("github", OB._cache)
@@ -349,10 +349,10 @@ class CreateRepoTest(unittest.TestCase):
     def test_invalidate_github_cache_prevents_inflight_stale_write(self):
         def slow_fetch():
             OB.invalidate_github_cache()
-            return [{"full_name": "bini59/stale"}]
+            return [{"full_name": "example/stale"}]
 
         res = OB._cached("github", slow_fetch, refresh=True)
-        self.assertEqual(res, [{"full_name": "bini59/stale"}])
+        self.assertEqual(res, [{"full_name": "example/stale"}])
         self.assertNotIn("github", OB._cache)
 
 
