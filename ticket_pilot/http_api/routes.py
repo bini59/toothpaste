@@ -45,7 +45,7 @@ ROUTES = {
         "/api/asana/status": Route(connections.get_asana_status),
         "/api/agents/accounts": Route(connections.get_accounts, Query.OPTIONAL),  # account names are redacted for members
         "/api/agents/mcp": Route(agent_mcp.get_servers, Query.REQUIRED, admin_error=AGENT_MCP_403),
-        "/api/agents/usage": Route(connections.get_agent_usage),
+        "/api/agents/usage": Route(connections.get_agent_usage, Query.OPTIONAL),
         "/api/agents/skills": Route(skills.get_skills, Query.OPTIONAL, admin_error=SKILLS_ADMIN_403),
         "/api/agents/codex/login": Route(connections.get_codex_login, admin_error=AGENT_LOGIN_403),
         "/api/config": Route(settings.get_config),
