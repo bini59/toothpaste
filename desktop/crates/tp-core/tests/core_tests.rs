@@ -5924,7 +5924,7 @@ fn global_chat_sse_parsing_and_live_turn_updates() {
         "event: tool\n",
         "data: {\"turn\":10,\"id\":\"t1\",\"name\":\"read\",\"status\":\"completed\",\"summary\":\"AGENTS.md\"}\n\n",
         "event: done\n",
-        "data: {\"conversation_id\":\"gc-1\",\"turn\":10,\"status\":\"completed\",\"failed\":false,\"message\":{\"id\":10,\"conversation_id\":\"gc-1\",\"role\":\"assistant\",\"text\":\"초기 응답\",\"ts\":\"2026-12-20T00:00:00Z\",\"agent\":\"claude\",\"failed\":false,\"finished_at\":\"2026-12-20T00:00:05Z\"},\"draft\":{\"id\":\"demo\",\"name\":\"Demo\",\"source\":\"github\",\"repos\":[{\"github\":\"bini59/demo\"}]}}\n\n",
+        "data: {\"conversation_id\":\"gc-1\",\"turn\":10,\"status\":\"completed\",\"failed\":false,\"message\":{\"id\":10,\"conversation_id\":\"gc-1\",\"role\":\"assistant\",\"text\":\"초기 응답\",\"ts\":\"2026-12-20T00:00:00Z\",\"agent\":\"claude\",\"failed\":false,\"finished_at\":\"2026-12-20T00:00:05Z\"},\"draft\":{\"id\":\"demo\",\"name\":\"Demo\",\"source\":\"github\",\"repos\":[{\"github\":\"acme/demo\"}]}}\n\n",
     ));
     assert_eq!(frames.len(), 4);
 

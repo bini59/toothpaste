@@ -911,12 +911,12 @@ mod tests {
             "description": "Demo desc",
             "repos": [
                 {
-                    "github": "bini59/demo-fe",
+                    "github": "acme/demo-fe",
                     "role": "fe"
                 },
                 {
                     "create_repo": {
-                        "owner": "bini59",
+                        "owner": "acme",
                         "name": "demo-be",
                         "description": "Backend API",
                         "private": false
@@ -995,7 +995,7 @@ mod tests {
 
     #[test]
     fn parse_project_draft_blocks_extracts_latest_and_hides_unclosed_draft_fence() {
-        let md = "안내입니다.\n\n```project-draft\n{\"name\": \"Old App\", \"source\": \"none\"}\n```\n\n수정했습니다.\n\n```project-draft\n{\"name\": \"New App\", \"source\": \"github\", \"repos\": [{\"github\": \"bini59/new-app\"}]}\n```\n\n```json\n{\"keep\": true}\n```\n\n```project-draft\n{\"name\": \"Streaming";
+        let md = "안내입니다.\n\n```project-draft\n{\"name\": \"Old App\", \"source\": \"none\"}\n```\n\n수정했습니다.\n\n```project-draft\n{\"name\": \"New App\", \"source\": \"github\", \"repos\": [{\"github\": \"acme/new-app\"}]}\n```\n\n```json\n{\"keep\": true}\n```\n\n```project-draft\n{\"name\": \"Streaming";
         let parsed = parse_project_draft_blocks(md);
         assert!(parsed.display_markdown.contains("안내입니다."));
         assert!(parsed.display_markdown.contains("```json"));

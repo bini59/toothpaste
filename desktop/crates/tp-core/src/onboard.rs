@@ -437,7 +437,7 @@ mod tests {
         assert_eq!(validate_create_repo_name("good_repo-1.2", &["taken"]), None);
 
         assert_eq!(validate_create_repo_owner(""), None);
-        assert_eq!(validate_create_repo_owner("bini59"), None);
+        assert_eq!(validate_create_repo_owner("acme"), None);
         assert!(validate_create_repo_owner("-bad").is_some());
         assert!(validate_create_repo_owner("bad-").is_some());
         assert!(validate_create_repo_owner("bad_owner").is_some());
@@ -447,11 +447,11 @@ mod tests {
         assert!(validate_create_repo_description("bad\nline").is_some());
         assert!(validate_create_repo_description(&"a".repeat(351)).is_some());
 
-        let req = build_create_repo_request(" bini59 ", " new-app ", " Desc ", true, true, &[])
+        let req = build_create_repo_request(" acme ", " new-app ", " Desc ", true, true, &[])
             .expect("valid request");
         let val = serde_json::to_value(&req).unwrap();
         assert_eq!(val["name"], "new-app");
-        assert_eq!(val["owner"], "bini59");
+        assert_eq!(val["owner"], "acme");
         assert_eq!(val["description"], "Desc");
         assert_eq!(val["private"], true);
         assert_eq!(val["init_readme"], true);
