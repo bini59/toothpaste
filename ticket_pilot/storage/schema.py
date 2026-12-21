@@ -538,8 +538,22 @@ END
     ),
 )
 
+NOTION_KEY_TABLES = """
+CREATE TABLE IF NOT EXISTS notion_key_counters (
+  prefix TEXT PRIMARY KEY,
+  next_num INTEGER NOT NULL CHECK (next_num >= 1)
+);
+CREATE TABLE IF NOT EXISTS notion_ticket_keys (
+  gid TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  key TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  created_at TEXT NOT NULL
+);
+"""
+
 SCHEMA = (
     _CORE_SCHEMA
+    + NOTION_KEY_TABLES
     + ROUTINE_TABLES
     + REVIEW_FINDINGS_TABLES
     + GARDENER_TABLES

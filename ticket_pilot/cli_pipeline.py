@@ -14,7 +14,7 @@ from . import chat as CH
 from . import checks as K
 from . import config as G
 from . import deploy as D
-from . import dispatch, notion, notion_write, runner, ticket_sync
+from . import dispatch, notion, runner, ticket_sync
 from . import metrics_usage as MU
 from . import milestone as MS
 from . import pipeline as P
@@ -22,6 +22,7 @@ from . import release as R
 from . import track as T
 from .cli_common import Subparsers, action, log_errors, milestone_parent_gid
 from .storage.db import db
+from .storage.queries import find_ticket_row
 
 
 def cmd_attach(a: Namespace) -> None:
@@ -64,9 +65,7 @@ def cmd_list(a: Namespace) -> None:
 def cmd_show(a: Namespace) -> None:
     con = db()
     ref = a.ticket
-    t = con.execute("SELECT * FROM tickets WHERE gid=? OR lower(key)=lower(?)", (ref, ref)).fetchone()
-    if not t and (page_id := notion_write.parse_page_id(ref)):
-        t = con.execute("SELECT * FROM tickets WHERE gid=?", (f"notion:{page_id}",)).fetchone()
+    t = find_ticket_row(con, ref)
     if t:
         print(json.dumps(MS.ticket_detail(con, t), ensure_ascii=False, indent=1))
         return

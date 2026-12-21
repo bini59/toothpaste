@@ -8,6 +8,8 @@ import hashlib
 import re
 import sqlite3
 from typing import Any, Literal, NotRequired, TypedDict, TypeVar
+import urllib.parse
+import uuid
 
 __all__ = [
     "ACTIVE_RELEASE_STATUSES",
@@ -60,8 +62,11 @@ __all__ = [
     "infer_block_reason",
     "is_milestone_gid",
     "issue_ref",
+    "normalize_notion_key_prefix",
     "notion_ticket_key",
     "parse_milestone_gid",
+    "parse_notion_milestone_key",
+    "parse_notion_page_id",
     "review_overridden",
     "run_block_reason",
     "slug",
@@ -794,8 +799,59 @@ def issue_ref(gid: str) -> tuple[str, str] | None:
     return gh, num
 
 
+NOTION_KEY_PREFIX_MAX_LEN = 16
+_NOTION_UUID_RE = re.compile(
+    r"(?:^|[-/])([0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+)
+_NOTION_LEGACY_MS_KEY_RE = re.compile(r"^NT-([0-9a-fA-F]{32})-([a-zA-Z0-9_.-]+)$", re.I)
+
+
 def notion_ticket_key(page_id: str) -> str:
     return "NT-" + page_id.replace("-", "")
+
+
+def normalize_notion_key_prefix(project_id: str | None, *, default: str = "NT") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "", (project_id or "")).upper()[:NOTION_KEY_PREFIX_MAX_LEN]
+    return cleaned or default
+
+
+def parse_notion_page_id(ref: str | None) -> str | None:
+    """Extract a canonical Notion page UUID from NT-..., notion:..., bare UUID, or Notion page URL."""
+    text = (ref or "").strip()
+    if not text:
+        return None
+    parsed = urllib.parse.urlparse(text)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme in ("http", "https", "notion") and (
+        host == "notion.so" or host.endswith(".notion.so") or host == "notion.site" or host.endswith(".notion.site")
+    ):
+        for value in urllib.parse.parse_qs(parsed.query).get("p", ()):
+            try:
+                return str(uuid.UUID(value))
+            except ValueError:
+                pass
+        segment = parsed.path.rstrip("/").rsplit("/", 1)[-1]
+        if match := _NOTION_UUID_RE.search(segment):
+            try:
+                return str(uuid.UUID(match.group(1)))
+            except ValueError:
+                pass
+        return None
+    raw = text[3:] if text[:3].upper() == "NT-" else text.removeprefix("notion:")
+    if len(raw) in (32, 36):
+        try:
+            return str(uuid.UUID(raw))
+        except ValueError:
+            pass
+    return None
+
+
+def parse_notion_milestone_key(ref: str | None) -> tuple[str, str] | None:
+    """Extract (canonical page UUID, repo) from a legacy NT-<32hex>-<repo> milestone ticket key."""
+    text = (ref or "").strip()
+    if match := _NOTION_LEGACY_MS_KEY_RE.fullmatch(text):
+        return str(uuid.UUID(match.group(1))), match.group(2)
+    return None
 
 
 def slug(s: str) -> str:

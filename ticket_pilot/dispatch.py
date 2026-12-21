@@ -21,6 +21,7 @@ from .pr_tracking import latest_run, repo_paths
 from .runtime import ROOT
 from .staging import chosen_repo, compute_stage, deps_status, restage, resume_staging_error  # noqa: F401
 from .storage.db import db, dispatch_lock, repos_for_project
+from .storage.queries import find_ticket_row
 from .storage.records import event, meta_get, meta_set
 from .worktrees import insert_run, prepare_worktree
 
@@ -157,8 +158,14 @@ def _dispatch(con, dry_run, log, only):
     st = settings()
     active = con.execute("SELECT count(*) c FROM tickets WHERE stage IN ('dispatched','in_progress','blocked')").fetchone()["c"]
     slots = max(0, st["max_active_runs"] - active)
-    where = " AND (gid=? OR lower(key)=lower(?))" if only else ""
-    params = (only, only) if only else ()
+    if only:
+        found = find_ticket_row(con, only)
+        only_ref = found["gid"] if found is not None else only
+        where = " AND (gid=? OR lower(key)=lower(?))"
+        params = (only_ref, only_ref)
+    else:
+        where = ""
+        params = ()
     cands = con.execute("SELECT * FROM tickets WHERE stage IN ('conflict','rework','queued') AND milestone_error IS NULL"
                         + where + " ORDER BY stage='queued', due_on IS NULL, due_on", params).fetchall()
     log(f"dispatch: active={active} slots={slots} conflict={sum(t['stage'] == 'conflict' for t in cands)} "

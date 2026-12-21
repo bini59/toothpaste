@@ -282,18 +282,18 @@ tp ticket create --project app --title "후속 연동" --depends-on APP-12
 
 **Notion 페이지 편집**
 
-프로젝트 채팅에서 “이 DB에 버그 티켓을 만들어 줘” 또는 “이 티켓을 진행 중으로 바꾸고 긴급 태그를 붙여 줘”라고 요청하세요. 터미널과 에이전트는 같은 명령을 사용합니다. 아래 `app`은 프로젝트 설정의 ID이고, `NT-…`에는 생성 결과나 보드의 티켓 키를 넣으세요. 생성 결과에 Notion 링크가 함께 표시됩니다.
+프로젝트 채팅에서 “이 DB에 버그 티켓을 만들어 줘” 또는 “이 티켓을 진행 중으로 바꾸고 긴급 태그를 붙여 줘”라고 요청하세요. 터미널과 에이전트는 같은 명령을 사용합니다. Notion 티켓에는 프로젝트 ID에서 정규화한 짧은 키(`<프로젝트>-<번호>`, 예: `APP-1`)가 부여됩니다(DB에 `unique_id` 속성이 있고 충돌이 없으면 그 `prefix-number`를 우선 사용하며, 한 번 발급된 키는 재동기화해도 바뀌지 않습니다). 아래 `APP-1`에는 생성 결과나 보드의 티켓 키를 넣으세요. 기존 `NT-…` 키와 `notion:…` gid도 계속 인식됩니다. 생성 결과에 Notion 링크가 함께 표시됩니다.
 
 ```sh
-tp notion update NT-… --title "모바일 로그인 오류" --assignee me --due 2027-01-15
-tp notion status NT-…                  # 현재 DB의 선택지 조회
-tp notion status NT-… "진행 중"
-tp notion tag NT-… 긴급
-tp notion tag NT-… 긴급 --remove
-tp notion comment NT-… "수정 PR을 열었습니다. https://github.com/example/app/pull/42"
+tp notion update APP-1 --title "모바일 로그인 오류" --assignee me --due 2027-01-15
+tp notion status APP-1                  # 현재 DB의 선택지 조회
+tp notion status APP-1 "진행 중"
+tp notion tag APP-1 긴급
+tp notion tag APP-1 긴급 --remove
+tp notion comment APP-1 "수정 PR을 열었습니다. https://github.com/example/app/pull/42"
 ```
 
-Notion 하위 티켓을 만들 때는 같은 작업 DB의 부모 키(`NT-…`), gid(`notion:…`), UUID, Notion 페이지 URL 또는 제목을 `--parent`에 넣으세요. 마일스톤 하위 티켓도 같은 형식을 `--milestone`에 넘길 수 있으며, 기존 마일스톤은 `tp milestone list --project <id>`로 조회할 수 있어요.
+Notion 하위 티켓을 만들 때는 같은 작업 DB의 부모 키(`APP-1`, 기존 `NT-…`), gid(`notion:…`), UUID, Notion 페이지 URL 또는 제목을 `--parent`에 넣으세요. 마일스톤 하위 티켓도 같은 형식을 `--milestone`에 넘길 수 있으며, 기존 마일스톤은 `tp milestone list --project <id>`로 조회할 수 있어요.
 
 `update --body`는 페이지 본문 전체를 Markdown으로 교체합니다. 담당자와 마감일은 `none`으로 해제할 수 있어요. 사람 열이나 날짜 열이 여러 개면 프로젝트에서 **담당자 열**과 **마감일 열**을 지정하세요. 다중 선택 열에서는 위 명령 후 `버그`가 남고, 단일 선택 열에서는 추가한 값으로 교체되며 그 값을 제거하면 비워져요. 대기 중인 티켓의 속성을 편집하면 다음 동기화에서 가져오기 조건을 다시 확인하고 작업을 시작합니다.
 
@@ -335,9 +335,9 @@ tp milestone create --project app --title "모바일 로그인" --subtask "화�
 
 `tp milestone list`는 프로젝트 출처(Notion/Asana/GitHub)에 따라 아직 하위 티켓이 없는 빈 마일스톤까지 기존 마일스톤 목록과 키·gid·URL을 조회합니다. 검색어를 주면 제목에 포함된 항목만 걸러요.
 
-동기화된 마일스톤은 `tp show <마일스톤 키>`로 마일스톤 정보와 하위 작업, 레포별 마일스톤 티켓·실행·PR·리뷰를 함께 조회할 수 있어요(Notion에서는 `NT-…`, `notion:…`, UUID, 페이지 URL 모두 가능). 특정 레포의 마일스톤 티켓만 보려면 조회 결과의 `repos[].ticket.key`(Notion은 `<마일스톤 키>-<레포>`)로 `tp show`를 실행하세요.
+동기화된 마일스톤은 `tp show <마일스톤 키>`로 마일스톤 정보와 하위 작업, 레포별 마일스톤 티켓·실행·PR·리뷰를 함께 조회할 수 있어요(Notion에서는 짧은 키 `APP-1`, 기존 `NT-…`, `notion:…`, UUID, 페이지 URL 모두 가능). 특정 레포의 마일스톤 티켓만 보려면 조회 결과의 `repos[].ticket.key`(Notion은 `<마일스톤 키>-<레포>`)로 `tp show`를 실행하세요.
 
-`tp milestone create`는 부모를 먼저 만들고 각 제목을 하위 티켓으로 연결해요. 부모만 만들려면 `--subtask`를 생략하세요. 나중에 추가하려면 `tp ticket create --project app --title "추가 검증" --milestone <부모 gid>`를 사용하세요(Notion에서는 키 `NT-…`, `notion:…`, UUID, 페이지 URL, 마일스톤 제목을 모두 받습니다). Asana 하위 티켓에는 작업 태그와 담당자 `me`를 적용해요. Notion 하위 티켓에는 담당자와 상태를 가져오기 조건에 맞추고, 태그 열에 가져오기 태그와 작업 태그를 함께 넣습니다. 태그 열을 골라야 하며 두 태그가 다르면 다중 선택 열이 필요해요. 마일스톤 판별 태그는 하위 티켓의 태그와 구분하세요. `--subtask`나 `--milestone`으로 하위 티켓을 요청할 때 이 조건을 충족하지 않으면 페이지를 만들기 전에 `milestone_unsupported`를 반환합니다. 동기화 후 첫 하위 티켓이 투입되면 브랜치가 생겨요.
+`tp milestone create`는 부모를 먼저 만들고 각 제목을 하위 티켓으로 연결해요. 부모만 만들려면 `--subtask`를 생략하세요. 나중에 추가하려면 `tp ticket create --project app --title "추가 검증" --milestone <부모 gid>`를 사용하세요(Notion에서는 짧은 키 `APP-1`, 기존 `NT-…`, `notion:…`, UUID, 페이지 URL, 마일스톤 제목을 모두 받습니다). Asana 하위 티켓에는 작업 태그와 담당자 `me`를 적용해요. Notion 하위 티켓에는 담당자와 상태를 가져오기 조건에 맞추고, 태그 열에 가져오기 태그와 작업 태그를 함께 넣습니다. 태그 열을 골라야 하며 두 태그가 다르면 다중 선택 열이 필요해요. 마일스톤 판별 태그는 하위 티켓의 태그와 구분하세요. `--subtask`나 `--milestone`으로 하위 티켓을 요청할 때 이 조건을 충족하지 않으면 페이지를 만들기 전에 `milestone_unsupported`를 반환합니다. 동기화 후 첫 하위 티켓이 투입되면 브랜치가 생겨요.
 
 결과의 `subtasks`에 생성이 확인된 하위 티켓의 키와 링크가 나옵니다. 하위 티켓 생성 후 로컬 저장 등에 문제가 생기면 오류 JSON의 `warnings`에 사유와 `created` 정보가 나와요. `failed` 항목은 사유와 원격 생성 여부를 확인한 뒤 필요한 하위 티켓만 추가하세요. 부모의 생성 직후 오류가 발생하면 `created`에 부모 정보가 나와요. 오류 사유를 확인한 뒤 그 `gid`로 하위 티켓을 추가하세요.
 
