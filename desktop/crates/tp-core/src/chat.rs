@@ -1,7 +1,7 @@
 use crate::automations::AgentConf;
 use crate::types::{
-    ChatAttachment, ChatBtwStreamEvent, ChatBusyProgress, ChatEffectiveAgent, ChatMessagesResponse,
-    ChatSendFile, ChatStreamDone, ChatStreamEvent, Conversation, Project,
+    ChatAttachment, ChatBtwStreamEvent, ChatBusyProgress, ChatEffectiveAgent, ChatMessage,
+    ChatMessagesResponse, ChatSendFile, ChatStreamDone, ChatStreamEvent, Conversation, Project,
 };
 use chrono::{DateTime, Datelike, Duration, TimeZone};
 use serde_json::Value;
@@ -1394,8 +1394,97 @@ pub fn is_timeline_near_bottom(offset_y: f32, max_offset_y: f32) -> bool {
     distance_from_bottom < CHAT_SCROLL_PIN_THRESHOLD_PX
 }
 
+pub const DEFAULT_CHAT_PAGE_LIMIT: usize = 50;
+pub const CHAT_LOAD_OLDER_THRESHOLD_PX: f32 = 200.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PrependAnchor {
+    prev_offset_y: f32,
+    prev_max_offset_y: f32,
+}
+
+/// Merge a newly fetched latest page into the currently loaded thread without
+/// discarding older history already scrolled into view.
+pub fn merge_latest_thread(
+    current: Option<&ChatMessagesResponse>,
+    incoming: ChatMessagesResponse,
+) -> ChatMessagesResponse {
+    let Some(cur) = current else {
+        return incoming;
+    };
+    if cur.conversation.id != incoming.conversation.id
+        || cur.messages.is_empty()
+        || incoming.messages.is_empty()
+    {
+        return incoming;
+    }
+    let cur_min_id = cur.messages.iter().map(|m| m.id).min();
+    let inc_min_id = incoming.messages.iter().map(|m| m.id).min();
+    let keep_older_cursor = match (cur_min_id, inc_min_id) {
+        (Some(c), Some(i)) => c < i,
+        _ => false,
+    };
+
+    // Keep already-loaded older history strictly before the incoming window;
+    // treat the incoming latest page as authoritative for ids >= inc_min_id
+    // so omitted rows (e.g. a failed compaction) are dropped cleanly.
+    let mut messages: Vec<ChatMessage> = if let Some(min_id) = inc_min_id {
+        cur.messages
+            .iter()
+            .filter(|m| m.id < min_id)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    messages.extend(incoming.messages);
+    messages.sort_by_key(|m| m.id);
+
+    ChatMessagesResponse {
+        conversation: incoming.conversation,
+        messages,
+        busy: incoming.busy,
+        has_more: if keep_older_cursor {
+            cur.has_more
+        } else {
+            incoming.has_more
+        },
+        next_before: if keep_older_cursor {
+            cur.next_before
+        } else {
+            incoming.next_before
+        },
+    }
+}
+
+/// Prepend an older cursor page onto `current`, deduplicating by message `id`
+/// while preserving newer live/conversation state on `current`.
+/// Returns the number of newly inserted messages.
+pub fn merge_older_thread_page(
+    current: &mut ChatMessagesResponse,
+    older: ChatMessagesResponse,
+) -> usize {
+    if current.conversation.id != older.conversation.id {
+        return 0;
+    }
+    let existing_ids: HashSet<i64> = current.messages.iter().map(|m| m.id).collect();
+    let mut added = 0usize;
+    for msg in older.messages {
+        if !existing_ids.contains(&msg.id) {
+            current.messages.push(msg);
+            added += 1;
+        }
+    }
+    if added > 0 {
+        current.messages.sort_by_key(|m| m.id);
+    }
+    current.has_more = older.has_more;
+    current.next_before = older.next_before;
+    added
+}
+
 /// Scroll action emitted by [`ChatScrollTracker`] for the desktop timeline container.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ChatScrollAction {
     /// Leave the current scroll offset untouched (e.g. user scrolled up to read).
     KeepPosition,
@@ -1403,6 +1492,8 @@ pub enum ChatScrollAction {
     ResetToTop,
     /// Scroll to the bottom of the timeline on the next prepaint.
     ScrollToBottom,
+    /// Preserve the visible viewport anchor after prepending older messages.
+    PreserveOffset { offset_y: f32 },
 }
 
 /// Tracks auto-scroll pinning for the project chat timeline across initial loads,
@@ -1414,6 +1505,7 @@ pub struct ChatScrollTracker {
     pinned_to_bottom: bool,
     awaiting_initial_load: bool,
     pending_scroll_to_bottom: bool,
+    pending_prepend_anchor: Option<PrependAnchor>,
     last_message_count: usize,
     last_live_active: bool,
     last_offset_y: Option<f32>,
@@ -1433,6 +1525,7 @@ impl ChatScrollTracker {
             pinned_to_bottom: true,
             awaiting_initial_load: false,
             pending_scroll_to_bottom: false,
+            pending_prepend_anchor: None,
             last_message_count: 0,
             last_live_active: false,
             last_offset_y: None,
@@ -1452,6 +1545,51 @@ impl ChatScrollTracker {
     /// during render.
     pub fn take_pending_scroll_to_bottom(&mut self) -> bool {
         std::mem::take(&mut self.pending_scroll_to_bottom)
+    }
+
+    /// Return whether scrolling near the top should trigger an automatic older-page fetch.
+    pub fn should_load_older(
+        &self,
+        offset_y: f32,
+        max_offset_y: f32,
+        has_more: bool,
+        loading_older: bool,
+        has_error: bool,
+    ) -> bool {
+        if !has_more
+            || loading_older
+            || has_error
+            || self.awaiting_initial_load
+            || self.pending_scroll_to_bottom
+            || self.pending_prepend_anchor.is_some()
+            || self.pinned_to_bottom
+        {
+            return false;
+        }
+        if !offset_y.is_finite() || !max_offset_y.is_finite() {
+            return false;
+        }
+        max_offset_y > SCROLL_METRIC_EPSILON_PX
+            && (-offset_y).max(0.0) <= CHAT_LOAD_OLDER_THRESHOLD_PX
+    }
+
+    /// Record that older messages were prepended above the current viewport.
+    /// Stores the pre-prepend scroll metrics so the next layout pass preserves the visible message.
+    pub fn on_older_prepended(
+        &mut self,
+        offset_y: f32,
+        max_offset_y: f32,
+        message_count: usize,
+    ) {
+        self.pinned_to_bottom = false;
+        self.pending_scroll_to_bottom = false;
+        self.last_message_count = message_count;
+        if offset_y.is_finite() && max_offset_y.is_finite() {
+            self.pending_prepend_anchor = Some(PrependAnchor {
+                prev_offset_y: offset_y,
+                prev_max_offset_y: max_offset_y,
+            });
+        }
     }
 
     fn sync_pin_from_scroll(&mut self, offset_y: f32, max_offset_y: f32) {
@@ -1482,6 +1620,7 @@ impl ChatScrollTracker {
     /// is mounting fresh.
     pub fn on_chat_entered(&mut self, has_loaded_thread: bool) -> ChatScrollAction {
         self.pinned_to_bottom = true;
+        self.pending_prepend_anchor = None;
         self.last_offset_y = None;
         self.last_max_offset_y = None;
         if has_loaded_thread {
@@ -1505,6 +1644,7 @@ impl ChatScrollTracker {
         self.pinned_to_bottom = true;
         self.awaiting_initial_load = true;
         self.pending_scroll_to_bottom = false;
+        self.pending_prepend_anchor = None;
         self.last_message_count = 0;
         self.last_live_active = false;
         self.last_offset_y = None;
@@ -1564,6 +1704,23 @@ impl ChatScrollTracker {
             return ChatScrollAction::KeepPosition;
         }
 
+        if let Some(anchor) = self.pending_prepend_anchor {
+            if max_offset_y > anchor.prev_max_offset_y + SCROLL_METRIC_EPSILON_PX {
+                let delta = max_offset_y - anchor.prev_max_offset_y;
+                let target_offset_y = (anchor.prev_offset_y - delta).clamp(-max_offset_y, 0.0);
+                self.pending_prepend_anchor = None;
+                self.pinned_to_bottom = false;
+                self.last_offset_y = Some(target_offset_y);
+                self.last_max_offset_y = Some(max_offset_y);
+                return ChatScrollAction::PreserveOffset {
+                    offset_y: target_offset_y,
+                };
+            }
+            self.last_offset_y = Some(offset_y);
+            self.last_max_offset_y = Some(max_offset_y);
+            return ChatScrollAction::KeepPosition;
+        }
+
         let prev_offset = self.last_offset_y;
         let prev_max = self.last_max_offset_y;
         let distance_from_bottom = if max_offset_y <= 0.0 {
@@ -1609,6 +1766,7 @@ impl ChatScrollTracker {
     pub fn on_message_sent(&mut self) -> ChatScrollAction {
         self.pinned_to_bottom = true;
         self.pending_scroll_to_bottom = true;
+        self.pending_prepend_anchor = None;
         ChatScrollAction::ScrollToBottom
     }
 
@@ -1781,6 +1939,7 @@ mod tests {
                 ..ChatMessage::default()
             }],
             busy: Some(ChatBusyProgress::default()),
+            ..ChatMessagesResponse::default()
         };
 
         let done = ChatStreamDone {
@@ -1874,6 +2033,7 @@ mod tests {
                 },
             ],
             busy: Some(ChatBusyProgress::default()),
+            ..ChatMessagesResponse::default()
         };
 
         // In-progress assistant (id 12, text None), user (11), and compaction (13) must not advance read_id.
@@ -2598,5 +2758,101 @@ mod tests {
         // Non-matching query returns empty list.
         let none = filter_and_group_conversations(&conversations, "does-not-exist", &now);
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn merge_latest_and_older_thread_pages_preserve_history_and_deduplicate() {
+        let msg = |id: i64, text: &str| ChatMessage {
+            id,
+            role: "user".to_string(),
+            text: Some(text.to_string()),
+            ..ChatMessage::default()
+        };
+        let conv = Conversation {
+            id: "c1".to_string(),
+            ..Conversation::default()
+        };
+        let mut current = ChatMessagesResponse {
+            conversation: conv.clone(),
+            messages: vec![msg(10, "m10"), msg(11, "stale-11")],
+            busy: Some(ChatBusyProgress::default()),
+            has_more: true,
+            next_before: Some(10),
+        };
+        let older = ChatMessagesResponse {
+            conversation: conv.clone(),
+            messages: vec![msg(8, "m8"), msg(9, "m9"), msg(10, "older-10")],
+            busy: None,
+            has_more: false,
+            next_before: None,
+        };
+        let added = merge_older_thread_page(&mut current, older);
+        assert_eq!(added, 2);
+        assert_eq!(
+            current.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![8, 9, 10, 11]
+        );
+        assert_eq!(current.messages[2].text.as_deref(), Some("m10"));
+        assert!(!current.has_more);
+        assert_eq!(current.next_before, None);
+        assert!(current.busy.is_some());
+
+        // Polling latest page must keep prepended messages 8..9 and cursor.
+        let incoming = ChatMessagesResponse {
+            conversation: conv,
+            messages: vec![msg(11, "fresh-11"), msg(12, "m12")],
+            busy: None,
+            has_more: true,
+            next_before: Some(11),
+        };
+        let merged = merge_latest_thread(Some(&current), incoming);
+        assert_eq!(
+            merged.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![8, 9, 10, 11, 12]
+        );
+        assert_eq!(merged.messages[3].text.as_deref(), Some("fresh-11"));
+        assert!(!merged.has_more);
+        assert_eq!(merged.next_before, None);
+        assert!(merged.busy.is_none());
+    }
+
+    #[test]
+    fn scroll_tracker_loads_older_near_top_and_preserves_anchor_offset() {
+        let mut tracker = ChatScrollTracker::new();
+        tracker.on_conversation_selected("c-long");
+        tracker.on_thread_loaded("c-long", 50, false, 0.0, 0.0);
+        tracker.take_pending_scroll_to_bottom();
+        tracker.on_layout_metrics(-1400.0, 1400.0);
+
+        // At bottom -> pinned, must NOT trigger older load.
+        assert!(!tracker.should_load_older(-1400.0, 1400.0, true, false, false));
+
+        // Scroll near top (-100px from top) -> unpinned, triggers older load.
+        tracker.on_layout_metrics(-100.0, 1400.0);
+        assert!(!tracker.is_pinned_to_bottom());
+        assert!(tracker.should_load_older(-100.0, 1400.0, true, false, false));
+        assert!(!tracker.should_load_older(-100.0, 1400.0, false, false, false));
+        assert!(!tracker.should_load_older(-100.0, 1400.0, true, true, false));
+        assert!(!tracker.should_load_older(-100.0, 1400.0, true, false, true));
+
+        // Prepend expands max_offset_y by 800 (1400 -> 2200) -> shift offset_y -100 -> -900.
+        tracker.on_older_prepended(-100.0, 1400.0, 100);
+        assert_eq!(
+            tracker.on_layout_metrics(-100.0, 2200.0),
+            ChatScrollAction::PreserveOffset { offset_y: -900.0 }
+        );
+        assert!(!tracker.is_pinned_to_bottom());
+    }
+
+    #[test]
+    fn chat_messages_response_defaults_missing_pagination_fields() {
+        let parsed: ChatMessagesResponse = serde_json::from_value(json!({
+            "conversation": { "id": "c-legacy" },
+            "messages": [],
+            "busy": null
+        }))
+        .expect("deserialize legacy response");
+        assert!(!parsed.has_more);
+        assert_eq!(parsed.next_before, None);
     }
 }

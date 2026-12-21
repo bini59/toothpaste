@@ -639,7 +639,24 @@ impl TpClient {
         &self,
         conversation_id: &str,
     ) -> Result<ChatMessagesResponse, CoreError> {
-        let path = format_query_path("/api/chat/messages", &[("id", conversation_id)])?;
+        self.fetch_messages_page(conversation_id, None, None).await
+    }
+
+    pub async fn fetch_messages_page(
+        &self,
+        conversation_id: &str,
+        limit: Option<usize>,
+        before: Option<i64>,
+    ) -> Result<ChatMessagesResponse, CoreError> {
+        let mut owned: Vec<(&str, String)> = vec![("id", conversation_id.to_string())];
+        if let Some(lim) = limit.filter(|&l| l > 0) {
+            owned.push(("limit", lim.to_string()));
+        }
+        if let Some(cursor) = before.filter(|&b| b > 0) {
+            owned.push(("before", cursor.to_string()));
+        }
+        let params: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let path = format_query_path("/api/chat/messages", &params)?;
         self.get_json(&path).await
     }
 

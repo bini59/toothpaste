@@ -77,6 +77,7 @@ use tokio::sync::mpsc;
 use tp_core::{
     ActiveProfileSession, ActiveProfileStreamEvent, AgentConf, AgentUsage, ApiClientConfig,
     AppUpdater, ApproveRequest, CHAT_FALLBACK_POLL_DELAY_MS, COMPOSER_MAX_FILE_BYTES,
+    DEFAULT_CHAT_PAGE_LIMIT,
     ChatBtwPromoteRequest,
     ChatBtwPromoteResponse, ChatBtwSendResponse, ChatBtwStreamEvent, ChatCompactionsResponse,
     ChatDraftKey, ChatDraftTarget, ChatLiveTurn, ChatMessagesResponse, ChatResetResponse,
@@ -111,7 +112,8 @@ use tp_core::{
     html_artifact_kind,
     infer_content_type,
     is_image_filename, latest_readable_assistant_message_id, mark_inbox_target_read,
-    mark_multi_profile_all_read, mark_multi_profile_info_read, merge_scoped_inbox,
+    mark_multi_profile_all_read, mark_multi_profile_info_read, merge_latest_thread,
+    merge_older_thread_page, merge_scoped_inbox,
     normalize_profile_url, normalize_ui_scale_percent, parse_btw_command, parse_ticket_history,
     plan_chat_thread_sync, plan_open_inbox_item, preflight_update_install, profile_web_url,
     sort_projects_with_stars, step_ui_scale_down, step_ui_scale_up, summarize_profile_switcher,
@@ -554,6 +556,12 @@ pub(crate) enum ShellAsyncEvent {
     ChatThreadLoaded {
         profile_id: String,
         conversation_id: String,
+        result: Result<ChatMessagesResponse, String>,
+    },
+    ChatOlderMessagesLoaded {
+        profile_id: String,
+        conversation_id: String,
+        req_seq: RequestToken,
         result: Result<ChatMessagesResponse, String>,
     },
     ChatSendDone {
@@ -2031,21 +2039,25 @@ impl DesktopShell {
                         let busy_turn = thread.busy.as_ref().and_then(|b| b.turn);
                         let is_busy = thread.busy.is_some();
                         let was_busy = self.chat_state.live_turn.is_some();
+                        let busy_snapshot = thread.busy.clone();
                         if let Some(live) = self.chat_state.live_turn.as_mut() {
-                            live.apply_busy_snapshot(thread.busy.as_ref(), Some(turn_role));
+                            live.apply_busy_snapshot(busy_snapshot.as_ref(), Some(turn_role));
                         }
-                        self.chat_state.thread = Some(thread.clone());
+                        let merged = merge_latest_thread(self.chat_state.thread.as_ref(), thread);
+                        let merged_len = merged.messages.len();
+                        let merged_messages = merged.messages.clone();
+                        self.chat_state.thread = Some(merged);
                         let (offset_y, max_offset_y) = self.chat_state.timeline_scroll_metrics();
                         let scroll_action = self.chat_state.scroll_tracker.on_thread_loaded(
                             &conversation_id,
-                            thread.messages.len(),
+                            merged_len,
                             is_busy,
                             offset_y,
                             max_offset_y,
                         );
                         self.chat_state.apply_timeline_scroll_action(scroll_action);
                         // Pre-fetch image attachment bytes and SVG inline previews
-                        for msg in &thread.messages {
+                        for msg in &merged_messages {
                             for att in &msg.attachments {
                                 if att.image && !self.chat_state.cached_images.contains_key(&att.url)
                                 {
@@ -2095,7 +2107,7 @@ impl DesktopShell {
                                 let initial =
                                     self.chat_state.live_turn.clone().unwrap_or_else(|| {
                                         ChatLiveTurn::from_busy(
-                                            thread.busy.as_ref(),
+                                            busy_snapshot.as_ref(),
                                             Some(turn_role),
                                         )
                                     });
@@ -2109,7 +2121,7 @@ impl DesktopShell {
                             }
                             ChatThreadSyncAction::ScheduleFallbackPoll { delay_ms } => {
                                 let live = self.chat_state.live_turn.get_or_insert_with(|| {
-                                    ChatLiveTurn::from_busy(thread.busy.as_ref(), Some(turn_role))
+                                    ChatLiveTurn::from_busy(busy_snapshot.as_ref(), Some(turn_role))
                                 });
                                 live.connection = ChatStreamConnection::Fallback;
                                 self.schedule_chat_fallback_poll(conversation_id, delay_ms);
@@ -2130,6 +2142,63 @@ impl DesktopShell {
                                 CHAT_FALLBACK_POLL_DELAY_MS,
                             );
                         }
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ChatOlderMessagesLoaded {
+                profile_id,
+                conversation_id,
+                req_seq,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.chat_state.selected_conversation_id.as_deref()
+                        != Some(conversation_id.as_str())
+                    || !self.chat_state.load_older_req.is_current(req_seq)
+                {
+                    return;
+                }
+                self.chat_state.loading_older = false;
+                match result {
+                    Ok(older) => {
+                        self.chat_state.load_older_error = None;
+                        let (offset_y, max_offset_y) = self.chat_state.timeline_scroll_metrics();
+                        let mut new_attachments = Vec::new();
+                        if let Some(thread) = self.chat_state.thread.as_mut() {
+                            let older_attachments: Vec<_> = older
+                                .messages
+                                .iter()
+                                .flat_map(|m| m.attachments.iter().cloned())
+                                .collect();
+                            let added = merge_older_thread_page(thread, older);
+                            if added > 0 {
+                                new_attachments = older_attachments;
+                                self.chat_state.scroll_tracker.on_older_prepended(
+                                    offset_y,
+                                    max_offset_y,
+                                    thread.messages.len(),
+                                );
+                            }
+                        }
+                        for att in new_attachments {
+                            if att.image && !self.chat_state.cached_images.contains_key(&att.url) {
+                                self.fetch_chat_image_attachment(
+                                    att.url,
+                                    att.name,
+                                    att.content_type,
+                                    cx,
+                                );
+                            } else if !att.image
+                                && html_artifact_kind(&att) == Some(HtmlArtifactKind::Svg)
+                                && !self.chat_state.cached_svg_previews.contains_key(&att.url)
+                            {
+                                self.fetch_chat_svg_preview(att.url, att.size, cx);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.chat_state.load_older_error = Some(err);
                     }
                 }
                 cx.notify();
@@ -3065,6 +3134,9 @@ impl DesktopShell {
                         self.chat_state.abort_stream();
                         self.chat_state.live_turn = None;
                         self.chat_state.thread = None;
+                        self.chat_state.loading_older = false;
+                        self.chat_state.load_older_error = None;
+                        self.chat_state.load_older_req.invalidate();
                         let next_id = self
                             .chat_state
                             .main_conversation_id
@@ -6160,6 +6232,9 @@ impl DesktopShell {
             }
             self.chat_state.new_draft_mode = false;
             self.chat_state.thread = None;
+            self.chat_state.loading_older = false;
+            self.chat_state.load_older_error = None;
+            self.chat_state.load_older_req.invalidate();
             self.chat_state.live_turn = None;
             self.chat_state.send_error = None;
             let scroll_action = self.chat_state.scroll_tracker.reset();
@@ -6735,11 +6810,67 @@ impl DesktopShell {
             .chat_state
             .scroll_tracker
             .on_layout_metrics(offset_y, max_offset_y);
-        if action == ChatScrollAction::ScrollToBottom {
+        if matches!(
+            action,
+            ChatScrollAction::ScrollToBottom | ChatScrollAction::PreserveOffset { .. }
+        ) {
             self.chat_state.apply_timeline_scroll_action(action);
             window.refresh();
             cx.notify();
+            return;
         }
+        let has_more = self
+            .chat_state
+            .thread
+            .as_ref()
+            .is_some_and(|t| t.has_more && t.next_before.is_some());
+        if self.chat_state.scroll_tracker.should_load_older(
+            offset_y,
+            max_offset_y,
+            has_more,
+            self.chat_state.loading_older,
+            self.chat_state.load_older_error.is_some(),
+        ) {
+            self.load_older_chat_messages(cx);
+        }
+    }
+
+    pub(crate) fn load_older_chat_messages(&mut self, cx: &mut Context<Self>) {
+        if self.chat_state.loading_older {
+            return;
+        }
+        let Some(cid) = self.chat_state.selected_conversation_id.clone() else {
+            return;
+        };
+        let Some(before) = self
+            .chat_state
+            .thread
+            .as_ref()
+            .filter(|t| t.conversation.id == cid && t.has_more)
+            .and_then(|t| t.next_before)
+        else {
+            return;
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let req_seq = self.chat_state.load_older_req.begin();
+        self.chat_state.loading_older = true;
+        self.chat_state.load_older_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .fetch_messages_page(&cid, Some(DEFAULT_CHAT_PAGE_LIMIT), Some(before))
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ChatOlderMessagesLoaded {
+                profile_id,
+                conversation_id: cid,
+                req_seq,
+                result,
+            });
+        });
+        cx.notify();
     }
 
     pub(crate) fn select_chat_conversation(
@@ -6787,7 +6918,10 @@ impl DesktopShell {
         let tx = self.event_tx.clone();
         let cid = conversation_id.clone();
         self.runtime.spawn(async move {
-            let result = client.fetch_messages(&cid).await.map_err(|e| e.to_string());
+            let result = client
+                .fetch_messages_page(&cid, Some(DEFAULT_CHAT_PAGE_LIMIT), None)
+                .await
+                .map_err(|e| e.to_string());
             let _ = tx.send(ShellAsyncEvent::ChatThreadLoaded {
                 profile_id,
                 conversation_id: cid,
@@ -7216,7 +7350,7 @@ impl DesktopShell {
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             }
             let result = client
-                .fetch_messages(&conversation_id)
+                .fetch_messages_page(&conversation_id, Some(DEFAULT_CHAT_PAGE_LIMIT), None)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(ShellAsyncEvent::ChatThreadLoaded {
