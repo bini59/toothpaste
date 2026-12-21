@@ -1,6 +1,6 @@
 use crate::board::{PENDING_STAGES, ticket_repos};
 use crate::release::{LIVE_RELEASE_STATUSES, latest_pr_for_ticket};
-use crate::types::{CheckRow, DashboardState, Ticket};
+use crate::types::{CheckRow, DashboardState, ReviewVerdict, RunState, Ticket};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -288,11 +288,11 @@ pub const METRICS_COMPARE_TOOLS: &[(&str, &str)] = &[
     ("agy", "Antigravity"),
 ];
 
-pub const REVIEW_VERDICT_FILTERS: &[(&str, &str)] = &[
-    ("", "전체"),
-    ("approve", "괜찮음"),
-    ("changes", "수정 필요"),
-    ("blocked", "막힘"),
+pub const REVIEW_VERDICT_FILTERS: &[Option<ReviewVerdict>] = &[
+    None,
+    Some(ReviewVerdict::Approve),
+    Some(ReviewVerdict::Changes),
+    Some(ReviewVerdict::Blocked),
 ];
 
 pub fn pr_number_from_url(url: &str) -> Option<i64> {
@@ -1837,7 +1837,7 @@ pub fn build_office_scene(
             .runs
             .iter()
             .rev()
-            .find(|r| r.ticket_gid == gid && r.state.as_deref() == Some("active"));
+            .find(|r| r.ticket_gid == gid && r.state.as_deref() == Some(RunState::Active.as_str()));
         active.or_else(|| state.runs.iter().rev().find(|r| r.ticket_gid == gid))
     };
 

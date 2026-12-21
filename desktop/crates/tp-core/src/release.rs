@@ -1,7 +1,7 @@
 use crate::board::StageTone;
 use crate::types::{
-    DashboardState, DiffItem, PullRequest, Release, ReleasePrSummary, StagingDiff, Ticket,
-    VersionBump,
+    DashboardState, DiffItem, PrState, PullRequest, Release, ReleasePrSummary, ReviewVerdict,
+    Stage, StagingDiff, StagingDiffVerdict, Ticket, VersionBump,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -236,13 +236,13 @@ pub fn release_status_meta(status: &str) -> (&'static str, StageTone) {
 }
 
 pub fn diff_verdict_meta(verdict: &str) -> (&'static str, StageTone) {
-    match verdict {
-        "ready" => ("배포 가능", StageTone::Success),
-        "building" => ("staging 빌드 중", StageTone::Info),
-        "broken" => ("staging 빌드 실패", StageTone::Danger),
-        "none" => ("차이 없음", StageTone::Neutral),
-        "error" => ("비교 실패", StageTone::Danger),
-        _ => ("알 수 없음", StageTone::Neutral),
+    match StagingDiffVerdict::parse(verdict) {
+        Some(StagingDiffVerdict::Ready) => ("배포 가능", StageTone::Success),
+        Some(StagingDiffVerdict::Building) => ("staging 빌드 중", StageTone::Info),
+        Some(StagingDiffVerdict::Broken) => ("staging 빌드 실패", StageTone::Danger),
+        Some(StagingDiffVerdict::None) => ("차이 없음", StageTone::Neutral),
+        Some(StagingDiffVerdict::Error) => ("비교 실패", StageTone::Danger),
+        None => ("알 수 없음", StageTone::Neutral),
     }
 }
 
@@ -293,15 +293,15 @@ pub fn build_release_candidates(
     let mut cands: Vec<ReleaseCandidate> = Vec::new();
 
     for t in &state.tickets {
-        if t.completed != 0 || t.milestone_error.is_some() || t.stage != "reviewed" {
+        if t.completed != 0 || t.milestone_error.is_some() || t.stage != Stage::Reviewed.as_str() {
             continue;
         }
         let Some(pr) = latest_pr_for_ticket(state, &t.gid) else {
             continue;
         };
-        let approved = pr.state == "OPEN"
+        let approved = pr.state == PrState::Open.as_str()
             && (rules.contains_key(&pr.repo) || pr.staging_deploy_error.is_some())
-            && pr.head_verdict.as_deref() == Some("approve");
+            && pr.head_verdict.as_deref() == Some(ReviewVerdict::Approve.as_str());
         if approved {
             cands.push(ReleaseCandidate {
                 ticket: t.clone(),
