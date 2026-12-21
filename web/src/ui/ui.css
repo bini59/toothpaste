@@ -75,6 +75,37 @@
   .ui-segmented-item-inactive {
     @apply text-text-muted hover:text-text-main;
   }
+
+  .ui-switch {
+    @apply inline-flex shrink-0 cursor-pointer items-center gap-2 rounded-full text-xs outline-none focus-visible:ring-2 focus-visible:ring-primary-200 disabled:pointer-events-none disabled:opacity-50;
+  }
+  .ui-switch-track {
+    @apply relative inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors;
+  }
+  .ui-switch-track-on {
+    @apply bg-primary;
+  }
+  .ui-switch-track-off {
+    @apply bg-grey-300;
+  }
+  .ui-switch-thumb {
+    @apply h-4 w-4 rounded-full bg-surface shadow-xs transition-transform;
+  }
+  .ui-switch-thumb-on {
+    @apply translate-x-4;
+  }
+  .ui-switch-thumb-off {
+    @apply translate-x-0;
+  }
+  .ui-switch-label {
+    @apply whitespace-nowrap font-medium;
+  }
+  .ui-switch-label-on {
+    @apply text-text-main;
+  }
+  .ui-switch-label-off {
+    @apply text-text-muted;
+  }
 }
 
 /* Unlayered so higher specificity beats dynamically imported uPlot.min.css and follows the active theme token. */

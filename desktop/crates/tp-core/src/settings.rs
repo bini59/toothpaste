@@ -488,6 +488,7 @@ pub struct ConfigRepoInfo {
     pub path_ok: bool,
     pub review_md: bool,
     pub base_ref: Option<String>,
+    pub workflows: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -251,6 +251,7 @@ export interface RepoInfo {
   path_ok: boolean;
   review_md: boolean;
   base_ref: string | null;
+  workflows: string[];
 }
 export interface ConfigState {
   config: { global: GlobalConf; repo: Record<string, RepoConf>; project: Record<string, ProjectConf> };
