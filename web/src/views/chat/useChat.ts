@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { evaluateServerCapabilities } from "../../app/capabilities";
 import { useActiveProfile } from "../../app/profiles";
 import { useStreamTopic } from "../../app/stream";
+import type { AgentConf } from "../../types/config";
 import {
   chatStreamUrl,
   getConversations,
@@ -10,6 +11,7 @@ import {
   markRead,
   resetConversation,
   sendMessage,
+  setConversationAgent,
   stopConversation,
 } from "./api";
 import { applyDoneToThread, createChatTurnStream, createInitialLiveTurn, type ChatTurnStream } from "./chatStream";
@@ -91,6 +93,7 @@ export function useChatThread(id: string, projectId: string, onChanged: () => vo
   const { value: thread, setValue: setThread, error: loadError, reload, reschedule } = useChatResource(read, threadDelay);
   const [error, setError] = useState("");
   const [sending, setSending] = useState<Draft | null>(null);
+  const [savingAgent, setSavingAgent] = useState(false);
   const [liveTurn, setLiveTurn] = useState<ChatLiveTurn | null>(null);
 
   const busy = !!thread?.busy;
@@ -242,8 +245,29 @@ export function useChatThread(id: string, projectId: string, onChanged: () => vo
     }
   }
 
+  async function setAgent(agent: AgentConf | null) {
+    setSavingAgent(true);
+    try {
+      const res = await setConversationAgent(id, projectId, agent);
+      setThread((cur) =>
+        cur && cur.conversation.id === res.conversation.id
+          ? { ...cur, conversation: { ...cur.conversation, ...res.conversation } }
+          : cur,
+      );
+      setError("");
+      onChanged();
+      return true;
+    } catch (e) {
+      setError((e as Error).message);
+      return false;
+    } finally {
+      setSavingAgent(false);
+      void reload();
+    }
+  }
+
   return {
-    thread, busy, compacting, liveTurn, reconnectStream, loadError, error, sending, send,
+    thread, busy, compacting, liveTurn, reconnectStream, loadError, error, sending, savingAgent, send, setAgent,
     stop: () => act(() => stopConversation(id)),
     reset: () => act(() => resetConversation(projectId, id)),
   };

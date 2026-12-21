@@ -51,7 +51,7 @@ use crate::theme::{ThemePreference, TpTheme, apply_tp_theme, profile_color_token
 use crate::tickets_view::{TicketsViewState, render_tickets_view};
 use crate::tray::{TrayAction, TrayController};
 use crate::ui::{PillTone, pill_badge, server_color_badge, text_secondary_size};
-use crate::usage_card::{UsageCardState, render_usage_card};
+use crate::usage_card::{UsageCardState, render_usage_card_section};
 use crate::webview_preview::{
     PreviewArtifactRequest, PreviewContentKind, WebViewPreviewController, WebViewPreviewError,
     is_webview_runtime_available,
@@ -64,20 +64,20 @@ use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle,
-    Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    NavigationDirection,
-    ParentElement as _, PathPromptOptions, Pixels, Render, StatefulInteractiveElement as _,
-    Styled as _, Subscription, SystemNotification, Window, div, prelude::FluentBuilder as _, px,
-    rems,
+    AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths,
+    FocusHandle, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, NavigationDirection, ParentElement as _, PathPromptOptions, Pixels, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, SystemNotification, Window, div,
+    prelude::FluentBuilder as _, px, rems,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tp_core::{
-    ActiveProfileSession, ActiveProfileStreamEvent, AgentUsage, ApiClientConfig, AppUpdater,
-    ApproveRequest, CHAT_FALLBACK_POLL_DELAY_MS, COMPOSER_MAX_FILE_BYTES, ChatBtwPromoteRequest,
+    ActiveProfileSession, ActiveProfileStreamEvent, AgentConf, AgentUsage, ApiClientConfig,
+    AppUpdater, ApproveRequest, CHAT_FALLBACK_POLL_DELAY_MS, COMPOSER_MAX_FILE_BYTES,
+    ChatBtwPromoteRequest,
     ChatBtwPromoteResponse, ChatBtwSendResponse, ChatBtwStreamEvent, ChatCompactionsResponse,
     ChatDraftKey, ChatDraftTarget, ChatLiveTurn, ChatMessagesResponse, ChatResetResponse,
     ChatScrollAction, ChatSearchResponse, ChatStreamConnection, ChatStreamEvent,
@@ -87,7 +87,7 @@ use tp_core::{
     EvaluateCapabilitiesOptions, EventRow, GardenMode, GardenerFindingsResponse,
     GardenerOverviewResponse,
     GardenerProposalApproveResponse, GardenerProposalDismissResponse, GardenerProseAuditResponse,
-    GardenerRunLogResponse, GardenerRunStatus, GardenerRunTriggerResponse,
+    GardenerRunLogResponse, GardenerRunStatus, GardenerRunTriggerResponse, RequestToken,
     GardenerRunsResponse,
     HTML_ARTIFACT_MAX_BYTES, HtmlArtifactKind, InboxDestination, InboxPriorityFilter, InboxScope,
     InboxTarget, LanMeOutcome, MetricMarker,
@@ -104,7 +104,8 @@ use tp_core::{
     SystemJobsResponse, TickAutomationsResponse, TicketHistoryDetail, TpClient,
     UpdateCheckResult, UpsertProfileInput, active_turn_role, apply_done_to_thread,
     apply_downloaded_update, build_artifact_preview_html, build_chat_send_files,
-    build_compatibility_dismiss_key, build_repo_garden_patch, config_scope_kind,
+    build_compatibility_dismiss_key, build_repo_garden_patch, chat_agent_select_effort,
+    chat_agent_select_model, chat_agent_select_tool, config_scope_kind,
     decode_hash_segment,
     encode_hash_segment, evaluate_server_capabilities, find_milestone, format_artifact_size,
     html_artifact_kind,
@@ -479,9 +480,44 @@ impl std::fmt::Debug for SettingsCallback {
     }
 }
 
+pub(crate) const CODE_BLOCK_COPY_FEEDBACK_SECS: u64 = 2;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CopiedCodeBlockState {
+    key: Option<String>,
+    generation: u64,
+}
+
+impl CopiedCodeBlockState {
+    pub(crate) fn mark(&mut self, key: String) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.key = Some(key);
+        self.generation
+    }
+
+    pub(crate) fn clear_if_generation(&mut self, generation: u64) -> bool {
+        if self.generation == generation && self.key.is_some() {
+            self.key = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn active_key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.key = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum ShellAsyncEvent {
     InboxSnapshot(MultiInboxSnapshot),
+    ClearCopiedCodeBlock(u64),
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     TrayAction(TrayAction),
     NativeNotificationClicked(String),
@@ -506,13 +542,13 @@ pub(crate) enum ShellAsyncEvent {
     },
     ChatProjectsLoaded {
         profile_id: String,
-        req_seq: u64,
+        req_seq: RequestToken,
         result: Result<Vec<Project>, String>,
     },
     ChatConversationsLoaded {
         profile_id: String,
         project_id: String,
-        req_seq: u64,
+        req_seq: RequestToken,
         result: Result<Vec<Conversation>, String>,
     },
     ChatThreadLoaded {
@@ -525,24 +561,30 @@ pub(crate) enum ShellAsyncEvent {
         conversation_id: String,
         result: Result<i64, String>,
     },
+    ChatAgentUpdated {
+        profile_id: String,
+        conversation_id: String,
+        req_seq: RequestToken,
+        result: Result<Conversation, String>,
+    },
     ChatStopDone {
         profile_id: String,
         conversation_id: String,
         error: Option<String>,
     },
     ChatStreamEventReceived {
-        seq: u64,
+        seq: RequestToken,
         conversation_id: String,
         event: ChatStreamEvent,
     },
     ChatStreamDisconnected {
-        seq: u64,
+        seq: RequestToken,
         conversation_id: String,
     },
     ChatMainLoaded {
         profile_id: String,
         project_id: String,
-        req_seq: u64,
+        req_seq: RequestToken,
         target_conversation_id: Option<String>,
         result: Result<Conversation, String>,
     },
@@ -554,7 +596,7 @@ pub(crate) enum ShellAsyncEvent {
     ChatMemoryLoaded {
         profile_id: String,
         project_id: String,
-        req_seq: u64,
+        req_seq: RequestToken,
         result: Result<ProjectMemory, String>,
     },
     ChatMemorySaved {
@@ -565,24 +607,24 @@ pub(crate) enum ShellAsyncEvent {
     ChatFtsSearchLoaded {
         profile_id: String,
         project_id: String,
-        req_seq: u64,
+        req_seq: RequestToken,
         result: Result<ChatSearchResponse, String>,
     },
     ChatBtwSendDone {
         profile_id: String,
         project_id: String,
-        session_seq: u64,
+        session_seq: RequestToken,
         optimistic_id: i64,
         client: TpClient,
         result: Result<ChatBtwSendResponse, String>,
     },
     ChatBtwStreamEventReceived {
-        seq: u64,
+        seq: RequestToken,
         thread_id: String,
         event: ChatBtwStreamEvent,
     },
     ChatBtwStreamDisconnected {
-        seq: u64,
+        seq: RequestToken,
         thread_id: String,
     },
     ChatBtwStopDone {
@@ -593,7 +635,7 @@ pub(crate) enum ShellAsyncEvent {
     ChatBtwPromoteDone {
         profile_id: String,
         project_id: String,
-        session_seq: u64,
+        session_seq: RequestToken,
         message_id: i64,
         result: Result<ChatBtwPromoteResponse, String>,
     },
@@ -642,11 +684,12 @@ pub(crate) enum ShellAsyncEvent {
     },
     UsageLoaded {
         profile_id: String,
+        req_seq: RequestToken,
         result: Result<AgentUsage, String>,
     },
     TicketHistoryLoaded {
         profile_id: String,
-        req_seq: u64,
+        req_seq: RequestToken,
         result: Result<TicketHistoryDetail, String>,
     },
     BlockedActionDone {
@@ -691,7 +734,7 @@ pub(crate) enum ShellAsyncEvent {
     ChatArtifactPreviewContentLoaded {
         profile_id: String,
         conversation_id: Option<String>,
-        req_seq: u64,
+        req_seq: RequestToken,
         url: String,
         name: String,
         kind: HtmlArtifactKind,
@@ -702,7 +745,7 @@ pub(crate) enum ShellAsyncEvent {
     ChatArtifactBrowserPreviewReady {
         profile_id: String,
         conversation_id: Option<String>,
-        req_seq: u64,
+        req_seq: RequestToken,
         fallback_notice: Option<String>,
         result: Result<PathBuf, String>,
     },
@@ -760,7 +803,7 @@ pub(crate) enum ShellAsyncEvent {
     RoutineBuilderMessagesLoaded {
         profile_id: String,
         chat_id: String,
-        poll_seq: Option<u64>,
+        poll_seq: Option<RequestToken>,
         result: Result<RoutineBuilderMessagesResponse, String>,
     },
     RoutineBuilderSendDone {
@@ -931,6 +974,7 @@ pub struct DesktopShell {
     pub(crate) monitoring_state: MonitoringViewState,
     pub(crate) office_state: OfficeViewState,
     pub(crate) help_state: HelpViewState,
+    pub(crate) copied_code_block: CopiedCodeBlockState,
     pub(crate) global_settings_state: GlobalSettingsState,
     pub(crate) project_settings_state: ProjectSettingsState,
     dev_poll_abort: Option<tokio::task::AbortHandle>,
@@ -1529,6 +1573,7 @@ impl DesktopShell {
             monitoring_state: MonitoringViewState::new(),
             office_state: OfficeViewState::default(),
             help_state: HelpViewState::default(),
+            copied_code_block: CopiedCodeBlockState::default(),
             global_settings_state,
             project_settings_state,
             dev_poll_abort: None,
@@ -1651,6 +1696,11 @@ impl DesktopShell {
                 self.tray_controller.update_badge(&tray_summary);
                 self.inbox_snapshot = snap;
                 cx.notify();
+            }
+            ShellAsyncEvent::ClearCopiedCodeBlock(generation) => {
+                if self.copied_code_block.clear_if_generation(generation) {
+                    cx.notify();
+                }
             }
             ShellAsyncEvent::TrayAction(action) => match action {
                 TrayAction::Open => {
@@ -2133,6 +2183,33 @@ impl DesktopShell {
                 }
                 cx.notify();
             }
+            ShellAsyncEvent::ChatAgentUpdated {
+                profile_id,
+                conversation_id,
+                req_seq,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || !self.chat_state.agent_req.is_current(req_seq)
+                {
+                    return;
+                }
+                self.chat_state.agent_updating = false;
+                match result {
+                    Ok(updated) => {
+                        self.chat_state.agent_error = None;
+                        self.chat_state.apply_conversation_agent_updated(&updated);
+                    }
+                    Err(err) => {
+                        if self.chat_state.active_target_conversation_id()
+                            == Some(conversation_id.as_str())
+                        {
+                            self.chat_state.agent_error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            }
             ShellAsyncEvent::ChatStopDone {
                 profile_id,
                 conversation_id,
@@ -2162,7 +2239,7 @@ impl DesktopShell {
                 conversation_id,
                 event,
             } => {
-                if self.chat_state.stream_seq != seq
+                if !self.chat_state.stream.is_current(seq)
                     || self.chat_state.selected_conversation_id.as_deref()
                         != Some(conversation_id.as_str())
                 {
@@ -2215,7 +2292,7 @@ impl DesktopShell {
                 seq,
                 conversation_id,
             } => {
-                if self.chat_state.stream_seq != seq
+                if !self.chat_state.stream.is_current(seq)
                     || self.chat_state.selected_conversation_id.as_deref()
                         != Some(conversation_id.as_str())
                 {
@@ -2237,7 +2314,7 @@ impl DesktopShell {
             } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str())
                     || self.chat_state.selected_project_id.as_deref() != Some(project_id.as_str())
-                    || self.chat_state.main_req_seq != req_seq
+                    || !self.chat_state.main_req.is_current(req_seq)
                 {
                     return;
                 }
@@ -2320,7 +2397,7 @@ impl DesktopShell {
                     || !self.chat_state.memory_modal.open
                     || self.chat_state.memory_modal.project_id.as_deref()
                         != Some(project_id.as_str())
-                    || self.chat_state.memory_modal.req_seq != req_seq
+                    || !self.chat_state.memory_modal.req.is_current(req_seq)
                 {
                     return;
                 }
@@ -2382,7 +2459,7 @@ impl DesktopShell {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str())
                     || self.chat_state.search_modal.project_id.as_deref()
                         != Some(project_id.as_str())
-                    || self.chat_state.search_modal.req_seq != req_seq
+                    || !self.chat_state.search_modal.req.is_current(req_seq)
                 {
                     return;
                 }
@@ -2410,7 +2487,7 @@ impl DesktopShell {
                 let is_current = self.active_profile_id.as_deref() == Some(profile_id.as_str())
                     && self.chat_state.btw.open
                     && self.chat_state.btw.project_id.as_deref() == Some(project_id.as_str())
-                    && self.chat_state.btw.session_seq == session_seq;
+                    && self.chat_state.btw.session.is_current(session_seq);
                 if !is_current {
                     if let Ok(res) = result {
                         let orphan_tid = res.thread_id;
@@ -2456,7 +2533,7 @@ impl DesktopShell {
                 thread_id,
                 event,
             } => {
-                if self.chat_state.btw.stream_seq != seq
+                if !self.chat_state.btw.stream.is_current(seq)
                     || self.chat_state.btw.thread_id.as_deref() != Some(thread_id.as_str())
                 {
                     return;
@@ -2513,7 +2590,7 @@ impl DesktopShell {
                 cx.notify();
             }
             ShellAsyncEvent::ChatBtwStreamDisconnected { seq, thread_id } => {
-                if self.chat_state.btw.stream_seq != seq
+                if !self.chat_state.btw.stream.is_current(seq)
                     || self.chat_state.btw.thread_id.as_deref() != Some(thread_id.as_str())
                 {
                     return;
@@ -2557,7 +2634,7 @@ impl DesktopShell {
                 }
                 let same_btw_session = self.chat_state.btw.project_id.as_deref()
                     == Some(project_id.as_str())
-                    && self.chat_state.btw.session_seq == session_seq;
+                    && self.chat_state.btw.session.is_current(session_seq);
                 if same_btw_session {
                     self.chat_state.btw.promoting_message_id = None;
                 }
@@ -2849,17 +2926,21 @@ impl DesktopShell {
                 }
                 cx.notify();
             }
-            ShellAsyncEvent::UsageLoaded { profile_id, result } => {
-                if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
-                    return;
+            ShellAsyncEvent::UsageLoaded {
+                profile_id,
+                req_seq,
+                result,
+            } => {
+                let updated = if self.store.get(&profile_id).is_some() {
+                    self.usage_state
+                        .finish_load(profile_id.clone(), req_seq, result)
+                } else {
+                    self.usage_state.remove_profile(&profile_id);
+                    false
+                };
+                if updated && self.active_profile_id.as_deref() == Some(profile_id.as_str()) {
+                    cx.notify();
                 }
-                self.usage_state.loading = false;
-                self.usage_state.loaded_profile_id = Some(profile_id);
-                self.usage_state.last_fetched_at = Some(std::time::Instant::now());
-                if let Ok(usage) = result {
-                    self.usage_state.usage = Some(usage);
-                }
-                cx.notify();
             }
             ShellAsyncEvent::TicketHistoryLoaded {
                 profile_id,
@@ -2867,7 +2948,7 @@ impl DesktopShell {
                 result,
             } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str())
-                    || self.blocked_state.history_req_seq != req_seq
+                    || !self.blocked_state.history_req.is_current(req_seq)
                 {
                     return;
                 }
@@ -3509,7 +3590,7 @@ impl DesktopShell {
                     return;
                 }
                 if let Some(seq) = poll_seq
-                    && seq != self.automations_state.builder_poll_seq
+                    && !self.automations_state.builder_poll_req.is_current(seq)
                 {
                     return;
                 }
@@ -4245,7 +4326,9 @@ impl DesktopShell {
         self.tickets_state.reset_for_profile_switch();
         self.blocked_state.reset_for_profile_switch();
         self.palette_state.reset();
-        self.usage_state.reset_for_profile_switch();
+        if let Some(deleted_id) = deleted_profile_id {
+            self.usage_state.remove_profile(deleted_id);
+        }
         self.cleanup_btw_thread_on_server();
         self.webview_preview.close(cx);
         let composer_text = self.chat_composer_input.read(cx).value().to_string();
@@ -4268,6 +4351,7 @@ impl DesktopShell {
         self.monitoring_state.reset_for_profile_switch();
         self.office_state.reset_for_profile_switch();
         self.help_state.reset_for_profile_switch();
+        self.copied_code_block.reset();
         self.global_settings_state.reset_for_profile_switch();
         self.project_settings_state.reset_for_profile_switch();
         self.monitoring_log_search_input
@@ -4488,6 +4572,9 @@ impl DesktopShell {
         self.sync_dev_server_poll();
         if profile_id.is_some() {
             self.load_projects(None, None, false, cx);
+            if self.usage_state.should_refresh(profile_id) {
+                self.load_agent_usage(cx);
+            }
             if reload_active_route {
                 self.reload_active_route_data(cx);
             }
@@ -4913,7 +5000,7 @@ impl DesktopShell {
             return;
         };
         let normalized = probe_start.normalized_url;
-        let seq = probe_start.seq;
+        let probe_token = probe_start.token;
         let existing_token = probe_start.existing_token;
         self.url_input.update(cx, |input, cx| {
             input.set_value(normalized.clone(), window, cx)
@@ -4936,9 +5023,12 @@ impl DesktopShell {
                 let Some(modal) = shell.modal.as_mut() else {
                     return;
                 };
-                if modal.instance_id != modal_id || modal.probe_seq != seq {
+                if modal.instance_id != modal_id {
                     return;
                 }
+                let Some(meta) = modal.probe_slot.finish(probe_token) else {
+                    return;
+                };
                 match result {
                     Ok(outcome) => {
                         if outcome.token_cleared {
@@ -4969,18 +5059,13 @@ impl DesktopShell {
                                 local_no_auth: outcome.local_no_auth,
                             };
                         }
-                        if save_after {
-                            if outcome.token_cleared {
-                                modal.saving = false;
-                            } else {
-                                shell.finish_save_modal_profile(&outcome.url, window, cx);
-                            }
+                        if meta.save_after && !outcome.token_cleared {
+                            shell.finish_save_modal_profile(&outcome.url, window, cx);
                         }
                     }
                     Err(msg) => {
                         modal.probe = ProbeState::Error(msg.clone());
-                        modal.saving = false;
-                        if save_after {
+                        if meta.save_after {
                             modal.save_error = Some(msg);
                         }
                     }
@@ -5006,9 +5091,8 @@ impl DesktopShell {
         };
         modal.url = normalized.clone();
         modal.abort_polling();
-        modal.device_seq = modal.device_seq.wrapping_add(1);
         let modal_id = modal.instance_id;
-        let device_seq = modal.device_seq;
+        let device_token = modal.device_req.begin();
         modal.device = DeviceFlowState::Starting;
         self.url_input.update(cx, |input, cx| {
             input.set_value(normalized.clone(), window, cx)
@@ -5043,7 +5127,7 @@ impl DesktopShell {
                     return;
                 };
                 if modal.instance_id != modal_id
-                    || modal.device_seq != device_seq
+                    || !modal.device_req.is_current(device_token)
                     || modal.url != base_url_for_poll
                 {
                     return;
@@ -5172,6 +5256,9 @@ impl DesktopShell {
                 self.active_profile_id = Some(saved.id.clone());
                 self.refresh_cached_profile_inputs();
                 self.sync_hub_profiles();
+                if url_changed || modal.token_modified {
+                    self.usage_state.remove_profile(&saved.id);
+                }
                 self.activate_profile_session(
                     Some(&saved.id),
                     changed_profile || url_changed,
@@ -5183,7 +5270,6 @@ impl DesktopShell {
                 window.focus(&self.focus_handle, cx);
             }
             Err(err) => {
-                modal.saving = false;
                 modal.save_error = Some(err.to_string());
                 self.modal = Some(modal);
             }
@@ -5224,6 +5310,7 @@ impl DesktopShell {
             );
         } else {
             self.chat_state.drafts.remove_profile(&editing_id);
+            self.usage_state.remove_profile(&editing_id);
         }
         cx.notify();
     }
@@ -5893,6 +5980,7 @@ impl DesktopShell {
         target_conversation_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_chat_agent_catalog_loaded(cx);
         let Some(active_id) = self.active_profile_id.clone() else {
             return;
         };
@@ -5928,6 +6016,7 @@ impl DesktopShell {
 
     pub(crate) fn refresh_chat_view(&mut self, cx: &mut Context<Self>) {
         self.refresh_active_profile_meta();
+        self.ensure_chat_agent_catalog_loaded(cx);
         let (route_pid, route_cid) = match &self.route {
             NavRoute::Project {
                 project_id,
@@ -6044,6 +6133,7 @@ impl DesktopShell {
     ) {
         self.chat_state.pending_projects_target = None;
         self.chat_state.pending_conversation_target = target_conversation_id.clone();
+        self.ensure_chat_agent_catalog_loaded(cx);
         let changed = self.chat_state.selected_project_id.as_deref() != Some(project_id.as_str());
         if changed {
             self.cleanup_btw_thread_on_server();
@@ -6053,6 +6143,10 @@ impl DesktopShell {
             self.chat_state.archive_modal_open = false;
             self.chat_state.resetting = false;
             self.chat_state.reset_notice = None;
+            self.chat_state.agent_req.invalidate();
+            self.chat_state.agent_updating = false;
+            self.chat_state.agent_error = None;
+            self.chat_state.agent_picker_open = false;
             self.chat_state.abort_stream();
             self.chat_state.clear_transient_ui();
             self.webview_preview.cancel_pending_open();
@@ -6104,8 +6198,7 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        self.chat_state.main_req_seq = self.chat_state.main_req_seq.wrapping_add(1);
-        let req_seq = self.chat_state.main_req_seq;
+        let req_seq = self.chat_state.main_req.begin();
         let tx = self.event_tx.clone();
         let pid = project_id.clone();
         self.runtime.spawn(async move {
@@ -6202,9 +6295,7 @@ impl DesktopShell {
         };
         self.chat_state.memory_modal.open = true;
         self.chat_state.memory_modal.project_id = Some(project_id.clone());
-        self.chat_state.memory_modal.req_seq =
-            self.chat_state.memory_modal.req_seq.wrapping_add(1);
-        let req_seq = self.chat_state.memory_modal.req_seq;
+        let req_seq = self.chat_state.memory_modal.req.begin();
         self.chat_state.memory_modal.loading = true;
         self.chat_state.memory_modal.loaded = false;
         self.chat_state.memory_modal.saving = false;
@@ -6320,9 +6411,7 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        self.chat_state.search_modal.req_seq =
-            self.chat_state.search_modal.req_seq.wrapping_add(1);
-        let req_seq = self.chat_state.search_modal.req_seq;
+        let req_seq = self.chat_state.search_modal.req.begin();
         self.chat_state.search_modal.loading = true;
         self.chat_state.search_modal.error = None;
         let tx = self.event_tx.clone();
@@ -6440,7 +6529,7 @@ impl DesktopShell {
             return;
         };
         let thread_id = self.chat_state.btw.thread_id.clone();
-        let session_seq = self.chat_state.btw.session_seq;
+        let session_seq = self.chat_state.btw.session.current();
         self.chat_state.btw.open = true;
         self.chat_state.btw.project_id = Some(project_id.clone());
         self.chat_state.btw.sending = true;
@@ -6485,8 +6574,7 @@ impl DesktopShell {
         let Ok((_, client)) = self.active_client() else {
             return;
         };
-        self.chat_state.btw.abort_stream();
-        let seq = self.chat_state.btw.stream_seq;
+        let seq = self.chat_state.btw.begin_stream();
         self.chat_state.btw.live_turn = Some(initial);
         let tx = self.event_tx.clone();
         let tid = thread_id.clone();
@@ -6577,7 +6665,7 @@ impl DesktopShell {
             text: None,
             mode: Some("append".to_string()),
         };
-        let session_seq = self.chat_state.btw.session_seq;
+        let session_seq = self.chat_state.btw.session.current();
         let tx = self.event_tx.clone();
         let pid = project_id.clone();
         self.runtime.spawn(async move {
@@ -6666,6 +6754,8 @@ impl DesktopShell {
         if changed {
             self.chat_state.abort_stream();
             self.chat_state.clear_transient_ui();
+            self.chat_state.agent_req.invalidate();
+            self.chat_state.agent_updating = false;
             self.webview_preview.cancel_pending_open();
             self.chat_state.selected_conversation_id = Some(conversation_id.clone());
             self.chat_state.thread = None;
@@ -6729,6 +6819,118 @@ impl DesktopShell {
             self.chat_state.send_error = None;
             cx.notify();
         }
+    }
+
+    fn ensure_chat_agent_catalog_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.global_settings_state.config.is_none() && !self.global_settings_state.loading {
+            self.load_global_config(cx);
+        }
+        if self.global_settings_state.agent_models.is_none()
+            && !self.global_settings_state.agent_models_loading
+        {
+            self.load_agent_models(false, cx);
+        }
+    }
+
+    pub(crate) fn toggle_chat_agent_picker(&mut self, cx: &mut Context<Self>) {
+        if !self.chat_state.agent_picker_open {
+            if !self.chat_state.can_change_agent() {
+                return;
+            }
+            self.ensure_chat_agent_catalog_loaded(cx);
+            self.chat_state.agent_error = None;
+            self.chat_state.agent_picker_open = true;
+        } else {
+            self.chat_state.agent_picker_open = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_chat_agent_tool(&mut self, tool: Option<String>, cx: &mut Context<Self>) {
+        let next = chat_agent_select_tool(tool.as_deref());
+        self.apply_chat_agent_selection(next, cx);
+    }
+
+    pub(crate) fn select_chat_agent_model(
+        &mut self,
+        model: Option<String>,
+        valid_efforts: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let global_conf = self
+            .global_settings_state
+            .config
+            .as_ref()
+            .map(|c| &c.config.global);
+        let current_override = self.chat_state.active_agent_override();
+        let effective = self.chat_state.effective_chat_agent(global_conf);
+        let next = chat_agent_select_model(
+            current_override.as_ref(),
+            &effective,
+            model.as_deref(),
+            &valid_efforts,
+        );
+        self.apply_chat_agent_selection(next, cx);
+    }
+
+    pub(crate) fn select_chat_agent_effort(
+        &mut self,
+        effort: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let global_conf = self
+            .global_settings_state
+            .config
+            .as_ref()
+            .map(|c| &c.config.global);
+        let current_override = self.chat_state.active_agent_override();
+        let effective = self.chat_state.effective_chat_agent(global_conf);
+        let next = chat_agent_select_effort(current_override.as_ref(), &effective, effort.as_deref());
+        self.apply_chat_agent_selection(next, cx);
+    }
+
+    fn apply_chat_agent_selection(&mut self, next_agent: Option<AgentConf>, cx: &mut Context<Self>) {
+        if !self.chat_state.can_change_agent() {
+            return;
+        }
+        let Some(project_id) = self.chat_state.selected_project_id.clone() else {
+            return;
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let target_cid = self
+            .chat_state
+            .active_target_conversation_id()
+            .map(str::to_string);
+
+        if let Some(cid) = target_cid {
+            let req_seq = self.chat_state.agent_req.begin();
+            self.chat_state.agent_updating = true;
+            self.chat_state.agent_error = None;
+            let tx = self.event_tx.clone();
+            let cid_req = cid.clone();
+            let pid_req = project_id.clone();
+            self.runtime.spawn(async move {
+                let result = client
+                    .set_chat_agent(Some(&cid_req), Some(&pid_req), next_agent.as_ref())
+                    .await
+                    .map(|r| r.conversation)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(ShellAsyncEvent::ChatAgentUpdated {
+                    profile_id,
+                    conversation_id: cid_req,
+                    req_seq,
+                    result,
+                });
+            });
+        } else {
+            self.sync_active_chat_draft_state(cx);
+            let key = ChatDraftKey::new_draft(&profile_id, &project_id);
+            self.chat_state.drafts.set_selected_agent(key, next_agent);
+            self.chat_state.agent_error = None;
+        }
+        cx.notify();
     }
 
     pub(crate) fn submit_chat_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6824,6 +7026,7 @@ impl DesktopShell {
         );
         self.chat_state.drafts.mark_sending(send_key.clone());
         self.chat_state.send_error = None;
+        self.chat_state.agent_picker_open = false;
 
         if let Some(cid) = target_cid {
             let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<i64, String>>();
@@ -6871,12 +7074,17 @@ impl DesktopShell {
             cx.notify();
         } else {
             let selected_repo = self.chat_state.active_new_draft_repo();
+            let selected_agent = self.chat_state.active_new_draft_agent();
             let (done_tx, done_rx) =
                 tokio::sync::oneshot::channel::<Result<(String, Result<i64, String>), String>>();
             let pid_req = project_id.clone();
             self.runtime.spawn(async move {
                 let outcome = match client
-                    .create_conversation(&pid_req, selected_repo.as_deref())
+                    .create_conversation_with_agent(
+                        &pid_req,
+                        selected_repo.as_deref(),
+                        selected_agent.as_ref(),
+                    )
                     .await
                 {
                     Ok(created) => {
@@ -7031,8 +7239,7 @@ impl DesktopShell {
         let Ok((_, client)) = self.active_client() else {
             return;
         };
-        self.chat_state.abort_stream();
-        let seq = self.chat_state.stream_seq;
+        let seq = self.chat_state.begin_stream();
         self.chat_state.live_turn = Some(initial);
         let tx = self.event_tx.clone();
         let cid = conversation_id.clone();
@@ -7412,17 +7619,20 @@ impl DesktopShell {
     }
 
     pub(crate) fn load_agent_usage(&mut self, cx: &mut Context<Self>) {
-        if self.usage_state.loading {
-            return;
-        }
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        self.usage_state.loading = true;
+        let Some(req_seq) = self.usage_state.begin_load(&profile_id) else {
+            return;
+        };
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
             let result = client.fetch_agent_usage().await.map_err(|e| e.to_string());
-            let _ = tx.send(ShellAsyncEvent::UsageLoaded { profile_id, result });
+            let _ = tx.send(ShellAsyncEvent::UsageLoaded {
+                profile_id,
+                req_seq,
+                result,
+            });
         });
         cx.notify();
     }
@@ -7618,8 +7828,7 @@ impl DesktopShell {
         };
         let Some(project_id) = self.resolve_selected_blocked_project_id() else {
             self.blocked_state.selected_project_id = None;
-            self.blocked_state.history_req_seq =
-                self.blocked_state.history_req_seq.wrapping_add(1);
+            self.blocked_state.history_req.invalidate();
             self.blocked_state.loading = false;
             self.blocked_state.history = None;
             self.blocked_state.error = None;
@@ -7630,8 +7839,7 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        self.blocked_state.history_req_seq = self.blocked_state.history_req_seq.wrapping_add(1);
-        let req_seq = self.blocked_state.history_req_seq;
+        let req_seq = self.blocked_state.history_req.begin();
         self.blocked_state.loading = true;
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
@@ -7983,11 +8191,27 @@ impl DesktopShell {
             && !self.more_menu_open
             && self.modal.is_none()
             && !self.compat_modal_open
-            && self.chat_state.image_viewer.is_none()
-            && !self.chat_state.memory_modal.open
-            && !self.chat_state.search_modal.open
-            && !self.chat_state.archive_modal_open
-            && self.chat_state.can_send()
+            && self.chat_state.can_accept_file_drop()
+    }
+
+    pub(crate) fn can_handle_chat_file_drop(&self) -> bool {
+        self.can_handle_chat_clipboard_paste()
+    }
+
+    pub(crate) fn handle_chat_dropped_paths(
+        &mut self,
+        paths: &ExternalPaths,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_handle_chat_file_drop() {
+            return false;
+        }
+        let files: Vec<PathBuf> = paths.paths().to_vec();
+        if files.is_empty() {
+            return false;
+        }
+        self.add_chat_draft_paths(files, cx);
+        true
     }
 
     fn apply_chat_clipboard_item(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
@@ -8037,17 +8261,23 @@ impl DesktopShell {
         }
     }
 
-    pub(crate) fn paste_chat_clipboard_attachments(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = cx.read_from_clipboard() else {
-            self.chat_state.send_error = Some("클립보드가 비어 있어요.".to_string());
-            cx.notify();
-            return;
-        };
-        if !self.apply_chat_clipboard_item(&item, cx) {
-            self.chat_state.send_error =
-                Some("클립보드에 이미지나 파일이 없어요.".to_string());
-            cx.notify();
-        }
+    pub(crate) fn copy_code_block(
+        &mut self,
+        key: String,
+        code: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        let generation = self.copied_code_block.mark(key);
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(
+                CODE_BLOCK_COPY_FEEDBACK_SECS,
+            ))
+            .await;
+            let _ = tx.send(ShellAsyncEvent::ClearCopiedCodeBlock(generation));
+        });
+        cx.notify();
     }
 
     fn add_chat_draft_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -8462,7 +8692,7 @@ impl DesktopShell {
         &mut self,
         profile_id: String,
         conversation_id: Option<String>,
-        req_seq: u64,
+        req_seq: RequestToken,
         name: String,
         kind: HtmlArtifactKind,
         source: String,
@@ -8517,7 +8747,7 @@ impl DesktopShell {
         &self,
         profile_id: String,
         conversation_id: Option<String>,
-        req_seq: u64,
+        req_seq: RequestToken,
         name: String,
         kind: HtmlArtifactKind,
         source: String,
@@ -9069,9 +9299,7 @@ impl DesktopShell {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
         };
-        self.automations_state.builder_poll_seq =
-            self.automations_state.builder_poll_seq.wrapping_add(1);
-        let seq = self.automations_state.builder_poll_seq;
+        let seq = self.automations_state.builder_poll_req.begin();
         let tx = self.event_tx.clone();
         let cid = chat_id.clone();
         self.runtime.spawn(async move {
@@ -10874,10 +11102,11 @@ impl DesktopShell {
                     .child(projects_section),
             )
             .when_some(
-                self.usage_state
-                    .usage
-                    .as_ref()
-                    .and_then(|u| render_usage_card(u, &palette)),
+                render_usage_card_section(
+                    &self.usage_state,
+                    self.active_profile_id.as_deref(),
+                    &palette,
+                ),
                 |col, card| col.child(card),
             )
             .child(render_sidebar_footer(
@@ -12615,6 +12844,35 @@ mod tests {
         assert_eq!(drafts[1].bytes, vec![4, 5]);
         assert!(drafts[1].is_image);
         assert_eq!(paths, vec![PathBuf::from("/tmp/doc.pdf")]);
+    }
+
+    #[test]
+    fn copied_code_block_state_tracks_active_key_and_ignores_stale_clear() {
+        let mut state = CopiedCodeBlockState::default();
+        assert_eq!(state.active_key(), None);
+        assert!(!state.clear_if_generation(0));
+
+        let gen1 = state.mark("chat-msg-0".to_string());
+        assert_eq!(state.active_key(), Some("chat-msg-0"));
+
+        let gen2 = state.mark("help-code-0-cli-1".to_string());
+        assert_ne!(gen1, gen2);
+        assert_eq!(state.active_key(), Some("help-code-0-cli-1"));
+
+        // Stale timer from the first copy must not clear the newer state.
+        assert!(!state.clear_if_generation(gen1));
+        assert_eq!(state.active_key(), Some("help-code-0-cli-1"));
+
+        // Matching timer clears the active key once.
+        assert!(state.clear_if_generation(gen2));
+        assert_eq!(state.active_key(), None);
+        assert!(!state.clear_if_generation(gen2));
+
+        // Reset invalidates pending generations.
+        let gen3 = state.mark("chat-live-0".to_string());
+        state.reset();
+        assert_eq!(state.active_key(), None);
+        assert!(!state.clear_if_generation(gen3));
     }
 
     #[test]

@@ -332,7 +332,7 @@ class AgentFallbackTest(unittest.TestCase):
             ],
             actor="test",
         )
-        ident = chat.create("demo", "demo")
+        ident = chat.create("demo", "demo", agent={"tool": "claude"})
         self.con.execute(
             "UPDATE chat_conversations SET tool='claude', session='sess-abc' WHERE id=?",
             (ident,),

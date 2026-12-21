@@ -13,6 +13,7 @@ import test_lan
 
 from ticket_pilot import accounts, antigravity as AGY, chat, runner
 from ticket_pilot import secrets as tp_secrets
+from ticket_pilot.http_api import connections
 from ticket_pilot.storage import config_io
 from ticket_pilot.storage import db as storage_db
 from ticket_pilot.storage import records
@@ -126,6 +127,8 @@ class TestAntigravity(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         self.addCleanup(accounts.cancel, "agy")
+        connections.clear_agent_usage_cache()
+        self.addCleanup(connections.clear_agent_usage_cache)
 
     def test_accounts_usage_and_logout_via_http(self):
         test_lan.LanTest.setUp(self)
@@ -154,9 +157,11 @@ class TestAntigravity(unittest.TestCase):
                          {"name": "Five Hour Limit", "remaining": 0, "reset_at": None, "used": 100})
         self.work.joinpath("agy-login").unlink()
         _, body, _ = self.call("GET", "/api/agents/usage", ip="127.0.0.1")
+        self.assertEqual(set(body), {"codex", "agy"})
+        _, body, _ = self.call("GET", "/api/agents/usage?refresh=1", ip="127.0.0.1")
         self.assertEqual(list(body), ["codex"])
         self.work.joinpath("auth.json").unlink()
-        _, body, _ = self.call("GET", "/api/agents/usage", ip="127.0.0.1")
+        _, body, _ = self.call("GET", "/api/agents/usage?refresh=1", ip="127.0.0.1")
         self.assertEqual(body, {})
 
     def test_api_key_verification_model_catalog_and_disconnect(self):
@@ -210,6 +215,70 @@ class TestAntigravity(unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertEqual(calls, 3)
 
+    def test_agent_usage_cache_hit_ttl_refresh_and_auth_invalidation(self):
+        test_lan.LanTest.setUp(self)
+        self.work.joinpath("agy-login").write_text("neon")
+        detect_calls: list[bool] = []
+        usage_calls = 0
+        real_detect = accounts.detect
+        real_usage = AGY.usage
+
+        def counting_detect(*, versions: bool = True, refresh: bool = False):
+            detect_calls.append(refresh)
+            return real_detect(versions=versions, refresh=refresh)
+
+        def counting_usage(exe: str, method: str):
+            nonlocal usage_calls
+            usage_calls += 1
+            return real_usage(exe, method)
+
+        now_t = [1000.0]
+        with mock.patch.object(connections.A, "detect", side_effect=counting_detect), \
+                mock.patch.object(connections.AGY, "usage", side_effect=counting_usage), \
+                mock.patch.object(connections.time, "monotonic", side_effect=lambda: now_t[0]):
+            st, body1, _ = self.call("GET", "/api/agents/usage", ip="127.0.0.1")
+            self.assertEqual(st, 200)
+            self.assertIn("agy", body1)
+            self.assertEqual(detect_calls, [False])
+            self.assertEqual(usage_calls, 1)
+
+            # Warm cache hit: neither A.detect nor AGY.usage is invoked again.
+            st, body2, _ = self.call("GET", "/api/agents/usage", ip="127.0.0.1")
+            self.assertEqual(st, 200)
+            self.assertEqual(body2, body1)
+            self.assertEqual(detect_calls, [False])
+            self.assertEqual(usage_calls, 1)
+
+            # Explicit ?refresh=1 forces A.detect(..., refresh=True) and AGY.usage.
+            st, body3, _ = self.call("GET", "/api/agents/usage?refresh=1", ip="127.0.0.1")
+            self.assertEqual(st, 200)
+            self.assertEqual(body3, body1)
+            self.assertEqual(detect_calls, [False, True])
+            self.assertEqual(usage_calls, 2)
+
+            # Advancing past TTL expires the cache and triggers a fresh lookup (with refresh=False).
+            now_t[0] += connections.AGENT_USAGE_TTL_S + 1.0
+            st, body4, _ = self.call("GET", "/api/agents/usage", ip="127.0.0.1")
+            self.assertEqual(st, 200)
+            self.assertEqual(body4, body1)
+            self.assertEqual(detect_calls, [False, True, False])
+            self.assertEqual(usage_calls, 3)
+
+            # Saving an API key invalidates the usage cache immediately.
+            api_reply = {"models": [{"name": "models/gemini-4-neon", "supportedGenerationMethods": ["generateContent"]}]}
+            with mock.patch.object(AGY.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(api_reply).encode())):
+                self.assertEqual(self.call("POST", "/api/agents/agy/apikey", {"key": KEY}, ip="127.0.0.1")[0], 200)
+            st, body5, _ = self.call("GET", "/api/agents/usage", ip="127.0.0.1")
+            self.assertEqual((st, body5), (200, {"agy": {"error": "unsupported_auth"}}))
+            self.assertEqual(len(detect_calls), 4)
+
+            # Logging out invalidates the usage cache immediately as well.
+            self.work.joinpath("agy-login").unlink()
+            self.assertEqual(self.call("POST", "/api/agents/agy/logout", {}, ip="127.0.0.1")[0], 200)
+            st, body6, _ = self.call("GET", "/api/agents/usage", ip="127.0.0.1")
+            self.assertEqual((st, body6), (200, {}))
+            self.assertEqual(len(detect_calls), 5)
+
     def wait_for(self, handle):
         end = time.monotonic() + 5
         while time.monotonic() < end:
@@ -240,8 +309,8 @@ class TestAntigravity(unittest.TestCase):
         con.executescript(schema.SCHEMA)
         storage_db._migrate(con)
         agent = {"tool": "agy", "model": NEON}
-        config = {**config_io.DEFAULT_SETTINGS, "agents": dict.fromkeys(("work", "review"), agent)}
-        pm = {"repos": {"r": {"path": str(self.work), "agent": agent}}, "projects": [
+        config = {**config_io.DEFAULT_SETTINGS, "agents": dict.fromkeys(("work", "review", "chat"), agent)}
+        pm = {"repos": {"r": {"path": str(self.work)}}, "projects": [
             {"id": "p", "name": "Project", "source": "none", "repos": [{"repo": "r", "default": True}]}]}
         with mock.patch.object(runner, "settings", return_value=config), mock.patch.object(chat, "db", return_value=con), \
                 mock.patch.object(chat, "project_map", return_value=pm), \

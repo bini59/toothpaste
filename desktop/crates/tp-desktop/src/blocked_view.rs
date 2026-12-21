@@ -15,8 +15,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, rems,
 };
 use tp_core::{
-    DROPPABLE_STAGES, DashboardState, ParsedTicketHistory, Project, ServerProfile, Ticket,
-    TimelineEntry, blocked_tickets_for_scope, pending_reply_record_id,
+    DROPPABLE_STAGES, DashboardState, ParsedTicketHistory, Project, RequestSeq, ServerProfile,
+    Ticket, TimelineEntry, blocked_tickets_for_scope, pending_reply_record_id,
     resolve_ticket_project_id, stage_meta, ticket_in_project, timeline_kind_label, verdict_meta,
 };
 
@@ -24,7 +24,7 @@ use tp_core::{
 pub struct BlockedViewState {
     pub selected_gid: Option<String>,
     pub selected_project_id: Option<String>,
-    pub history_req_seq: u64,
+    pub history_req: RequestSeq,
     pub history: Option<ParsedTicketHistory>,
     pub loading: bool,
     pub error: Option<String>,
@@ -38,7 +38,7 @@ impl BlockedViewState {
     pub fn clear_selection(&mut self) {
         self.selected_gid = None;
         self.selected_project_id = None;
-        self.history_req_seq = self.history_req_seq.wrapping_add(1);
+        self.history_req.invalidate();
         self.history = None;
         self.loading = false;
         self.error = None;
@@ -1371,18 +1371,18 @@ mod tests {
         let mut state = BlockedViewState {
             selected_gid: Some("1".to_string()),
             selected_project_id: Some("proj-a".to_string()),
-            history_req_seq: 4,
             loading: true,
             error: Some("err".to_string()),
             confirm_drop_gid: Some("1".to_string()),
             ..Default::default()
         };
+        let token = state.history_req.begin();
         state.expanded_review_entries.insert("e1".to_string());
         state.clear_selection();
 
         assert!(state.selected_gid.is_none());
         assert!(state.selected_project_id.is_none());
-        assert_eq!(state.history_req_seq, 5);
+        assert!(!state.history_req.is_current(token));
         assert!(!state.loading);
         assert!(state.error.is_none());
         assert!(state.confirm_drop_gid.is_none());

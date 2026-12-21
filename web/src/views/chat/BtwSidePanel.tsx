@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef } from "react";
-import { BookmarkPlus, Check, Square, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { BookmarkPlus, Check, Paperclip, Square, X } from "lucide-react";
 import { ago } from "../../lib";
 import type { Project } from "../../types";
-import { Badge, Button } from "../../ui";
+import { Badge, Button, cn } from "../../ui";
+import { hasDraggedFiles, hasOpenModalDialog, isLeavingDropZone } from "./chatHelpers";
 import { createChatScrollTracker } from "./chatScroll";
-import { Composer } from "./Composer";
+import { Composer, type ComposerHandle } from "./Composer";
 import { AgentBubble, PendingMessage, StreamingMessage, UserBubble } from "./Messages";
 import type { BtwController } from "./useBtw";
 
@@ -16,6 +17,13 @@ export interface BtwSidePanelProps {
 export function BtwSidePanel({ project, btw }: BtwSidePanelProps) {
   const scrollerRef = useRef<HTMLDivElement>(null);
   const scrollTracker = useRef(createChatScrollTracker());
+  const composerRef = useRef<ComposerHandle>(null);
+  const [dragOver, setDragOver] = useState(false);
+
+  const composerLocked = !btw.open || btw.running || !project.path_ok || btw.sending !== null;
+  useEffect(() => {
+    if (composerLocked) setDragOver(false);
+  }, [composerLocked]);
 
   useEffect(() => {
     if (!btw.open) return;
@@ -69,10 +77,47 @@ export function BtwSidePanel({ project, btw }: BtwSidePanelProps) {
 
   if (!btw.open) return null;
 
+  const showDropHighlight = dragOver && !composerLocked;
+
+  const handleDragOver = (e: DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    if (composerLocked || hasOpenModalDialog()) {
+      e.dataTransfer.dropEffect = "none";
+      setDragOver(false);
+      return;
+    }
+    e.dataTransfer.dropEffect = "copy";
+    setDragOver(true);
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLElement>) => {
+    if (isLeavingDropZone(e.currentTarget, e.relatedTarget)) {
+      setDragOver(false);
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    setDragOver(false);
+    if (composerLocked || hasOpenModalDialog()) return;
+    if (e.dataTransfer.files.length > 0) {
+      composerRef.current?.dropFiles(e.dataTransfer.files);
+    }
+  };
+
   return (
     <aside
       aria-label="/btw 임시 사이드 패널"
-      className="flex min-h-0 w-full shrink-0 flex-col border-l border-border bg-surface lg:w-[400px] xl:w-[440px] max-lg:fixed max-lg:inset-y-0 max-lg:right-0 max-lg:z-40 max-lg:max-w-md max-lg:shadow-2xl"
+      data-btw-drop-zone="true"
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className={cn(
+        "relative flex min-h-0 w-full shrink-0 flex-col border-l border-border bg-surface transition-colors lg:w-[400px] xl:w-[440px] max-lg:fixed max-lg:inset-y-0 max-lg:right-0 max-lg:z-40 max-lg:max-w-md max-lg:shadow-2xl",
+        showDropHighlight && "bg-primary-50",
+      )}
     >
       <header className="flex items-center justify-between gap-2 border-b border-border px-3 py-2.5">
         <div className="flex min-w-0 items-center gap-1.5">
@@ -178,11 +223,27 @@ export function BtwSidePanel({ project, btw }: BtwSidePanelProps) {
       )}
 
       <Composer
+        ref={composerRef}
         disabled={btw.running || !project.path_ok}
         busy={btw.sending !== null}
         onSend={btw.send}
+        dropHandledByParent
         placeholder={btw.running ? "임시 답을 기다리는 중이에요" : "임시 질문 입력 (Enter 보내기 · Esc 닫기)"}
       />
+
+      {showDropHighlight && (
+        <div
+          aria-hidden="true"
+          data-btw-drop-overlay="true"
+          className="pointer-events-none absolute inset-2 z-20 flex items-center justify-center rounded-xl border-2 border-dashed border-primary"
+        >
+          <div className="absolute inset-0 rounded-[10px] bg-primary-50 opacity-75" />
+          <div className="relative flex items-center gap-2 rounded-lg border border-primary-200 bg-surface px-4 py-2.5 text-sm font-semibold text-primary-700 shadow-sm">
+            <Paperclip className="h-4 w-4" />
+            <span>파일이나 이미지를 놓으면 첨부돼요</span>
+          </div>
+        </div>
+      )}
     </aside>
   );
 }

@@ -123,7 +123,7 @@ export type GlobalConf = Record<string, unknown> & {
   max_active_runs: number;
   agent: string;
   /** per-role agent cards (TP-168); a missing role follows `agent` */
-  agents: Partial<Record<"work" | "review" | "check", AgentConf>>;
+  agents: Partial<Record<"work" | "review" | "check" | "chat", AgentConf>>;
   agent_fallback?: AgentFallbackConf;
   agent_instructions: string;
   worktree_root: string;

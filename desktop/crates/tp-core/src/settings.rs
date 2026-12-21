@@ -1,6 +1,6 @@
 use crate::automations::AgentConf;
 use crate::gardener::{GardenGlobalConf, RepoGardenConf};
-use crate::types::NotificationPriority;
+use crate::types::{ChatEffectiveAgent, NotificationPriority};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -245,6 +245,9 @@ pub fn move_fallback_provider(order: &mut [String], index: usize, delta: isize) 
     true
 }
 
+pub const AGENT_ROLE_CHAT: &str = "chat";
+pub const AGENT_ROLES: [&str; 4] = ["work", "review", "check", "chat"];
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct GlobalConf {
@@ -277,6 +280,55 @@ pub struct GlobalConf {
     pub cors_origins: Vec<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl GlobalConf {
+    /// Return the configured `global.agents.chat` card if non-empty.
+    pub fn chat_agent_conf(&self) -> Option<&AgentConf> {
+        self.agents.get(AGENT_ROLE_CHAT).filter(|c| !c.is_empty())
+    }
+
+    /// Resolve effective chat agent settings matching backend `resolve_with_sources(conf, "chat", global)`.
+    pub fn resolve_chat_agent(&self, override_conf: Option<&AgentConf>) -> ChatEffectiveAgent {
+        let card = self.agents.get(AGENT_ROLE_CHAT);
+        let active_override = override_conf.filter(|c| !c.is_empty());
+        let selected = active_override.or(card);
+
+        let tool = selected
+            .and_then(|c| c.tool.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                card.and_then(|c| c.tool.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                let g = self.agent.trim();
+                (!g.is_empty()).then_some(g)
+            })
+            .unwrap_or("")
+            .to_string();
+
+        let model = selected
+            .and_then(|c| c.model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let effort = selected
+            .and_then(|c| c.effort.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let ultracode = selected.and_then(|c| c.ultracode).unwrap_or(false) && tool == "claude";
+
+        ChatEffectiveAgent {
+            tool,
+            model,
+            effort,
+            ultracode,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -452,6 +504,25 @@ pub struct AgentModel {
 pub struct AgentModelsState {
     pub agent_models: HashMap<String, Vec<AgentModel>>,
     pub agy_neon_reason: Option<String>,
+}
+
+impl AgentModelsState {
+    /// Resolve valid effort options for `(tool, model_id)`, preferring per-model efforts over tool defaults.
+    pub fn efforts_for(
+        &self,
+        tool: &str,
+        model_id: Option<&str>,
+        fallback_efforts: &HashMap<String, Vec<String>>,
+    ) -> Vec<String> {
+        if let Some(mid) = model_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(models) = self.agent_models.get(tool)
+            && let Some(m) = models.iter().find(|m| m.id == mid)
+            && !m.efforts.is_empty()
+        {
+            return m.efforts.clone();
+        }
+        fallback_efforts.get(tool).cloned().unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

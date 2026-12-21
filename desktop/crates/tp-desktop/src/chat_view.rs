@@ -1,6 +1,8 @@
 use crate::shell::DesktopShell;
 use crate::theme::{TpPalette, TpTheme};
-use crate::ui::{PillTone, format_relative_time, pill_badge, text_secondary_size};
+use crate::ui::{
+    PillTone, format_relative_time, pill_badge, selectable_code_block, text_secondary_size,
+};
 use chrono::Local;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
@@ -11,21 +13,22 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, Entity, Image, ImageFormat, InteractiveElement as _, IntoElement,
-    MouseButton, ObjectFit, ParentElement as _, ScrollHandle, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, div, hsla, img, point, prelude::FluentBuilder as _, px,
-    relative, rems,
+    AnyElement, Context, Entity, ExternalPaths, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, MouseButton, ObjectFit, ParentElement as _, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, hsla, img, point,
+    prelude::FluentBuilder as _, px, relative, rems,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::task::AbortHandle;
 use tp_core::{
-    CHAT_BUBBLE_MAX_WIDTH_RATIO, ChatAttachment, ChatBubbleAlignment, ChatDraftKey, ChatDraftStore,
-    ChatDraftTarget, ChatLiveTurn, ChatMessage, ChatMessagesResponse, ChatScrollAction,
-    ChatScrollTracker, ChatSearchResult, ChatStreamConnection, ChatToolStatus, Conversation,
-    DraftAttachment, HtmlArtifactKind, MarkdownSegment, PROJECT_MEMORY_MAX_CHARS, Project,
-    ServerProfile, archived_conversations, chat_bubble_alignment, encode_hash_segment,
-    filter_and_group_conversations, format_artifact_size, html_artifact_kind,
+    AgentConf, AgentModelsState, CHAT_BUBBLE_MAX_WIDTH_RATIO, ChatAttachment, ChatBubbleAlignment,
+    ChatDraftKey, ChatDraftStore, ChatDraftTarget, ChatEffectiveAgent, ChatLiveTurn, ChatMessage,
+    ChatMessagesResponse, ChatScrollAction, ChatScrollTracker, ChatSearchResult,
+    ChatStreamConnection, ChatToolStatus, ConfigState, Conversation, DraftAttachment, GlobalConf,
+    HtmlArtifactKind, MarkdownSegment, PROJECT_MEMORY_MAX_CHARS, Project, RequestSeq, RequestSlot,
+    RequestToken, ServerProfile, archived_conversations, chat_bubble_alignment,
+    encode_hash_segment, filter_and_group_conversations, format_artifact_size, html_artifact_kind,
     is_html_artifact_attachment, new_chat_repo_path_ok, parse_markdown_segments,
     parse_search_snippet_highlights, profile_web_url, project_supports_new_chat_repo_picker,
     resolve_new_chat_repo,
@@ -128,7 +131,7 @@ pub enum MainComposerBtwAction {
 pub struct MemoryModalState {
     pub open: bool,
     pub project_id: Option<String>,
-    pub req_seq: u64,
+    pub req: RequestSeq,
     pub loading: bool,
     pub loaded: bool,
     pub saving: bool,
@@ -170,7 +173,7 @@ impl MemoryModalState {
     pub fn reset(&mut self) {
         self.open = false;
         self.project_id = None;
-        self.req_seq = self.req_seq.wrapping_add(1);
+        self.req.invalidate();
         self.loading = false;
         self.loaded = false;
         self.saving = false;
@@ -194,7 +197,7 @@ pub struct SearchModalState {
     pub error: Option<String>,
     pub results: Vec<ChatSearchResult>,
     pub searched: bool,
-    pub req_seq: u64,
+    pub req: RequestSeq,
 }
 
 impl SearchModalState {
@@ -206,7 +209,7 @@ impl SearchModalState {
         self.error = None;
         self.results.clear();
         self.searched = false;
-        self.req_seq = self.req_seq.wrapping_add(1);
+        self.req.invalidate();
     }
 }
 
@@ -214,13 +217,13 @@ impl SearchModalState {
 pub struct BtwPanelState {
     pub open: bool,
     pub project_id: Option<String>,
-    pub session_seq: u64,
+    pub session: RequestSeq,
     pub thread_id: Option<String>,
     pub mode: Option<String>,
     pub messages: Vec<ChatMessage>,
     pub live_turn: Option<ChatLiveTurn>,
     pub stream_abort: Option<AbortHandle>,
-    pub stream_seq: u64,
+    pub stream: RequestSeq,
     pub sending: bool,
     pub stopping: bool,
     pub promoting_message_id: Option<i64>,
@@ -232,10 +235,17 @@ pub struct BtwPanelState {
 
 impl BtwPanelState {
     pub fn abort_stream(&mut self) {
-        self.stream_seq = self.stream_seq.wrapping_add(1);
+        self.stream.invalidate();
         if let Some(handle) = self.stream_abort.take() {
             handle.abort();
         }
+    }
+
+    pub fn begin_stream(&mut self) -> RequestToken {
+        if let Some(handle) = self.stream_abort.take() {
+            handle.abort();
+        }
+        self.stream.begin()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -252,7 +262,7 @@ impl BtwPanelState {
 
     pub fn reset(&mut self) {
         self.abort_stream();
-        self.session_seq = self.session_seq.wrapping_add(1);
+        self.session.invalidate();
         self.open = false;
         self.project_id = None;
         self.thread_id = None;
@@ -322,21 +332,21 @@ pub enum ArtifactPreviewLoadingTarget {
 #[derive(Debug, Default)]
 pub struct ChatViewState {
     pub loaded_profile_id: Option<String>,
-    pub projects_req_seq: u64,
+    pub projects_req: RequestSeq,
     pub pending_projects_target: Option<PendingProjectsTarget>,
     pub projects: Vec<Project>,
     pub projects_loading: bool,
     pub projects_error: Option<String>,
     pub selected_project_id: Option<String>,
 
-    pub conversations_req_seq: u64,
+    pub conversations_req: RequestSeq,
     pub pending_conversation_target: Option<String>,
     pub conversations: Vec<Conversation>,
     pub conversations_loading: bool,
     pub conversations_error: Option<String>,
     pub selected_conversation_id: Option<String>,
     pub main_conversation_id: Option<String>,
-    pub main_req_seq: u64,
+    pub main_req: RequestSeq,
     pub conversation_search_query: String,
     pub pending_clear_search_input: bool,
     /// True when the user explicitly clicked "새 대화" to compose a new (uncreated) thread.
@@ -357,10 +367,16 @@ pub struct ChatViewState {
     pub live_turn: Option<ChatLiveTurn>,
     pub stream_abort: Option<AbortHandle>,
     pub fallback_poll_abort: Option<AbortHandle>,
-    pub stream_seq: u64,
+    pub stream: RequestSeq,
 
     pub send_error: Option<String>,
     pub stopping: bool,
+
+    // Per-conversation agent/model selector
+    pub agent_picker_open: bool,
+    pub agent_updating: bool,
+    pub agent_req: RequestSeq,
+    pub agent_error: Option<String>,
 
     // Conversation management (rename / delete)
     pub renaming_conversation_id: Option<String>,
@@ -385,8 +401,7 @@ pub struct ChatViewState {
     pub expanded_artifact_code: HashSet<String>,
     pub image_viewer: Option<ImageViewerModal>,
     pub attachment_notice: Option<String>,
-    pub artifact_preview_req_seq: u64,
-    pub artifact_preview_loading: Option<(String, ArtifactPreviewLoadingTarget)>,
+    pub artifact_preview: RequestSlot<(String, ArtifactPreviewLoadingTarget)>,
 
     // Independent timeline scroll state & tail-following tracker
     pub timeline_scroll_handle: ScrollHandle,
@@ -427,11 +442,19 @@ impl ChatViewState {
     }
 
     pub fn abort_stream(&mut self) {
-        self.stream_seq = self.stream_seq.wrapping_add(1);
+        self.stream.invalidate();
         if let Some(handle) = self.stream_abort.take() {
             handle.abort();
         }
         self.abort_fallback_poll();
+    }
+
+    pub fn begin_stream(&mut self) -> RequestToken {
+        if let Some(handle) = self.stream_abort.take() {
+            handle.abort();
+        }
+        self.abort_fallback_poll();
+        self.stream.begin()
     }
 
     pub fn selected_project(&self) -> Option<&Project> {
@@ -449,6 +472,120 @@ impl ChatViewState {
             .and_then(|k| self.drafts.get(k))
             .and_then(|d| d.selected_repo.as_deref());
         resolve_new_chat_repo(project, saved)
+    }
+
+    pub fn active_new_draft_agent(&self) -> Option<AgentConf> {
+        self.active_draft_key
+            .as_ref()
+            .filter(|k| k.target == ChatDraftTarget::NewDraft)
+            .and_then(|k| self.drafts.get(k))
+            .and_then(|d| d.selected_agent.as_ref())
+            .and_then(AgentConf::normalized)
+    }
+
+    pub fn active_target_conversation_id(&self) -> Option<&str> {
+        self.selected_conversation_id.as_deref().or_else(|| {
+            (!self.new_draft_mode)
+                .then_some(self.main_conversation_id.as_deref())
+                .flatten()
+        })
+    }
+
+    pub fn active_conversation(&self) -> Option<&Conversation> {
+        let cid = self.active_target_conversation_id()?;
+        if let Some(thread) = self.thread.as_ref().filter(|t| t.conversation.id == cid) {
+            return Some(&thread.conversation);
+        }
+        self.conversations.iter().find(|c| c.id == cid)
+    }
+
+    pub fn active_agent_override(&self) -> Option<AgentConf> {
+        if self.active_target_conversation_id().is_some() {
+            self.active_conversation()
+                .and_then(|c| c.agent.as_ref())
+                .and_then(AgentConf::normalized)
+        } else {
+            self.active_new_draft_agent()
+        }
+    }
+
+    pub fn effective_chat_agent(&self, global_conf: Option<&GlobalConf>) -> ChatEffectiveAgent {
+        if self.active_target_conversation_id().is_some() {
+            let conv = self.active_conversation();
+            let override_conf = conv.and_then(|c| c.agent.as_ref()).and_then(AgentConf::normalized);
+            if let Some(ov) = override_conf {
+                if let Some(eff) = conv.and_then(|c| c.effective_agent.clone()) {
+                    return eff;
+                }
+                if let Some(g) = global_conf {
+                    return g.resolve_chat_agent(Some(&ov));
+                }
+                let tool = ov.tool.unwrap_or_default();
+                let ultracode = ov.ultracode.unwrap_or(false) && tool == "claude";
+                return ChatEffectiveAgent {
+                    tool,
+                    model: ov.model,
+                    effort: ov.effort,
+                    ultracode,
+                };
+            }
+            if let Some(g) = global_conf {
+                return g.resolve_chat_agent(None);
+            }
+            if let Some(eff) = conv.and_then(|c| c.effective_agent.clone()) {
+                return eff;
+            }
+            return ChatEffectiveAgent {
+                tool: conv.and_then(|c| c.tool.clone()).unwrap_or_default(),
+                ..ChatEffectiveAgent::default()
+            };
+        }
+
+        let ov = self.active_new_draft_agent();
+        if let Some(g) = global_conf {
+            return g.resolve_chat_agent(ov.as_ref());
+        }
+        if let Some(a) = ov {
+            let tool = a.tool.unwrap_or_default();
+            let ultracode = a.ultracode.unwrap_or(false) && tool == "claude";
+            return ChatEffectiveAgent {
+                tool,
+                model: a.model,
+                effort: a.effort,
+                ultracode,
+            };
+        }
+        ChatEffectiveAgent::default()
+    }
+
+    pub fn can_change_agent(&self) -> bool {
+        self.selected_project_id.is_some()
+            && (self.active_target_conversation_id().is_some() || self.new_draft_mode)
+            && !self.is_viewing_archive()
+            && !self.resetting
+            && !self.agent_updating
+            && !self.is_active_sending()
+            && self.live_turn.is_none()
+            && self.thread.as_ref().is_none_or(|t| t.busy.is_none())
+    }
+
+    pub fn apply_conversation_agent_updated(&mut self, updated: &Conversation) {
+        if let Some(thread) = self.thread.as_mut()
+            && thread.conversation.id == updated.id
+        {
+            thread.conversation.agent = updated.agent.clone();
+            thread.conversation.effective_agent = updated.effective_agent.clone();
+            if updated.tool.is_some() {
+                thread.conversation.tool = updated.tool.clone();
+            }
+        }
+        if let Some(conv) = self.conversations.iter_mut().find(|c| c.id == updated.id) {
+            conv.agent = updated.agent.clone();
+            conv.effective_agent = updated.effective_agent.clone();
+            if updated.tool.is_some() {
+                conv.tool = updated.tool.clone();
+            }
+        }
     }
 
     pub fn is_active_sending(&self) -> bool {
@@ -480,6 +617,7 @@ impl ChatViewState {
         self.selected_project_id.is_some()
             && !self.is_viewing_archive()
             && !self.resetting
+            && !self.agent_updating
             && !self.is_active_sending()
             && self.live_turn.is_none()
     }
@@ -501,6 +639,7 @@ impl ChatViewState {
         if self.selected_project_id.is_none()
             || self.is_viewing_archive()
             || self.resetting
+            || self.agent_updating
             || self.is_active_sending()
             || self.live_turn.is_some()
         {
@@ -513,6 +652,14 @@ impl ChatViewState {
             return new_chat_repo_path_ok(project, self.active_new_draft_repo().as_deref());
         }
         true
+    }
+
+    pub fn can_accept_file_drop(&self) -> bool {
+        self.can_send()
+            && self.image_viewer.is_none()
+            && !self.memory_modal.open
+            && !self.search_modal.open
+            && !self.archive_modal_open
     }
 
     /// Flush the current composer text & attachments into the previous `active_draft_key`,
@@ -574,6 +721,10 @@ impl ChatViewState {
         self.invalidate_artifact_preview_requests();
         self.expanded_artifact_code.clear();
         self.archive_modal_open = false;
+        self.agent_picker_open = false;
+        self.agent_updating = false;
+        self.agent_req.invalidate();
+        self.agent_error = None;
         self.memory_modal.reset();
         self.search_modal.reset();
     }
@@ -582,15 +733,12 @@ impl ChatViewState {
         &mut self,
         url: &str,
         target: ArtifactPreviewLoadingTarget,
-    ) -> u64 {
-        self.artifact_preview_req_seq = self.artifact_preview_req_seq.wrapping_add(1);
-        self.artifact_preview_loading = Some((url.to_string(), target));
-        self.artifact_preview_req_seq
+    ) -> RequestToken {
+        self.artifact_preview.begin_with((url.to_string(), target))
     }
 
     pub fn invalidate_artifact_preview_requests(&mut self) {
-        self.artifact_preview_req_seq = self.artifact_preview_req_seq.wrapping_add(1);
-        self.artifact_preview_loading = None;
+        self.artifact_preview.invalidate();
     }
 
     pub fn is_artifact_preview_request_current(
@@ -598,17 +746,15 @@ impl ChatViewState {
         active_profile_id: Option<&str>,
         event_profile_id: &str,
         event_conversation_id: Option<&str>,
-        req_seq: u64,
+        req_token: RequestToken,
     ) -> bool {
         active_profile_id == Some(event_profile_id)
             && self.selected_conversation_id.as_deref() == event_conversation_id
-            && self.artifact_preview_req_seq == req_seq
+            && self.artifact_preview.is_current(req_token)
     }
 
-    pub fn finish_artifact_preview_request(&mut self, req_seq: u64) {
-        if self.artifact_preview_req_seq == req_seq {
-            self.artifact_preview_loading = None;
-        }
+    pub fn finish_artifact_preview_request(&mut self, req_token: RequestToken) {
+        let _ = self.artifact_preview.finish(req_token);
     }
 
     pub fn is_artifact_preview_loading(
@@ -616,7 +762,7 @@ impl ChatViewState {
         url: &str,
         target: Option<ArtifactPreviewLoadingTarget>,
     ) -> bool {
-        match (&self.artifact_preview_loading, target) {
+        match (self.artifact_preview.in_flight(), target) {
             (Some((loading_url, loading_target)), Some(expected)) => {
                 loading_url == url && *loading_target == expected
             }
@@ -630,7 +776,7 @@ impl ChatViewState {
         target_project_id: Option<String>,
         target_conversation_id: Option<String>,
         select_for_chat: bool,
-    ) -> u64 {
+    ) -> RequestToken {
         if select_for_chat || target_project_id.is_some() || target_conversation_id.is_some() {
             self.pending_projects_target = Some(PendingProjectsTarget {
                 project_id: target_project_id,
@@ -638,21 +784,21 @@ impl ChatViewState {
                 select_for_chat,
             });
         }
-        self.projects_req_seq = self.projects_req_seq.wrapping_add(1);
+        let token = self.projects_req.begin();
         self.projects_loading = true;
         self.projects_error = None;
-        self.projects_req_seq
+        token
     }
 
     pub fn resolve_projects_loaded(
         &mut self,
         active_profile_id: Option<&str>,
         event_profile_id: &str,
-        req_seq: u64,
+        req_token: RequestToken,
         route_chat_target: Option<(&str, Option<&str>)>,
         result: Result<Vec<Project>, String>,
     ) -> ProjectsLoadedAction {
-        if active_profile_id != Some(event_profile_id) || self.projects_req_seq != req_seq {
+        if active_profile_id != Some(event_profile_id) || !self.projects_req.is_current(req_token) {
             return ProjectsLoadedAction::Ignore;
         }
         self.projects_loading = false;
@@ -741,14 +887,17 @@ impl ChatViewState {
         }
     }
 
-    pub fn begin_conversations_load(&mut self, target_conversation_id: Option<String>) -> u64 {
+    pub fn begin_conversations_load(
+        &mut self,
+        target_conversation_id: Option<String>,
+    ) -> RequestToken {
         if target_conversation_id.is_some() {
             self.pending_conversation_target = target_conversation_id;
         }
-        self.conversations_req_seq = self.conversations_req_seq.wrapping_add(1);
+        let token = self.conversations_req.begin();
         self.conversations_loading = true;
         self.conversations_error = None;
-        self.conversations_req_seq
+        token
     }
 
     pub fn resolve_conversations_loaded(
@@ -756,13 +905,13 @@ impl ChatViewState {
         active_profile_id: Option<&str>,
         event_profile_id: &str,
         project_id: &str,
-        req_seq: u64,
+        req_token: RequestToken,
         on_project_chat: bool,
         result: Result<Vec<Conversation>, String>,
     ) -> ConversationsLoadedAction {
         if active_profile_id != Some(event_profile_id)
             || self.selected_project_id.as_deref() != Some(project_id)
-            || self.conversations_req_seq != req_seq
+            || !self.conversations_req.is_current(req_token)
         {
             return ConversationsLoadedAction::Ignore;
         }
@@ -827,26 +976,30 @@ impl ChatViewState {
     pub fn reset_for_profile_switch(&mut self) {
         self.abort_stream();
         self.loaded_profile_id = None;
-        self.projects_req_seq = self.projects_req_seq.wrapping_add(1);
+        self.projects_req.invalidate();
         self.pending_projects_target = None;
         self.projects.clear();
         self.projects_loading = false;
         self.projects_error = None;
         self.selected_project_id = None;
-        self.conversations_req_seq = self.conversations_req_seq.wrapping_add(1);
+        self.conversations_req.invalidate();
         self.pending_conversation_target = None;
         self.conversations.clear();
         self.conversations_loading = false;
         self.conversations_error = None;
         self.selected_conversation_id = None;
         self.main_conversation_id = None;
-        self.main_req_seq = self.main_req_seq.wrapping_add(1);
+        self.main_req.invalidate();
         self.conversation_search_query.clear();
         self.pending_clear_search_input = false;
         self.new_draft_mode = false;
         self.resetting = false;
         self.reset_notice = None;
         self.archive_modal_open = false;
+        self.agent_picker_open = false;
+        self.agent_updating = false;
+        self.agent_req.invalidate();
+        self.agent_error = None;
         self.memory_modal.reset();
         self.search_modal.reset();
         self.btw.reset();
@@ -905,14 +1058,21 @@ pub fn render_chat_view(
 
     let web_hash = state.current_web_hash();
     let web_url = profile.map(|p| profile_web_url(p, Some(&web_hash)));
+    let copied_code_block_key = shell.copied_code_block.active_key();
+
+    let can_accept_drop = shell.can_handle_chat_file_drop();
 
     // Single main timeline (or read-only archived conversation)
     let thread_pane = render_thread_pane(
         state,
+        shell.global_settings_state.config.as_ref(),
+        shell.global_settings_state.agent_models.as_ref(),
         web_url.clone(),
         composer_input,
         &shell.chat_rename_input,
         &theme,
+        copied_code_block_key,
+        can_accept_drop,
         cx,
     );
 
@@ -922,6 +1082,7 @@ pub fn render_chat_view(
             &shell.chat_btw_input,
             web_url.as_deref(),
             &theme,
+            copied_code_block_key,
             cx,
         )
     });
@@ -944,10 +1105,16 @@ fn render_btw_side_panel(
     btw_input: &Entity<TextareaState>,
     web_url: Option<&str>,
     theme: &TpTheme,
+    copied_code_block_key: Option<&str>,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
     let btw = &state.btw;
+    let btw_scope = format!(
+        "btw:{}:{}",
+        btw.project_id.as_deref().unwrap_or("none"),
+        btw.session.current()
+    );
     let is_streaming = btw.live_turn.is_some();
     let can_send = btw.can_send();
 
@@ -1091,11 +1258,14 @@ fn render_btw_side_panel(
                 )
                 .child(render_markdown_body(
                     v_flex().w_full().min_w_0().gap_2(),
+                    &btw_scope,
                     "chat-btw-msg",
-                    idx,
+                    idx * 1000,
                     body_text,
                     web_url,
                     theme,
+                    copied_code_block_key,
+                    cx,
                 ))
                 .when(!is_user && !msg.failed && !body_text.trim().is_empty(), |col| {
                     col.child(
@@ -1195,11 +1365,14 @@ fn render_btw_side_panel(
                 } else {
                     render_markdown_body(
                         v_flex().w_full().min_w_0().gap_2(),
+                        &btw_scope,
                         "chat-btw-live-text",
                         0,
                         &live.text,
                         web_url,
                         theme,
+                        copied_code_block_key,
+                        cx,
                     )
                     .into_any_element()
                 }),
@@ -2058,12 +2231,17 @@ pub fn render_chat_archive_modal(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_thread_pane(
     state: &ChatViewState,
+    config: Option<&ConfigState>,
+    agent_models: Option<&AgentModelsState>,
     web_url: Option<String>,
     composer_input: &Entity<TextareaState>,
     rename_input: &Entity<InputState>,
     theme: &TpTheme,
+    copied_code_block_key: Option<&str>,
+    can_accept_drop: bool,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
@@ -2142,6 +2320,7 @@ fn render_thread_pane(
                     state,
                     web_url.as_deref(),
                     theme,
+                    copied_code_block_key,
                     cx,
                 ));
             }
@@ -2164,8 +2343,10 @@ fn render_thread_pane(
         timeline_content = timeline_content.child(render_live_turn_bubble(
             live,
             state.stopping,
+            state.selected_conversation_id.as_deref().unwrap_or("none"),
             web_url.as_deref(),
             theme,
+            copied_code_block_key,
             cx,
         ));
     }
@@ -2217,6 +2398,290 @@ fn render_thread_pane(
     let can_send = state.can_send();
     let can_reset = state.can_reset();
     let archived_count = state.archived_count();
+
+    let global_conf = config.map(|c| &c.config.global);
+    let agent_override = state.active_agent_override();
+    let effective_agent = state.effective_chat_agent(global_conf);
+    let is_custom_agent = agent_override.is_some();
+    let can_change_agent = state.can_change_agent();
+    let model_summary = effective_agent.summary_label();
+    let model_button_label = if is_custom_agent {
+        model_summary.clone()
+    } else {
+        format!("{model_summary} (기본)")
+    };
+
+    let available_tools: Vec<String> = config
+        .map(|c| c.agents.clone())
+        .filter(|list| !list.is_empty())
+        .unwrap_or_else(|| {
+            vec![
+                "claude".to_string(),
+                "codex".to_string(),
+                "agy".to_string(),
+            ]
+        });
+    let effective_tool = effective_agent.tool.clone();
+    let models_for_tool = agent_models
+        .and_then(|m| m.agent_models.get(&effective_tool))
+        .cloned()
+        .unwrap_or_default();
+    let fallback_efforts = config
+        .map(|c| c.agent_efforts.clone())
+        .unwrap_or_default();
+    let efforts_for_tool = agent_models
+        .map(|m| {
+            m.efforts_for(
+                &effective_tool,
+                effective_agent.model.as_deref(),
+                &fallback_efforts,
+            )
+        })
+        .unwrap_or_else(|| {
+            fallback_efforts
+                .get(&effective_tool)
+                .cloned()
+                .unwrap_or_default()
+        });
+    let default_efforts_for_tool = fallback_efforts
+        .get(&effective_tool)
+        .cloned()
+        .unwrap_or_default();
+
+    let agent_picker_panel = (state.agent_picker_open && !is_archive).then(|| {
+        let mut panel = v_flex()
+            .w_full()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.background)
+            .px_3p5()
+            .py_2p5()
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(palette.text_main)
+                                    .child("대화 모델 설정"),
+                            )
+                            .child(pill_badge(
+                                if is_custom_agent {
+                                    "대화별 설정"
+                                } else {
+                                    "전역 대화 기본값"
+                                },
+                                if is_custom_agent {
+                                    PillTone::Primary
+                                } else {
+                                    PillTone::Info
+                                },
+                                &palette,
+                                None,
+                            ))
+                            .when(!can_change_agent && !state.agent_updating, |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child("응답 실행 중에는 변경할 수 없어요"),
+                                )
+                            }),
+                    )
+                    .child(
+                        Button::new("chat-model-picker-close")
+                            .ghost()
+                            .small()
+                            .label("닫기")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.chat_state.agent_picker_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        if let Some(err) = state.agent_error.clone() {
+            panel = panel.child(
+                div()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(palette.danger.s200)
+                    .bg(palette.danger.s50)
+                    .px_2p5()
+                    .py_1p5()
+                    .text_xs()
+                    .text_color(palette.danger.s800)
+                    .child(err),
+            );
+        }
+
+        // Provider / tool row
+        let tool_row = h_flex()
+            .w_full()
+            .items_center()
+            .flex_wrap()
+            .gap_1p5()
+            .child(
+                div()
+                    .w(rems(3.5))
+                    .text_xs()
+                    .font_medium()
+                    .text_color(palette.text_muted)
+                    .child("제공사"),
+            )
+            .child({
+                let btn = Button::new("chat-agent-tool-default")
+                    .small()
+                    .disabled(!can_change_agent)
+                    .label("대화 기본값");
+                let btn = if !is_custom_agent {
+                    btn.primary()
+                } else {
+                    btn.secondary()
+                };
+                btn.on_click(cx.listener(|this, _, _, cx| {
+                    this.select_chat_agent_tool(None, cx);
+                }))
+            })
+            .children(available_tools.iter().map(|tool| {
+                let selected = is_custom_agent && effective_tool == *tool;
+                let tool_val = tool.clone();
+                let btn = Button::new(format!("chat-agent-tool-{tool}"))
+                    .small()
+                    .disabled(!can_change_agent)
+                    .label(tool.clone());
+                let btn = if selected {
+                    btn.primary()
+                } else {
+                    btn.secondary()
+                };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_chat_agent_tool(Some(tool_val.clone()), cx);
+                }))
+            }));
+        panel = panel.child(tool_row);
+
+        // Model row
+        if !models_for_tool.is_empty() {
+            let cur_model = effective_agent.model.clone().unwrap_or_default();
+            let default_efforts = default_efforts_for_tool.clone();
+            let model_row = h_flex()
+                .w_full()
+                .items_center()
+                .flex_wrap()
+                .gap_1p5()
+                .child(
+                    div()
+                        .w(rems(3.5))
+                        .text_xs()
+                        .font_medium()
+                        .text_color(palette.text_muted)
+                        .child("모델"),
+                )
+                .child({
+                    let btn = Button::new("chat-agent-model-default")
+                        .small()
+                        .disabled(!can_change_agent)
+                        .label("기본값");
+                    let btn = if cur_model.is_empty() {
+                        btn.primary()
+                    } else {
+                        btn.secondary()
+                    };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_chat_agent_model(None, default_efforts.clone(), cx);
+                    }))
+                })
+                .children(models_for_tool.iter().enumerate().map(|(idx, m)| {
+                    let selected = cur_model == m.id;
+                    let mid = m.id.clone();
+                    let valid_efforts = if m.efforts.is_empty() {
+                        default_efforts_for_tool.clone()
+                    } else {
+                        m.efforts.clone()
+                    };
+                    let btn = Button::new(("chat-agent-model-opt", idx))
+                        .small()
+                        .disabled(!can_change_agent)
+                        .label(m.name.clone());
+                    let btn = if selected {
+                        btn.primary()
+                    } else {
+                        btn.secondary()
+                    };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_chat_agent_model(
+                            Some(mid.clone()),
+                            valid_efforts.clone(),
+                            cx,
+                        );
+                    }))
+                }));
+            panel = panel.child(model_row);
+        }
+
+        // Effort row
+        if !efforts_for_tool.is_empty() {
+            let cur_effort = effective_agent.effort.clone().unwrap_or_default();
+            let effort_row = h_flex()
+                .w_full()
+                .items_center()
+                .flex_wrap()
+                .gap_1p5()
+                .child(
+                    div()
+                        .w(rems(3.5))
+                        .text_xs()
+                        .font_medium()
+                        .text_color(palette.text_muted)
+                        .child("노력도"),
+                )
+                .child({
+                    let btn = Button::new("chat-agent-effort-default")
+                        .small()
+                        .disabled(!can_change_agent)
+                        .label("기본값");
+                    let btn = if cur_effort.is_empty() {
+                        btn.primary()
+                    } else {
+                        btn.secondary()
+                    };
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.select_chat_agent_effort(None, cx);
+                    }))
+                })
+                .children(efforts_for_tool.iter().map(|ef| {
+                    let selected = cur_effort == *ef;
+                    let ef_val = ef.clone();
+                    let btn = Button::new(format!("chat-agent-effort-{ef}"))
+                        .small()
+                        .disabled(!can_change_agent)
+                        .label(ef.clone());
+                    let btn = if selected {
+                        btn.primary()
+                    } else {
+                        btn.secondary()
+                    };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_chat_agent_effort(Some(ef_val.clone()), cx);
+                    }))
+                }));
+            panel = panel.child(effort_row);
+        }
+
+        panel
+    });
 
     let draft_strip = (!state.draft_attachments.is_empty()).then(|| {
         let mut strip = h_flex().w_full().flex_wrap().items_center().gap_2();
@@ -2275,12 +2740,17 @@ fn render_thread_pane(
     });
 
     let shell_weak_for_paste = cx.entity().downgrade();
+    let drop_bg = palette.primary_scale.s50;
+    let drop_border = palette.primary;
     let composer = v_flex()
         .flex_shrink_0()
         .gap_2p5()
         .border_t_1()
         .border_color(palette.border)
         .bg(palette.surface)
+        .when(can_accept_drop, |el| {
+            el.group_drag_over::<ExternalPaths>("chat-drop-zone", move |style| style.bg(drop_bg))
+        })
         .px_5()
         .py_4()
         .when_some(state.send_error.clone(), |col, err| {
@@ -2326,6 +2796,7 @@ fn render_thread_pane(
                     ),
             )
         })
+        .when_some(agent_picker_panel, |col, panel| col.child(panel))
         .when_some(draft_strip, |col, strip| col.child(strip))
         .child(
             Textarea::new(composer_input)
@@ -2349,6 +2820,7 @@ fn render_thread_pane(
                 .child(
                     h_flex()
                         .items_center()
+                        .flex_wrap()
                         .gap_1p5()
                         .child(
                             Button::new("chat-attach-file")
@@ -2361,20 +2833,6 @@ fn render_thread_pane(
                                 })),
                         )
                         .child(
-                            Button::new("chat-paste-clipboard")
-                                .secondary()
-                                .icon(IconName::Copy)
-                                .disabled(!can_send)
-                                .label("클립보드 이미지")
-                                .tooltip(format!(
-                                    "{}로 이미지 붙여넣기",
-                                    crate::ui::paste_shortcut_label()
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.paste_chat_clipboard_attachments(cx);
-                                })),
-                        )
-                        .child(
                             Button::new("chat-btw-composer-btn")
                                 .secondary()
                                 .disabled(state.selected_project_id.is_none())
@@ -2384,15 +2842,28 @@ fn render_thread_pane(
                                     this.toggle_btw_panel(window, cx);
                                 })),
                         )
-                        .child(
-                            div()
-                                .text_size(text_secondary_size())
-                                .text_color(palette.text_muted)
-                                .child(format!(
-                                    "Enter / {} 전송 · /btw 임시 질문",
-                                    crate::ui::send_shortcut_label()
-                                )),
-                        ),
+                        .child({
+                            let btn = Button::new("chat-model-picker-toggle")
+                                .loading(state.agent_updating)
+                                .disabled(
+                                    state.selected_project_id.is_none()
+                                        || (!can_change_agent && !state.agent_picker_open),
+                                )
+                                .label(model_button_label)
+                                .tooltip(if can_change_agent {
+                                    "이 대화의 제공사·모델·노력도 선택"
+                                } else {
+                                    "응답 실행 중에는 모델을 변경할 수 없어요"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_chat_agent_picker(cx);
+                                }));
+                            if state.agent_picker_open {
+                                btn.primary()
+                            } else {
+                                btn.secondary()
+                            }
+                        }),
                 )
                 .child(
                     h_flex()
@@ -2512,6 +2983,14 @@ fn render_thread_pane(
                             pill_badge("아카이브 · 읽기 전용", PillTone::Warning, &palette, None)
                         } else {
                             pill_badge("메인 타임라인", PillTone::Primary, &palette, None)
+                        })
+                        .when(is_archive && !effective_agent.tool.is_empty(), |row| {
+                            row.child(pill_badge(
+                                model_summary.clone(),
+                                PillTone::Neutral,
+                                &palette,
+                                None,
+                            ))
                         })
                         .into_any_element()
                 })
@@ -2830,16 +3309,33 @@ fn render_thread_pane(
     };
 
     v_flex()
+        .id("chat-drop-zone")
+        .group("chat-drop-zone")
         .flex_1()
         .h_full()
         .min_h_0()
         .min_w_0()
         .overflow_hidden()
         .bg(palette.background)
+        .can_drop(move |dragged, _window, _cx| {
+            dragged
+                .downcast_ref::<ExternalPaths>()
+                .is_some_and(|paths| can_accept_external_paths_drop(can_accept_drop, paths))
+        })
+        .drag_over::<ExternalPaths>(move |style, _paths, _window, _cx| {
+            style.bg(drop_bg).border_2().border_color(drop_border)
+        })
+        .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+            this.handle_chat_dropped_paths(paths, cx);
+        }))
         .child(header_bar)
         .child(timeline)
         .child(footer)
         .into_any_element()
+}
+
+pub fn can_accept_external_paths_drop(can_accept: bool, paths: &ExternalPaths) -> bool {
+    can_accept && !paths.paths().is_empty()
 }
 
 pub(crate) fn should_render_thread_message(msg: &ChatMessage, has_live_turn: bool) -> bool {
@@ -2858,6 +3354,7 @@ fn render_chat_message(
     state: &ChatViewState,
     web_url: Option<&str>,
     theme: &TpTheme,
+    copied_code_block_key: Option<&str>,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
@@ -3005,7 +3502,17 @@ fn render_chat_message(
                 ),
         );
 
-    card = render_markdown_body(card, "chat-msg", msg_idx * 1000, body_text, web_url, theme);
+    card = render_markdown_body(
+        card,
+        state.selected_conversation_id.as_deref().unwrap_or("none"),
+        "chat-msg",
+        msg_idx * 1000,
+        body_text,
+        web_url,
+        theme,
+        copied_code_block_key,
+        cx,
+    );
 
     if !msg.attachments.is_empty() {
         let image_atts: Vec<&ChatAttachment> = msg.attachments.iter().filter(|a| a.image).collect();
@@ -3587,8 +4094,10 @@ pub fn render_image_viewer_modal(
 fn render_live_turn_bubble(
     live: &ChatLiveTurn,
     stopping: bool,
+    conv_scope: &str,
     web_url: Option<&str>,
     theme: &TpTheme,
+    copied_code_block_key: Option<&str>,
     cx: &mut Context<DesktopShell>,
 ) -> AnyElement {
     let palette = theme.palette;
@@ -3698,7 +4207,17 @@ fn render_live_turn_bubble(
                 .child("응답을 생성하고 있어요…"),
         );
     } else {
-        card = render_markdown_body(card, "chat-live", 0, &live.text, web_url, theme);
+        card = render_markdown_body(
+            card,
+            conv_scope,
+            "chat-live",
+            0,
+            &live.text,
+            web_url,
+            theme,
+            copied_code_block_key,
+            cx,
+        );
     }
 
     div()
@@ -3712,13 +4231,17 @@ fn render_live_turn_bubble(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_markdown_body(
     mut container: gpui_kit::Div,
+    scope: &str,
     id_prefix: &'static str,
     base_id: usize,
     source: &str,
     web_url: Option<&str>,
     theme: &TpTheme,
+    copied_code_block_key: Option<&str>,
+    cx: &mut Context<DesktopShell>,
 ) -> gpui_kit::Div {
     let palette = theme.palette;
     let segments = parse_markdown_segments(source);
@@ -3742,14 +4265,21 @@ fn render_markdown_body(
                 code,
                 is_html_artifact,
             } => {
-                let lang_label = language.unwrap_or_else(|| "code".to_string());
+                let lang_label = language
+                    .filter(|l| !l.trim().is_empty())
+                    .unwrap_or_else(|| "code".to_string());
                 let open_url = if is_html_artifact {
                     web_url.map(str::to_string)
                 } else {
                     None
                 };
                 let html_id: gpui_kit::SharedString = format!("{id_prefix}-html").into();
+                let copy_id: gpui_kit::SharedString = format!("{id_prefix}-copy").into();
                 let scroll_id: gpui_kit::SharedString = format!("{id_prefix}-code").into();
+                let text_id: gpui_kit::SharedString = format!("{id_prefix}-code-text").into();
+                let copy_key = format!("{scope}:{id_prefix}-{elem_idx}");
+                let is_copied = copied_code_block_key == Some(copy_key.as_str());
+                let copy_text = code.clone();
                 container = container.child(
                     v_flex()
                         .min_w_0()
@@ -3762,6 +4292,7 @@ fn render_markdown_body(
                             h_flex()
                                 .justify_between()
                                 .items_center()
+                                .gap_2()
                                 .px_3p5()
                                 .py_1p5()
                                 .border_b_1()
@@ -3769,34 +4300,62 @@ fn render_markdown_body(
                                 .bg(palette.grey.s50)
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .font_family(theme.typography.mono_family.clone())
                                         .text_size(text_secondary_size())
                                         .font_semibold()
                                         .text_color(palette.text_muted)
                                         .child(lang_label),
                                 )
-                                .when_some(open_url, |row, url| {
-                                    row.child(
-                                        Button::new((html_id.clone(), elem_idx))
-                                            .link()
-                                            .small()
-                                            .icon(IconName::ExternalLink)
-                                            .label("HTML 아티팩트 · 웹에서 열기")
-                                            .on_click(move |_, _, cx| {
-                                                cx.open_url(&url);
-                                            }),
-                                    )
-                                }),
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .flex_shrink_0()
+                                        .when_some(open_url, |row, url| {
+                                            row.child(
+                                                Button::new((html_id.clone(), elem_idx))
+                                                    .link()
+                                                    .small()
+                                                    .icon(IconName::ExternalLink)
+                                                    .label("HTML 아티팩트 · 웹에서 열기")
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.open_url(&url);
+                                                    }),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new((copy_id, elem_idx))
+                                                .ghost()
+                                                .small()
+                                                .icon(if is_copied {
+                                                    IconName::Check
+                                                } else {
+                                                    IconName::Copy
+                                                })
+                                                .label(if is_copied { "복사됨" } else { "복사" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.copy_code_block(
+                                                        copy_key.clone(),
+                                                        copy_text.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                ),
                         )
                         .child(
                             div()
                                 .id((scroll_id, elem_idx))
                                 .p_3p5()
                                 .overflow_x_scrollbar()
-                                .font_family(theme.typography.mono_family.clone())
-                                .text_size(text_secondary_size())
-                                .text_color(palette.text_main)
-                                .child(code),
+                                .child(selectable_code_block(
+                                    (text_id, elem_idx),
+                                    &code,
+                                    theme,
+                                    text_secondary_size(),
+                                )),
                         ),
                 );
             }
@@ -4588,7 +5147,7 @@ mod tests {
 
         // Conversation switch (`clear_transient_ui`) invalidates seq2 and clears loading state
         state.clear_transient_ui();
-        assert!(state.artifact_preview_loading.is_none());
+        assert!(!state.artifact_preview.is_in_flight());
         assert!(!state.is_artifact_preview_request_current(
             Some("prof-1"),
             "prof-1",
@@ -4603,12 +5162,223 @@ mod tests {
             ArtifactPreviewLoadingTarget::InAppWebView,
         );
         state.reset_for_profile_switch();
-        assert!(state.artifact_preview_loading.is_none());
+        assert!(!state.artifact_preview.is_in_flight());
         assert!(!state.is_artifact_preview_request_current(
             Some("prof-1"),
             "prof-1",
             Some("conv-1"),
             seq3,
         ));
+    }
+
+    #[test]
+    fn file_drop_gate_follows_sendability_and_modal_state() {
+        let mut state = ChatViewState::default();
+        // No project selected -> cannot accept file drops
+        assert!(!state.can_accept_file_drop());
+
+        state.selected_project_id = Some("proj-1".to_string());
+        state.selected_conversation_id = Some("main-1".to_string());
+        state.main_conversation_id = Some("main-1".to_string());
+        assert!(state.can_accept_file_drop());
+
+        // Archive view -> read-only, cannot accept drops
+        state.selected_conversation_id = Some("arch-1".to_string());
+        assert!(!state.can_accept_file_drop());
+        state.selected_conversation_id = Some("main-1".to_string());
+        assert!(state.can_accept_file_drop());
+
+        // Modal overlays block drops over the chat panel
+        state.memory_modal.open = true;
+        assert!(!state.can_accept_file_drop());
+        state.memory_modal.open = false;
+
+        state.search_modal.open = true;
+        assert!(!state.can_accept_file_drop());
+        state.search_modal.open = false;
+
+        state.archive_modal_open = true;
+        assert!(!state.can_accept_file_drop());
+        state.archive_modal_open = false;
+
+        state.image_viewer = Some(ImageViewerModal {
+            items: Vec::new(),
+            index: 0,
+        });
+        assert!(!state.can_accept_file_drop());
+        state.image_viewer = None;
+
+        // Streaming turn blocks drops
+        state.live_turn = Some(ChatLiveTurn::default());
+        assert!(!state.can_accept_file_drop());
+        state.live_turn = None;
+        assert!(state.can_accept_file_drop());
+
+        // ExternalPaths helper requires both can_accept and at least one path
+        let empty_paths = ExternalPaths::default();
+        let non_empty_paths = ExternalPaths(
+            [std::path::PathBuf::from("/tmp/example.png")]
+                .into_iter()
+                .collect(),
+        );
+        assert!(!can_accept_external_paths_drop(true, &empty_paths));
+        assert!(!can_accept_external_paths_drop(false, &non_empty_paths));
+        assert!(can_accept_external_paths_drop(true, &non_empty_paths));
+    }
+
+    #[test]
+    fn chat_agent_resolution_for_new_draft_and_existing_conversation() {
+        let mut global = GlobalConf {
+            agent: "codex".to_string(),
+            ..GlobalConf::default()
+        };
+        global.agents.insert(
+            "chat".to_string(),
+            AgentConf {
+                tool: Some("claude".to_string()),
+                model: Some("sonnet".to_string()),
+                effort: Some("medium".to_string()),
+                ultracode: None,
+            },
+        );
+
+        let mut state = ChatViewState::default();
+        state.selected_project_id = Some("proj-1".to_string());
+        let draft_key = ChatDraftKey::new_draft("prof-1", "proj-1");
+        state.active_draft_key = Some(draft_key.clone());
+
+        // New draft with no override defaults to global.agents.chat
+        assert_eq!(state.active_agent_override(), None);
+        let eff = state.effective_chat_agent(Some(&global));
+        assert_eq!(eff.tool, "claude");
+        assert_eq!(eff.model.as_deref(), Some("sonnet"));
+        assert_eq!(eff.effort.as_deref(), Some("medium"));
+
+        // Overriding new draft updates active_new_draft_agent and effective_chat_agent
+        let draft_override = AgentConf {
+            tool: Some("codex".to_string()),
+            model: Some("gpt-5.4".to_string()),
+            effort: Some("high".to_string()),
+            ultracode: None,
+        };
+        state
+            .drafts
+            .set_selected_agent(draft_key, Some(draft_override.clone()));
+        assert_eq!(state.active_new_draft_agent(), Some(draft_override.clone()));
+        let eff_draft = state.effective_chat_agent(Some(&global));
+        assert_eq!(eff_draft.tool, "codex");
+        assert_eq!(eff_draft.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(eff_draft.effort.as_deref(), Some("high"));
+
+        // Existing conversation without override follows global.agents.chat
+        let conv = Conversation {
+            id: "c-main".to_string(),
+            is_main: true,
+            ..Conversation::default()
+        };
+        state.selected_conversation_id = Some("c-main".to_string());
+        state.conversations = vec![conv.clone()];
+        state.thread = Some(ChatMessagesResponse {
+            conversation: conv,
+            messages: Vec::new(),
+            busy: None,
+        });
+        assert_eq!(state.active_agent_override(), None);
+        assert_eq!(state.effective_chat_agent(Some(&global)).tool, "claude");
+
+        // Applying an agent update updates both thread and conversations list
+        let updated = Conversation {
+            id: "c-main".to_string(),
+            is_main: true,
+            agent: Some(AgentConf {
+                tool: Some("agy".to_string()),
+                model: Some("neon".to_string()),
+                effort: Some("high".to_string()),
+                ultracode: None,
+            }),
+            effective_agent: Some(ChatEffectiveAgent {
+                tool: "agy".to_string(),
+                model: Some("neon".to_string()),
+                effort: Some("high".to_string()),
+                ultracode: false,
+            }),
+            ..Conversation::default()
+        };
+        state.apply_conversation_agent_updated(&updated);
+        assert_eq!(
+            state.effective_chat_agent(Some(&global)).summary_label(),
+            "agy · neon · high"
+        );
+        assert_eq!(
+            state.conversations[0]
+                .agent
+                .as_ref()
+                .and_then(|a| a.tool.as_deref()),
+            Some("agy")
+        );
+    }
+
+    #[test]
+    fn chat_agent_change_is_blocked_during_streaming_sending_reset_or_archive() {
+        let mut state = ChatViewState::default();
+        assert!(!state.can_change_agent());
+
+        // Project selected, but neither main conversation nor new_draft_mode is ready yet -> blocked
+        state.selected_project_id = Some("proj-1".to_string());
+        assert!(!state.can_change_agent());
+        state.new_draft_mode = true;
+        assert!(state.can_change_agent());
+        state.new_draft_mode = false;
+
+        let main_conv = Conversation {
+            id: "c-main".to_string(),
+            is_main: true,
+            ..Conversation::default()
+        };
+        state.selected_conversation_id = Some("c-main".to_string());
+        state.main_conversation_id = Some("c-main".to_string());
+        state.thread = Some(ChatMessagesResponse {
+            conversation: main_conv,
+            messages: Vec::new(),
+            busy: None,
+        });
+        assert!(state.can_change_agent());
+
+        // Streaming (live_turn active) -> blocked
+        state.live_turn = Some(ChatLiveTurn::default());
+        assert!(!state.can_change_agent());
+        state.live_turn = None;
+        assert!(state.can_change_agent());
+
+        // Thread busy snapshot -> blocked
+        state.thread.as_mut().unwrap().busy = Some(tp_core::ChatBusyProgress::default());
+        assert!(!state.can_change_agent());
+        state.thread.as_mut().unwrap().busy = None;
+        assert!(state.can_change_agent());
+
+        // In-flight send -> blocked
+        let key = ChatDraftKey::conversation("prof-1", "proj-1", "c-main");
+        state.active_draft_key = Some(key.clone());
+        state.drafts.mark_sending(key.clone());
+        assert!(!state.can_change_agent());
+        state.drafts.complete_send(&key, Some(&key), true);
+        assert!(state.can_change_agent());
+
+        // Resetting or agent update in flight -> blocked (and blocks send/reset too)
+        state.resetting = true;
+        assert!(!state.can_change_agent());
+        state.resetting = false;
+        state.agent_updating = true;
+        assert!(!state.can_change_agent());
+        assert!(!state.can_send());
+        assert!(!state.can_reset());
+        state.agent_updating = false;
+        assert!(state.can_change_agent());
+        assert!(state.can_send());
+        assert!(state.can_reset());
+
+        // Archive conversation (read-only) -> blocked
+        state.thread.as_mut().unwrap().conversation.is_main = false;
+        assert!(!state.can_change_agent());
     }
 }

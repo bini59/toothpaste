@@ -341,7 +341,7 @@ class ChatSingleMemoryBtwE2ETest(unittest.TestCase):
         code, beta_main = self._req("GET", "/api/chat/main?project=beta")
         self.assertEqual(code, 200)
         beta_id = beta_main["conversation"]["id"]
-        self._req("POST", "/api/chat/send", {"id": beta_id, "text": "큰 컨텍스트 작업"})
+        self._req("POST", "/api/chat/send", {"id": beta_id, "text": "큰 컨텍스트 작업", "agent": {"tool": "codex"}})
         h_beta = self.fake_runner.launches[-1]["handle"]
         self.fake_runner.finish(
             h_beta,

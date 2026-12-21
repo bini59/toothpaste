@@ -45,7 +45,7 @@ ROUTES = {
         "/api/asana/status": Route(connections.get_asana_status),
         "/api/agents/accounts": Route(connections.get_accounts, Query.OPTIONAL),  # account names are redacted for members
         "/api/agents/mcp": Route(agent_mcp.get_servers, Query.REQUIRED, admin_error=AGENT_MCP_403),
-        "/api/agents/usage": Route(connections.get_agent_usage),
+        "/api/agents/usage": Route(connections.get_agent_usage, Query.OPTIONAL),
         "/api/agents/skills": Route(skills.get_skills, Query.OPTIONAL, admin_error=SKILLS_ADMIN_403),
         "/api/agents/codex/login": Route(connections.get_codex_login, admin_error=AGENT_LOGIN_403),
         "/api/config": Route(settings.get_config),
@@ -135,6 +135,7 @@ ROUTES = {
         "/api/notion/properties": Route(settings.post_notion_properties),
         "/api/notion/rows": Route(settings.post_notion_rows),
         "/api/chat/new": Route(chat.post_new),
+        "/api/chat/agent": Route(chat.post_agent),
         "/api/chat/send": Route(chat.post_send),
         "/api/chat/file-token": Route(chat.post_file_token),
         "/api/chat/rename": Route(chat.post_rename),
@@ -188,6 +189,7 @@ ROUTES = {
         "/api/routines/builder/apply": Route(routines.post_builder_apply),
     },
     "PUT": {
+        "/api/config": Route(settings.post_config),
         "/api/chat/memory": Route(chat.put_memory),
     },
     "DELETE": {

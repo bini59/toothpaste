@@ -370,6 +370,8 @@ pub fn render_release_view(
         .id("release-view-scroll")
         .flex_1()
         .min_h_0()
+        .min_w_0()
+        .w_full()
         .overflow_y_scrollbar()
         .gap_6()
         .pb_8()
@@ -547,6 +549,7 @@ where
 
     let mut box_el = v_flex()
         .w_full()
+        .min_w_0()
         .gap_2()
         .rounded_lg()
         .border_1()
@@ -555,6 +558,8 @@ where
         .p_3()
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .text_size(text_badge_size())
                 .text_color(palette.text_main)
                 .child(message.to_string()),
@@ -695,6 +700,7 @@ fn render_staging_diffs_section(
 
     let header = h_flex()
         .w_full()
+        .min_w_0()
         .flex_wrap()
         .justify_between()
         .items_baseline()
@@ -721,10 +727,13 @@ fn render_staging_diffs_section(
         };
         return v_flex()
             .w_full()
+            .min_w_0()
             .gap_3()
             .child(header)
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .rounded_xl()
                     .border_1()
                     .border_color(palette.border)
@@ -738,7 +747,12 @@ fn render_staging_diffs_section(
             .into_any_element();
     }
 
-    let mut grid = h_flex().w_full().flex_wrap().items_start().gap_3();
+    let mut grid = h_flex()
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+        .items_start()
+        .gap_3();
     for (idx, d) in diffs.iter().enumerate() {
         let rule = rules.get(&d.repo);
         let items = parse_diff_items(d.items_json.as_deref());
@@ -753,11 +767,18 @@ fn render_staging_diffs_section(
             && d.note_head.is_some()
             && d.note_head == d.staging_head;
 
-        let mut badges = h_flex().flex_wrap().items_center().gap_1p5();
+        let mut badges = h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5();
         badges = badges
             .child(
                 div()
                     .mr_1()
+                    .min_w_0()
+                    .max_w_full()
                     .text_sm()
                     .font_bold()
                     .text_color(palette.text_main)
@@ -790,6 +811,8 @@ fn render_staging_diffs_section(
 
         let summary_el: AnyElement = if d.verdict == "error" {
             div()
+                .w_full()
+                .min_w_0()
                 .text_size(text_badge_size())
                 .font_medium()
                 .text_color(palette.danger.s700)
@@ -822,6 +845,8 @@ fn render_staging_diffs_section(
             }
 
             h_flex()
+                .w_full()
+                .min_w_0()
                 .flex_wrap()
                 .items_center()
                 .gap_1p5()
@@ -830,6 +855,8 @@ fn render_staging_diffs_section(
                 .child(
                     div()
                         .id(("diff-compare-link", idx))
+                        .min_w_0()
+                        .max_w_full()
                         .cursor_pointer()
                         .font_semibold()
                         .text_color(palette.primary)
@@ -838,14 +865,16 @@ fn render_staging_diffs_section(
                         })
                         .child(format!("{}...{}", d.prod_branch, d.staging_branch)),
                 )
-                .child(details)
+                .child(div().min_w_0().max_w_full().child(details))
                 .into_any_element()
         };
 
         let mut card = v_flex()
             .w(rems(28.0))
             .flex_grow(1.0)
+            .min_w_0()
             .max_w(rems(46.0))
+            .overflow_hidden()
             .gap_2p5()
             .rounded_xl()
             .border_1()
@@ -861,6 +890,8 @@ fn render_staging_diffs_section(
         {
             card = card.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .text_size(text_badge_size())
                     .font_medium()
                     .text_color(palette.warning.s700)
@@ -879,6 +910,8 @@ fn render_staging_diffs_section(
                 .unwrap_or("via");
             card = card.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .text_size(text_badge_size())
                     .font_medium()
                     .text_color(palette.warning.s700)
@@ -901,6 +934,8 @@ fn render_staging_diffs_section(
                 .unwrap_or_default();
             card = card.child(
                 v_flex()
+                    .w_full()
+                    .min_w_0()
                     .rounded_lg()
                     .border_1()
                     .border_color(palette.border)
@@ -911,6 +946,8 @@ fn render_staging_diffs_section(
                     .child(
                         h_flex()
                             .id(("diff-note-toggle", idx))
+                            .w_full()
+                            .min_w_0()
                             .cursor_pointer()
                             .items_center()
                             .gap_1p5()
@@ -934,6 +971,8 @@ fn render_staging_diffs_section(
                     .when(expanded, |note_box| {
                         note_box.child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_size(text_badge_size())
                                 .text_color(palette.text_main)
                                 .child(note_md.to_string()),
@@ -946,9 +985,11 @@ fn render_staging_diffs_section(
         if !items.is_empty() {
             let expanded = rel_state.expanded_diff_items.contains(&d.repo);
             let repo_toggle = d.repo.clone();
-            let mut items_box = v_flex().gap_1p5().child(
+            let mut items_box = v_flex().w_full().min_w_0().gap_1p5().child(
                 h_flex()
                     .id(("diff-items-toggle", idx))
+                    .w_full()
+                    .min_w_0()
                     .cursor_pointer()
                     .items_center()
                     .gap_1p5()
@@ -970,7 +1011,7 @@ fn render_staging_diffs_section(
                     .child(format!("포함 항목 {}", items.len())),
             );
             if expanded {
-                let mut list = v_flex().gap_1().pl_2();
+                let mut list = v_flex().w_full().min_w_0().gap_1().pl_2();
                 for (item_idx, item) in items.iter().enumerate() {
                     list = list.child(render_diff_item_line(
                         idx * 1_000 + item_idx,
@@ -1005,16 +1046,21 @@ fn render_staging_diffs_section(
             );
             card = card.child(
                 v_flex()
+                    .w_full()
+                    .min_w_0()
                     .gap_2()
                     .pt_1()
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
                             .flex_wrap()
                             .justify_between()
                             .items_center()
                             .gap_2()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(text_badge_size())
                                     .text_color(palette.text_muted)
                                     .child(train_label),
@@ -1027,7 +1073,13 @@ fn render_staging_diffs_section(
         grid = grid.child(card);
     }
 
-    v_flex().w_full().gap_3().child(header).child(grid).into_any_element()
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_3()
+        .child(header)
+        .child(grid)
+        .into_any_element()
 }
 
 fn render_diff_item_line(
@@ -1092,6 +1144,8 @@ fn render_diff_item_line(
         .to_string();
 
     h_flex()
+        .w_full()
+        .min_w_0()
         .gap_2()
         .items_start()
         .text_size(text_badge_size())

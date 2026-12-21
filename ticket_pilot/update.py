@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +31,80 @@ TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 FIRST = "v0.4.0"
 ASSET = "web-dist.tar.gz"  # the built web/dist attached to each release (TP-142)
 AUTO_STUCK_S = 1800  # update.auto: a started tp update that has not brought its tag in by then failed (alert once)
+GIT_CACHE_TTL_S = 60.0
+
+_git_cache_lock = threading.Lock()
+_current_cache: dict[str, tuple[float, tuple | None, str]] = {}
+_newer_cache: dict[tuple[str, str], tuple[float, tuple | None, bool]] = {}
+
+
+def clear_git_cache() -> None:
+    """Clear cached git describe / merge-base results for current() and newer()."""
+    with _git_cache_lock:
+        _current_cache.clear()
+        _newer_cache.clear()
+
+
+def _stat_mtime_ns(path: Path) -> int | None:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def resolve_git_dirs(root: Path) -> tuple[Path, Path] | None:
+    dot_git = root / ".git"
+    if dot_git.is_dir():
+        return dot_git, dot_git
+    if dot_git.is_file():
+        try:
+            text = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None
+        if not text.startswith("gitdir:"):
+            return None
+        raw = text.split(":", 1)[1].strip()
+        git_dir = Path(raw)
+        if not git_dir.is_absolute():
+            git_dir = (root / git_dir).resolve()
+        common_dir = git_dir
+        common_file = git_dir / "commondir"
+        if common_file.is_file():
+            try:
+                rel = common_file.read_text(encoding="utf-8", errors="replace").strip()
+                if rel:
+                    common_dir = (git_dir / rel).resolve()
+            except OSError:
+                pass
+        return git_dir, common_dir
+    return None
+
+
+def _git_state_stamp(root: Path) -> tuple[str | None, str | None, int | None, int | None] | None:
+    """Lightweight filesystem fingerprint of HEAD and tag refs (no git subprocess)."""
+    dirs = resolve_git_dirs(root)
+    if dirs is None:
+        return None
+    git_dir, common_dir = dirs
+    head_raw: str | None = None
+    ref_sha: str | None = None
+    try:
+        head_raw = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        pass
+    if head_raw and head_raw.startswith("ref:"):
+        ref = head_raw.split(":", 1)[1].strip()
+        for base in (git_dir, common_dir):
+            ref_path = base / ref
+            if ref_path.is_file():
+                try:
+                    ref_sha = ref_path.read_text(encoding="utf-8", errors="replace").strip()
+                    break
+                except OSError:
+                    pass
+    tags_mtime = _stat_mtime_ns(common_dir / "refs" / "tags")
+    packed_mtime = _stat_mtime_ns(common_dir / "packed-refs")
+    return (head_raw, ref_sha, tags_mtime, packed_mtime)
 
 
 class UpdateError(Exception):
@@ -83,10 +158,21 @@ def latest_tag(root=ROOT) -> str | None:
 
 def current(root=ROOT) -> str:
     """`git describe --tags` (v0.4.1, v0.4.1-3-gabc1234), or the short sha before the first tag."""
+    root_path = Path(root)
     version = os.environ.get("TP_RELEASE_VERSION", "")
-    if Path(root) == ROOT and TAG.fullmatch(version):
+    if root_path == ROOT and TAG.fullmatch(version):
         return version
-    return _git(root, "describe", "--tags", "--match", "v*", "--always", check=False)
+    cache_key = str(root_path)
+    stamp = _git_state_stamp(root_path)
+    now_mono = time.monotonic()
+    with _git_cache_lock:
+        cached = _current_cache.get(cache_key)
+        if cached is not None and cached[1] == stamp and now_mono - cached[0] < GIT_CACHE_TTL_S:
+            return cached[2]
+    val = _git(root, "describe", "--tags", "--match", "v*", "--always", check=False)
+    with _git_cache_lock:
+        _current_cache[cache_key] = (time.monotonic(), stamp, val)
+    return val
 
 
 def record_installed(con, root=ROOT):
@@ -114,12 +200,25 @@ def blocked(root=ROOT) -> str | None:
 
 def newer(root=ROOT, tag: str | None = None) -> bool:
     """True when the tag is not in this checkout yet."""
+    root_path = Path(root)
     tag = tag or latest_tag(root)
     version = os.environ.get("TP_RELEASE_VERSION", "")
-    if Path(root) == ROOT and TAG.fullmatch(version):
+    if root_path == ROOT and TAG.fullmatch(version):
         return bool(tag and tag != version and latest([tag, version]) == tag)
-    return bool(tag) and subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", tag, "HEAD"],
-                                        capture_output=True).returncode == 1
+    if not tag:
+        return False
+    cache_key = (str(root_path), tag)
+    stamp = _git_state_stamp(root_path)
+    now_mono = time.monotonic()
+    with _git_cache_lock:
+        cached = _newer_cache.get(cache_key)
+        if cached is not None and cached[1] == stamp and now_mono - cached[0] < GIT_CACHE_TTL_S:
+            return cached[2]
+    res = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", tag, "HEAD"],
+                         capture_output=True).returncode == 1
+    with _git_cache_lock:
+        _newer_cache[cache_key] = (time.monotonic(), stamp, res)
+    return res
 
 
 def notes(root, old: str, new: str) -> list[dict]:
@@ -153,6 +252,7 @@ def check_latest(con, root=ROOT, force=False):
         return prev
     try:
         _git(root, "fetch", "-q", "--tags", "origin", timeout=60)
+        clear_git_cache()
     except (UpdateError, subprocess.TimeoutExpired, OSError) as e:
         if force:
             try:
@@ -232,6 +332,7 @@ def _update(to, root, npm, install, say, build, gh):
     if head != sha:
         say(f"git merge --ff-only {target}")
         _git(root, "merge", "--ff-only", sha)
+        clear_git_cache()
     changed = _git(root, "diff", "--name-only", frm, "HEAD").splitlines()
     web = root / "web"
     # the dashboard button runs this under launchd's PATH, which lacks nvm's node

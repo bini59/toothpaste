@@ -13,6 +13,7 @@ pub mod onboard;
 pub mod palette;
 pub mod profile;
 pub mod release;
+pub mod request_slot;
 pub mod session;
 pub mod settings;
 pub mod sse;
@@ -64,7 +65,8 @@ pub use chat::{
     ConversationGroupSection, DraftAttachment, HTML_ARTIFACT_MAX_BYTES, HtmlArtifactKind,
     MarkdownSegment, PROJECT_MEMORY_MAX_CHARS, SearchSnippetPart, active_turn_role,
     apply_done_to_thread, archived_conversations, build_artifact_preview_html,
-    build_chat_send_files, chat_bubble_alignment, classify_conversation_date_group,
+    build_chat_send_files, chat_agent_select_effort, chat_agent_select_model,
+    chat_agent_select_tool, chat_bubble_alignment, classify_conversation_date_group,
     conversation_matches_query, encode_base64, filter_and_group_conversations,
     format_artifact_size, has_web_only_features, html_artifact_kind, infer_content_type,
     is_html_artifact_attachment, is_html_artifact_code, is_image_filename, is_timeline_near_bottom,
@@ -162,6 +164,7 @@ pub use release::{
     parse_release_prs, pending_diff_items, preview_next_version, release_at_from_state,
     release_bump, release_status_meta,
 };
+pub use request_slot::{RequestSeq, RequestSlot, RequestToken};
 pub use profile::{
     ApiClientConfig, ConfigBackend, DEFAULT_KEYRING_SERVICE, DEFAULT_MINIMIZE_TO_TRAY,
     DEFAULT_NATIVE_NOTIFICATIONS_ENABLED, DEFAULT_UI_SCALE_PERCENT, FileConfigBackend,
@@ -173,7 +176,8 @@ pub use profile::{
 };
 pub use session::{ActiveProfileSession, ActiveProfileStreamEvent};
 pub use settings::{
-    AgentAccount, AgentAccounts, AgentFallbackClearResponse, AgentFallbackConf,
+    AGENT_ROLE_CHAT, AGENT_ROLES, AgentAccount, AgentAccounts, AgentFallbackClearResponse,
+    AgentFallbackConf,
     AgentFallbackCooldown, AgentFallbackStatus, AgentInstructionFileResponse, AgentLoginState,
     AgentModel, AgentModelsState, AsanaStatus, AsanaWorkspace, BackupInfo, CheckCmd, ConfigBundle,
     ConfigChange, ConfigRepoInfo, ConfigSaveFlow, ConfigSavePhase, ConfigSaveResponse, ConfigState,
