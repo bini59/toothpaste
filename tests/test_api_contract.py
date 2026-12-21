@@ -1065,8 +1065,13 @@ def _strip_rust_comments(source: str) -> str:
     n = len(source)
     while i < n:
         ch = source[i]
-        # Raw string literal: r"...", r#"..."#, r##"..."##
-        if ch == "r" and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")):
+        # Raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
+        is_raw_prefix = ch == "r" and (
+            i == 0
+            or not (source[i - 1].isalnum() or source[i - 1] == "_")
+            or (source[i - 1] in ("b", "c") and (i == 1 or not (source[i - 2].isalnum() or source[i - 2] == "_")))
+        )
+        if is_raw_prefix:
             j = i + 1
             while j < n and source[j] == "#":
                 j += 1
@@ -1093,14 +1098,14 @@ def _strip_rust_comments(source: str) -> str:
                     break
             continue
         if ch == "'":
-            # Char literal ('a', '"', '{', '\n') vs lifetime ('a)
+            # Char / byte-char literal ('a', '"', b'"', '\n', '\u{10FFFF}') vs lifetime ('a)
             if i + 2 < n and source[i + 1] == "\\":
                 end = source.find("'", i + 3)
-                if end != -1 and end - i <= 10:
+                if end != -1 and end - i <= 11 and "\n" not in source[i : end + 1]:
                     out.append(source[i : end + 1])
                     i = end + 1
                     continue
-            if i + 2 < n and source[i + 2] == "'":
+            if i + 2 < n and source[i + 2] == "'" and source[i + 1] != "\n":
                 out.append(source[i : i + 3])
                 i += 3
                 continue
@@ -1111,8 +1116,17 @@ def _strip_rust_comments(source: str) -> str:
                     i += 1
                 continue
             if nxt == "*":
-                end = source.find("*/", i + 2)
-                i = n if end == -1 else end + 2
+                depth = 1
+                i += 2
+                while i < n and depth > 0:
+                    if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                        depth += 1
+                        i += 2
+                    elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                        depth -= 1
+                        i += 2
+                    else:
+                        i += 1
                 continue
         out.append(ch)
         i += 1
@@ -1126,7 +1140,12 @@ def _find_rust_braced_block(clean: str, start: int) -> tuple[int, int]:
     n = len(clean)
     while i < n:
         ch = clean[i]
-        if ch == "r" and (i == 0 or not (clean[i - 1].isalnum() or clean[i - 1] == "_")):
+        is_raw_prefix = ch == "r" and (
+            i == 0
+            or not (clean[i - 1].isalnum() or clean[i - 1] == "_")
+            or (clean[i - 1] in ("b", "c") and (i == 1 or not (clean[i - 2].isalnum() or clean[i - 2] == "_")))
+        )
+        if is_raw_prefix:
             j = i + 1
             while j < n and clean[j] == "#":
                 j += 1
@@ -1150,10 +1169,10 @@ def _find_rust_braced_block(clean: str, start: int) -> tuple[int, int]:
         if ch == "'":
             if i + 2 < n and clean[i + 1] == "\\":
                 end = clean.find("'", i + 3)
-                if end != -1 and end - i <= 10:
+                if end != -1 and end - i <= 11 and "\n" not in clean[i : end + 1]:
                     i = end + 1
                     continue
-            if i + 2 < n and clean[i + 2] == "'":
+            if i + 2 < n and clean[i + 2] == "'" and clean[i + 1] != "\n":
                 i += 3
                 continue
         if ch == "{":

@@ -1,3 +1,8 @@
+// The Python ticket_pilot backend relies on POSIX-only APIs (fcntl, termios,
+// os.O_DIRECTORY, os.O_NOFOLLOW, dir_fd, os.fchmod), so run this live
+// cross-check only on Unix targets (macOS/Linux).
+#![cfg(unix)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;

@@ -1253,12 +1253,30 @@ def check_web_multi_inbox_fetch_slot_invariant(multi_inbox_ts: str) -> list[str]
 
 
 def _strip_rust_comments_keep_strings(text: str) -> str:
-    """Strip Rust // and /* ... */ comments while leaving string literals intact."""
+    """Strip Rust // and /* ... */ comments while keeping string/raw-string/char literals intact."""
     out: list[str] = []
     i = 0
     n = len(text)
     while i < n:
         ch = text[i]
+        # Raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
+        is_raw_prefix = ch == "r" and (
+            i == 0
+            or not (text[i - 1].isalnum() or text[i - 1] == "_")
+            or (text[i - 1] in ("b", "c") and (i == 1 or not (text[i - 2].isalnum() or text[i - 2] == "_")))
+        )
+        if is_raw_prefix:
+            j = i + 1
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                hashes = j - (i + 1)
+                end_delim = '"' + ("#" * hashes)
+                end = text.find(end_delim, j + 1)
+                stop = n if end == -1 else end + len(end_delim)
+                out.append(text[i:stop])
+                i = stop
+                continue
         if ch == '"':
             out.append(ch)
             i += 1
@@ -1273,14 +1291,35 @@ def _strip_rust_comments_keep_strings(text: str) -> str:
                 if c == '"':
                     break
             continue
+        if ch == "'":
+            # Char / byte-char literal ('a', '"', b'"', '\n', '\u{10FFFF}') vs lifetime ('a)
+            if i + 2 < n and text[i + 1] == "\\":
+                end = text.find("'", i + 3)
+                if end != -1 and end - i <= 11 and "\n" not in text[i : end + 1]:
+                    out.append(text[i : end + 1])
+                    i = end + 1
+                    continue
+            if i + 2 < n and text[i + 2] == "'" and text[i + 1] != "\n":
+                out.append(text[i : i + 3])
+                i += 3
+                continue
         if ch == "/" and i + 1 < n:
             if text[i + 1] == "/":
                 while i < n and text[i] != "\n":
                     i += 1
                 continue
             if text[i + 1] == "*":
-                end = text.find("*/", i + 2)
-                i = n if end == -1 else end + 2
+                depth = 1
+                i += 2
+                while i < n and depth > 0:
+                    if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                        depth += 1
+                        i += 2
+                    elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                        depth -= 1
+                        i += 2
+                    else:
+                        i += 1
                 continue
         out.append(ch)
         i += 1
@@ -2777,6 +2816,26 @@ class RepoInvariantsTest(unittest.TestCase):
         self.assertTrue(any('"block"' in e for e in errs), errs)
         self.assertTrue(any("Option<ReviewVerdict>" in e for e in errs), errs)
         self.assertTrue(any("workspace.is_some()" in e for e in errs), errs)
+
+        # Ensure char/byte-char/raw-string literals do not desync comment stripping
+        char_and_raw_files = {
+            "desktop/crates/tp-desktop/src/monitoring_view.rs": (
+                "let q1 = '\"';\n"
+                "// \"request_changes\" in comment after char literal must stay stripped\n"
+                "let q2 = b'\"';\n"
+                'let raw = r#"not a comment // still raw"#;\n'
+                'let raw_bytes = br#"// also raw"#;\n'
+                "/* outer /* inner */ \"request_changes\" still commented */\n"
+                "pub struct MonitoringViewState { pub review_verdict_filter: Option<ReviewVerdict> }\n"
+                "let _ = (q1, q2, raw, raw_bytes);\n"
+            ),
+            "desktop/crates/tp-desktop/src/start_update_view.rs": (
+                "let q = '\"';\n"
+                "// a.workspace.is_some() in comment must stay stripped\n"
+                "let _ = q;\n"
+            ),
+        }
+        self.assertEqual(check_desktop_api_and_enum_invariants(char_and_raw_files), [])
 
     def test_guide_sync_with_stages_cli_and_navigation(self):
         guide_text = (ROOT / "docs" / "guide.md").read_text(encoding="utf-8")
