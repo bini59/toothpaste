@@ -73,6 +73,8 @@ export interface ChatThread {
   conversation: ChatConversation;
   messages: ChatMessage[];
   busy: ChatBusy | null;
+  has_more?: boolean;
+  next_before?: number | null;
 }
 
 export interface ChatLiveTurn {

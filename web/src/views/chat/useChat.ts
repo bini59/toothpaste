@@ -5,6 +5,7 @@ import { useStreamTopic } from "../../app/stream";
 import type { AgentConf } from "../../types/config";
 import {
   chatStreamUrl,
+  DEFAULT_CHAT_PAGE_LIMIT,
   getConversations,
   getMainConversation,
   getThread,
@@ -14,6 +15,7 @@ import {
   setConversationAgent,
   stopConversation,
 } from "./api";
+import { mergeLatestThread, mergeOlderThreadPage } from "./chatScroll";
 import { applyDoneToThread, createChatTurnStream, createInitialLiveTurn, type ChatTurnStream } from "./chatStream";
 import { pollChat } from "./pollChat";
 import type { ChatLiveTurn, ChatThread, Draft, Upload } from "./types";
@@ -21,16 +23,22 @@ import type { ChatLiveTurn, ChatThread, Draft, Upload } from "./types";
 const IDLE_DELAY_MS = 10_000;
 const BUSY_FALLBACK_DELAY_MS = 2_500;
 const LIVE_STREAM_SAFETY_NET_MS = 30_000;
+const MAX_HIGHLIGHT_LOAD_PAGES = 20;
 
 const idleDelay = () => IDLE_DELAY_MS;
+const replaceValue = <T,>(_prev: T | null, next: T): T => next;
 
-function useChatResource<T>(read: (signal: AbortSignal) => Promise<T>, nextDelay: (value: T | null) => number = idleDelay) {
+function useChatResource<T>(
+  read: (signal: AbortSignal) => Promise<T>,
+  nextDelay: (value: T | null) => number = idleDelay,
+  merge: (prev: T | null, next: T) => T = replaceValue,
+) {
   const [value, setValue] = useState<T | null>(null);
   const [error, setError] = useState("");
   const poll = useRef<ReturnType<typeof pollChat<T>> | null>(null);
   useLayoutEffect(() => {
     const current = pollChat(read, (result) => {
-      setValue(result);
+      setValue((prev) => merge(prev, result));
       setError("");
     }, (e) => setError(String(e)), nextDelay);
     poll.current = current;
@@ -39,7 +47,7 @@ function useChatResource<T>(read: (signal: AbortSignal) => Promise<T>, nextDelay
       current.dispose();
       poll.current = null;
     };
-  }, [read, nextDelay]);
+  }, [read, nextDelay, merge]);
   const reload = useCallback(() => poll.current?.reload(), []);
   const reschedule = useCallback((immediate = false) => poll.current?.reschedule(immediate), []);
   useStreamTopic("chat", reload);
@@ -77,7 +85,12 @@ function useReadReceipt(id: string, thread: ChatThread | null, onChanged: () => 
   }, [id, onChanged, thread, visible]);
 }
 
-export function useChatThread(id: string, projectId: string, onChanged: () => void) {
+export function useChatThread(
+  id: string,
+  projectId: string,
+  onChanged: () => void,
+  highlightMessageId: number | null = null,
+) {
   const profile = useActiveProfile();
   const profileKey = `${profile.id}|${profile.url}|${profile.token}`;
   const supportsFetchSse = evaluateServerCapabilities(profile.meta, {
@@ -85,16 +98,30 @@ export function useChatThread(id: string, projectId: string, onChanged: () => vo
     metaLegacy: Boolean(profile.metaLegacy) || (Boolean(profile.url) && !profile.meta),
   }).supportsFetchSse;
   const sseLiveRef = useRef(false);
-  const read = useCallback((signal: AbortSignal) => getThread(id, signal), [id]);
+  const read = useCallback(
+    (signal: AbortSignal) => getThread(id, signal, { limit: DEFAULT_CHAT_PAGE_LIMIT }),
+    [id],
+  );
   const threadDelay = useCallback(
     (t: ChatThread | null) => (t?.busy ? (sseLiveRef.current ? LIVE_STREAM_SAFETY_NET_MS : BUSY_FALLBACK_DELAY_MS) : IDLE_DELAY_MS),
     [],
   );
-  const { value: thread, setValue: setThread, error: loadError, reload, reschedule } = useChatResource(read, threadDelay);
+  const { value: thread, setValue: setThread, error: loadError, reload, reschedule } = useChatResource(
+    read,
+    threadDelay,
+    mergeLatestThread,
+  );
   const [error, setError] = useState("");
   const [sending, setSending] = useState<Draft | null>(null);
   const [savingAgent, setSavingAgent] = useState(false);
   const [liveTurn, setLiveTurn] = useState<ChatLiveTurn | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [loadOlderError, setLoadOlderError] = useState("");
+  const loadingOlderRef = useRef(false);
+  const loadOlderErrorRef = useRef("");
+  loadOlderErrorRef.current = loadOlderError;
+  const olderAbortRef = useRef<AbortController | null>(null);
+  const highlightLoadsRef = useRef<{ targetId: number | null; count: number }>({ targetId: null, count: 0 });
 
   const busy = !!thread?.busy;
   const runningMsg = busy ? (thread?.messages.find((m) => m.text === null) ?? thread?.messages.at(-1) ?? null) : null;
@@ -215,6 +242,74 @@ export function useChatThread(id: string, projectId: string, onChanged: () => vo
     streamRef.current?.reconnectNow();
   }, []);
 
+  useEffect(() => {
+    // Abort any in-flight older page request when switching conversations or unmounting.
+    void id;
+    loadingOlderRef.current = false;
+    setLoadingOlder(false);
+    setLoadOlderError("");
+    highlightLoadsRef.current = { targetId: null, count: 0 };
+    return () => {
+      olderAbortRef.current?.abort();
+      olderAbortRef.current = null;
+      loadingOlderRef.current = false;
+    };
+  }, [id]);
+
+  const loadOlder = useCallback(async (opts?: { force?: boolean }) => {
+    const cur = threadRef.current;
+    if (!cur || cur.conversation.id !== id) return false;
+    if (!cur.has_more || typeof cur.next_before !== "number") return false;
+    if (loadingOlderRef.current) return false;
+    if (!opts?.force && loadOlderErrorRef.current) return false;
+
+    const beforeCursor = cur.next_before;
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    setLoadOlderError("");
+    const ctrl = new AbortController();
+    olderAbortRef.current = ctrl;
+    try {
+      const older = await getThread(id, ctrl.signal, {
+        limit: DEFAULT_CHAT_PAGE_LIMIT,
+        before: beforeCursor,
+      });
+      if (ctrl.signal.aborted) return false;
+      setThread((latest) => mergeOlderThreadPage(latest, id, older, beforeCursor));
+      return true;
+    } catch (e) {
+      if (!ctrl.signal.aborted) {
+        setLoadOlderError((e as Error).message || "이전 대화를 불러오지 못했어요");
+      }
+      return false;
+    } finally {
+      if (olderAbortRef.current === ctrl) {
+        olderAbortRef.current = null;
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      }
+    }
+  }, [id, setThread]);
+
+  const retryLoadOlder = useCallback(() => {
+    void loadOlder({ force: true });
+  }, [loadOlder]);
+
+  // Auto-page backward when a search result points to a message older than the loaded window.
+  useEffect(() => {
+    if (!highlightMessageId || !thread || thread.conversation.id !== id) return;
+    if (highlightLoadsRef.current.targetId !== highlightMessageId) {
+      highlightLoadsRef.current = { targetId: highlightMessageId, count: 0 };
+    }
+    if (thread.messages.some((m) => m.id === highlightMessageId)) return;
+    if (!thread.has_more || typeof thread.next_before !== "number") return;
+    if (highlightMessageId >= thread.next_before) return;
+    if (loadingOlder || loadOlderError) return;
+    if (highlightLoadsRef.current.count >= MAX_HIGHLIGHT_LOAD_PAGES) return;
+    highlightLoadsRef.current.count += 1;
+    void loadOlder();
+  }, [highlightMessageId, id, loadOlder, loadOlderError, loadingOlder, thread]);
+
   const wasBusy = useRef(busy);
   useEffect(() => {
     if (wasBusy.current && !busy) onChanged();
@@ -267,7 +362,13 @@ export function useChatThread(id: string, projectId: string, onChanged: () => vo
   }
 
   return {
-    thread, busy, compacting, liveTurn, reconnectStream, loadError, error, sending, savingAgent, send, setAgent,
+    thread, busy, compacting, liveTurn, reconnectStream, loadError, error, sending, savingAgent,
+    hasMore: Boolean(thread?.has_more),
+    loadingOlder,
+    loadOlderError,
+    loadOlder,
+    retryLoadOlder,
+    send, setAgent,
     stop: () => act(() => stopConversation(id)),
     reset: () => act(() => resetConversation(projectId, id)),
   };

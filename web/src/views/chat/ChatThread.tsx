@@ -37,8 +37,11 @@ export function ChatThread({
   onToggleBtw,
   onSelectSearchResult,
 }: ChatThreadProps) {
-  const { thread, busy, compacting, liveTurn, reconnectStream, loadError, error, sending, savingAgent, send, setAgent, stop, reset } =
-    useChatThread(id, project.id, onChanged);
+  const {
+    thread, busy, compacting, liveTurn, reconnectStream, loadError, error, sending, savingAgent,
+    hasMore, loadingOlder, loadOlderError, loadOlder, retryLoadOlder,
+    send, setAgent, stop, reset,
+  } = useChatThread(id, project.id, onChanged, highlightMessageId);
   const [resetting, setResetting] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const composerRef = useRef<ComposerHandle>(null);
@@ -178,6 +181,11 @@ export function ChatThread({
         thread={thread}
         sending={sending}
         liveTurn={liveTurn}
+        hasMore={hasMore}
+        loadingOlder={loadingOlder}
+        loadOlderError={loadOlderError}
+        onLoadOlder={loadOlder}
+        onRetryLoadOlder={retryLoadOlder}
         onReconnectStream={reconnectStream}
         onAttachImage={(file) => composerRef.current?.addFiles([file]) ?? { ok: false, error: "입력창을 찾을 수 없어요" }}
         attachDisabled={composerLocked}

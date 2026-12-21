@@ -1072,6 +1072,8 @@ pub struct ChatMessagesResponse {
     pub conversation: Conversation,
     pub messages: Vec<ChatMessage>,
     pub busy: Option<ChatBusyProgress>,
+    pub has_more: bool,
+    pub next_before: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
