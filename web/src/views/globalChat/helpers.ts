@@ -1,6 +1,6 @@
 import type { ProjectDraft, ProjectDraftRepo, ProjectSource } from "../../types";
 import { slug } from "../settings/projectFields";
-import type { GlobalChatMessage, GlobalChatThread, ParsedProjectDraftBlock } from "./types";
+import type { GlobalChatConversation, GlobalChatMessage, GlobalChatThread, ParsedProjectDraftBlock } from "./types";
 
 const FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})[ \t]*([^\s`~]*)[ \t]*$/;
 const PROJECT_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -376,6 +376,25 @@ export function summarizeProjectDraft(draft: ProjectDraft): {
     repoCount: repos.length,
     createRepoCount,
   };
+}
+
+/** Insert or move a conversation to the top of the list without duplicating its id. */
+export function upsertGlobalConversation(
+  conversations: readonly GlobalChatConversation[] | null,
+  entry: GlobalChatConversation,
+): GlobalChatConversation[] {
+  if (!conversations) return [entry];
+  return [entry, ...conversations.filter((c) => c.id !== entry.id)];
+}
+
+/** Return the fallback conversation id when the selected conversation is missing from the loaded list, or null if no change is needed. */
+export function resolveDeletedConversationFallback(
+  conversations: readonly GlobalChatConversation[] | null,
+  selectedId: string,
+): string | null {
+  if (!selectedId || !conversations) return null;
+  if (conversations.some((c) => c.id === selectedId)) return null;
+  return conversations[0]?.id ?? "";
 }
 
 /** Determine whether a draft update should auto-open the desktop panel / mark mobile unread. */

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { test } from "node:test";
@@ -250,6 +251,92 @@ test("globalChat helpers, project-draft parsing, navigation #chat, and SSR rende
     assert.match(agentHtml, /claude/);
     assert.match(agentHtml, /#settings\/agents/);
     assert.match(agentHtml, /설정에서 변경/);
+
+    // 9. Optimistic conversation insert & deleted-conversation fallback (prevents create bounce-back)
+    const conv = (id, title = id) => ({
+      id,
+      title,
+      tool: "claude",
+      draft: null,
+      running: false,
+      created_at: "2026-12-21T00:00:00Z",
+      updated_at: "2026-12-21T00:00:00Z",
+    });
+    const existing = [conv("gc_1", "First"), conv("gc_2", "Second")];
+    const created = conv("gc_3", "New");
+    // Before optimistic insert, fallback would bounce gc_3 back to gc_1
+    assert.equal(helpers.resolveDeletedConversationFallback(existing, "gc_3"), "gc_1");
+    // After optimistic insert, gc_3 stays selected while reloadList() is still in flight
+    const afterInsert = helpers.upsertGlobalConversation(existing, created);
+    assert.deepEqual(afterInsert.map((c) => c.id), ["gc_3", "gc_1", "gc_2"]);
+    assert.deepEqual(existing.map((c) => c.id), ["gc_1", "gc_2"]);
+    assert.equal(helpers.resolveDeletedConversationFallback(afterInsert, "gc_3"), null);
+    // Deduplicates and promotes when id already exists, and handles null initial list
+    assert.deepEqual(
+      helpers.upsertGlobalConversation(existing, conv("gc_2", "Second Updated")).map((c) => [c.id, c.title]),
+      [["gc_2", "Second Updated"], ["gc_1", "First"]],
+    );
+    const fromNull = helpers.upsertGlobalConversation(null, created);
+    assert.deepEqual(fromNull.map((c) => c.id), ["gc_3"]);
+    assert.equal(helpers.resolveDeletedConversationFallback(fromNull, "gc_3"), null);
+    // Still falls back when a conversation is genuinely deleted elsewhere, or is still loading
+    assert.equal(helpers.resolveDeletedConversationFallback(null, "gc_1"), null);
+    assert.equal(helpers.resolveDeletedConversationFallback(existing, ""), null);
+    assert.equal(helpers.resolveDeletedConversationFallback([conv("gc_2")], "gc_1"), "gc_2");
+    assert.equal(helpers.resolveDeletedConversationFallback([], "gc_1"), "");
+
+    // 10. pollChat reload() aborts an earlier stale GET so it cannot overwrite the optimistic create
+    const { pollChat } = await vite.ssrLoadModule("/src/views/chat/pollChat.ts");
+    const calls = [];
+    const applied = [];
+    let listState = existing;
+    const poller = pollChat(
+      (signal) =>
+        new Promise((resolve, reject) => {
+          const entry = { signal, resolve };
+          calls.push(entry);
+          signal.addEventListener("abort", () => reject(new Error("aborted")));
+        }),
+      (next) => {
+        listState = next;
+        applied.push(next.map((c) => c.id));
+      },
+      () => {},
+      () => 60_000,
+    );
+    const staleReq = poller.reload();
+    listState = helpers.upsertGlobalConversation(listState, created);
+    const freshReq = poller.reload();
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].signal.aborted, true);
+    assert.equal(calls[1].signal.aborted, false);
+    calls[0].resolve(existing);
+    calls[1].resolve([created, ...existing]);
+    await Promise.all([staleReq, freshReq]);
+    poller.dispose();
+    assert.deepEqual(applied, [["gc_3", "gc_1", "gc_2"]]);
+    assert.equal(helpers.resolveDeletedConversationFallback(listState, "gc_3"), null);
+
+    // 11. Hook & view guards for both review findings
+    const hookSrc = readFileSync(new URL("./useGlobalChat.ts", import.meta.url), "utf8");
+    assert.match(hookSrc, /setValue:\s*setConversations/);
+    assert.match(hookSrc, /upsertGlobalConversation/);
+    assert.match(hookSrc, /resolveDeletedConversationFallback/);
+    assert.match(hookSrc, /pendingRouteConvIdRef/);
+    assert.match(hookSrc, /const createConversation[\s\S]*?applyCreatedConversation\(res\)/);
+    assert.match(hookSrc, /const send[\s\S]*?applyCreatedConversation\(created\)/);
+
+    const viewSrc = readFileSync(new URL("../GlobalChat.tsx", import.meta.url), "utf8");
+    assert.match(
+      viewSrc,
+      /role="tablist"[\s\S]*?lg:hidden/,
+      "mobile tablist must stay hidden on desktop",
+    );
+    assert.match(
+      viewSrc,
+      /className="hidden lg:inline-flex"[\s\S]*?aria-pressed=\{showDesktopDraftPanel\}[\s\S]*?onClick=\{handleToggleDraftPanel\}[\s\S]*?프로젝트 초안/,
+      "desktop header draft toggle button must be hidden on mobile so tablist handles switching and unread badge",
+    );
   } finally {
     qc?.clear();
     await vite.close();

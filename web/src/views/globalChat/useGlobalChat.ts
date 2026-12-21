@@ -18,7 +18,13 @@ import {
   sendGlobalMessage,
   stopGlobalChat,
 } from "./api";
-import { applyDoneToGlobalThread, evaluateDraftAutoOpen, resolveGlobalDraft } from "./helpers";
+import {
+  applyDoneToGlobalThread,
+  evaluateDraftAutoOpen,
+  resolveDeletedConversationFallback,
+  resolveGlobalDraft,
+  upsertGlobalConversation,
+} from "./helpers";
 import type { GlobalChatConversation, GlobalChatMobilePane, GlobalChatThread } from "./types";
 
 const IDLE_DELAY_MS = 10_000;
@@ -72,7 +78,14 @@ export function useGlobalChat(routeConvId: string) {
   }).supportsFetchSse;
 
   const listRead = useCallback((signal: AbortSignal) => getGlobalConversations(signal), []);
-  const { value: conversations, error: listError, reload: reloadList } = useGlobalResource(listRead);
+  const {
+    value: conversations,
+    setValue: setConversations,
+    error: listError,
+    reload: reloadList,
+  } = useGlobalResource(listRead);
+  const conversationsRef = useRef(conversations);
+  conversationsRef.current = conversations;
 
   const [selectedId, setSelectedId] = useState<string>(routeConvId);
   const [creating, setCreating] = useState(false);
@@ -88,10 +101,42 @@ export function useGlobalChat(routeConvId: string) {
   const [mobilePane, setMobilePane] = useState<GlobalChatMobilePane>("chat");
   const [hasUnreadDraftUpdate, setHasUnreadDraftUpdate] = useState(false);
 
-  // Sync URL sub-route -> selectedId only when routeConvId itself changes (e.g. browser back/forward or deep link).
+  // Sync URL sub-route -> selectedId only when routeConvId itself changes externally (e.g. browser back/forward or deep link).
   const prevRouteConvIdRef = useRef(routeConvId);
+  const pendingRouteConvIdRef = useRef<string | null>(null);
+  const routeConvIdRef = useRef(routeConvId);
+  routeConvIdRef.current = routeConvId;
+
+  const commitRouteHash = useCallback((targetId: string, mode: "push" | "replace") => {
+    if (typeof location === "undefined") {
+      pendingRouteConvIdRef.current = null;
+      prevRouteConvIdRef.current = targetId;
+      return;
+    }
+    const nextHash = globalChatHref(targetId || undefined);
+    if (routeConvIdRef.current === targetId) {
+      pendingRouteConvIdRef.current = null;
+      prevRouteConvIdRef.current = targetId;
+    } else {
+      pendingRouteConvIdRef.current = targetId;
+    }
+    if (mode === "replace") {
+      location.replace(nextHash);
+    } else {
+      location.hash = nextHash;
+    }
+  }, []);
+
   useEffect(() => {
     if (routeConvId === prevRouteConvIdRef.current) return;
+    if (pendingRouteConvIdRef.current !== null) {
+      // Wait for our own location.hash/replace update to arrive via hashchange.
+      if (routeConvId === pendingRouteConvIdRef.current) {
+        pendingRouteConvIdRef.current = null;
+        prevRouteConvIdRef.current = routeConvId;
+      }
+      return;
+    }
     prevRouteConvIdRef.current = routeConvId;
     if (routeConvId) {
       setSelectedId(routeConvId);
@@ -109,16 +154,13 @@ export function useGlobalChat(routeConvId: string) {
 
   // If the selected conversation was deleted elsewhere, fall back to the newest remaining one.
   useEffect(() => {
-    if (!selectedId || !conversations) return;
-    if (conversations.some((c) => c.id === selectedId)) return;
-    const fallback = conversations[0]?.id ?? "";
-    if (fallback !== selectedId) {
-      setSelectedId(fallback);
-      if (routeConvId === selectedId && typeof location !== "undefined") {
-        location.replace(globalChatHref(fallback || undefined));
-      }
+    const fallback = resolveDeletedConversationFallback(conversations, selectedId);
+    if (fallback === null || fallback === selectedId) return;
+    setSelectedId(fallback);
+    if (routeConvId === selectedId) {
+      commitRouteHash(fallback, "replace");
     }
-  }, [conversations, routeConvId, selectedId]);
+  }, [commitRouteHash, conversations, routeConvId, selectedId]);
 
   const sseLiveRef = useRef(false);
   const threadRead = useCallback(
@@ -338,31 +380,40 @@ export function useGlobalChat(routeConvId: string) {
     wasBusy.current = busy;
   }, [busy, reloadList]);
 
-  const selectConversation = useCallback((id: string) => {
-    setActionError("");
-    prevRouteConvIdRef.current = id;
-    setSelectedId(id);
-    if (typeof location !== "undefined") {
-      location.hash = globalChatHref(id);
-    }
-  }, []);
+  const selectConversation = useCallback(
+    (id: string) => {
+      setActionError("");
+      setSelectedId(id);
+      commitRouteHash(id, "push");
+    },
+    [commitRouteHash],
+  );
+
+  // Optimistically insert the newly created conversation before selecting it so the deleted-fallback
+  // effect does not bounce back to an older item while reloadList() is in flight; reloadList() also
+  // aborts any stale GET started prior to creation.
+  const applyCreatedConversation = useCallback(
+    (created: { id: string; chat: GlobalChatConversation }) => {
+      const entry = created.chat.id === created.id ? created.chat : { ...created.chat, id: created.id };
+      seenRef.current = { convId: created.id, draftKey: "" };
+      setDraftOverride(null);
+      setDraftPanelOpen(false);
+      setHasUnreadDraftUpdate(false);
+      setMobilePane("chat");
+      setConversations((cur) => upsertGlobalConversation(cur, entry));
+      setSelectedId(created.id);
+      commitRouteHash(created.id, "push");
+      return reloadList();
+    },
+    [commitRouteHash, reloadList, setConversations],
+  );
 
   const createConversation = useCallback(async (title?: string): Promise<GlobalChatConversation | null> => {
     setCreating(true);
     setActionError("");
     try {
       const res = await createGlobalChat(title);
-      seenRef.current = { convId: res.id, draftKey: "" };
-      prevRouteConvIdRef.current = res.id;
-      setDraftOverride(null);
-      setDraftPanelOpen(false);
-      setHasUnreadDraftUpdate(false);
-      setMobilePane("chat");
-      setSelectedId(res.id);
-      if (typeof location !== "undefined") {
-        location.hash = globalChatHref(res.id);
-      }
-      await reloadList();
+      await applyCreatedConversation(res);
       return res.chat;
     } catch (e) {
       setActionError((e as Error).message);
@@ -370,7 +421,7 @@ export function useGlobalChat(routeConvId: string) {
     } finally {
       setCreating(false);
     }
-  }, [reloadList]);
+  }, [applyCreatedConversation]);
 
   const send = useCallback(
     async (text: string): Promise<boolean> => {
@@ -383,13 +434,7 @@ export function useGlobalChat(routeConvId: string) {
         if (!targetId) {
           const created = await createGlobalChat();
           targetId = created.id;
-          seenRef.current = { convId: targetId, draftKey: "" };
-          prevRouteConvIdRef.current = targetId;
-          setDraftOverride(null);
-          setSelectedId(targetId);
-          if (typeof location !== "undefined") {
-            location.hash = globalChatHref(targetId);
-          }
+          void applyCreatedConversation(created);
         }
         await sendGlobalMessage(targetId, clean);
         await Promise.all([reloadThread(), reloadList()]);
@@ -401,7 +446,7 @@ export function useGlobalChat(routeConvId: string) {
         setSending(null);
       }
     },
-    [reloadList, reloadThread, selectedId],
+    [applyCreatedConversation, reloadList, reloadThread, selectedId],
   );
 
   const stop = useCallback(async () => {
@@ -438,17 +483,18 @@ export function useGlobalChat(routeConvId: string) {
       setActionError("");
       try {
         await deleteGlobalChat(id);
+        const remaining = conversationsRef.current
+          ? conversationsRef.current.filter((c) => c.id !== id)
+          : null;
+        setConversations((cur) => (cur ? cur.filter((c) => c.id !== id) : cur));
         if (id === selectedId) {
-          const fallback = (conversations ?? []).find((c) => c.id !== id)?.id ?? "";
-          prevRouteConvIdRef.current = fallback;
+          const fallback = remaining?.[0]?.id ?? "";
           setSelectedId(fallback);
           setDraftOverride(null);
           setDraftPanelOpen(false);
           setHasUnreadDraftUpdate(false);
           setMobilePane("chat");
-          if (typeof location !== "undefined") {
-            location.replace(globalChatHref(fallback || undefined));
-          }
+          commitRouteHash(fallback, "replace");
         }
         await reloadList();
         return true;
@@ -457,7 +503,7 @@ export function useGlobalChat(routeConvId: string) {
         return false;
       }
     },
-    [conversations, reloadList, selectedId],
+    [commitRouteHash, reloadList, selectedId, setConversations],
   );
 
   const openDraftPanel = useCallback(

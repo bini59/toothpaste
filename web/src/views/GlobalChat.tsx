@@ -501,6 +501,7 @@ export function GlobalChat({
             {hasDraft && (
               <Button
                 size="sm"
+                className="hidden lg:inline-flex"
                 variant={showDesktopDraftPanel ? "primary" : "secondary"}
                 aria-pressed={showDesktopDraftPanel}
                 onClick={handleToggleDraftPanel}
