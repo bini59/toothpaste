@@ -285,6 +285,83 @@ export function partitionDraftRepos(
   return { registered, suggested, createRepos };
 }
 
+export function resolveDraftCreateRepoSpec(
+  draft: ProjectDraft | null | undefined,
+  configuredRepos?: Record<string, RepoConf>,
+): ProjectDraftCreateRepo | null {
+  if (!draft) return null;
+  if (draft.create_repo) return draft.create_repo;
+  if (!draft.repos?.length) return null;
+  const { createRepos } = partitionDraftRepos(draft.repos, configuredRepos ?? {});
+  return createRepos[0]?.spec ?? null;
+}
+
+export function createRepoSpecKey(spec: ProjectDraftCreateRepo | null | undefined): string {
+  if (!spec) return "null";
+  return stableJson({
+    ...createRepoSpecToForm(spec),
+    role: normalizeRole(spec.role),
+    default: Boolean(spec.default),
+  });
+}
+
+export function reconcileDraftAddedRepos<
+  T extends { name: string; github: string; description: string; path: string; role: string; registered?: boolean },
+>(
+  currentAdded: T[],
+  registered: RegisteredDraftRepo[],
+  existingRepoNames: ReadonlySet<string>,
+  replaceRegistered: boolean,
+): T[] {
+  const base = replaceRegistered ? currentAdded.filter((r) => !r.registered) : [...currentAdded];
+  if (!replaceRegistered && registered.length === 0) return currentAdded;
+  const have = new Set(base.map((r) => r.name));
+  const next: T[] = [...base];
+  for (const r of registered) {
+    if (have.has(r.name) || existingRepoNames.has(r.name)) continue;
+    next.push({
+      name: r.name,
+      github: r.github,
+      description: r.description,
+      path: r.path,
+      role: r.role,
+      registered: true,
+    } as T);
+    have.add(r.name);
+  }
+  return next;
+}
+
+export function resolveDraftDefaultRepo(
+  currentDflt: string,
+  nextAdded: readonly { name: string }[],
+  registered: readonly RegisteredDraftRepo[],
+  existing: { repos: readonly { repo: string }[]; oldDflt: string } | null,
+  replaceRegistered: boolean,
+): string {
+  const explicitDefault = registered.find((r) => r.isDefault)?.name ?? "";
+  if (replaceRegistered) {
+    if (explicitDefault && nextAdded.some((r) => r.name === explicitDefault)) {
+      return explicitDefault;
+    }
+    if (existing) {
+      if (
+        currentDflt
+        && (existing.repos.some((er) => er.repo === currentDflt) || nextAdded.some((r) => r.name === currentDflt))
+      ) {
+        return currentDflt;
+      }
+      return existing.oldDflt;
+    }
+    if (currentDflt && nextAdded.some((r) => r.name === currentDflt && !registered.some((reg) => reg.name === currentDflt))) {
+      return currentDflt;
+    }
+    return registered[0]?.name ?? nextAdded[0]?.name ?? "";
+  }
+  const fallback = explicitDefault || (!existing ? registered[0]?.name ?? "" : "");
+  return currentDflt || fallback;
+}
+
 function stableJson(value: unknown): string {
   if (value === null || value === undefined) return "null";
   if (typeof value !== "object") return JSON.stringify(value);
@@ -319,13 +396,7 @@ function fieldValueKey(draft: ProjectDraft | null | undefined, field: ProjectDra
     case "repos":
       return hasField(draft, "repos") ? stableJson(draft.repos ?? []) : "__absent__";
     case "createRepo":
-      return hasField(draft, "create_repo")
-        ? stableJson(draft.create_repo ? {
-          ...createRepoSpecToForm(draft.create_repo),
-          role: normalizeRole(draft.create_repo.role),
-          default: Boolean(draft.create_repo.default),
-        } : null)
-        : "__absent__";
+      return hasField(draft, "create_repo") ? createRepoSpecKey(draft.create_repo) : "__absent__";
   }
 }
 

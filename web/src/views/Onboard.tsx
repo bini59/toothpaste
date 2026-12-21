@@ -17,6 +17,7 @@ import type {
   ProjectDraftCreateRepo,
   ProjectDraftRepo,
   ProjectSource,
+  RepoConf,
 } from "../types";
 import { ChangeTable, Errors } from "./settings/ConfigFeedback";
 import { ID_RE, SOURCE_LABEL, slug } from "./settings/projectFields";
@@ -28,6 +29,7 @@ import {
   REPO_ROLES,
   buildCreateRepoPayload,
   canonicalDraftKey,
+  createRepoSpecKey,
   createRepoSpecToForm,
   diffProjectDrafts,
   emptyCreateRepoForm,
@@ -36,6 +38,9 @@ import {
   normalizeRole,
   partitionAiDraftFields,
   partitionDraftRepos,
+  reconcileDraftAddedRepos,
+  resolveDraftCreateRepoSpec,
+  resolveDraftDefaultRepo,
   validateCreateRepoDescription,
   validateCreateRepoName,
   validateCreateRepoOwner,
@@ -192,6 +197,7 @@ function RepoPicker({
     if (!draftCreateRepo) {
       if (lastCreateKeyRef.current !== "") {
         lastCreateKeyRef.current = "";
+        setPickerMode("existing");
         setCreateForm(emptyCreateRepoForm());
         setCreateMeta({});
         setCreateError("");
@@ -713,9 +719,10 @@ export function Onboard({
   const [suggestedRepos, setSuggestedRepos] = useState<SuggestedDraftRepo[]>([]);
   const [suggestedCreateRepos, setSuggestedCreateRepos] = useState<SuggestedCreateDraftRepo[]>([]);
   const [suggestedPick, setSuggestedPick] = useState<{ key: string; repo: SuggestedDraftRepo } | null>(null);
-  const [draftCreateRepo, setDraftCreateRepo] = useState<{ key: string; spec: ProjectDraftCreateRepo } | null>(() =>
-    initialDraft?.create_repo ? { key: "init", spec: initialDraft.create_repo } : null,
-  );
+  const [draftCreateRepo, setDraftCreateRepo] = useState<{ key: string; spec: ProjectDraftCreateRepo } | null>(() => {
+    const spec = resolveDraftCreateRepoSpec(initialDraft);
+    return spec ? { key: "init", spec } : null;
+  });
   const [changedFields, setChangedFields] = useState<ProjectDraftFieldKey[]>(() =>
     initialDraft ? diffProjectDrafts(null, initialDraft) : [],
   );
@@ -786,43 +793,60 @@ export function Onboard({
   const oldDflt = existing?.repos.find((r) => r.default)?.repo ?? "";
   useEffect(() => { if (oldDflt) setDflt((cur) => cur || oldDflt); }, [oldDflt]);
 
+  const syncDraftRepos = useCallback((
+    reposSource: ProjectDraftRepo[],
+    configuredRepos: Record<string, RepoConf>,
+    options: {
+      replaceRegistered: boolean;
+      syncCreateRepo: boolean;
+      topLevelCreateRepo?: ProjectDraftCreateRepo | null;
+    },
+  ) => {
+    const { registered, suggested, createRepos } = partitionDraftRepos(reposSource, configuredRepos);
+    const existingRepoNames = new Set(existing?.repos.map((er) => er.repo) ?? []);
+    const nextAdded = reconcileDraftAddedRepos(
+      formRef.current.added,
+      registered,
+      existingRepoNames,
+      options.replaceRegistered,
+    );
+    setSuggestedRepos(suggested);
+    setSuggestedCreateRepos(createRepos);
+    setAdded(nextAdded);
+    setDflt(
+      resolveDraftDefaultRepo(
+        formRef.current.dflt,
+        nextAdded,
+        registered,
+        existing ? { repos: existing.repos, oldDflt } : null,
+        options.replaceRegistered,
+      ),
+    );
+    if (options.syncCreateRepo && !options.topLevelCreateRepo && !dirtyFieldsRef.current.has("createRepo")) {
+      const nextSpec = createRepos[0]?.spec ?? null;
+      if (createRepoSpecKey(formRef.current.draftCreateRepo?.spec) !== createRepoSpecKey(nextSpec)) {
+        if (nextSpec) {
+          draftVersionRef.current += 1;
+          setDraftCreateRepo({ key: `nested-${draftVersionRef.current}`, spec: nextSpec });
+        } else {
+          setDraftCreateRepo(null);
+        }
+      }
+    }
+  }, [existing, oldDflt]);
+
   // Hydrate registered repos, suggested existing repos, and nested create_repo entries (TOOTHPASTE-544 schema) once config loads.
   useEffect(() => {
     if (!c || !draftReposSource) return;
     const key = canonicalDraftKey({ repos: draftReposSource });
     if (key === hydratedReposKeyRef.current) return;
     hydratedReposKeyRef.current = key;
-    const { registered, suggested, createRepos } = partitionDraftRepos(draftReposSource, c.config.repo);
-    setSuggestedRepos(suggested);
-    setSuggestedCreateRepos(createRepos);
-    if (registered.length > 0) {
-      setAdded((cur) => {
-        const have = new Set(cur.map((r) => r.name));
-        const next = [...cur];
-        for (const r of registered) {
-          if (have.has(r.name)) continue;
-          if (existing?.repos.some((er) => er.repo === r.name)) continue;
-          next.push({
-            name: r.name,
-            github: r.github,
-            description: r.description,
-            path: r.path,
-            role: r.role,
-            registered: true,
-          });
-          have.add(r.name);
-        }
-        return next;
-      });
-      const defaultHit = registered.find((r) => r.isDefault) ?? (!existing ? registered[0] : undefined);
-      if (defaultHit) setDflt((cur) => cur || defaultHit.name);
-    }
-    const firstCreate = createRepos[0];
-    if (firstCreate && !initialDraft?.create_repo && !dirtyFieldsRef.current.has("createRepo")) {
-      draftVersionRef.current += 1;
-      setDraftCreateRepo((cur) => cur ?? { key: `nested-${draftVersionRef.current}`, spec: firstCreate.spec });
-    }
-  }, [c, draftReposSource, existing, initialDraft?.create_repo]);
+    syncDraftRepos(draftReposSource, c.config.repo, {
+      replaceRegistered: !dirtyFieldsRef.current.has("repos"),
+      syncCreateRepo: true,
+      topLevelCreateRepo: lastAppliedDraftRef.current?.create_repo ?? null,
+    });
+  }, [c, draftReposSource, syncDraftRepos]);
 
   const applyDraftFields = useCallback((draft: ProjectDraft, fields: ProjectDraftFieldKey[], recordUndo: boolean) => {
     if (!fields.length) return;
@@ -834,16 +858,25 @@ export function Onboard({
     if (fieldSet.has("asanaGid")) setAsanaGid((draft.asana_gid ?? "").trim());
     if (fieldSet.has("notion")) setNotion(mergeNotionFilters(emptyNotion, draft.notion));
     if (fieldSet.has("repos")) {
-      hydratedReposKeyRef.current = "";
-      setDraftReposSource(draft.repos ?? []);
+      const nextRepos = draft.repos ?? [];
+      setDraftReposSource(nextRepos);
+      if (c) {
+        hydratedReposKeyRef.current = canonicalDraftKey({ repos: nextRepos });
+        syncDraftRepos(nextRepos, c.config.repo, {
+          replaceRegistered: true,
+          syncCreateRepo: !fieldSet.has("createRepo"),
+          topLevelCreateRepo: draft.create_repo ?? null,
+        });
+      } else {
+        hydratedReposKeyRef.current = "";
+      }
     }
     if (fieldSet.has("createRepo")) {
+      const nextSpec = resolveDraftCreateRepoSpec(draft, c?.config.repo);
       draftVersionRef.current += 1;
-      setDraftCreateRepo(
-        draft.create_repo ? { key: `ai-${draftVersionRef.current}`, spec: draft.create_repo } : null,
-      );
+      setDraftCreateRepo(nextSpec ? { key: `ai-${draftVersionRef.current}`, spec: nextSpec } : null);
     }
-  }, []);
+  }, [c, syncDraftRepos]);
 
   // Protect user-edited fields when AI sends an updated project-draft.
   useEffect(() => {
@@ -857,6 +890,14 @@ export function Onboard({
       return;
     }
     const { safe, conflicts } = partitionAiDraftFields(aiChanged, dirtyFieldsRef.current);
+    // TOOTHPASTE-544 schema uses nested repos[].create_repo (no top-level create_repo).
+    if (!prevDraft?.create_repo && !initialDraft.create_repo && dirtyFieldsRef.current.has("createRepo")) {
+      const prevCreateKey = createRepoSpecKey(resolveDraftCreateRepoSpec(prevDraft, c?.config.repo));
+      const nextCreateKey = createRepoSpecKey(resolveDraftCreateRepoSpec(initialDraft, c?.config.repo));
+      if (prevCreateKey !== nextCreateKey && !conflicts.includes("createRepo")) {
+        conflicts.push("createRepo");
+      }
+    }
     lastAppliedDraftRef.current = initialDraft;
 
     if (safe.length > 0) {
@@ -870,7 +911,7 @@ export function Onboard({
         fields: cur ? [...new Set([...cur.fields, ...conflicts])] : conflicts,
       }));
     }
-  }, [initialDraft, applyDraftFields]);
+  }, [initialDraft, c, applyDraftFields]);
 
   const handleApplyPendingAi = () => {
     if (!pendingAiUpdate) return;

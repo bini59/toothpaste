@@ -17,6 +17,7 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
     const {
       buildCreateRepoPayload,
       canonicalDraftKey,
+      createRepoSpecKey,
       createRepoSpecToForm,
       diffProjectDrafts,
       emptyCreateRepoForm,
@@ -25,6 +26,9 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
       normalizeRole,
       partitionAiDraftFields,
       partitionDraftRepos,
+      reconcileDraftAddedRepos,
+      resolveDraftCreateRepoSpec,
+      resolveDraftDefaultRepo,
       validateCreateRepoDescription,
       validateCreateRepoName,
       validateCreateRepoOwner,
@@ -191,6 +195,83 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
       conflicts: ["name", "createRepo"],
     });
 
+    // 7b. Resync helpers for AI updates to nested repos[].create_repo & registered repos
+    const nestedDraftV1 = {
+      name: "Demo",
+      repos: [
+        { repo: "toothpaste", role: "fe", default: true },
+        { repo: "api", role: "be", create_repo: { owner: "bini59", name: "api-v1", private: true } },
+      ],
+    };
+    const nestedDraftV2 = {
+      name: "Demo",
+      repos: [
+        { repo: "web-app", role: "be", default: true },
+        { repo: "toothpaste", role: "admin" },
+        { repo: "api", role: "be", create_repo: { owner: "bini59", name: "api-v2", private: false } },
+      ],
+    };
+    const nestedDraftRemoved = {
+      name: "Demo",
+      repos: [{ repo: "web-app", role: "fe", default: true }],
+    };
+
+    const specV1 = resolveDraftCreateRepoSpec(nestedDraftV1, configured);
+    const specV2 = resolveDraftCreateRepoSpec(nestedDraftV2, configured);
+    assert.equal(specV1?.name, "api-v1");
+    assert.equal(specV1?.private, true);
+    assert.equal(specV2?.name, "api-v2");
+    assert.equal(specV2?.private, false);
+    assert.notEqual(createRepoSpecKey(specV1), createRepoSpecKey(specV2));
+    assert.equal(resolveDraftCreateRepoSpec(nestedDraftRemoved, configured), null);
+    assert.equal(createRepoSpecKey(null), "null");
+    assert.equal(
+      resolveDraftCreateRepoSpec({ name: "Top", create_repo: { name: "top-repo" }, repos: nestedDraftV1.repos }, configured)?.name,
+      "top-repo",
+    );
+
+    const p1 = partitionDraftRepos(nestedDraftV1.repos, configured);
+    const p2 = partitionDraftRepos(nestedDraftV2.repos, configured);
+    const pRemoved = partitionDraftRepos(nestedDraftRemoved.repos, configured);
+    const pEmpty = partitionDraftRepos([], configured);
+
+    const addedV1 = reconcileDraftAddedRepos([], p1.registered, new Set(), false);
+    assert.deepEqual(addedV1.map((r) => [r.name, r.role, Boolean(r.registered)]), [["toothpaste", "fe", true]]);
+    assert.equal(resolveDraftDefaultRepo("", addedV1, p1.registered, null, false), "toothpaste");
+
+    // Replacing registered repos drops removed ones, updates roles, adds new ones, and keeps non-registered local repos
+    const withLocal = [
+      ...addedV1,
+      { name: "local-created", github: "bini59/local-created", description: "", path: "/tmp/local", role: "app" },
+    ];
+    const addedV2 = reconcileDraftAddedRepos(withLocal, p2.registered, new Set(), true);
+    assert.deepEqual(
+      addedV2.map((r) => [r.name, r.role, Boolean(r.registered)]),
+      [
+        ["local-created", "app", false],
+        ["web-app", "be", true],
+        ["toothpaste", "admin", true],
+      ],
+    );
+    assert.equal(resolveDraftDefaultRepo("toothpaste", addedV2, p2.registered, null, true), "web-app");
+
+    // Replacing with an existing project skips repos already in the project and keeps old default if not overridden
+    const addedExisting = reconcileDraftAddedRepos(addedV1, p2.registered, new Set(["toothpaste"]), true);
+    assert.deepEqual(addedExisting.map((r) => r.name), ["web-app"]);
+    assert.equal(
+      resolveDraftDefaultRepo("old-main", addedExisting, [{ ...p2.registered[0], isDefault: false }], { repos: [{ repo: "old-main" }], oldDflt: "old-main" }, true),
+      "old-main",
+    );
+
+    // Clearing repos removes AI-registered repos and clears dangling default
+    const addedCleared = reconcileDraftAddedRepos(addedV1, pEmpty.registered, new Set(), true);
+    assert.deepEqual(addedCleared, []);
+    assert.equal(resolveDraftDefaultRepo("toothpaste", addedCleared, pEmpty.registered, null, true), "");
+    assert.equal(
+      resolveDraftDefaultRepo("toothpaste", reconcileDraftAddedRepos(addedV1, pRemoved.registered, new Set(), true), pRemoved.registered, null, true),
+      "web-app",
+    );
+
     // 8. SSR rendering of Onboard (page wizard + panel draft with create_repo mode)
     const { Onboard } = await vite.ssrLoadModule("/src/views/Onboard.tsx");
     const { createQueryClient, queryKeys } = await vite.ssrLoadModule("/src/app/query.ts");
@@ -272,6 +353,46 @@ test("onboardDraft validation, repo partitioning, AI draft protection, and Onboa
     assert.ok(panelHtml.includes('value="Backend API"'));
     assert.ok(panelHtml.includes("비공개 (private)"));
     assert.ok(panelHtml.includes("새 레포 생성 및 클론 확정"));
+
+    // 9. SSR rendering of Onboard with TOOTHPASTE-544 schema (nested repos[].create_repo only, no top-level create_repo)
+    const qc3 = createQueryClient();
+    qc3.setQueryData(queryKeys.config(), seedConfig);
+    try {
+      const nestedHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc3 },
+          createElement(Onboard, {
+            layout: "panel",
+            initialDraft: {
+              name: "Nested App",
+              id: "nested-app",
+              source: "github",
+              repos: [
+                {
+                  repo: "nested-api",
+                  role: "backend",
+                  default: true,
+                  create_repo: {
+                    owner: "bini59",
+                    name: "nested-api",
+                    description: "Nested API",
+                    private: false,
+                  },
+                },
+              ],
+            },
+            onCancel: () => {},
+            onSaved: () => {},
+          }),
+        ),
+      );
+      assert.ok(nestedHtml.includes('value="nested-api"'));
+      assert.ok(nestedHtml.includes('value="Nested API"'));
+      assert.ok(nestedHtml.includes("공개(public) 레포로 생성돼요"));
+    } finally {
+      qc3.clear();
+    }
   } finally {
     qc1?.clear();
     qc2?.clear();
