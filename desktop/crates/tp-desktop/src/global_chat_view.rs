@@ -20,9 +20,9 @@ use tp_core::{
     CHAT_BUBBLE_MAX_WIDTH_RATIO, CHAT_FALLBACK_POLL_DELAY_MS, CHAT_RECONNECT_DELAY_MS,
     ChatLiveTurn, ChatStreamConnection, ChatToolStatus, GLOBAL_CHAT_EXAMPLES,
     GLOBAL_CHAT_MAX_TEXT, GlobalChatConversation, GlobalChatMessagesResponse,
-    GlobalChatStreamEvent, MarkdownSegment, ProjectDraft, RequestSlot,
-    apply_done_to_global_thread, apply_global_stream_event_to_live_turn, canonical_draft_key,
-    parse_markdown_segments, parse_project_draft_blocks,
+    GlobalChatStreamEvent, GlobalChatStreamDone, MarkdownSegment, ProjectDraft, RequestSlot,
+    RequestToken, apply_done_to_global_thread, apply_global_stream_event_to_live_turn,
+    canonical_draft_key, parse_markdown_segments, parse_project_draft_blocks,
     resolve_deleted_global_conversation_fallback, resolve_global_draft, summarize_project_draft,
     upsert_global_conversation,
 };
@@ -120,6 +120,32 @@ impl GlobalChatViewState {
         }
     }
 
+    pub fn apply_stream_done(
+        &mut self,
+        stream_token: RequestToken,
+        conversation_id: &str,
+        done: &GlobalChatStreamDone,
+    ) -> bool {
+        if !self.stream_slot.is_current(stream_token) {
+            return false;
+        }
+        self.stream_slot.finish(stream_token);
+        self.stream_abort = None;
+        self.abort_poll();
+        // Invalidate any pre-done thread snapshot request so a late `busy: Some(...)`
+        // response cannot overwrite the completed turn or reconnect the stream.
+        self.thread_req.invalidate();
+        self.live_turn = None;
+        self.stopping = false;
+        if let Some(thread) = self.thread.as_mut().filter(|t| t.chat.id == conversation_id) {
+            apply_done_to_global_thread(thread, done);
+            let chat_copy = thread.chat.clone();
+            self.conversations = upsert_global_conversation(&self.conversations, chat_copy);
+        }
+        self.scroll_to_bottom();
+        true
+    }
+
     pub fn active_thread(&self) -> Option<&GlobalChatMessagesResponse> {
         let sel = self.selected_id.as_deref()?;
         self.thread.as_ref().filter(|t| t.chat.id == sel)
@@ -207,6 +233,17 @@ impl DesktopShell {
         }
     }
 
+    pub(crate) fn refresh_global_chat_on_topic_update(&mut self, cx: &mut Context<Self>) {
+        self.load_global_chat_conversations(cx);
+        if !self.global_chat_state.sending
+            && let Some(cid) = self.global_chat_state.selected_id.clone()
+            && self.global_chat_state.stream_abort.is_none()
+            && !self.global_chat_state.stream_slot.is_in_flight()
+        {
+            self.load_global_chat_messages(cid, cx);
+        }
+    }
+
     pub(crate) fn load_global_chat_conversations(&mut self, _cx: &mut Context<Self>) {
         let Ok((profile_id, client)) = self.active_client() else {
             return;
@@ -241,6 +278,7 @@ impl DesktopShell {
                                 let next = (!fallback.is_empty()).then_some(fallback);
                                 this.global_chat_state.abort_stream();
                                 this.global_chat_state.abort_poll();
+                                this.global_chat_state.thread_req.invalidate();
                                 this.global_chat_state.selected_id = next.clone();
                                 this.global_chat_state.thread = None;
                                 this.global_chat_state.live_turn = None;
@@ -452,6 +490,7 @@ impl DesktopShell {
                             if matches!(this.route, crate::shell::NavRoute::GlobalChat { .. }) {
                                 this.global_chat_state.abort_stream();
                                 this.global_chat_state.abort_poll();
+                                this.global_chat_state.thread_req.invalidate();
                                 this.global_chat_state.selected_id = Some(new_id.clone());
                                 this.global_chat_state.thread = Some(GlobalChatMessagesResponse {
                                     chat: created.chat,
@@ -740,6 +779,7 @@ impl DesktopShell {
                             {
                                 this.global_chat_state.abort_stream();
                                 this.global_chat_state.abort_poll();
+                                this.global_chat_state.thread_req.invalidate();
                                 let next_id = this
                                     .global_chat_state
                                     .conversations
@@ -849,26 +889,14 @@ impl DesktopShell {
                                 }
                                 match ev {
                                     GlobalChatStreamEvent::Done(done) => {
-                                        this.global_chat_state.stream_slot.finish(stream_token);
-                                        this.global_chat_state.stream_abort = None;
-                                        this.global_chat_state.live_turn = None;
-                                        this.global_chat_state.stopping = false;
-                                        if let Some(thread) = this
-                                            .global_chat_state
-                                            .thread
-                                            .as_mut()
-                                            .filter(|t| t.chat.id == cid)
-                                        {
-                                            apply_done_to_global_thread(thread, &done);
-                                            let chat_copy = thread.chat.clone();
-                                            this.global_chat_state.conversations =
-                                                upsert_global_conversation(
-                                                    &this.global_chat_state.conversations,
-                                                    chat_copy,
-                                                );
+                                        if this.global_chat_state.apply_stream_done(
+                                            stream_token,
+                                            &cid,
+                                            &done,
+                                        ) {
+                                            this.load_global_chat_messages(cid, cx);
+                                            this.load_global_chat_conversations(cx);
                                         }
-                                        this.global_chat_state.scroll_to_bottom();
-                                        this.load_global_chat_conversations(cx);
                                     }
                                     other => {
                                         let live = this
@@ -2077,4 +2105,102 @@ fn render_global_live_bubble(
         .justify_start()
         .child(card)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tp_core::{ChatBusyProgress, GlobalChatMessage};
+
+    fn sample_state_with_busy_thread(conv_id: &str) -> GlobalChatViewState {
+        let mut state = GlobalChatViewState::default();
+        let chat = GlobalChatConversation {
+            id: conv_id.to_string(),
+            title: "새 프로젝트".to_string(),
+            running: true,
+            created_at: "2026-12-21T00:00:00Z".to_string(),
+            updated_at: "2026-12-21T00:00:00Z".to_string(),
+            ..GlobalChatConversation::default()
+        };
+        state.selected_id = Some(conv_id.to_string());
+        state.conversations = vec![chat.clone()];
+        state.thread = Some(GlobalChatMessagesResponse {
+            chat,
+            messages: vec![GlobalChatMessage {
+                id: 1,
+                conversation_id: conv_id.to_string(),
+                role: "user".to_string(),
+                text: Some("hi".to_string()),
+                ts: "2026-12-21T00:00:00Z".to_string(),
+                ..GlobalChatMessage::default()
+            }],
+            draft: None,
+            busy: Some(ChatBusyProgress {
+                turn: Some(2),
+                ..ChatBusyProgress::default()
+            }),
+        });
+        state.live_turn = Some(ChatLiveTurn::default());
+        state.stopping = true;
+        state
+    }
+
+    #[test]
+    fn apply_stream_done_invalidates_inflight_thread_req_and_clears_busy() {
+        let mut state = sample_state_with_busy_thread("gc-1");
+        let inflight_thread_token = state.thread_req.begin();
+        let stream_token = state.stream_slot.begin();
+        let draft = ProjectDraft {
+            name: Some("Demo".to_string()),
+            ..ProjectDraft::default()
+        };
+        let done = GlobalChatStreamDone {
+            conversation_id: "gc-1".to_string(),
+            turn: Some(2),
+            status: "completed".to_string(),
+            failed: false,
+            message: Some(GlobalChatMessage {
+                id: 2,
+                conversation_id: "gc-1".to_string(),
+                role: "assistant".to_string(),
+                text: Some("done!".to_string()),
+                ts: "2026-12-21T00:00:01Z".to_string(),
+                finished_at: Some("2026-12-21T00:00:01Z".to_string()),
+                ..GlobalChatMessage::default()
+            }),
+            has_draft: true,
+            draft: Some(draft.clone()),
+        };
+
+        assert!(state.apply_stream_done(stream_token, "gc-1", &done));
+        // A late pre-done snapshot carrying busy: Some(...) must be discarded.
+        assert!(state.thread_req.finish(inflight_thread_token).is_none());
+        assert!(!state.stream_slot.is_in_flight());
+        assert!(state.live_turn.is_none());
+        assert!(!state.stopping);
+        assert!(!state.is_busy());
+        assert!(!state.conversations[0].running);
+        assert_eq!(state.conversations[0].draft, Some(draft.clone()));
+        assert_eq!(state.active_draft(), Some(draft));
+        assert_eq!(state.active_thread().unwrap().messages.len(), 2);
+    }
+
+    #[test]
+    fn apply_stream_done_ignores_stale_stream_token() {
+        let mut state = sample_state_with_busy_thread("gc-1");
+        let inflight_thread_token = state.thread_req.begin();
+        let stale_stream_token = state.stream_slot.begin();
+        let _current_stream_token = state.stream_slot.begin();
+        let done = GlobalChatStreamDone {
+            conversation_id: "gc-1".to_string(),
+            status: "completed".to_string(),
+            ..GlobalChatStreamDone::default()
+        };
+
+        assert!(!state.apply_stream_done(stale_stream_token, "gc-1", &done));
+        assert!(state.is_busy());
+        assert!(state.live_turn.is_some());
+        assert!(state.stopping);
+        assert!(state.thread_req.finish(inflight_thread_token).is_some());
+    }
 }

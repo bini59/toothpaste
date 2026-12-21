@@ -298,6 +298,7 @@ impl DesktopShell {
                         this.project_settings_state.project_synced = false;
                         this.project_settings_state.repo_synced = false;
                         this.global_settings_state.error = None;
+                        this.reconcile_onboard_modal_draft();
                     }
                     Err(e) => {
                         this.global_settings_state.error = Some(e.to_string());

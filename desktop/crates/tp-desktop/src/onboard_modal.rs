@@ -166,6 +166,7 @@ pub struct OnboardModalState {
     pub step: usize,
     pub from_draft: bool,
     pub draft_description: Option<String>,
+    pub pending_draft_reconcile: Option<ProjectDraft>,
     pub origin_global_chat: bool,
 
     // Step 0: Name & ID
@@ -211,6 +212,8 @@ pub struct OnboardModalState {
     pub clone_poll_abort: Option<AbortHandle>,
     pub repo_req: RequestSlot<()>,
     pub repo_error: Option<String>,
+    pub pending_repo_inputs_sync: bool,
+    pub syncing_repo_inputs: bool,
     pub create_owner: String,
     pub create_name: String,
     pub create_desc: String,
@@ -365,6 +368,7 @@ impl OnboardModalState {
         self.repo_path.clear();
         self.clone_job = None;
         self.repo_search.clear();
+        self.pending_repo_inputs_sync = false;
         self.reset_repo_check();
         self.inputs
             .repo_name
@@ -541,6 +545,7 @@ impl DesktopShell {
                 if matches!(ev, InputEvent::Change) {
                     let val = entity.read(cx).value().to_string();
                     if let Some(m) = this.onboard_modal.as_mut()
+                        && !m.syncing_repo_inputs
                         && m.repo_name != val
                     {
                         m.repo_name = val;
@@ -564,9 +569,13 @@ impl DesktopShell {
             |this, entity, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change)
                     && let Some(m) = this.onboard_modal.as_mut()
+                    && !m.syncing_repo_inputs
                 {
-                    m.repo_desc = entity.read(cx).value().to_string();
-                    cx.notify();
+                    let val = entity.read(cx).value().to_string();
+                    if m.repo_desc != val {
+                        m.repo_desc = val;
+                        cx.notify();
+                    }
                 }
             },
         ));
@@ -575,6 +584,7 @@ impl DesktopShell {
             |this, entity, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change)
                     && let Some(m) = this.onboard_modal.as_mut()
+                    && !m.syncing_repo_inputs
                 {
                     let val = entity.read(cx).value().to_string();
                     if m.repo_path != val {
@@ -627,6 +637,7 @@ impl DesktopShell {
             step: 0,
             from_draft: draft.is_some(),
             draft_description: None,
+            pending_draft_reconcile: None,
             origin_global_chat,
             name: String::new(),
             custom_id: String::new(),
@@ -663,6 +674,8 @@ impl DesktopShell {
             clone_poll_abort: None,
             repo_req: RequestSlot::default(),
             repo_error: None,
+            pending_repo_inputs_sync: false,
+            syncing_repo_inputs: false,
             create_owner: String::new(),
             create_name: String::new(),
             create_desc: String::new(),
@@ -702,6 +715,9 @@ impl DesktopShell {
                 .as_ref()
                 .map(|c| &c.config.repo);
             apply_project_draft_to_modal(&mut modal_state, &d, configured_repos);
+            if configured_repos.is_none() {
+                modal_state.pending_draft_reconcile = Some(d);
+            }
             let name_val = modal_state.name.clone();
             let id_val = if modal_state.custom_id_edited {
                 modal_state.custom_id.clone()
@@ -764,6 +780,64 @@ impl DesktopShell {
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
+    }
+
+    pub(crate) fn sync_pending_onboard_repo_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(m) = self.onboard_modal.as_mut() else {
+            return;
+        };
+        if !m.pending_repo_inputs_sync {
+            return;
+        }
+        m.pending_repo_inputs_sync = false;
+        let repo_name = m.repo_name.clone();
+        let repo_desc = m.repo_desc.clone();
+        let repo_path = m.repo_path.clone();
+        m.syncing_repo_inputs = true;
+        if m.inputs.repo_name.read(cx).value().as_ref() != repo_name.as_str() {
+            m.inputs
+                .repo_name
+                .update(cx, |s, cx| s.set_value(repo_name, window, cx));
+        }
+        if m.inputs.repo_desc.read(cx).value().as_ref() != repo_desc.as_str() {
+            m.inputs
+                .repo_desc
+                .update(cx, |s, cx| s.set_value(repo_desc, window, cx));
+        }
+        if m.inputs.repo_path.read(cx).value().as_ref() != repo_path.as_str() {
+            m.inputs
+                .repo_path
+                .update(cx, |s, cx| s.set_value(repo_path, window, cx));
+        }
+        m.syncing_repo_inputs = false;
+    }
+
+    pub(crate) fn reconcile_onboard_modal_draft(&mut self) {
+        let Some(configured_repos) = self
+            .global_settings_state
+            .config
+            .as_ref()
+            .map(|c| &c.config.repo)
+        else {
+            return;
+        };
+        let Some(m) = self.onboard_modal.as_mut() else {
+            return;
+        };
+        let Some(draft) = m.pending_draft_reconcile.take() else {
+            return;
+        };
+        reconcile_draft_repos(
+            &draft,
+            configured_repos,
+            &mut m.added_repos,
+            &mut m.default_repo,
+            &mut m.suggested_repos,
+        );
     }
 
     pub(crate) fn onboard_set_step(&mut self, next_step: usize, cx: &mut Context<Self>) {
@@ -1225,6 +1299,7 @@ impl DesktopShell {
                         match res {
                             Ok(job) => {
                                 m.repo_path = job.path.clone();
+                                m.pending_repo_inputs_sync = true;
                                 let path = job.path.clone();
                                 let id = job.id;
                                 let status = job.status.clone();
@@ -1293,6 +1368,7 @@ impl DesktopShell {
                                     }
                                     m.clone_poll_abort = None;
                                     m.repo_path = job.path.clone();
+                                    m.pending_repo_inputs_sync = true;
                                     m.clone_job = Some(job);
                                     is_done
                                 };
@@ -1406,29 +1482,17 @@ impl DesktopShell {
                         m.creating_repo = false;
                         match res {
                             Ok(created) => {
-                                let gh_repo = OnboardGithubRepo {
-                                    full_name: created.github.clone(),
-                                    description: (!desc.is_empty()).then(|| desc.clone()),
-                                    default_branch: None,
-                                };
                                 let path = created.path.clone();
                                 let job_id = created.clone.id;
                                 let status = created.clone.status.clone();
-                                m.abort_clone_polling();
-                                m.invalidate_repo_requests();
-                                m.repo_picker_mode = RepoPickerMode::Existing;
-                                m.checkout_mode = CheckoutMode::Clone;
-                                m.selected_gh = Some(gh_repo);
-                                m.repo_name = local_name.clone();
-                                m.repo_desc = desc.clone();
-                                m.pending_role = role.clone();
-                                m.pending_default = is_default;
-                                m.repo_path = path.clone();
-                                m.clone_job = Some(created.clone);
-                                m.suggested_create_repos.retain(|s| {
-                                    s.name != local_name
-                                });
-                                m.reset_repo_check();
+                                apply_created_repo_to_modal(
+                                    m,
+                                    created,
+                                    &local_name,
+                                    &desc,
+                                    &role,
+                                    is_default,
+                                );
                                 Some((status, job_id, path, local_name, desc))
                             }
                             Err(e) => {
@@ -3180,6 +3244,7 @@ fn render_step_repos(
                                             m.pending_default = sug.is_default;
                                             m.repo_path.clear();
                                             m.clone_job = None;
+                                            m.pending_repo_inputs_sync = false;
                                             m.reset_repo_check();
                                             m.inputs.repo_name.update(cx, |s, cx| {
                                                 s.set_value(sug.name.clone(), window, cx)
@@ -3372,6 +3437,7 @@ fn render_step_repos(
                                     m.pending_default = false;
                                     m.repo_path.clear();
                                     m.clone_job = None;
+                                    m.pending_repo_inputs_sync = false;
                                     m.reset_repo_check();
                                     m.inputs
                                         .repo_name
@@ -3498,6 +3564,7 @@ fn render_step_repos(
                                         m.checkout_mode = CheckoutMode::Clone;
                                         m.repo_path.clear();
                                         m.clone_job = None;
+                                        m.pending_repo_inputs_sync = false;
                                         m.reset_repo_check();
                                         m.inputs
                                             .repo_path
@@ -3523,6 +3590,7 @@ fn render_step_repos(
                                         m.checkout_mode = CheckoutMode::Path;
                                         m.repo_path.clear();
                                         m.clone_job = None;
+                                        m.pending_repo_inputs_sync = false;
                                         m.reset_repo_check();
                                         m.inputs
                                             .repo_path
@@ -3904,6 +3972,239 @@ fn render_create_repo_panel(
         .into_any_element()
 }
 
+fn push_added_repo_with_default(
+    added_repos: &mut Vec<OnboardAddedRepo>,
+    default_repo: &mut String,
+    repo: OnboardAddedRepo,
+    make_default: bool,
+) {
+    if make_default || default_repo.is_empty() {
+        *default_repo = repo.name.clone();
+    }
+    added_repos.push(repo);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CreatedRepoSelection {
+    pub repo_picker_mode: RepoPickerMode,
+    pub checkout_mode: CheckoutMode,
+    pub selected_gh: OnboardGithubRepo,
+    pub repo_name: String,
+    pub repo_desc: String,
+    pub pending_role: String,
+    pub pending_default: bool,
+    pub repo_path: String,
+    pub clone_job: OnboardCloneJob,
+}
+
+pub(crate) fn build_created_repo_selection(
+    created: tp_core::OnboardCreateRepoResponse,
+    local_name: &str,
+    desc: &str,
+    role: &str,
+    is_default: bool,
+) -> CreatedRepoSelection {
+    CreatedRepoSelection {
+        repo_picker_mode: RepoPickerMode::Existing,
+        checkout_mode: CheckoutMode::Clone,
+        selected_gh: OnboardGithubRepo {
+            full_name: created.github,
+            description: (!desc.is_empty()).then(|| desc.to_string()),
+            default_branch: None,
+        },
+        repo_name: local_name.to_string(),
+        repo_desc: desc.to_string(),
+        pending_role: role.to_string(),
+        pending_default: is_default,
+        repo_path: created.path,
+        clone_job: created.clone,
+    }
+}
+
+pub(crate) fn apply_created_repo_to_modal(
+    modal: &mut OnboardModalState,
+    created: tp_core::OnboardCreateRepoResponse,
+    local_name: &str,
+    desc: &str,
+    role: &str,
+    is_default: bool,
+) {
+    let sel = build_created_repo_selection(created, local_name, desc, role, is_default);
+    modal.abort_clone_polling();
+    modal.invalidate_repo_requests();
+    modal.repo_picker_mode = sel.repo_picker_mode;
+    modal.checkout_mode = sel.checkout_mode;
+    modal.selected_gh = Some(sel.selected_gh);
+    modal.repo_name = sel.repo_name;
+    modal.repo_desc = sel.repo_desc;
+    modal.pending_role = sel.pending_role;
+    modal.pending_default = sel.pending_default;
+    modal.repo_path = sel.repo_path;
+    modal.clone_job = Some(sel.clone_job);
+    modal.suggested_create_repos.retain(|s| s.name != local_name);
+    modal.reset_repo_check();
+    modal.pending_repo_inputs_sync = true;
+}
+
+pub(crate) fn classify_draft_repos(
+    draft: &ProjectDraft,
+    configured_repos: Option<&std::collections::HashMap<String, tp_core::RepoConf>>,
+    added_repos: &mut Vec<OnboardAddedRepo>,
+    default_repo: &mut String,
+    suggested_repos: &mut Vec<SuggestedDraftRepo>,
+    mut suggested_create_repos: Option<&mut Vec<OnboardCreateRepoSpec>>,
+) {
+    let mut seen_reg: HashSet<String> = added_repos.iter().map(|r| r.name.clone()).collect();
+    let mut seen_sug: HashSet<String> = suggested_repos
+        .iter()
+        .map(|s| s.github.to_ascii_lowercase())
+        .chain(
+            added_repos
+                .iter()
+                .filter(|r| !r.github.trim().is_empty())
+                .map(|r| r.github.trim().to_ascii_lowercase()),
+        )
+        .collect();
+    let mut seen_create: HashSet<String> = HashSet::new();
+
+    for entry in &draft.repos {
+        if let Some(cr) = &entry.create_repo
+            && !cr.name.trim().is_empty()
+        {
+            if let Some(out) = suggested_create_repos.as_deref_mut() {
+                let cr_name = cr.name.trim().to_string();
+                let cr_owner = cr
+                    .owner
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let key = format!("{}/{}", cr_owner.as_deref().unwrap_or(""), cr_name)
+                    .to_ascii_lowercase();
+                if seen_create.insert(key) {
+                    out.push(OnboardCreateRepoSpec {
+                        owner: cr_owner,
+                        name: cr_name,
+                        description: cr
+                            .description
+                            .clone()
+                            .or_else(|| entry.description.clone())
+                            .filter(|s| !s.trim().is_empty()),
+                        private: Some(cr.private.unwrap_or(true)),
+                        init_readme: Some(cr.init_readme.unwrap_or(false)),
+                        role: Some(
+                            normalize_draft_role(cr.role.as_deref().or(entry.role.as_deref()))
+                                .to_string(),
+                        ),
+                        default: Some(cr.default.unwrap_or(entry.default.unwrap_or(false))),
+                    });
+                }
+            }
+            continue;
+        }
+
+        let matched_key = configured_repos.and_then(|map| {
+            let gh = entry.github.as_deref().map(str::trim).unwrap_or("");
+            if !gh.is_empty() {
+                for (k, conf) in map {
+                    if conf
+                        .github
+                        .as_deref()
+                        .is_some_and(|g| g.trim().eq_ignore_ascii_case(gh))
+                    {
+                        return Some(k.clone());
+                    }
+                }
+            }
+            let by_key = entry
+                .repo
+                .as_deref()
+                .or(entry.name.as_deref())
+                .map(str::trim)
+                .unwrap_or("");
+            if !by_key.is_empty()
+                && let Some(conf) = map.get(by_key)
+                && (gh.is_empty()
+                    || conf
+                        .github
+                        .as_deref()
+                        .is_some_and(|g| g.trim().eq_ignore_ascii_case(gh)))
+            {
+                return Some(by_key.to_string());
+            }
+            None
+        });
+
+        if let Some(key) = matched_key {
+            if seen_reg.insert(key.clone()) {
+                let conf = configured_repos.and_then(|m| m.get(&key));
+                let role = normalize_draft_role(entry.role.as_deref()).to_string();
+                let is_default = entry.default.unwrap_or(false);
+                let repo = OnboardAddedRepo {
+                    name: key,
+                    github: conf
+                        .and_then(|c| c.github.clone())
+                        .or_else(|| entry.github.clone())
+                        .unwrap_or_default(),
+                    description: conf
+                        .and_then(|c| c.description.clone())
+                        .or_else(|| entry.description.clone())
+                        .unwrap_or_default(),
+                    path: conf
+                        .and_then(|c| c.path.clone())
+                        .or_else(|| entry.path.clone())
+                        .unwrap_or_default(),
+                    role,
+                    registered: true,
+                };
+                if !repo.github.trim().is_empty() {
+                    seen_sug.insert(repo.github.trim().to_ascii_lowercase());
+                }
+                push_added_repo_with_default(added_repos, default_repo, repo, is_default);
+            }
+            continue;
+        }
+
+        if let Some(gh) = entry.github.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && seen_sug.insert(gh.to_ascii_lowercase())
+        {
+            let derived = entry
+                .name
+                .as_deref()
+                .or(entry.repo.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| default_repo_name_from_github(gh));
+            suggested_repos.push(SuggestedDraftRepo {
+                github: gh.to_string(),
+                name: derived,
+                description: entry.description.clone().unwrap_or_default(),
+                role: normalize_draft_role(entry.role.as_deref()).to_string(),
+                is_default: entry.default.unwrap_or(false),
+            });
+        }
+    }
+}
+
+pub(crate) fn reconcile_draft_repos(
+    draft: &ProjectDraft,
+    configured_repos: &std::collections::HashMap<String, tp_core::RepoConf>,
+    added_repos: &mut Vec<OnboardAddedRepo>,
+    default_repo: &mut String,
+    suggested_repos: &mut Vec<SuggestedDraftRepo>,
+) {
+    suggested_repos.clear();
+    classify_draft_repos(
+        draft,
+        Some(configured_repos),
+        added_repos,
+        default_repo,
+        suggested_repos,
+        None,
+    );
+}
+
 pub(crate) fn apply_project_draft_to_modal(
     modal: &mut OnboardModalState,
     draft: &ProjectDraft,
@@ -3990,129 +4291,14 @@ pub(crate) fn apply_project_draft_to_modal(
         }
     }
 
-    let mut seen_reg = HashSet::new();
-    let mut seen_sug = HashSet::new();
-    let mut seen_create = HashSet::new();
-
-    for entry in &draft.repos {
-        if let Some(cr) = &entry.create_repo
-            && !cr.name.trim().is_empty()
-        {
-            let cr_name = cr.name.trim().to_string();
-            let cr_owner = cr
-                .owner
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let key = format!(
-                "{}/{}",
-                cr_owner.as_deref().unwrap_or(""),
-                cr_name
-            )
-            .to_ascii_lowercase();
-            if seen_create.insert(key) {
-                modal.suggested_create_repos.push(OnboardCreateRepoSpec {
-                    owner: cr_owner,
-                    name: cr_name,
-                    description: cr
-                        .description
-                        .clone()
-                        .or_else(|| entry.description.clone())
-                        .filter(|s| !s.trim().is_empty()),
-                    private: Some(cr.private.unwrap_or(true)),
-                    init_readme: Some(cr.init_readme.unwrap_or(false)),
-                    role: Some(
-                        normalize_draft_role(cr.role.as_deref().or(entry.role.as_deref()))
-                            .to_string(),
-                    ),
-                    default: Some(cr.default.unwrap_or(entry.default.unwrap_or(false))),
-                });
-            }
-            continue;
-        }
-
-        let matched_key = configured_repos.and_then(|map| {
-            let gh = entry.github.as_deref().map(str::trim).unwrap_or("");
-            if !gh.is_empty() {
-                for (k, conf) in map {
-                    if conf
-                        .github
-                        .as_deref()
-                        .is_some_and(|g| g.trim().eq_ignore_ascii_case(gh))
-                    {
-                        return Some(k.clone());
-                    }
-                }
-            }
-            let by_key = entry
-                .repo
-                .as_deref()
-                .or(entry.name.as_deref())
-                .map(str::trim)
-                .unwrap_or("");
-            if !by_key.is_empty()
-                && let Some(conf) = map.get(by_key)
-                && (gh.is_empty()
-                    || conf
-                        .github
-                        .as_deref()
-                        .is_some_and(|g| g.trim().eq_ignore_ascii_case(gh)))
-            {
-                return Some(by_key.to_string());
-            }
-            None
-        });
-
-        if let Some(key) = matched_key {
-            if seen_reg.insert(key.clone()) {
-                let conf = configured_repos.and_then(|m| m.get(&key));
-                let role = normalize_draft_role(entry.role.as_deref()).to_string();
-                let is_default = entry.default.unwrap_or(false);
-                modal.add_repo_with_default(
-                    OnboardAddedRepo {
-                        name: key,
-                        github: conf
-                            .and_then(|c| c.github.clone())
-                            .or_else(|| entry.github.clone())
-                            .unwrap_or_default(),
-                        description: conf
-                            .and_then(|c| c.description.clone())
-                            .or_else(|| entry.description.clone())
-                            .unwrap_or_default(),
-                        path: conf
-                            .and_then(|c| c.path.clone())
-                            .or_else(|| entry.path.clone())
-                            .unwrap_or_default(),
-                        role,
-                        registered: true,
-                    },
-                    is_default,
-                );
-            }
-            continue;
-        }
-
-        if let Some(gh) = entry.github.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            && seen_sug.insert(gh.to_ascii_lowercase())
-        {
-            let derived = entry
-                .name
-                .as_deref()
-                .or(entry.repo.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| default_repo_name_from_github(gh));
-            modal.suggested_repos.push(SuggestedDraftRepo {
-                github: gh.to_string(),
-                name: derived,
-                description: entry.description.clone().unwrap_or_default(),
-                role: normalize_draft_role(entry.role.as_deref()).to_string(),
-                is_default: entry.default.unwrap_or(false),
-            });
-        }
-    }
+    classify_draft_repos(
+        draft,
+        configured_repos,
+        &mut modal.added_repos,
+        &mut modal.default_repo,
+        &mut modal.suggested_repos,
+        Some(&mut modal.suggested_create_repos),
+    );
 
     if let Some(spec) = resolve_draft_create_repo_spec(draft) {
         modal.repo_picker_mode = RepoPickerMode::Create;
@@ -4523,5 +4709,135 @@ mod tests {
         assert_eq!(err_outcome, Some(Err("network error".to_string())));
         assert!(!slot.is_busy());
         assert!(slot.preview.is_none());
+    }
+
+    #[test]
+    fn build_created_repo_selection_switches_to_existing_clone_mode() {
+        let created = tp_core::OnboardCreateRepoResponse {
+            github: "acme/new-app".to_string(),
+            path: "/repos/new-app".to_string(),
+            clone: OnboardCloneJob {
+                id: 42,
+                github: "acme/new-app".to_string(),
+                path: "/repos/new-app".to_string(),
+                status: OnboardCloneStatus::Running,
+                error: None,
+            },
+        };
+
+        let sel = build_created_repo_selection(created.clone(), "new-app", "My new app", "fe", true);
+        assert_eq!(sel.repo_picker_mode, RepoPickerMode::Existing);
+        assert_eq!(sel.checkout_mode, CheckoutMode::Clone);
+        assert_eq!(sel.selected_gh.full_name, "acme/new-app");
+        assert_eq!(sel.selected_gh.description.as_deref(), Some("My new app"));
+        assert_eq!(sel.repo_name, "new-app");
+        assert_eq!(sel.repo_desc, "My new app");
+        assert_eq!(sel.pending_role, "fe");
+        assert!(sel.pending_default);
+        assert_eq!(sel.repo_path, "/repos/new-app");
+        assert_eq!(sel.clone_job, created.clone);
+    }
+
+    #[test]
+    fn reconcile_draft_repos_reclassifies_registered_repos_after_config_loads() {
+        use std::collections::HashMap;
+        use tp_core::{ProjectDraftRepo, RepoConf};
+
+        let draft = ProjectDraft {
+            name: Some("Demo".to_string()),
+            repos: vec![
+                ProjectDraftRepo {
+                    github: Some("ACME/existing-api".to_string()),
+                    role: Some("be".to_string()),
+                    default: Some(true),
+                    ..ProjectDraftRepo::default()
+                },
+                ProjectDraftRepo {
+                    repo: Some("shared-lib".to_string()),
+                    role: Some("lib".to_string()),
+                    ..ProjectDraftRepo::default()
+                },
+                ProjectDraftRepo {
+                    github: Some("acme/new-web".to_string()),
+                    role: Some("fe".to_string()),
+                    ..ProjectDraftRepo::default()
+                },
+                ProjectDraftRepo {
+                    create_repo: Some(OnboardCreateRepoSpec {
+                        name: "fresh-svc".to_string(),
+                        ..OnboardCreateRepoSpec::default()
+                    }),
+                    ..ProjectDraftRepo::default()
+                },
+            ],
+            ..ProjectDraft::default()
+        };
+
+        let mut added = Vec::new();
+        let mut default_repo = String::new();
+        let mut suggested = Vec::new();
+        let mut suggested_create = Vec::new();
+
+        // Initial pass before config is loaded: existing-api is tentatively suggested,
+        // shared-lib (key only) cannot match yet, fresh-svc is queued as create suggestion.
+        classify_draft_repos(
+            &draft,
+            None,
+            &mut added,
+            &mut default_repo,
+            &mut suggested,
+            Some(&mut suggested_create),
+        );
+        assert!(added.is_empty());
+        assert_eq!(suggested.len(), 2);
+        assert_eq!(suggested_create.len(), 1);
+
+        // User had manually added an unregistered repo before reconcile (should be preserved).
+        added.push(OnboardAddedRepo {
+            name: "manual".to_string(),
+            github: "acme/manual".to_string(),
+            description: String::new(),
+            path: "/repos/manual".to_string(),
+            role: "app".to_string(),
+            registered: false,
+        });
+
+        let mut configured = HashMap::new();
+        configured.insert(
+            "api".to_string(),
+            RepoConf {
+                github: Some("acme/existing-api".to_string()),
+                path: Some("/repos/api".to_string()),
+                description: Some("API service".to_string()),
+                ..RepoConf::default()
+            },
+        );
+        configured.insert(
+            "shared-lib".to_string(),
+            RepoConf {
+                github: Some("acme/shared-lib".to_string()),
+                path: Some("/repos/shared-lib".to_string()),
+                ..RepoConf::default()
+            },
+        );
+
+        reconcile_draft_repos(&draft, &configured, &mut added, &mut default_repo, &mut suggested);
+
+        assert_eq!(added.len(), 3);
+        assert_eq!(added[0].name, "manual");
+        assert!(!added[0].registered);
+        assert_eq!(added[1].name, "api");
+        assert!(added[1].registered);
+        assert_eq!(added[1].role, "be");
+        assert_eq!(added[2].name, "shared-lib");
+        assert!(added[2].registered);
+        assert_eq!(added[2].path, "/repos/shared-lib");
+        assert_eq!(default_repo, "api");
+
+        // Only the unregistered GitHub repo stays in suggested_repos.
+        assert_eq!(suggested.len(), 1);
+        assert_eq!(suggested[0].github, "acme/new-web");
+        // create_repo suggestions are not duplicated by reconcile.
+        assert_eq!(suggested_create.len(), 1);
     }
 }

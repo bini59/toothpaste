@@ -1869,6 +1869,11 @@ impl DesktopShell {
                                 self.refresh_chat_on_topic_update(cx);
                             }
                         }
+                        if topics.iter().any(|t| t == "chat")
+                            && matches!(self.route, NavRoute::GlobalChat { .. })
+                        {
+                            self.refresh_global_chat_on_topic_update(cx);
+                        }
                     }
                     ActiveProfileStreamEvent::Unauthorized { message, .. } => {
                         self.active_stream_connected = false;
@@ -10330,6 +10335,7 @@ impl Render for DesktopShell {
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.sync_pending_settings_inputs(window, cx);
+        self.sync_pending_onboard_repo_inputs(window, cx);
         self.sync_pending_chat_composer(window, cx);
         self.sync_pending_chat_memory_input(window, cx);
         if matches!(
