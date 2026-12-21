@@ -7,10 +7,6 @@ import unittest
 from unittest import mock
 
 from test_notion import DOCS_DB, OWNER, TEAM_DB, NotionDashboard, page, uid
-
-
-def relation(*ids):
-    return {"type": "relation", "relation": [{"id": i} for i in ids]}
 from ticket_pilot import cli, milestone, milestone_state, notion_tickets, pipeline, ticket_write
 from ticket_pilot.domain import (
     normalize_notion_key_prefix,
@@ -20,6 +16,10 @@ from ticket_pilot.domain import (
     slug,
 )
 from ticket_pilot.storage.queries import find_ticket, find_ticket_row
+
+
+def relation(*ids):
+    return {"type": "relation", "relation": [{"id": i} for i in ids]}
 
 
 class NotionKeyHelpersTest(unittest.TestCase):
