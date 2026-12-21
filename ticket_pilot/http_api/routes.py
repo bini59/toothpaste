@@ -126,6 +126,7 @@ ROUTES = {
         "/api/config/check-run": Route(settings.post_check_run),
         "/api/onboard/check-path": Route(settings.post_check_path),
         "/api/onboard/clone": Route(settings.post_clone),
+        "/api/onboard/create-repo": Route(settings.post_create_repo),
         "/api/notion/connect": Route(settings.post_notion_connect, admin_error=NOTION_ADMIN_403),  # also checks Origin
         "/api/notion/finish": Route(settings.post_notion_finish, admin_error=NOTION_ADMIN_403),
         "/api/notion/accounts": Route(settings.post_notion_accounts),
