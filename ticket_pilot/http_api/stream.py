@@ -72,6 +72,10 @@ _TOPIC_QUERIES: dict[str, tuple[str, ...]] = {
         "SELECT id, project_id, repo, title, updated_at, read_id FROM chat_conversations ORDER BY id",
         "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN text IS NULL THEN 1 ELSE 0 END), "
         "COALESCE(MAX(finished_at), '') FROM chat_messages",
+        "SELECT id, title, draft_json, updated_at FROM global_chat_conversations ORDER BY id",
+        "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN text IS NULL THEN 1 ELSE 0 END), "
+        "COALESCE(MAX(finished_at), ''), SUM(CASE WHEN failed != 0 THEN 1 ELSE 0 END) "
+        "FROM global_chat_messages",
         "SELECT COUNT(*), COALESCE(MAX(id), 0), SUM(CASE WHEN read_at IS NULL THEN 1 ELSE 0 END), "
         "COALESCE(MAX(read_at), '') FROM notifications",
         "SELECT v FROM config_global WHERE ns = 'settings' AND k = 'notifications'",

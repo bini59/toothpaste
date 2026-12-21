@@ -14,7 +14,7 @@ import time
 import traceback
 from datetime import datetime, timezone
 
-from . import agent_fallback, automation, chat, doctor, gardener, metrics_ci, metrics_usage, notion_stages, observability, precheck, review, routine_builder, routines, runner, server, skills, update, wake
+from . import agent_fallback, automation, chat, doctor, gardener, global_chat, metrics_ci, metrics_usage, notion_stages, observability, precheck, review, routine_builder, routines, runner, server, skills, update, wake
 from . import runtime
 from .docker_update import maintenance as docker_maintenance
 from .effects import Effects, active_clock, active_effects, use_effects
@@ -413,6 +413,11 @@ def _execute_maintenance() -> None:
     except Exception as e:  # noqa: BLE001  keep maintenance running if builder finalization fails
         con.rollback()
         print(f"routine builder finalize: {e}", file=sys.stderr, flush=True)
+    try:
+        global_chat.finalize_all(con)
+    except Exception as e:  # noqa: BLE001  keep maintenance running if global chat finalization fails
+        con.rollback()
+        print(f"global chat finalize: {e}", file=sys.stderr, flush=True)
     _after_automations(con)
 
 
