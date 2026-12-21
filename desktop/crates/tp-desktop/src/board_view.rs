@@ -5,6 +5,7 @@ use chrono::Utc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
@@ -831,16 +832,21 @@ fn render_milestone_card(
     let overdue = is_overdue(group.due_on.as_deref(), now);
     let parent_gid = group.parent_gid.clone();
 
-    let mut top_row = h_flex().flex_wrap().items_center().gap_1p5();
+    let mut top_row = h_flex().w_full().min_w_0().flex_wrap().items_center().gap_1p5();
+    let key_tooltip = group.key.clone();
     if let Some(ext_url) = group.url.clone() {
         let key_text = group.key.clone();
         top_row = top_row.child(
             div()
                 .id(("ms-key-link", card_id))
                 .cursor_pointer()
+                .min_w_0()
+                .max_w_full()
+                .truncate()
                 .text_size(text_secondary_size())
                 .font_semibold()
                 .text_color(palette.primary)
+                .tooltip(move |window, cx| Tooltip::new(key_tooltip.clone()).build(window, cx))
                 .on_click(move |_, _, cx| {
                     cx.open_url(&ext_url);
                 })
@@ -849,9 +855,14 @@ fn render_milestone_card(
     } else {
         top_row = top_row.child(
             div()
+                .id(("ms-key-text", card_id))
+                .min_w_0()
+                .max_w_full()
+                .truncate()
                 .text_size(text_secondary_size())
                 .font_semibold()
                 .text_color(palette.text_muted)
+                .tooltip(move |window, cx| Tooltip::new(key_tooltip.clone()).build(window, cx))
                 .child(group.key.clone()),
         );
     }
@@ -885,6 +896,8 @@ fn render_milestone_card(
     }
 
     v_flex()
+        .w_full()
+        .min_w_0()
         .gap_2p5()
         .rounded_xl()
         .border_1()
@@ -946,16 +959,21 @@ pub(crate) fn render_ticket_card(
     let overdue = is_overdue(ticket.due_on.as_deref(), now);
     let is_busy = state.busy_ticket_gid.as_deref() == Some(ticket.gid.as_str());
 
-    let mut top_row = h_flex().flex_wrap().items_center().gap_1p5();
+    let mut top_row = h_flex().w_full().min_w_0().flex_wrap().items_center().gap_1p5();
+    let key_tooltip = ticket.key.clone();
     if !ticket.url.trim().is_empty() {
         let ticket_url = ticket.url.clone();
         top_row = top_row.child(
             div()
                 .id(("ticket-key-link", card_id))
                 .cursor_pointer()
+                .min_w_0()
+                .max_w_full()
+                .truncate()
                 .text_size(text_secondary_size())
                 .font_semibold()
                 .text_color(palette.primary)
+                .tooltip(move |window, cx| Tooltip::new(key_tooltip.clone()).build(window, cx))
                 .on_click(move |_, _, cx| {
                     cx.open_url(&ticket_url);
                 })
@@ -964,9 +982,14 @@ pub(crate) fn render_ticket_card(
     } else {
         top_row = top_row.child(
             div()
+                .id(("ticket-key-text", card_id))
+                .min_w_0()
+                .max_w_full()
+                .truncate()
                 .text_size(text_secondary_size())
                 .font_semibold()
                 .text_color(palette.text_muted)
+                .tooltip(move |window, cx| Tooltip::new(key_tooltip.clone()).build(window, cx))
                 .child(ticket.key.clone()),
         );
     }
@@ -1572,6 +1595,8 @@ pub(crate) fn render_ticket_card(
     }
 
     v_flex()
+        .w_full()
+        .min_w_0()
         .gap_2p5()
         .rounded_xl()
         .border_1()
