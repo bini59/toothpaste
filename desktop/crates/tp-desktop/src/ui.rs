@@ -41,6 +41,7 @@ impl PendingInputSync {
     }
 
     /// Whether a programmatic `set_value` sync is currently in progress.
+    #[cfg(test)]
     pub const fn is_syncing(&self) -> bool {
         self.syncing
     }
