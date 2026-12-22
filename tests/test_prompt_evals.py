@@ -5,6 +5,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -68,6 +69,36 @@ class PromptEvalsTest(unittest.TestCase):
         bad_grade = run_prompt_evals.grade_output(first, first["regression_failure_outputs"][0])
         self.assertFalse(bad_grade.passed)
         self.assertTrue(bad_grade.failures)
+
+    def test_chat_prompts_and_guide_define_valid_clarify_protocol(self):
+        for rel in ("prompts/chat.md", "prompts/global_chat.md"):
+            text = (runtime.ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("global.agent_instructions", text, rel)
+            self.assertIn("{{TP}} ticket create", text, rel)
+            self.assertIn("{{TP}} milestone create", text, rel)
+            self.assertIn("recommended", text, rel)
+            matches = re.findall(r"```clarify\s*\n(.*?)\n```", text, flags=re.DOTALL)
+            self.assertEqual(len(matches), 1, f"{rel} should contain exactly one ```clarify block")
+            payload = json.loads(matches[0])
+            self.assertIsInstance(payload.get("title"), str)
+            questions = payload.get("questions")
+            self.assertIsInstance(questions, list)
+            self.assertGreaterEqual(len(questions), 1)
+            q = questions[0]
+            self.assertIsInstance(q.get("id"), str)
+            self.assertIsInstance(q.get("question"), str)
+            self.assertIsInstance(q.get("multi"), bool)
+            self.assertIsInstance(q.get("allow_custom"), bool)
+            options = q.get("options")
+            self.assertIsInstance(options, list)
+            self.assertGreaterEqual(len(options), 2)
+            self.assertTrue(any(opt.get("recommended") is True for opt in options))
+            for opt in options:
+                self.assertIsInstance(opt.get("label"), str)
+
+        guide_text = (runtime.ROOT / "docs" / "guide.md").read_text(encoding="utf-8")
+        self.assertIn("clarify", guide_text)
+        self.assertIn("global.agent_instructions", guide_text)
 
 
 if __name__ == "__main__":

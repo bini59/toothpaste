@@ -2,6 +2,8 @@ import { FolderPlus } from "lucide-react";
 import { ago } from "../../lib";
 import type { ProjectDraft } from "../../types";
 import { Badge, Button, cn } from "../../ui";
+import { parseClarifyBlocks } from "../chat/clarify";
+import { ClarifyCard } from "../chat/ClarifyCard";
 import { AgentBubble, StreamingMessage, UserBubble } from "../chat/Messages";
 import type { ChatBusy, ChatLiveTurn } from "../chat/types";
 import { canonicalDraftKey } from "../onboardDraft";
@@ -85,6 +87,9 @@ export function GlobalChatMessage({
   activeDraftKey,
   onReconnectStream,
   onOpenDraft,
+  isLastMessage = false,
+  turnRunning = false,
+  onSendClarify,
 }: {
   message: GlobalChatMessageType;
   busy: ChatBusy | null;
@@ -92,6 +97,9 @@ export function GlobalChatMessage({
   activeDraftKey: string;
   onReconnectStream: () => void;
   onOpenDraft: (draft: ProjectDraft) => void;
+  isLastMessage?: boolean;
+  turnRunning?: boolean;
+  onSendClarify?: (text: string) => Promise<boolean | undefined> | boolean | undefined;
 }) {
   if (message.role === "user") {
     return <UserBubble text={message.text ?? ""} />;
@@ -108,8 +116,11 @@ export function GlobalChatMessage({
     );
   }
 
-  const { displayMarkdown, draftBlocks } = parseProjectDraftBlocks(message.text);
-  const body = displayMarkdown || (draftBlocks.length === 0 ? message.text : "");
+  const { displayMarkdown: afterDraft, draftBlocks } = parseProjectDraftBlocks(message.text);
+  const { displayMarkdown: afterClarify, clarifyBlocks } = parseClarifyBlocks(afterDraft);
+  const body = afterClarify || (draftBlocks.length === 0 && clarifyBlocks.length === 0 ? message.text : "");
+  const canClarify = Boolean(isLastMessage && !turnRunning && !message.failed && onSendClarify);
+  const inactiveReason = !isLastMessage ? "completed" : turnRunning ? "running" : "unavailable";
 
   return (
     <div className={cn("min-w-0")}>
@@ -124,6 +135,15 @@ export function GlobalChatMessage({
             isActiveDraft={Boolean(block.valid && block.draft && activeDraftKey && canonicalDraftKey(block.draft) === activeDraftKey)}
             error={block.error}
             onOpenDraft={onOpenDraft}
+          />
+        ))}
+        {clarifyBlocks.map((block, idx) => (
+          <ClarifyCard
+            key={`${message.id}-clarify-${idx}`}
+            block={block}
+            active={canClarify}
+            inactiveReason={inactiveReason}
+            onSubmit={onSendClarify}
           />
         ))}
         <p className="mt-1 text-[11px] text-text-muted">
