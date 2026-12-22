@@ -159,7 +159,138 @@ class ModelEvalParsersTest(unittest.TestCase):
         ]
         by_key = {s["key"]: s for s in ME.aggregate_candidates(candidates, results)}
         self.assertIsNone(by_key["broken:cli:default"]["avg_duration_s"])
+        self.assertIsNone(by_key["broken:cli:default"]["fp_rate"])
+        self.assertEqual(by_key["broken:cli:default"]["score"], 0.0)
+        self.assertEqual(
+            by_key["broken:cli:default"]["radar"],
+            {"accuracy": 0.0, "recall": 0.0, "specificity": 0.0, "format": 0.0, "efficiency": 0.0},
+        )
         self.assertEqual(by_key["healthy:opus:high"]["radar"]["efficiency"], 100.0)
+
+    def test_aggregate_excludes_errored_approve_from_fp_rate_and_handles_all_error(self):
+        candidates = [
+            {"key": "all-err", "tool": "codex", "model": "gpt-5.4", "effort": "high", "ultracode": False},
+            {"key": "partial-err", "tool": "codex", "model": "gpt-5.4", "effort": "medium", "ultracode": False},
+            {"key": "approve-all-err", "tool": "claude", "model": "opus", "effort": "high", "ultracode": False},
+            {"key": "non-review-ok", "tool": "claude", "model": "sonnet", "effort": "", "ultracode": False},
+        ]
+        results = [
+            # All cases errored -> no fake specificity / efficiency / score
+            {
+                "candidate_key": "all-err", "passed": False, "verdict": None, "expected_verdict": "approve",
+                "format_ok": False, "new_tokens": None, "duration_s": 0.05, "error": "boom",
+            },
+            {
+                "candidate_key": "all-err", "passed": False, "verdict": None, "expected_verdict": "changes",
+                "format_ok": False, "new_tokens": None, "duration_s": 0.05, "error": "boom",
+            },
+            # 1 approve errored + 1 approve false-positive -> fp_rate must be 1/1 = 1.0, not 1/2 = 0.5
+            {
+                "candidate_key": "partial-err", "passed": False, "verdict": None, "expected_verdict": "approve",
+                "format_ok": False, "new_tokens": None, "duration_s": 0.1, "error": "timeout",
+            },
+            {
+                "candidate_key": "partial-err", "passed": False, "verdict": "changes", "expected_verdict": "approve",
+                "format_ok": True, "new_tokens": 100, "duration_s": 1.0, "error": None,
+            },
+            # changes pass, all approve errored -> fp_rate None, specificity 0.0, score = 0.45*0.5+0.25*1+0.20*0+0.10*1 = 57.5
+            {
+                "candidate_key": "approve-all-err", "passed": True, "verdict": "changes", "expected_verdict": "changes",
+                "format_ok": True, "new_tokens": 100, "duration_s": 1.0, "error": None,
+            },
+            {
+                "candidate_key": "approve-all-err", "passed": False, "verdict": None, "expected_verdict": "approve",
+                "format_ok": False, "new_tokens": None, "duration_s": 0.1, "error": "boom",
+            },
+            # non-review suite: no approve rows -> fallback specificity = accuracy = 100%
+            {
+                "candidate_key": "non-review-ok", "passed": True, "verdict": None, "expected_verdict": None,
+                "format_ok": True, "new_tokens": 100, "duration_s": 1.0, "error": None,
+            },
+        ]
+        by_key = {s["key"]: s for s in ME.aggregate_candidates(candidates, results)}
+
+        all_err = by_key["all-err"]
+        self.assertIsNone(all_err["fp_rate"])
+        self.assertEqual(all_err["score"], 0.0)
+        self.assertEqual(
+            all_err["radar"],
+            {"accuracy": 0.0, "recall": 0.0, "specificity": 0.0, "format": 0.0, "efficiency": 0.0},
+        )
+
+        partial = by_key["partial-err"]
+        self.assertEqual(partial["fp_rate"], 1.0)
+        self.assertEqual(partial["radar"]["specificity"], 0.0)
+
+        app_err = by_key["approve-all-err"]
+        self.assertIsNone(app_err["fp_rate"])
+        self.assertEqual(app_err["radar"]["specificity"], 0.0)
+        self.assertEqual(app_err["score"], 57.5)
+
+        non_rev = by_key["non-review-ok"]
+        self.assertIsNone(non_rev["fp_rate"])
+        self.assertEqual(non_rev["score"], 100.0)
+        self.assertEqual(non_rev["radar"]["specificity"], 100.0)
+
+    def test_invoke_candidate_builds_expected_cli_commands(self):
+        captured: list[tuple[list[str], str, str]] = []
+
+        def fake_subproc(cmd, *, stdin_text, env, cwd, timeout_s, stop_check=None):
+            captured.append((list(cmd), stdin_text, cwd))
+            if cmd[0] == "codex":
+                out_idx = cmd.index("-o") + 1
+                Path(cmd[out_idx]).write_text("## Verdict\n`approve`", encoding="utf-8")
+                return 0, "", "", 0.2, None
+            if cmd[0] == "claude":
+                return 0, json.dumps({"type": "result", "result": "ok", "usage": {}}), "", 0.2, None
+            return 0, json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}), "", 0.2, None
+
+        with (
+            mock.patch.object(ME, "_run_subprocess_with_cancel", side_effect=fake_subproc),
+            mock.patch.object(ME.antigravity, "credentials", return_value=(None, False)),
+        ):
+            codex_res = ME.invoke_candidate(
+                {"tool": "codex", "model": "gpt-5.4", "effort": "high", "ultracode": False},
+                "hello codex",
+            )
+            claude_res = ME.invoke_candidate(
+                {"tool": "claude", "model": "opus", "effort": "medium", "ultracode": True},
+                "hello claude",
+            )
+            agy_res = ME.invoke_candidate(
+                {"tool": "agy", "model": "gemini-2.5-pro", "effort": "high", "ultracode": False},
+                "hello agy",
+            )
+
+        self.assertIsNone(codex_res.error)
+        self.assertIsNone(claude_res.error)
+        self.assertIsNone(agy_res.error)
+
+        codex_cmd, codex_stdin, _ = captured[0]
+        self.assertEqual(codex_cmd[:2], ["codex", "exec"])
+        self.assertIn("--skip-git-repo-check", codex_cmd)
+        self.assertIn("--json", codex_cmd)
+        self.assertIn("--dangerously-bypass-hook-trust", codex_cmd)
+        self.assertEqual(codex_cmd[codex_cmd.index("--sandbox") + 1], "read-only")
+        self.assertEqual(codex_cmd[codex_cmd.index("-m") + 1], "gpt-5.4")
+        self.assertEqual(codex_cmd[codex_cmd.index("-c") + 1], 'model_reasoning_effort="high"')
+        self.assertEqual(codex_cmd[-1], "-")
+        self.assertEqual(codex_stdin, "hello codex")
+
+        claude_cmd, claude_stdin, _ = captured[1]
+        self.assertEqual(claude_cmd[:2], ["claude", "-p"])
+        self.assertIn("--no-session-persistence", claude_cmd)
+        self.assertEqual(claude_cmd[claude_cmd.index("--model") + 1], "opus")
+        self.assertEqual(claude_cmd[claude_cmd.index("--effort") + 1], "medium")
+        self.assertEqual(json.loads(claude_cmd[claude_cmd.index("--settings") + 1]), {"ultracode": True})
+        self.assertEqual(claude_stdin, "hello claude")
+
+        agy_cmd, agy_stdin, _ = captured[2]
+        self.assertEqual(agy_cmd[0], "agy")
+        self.assertIn("--disable-slash-commands", agy_cmd)
+        self.assertEqual(agy_cmd[agy_cmd.index("--model") + 1], "gemini-2.5-pro")
+        self.assertEqual(agy_cmd[agy_cmd.index("--effort") + 1], "high")
+        self.assertEqual(json.loads(agy_stdin)["message"]["content"], "hello agy")
 
 
 class ModelEvalRunnerAndDBTest(unittest.TestCase):

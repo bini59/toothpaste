@@ -907,6 +907,7 @@ def invoke_candidate(
                 "codex", "exec",
                 "--json",
                 "--sandbox", "read-only",
+                "--skip-git-repo-check",
                 "--dangerously-bypass-hook-trust",
             ]
             if model:
@@ -1413,7 +1414,8 @@ def aggregate_candidates(
             else None
         )
 
-        approve_cases = [r for r in rows if r.get("expected_verdict") == "approve"]
+        has_approve_rows = any(r.get("expected_verdict") == "approve" for r in rows)
+        approve_cases = [r for r in non_error if r.get("expected_verdict") == "approve"]
         fp_rate = (
             sum(1 for r in approve_cases if r.get("verdict") == "changes") / len(approve_cases)
             if approve_cases
@@ -1441,7 +1443,14 @@ def aggregate_candidates(
         score: float | None = None
         if accuracy is not None:
             eff_recall = recall if recall is not None else accuracy
-            eff_spec = (1.0 - fp_rate) if fp_rate is not None else accuracy
+            if not non_error:
+                eff_spec = 0.0
+            elif fp_rate is not None:
+                eff_spec = 1.0 - fp_rate
+            elif has_approve_rows:
+                eff_spec = 0.0
+            else:
+                eff_spec = accuracy
             eff_fmt = format_ok_rate if format_ok_rate is not None else 0.0
             score = round(
                 100.0 * (0.45 * accuracy + 0.25 * eff_recall + 0.20 * eff_spec + 0.10 * eff_fmt),
@@ -1485,10 +1494,20 @@ def aggregate_candidates(
     min_dur = min(pos_durs) if pos_durs else None
 
     for s in summaries:
+        has_non_error = int(s["completed_cases"]) > int(s["error_cases"])
+        has_approve_rows = any(r.get("expected_verdict") == "approve" for r in by_key.get(str(s["key"]), []))
         acc_val = float(s["accuracy"]) if isinstance(s["accuracy"], (int, float)) else None
         rec_val = float(s["recall"]) if isinstance(s["recall"], (int, float)) else acc_val
         fp_val = float(s["fp_rate"]) if isinstance(s["fp_rate"], (int, float)) else None
-        spec_val = (1.0 - fp_val) if fp_val is not None else acc_val
+        spec_val: float | None
+        if not has_non_error:
+            spec_val = 0.0
+        elif fp_val is not None:
+            spec_val = 1.0 - fp_val
+        elif has_approve_rows:
+            spec_val = 0.0
+        else:
+            spec_val = acc_val
         fmt_val = float(s["format_ok_rate"]) if isinstance(s["format_ok_rate"], (int, float)) else None
 
         eff_parts: list[float] = []
@@ -1498,7 +1517,7 @@ def aggregate_candidates(
         avg_dur = s["avg_duration_s"]
         if min_dur is not None and isinstance(avg_dur, (int, float)) and avg_dur > 0:
             eff_parts.append(100.0 * (min_dur / float(avg_dur)))
-        eff_score = round(sum(eff_parts) / len(eff_parts), 1) if eff_parts else (50.0 if s["completed_cases"] > 0 else 0.0)
+        eff_score = round(sum(eff_parts) / len(eff_parts), 1) if eff_parts else (50.0 if has_non_error else 0.0)
 
         s["radar"] = {
             "accuracy": round(acc_val * 100.0, 1) if acc_val is not None else 0.0,
