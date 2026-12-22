@@ -3270,6 +3270,7 @@ class RepoInvariantsTest(unittest.TestCase):
         nav_ts = (ROOT / "web" / "src" / "app" / "navigation.ts").read_text(encoding="utf-8")
         extra_cli = {
             "cli_config": (TICKET_PILOT_DIR / "cli_config.py").read_text(encoding="utf-8"),
+            "cli_eval": (TICKET_PILOT_DIR / "cli_eval.py").read_text(encoding="utf-8"),
             "cli_gardener": (TICKET_PILOT_DIR / "cli_gardener.py").read_text(encoding="utf-8"),
             "cli_ops": (TICKET_PILOT_DIR / "cli_ops.py").read_text(encoding="utf-8"),
             "cli_pipeline": (TICKET_PILOT_DIR / "cli_pipeline.py").read_text(encoding="utf-8"),
@@ -3307,6 +3308,7 @@ class RepoInvariantsTest(unittest.TestCase):
         config_io_src = (TICKET_PILOT_DIR / "storage" / "config_io.py").read_text(encoding="utf-8")
         extra_cli = {
             "cli_config": (TICKET_PILOT_DIR / "cli_config.py").read_text(encoding="utf-8"),
+            "cli_eval": (TICKET_PILOT_DIR / "cli_eval.py").read_text(encoding="utf-8"),
             "cli_gardener": (TICKET_PILOT_DIR / "cli_gardener.py").read_text(encoding="utf-8"),
             "cli_ops": (TICKET_PILOT_DIR / "cli_ops.py").read_text(encoding="utf-8"),
             "cli_pipeline": (TICKET_PILOT_DIR / "cli_pipeline.py").read_text(encoding="utf-8"),

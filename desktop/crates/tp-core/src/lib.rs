@@ -8,6 +8,7 @@ pub mod gardener;
 pub mod global_chat;
 pub mod inbox;
 pub mod milestone;
+pub mod model_eval;
 pub mod monitoring;
 pub mod notifications;
 pub mod onboard;
@@ -109,6 +110,23 @@ pub use milestone::{
     build_milestones_snapshot, dev_server_url_for_base, extract_milestones, find_milestone,
     milestone_branch, milestone_column_index, milestone_column_tone, milestone_tag_from_state,
     short_milestone_repo,
+};
+pub use model_eval::{
+    BarDatum, BarInput, DEFAULT_MODEL_EVAL_DAYS, MAX_MODEL_EVAL_DAYS,
+    MODEL_EVAL_BENCH_RADAR_AXES, MODEL_EVAL_LOW_SAMPLE_THRESHOLD, ModelEvalAxis,
+    ModelEvalBenchModelScore, ModelEvalBenchSortKey, ModelEvalCandidate,
+    ModelEvalCandidateCatalog, ModelEvalCaseResult, ModelEvalCaseRow, ModelEvalDays,
+    ModelEvalLiveCounts, ModelEvalLiveEntry, ModelEvalLiveResponse, ModelEvalLiveSortKey,
+    ModelEvalLiveWindow, ModelEvalResultRow, ModelEvalRole, ModelEvalRunCandidateSummary,
+    ModelEvalRunDetail, ModelEvalRunStatus, ModelEvalRunSummary, ModelEvalRunsResponse,
+    ModelEvalSortDir, ModelEvalStartRequest, ModelEvalStartResponse, ModelEvalStopRequest,
+    ModelEvalStopResponse, ModelEvalSuite, ModelEvalSuiteCaseSummary, ModelEvalSuitesResponse,
+    RadarPoint, RadarPolygon, ScatterInput, ScatterPlotData, ScatterPoint,
+    bench_score_radar_polygon, best_metric_index, candidate_key, default_selected_model_keys,
+    filter_and_sort_bench_scores, filter_and_sort_live_entries, filter_by_selected_keys,
+    format_candidate_label, format_eval_duration, format_eval_percent, format_eval_score,
+    format_eval_tokens, live_entry_radar_polygon, normalize_bars, normalize_radar_polygon,
+    normalize_scatter_points, radar_axis_endpoints, toggle_selected_model_key,
 };
 pub use monitoring::{
     CONFIG_HISTORY_PAGE_SIZE, CORE_OVERVIEW_SPECS, ChatBtwMetrics, ChatCompactionRow,

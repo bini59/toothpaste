@@ -9,6 +9,7 @@ from ..domain import (
     ConfigCheckStatus,
     GardenerProposalStatus,
     GardenerRunStatus,
+    ModelEvalRunStatus,
     NotificationPriority,
     PRState,
     ReleaseStatus,
@@ -178,7 +179,9 @@ CREATE TABLE IF NOT EXISTS metric_agent_runs (
   -- split_unreadable = 1: measured before the split and its re-read found no session file or another total (no commas here: SQLite DROP COLUMN)
   input_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, output_tokens INTEGER,
   split_unreadable INTEGER,
-  subagent_calls INTEGER, subagent_tokens INTEGER
+  subagent_calls INTEGER, subagent_tokens INTEGER,
+  -- TOOTHPASTE-571: model/effort/ultracode metadata from runner .log.json
+  model TEXT, effort TEXT, ultracode INTEGER
 );
 CREATE INDEX IF NOT EXISTS metric_agent_pending ON metric_agent_runs(finished_at,started_at DESC);
 CREATE TABLE IF NOT EXISTS metric_review_starts (
@@ -551,6 +554,48 @@ CREATE TABLE IF NOT EXISTS notion_ticket_keys (
 );
 """
 
+MODEL_EVAL_TABLES = f"""
+CREATE TABLE IF NOT EXISTS model_eval_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  status TEXT NOT NULL {sql_check_in("status", ModelEvalRunStatus, nullable=False)},
+  suites_json TEXT NOT NULL DEFAULT '[]',
+  candidates_json TEXT NOT NULL DEFAULT '[]',
+  total_tasks INTEGER NOT NULL DEFAULT 0,
+  completed_tasks INTEGER NOT NULL DEFAULT 0,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  error TEXT,
+  pid INTEGER,
+  created_by TEXT
+);
+CREATE INDEX IF NOT EXISTS model_eval_runs_status ON model_eval_runs(status);
+CREATE TABLE IF NOT EXISTS model_eval_results (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL REFERENCES model_eval_runs(id) ON DELETE CASCADE,
+  candidate_key TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  effort TEXT NOT NULL DEFAULT '',
+  ultracode INTEGER NOT NULL DEFAULT 0,
+  case_id TEXT NOT NULL,
+  suite TEXT NOT NULL,
+  passed INTEGER NOT NULL DEFAULT 0,
+  verdict TEXT,
+  expected_verdict TEXT,
+  failures_json TEXT NOT NULL DEFAULT '[]',
+  findings_count INTEGER NOT NULL DEFAULT 0,
+  output_text TEXT NOT NULL DEFAULT '',
+  input_tokens INTEGER,
+  cache_read_tokens INTEGER,
+  cache_write_tokens INTEGER,
+  output_tokens INTEGER,
+  duration_s REAL,
+  error TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS model_eval_results_run ON model_eval_results(run_id, id);
+"""
+
 SCHEMA = (
     _CORE_SCHEMA
     + NOTION_KEY_TABLES
@@ -561,4 +606,5 @@ SCHEMA = (
     + PROJECT_MEMORY_TABLES
     + CHAT_BTW_METRICS_TABLES
     + GLOBAL_CHAT_TABLES
+    + MODEL_EVAL_TABLES
 )

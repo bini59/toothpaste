@@ -32,6 +32,9 @@ use crate::milestones_view::{
     MilestonesViewState, OtherSubtasksConflictModal, render_milestones_view,
     render_other_subtasks_modal,
 };
+use crate::model_eval_view::{
+    MAX_BENCHMARK_CANDIDATES, ModelEvalMode, ModelEvalViewState, build_benchmark_catalog_options,
+};
 use crate::monitoring_view::{MetricsSubTab, MonitoringViewState, render_monitoring_view};
 use crate::office_view::{OfficeViewState, render_office_view};
 use crate::onboard_modal::{OnboardModalState, render_onboard_modal};
@@ -93,7 +96,9 @@ use tp_core::{
     GardenerRunsResponse,
     HTML_ARTIFACT_MAX_BYTES, HtmlArtifactKind, InboxDestination, InboxPriorityFilter, InboxScope,
     InboxTarget, LanMeOutcome, MetricMarker,
-    MetricsReport, MultiInboxHub,
+    MetricsReport, ModelEvalDays, ModelEvalLiveResponse, ModelEvalRole, ModelEvalRunDetail,
+    ModelEvalRunsResponse, ModelEvalStartRequest, ModelEvalStartResponse, ModelEvalStopResponse,
+    ModelEvalSuitesResponse, MultiInboxHub,
     MultiInboxProfileInput, MultiInboxSnapshot, NativeNotificationTracker, PaletteTarget,
     ProfileConnectionStatus,
     ProfileStore, Project, ProjectMemory, ProjectMemorySaveResponse, ReplyRequest, Review,
@@ -185,6 +190,7 @@ pub enum ProjectTab {
 pub enum MonitoringSection {
     Hub,
     Metrics,
+    ModelEval,
     Reviews,
     Log,
     SystemJobs,
@@ -276,6 +282,7 @@ impl NavRoute {
             Self::Monitoring(sec) => match sec {
                 MonitoringSection::Hub => "#monitoring".to_string(),
                 MonitoringSection::Metrics => "#metrics".to_string(),
+                MonitoringSection::ModelEval => "#model-eval".to_string(),
                 MonitoringSection::Reviews => "#reviews".to_string(),
                 MonitoringSection::Log => "#log".to_string(),
                 MonitoringSection::SystemJobs => "#jobs".to_string(),
@@ -333,6 +340,7 @@ impl NavRoute {
             Self::Monitoring(sec) => match sec {
                 MonitoringSection::Hub => "모니터링".to_string(),
                 MonitoringSection::Metrics => "모니터링 · 지표".to_string(),
+                MonitoringSection::ModelEval => "모니터링 · 모델 평가".to_string(),
                 MonitoringSection::Reviews => "모니터링 · 리뷰어".to_string(),
                 MonitoringSection::Log => "모니터링 · 전체 로그".to_string(),
                 MonitoringSection::SystemJobs => "모니터링 · 시스템 자동화".to_string(),
@@ -946,6 +954,46 @@ pub(crate) enum ShellAsyncEvent {
         profile_id: String,
         result: Result<Vec<ConfigHistoryRow>, String>,
     },
+    ModelEvalLiveLoaded {
+        profile_id: String,
+        token: RequestToken,
+        result: Result<ModelEvalLiveResponse, String>,
+    },
+    ModelEvalSuitesLoaded {
+        profile_id: String,
+        token: RequestToken,
+        result: Result<ModelEvalSuitesResponse, String>,
+    },
+    ModelEvalRunsLoaded {
+        profile_id: String,
+        token: RequestToken,
+        result: Result<ModelEvalRunsResponse, String>,
+    },
+    ModelEvalRunDetailLoaded {
+        profile_id: String,
+        token: RequestToken,
+        run_id: i64,
+        result: Result<ModelEvalRunDetail, String>,
+    },
+    ModelEvalStarted {
+        profile_id: String,
+        token: RequestToken,
+        result: Result<ModelEvalStartResponse, String>,
+    },
+    ModelEvalStopped {
+        profile_id: String,
+        token: RequestToken,
+        run_id: i64,
+        result: Result<ModelEvalStopResponse, String>,
+    },
+    ModelEvalPolled {
+        profile_id: String,
+        token: RequestToken,
+        target_run_id: Option<i64>,
+        runs_result: Result<ModelEvalRunsResponse, String>,
+        detail_result: Option<Result<ModelEvalRunDetail, String>>,
+        finished: bool,
+    },
     HelpGuideLoaded {
         profile_id: String,
         result: Result<String, String>,
@@ -993,6 +1041,7 @@ pub struct DesktopShell {
     pub(crate) automations_state: AutomationsViewState,
     pub(crate) gardener_state: GardenerViewState,
     pub(crate) monitoring_state: MonitoringViewState,
+    pub(crate) model_eval_state: ModelEvalViewState,
     pub(crate) office_state: OfficeViewState,
     pub(crate) help_state: HelpViewState,
     pub(crate) copied_code_block: CopiedCodeBlockState,
@@ -1055,6 +1104,7 @@ pub struct DesktopShell {
 
 impl Drop for DesktopShell {
     fn drop(&mut self) {
+        self.model_eval_state.abort_poll();
         if let Some(handle) = self.dev_poll_abort.take() {
             handle.abort();
         }
@@ -1623,6 +1673,7 @@ impl DesktopShell {
             automations_state: AutomationsViewState::default(),
             gardener_state: GardenerViewState::default(),
             monitoring_state: MonitoringViewState::new(),
+            model_eval_state: ModelEvalViewState::new(),
             office_state: OfficeViewState::default(),
             help_state: HelpViewState::default(),
             copied_code_block: CopiedCodeBlockState::default(),
@@ -1835,6 +1886,18 @@ impl DesktopShell {
                                 }
                             } else if let NavRoute::Monitoring(sec) = self.route {
                                 match sec {
+                                    MonitoringSection::ModelEval => {
+                                        if self.model_eval_state.mode == ModelEvalMode::Live {
+                                            self.fetch_model_eval_live(cx);
+                                        } else {
+                                            self.fetch_model_eval_runs(cx);
+                                            if let Some(run_id) =
+                                                self.model_eval_state.active_run_id()
+                                            {
+                                                self.fetch_model_eval_run_detail(run_id, cx);
+                                            }
+                                        }
+                                    }
                                     MonitoringSection::Reviews => {
                                         self.fetch_monitoring_reviews(cx);
                                     }
@@ -4320,6 +4383,215 @@ impl DesktopShell {
                 }
                 cx.notify();
             }
+            ShellAsyncEvent::ModelEvalLiveLoaded {
+                profile_id,
+                token,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.model_eval_state.live_req.finish(token).is_none()
+                {
+                    return;
+                }
+                self.model_eval_state.live_loading = false;
+                match result {
+                    Ok(resp) => {
+                        self.model_eval_state.live_response = Some(resp);
+                        self.model_eval_state.live_error = None;
+                    }
+                    Err(err) => {
+                        self.model_eval_state.live_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ModelEvalSuitesLoaded {
+                profile_id,
+                token,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.model_eval_state.suites_req.finish(token).is_none()
+                {
+                    return;
+                }
+                self.model_eval_state.suites_loading = false;
+                match result {
+                    Ok(resp) => {
+                        self.model_eval_state.suites_response = Some(resp);
+                        self.model_eval_state.suites_error = None;
+                        self.model_eval_state.initialize_suites_if_needed();
+                        self.model_eval_state.initialize_candidates_if_needed();
+                    }
+                    Err(err) => {
+                        self.model_eval_state.suites_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            ShellAsyncEvent::ModelEvalRunsLoaded {
+                profile_id,
+                token,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.model_eval_state.runs_req.finish(token).is_none()
+                {
+                    return;
+                }
+                self.model_eval_state.runs_loading = false;
+                match result {
+                    Ok(resp) => {
+                        self.model_eval_state.runs = resp.runs;
+                        self.model_eval_state.runs_loaded = true;
+                        self.model_eval_state.runs_error = None;
+                        let active_id = self.model_eval_state.active_run_id();
+                        self.model_eval_state.initialize_candidates_if_needed();
+                        if let Some(id) = active_id {
+                            let need_detail = self
+                                .model_eval_state
+                                .active_run_detail
+                                .as_ref()
+                                .is_none_or(|d| d.run.id != id);
+                            let loading_this_run =
+                                self.model_eval_state.run_detail_req.in_flight() == Some(&id);
+                            if need_detail && !loading_this_run {
+                                self.fetch_model_eval_run_detail(id, cx);
+                            }
+                        } else {
+                            self.model_eval_state.active_run_detail = None;
+                        }
+                    }
+                    Err(err) => {
+                        self.model_eval_state.runs_error = Some(err);
+                    }
+                }
+                self.sync_model_eval_poll();
+                cx.notify();
+            }
+            ShellAsyncEvent::ModelEvalRunDetailLoaded {
+                profile_id,
+                token,
+                run_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.model_eval_state.run_detail_req.finish(token).is_none()
+                {
+                    return;
+                }
+                self.model_eval_state.run_detail_loading = false;
+                if self.model_eval_state.active_run_id() != Some(run_id) {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(detail) => {
+                        self.model_eval_state.active_run_detail = Some(detail);
+                        self.model_eval_state.run_detail_error = None;
+                    }
+                    Err(err) => {
+                        self.model_eval_state.run_detail_error = Some(err);
+                    }
+                }
+                self.sync_model_eval_poll();
+                cx.notify();
+            }
+            ShellAsyncEvent::ModelEvalStarted {
+                profile_id,
+                token,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.model_eval_state.start_req.finish(token).is_none()
+                {
+                    return;
+                }
+                self.model_eval_state.starting = false;
+                match result {
+                    Ok(resp) => {
+                        let new_id = resp.run.id;
+                        self.model_eval_state.runs.retain(|r| r.id != new_id);
+                        self.model_eval_state.runs.insert(0, resp.run);
+                        self.model_eval_state.selected_run_id = Some(new_id);
+                        self.model_eval_state.active_run_detail = None;
+                        self.model_eval_state.expanded_case_id = None;
+                        self.model_eval_state.action_error = None;
+                        self.fetch_model_eval_runs(cx);
+                        self.fetch_model_eval_run_detail(new_id, cx);
+                    }
+                    Err(err) => {
+                        self.model_eval_state.action_error = Some(err);
+                    }
+                }
+                self.sync_model_eval_poll();
+                cx.notify();
+            }
+            ShellAsyncEvent::ModelEvalStopped {
+                profile_id,
+                token,
+                run_id,
+                result,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || self.model_eval_state.stop_req.finish(token).is_none()
+                {
+                    return;
+                }
+                self.model_eval_state.stopping = false;
+                match result {
+                    Ok(resp) => {
+                        if let Some(existing) =
+                            self.model_eval_state.runs.iter_mut().find(|r| r.id == run_id)
+                        {
+                            *existing = resp.run.clone();
+                        }
+                        if let Some(detail) = self.model_eval_state.active_run_detail.as_mut()
+                            && detail.run.id == run_id
+                        {
+                            detail.run = resp.run;
+                        }
+                        self.model_eval_state.action_error = None;
+                        self.fetch_model_eval_runs(cx);
+                        self.fetch_model_eval_run_detail(run_id, cx);
+                    }
+                    Err(err) => {
+                        self.model_eval_state.action_error = Some(err);
+                    }
+                }
+                self.sync_model_eval_poll();
+                cx.notify();
+            }
+            ShellAsyncEvent::ModelEvalPolled {
+                profile_id,
+                token,
+                target_run_id,
+                runs_result,
+                detail_result,
+                finished,
+            } => {
+                if self.active_profile_id.as_deref() != Some(profile_id.as_str())
+                    || !self.model_eval_state.poll_slot.is_current(token)
+                {
+                    return;
+                }
+                if let Ok(resp) = runs_result {
+                    self.model_eval_state.runs = resp.runs;
+                    self.model_eval_state.runs_loaded = true;
+                    self.model_eval_state.runs_error = None;
+                }
+                if let (Some(target_id), Some(Ok(detail))) = (target_run_id, detail_result)
+                    && self.model_eval_state.active_run_id() == Some(target_id)
+                {
+                    self.model_eval_state.active_run_detail = Some(detail);
+                    self.model_eval_state.run_detail_error = None;
+                }
+                if finished {
+                    self.model_eval_state.abort_poll();
+                }
+                self.sync_model_eval_poll();
+                cx.notify();
+            }
             ShellAsyncEvent::HelpGuideLoaded { profile_id, result } => {
                 if self.active_profile_id.as_deref() != Some(profile_id.as_str()) {
                     return;
@@ -4477,6 +4749,7 @@ impl DesktopShell {
         self.automations_state.reset_for_profile_switch();
         self.gardener_state.reset_for_profile_switch();
         self.monitoring_state.reset_for_profile_switch();
+        self.model_eval_state.reset_for_profile_switch();
         self.office_state.reset_for_profile_switch();
         self.help_state.reset_for_profile_switch();
         self.copied_code_block.reset();
@@ -4870,6 +5143,10 @@ impl DesktopShell {
                 ..
             }
         );
+        let was_on_model_eval = matches!(
+            self.route,
+            NavRoute::Monitoring(MonitoringSection::ModelEval)
+        );
         if let NavRoute::GlobalChat { conversation_id } = route.clone() {
             self.cleanup_btw_thread_on_server();
             self.chat_state.btw.reset();
@@ -4911,6 +5188,11 @@ impl DesktopShell {
             self.chat_state.clear_transient_ui();
             self.webview_preview.cancel_pending_open();
             self.route = route;
+        }
+        if was_on_model_eval
+            && !matches!(self.route, NavRoute::Monitoring(MonitoringSection::ModelEval))
+        {
+            self.model_eval_state.leave_view();
         }
         self.sync_dev_server_poll();
         if matches!(self.route, NavRoute::Automations) && !self.automations_state.routines_loaded {
@@ -7942,6 +8224,7 @@ impl DesktopShell {
                 "gardener" => self.open_gardener(cx),
                 "monitoring" => self.open_monitoring(MonitoringSection::Hub, cx),
                 "metrics" => self.open_monitoring(MonitoringSection::Metrics, cx),
+                "model-eval" => self.open_monitoring(MonitoringSection::ModelEval, cx),
                 "reviews" => self.open_monitoring(MonitoringSection::Reviews, cx),
                 "log" => self.open_monitoring(MonitoringSection::Log, cx),
                 "system-jobs" => self.open_monitoring(MonitoringSection::SystemJobs, cx),
@@ -10033,6 +10316,15 @@ impl DesktopShell {
                     self.fetch_metrics_data(cx);
                 }
             }
+            MonitoringSection::ModelEval => {
+                if self.model_eval_state.mode == ModelEvalMode::Live {
+                    self.fetch_model_eval_live(cx);
+                } else {
+                    self.fetch_model_eval_suites(cx);
+                    self.fetch_model_eval_runs(cx);
+                }
+                self.sync_model_eval_poll();
+            }
             MonitoringSection::Reviews => {
                 self.fetch_monitoring_reviews(cx);
             }
@@ -10295,6 +10587,383 @@ impl DesktopShell {
             let _ = tx.send(ShellAsyncEvent::ConfigHistoryLoaded { profile_id, result });
         });
         cx.notify();
+    }
+
+    // ------------------------------------------------------------ Model Eval
+
+    pub(crate) fn set_model_eval_mode(
+        &mut self,
+        mode: ModelEvalMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model_eval_state.mode == mode {
+            return;
+        }
+        self.model_eval_state.mode = mode;
+        self.model_eval_state.hovered_model_key = None;
+        self.model_eval_state.run_picker_open = false;
+        match mode {
+            ModelEvalMode::Live => {
+                self.model_eval_state.abort_poll();
+                if self.model_eval_state.live_response.is_none()
+                    && !self.model_eval_state.live_loading
+                {
+                    self.fetch_model_eval_live(cx);
+                }
+            }
+            ModelEvalMode::Benchmark => {
+                if self.model_eval_state.suites_response.is_none()
+                    && !self.model_eval_state.suites_loading
+                {
+                    self.fetch_model_eval_suites(cx);
+                }
+                if !self.model_eval_state.runs_loaded && !self.model_eval_state.runs_loading {
+                    self.fetch_model_eval_runs(cx);
+                } else if let Some(run_id) = self.model_eval_state.active_run_id()
+                    && self
+                        .model_eval_state
+                        .active_run_detail
+                        .as_ref()
+                        .is_none_or(|d| d.run.id != run_id)
+                {
+                    self.fetch_model_eval_run_detail(run_id, cx);
+                }
+                self.sync_model_eval_poll();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_model_eval_role(
+        &mut self,
+        role: ModelEvalRole,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model_eval_state.role == role {
+            return;
+        }
+        self.model_eval_state.role = role;
+        self.model_eval_state.live_response = None;
+        self.model_eval_state.live_error = None;
+        self.model_eval_state.live_selected_override = None;
+        self.model_eval_state.hovered_model_key = None;
+        self.fetch_model_eval_live(cx);
+    }
+
+    pub(crate) fn set_model_eval_days(
+        &mut self,
+        days: ModelEvalDays,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model_eval_state.days == days {
+            return;
+        }
+        self.model_eval_state.days = days;
+        self.model_eval_state.live_response = None;
+        self.model_eval_state.live_error = None;
+        self.model_eval_state.live_selected_override = None;
+        self.model_eval_state.hovered_model_key = None;
+        self.fetch_model_eval_live(cx);
+    }
+
+    pub(crate) fn toggle_live_model_key(&mut self, key: &str) -> bool {
+        let mut selected = self.model_eval_state.effective_live_selected();
+        let now_selected = tp_core::toggle_selected_model_key(&mut selected, key);
+        self.model_eval_state.live_selected_override = Some(selected);
+        now_selected
+    }
+
+    pub(crate) fn select_all_benchmark_candidates(&mut self, cx: &mut Context<Self>) {
+        let catalog = self
+            .model_eval_state
+            .suites_response
+            .as_ref()
+            .map(|r| &r.candidates);
+        let run_cands = self
+            .model_eval_state
+            .active_run_summary()
+            .map(|r| r.candidates.as_slice())
+            .unwrap_or(&[]);
+        let opts = build_benchmark_catalog_options(catalog, run_cands);
+        self.model_eval_state.selected_candidates = opts.into_iter().map(|o| o.key).collect();
+        cx.notify();
+    }
+
+    pub(crate) fn select_all_benchmark_suites(&mut self, cx: &mut Context<Self>) {
+        if let Some(resp) = self.model_eval_state.suites_response.as_ref() {
+            self.model_eval_state.selected_suites =
+                resp.suites.iter().map(|s| s.id.clone()).collect();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_all_candidates_in_active_run(&mut self, cx: &mut Context<Self>) {
+        if let Some(detail) = self.model_eval_state.active_run_detail.as_ref() {
+            self.model_eval_state.selected_candidates = detail
+                .run
+                .candidates
+                .iter()
+                .map(|c| c.key.clone())
+                .collect();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_model_eval_run(&mut self, run_id: i64, cx: &mut Context<Self>) {
+        self.model_eval_state.selected_run_id = Some(run_id);
+        self.model_eval_state.expanded_case_id = None;
+        self.model_eval_state.hovered_model_key = None;
+        if let Some(run) = self.model_eval_state.runs.iter().find(|r| r.id == run_id)
+            && !run.candidates.is_empty()
+        {
+            self.model_eval_state.selected_candidates =
+                run.candidates.iter().map(|c| c.key.clone()).collect();
+        }
+        self.model_eval_state.abort_poll();
+        self.fetch_model_eval_run_detail(run_id, cx);
+        self.sync_model_eval_poll();
+    }
+
+    pub(crate) fn fetch_model_eval_live(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let role = self.model_eval_state.role;
+        let days = self.model_eval_state.days;
+        let token = self.model_eval_state.live_req.begin();
+        self.model_eval_state.live_loading = true;
+        self.model_eval_state.live_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .get_model_eval_live(role, days)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ModelEvalLiveLoaded {
+                profile_id,
+                token,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_model_eval_suites(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let token = self.model_eval_state.suites_req.begin();
+        self.model_eval_state.suites_loading = true;
+        self.model_eval_state.suites_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .get_model_eval_suites()
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ModelEvalSuitesLoaded {
+                profile_id,
+                token,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_model_eval_runs(&mut self, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let token = self.model_eval_state.runs_req.begin();
+        self.model_eval_state.runs_loading = true;
+        self.model_eval_state.runs_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .get_model_eval_runs()
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ModelEvalRunsLoaded {
+                profile_id,
+                token,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_model_eval_run_detail(&mut self, run_id: i64, cx: &mut Context<Self>) {
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let token = self.model_eval_state.run_detail_req.begin_with(run_id);
+        self.model_eval_state.run_detail_loading = true;
+        self.model_eval_state.run_detail_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .get_model_eval_run(run_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ModelEvalRunDetailLoaded {
+                profile_id,
+                token,
+                run_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn start_model_eval_benchmark(&mut self, cx: &mut Context<Self>) {
+        if self.model_eval_state.starting {
+            return;
+        }
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let catalog = self
+            .model_eval_state
+            .suites_response
+            .as_ref()
+            .map(|r| &r.candidates);
+        let run_cands = self
+            .model_eval_state
+            .active_run_summary()
+            .map(|r| r.candidates.as_slice())
+            .unwrap_or(&[]);
+        let options = build_benchmark_catalog_options(catalog, run_cands);
+        let candidates: Vec<_> = options
+            .iter()
+            .filter(|o| self.model_eval_state.selected_candidates.contains(&o.key))
+            .map(|o| o.to_candidate())
+            .collect();
+        let suites: Vec<String> = self
+            .model_eval_state
+            .selected_suites
+            .iter()
+            .cloned()
+            .collect();
+        if suites.is_empty() || candidates.is_empty() {
+            return;
+        }
+        if candidates.len() > MAX_BENCHMARK_CANDIDATES {
+            self.model_eval_state.action_error = Some(format!(
+                "후보 모델은 한 번에 최대 {MAX_BENCHMARK_CANDIDATES}개까지 실행할 수 있어요."
+            ));
+            cx.notify();
+            return;
+        }
+        let req = ModelEvalStartRequest { suites, candidates };
+        let token = self.model_eval_state.start_req.begin();
+        self.model_eval_state.starting = true;
+        self.model_eval_state.action_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .start_model_eval_run(&req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ModelEvalStarted {
+                profile_id,
+                token,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn stop_model_eval_benchmark(&mut self, cx: &mut Context<Self>) {
+        let Some(run_id) = self.model_eval_state.active_run_id() else {
+            return;
+        };
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let token = self.model_eval_state.stop_req.begin_with(run_id);
+        self.model_eval_state.stopping = true;
+        self.model_eval_state.action_error = None;
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .stop_model_eval_run(run_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ShellAsyncEvent::ModelEvalStopped {
+                profile_id,
+                token,
+                run_id,
+                result,
+            });
+        });
+        cx.notify();
+    }
+
+    fn sync_model_eval_poll(&mut self) {
+        let needs_poll = matches!(self.route, NavRoute::Monitoring(MonitoringSection::ModelEval))
+            && self.model_eval_state.mode == ModelEvalMode::Benchmark
+            && self.model_eval_state.has_running_benchmark();
+        if !needs_poll {
+            self.model_eval_state.abort_poll();
+            return;
+        }
+        let target_run_id = self.model_eval_state.active_run_id();
+        if self.model_eval_state.poll_abort.is_some()
+            && self.model_eval_state.poll_slot.in_flight() == Some(&target_run_id)
+        {
+            return;
+        }
+        self.model_eval_state.abort_poll();
+        let Ok((profile_id, client)) = self.active_client() else {
+            return;
+        };
+        let token = self.model_eval_state.poll_slot.begin_with(target_run_id);
+        let tx = self.event_tx.clone();
+        let handle = self.runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                let runs_result = client
+                    .get_model_eval_runs()
+                    .await
+                    .map_err(|e| e.to_string());
+                let detail_result = if let Some(id) = target_run_id {
+                    Some(
+                        client
+                            .get_model_eval_run(id)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    )
+                } else {
+                    None
+                };
+                let any_ok = runs_result.is_ok()
+                    || detail_result.as_ref().is_some_and(|res| res.is_ok());
+                let still_running = !any_ok
+                    || runs_result
+                        .as_ref()
+                        .is_ok_and(|r| r.runs.iter().any(|run| run.status.is_running()))
+                    || detail_result
+                        .as_ref()
+                        .and_then(|res| res.as_ref().ok())
+                        .is_some_and(|d| d.run.status.is_running());
+                let finished = !still_running;
+                if tx
+                    .send(ShellAsyncEvent::ModelEvalPolled {
+                        profile_id: profile_id.clone(),
+                        token,
+                        target_run_id,
+                        runs_result,
+                        detail_result,
+                        finished,
+                    })
+                    .is_err()
+                    || finished
+                {
+                    break;
+                }
+            }
+        });
+        self.model_eval_state.poll_abort = Some(handle.abort_handle());
     }
 
     pub(crate) fn fetch_help_guide_data(&mut self, cx: &mut Context<Self>) {
@@ -12372,6 +13041,14 @@ fn plan_inbox_route_transition(destination: InboxDestination) -> InboxNavigation
                         NavRoute::Monitoring(MonitoringSection::Metrics),
                         InboxRouteEffect::MonitoringMetrics(metrics_tab),
                     )
+                } else if tab == "model-eval"
+                    || hash == "#model-eval"
+                    || hash.starts_with("#model-eval/")
+                {
+                    (
+                        NavRoute::Monitoring(MonitoringSection::ModelEval),
+                        InboxRouteEffect::Monitoring(MonitoringSection::ModelEval),
+                    )
                 } else if tab == "reviews" || hash == "#reviews" {
                     (
                         NavRoute::Monitoring(MonitoringSection::Reviews),
@@ -13685,6 +14362,18 @@ mod tests {
             NavRoute::Monitoring(MonitoringSection::Metrics).more_menu_active_label(),
             Some("모니터링")
         );
+        assert_eq!(
+            NavRoute::Monitoring(MonitoringSection::ModelEval).more_menu_active_label(),
+            Some("모니터링")
+        );
+        assert_eq!(
+            NavRoute::Monitoring(MonitoringSection::ModelEval).hash(),
+            "#model-eval"
+        );
+        assert_eq!(
+            NavRoute::Monitoring(MonitoringSection::ModelEval).titlebar_label(&[]),
+            "모니터링 · 모델 평가"
+        );
         assert_eq!(NavRoute::Help.more_menu_active_label(), Some("도움말"));
         assert_eq!(NavRoute::Start.more_menu_active_label(), Some("시작하기"));
         assert_eq!(NavRoute::Update.more_menu_active_label(), Some("업데이트"));
@@ -13758,6 +14447,21 @@ mod tests {
         assert_eq!(
             active_route_reload_plan(&NavRoute::Monitoring(MonitoringSection::Metrics)),
             ActiveRouteReload::Monitoring(MonitoringSection::Metrics)
+        );
+        assert_eq!(
+            active_route_reload_plan(&NavRoute::Monitoring(MonitoringSection::ModelEval)),
+            ActiveRouteReload::Monitoring(MonitoringSection::ModelEval)
+        );
+        assert_eq!(
+            plan_inbox_route_transition(InboxDestination::WebRoute {
+                tab: "model-eval".to_string(),
+                sub: String::new(),
+                hash: "#model-eval".to_string(),
+            }),
+            InboxNavigationTransition::Route(InboxRoutePlan {
+                route: NavRoute::Monitoring(MonitoringSection::ModelEval),
+                effect: InboxRouteEffect::Monitoring(MonitoringSection::ModelEval),
+            })
         );
         assert_eq!(
             active_route_reload_plan(&NavRoute::Office),

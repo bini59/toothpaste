@@ -13,6 +13,7 @@ mod global_chat_view;
 mod help_view;
 mod inbox_view;
 mod milestones_view;
+mod model_eval_view;
 mod monitoring_view;
 mod office_view;
 mod onboard_modal;

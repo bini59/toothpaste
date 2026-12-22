@@ -5,7 +5,7 @@ import argparse
 import sys
 from collections.abc import Sequence
 
-from . import cli_config, cli_gardener, cli_ops, cli_pipeline, notion_write, ticket_write
+from . import cli_config, cli_eval, cli_gardener, cli_ops, cli_pipeline, notion_write, ticket_write
 from .cli_common import not_docker
 
 _not_docker = not_docker
@@ -24,6 +24,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     cli_pipeline.register(sp)
     cli_ops.register(sp, ap)
     cli_gardener.register(sp)
+    cli_eval.register(sp)
 
     a = ap.parse_args(argv)
     a.fn(a)  # pyright: ignore[reportUnknownMemberType]
