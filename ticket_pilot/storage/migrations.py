@@ -141,10 +141,14 @@ _COLUMNS = {
     # Executions measured before the split are read again by metrics_usage.collect; split_unreadable = 1 once that
     # re-read found no session file or a different total (the row keeps its earlier total only). Review shares keep
     # their four columns (the old code inserts positionally); their split is the new metric_review_token_split table
+    # TOOTHPASTE-571: model, effort, ultracode metadata from runner .log.json
     "metric_agent_runs": dict.fromkeys(TOKEN_COLUMNS, "INTEGER") | {
         "split_unreadable": "INTEGER",
         "subagent_calls": "INTEGER",
         "subagent_tokens": "INTEGER",
+        "model": "TEXT",
+        "effort": "TEXT",
+        "ultracode": "INTEGER",
     },
     # deploy.py (배포 page): mode NULL = the weekday train. state_json = resumable step state, lock_until = tick claim
     "releases": {"mode": "TEXT", "ticket_gid": "TEXT", "step": "TEXT", "state_json": "TEXT", "version": "TEXT",

@@ -82,6 +82,7 @@ ROUTES = {
         "/api/check-log": Route(tickets.get_check_log, Query.REQUIRED),
         "/api/events": Route(operations.get_events),
         "/api/metrics": Route(operations.get_metrics, Query.OPTIONAL),
+        "/api/model-eval/live": Route(operations.get_model_eval_live, Query.OPTIONAL),
         "/api/mode": Route(operations.get_mode, Query.OPTIONAL,
                            admin_error="실행 방식은 이 컴퓨터(127.0.0.1)나 TP_ADMINS만 볼 수 있어요"),
         "/api/update": Route(operations.get_update, Query.OPTIONAL),
