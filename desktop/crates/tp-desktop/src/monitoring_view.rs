@@ -1,3 +1,4 @@
+use crate::model_eval_view::render_model_eval_section;
 use crate::shell::{DesktopShell, MonitoringSection};
 use crate::theme::{TpPalette, TpTheme};
 use crate::ui::{
@@ -196,6 +197,7 @@ pub fn render_monitoring_view(
     let body: AnyElement = match section {
         MonitoringSection::Hub => render_monitoring_hub(&palette, cx),
         MonitoringSection::Metrics => render_metrics_section(shell, &palette, mark_label_input, cx),
+        MonitoringSection::ModelEval => render_model_eval_section(shell, &palette, cx),
         MonitoringSection::Reviews => render_reviews_section(shell, &palette, cx),
         MonitoringSection::Log => render_log_section(shell, &palette, log_search_input, cx),
         MonitoringSection::SystemJobs => render_system_jobs_section(shell, &palette, cx),
@@ -212,6 +214,7 @@ pub fn render_monitoring_view(
     let nav_tabs = [
         (MonitoringSection::Hub, "모니터링 홈"),
         (MonitoringSection::Metrics, "지표"),
+        (MonitoringSection::ModelEval, "모델 평가"),
         (MonitoringSection::Reviews, "리뷰어"),
         (MonitoringSection::Log, "전체 로그"),
         (MonitoringSection::SystemJobs, "시스템 자동화"),
@@ -260,6 +263,12 @@ fn render_monitoring_hub(palette: &TpPalette, cx: &mut Context<DesktopShell>) ->
             IconName::LayoutDashboard,
             "지표",
             "무개입 도달률, 티켓당 토큰, 작업·리뷰 시간, CI/CD, 채팅 압축 추이와 시점 비교",
+        ),
+        (
+            MonitoringSection::ModelEval,
+            IconName::Bot,
+            "모델 평가",
+            "실운영 티켓·리뷰 모델 비교와 골든셋 멀티 모델 벤치마크 실행 및 케이스 비교",
         ),
         (
             MonitoringSection::Reviews,
