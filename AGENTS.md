@@ -30,6 +30,7 @@ ticket-pilot (`bin/tp`, `web/`): ticket -> worktree + headless agent -> PR -> AI
   `TP_DB=/tmp/x.db bin/tp config set global.asana_workspace_gid '"1"'`
   `TP_DB=/tmp/x.db TP_ASANA_FIXTURE=<json> bin/tp sync`
 - **Checks**:
+  `scripts/preflight.sh` (푸시 전 변경 영역별 초고속 프리플라이트: `oss-check` + 해당 시 `ruff`/`pyright`/`web check`/`cargo clippy`)
   `ruff check .`
   `pyright`
   `python3 scripts/run_unit_tests.py --changed` (빠른 증분 테스트)

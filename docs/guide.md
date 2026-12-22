@@ -424,7 +424,7 @@ AI 리뷰, 수정 라운드 상한, tp 검사, 사유를 적고 승인하기.
   그 head에만 적용되고 카드에 사유가 남습니다.
 
 **공개 toothpaste의 staging 검사**는 일반 티켓, 마일스톤, `main` 동기화 PR을 포함해 `staging`을 대상으로 하는 모든 PR에서 실행합니다.
-PR을 열거나 다시 열 때, 새 커밋을 올릴 때, 대상을 `staging`으로 바꿀 때 Ubuntu와 macOS에서 Python 3.12 단위 테스트와 Node 24 웹 빌드·검사(`staging-ubuntu`, `staging-macos`) 및 `scripts/oss-check.sh`(`oss-check`)를 실행하고, `oss-check`가 통과한 뒤 `docker/`·`ticket_pilot/mode.py`·`desktop/` 변경에 따라 무거운 검증(`staging-docker`, `staging-mode`, `staging-desktop-*`)을 실행해요.
+PR을 열거나 다시 열 때, 새 커밋을 올릴 때, 대상을 `staging`으로 바꿀 때 Ubuntu에서 Python 3.12 단위 테스트·`ruff`/`pyright`·Node 24 웹 빌드/검사/e2e(`staging-ubuntu`), macOS에서 Python 3.12 단위 테스트만(`staging-macos`), 그리고 `scripts/oss-check.sh`(`oss-check`)를 실행하고, `oss-check`가 통과한 뒤 `docker/`·`ticket_pilot/mode.py`·`desktop/` 변경에 따라 무거운 검증(`staging-docker`, `staging-mode`, `staging-desktop-*`)을 실행해요.
 해당되는 모든 작업이 성공해야 `staging-ci-passed`가 통과합니다. 제목이나 본문만 편집하면 진행 중인 검사와 기존 결과를 유지합니다.
 
 1. 첫 `staging` 대상 PR의 **Checks**에서 **staging-ci** 실행이 성공하면 집계 검사 이름이 `staging-ci-passed`인지 확인하세요.
