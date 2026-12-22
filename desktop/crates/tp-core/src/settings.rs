@@ -283,6 +283,64 @@ pub struct GlobalConf {
 }
 
 impl GlobalConf {
+    /// Return the configured `global.agents.work` card if non-empty.
+    pub fn work_agent_conf(&self) -> Option<&AgentConf> {
+        self.agents.get("work").filter(|c| !c.is_empty())
+    }
+
+    /// Whether `global.agents.work` is configured in uniform random pool mode.
+    pub fn work_is_pool_mode(&self) -> bool {
+        self.agents.get("work").is_some_and(AgentConf::is_pool_mode)
+    }
+
+    /// Validate all `global.agents.<role>` pool fields against the `TOOTHPASTE-600` contract.
+    pub fn validate_agent_pools(&self, allowed_agents: &[String]) -> Vec<String> {
+        let mut errors = Vec::new();
+        for role in AGENT_ROLES {
+            if let Some(conf) = self.agents.get(role) {
+                errors.extend(conf.validate_for_role(role, allowed_agents));
+            }
+        }
+        errors
+    }
+
+    /// Return a concise preview label for the effective global `work` agent (single or pool).
+    pub fn work_agent_preview_label(&self) -> String {
+        if let Some(work) = self.agents.get("work").filter(|c| !c.is_empty()) {
+            if work.is_pool_mode() {
+                return work.summary_label();
+            }
+            let mut parts = Vec::new();
+            let tool = work
+                .tool
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.agent.trim());
+            if !tool.is_empty() {
+                parts.push(tool);
+            }
+            if let Some(m) = work.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(m);
+            }
+            if let Some(e) = work.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(e);
+            }
+            if work.ultracode.unwrap_or(false) && tool == "claude" {
+                parts.push("ultracode");
+            }
+            if !parts.is_empty() {
+                return parts.join(" · ");
+            }
+        }
+        let g = self.agent.trim();
+        if g.is_empty() {
+            "기본 설정".to_string()
+        } else {
+            g.to_string()
+        }
+    }
+
     /// Return the configured `global.agents.chat` card if non-empty.
     pub fn chat_agent_conf(&self) -> Option<&AgentConf> {
         self.agents.get(AGENT_ROLE_CHAT).filter(|c| !c.is_empty())
@@ -1785,5 +1843,221 @@ mod tests {
         assert_eq!(order, vec!["codex", "claude", "agy"]);
         assert!(move_fallback_provider(&mut order, 1, 1));
         assert_eq!(order, vec!["codex", "agy", "claude"]);
+    }
+
+    #[test]
+    fn agent_conf_pool_serde_roundtrip_and_legacy_compat() {
+        use crate::automations::{AGENT_MODE_POOL, AGENT_MODE_SINGLE, AgentPoolEntry};
+
+        // 1. Legacy single-model JSON omits mode/pool on re-serialization and stays clean in diffs.
+        let legacy_json = json!({
+            "tool": "claude",
+            "model": "opus",
+            "effort": "high",
+            "ultracode": true
+        });
+        let legacy: AgentConf =
+            serde_json::from_value(legacy_json.clone()).expect("legacy AgentConf");
+        assert!(!legacy.is_pool_mode());
+        assert_eq!(legacy.effective_mode(), AGENT_MODE_SINGLE);
+        assert!(legacy.pool.is_empty());
+        assert!(!legacy.is_empty());
+        let reserialized = serde_json::to_value(&legacy).expect("serialize legacy");
+        assert_eq!(reserialized, legacy_json);
+        assert!(reserialized.get("mode").is_none());
+        assert!(reserialized.get("pool").is_none());
+        assert_eq!(diff_json_object(&reserialized, &legacy_json), json!({}));
+
+        // 2. Empty object is still empty.
+        let empty: AgentConf = serde_json::from_value(json!({})).expect("empty AgentConf");
+        assert!(empty.is_empty());
+        assert_eq!(serde_json::to_value(&empty).unwrap(), json!({}));
+
+        // 3. TOOTHPASTE-600 pool payload round-trips faithfully.
+        let pool_json = json!({
+            "mode": "pool",
+            "pool": [
+                {"tool": "claude", "model": "opus", "effort": "medium", "ultracode": false},
+                {"tool": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+                {"tool": "agy", "model": "gemini-helium-high"}
+            ]
+        });
+        let pool_conf: AgentConf =
+            serde_json::from_value(pool_json.clone()).expect("pool AgentConf");
+        assert!(pool_conf.is_pool_mode());
+        assert_eq!(pool_conf.effective_mode(), AGENT_MODE_POOL);
+        assert!(!pool_conf.is_empty());
+        assert_eq!(pool_conf.pool.len(), 3);
+        assert_eq!(pool_conf.summary_label(), "랜덤 풀 (3개 · 균등 랜덤)");
+        assert_eq!(
+            pool_conf.pool_labels(),
+            vec![
+                "claude · opus · medium".to_string(),
+                "codex · gpt-6.2-sol · high".to_string(),
+                "agy · gemini-helium-high".to_string(),
+            ]
+        );
+        assert!(pool_conf.duplicate_pool_indices().is_empty());
+        assert_eq!(serde_json::to_value(&pool_conf).unwrap(), pool_json);
+
+        // 4. Single mode with preserved pool keeps pool entries and is non-empty.
+        let preserved_json = json!({
+            "tool": "codex",
+            "model": "gpt-5.4",
+            "mode": "single",
+            "pool": [
+                {"tool": "claude", "model": "opus", "effort": "high", "ultracode": true}
+            ]
+        });
+        let preserved: AgentConf =
+            serde_json::from_value(preserved_json.clone()).expect("preserved pool");
+        assert!(!preserved.is_pool_mode());
+        assert!(!preserved.is_empty());
+        assert_eq!(preserved.pool.len(), 1);
+        assert_eq!(preserved.pool[0].summary_label(), "claude · opus · high · ultracode");
+        assert_eq!(serde_json::to_value(&preserved).unwrap(), preserved_json);
+
+        // 5. Mode "pool" with empty pool is non-empty (so UI stays in pool mode).
+        let empty_pool = AgentConf {
+            mode: Some(AGENT_MODE_POOL.to_string()),
+            pool: Vec::new(),
+            ..AgentConf::default()
+        };
+        assert!(!empty_pool.is_empty());
+        assert_eq!(empty_pool.summary_label(), "랜덤 풀 (항목 없음)");
+
+        // 6. Normalization trims strings and drops non-claude/false ultracode.
+        let raw_entry = AgentPoolEntry {
+            tool: " codex ".to_string(),
+            model: Some("  ".to_string()),
+            effort: Some(" high ".to_string()),
+            ultracode: Some(true),
+        };
+        let norm = raw_entry.normalized().expect("normalized entry");
+        assert_eq!(norm.tool, "codex");
+        assert_eq!(norm.model, None);
+        assert_eq!(norm.effort.as_deref(), Some("high"));
+        assert_eq!(norm.ultracode, None);
+        assert!(
+            AgentPoolEntry {
+                tool: "   ".to_string(),
+                ..AgentPoolEntry::default()
+            }
+            .normalized()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn agent_conf_pool_validation_and_global_preview() {
+        use crate::automations::{AGENT_MODE_POOL, AgentPoolEntry};
+
+        let allowed = vec![
+            "codex".to_string(),
+            "claude".to_string(),
+            "agy".to_string(),
+        ];
+
+        // Valid work & review pool.
+        let valid_pool = AgentConf {
+            mode: Some(AGENT_MODE_POOL.to_string()),
+            pool: vec![
+                AgentPoolEntry {
+                    tool: "claude".to_string(),
+                    model: Some("opus".to_string()),
+                    effort: Some("medium".to_string()),
+                    ultracode: Some(true),
+                },
+                AgentPoolEntry {
+                    tool: "codex".to_string(),
+                    model: Some("gpt-5.4".to_string()),
+                    effort: Some("high".to_string()),
+                    ultracode: None,
+                },
+            ],
+            ..AgentConf::default()
+        };
+        assert!(valid_pool.validate_for_role("work", &allowed).is_empty());
+        assert!(valid_pool.validate_for_role("review", &allowed).is_empty());
+
+        // check / chat reject pool mode and non-empty pool.
+        assert!(!valid_pool.validate_for_role("check", &allowed).is_empty());
+        assert!(!valid_pool.validate_for_role("chat", &allowed).is_empty());
+
+        // Empty pool rejected in pool mode.
+        let empty_pool = AgentConf {
+            mode: Some(AGENT_MODE_POOL.to_string()),
+            pool: Vec::new(),
+            ..AgentConf::default()
+        };
+        assert!(!empty_pool.validate_for_role("work", &allowed).is_empty());
+
+        // Duplicate entries detected (ultracode: false == omitted).
+        let dup_pool = AgentConf {
+            mode: Some(AGENT_MODE_POOL.to_string()),
+            pool: vec![
+                AgentPoolEntry {
+                    tool: "claude".to_string(),
+                    model: Some("opus".to_string()),
+                    effort: Some("medium".to_string()),
+                    ultracode: Some(false),
+                },
+                AgentPoolEntry {
+                    tool: "claude".to_string(),
+                    model: Some("opus".to_string()),
+                    effort: Some("medium".to_string()),
+                    ultracode: None,
+                },
+            ],
+            ..AgentConf::default()
+        };
+        assert_eq!(dup_pool.duplicate_pool_indices(), vec![1]);
+        assert!(!dup_pool.validate_for_role("review", &allowed).is_empty());
+
+        // Non-claude ultracode, unknown tool, invalid mode rejected.
+        let bad_entry = AgentConf {
+            mode: Some("weighted".to_string()),
+            pool: vec![AgentPoolEntry {
+                tool: "unknown".to_string(),
+                model: None,
+                effort: None,
+                ultracode: Some(true),
+            }],
+            ..AgentConf::default()
+        };
+        let errs = bad_entry.validate_for_role("work", &allowed);
+        assert!(errs.len() >= 3, "expected mode, tool, ultracode errors: {errs:?}");
+        assert!(!bad_entry.is_empty(), "unknown mode must not be treated as empty");
+        assert!(
+            !AgentConf {
+                mode: Some("weighted".to_string()),
+                ..AgentConf::default()
+            }
+            .is_empty()
+        );
+
+        // Blank-tool entries are skipped by duplicate_pool_indices (matching validate_for_role).
+        let blank_entries = AgentConf {
+            mode: Some(AGENT_MODE_POOL.to_string()),
+            pool: vec![AgentPoolEntry::default(), AgentPoolEntry::default()],
+            ..AgentConf::default()
+        };
+        assert!(blank_entries.duplicate_pool_indices().is_empty());
+
+        // GlobalConf preview label + validate_agent_pools integration.
+        let mut global = GlobalConf {
+            agent: "codex".to_string(),
+            ..GlobalConf::default()
+        };
+        assert_eq!(global.work_agent_preview_label(), "codex");
+        assert!(!global.work_is_pool_mode());
+
+        global.agents.insert("work".to_string(), valid_pool);
+        assert!(global.work_is_pool_mode());
+        assert_eq!(global.work_agent_preview_label(), "랜덤 풀 (2개 · 균등 랜덤)");
+        assert!(global.validate_agent_pools(&allowed).is_empty());
+
+        global.agents.insert("chat".to_string(), empty_pool);
+        assert!(!global.validate_agent_pools(&allowed).is_empty());
     }
 }
