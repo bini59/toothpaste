@@ -43,6 +43,7 @@ from .schema import (
     CHAT_FTS_TRIGGERS,
     GARDENER_TABLES,
     GLOBAL_CHAT_TABLES,
+    MODEL_EVAL_TABLES,
     NOTION_KEY_TABLES,
     PROJECT_MEMORY_TABLES,
     PROJECT_TABLES,
@@ -232,6 +233,9 @@ _CHAT_BTW_METRICS_OBJECTS = frozenset(
 _GLOBAL_CHAT_OBJECTS = frozenset(
     re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", GLOBAL_CHAT_TABLES, re.I)
 )
+_MODEL_EVAL_OBJECTS = frozenset(
+    re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", MODEL_EVAL_TABLES, re.I)
+)
 _NOTION_KEY_OBJECTS = frozenset(
     re.findall(r"CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)", NOTION_KEY_TABLES, re.I)
 )
@@ -279,6 +283,10 @@ def _ensure_chat_btw_metrics_tables(con):
 
 def _ensure_global_chat_tables(con):
     _ensure_tables(con, GLOBAL_CHAT_TABLES, _GLOBAL_CHAT_OBJECTS)
+
+
+def _ensure_model_eval_tables(con):
+    _ensure_tables(con, MODEL_EVAL_TABLES, _MODEL_EVAL_OBJECTS)
 
 
 def _ensure_notion_key_tables(con):
@@ -653,6 +661,7 @@ def migrate_schema(con, refresh_project_map):
     _ensure_chat_btw_metrics_tables(con)
     _ensure_global_chat_tables(con)
     _ensure_notion_key_tables(con)
+    _ensure_model_eval_tables(con)
     if next(_missing_columns(con), None) is not None:
         with _write(con):
             added = set()

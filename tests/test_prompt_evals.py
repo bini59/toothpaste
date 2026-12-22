@@ -24,7 +24,7 @@ class PromptEvalsTest(unittest.TestCase):
     def test_smoke_evals_pass_and_cover_core_prompts(self):
         report = run_prompt_evals.run_evals()
         self.assertTrue(report["ok"], report)
-        self.assertGreaterEqual(report["total_cases"], 13)
+        self.assertGreaterEqual(report["total_cases"], 17)
         self.assertEqual(report["failed"], 0)
         self.assertEqual(
             set(report["prompts_covered"]),

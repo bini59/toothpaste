@@ -732,8 +732,12 @@ fast-forward가 가능한 경우에도 `main → staging` PR을 여세요. 두 �
     3. `bin/tp config canary status [<이름>]`으로 카나리 레포의 최근 시험 실행(`config_check_runs`)과 `tp doctor` 건강 게이트 통과 여부를 확인해요.
     4. `bin/tp config canary promote <이름> [--repos ...] [--dry-run] [--force]`로 건강 게이트 통과 후 나머지 레포로 승격하거나, 이상이 있으면 `bin/tp config canary rollback <이름> [--dry-run]`으로 변경된 레포를 이전 설정으로 되돌려요.
 - **프롬프트 회귀 Eval (`scripts/run_prompt_evals.py`)**:
-  - `evals/prompt_eval_cases.json`에 `prompts/automation_review.md`, `prompts/automation_gardener.md`, `prompts/work_brief.md`의 과거 diff·실패 회귀 사례를 담아 가드레일 유지 여부와 출력 루브릭(정답 통과·오답 실패 탐지)을 검증해요.
+  - `evals/prompt_eval_cases.json`에 `prompts/automation_review.md`, `prompts/automation_gardener.md`, `prompts/work_brief.md`의 과거 diff·실패 회귀 사례와 정상 PR `approve` 케이스를 스위트(`review`, `work_brief`, `gardener`)별로 담아 가드레일 유지 여부와 출력 루브릭(정답 통과·오답 실패 탐지)을 검증해요.
   - 실행: `python3 scripts/run_prompt_evals.py --smoke [--json]` (실제 에이전트 CLI 평가 시 `--mode live --agent-cmd "<명령>"`).
+- **멀티 모델 골든셋 벤치마크 (`tp eval`)**:
+  - `bin/tp eval suites [--refresh] [--json]`으로 스위트 목록·케이스 수와 실행 가능한 후보 모델 카탈로그(`codex`/`claude`/`agy`)를 확인해요.
+  - `bin/tp eval run -c <tool[:model[:effort[:ultracode]]]> [-c ...] [--suites review work_brief gardener] [--async] [--json]`으로 여러 후보를 일괄 실행해 `model_eval_runs`/`model_eval_results`에 저장하고 종합 점수·정확도·Recall·FP율·형식 준수율·토큰·소요시간·5축 레이더를 집계해요.
+  - `bin/tp eval runs [--limit 20] [--json]`, `bin/tp eval show --id <id> [--json]`, `bin/tp eval stop --id <id> [--json]`, `bin/tp eval extract [--repo <repo>] [--verdict approve|changes] [--limit 20] [--json]`도 지원해요.
 
 ## desktop · 데스크톱 앱 (macOS · Windows)
 Rust + GPUI 네이티브 macOS·Windows 앱(`desktop/`)의 설치, 로컬 빌드, 웹 대시보드 대비 지원·제한 기능 안내.
