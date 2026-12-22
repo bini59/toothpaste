@@ -31,8 +31,12 @@ import {
   formatScore,
   formatTokens,
   isRunActive,
+  partitionLiveModelsBySample,
   recomputeBenchmarkSummaries,
   recomputeLiveModels,
+  resolveLiveEffectiveSelection,
+  resolveLiveSelectAllTarget,
+  resolveLowSampleExpanded,
   type RankedBenchmarkSummary,
   type RankedLiveModel,
 } from "./modelEval/helpers";
@@ -110,30 +114,49 @@ function LiveEvalSection({
   const data = liveQuery.data;
   const rawModels = data?.models ?? [];
   const axes = data?.axes ?? [];
+  const lowSampleThreshold = data?.low_sample_threshold ?? 15;
 
-  // null means "all models currently available are selected".
+  // null means default selection (sufficient-sample models only, or low-sample fallback if none).
   const [selectedOverride, setSelectedOverride] = useState<ReadonlySet<string> | null>(null);
+  // null means auto (expanded only when all available models are low-sample).
+  const [lowSampleExpandedOverride, setLowSampleExpandedOverride] = useState<boolean | null>(null);
 
   const handleRoleChange = (nextRole: ModelEvalRole) => {
+    if (nextRole === role) return;
     setSelectedOverride(null);
+    setLowSampleExpandedOverride(null);
     onRoleChange(nextRole);
   };
 
   const handleDaysChange = (nextDays: ModelEvalDays) => {
+    if (nextDays === days) return;
     setSelectedOverride(null);
+    setLowSampleExpandedOverride(null);
     onDaysChange(nextDays);
   };
 
-  const effectiveSelected = useMemo(() => {
-    if (selectedOverride === null) {
-      return new Set(rawModels.map((m) => m.key));
-    }
-    const valid = new Set<string>();
-    for (const m of rawModels) {
-      if (selectedOverride.has(m.key)) valid.add(m.key);
-    }
-    return valid;
-  }, [rawModels, selectedOverride]);
+  const effectiveSelected = useMemo(
+    () => resolveLiveEffectiveSelection(rawModels, selectedOverride),
+    [rawModels, selectedOverride],
+  );
+
+  const lowSampleExpanded = useMemo(
+    () => resolveLowSampleExpanded(rawModels, lowSampleExpandedOverride),
+    [rawModels, lowSampleExpandedOverride],
+  );
+
+  const selectAllTarget = useMemo(
+    () => resolveLiveSelectAllTarget(rawModels, lowSampleExpanded),
+    [rawModels, lowSampleExpanded],
+  );
+
+  const isSelectAllDisabled = useMemo(
+    () =>
+      rawModels.length === 0 ||
+      (effectiveSelected.size === selectAllTarget.keys.size &&
+        [...selectAllTarget.keys].every((k) => effectiveSelected.has(k))),
+    [rawModels.length, effectiveSelected, selectAllTarget],
+  );
 
   const colorIndexByKey = useMemo(() => {
     const map = new Map<string, number>();
@@ -144,16 +167,33 @@ function LiveEvalSection({
     return map;
   }, [rawModels]);
 
-  const chipOptions: ModelChipOption[] = useMemo(
+  const { sufficient: sufficientModels, lowSample: lowSampleModels } = useMemo(
+    () => partitionLiveModelsBySample(rawModels),
+    [rawModels],
+  );
+
+  const sufficientChipOptions: ModelChipOption[] = useMemo(
     () =>
-      rawModels.map((m) => ({
+      sufficientModels.map((m) => ({
         key: m.key,
         label: m.label,
         tool: m.tool || "unknown",
         sublabel: `n=${m.n}`,
         badge: m.low_sample ? "표본 부족" : undefined,
       })),
-    [rawModels],
+    [sufficientModels],
+  );
+
+  const lowSampleChipOptions: ModelChipOption[] = useMemo(
+    () =>
+      lowSampleModels.map((m) => ({
+        key: m.key,
+        label: m.label,
+        tool: m.tool || "unknown",
+        sublabel: `n=${m.n}`,
+        badge: m.low_sample ? "표본 부족" : undefined,
+      })),
+    [lowSampleModels],
   );
 
   const ranked = useMemo(
@@ -402,11 +442,19 @@ function LiveEvalSection({
           <ModelSelector
             title="비교할 모델 선택"
             description="(tool, model, effort) 조합을 켜고 끄면 카드·그래프·표의 상대 점수와 순위가 즉시 재계산돼요."
-            options={chipOptions}
+            options={sufficientChipOptions}
+            collapsedOptions={lowSampleChipOptions}
+            collapsedSectionLabel="표본 적은 모델"
+            collapsedSectionHint={`n<${lowSampleThreshold}`}
+            collapsedExpanded={lowSampleExpanded}
+            onToggleCollapsed={() => setLowSampleExpandedOverride(!lowSampleExpanded)}
+            collapsedEmptyNotice={`표본이 충분한 모델(n≥${lowSampleThreshold})이 없어 표본 적은 모델을 기본으로 표시하고 있어요.`}
+            selectAllLabel={selectAllTarget.sufficientOnly ? "충분한 표본 선택" : "전체 선택"}
+            selectAllDisabled={isSelectAllDisabled}
             selectedKeys={effectiveSelected}
             colorIndexByKey={colorIndexByKey}
             onToggle={toggleKey}
-            onSelectAll={() => setSelectedOverride(null)}
+            onSelectAll={() => setSelectedOverride(new Set(selectAllTarget.keys))}
             onClearAll={() => setSelectedOverride(new Set())}
           />
 

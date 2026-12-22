@@ -14,12 +14,17 @@ import {
   formatScore,
   formatTokens,
   isRunActive,
+  partitionLiveModelsBySample,
   radarAxisAngles,
   radarGridPolygons,
   radarPoint,
   radarPolygonPoints,
   recomputeBenchmarkSummaries,
   recomputeLiveModels,
+  resolveLiveDefaultSelection,
+  resolveLiveEffectiveSelection,
+  resolveLiveSelectAllTarget,
+  resolveLowSampleExpanded,
   sortByMetric,
 } from "./helpers.ts";
 
@@ -291,4 +296,98 @@ test("computeGroupedBarLayout lays out non-overlapping bars within plot bounds",
   assert.ok(Math.abs(b1.height - layout.plotH * 0.5) < 0.2);
   assert.equal(b2.height, 0);
   assert.equal(b2.value, null);
+});
+
+test("live low-sample default selection excludes low_sample models when sufficient models exist", () => {
+  const mixed = [
+    { key: "s1", low_sample: false },
+    { key: "s2", low_sample: false },
+    { key: "l1", low_sample: true },
+    { key: "l2", low_sample: true },
+  ];
+  const partitioned = partitionLiveModelsBySample(mixed);
+  assert.deepEqual(partitioned.sufficient.map((m) => m.key), ["s1", "s2"]);
+  assert.deepEqual(partitioned.lowSample.map((m) => m.key), ["l1", "l2"]);
+
+  assert.deepEqual([...resolveLiveDefaultSelection(mixed)], ["s1", "s2"]);
+  assert.deepEqual([...resolveLiveEffectiveSelection(mixed, null)], ["s1", "s2"]);
+  assert.equal(resolveLowSampleExpanded(mixed, null), false);
+  assert.equal(resolveLowSampleExpanded(mixed, true), true);
+  assert.equal(resolveLowSampleExpanded(mixed, false), false);
+
+  // Explicit override can add/remove individual low-sample models and drops stale keys.
+  assert.deepEqual(
+    [...resolveLiveEffectiveSelection(mixed, new Set(["s1", "l2", "stale"]))],
+    ["s1", "l2"],
+  );
+  assert.deepEqual([...resolveLiveEffectiveSelection(mixed, new Set())], []);
+
+  // Resetting override (e.g. role/days switch) restores sufficient-only default.
+  assert.deepEqual([...resolveLiveEffectiveSelection(mixed, null)], ["s1", "s2"]);
+});
+
+test("live low-sample fallback selects all models and auto-expands when no sufficient model exists", () => {
+  const onlyLow = [
+    { key: "l1", low_sample: true },
+    { key: "l2", low_sample: true },
+  ];
+  assert.deepEqual([...resolveLiveDefaultSelection(onlyLow)], ["l1", "l2"]);
+  assert.deepEqual([...resolveLiveEffectiveSelection(onlyLow, null)], ["l1", "l2"]);
+  assert.equal(resolveLowSampleExpanded(onlyLow, null), true);
+  assert.equal(resolveLowSampleExpanded(onlyLow, false), false);
+
+  // Select-all target covers all models even if user manually collapsed the fallback set.
+  const target = resolveLiveSelectAllTarget(onlyLow, false);
+  assert.equal(target.sufficientOnly, false);
+  assert.deepEqual([...target.keys], ["l1", "l2"]);
+
+  // Empty model list stays empty and collapsed.
+  assert.deepEqual([...resolveLiveDefaultSelection([])], []);
+  assert.equal(resolveLowSampleExpanded([], null), false);
+});
+
+test("resolveLiveSelectAllTarget follows collapsed vs expanded scope for mixed sets", () => {
+  const mixed = [
+    { key: "s1", low_sample: false },
+    { key: "l1", low_sample: true },
+    { key: "l2", low_sample: true },
+  ];
+
+  const collapsedTarget = resolveLiveSelectAllTarget(mixed, false);
+  assert.equal(collapsedTarget.sufficientOnly, true);
+  assert.deepEqual([...collapsedTarget.keys], ["s1"]);
+
+  const expandedTarget = resolveLiveSelectAllTarget(mixed, true);
+  assert.equal(expandedTarget.sufficientOnly, false);
+  assert.deepEqual([...expandedTarget.keys], ["s1", "l1", "l2"]);
+});
+
+test("live default selection recomputeLiveModels ranks only sufficient models until low-sample is added", () => {
+  const models = [
+    {
+      key: "low_top", label: "Low Top", tool: "agy", model: "fast", effort: "", ultracode: false,
+      n: 2, low_sample: true, first_pass_rate: 1.0, intervention_rate: 0.0, ci_pass_rate: 1.0,
+      new_tokens_mean: 500, duration_s_mean: 20, counts: {}, radar: {}, score: 0,
+    },
+    {
+      key: "suf_a", label: "Suf A", tool: "claude", model: "opus", effort: "high", ultracode: false,
+      n: 25, low_sample: false, first_pass_rate: 0.9, intervention_rate: 0.1, ci_pass_rate: 0.9,
+      new_tokens_mean: 2000, duration_s_mean: 100, counts: {}, radar: {}, score: 0,
+    },
+    {
+      key: "suf_b", label: "Suf B", tool: "codex", model: "gpt-5", effort: "medium", ultracode: false,
+      n: 18, low_sample: false, first_pass_rate: 0.7, intervention_rate: 0.3, ci_pass_rate: 0.8,
+      new_tokens_mean: 1500, duration_s_mean: 80, counts: {}, radar: {}, score: 0,
+    },
+  ];
+  const initialSelected = resolveLiveEffectiveSelection(models, null);
+  const initialRanked = recomputeLiveModels(models, workAxes, initialSelected);
+  assert.deepEqual(initialRanked.map((m) => [m.key, m.rank]), [["suf_a", 1], ["suf_b", 2]]);
+
+  const withLow = new Set(initialSelected);
+  withLow.add("low_top");
+  const expandedRanked = recomputeLiveModels(models, workAxes, withLow);
+  assert.equal(expandedRanked[0].key, "low_top");
+  assert.equal(expandedRanked[0].rank, 1);
+  assert.equal(expandedRanked.length, 3);
 });
