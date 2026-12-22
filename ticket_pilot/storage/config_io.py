@@ -73,6 +73,8 @@ DEFAULT_MAP: dict[str, Any] = {"repos": {}, "projects": [], "hidden_projects": {
 # virtual project UNSORTED (미분류) on the 프로젝트 page.
 PROJECT_SOURCES: tuple[str, ...] = ("asana", "github", "notion", "none")
 PROJECT_COLS: tuple[str, ...] = ("id", "name", "source", "asana_gid", "repos")
+AGENT_POOL_ROLES: tuple[str, ...] = ("work", "review")
+AGENT_MODES: tuple[str, ...] = ("single", "pool")
 
 CONFIG_TTL_S: float = 2.0  # long-running processes (dashboard) see a change made elsewhere within this many seconds
 _CFG_CACHE: dict[str, Any] = {}

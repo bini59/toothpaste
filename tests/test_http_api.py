@@ -664,6 +664,81 @@ class DashboardHTTPTest(unittest.TestCase):
                     self.assertEqual(code, 400)
                     self.assertIn(f"global.agents.work.{field}", data["errors"][0])
 
+    def test_agent_preview_and_config_put_support_work_and_review_pools(self):
+        pool = [
+            {"tool": "claude", "model": "opus", "effort": "medium", "ultracode": False},
+            {"tool": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+            {"tool": "agy", "model": "gemini-helium-high"},
+        ]
+        # Save via PUT /api/config (scope: global)
+        with mock.patch.object(config, "agent_models", return_value={"codex": [], "claude": []}):
+            g = config.global_view(config.current(self.con))
+            g["agents"] = {"work": {"mode": "pool", "pool": pool}, "review": {"mode": "pool", "pool": pool[:2]}}
+            code, saved, _ = self.call("PUT", "/api/config", {"scope": "global", "value": g})
+            self.assertEqual(code, 200, saved)
+            self.assertEqual(config.get("global.agents.work"), {"mode": "pool", "pool": pool})
+            self.assertEqual(config.get("global.agents.review"), {"mode": "pool", "pool": pool[:2]})
+
+            # Reject invalid pool via PUT /api/config
+            bad_g = {**g, "agents": {"check": {"mode": "pool", "pool": pool}}}
+            code, err_data, _ = self.call("PUT", "/api/config", {"scope": "global", "value": bad_g})
+            self.assertEqual(code, 400)
+            self.assertTrue(any("global.agents.check.mode" in e for e in err_data["errors"]))
+
+        # Preview returns pool candidates with labels without launching catalog loaders
+        path = "/api/config/agent-preview"
+        draft = {"agent": "codex", "agents": {"work": {"mode": "pool", "pool": pool}}}
+        with mock.patch.object(config, "agent_models", side_effect=AssertionError("preview invoked the catalog loader")):
+            code, data, _ = self.call("POST", path, draft)
+            self.assertEqual(code, 200, data)
+            self.assertEqual(data["work"]["mode"], "pool")
+            self.assertEqual(data["work"]["values"], {
+                "tool": "codex", "model": None, "effort": None, "ultracode": False,
+            })
+            self.assertEqual(data["work"]["pool"], [
+                {"tool": "claude", "model": "opus", "effort": "medium", "ultracode": False,
+                 "effort_source": "pool", "label": "claude opus/medium"},
+                {"tool": "codex", "model": "gpt-6.2-sol", "effort": "high", "ultracode": False,
+                 "effort_source": "pool", "label": "codex gpt-6.2-sol/high"},
+                {"tool": "agy", "model": "gemini-helium-high", "effort": "high", "ultracode": False,
+                 "effort_source": "model", "label": "agy gemini-helium-high/high"},
+            ])
+            self.assertNotIn("mode", data["review"])
+            self.assertNotIn("pool", data["review"])
+
+            # Empty repo override keeps pool mode; non-empty repo override resolves as single
+            code, empty_repo, _ = self.call("POST", path, {**draft, "repo_agent": {}})
+            self.assertEqual(code, 200)
+            self.assertEqual(empty_repo["work"]["mode"], "pool")
+
+            code, override, _ = self.call("POST", path, {**draft, "repo_agent": {"effort": "low"}})
+            self.assertEqual(code, 200)
+            self.assertNotIn("mode", override["work"])
+            self.assertNotIn("pool", override["work"])
+            self.assertEqual(override["work"]["values"]["effort"], "low")
+
+            # Single mode with preserved pool previews as single
+            code, single, _ = self.call("POST", path, {
+                "agent": "codex",
+                "agents": {"work": {"tool": "claude", "model": "opus", "mode": "single", "pool": pool}},
+            })
+            self.assertEqual(code, 200)
+            self.assertNotIn("mode", single["work"])
+            self.assertNotIn("pool", single["work"])
+            self.assertEqual(single["work"]["values"]["tool"], "claude")
+
+            # Invalid pool draft returns 400
+            for bad_draft in (
+                {"agent": "codex", "agents": {"check": {"mode": "pool", "pool": pool}}},
+                {"agent": "codex", "agents": {"work": {"mode": "pool", "pool": []}}},
+                {"agent": "codex", "agents": {"work": {"mode": "pool", "pool": [pool[0], pool[0]]}}},
+                {"agent": "codex", "agents": {"work": {"mode": "pool", "pool": [{**pool[0], "weight": 3}]}}},
+            ):
+                with self.subTest(bad_draft=bad_draft):
+                    code, err_data, _ = self.call("POST", path, bad_draft)
+                    self.assertEqual(code, 400)
+                    self.assertTrue(err_data["errors"])
+
     def history(self, gid="gh:example/dashboard#1", project="demo"):
         return self.call("GET", "/api/tickets/history?" + urlencode({"project": project, "ticket": gid}))[:2]
 
