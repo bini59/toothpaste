@@ -5617,6 +5617,7 @@ fn global_chat_agent_resolution_and_picker_transitions() {
             model: Some("gpt-5.4".to_string()),
             effort: Some("high".to_string()),
             ultracode: None,
+            ..AgentConf::default()
         },
     );
     global.agents.insert(
@@ -5626,6 +5627,7 @@ fn global_chat_agent_resolution_and_picker_transitions() {
             model: Some("sonnet".to_string()),
             effort: Some("medium".to_string()),
             ultracode: Some(true),
+            ..AgentConf::default()
         },
     );
     assert_eq!(
@@ -5645,6 +5647,7 @@ fn global_chat_agent_resolution_and_picker_transitions() {
         model: Some("gpt-5.4".to_string()),
         effort: Some("xhigh".to_string()),
         ultracode: Some(true),
+        ..AgentConf::default()
     };
     let eff_override = global.resolve_chat_agent(Some(&override_codex));
     assert_eq!(eff_override.tool, "codex");
@@ -5661,6 +5664,7 @@ fn global_chat_agent_resolution_and_picker_transitions() {
             model: None,
             effort: None,
             ultracode: None,
+            ..AgentConf::default()
         })
     );
 
@@ -5678,6 +5682,7 @@ fn global_chat_agent_resolution_and_picker_transitions() {
             model: Some("opus".to_string()),
             effort: None,
             ultracode: Some(true),
+            ..AgentConf::default()
         })
     );
 
@@ -5690,6 +5695,7 @@ fn global_chat_agent_resolution_and_picker_transitions() {
             model: Some("opus".to_string()),
             effort: Some("high".to_string()),
             ultracode: Some(true),
+            ..AgentConf::default()
         })
     );
 
@@ -5811,6 +5817,7 @@ async fn chat_agent_client_endpoints_and_conversation_fields() {
             model: Some("opus".to_string()),
             effort: Some("high".to_string()),
             ultracode: None,
+            ..AgentConf::default()
         })
     );
     assert_eq!(
@@ -5829,6 +5836,7 @@ async fn chat_agent_client_endpoints_and_conversation_fields() {
         model: Some("neon".to_string()),
         effort: Some("high".to_string()),
         ultracode: None,
+        ..AgentConf::default()
     };
     let updated = client
         .set_chat_agent(Some("c-main-1"), Some("p1"), Some(&agy_conf))

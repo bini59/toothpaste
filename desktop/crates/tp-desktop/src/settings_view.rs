@@ -17,13 +17,14 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, relative, rems,
 };
 use tp_core::{
-    AgentAccounts, AgentLoginState, AgentModelsState, AsanaStatus, ConfigChange, ConfigSaveFlow,
-    ConfigState, DEFAULT_AGENT_FALLBACK_ORDER, DesktopPlatform, DesktopUpdateRelease,
-    DownloadProgress, GitHubDevice, GitHubStatus, GlobalConf, LanStatus, McpServerList, ModeInfo,
+    AGENT_MODE_POOL, AGENT_MODE_SINGLE, AgentAccounts, AgentConf, AgentLoginState,
+    AgentModelsState, AgentPoolEntry, AsanaStatus, ConfigChange, ConfigSaveFlow, ConfigState,
+    DEFAULT_AGENT_FALLBACK_ORDER, DesktopPlatform, DesktopUpdateRelease, DownloadProgress,
+    GitHubDevice, GitHubStatus, GlobalConf, LanStatus, McpServerList, ModeInfo,
     ModePreviewResponse, NotionAccounts, NotificationPriority, ServerProfile, ServerUpdateInfo,
     SkillDetail, SkillEntry, SkillsInventory, TunnelStatus, diff_json_object, format_config_value,
     format_timestamp_value, hideable_project_candidates, move_fallback_provider,
-    summarize_release_notes,
+    role_supports_agent_pool, summarize_release_notes,
 };
 
 const RELEASES_FALLBACK_URL: &str = "https://github.com/bini59/toothpaste/releases";
@@ -2781,6 +2782,531 @@ fn render_agent_fallback_card(
     card.into_any_element()
 }
 
+fn switch_role_agent_mode(conf: &mut AgentConf, mode: &str, default_agent: &str) {
+    if mode == AGENT_MODE_POOL {
+        conf.mode = Some(AGENT_MODE_POOL.to_string());
+        if conf.pool.is_empty() {
+            let tool = conf
+                .tool
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_agent.trim());
+            if !tool.is_empty() {
+                conf.pool.push(AgentPoolEntry {
+                    tool: tool.to_string(),
+                    model: conf
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    effort: conf
+                        .effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    ultracode: (tool == "claude").then_some(conf.ultracode).flatten().filter(|&v| v),
+                });
+            }
+        }
+    } else if conf.pool.is_empty() {
+        conf.mode = None;
+    } else {
+        conf.mode = Some(AGENT_MODE_SINGLE.to_string());
+    }
+}
+
+fn append_default_pool_entry(
+    conf: &mut AgentConf,
+    allowed_agents: &[String],
+    default_agent: &str,
+) {
+    let used_tools: std::collections::HashSet<&str> =
+        conf.pool.iter().map(|e| e.tool.trim()).collect();
+    let tool = allowed_agents
+        .iter()
+        .map(String::as_str)
+        .find(|t| !used_tools.contains(t))
+        .or_else(|| {
+            let d = default_agent.trim();
+            (!d.is_empty()).then_some(d)
+        })
+        .or_else(|| allowed_agents.first().map(String::as_str))
+        .unwrap_or("")
+        .to_string();
+    conf.pool.push(AgentPoolEntry {
+        tool,
+        model: None,
+        effort: None,
+        ultracode: None,
+    });
+}
+
+fn set_pool_entry_tool(entry: &mut AgentPoolEntry, tool: String) {
+    entry.tool = tool;
+    entry.model = None;
+    entry.effort = None;
+    entry.ultracode = None;
+}
+
+fn set_pool_entry_model(entry: &mut AgentPoolEntry, model: Option<String>, valid_efforts: &[String]) {
+    entry.model = model;
+    if let Some(cur_ef) = entry.effort.as_deref()
+        && !valid_efforts.is_empty()
+        && !valid_efforts.iter().any(|v| v == cur_ef)
+    {
+        entry.effort = None;
+    }
+}
+
+fn toggle_pool_entry_ultracode(entry: &mut AgentPoolEntry) {
+    if entry.tool.trim() != "claude" {
+        entry.ultracode = None;
+        return;
+    }
+    entry.ultracode = if entry.ultracode.unwrap_or(false) {
+        None
+    } else {
+        Some(true)
+    };
+}
+
+fn remove_pool_entry(conf: &mut AgentConf, idx: usize) {
+    if idx < conf.pool.len() {
+        conf.pool.remove(idx);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_role_agent_pool_editor(
+    role: &'static str,
+    role_conf: &AgentConf,
+    default_agent: &str,
+    st_agent_models: Option<&AgentModelsState>,
+    cfg: &ConfigState,
+    palette: &TpPalette,
+    cx: &mut Context<DesktopShell>,
+) -> gpui_kit::Div {
+    let dup_indices: std::collections::HashSet<usize> =
+        role_conf.duplicate_pool_indices().into_iter().collect();
+    let pool_len = role_conf.pool.len();
+    let allowed_agents = cfg.agents.clone();
+    let def_agent = default_agent.to_string();
+
+    let mut box_el = v_flex()
+        .gap_3()
+        .pt_3()
+        .border_t_1()
+        .border_color(palette.border)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text_main)
+                                .child(format!("모델 풀 항목 ({pool_len}개)")),
+                        )
+                        .child(
+                            div()
+                                .text_size(text_secondary_size())
+                                .text_color(palette.text_muted)
+                                .child("가중치 없는 균등 랜덤"),
+                        ),
+                )
+                .child(
+                    Button::new(format!("role-{role}-pool-add"))
+                        .secondary()
+                        .small()
+                        .icon(IconName::Plus)
+                        .label("모델 추가")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let entry = this
+                                .global_settings_state
+                                .draft
+                                .agents
+                                .entry(role.to_string())
+                                .or_default();
+                            entry.mode = Some(AGENT_MODE_POOL.to_string());
+                            append_default_pool_entry(entry, &allowed_agents, &def_agent);
+                            cx.notify();
+                        })),
+                ),
+        );
+
+    if role_conf.pool.is_empty() {
+        box_el = box_el.child(
+            div()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.danger.s200)
+                .bg(palette.danger.s50)
+                .px_3()
+                .py_2p5()
+                .text_size(text_secondary_size())
+                .text_color(palette.danger.s700)
+                .child("랜덤 풀에는 최소 1개 이상의 모델을 추가해야 저장할 수 있어요."),
+        );
+    } else if !dup_indices.is_empty() {
+        box_el = box_el.child(
+            div()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.warning.s200)
+                .bg(palette.warning.s50)
+                .px_3()
+                .py_2()
+                .text_size(text_secondary_size())
+                .text_color(palette.warning.s800)
+                .child(
+                    "중복된 (도구, 모델, 노력도, ultracode) 조합이 있어요. 중복 항목을 수정하거나 삭제해 주세요.",
+                ),
+        );
+    }
+
+    for (idx, item) in role_conf.pool.iter().enumerate() {
+        let is_dup = dup_indices.contains(&idx);
+        let item_tool = item.tool.trim().to_string();
+        let is_claude = item_tool == "claude";
+        let item_model = item.model.clone().unwrap_or_default();
+        let item_effort = item.effort.clone().unwrap_or_default();
+        let item_ultra = is_claude && item.ultracode.unwrap_or(false);
+        let models = st_agent_models
+            .and_then(|m| m.agent_models.get(&item_tool))
+            .cloned()
+            .unwrap_or_default();
+        let efforts = st_agent_models
+            .map(|m| m.efforts_for(&item_tool, item.model.as_deref(), &cfg.agent_efforts))
+            .unwrap_or_else(|| cfg.agent_efforts.get(&item_tool).cloned().unwrap_or_default());
+        let model_in_catalog = item_model.is_empty() || models.iter().any(|m| m.id == item_model);
+        let effort_in_catalog = item_effort.is_empty() || efforts.contains(&item_effort);
+
+        let mut item_card = v_flex()
+            .gap_2p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(if is_dup {
+                palette.warning.s300
+            } else {
+                palette.border
+            })
+            .bg(if is_dup {
+                palette.warning.s50
+            } else {
+                palette.grey.s50
+            })
+            .p_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(pill_badge(
+                                format!("#{}", idx + 1),
+                                PillTone::Neutral,
+                                palette,
+                                None,
+                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(palette.text_main)
+                                    .child(item.summary_label()),
+                            )
+                            .when(is_dup, |row| {
+                                row.child(pill_badge("중복", PillTone::Warning, palette, None))
+                            }),
+                    )
+                    .child(
+                        Button::new(format!("role-{role}-pool-rm-{idx}"))
+                            .secondary()
+                            .small()
+                            .icon(IconName::Delete)
+                            .label("삭제")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(entry) =
+                                    this.global_settings_state.draft.agents.get_mut(role)
+                                {
+                                    remove_pool_entry(entry, idx);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            // Tool row
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .w(px(72.0))
+                            .text_size(text_secondary_size())
+                            .text_color(palette.text_muted)
+                            .child("도구"),
+                    )
+                    .children(cfg.agents.iter().map(|a| {
+                        let selected = item_tool == *a;
+                        let tool_val = a.clone();
+                        let btn = Button::new(format!("role-{role}-pool-{idx}-tool-{a}"))
+                            .small()
+                            .label(a.clone());
+                        let btn = if selected {
+                            btn.primary()
+                        } else {
+                            btn.secondary()
+                        };
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(conf) =
+                                this.global_settings_state.draft.agents.get_mut(role)
+                                && let Some(p) = conf.pool.get_mut(idx)
+                            {
+                                set_pool_entry_tool(p, tool_val.clone());
+                            }
+                            cx.notify();
+                        }))
+                    })),
+            );
+
+        // Model row
+        if !models.is_empty() || !item_model.is_empty() {
+            let default_efforts = cfg
+                .agent_efforts
+                .get(&item_tool)
+                .cloned()
+                .unwrap_or_default();
+            let mut model_row = h_flex()
+                .gap_2()
+                .items_start()
+                .child(
+                    div()
+                        .w(px(72.0))
+                        .pt_1()
+                        .flex_shrink_0()
+                        .text_size(text_secondary_size())
+                        .text_color(palette.text_muted)
+                        .child("모델"),
+                )
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .gap_1p5()
+                        .flex_wrap()
+                        .child({
+                            let btn = Button::new(format!("role-{role}-pool-{idx}-model-def"))
+                                .small()
+                                .label("기본값");
+                            let btn = if item_model.is_empty() {
+                                btn.primary()
+                            } else {
+                                btn.secondary()
+                            };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(conf) =
+                                    this.global_settings_state.draft.agents.get_mut(role)
+                                    && let Some(p) = conf.pool.get_mut(idx)
+                                {
+                                    set_pool_entry_model(p, None, &default_efforts);
+                                }
+                                cx.notify();
+                            }))
+                        })
+                        .children(models.iter().enumerate().map(|(mi, m)| {
+                            let selected = item_model == m.id;
+                            let mid = m.id.clone();
+                            let valid_efforts = if m.efforts.is_empty() {
+                                cfg.agent_efforts
+                                    .get(&item_tool)
+                                    .cloned()
+                                    .unwrap_or_default()
+                            } else {
+                                m.efforts.clone()
+                            };
+                            let btn = Button::new(format!("role-{role}-pool-{idx}-model-{mi}"))
+                                .small()
+                                .label(m.name.clone());
+                            let btn = if selected {
+                                btn.primary()
+                            } else {
+                                btn.secondary()
+                            };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(conf) =
+                                    this.global_settings_state.draft.agents.get_mut(role)
+                                    && let Some(p) = conf.pool.get_mut(idx)
+                                {
+                                    set_pool_entry_model(p, Some(mid.clone()), &valid_efforts);
+                                }
+                                cx.notify();
+                            }))
+                        })),
+                );
+            if !model_in_catalog {
+                model_row = model_row.child(pill_badge(
+                    format!("현재값: {item_model}"),
+                    PillTone::Info,
+                    palette,
+                    None,
+                ));
+            }
+            item_card = item_card.child(model_row);
+        }
+
+        // Effort row
+        if !efforts.is_empty() || !item_effort.is_empty() {
+            let mut effort_row = h_flex()
+                .gap_2()
+                .items_start()
+                .child(
+                    div()
+                        .w(px(72.0))
+                        .pt_1()
+                        .flex_shrink_0()
+                        .text_size(text_secondary_size())
+                        .text_color(palette.text_muted)
+                        .child("노력도"),
+                )
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .gap_1p5()
+                        .flex_wrap()
+                        .child({
+                            let btn = Button::new(format!("role-{role}-pool-{idx}-effort-def"))
+                                .small()
+                                .label("기본값");
+                            let btn = if item_effort.is_empty() {
+                                btn.primary()
+                            } else {
+                                btn.secondary()
+                            };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(conf) =
+                                    this.global_settings_state.draft.agents.get_mut(role)
+                                    && let Some(p) = conf.pool.get_mut(idx)
+                                {
+                                    p.effort = None;
+                                }
+                                cx.notify();
+                            }))
+                        })
+                        .children(efforts.iter().map(|ef| {
+                            let selected = item_effort == *ef;
+                            let ef_val = ef.clone();
+                            let btn = Button::new(format!("role-{role}-pool-{idx}-effort-{ef}"))
+                                .small()
+                                .label(ef.clone());
+                            let btn = if selected {
+                                btn.primary()
+                            } else {
+                                btn.secondary()
+                            };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(conf) =
+                                    this.global_settings_state.draft.agents.get_mut(role)
+                                    && let Some(p) = conf.pool.get_mut(idx)
+                                {
+                                    p.effort = Some(ef_val.clone());
+                                }
+                                cx.notify();
+                            }))
+                        })),
+                );
+            if !effort_in_catalog {
+                effort_row = effort_row.child(pill_badge(
+                    format!("현재값: {item_effort}"),
+                    PillTone::Info,
+                    palette,
+                    None,
+                ));
+            }
+            item_card = item_card.child(effort_row);
+        }
+
+        // Claude-only ultracode toggle
+        if is_claude {
+            item_card = item_card.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(72.0))
+                            .flex_shrink_0()
+                            .text_size(text_secondary_size())
+                            .text_color(palette.text_muted)
+                            .child("ultracode"),
+                    )
+                    .child(toggle_switch(
+                        format!("role-{role}-pool-{idx}-ultra"),
+                        item_ultra,
+                        if item_ultra { "켜짐" } else { "꺼짐" },
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(conf) =
+                                this.global_settings_state.draft.agents.get_mut(role)
+                                && let Some(p) = conf.pool.get_mut(idx)
+                            {
+                                toggle_pool_entry_ultracode(p);
+                            }
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+
+        box_el = box_el.child(item_card);
+    }
+
+    box_el
+}
+
+fn apply_role_agent_mode_change(
+    agents: &mut std::collections::HashMap<String, AgentConf>,
+    orig_agents: &std::collections::HashMap<String, AgentConf>,
+    role: &str,
+    next_mode: &str,
+    default_agent: &str,
+) {
+    let cur_mode = agents
+        .get(role)
+        .map(AgentConf::effective_mode)
+        .unwrap_or(AGENT_MODE_SINGLE);
+    if cur_mode == next_mode {
+        return;
+    }
+    let orig_had_key = orig_agents.contains_key(role);
+    let orig_explicit_single = orig_agents
+        .get(role)
+        .and_then(|c| c.mode.as_deref())
+        .map(str::trim)
+        == Some(AGENT_MODE_SINGLE);
+    let entry = agents.entry(role.to_string()).or_default();
+    switch_role_agent_mode(entry, next_mode, default_agent);
+    if next_mode == AGENT_MODE_SINGLE && entry.pool.is_empty() && orig_explicit_single {
+        entry.mode = Some(AGENT_MODE_SINGLE.to_string());
+    }
+    if entry.is_empty() && !orig_had_key {
+        agents.remove(role);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_role_agent_picker(
     role: &'static str,
@@ -2794,170 +3320,182 @@ fn render_role_agent_picker(
 ) -> AnyElement {
     let st = &shell.global_settings_state;
     let role_conf = st.draft.agents.get(role).cloned().unwrap_or_default();
-    let effective_tool = role_conf
-        .tool
-        .clone()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| st.draft.agent.clone());
-    let models = st
-        .agent_models
-        .as_ref()
-        .and_then(|m| m.agent_models.get(&effective_tool))
-        .cloned()
-        .unwrap_or_default();
-    let efforts = st
-        .agent_models
-        .as_ref()
-        .map(|m| m.efforts_for(&effective_tool, role_conf.model.as_deref(), &cfg.agent_efforts))
-        .unwrap_or_else(|| {
-            cfg.agent_efforts
-                .get(&effective_tool)
-                .cloned()
-                .unwrap_or_default()
-        });
+    let supports_pool = role_supports_agent_pool(role);
+    let is_pool_mode = supports_pool && role_conf.is_pool_mode();
+    let pool_len = role_conf.pool.len();
+    let has_dup_pool = is_pool_mode && !role_conf.duplicate_pool_indices().is_empty();
 
-    let mut card = section_card(title, Some(desc.to_string()), None, palette);
+    let aside = if is_pool_mode {
+        let tone = if pool_len == 0 || has_dup_pool {
+            PillTone::Warning
+        } else {
+            PillTone::Info
+        };
+        let label = if pool_len == 0 {
+            "풀 비어 있음".to_string()
+        } else if has_dup_pool {
+            format!("균등 랜덤 ({pool_len}개 · 중복 있음)")
+        } else {
+            format!("균등 랜덤 ({pool_len}개)")
+        };
+        Some(pill_badge(label, tone, palette, None).into_any_element())
+    } else {
+        None
+    };
 
-    // Tool selector (inherit or explicit)
-    let cur_tool = role_conf.tool.clone().unwrap_or_default();
-    card = card.child(setting_row(
-        "도구",
-        Some(format!("비우면 기본 도구({})를 따라요.", st.draft.agent)),
-        h_flex()
-            .gap_1p5()
-            .flex_wrap()
-            .child({
-                let btn = Button::new(format!("role-{role}-tool-inherit"))
-                    .label("기본 도구 따름");
-                let btn = if cur_tool.is_empty() {
-                    btn.primary()
-                } else {
-                    btn.secondary()
-                };
-                btn.on_click(cx.listener(move |this, _, _, cx| {
-                    let entry = this
-                        .global_settings_state
-                        .draft
-                        .agents
-                        .entry(role.to_string())
-                        .or_default();
-                    entry.tool = None;
-                    entry.model = None;
-                    entry.effort = None;
-                    cx.notify();
-                }))
-            })
-            .children(cfg.agents.iter().map(|a| {
-                let selected = cur_tool == *a;
-                let tool_val = a.clone();
-                let btn = Button::new(format!("role-{role}-tool-{a}"))
-                    .label(a.clone());
-                let btn = if selected { btn.primary() } else { btn.secondary() };
-                btn.on_click(cx.listener(move |this, _, _, cx| {
-                    let entry = this
-                        .global_settings_state
-                        .draft
-                        .agents
-                        .entry(role.to_string())
-                        .or_default();
-                    entry.tool = Some(tool_val.clone());
-                    entry.model = None;
-                    entry.effort = None;
-                    cx.notify();
-                }))
-            }))
-            .into_any_element(),
-        palette,
-    ));
+    let mut card = section_card(title, Some(desc.to_string()), aside, palette);
 
-    // Model selector
-    if !models.is_empty() {
-        let cur_model = role_conf.model.clone().unwrap_or_default();
+    if supports_pool {
+        let mode_key = if is_pool_mode {
+            AGENT_MODE_POOL
+        } else {
+            AGENT_MODE_SINGLE
+        };
+        let default_agent = st.draft.agent.clone();
+        let mode_hint = if is_pool_mode {
+            if role == "work" {
+                "작업 투입 시 풀에서 균등 랜덤으로 하나를 뽑고, 리워크·막힘 답장·충돌 해결까지 같은 모델로 이어가요. 레포 오버라이드가 있으면 레포 설정이 우선해요."
+            } else {
+                "리뷰 실행마다 풀에서 균등 랜덤으로 하나를 뽑아요."
+            }
+        } else if pool_len > 0 {
+            "단일 모델 모드예요. 저장해 둔 풀 목록은 그대로 보존돼요."
+        } else {
+            "단일 모델로 실행해요. '랜덤 풀'로 전환하면 여러 모델을 균등 랜덤으로 섞어 쓸 수 있어요."
+        };
+        let shell_weak = cx.entity().downgrade();
         card = card.child(setting_row(
-            "모델",
+            "선택 모드",
             None,
-            h_flex()
+            v_flex()
                 .gap_1p5()
-                .flex_wrap()
-                .child({
-                    let default_efforts = cfg
-                        .agent_efforts
-                        .get(&effective_tool)
-                        .cloned()
-                        .unwrap_or_default();
-                    let btn = Button::new(format!("role-{role}-model-default"))
-                        .label("기본값");
-                    let btn = if cur_model.is_empty() {
-                        btn.primary()
-                    } else {
-                        btn.secondary()
-                    };
-                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                        let entry = this
-                            .global_settings_state
-                            .draft
-                            .agents
-                            .entry(role.to_string())
-                            .or_default();
-                        entry.model = None;
-                        if let Some(cur_ef) = entry.effort.as_deref()
-                            && !default_efforts.is_empty()
-                            && !default_efforts.iter().any(|v| v == cur_ef)
-                        {
-                            entry.effort = None;
-                        }
-                        cx.notify();
-                    }))
+                .child(segmented_control(
+                    format!("role-{role}-mode"),
+                    &[
+                        SegmentedOption::new(AGENT_MODE_SINGLE, "단일 모델"),
+                        SegmentedOption::new(AGENT_MODE_POOL, "랜덤 풀"),
+                    ],
+                    &mode_key,
+                    palette,
+                    move |next_mode, _, _, cx| {
+                        let _ = shell_weak.update(cx, |this, cx| {
+                            let orig_agents = this
+                                .global_settings_state
+                                .config
+                                .as_ref()
+                                .map(|c| &c.config.global.agents);
+                            if let Some(orig) = orig_agents {
+                                apply_role_agent_mode_change(
+                                    &mut this.global_settings_state.draft.agents,
+                                    orig,
+                                    role,
+                                    next_mode,
+                                    &default_agent,
+                                );
+                            } else {
+                                let entry = this
+                                    .global_settings_state
+                                    .draft
+                                    .agents
+                                    .entry(role.to_string())
+                                    .or_default();
+                                switch_role_agent_mode(entry, next_mode, &default_agent);
+                            }
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(mode_hint),
+                )
+                .when(!is_pool_mode && pool_len > 0, |col| {
+                    let preserved_invalid = !role_conf.validate_for_role(role, &cfg.agents).is_empty();
+                    col.child(
+                        div()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if preserved_invalid {
+                                palette.warning.s300
+                            } else {
+                                palette.info.s200
+                            })
+                            .bg(if preserved_invalid {
+                                palette.warning.s50
+                            } else {
+                                palette.info.s50
+                            })
+                            .px_2p5()
+                            .py_1p5()
+                            .text_xs()
+                            .text_color(if preserved_invalid {
+                                palette.warning.s800
+                            } else {
+                                palette.info.s800
+                            })
+                            .child(if preserved_invalid {
+                                format!(
+                                    "보존된 랜덤 풀 {pool_len}개에 수정이 필요한 항목(중복 등)이 있어요. '랜덤 풀'로 전환해 확인하거나 수정해 주세요."
+                                )
+                            } else {
+                                format!(
+                                    "보존된 랜덤 풀 {pool_len}개가 있어요. 다시 '랜덤 풀'로 전환하면 그대로 쓸 수 있어요."
+                                )
+                            }),
+                    )
                 })
-                .children(models.iter().enumerate().map(|(i, m)| {
-                    let selected = cur_model == m.id;
-                    let mid = m.id.clone();
-                    let valid_efforts = if m.efforts.is_empty() {
-                        cfg.agent_efforts
-                            .get(&effective_tool)
-                            .cloned()
-                            .unwrap_or_default()
-                    } else {
-                        m.efforts.clone()
-                    };
-                    let btn = Button::new(format!("role-{role}-model-{i}"))
-                        .label(m.name.clone());
-                    let btn = if selected { btn.primary() } else { btn.secondary() };
-                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                        let entry = this
-                            .global_settings_state
-                            .draft
-                            .agents
-                            .entry(role.to_string())
-                            .or_default();
-                        entry.model = Some(mid.clone());
-                        if let Some(cur_ef) = entry.effort.as_deref()
-                            && !valid_efforts.is_empty()
-                            && !valid_efforts.iter().any(|v| v == cur_ef)
-                        {
-                            entry.effort = None;
-                        }
-                        cx.notify();
-                    }))
-                }))
                 .into_any_element(),
             palette,
         ));
     }
 
-    // Effort selector
-    if !efforts.is_empty() {
-        let cur_effort = role_conf.effort.clone().unwrap_or_default();
+    if is_pool_mode {
+        card = card.child(render_role_agent_pool_editor(
+            role,
+            &role_conf,
+            &st.draft.agent,
+            st.agent_models.as_ref(),
+            cfg,
+            palette,
+            cx,
+        ));
+    } else {
+        let effective_tool = role_conf
+            .tool
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| st.draft.agent.clone());
+        let models = st
+            .agent_models
+            .as_ref()
+            .and_then(|m| m.agent_models.get(&effective_tool))
+            .cloned()
+            .unwrap_or_default();
+        let efforts = st
+            .agent_models
+            .as_ref()
+            .map(|m| m.efforts_for(&effective_tool, role_conf.model.as_deref(), &cfg.agent_efforts))
+            .unwrap_or_else(|| {
+                cfg.agent_efforts
+                    .get(&effective_tool)
+                    .cloned()
+                    .unwrap_or_default()
+            });
+
+        // Tool selector (inherit or explicit)
+        let cur_tool = role_conf.tool.clone().unwrap_or_default();
         card = card.child(setting_row(
-            "노력도 (effort)",
-            None,
+            "도구",
+            Some(format!("비우면 기본 도구({})를 따라요.", st.draft.agent)),
             h_flex()
                 .gap_1p5()
                 .flex_wrap()
                 .child({
-                    let btn = Button::new(format!("role-{role}-effort-default"))
-                        .label("기본값");
-                    let btn = if cur_effort.is_empty() {
+                    let btn = Button::new(format!("role-{role}-tool-inherit"))
+                        .label("기본 도구 따름");
+                    let btn = if cur_tool.is_empty() {
                         btn.primary()
                     } else {
                         btn.secondary()
@@ -2969,15 +3507,17 @@ fn render_role_agent_picker(
                             .agents
                             .entry(role.to_string())
                             .or_default();
+                        entry.tool = None;
+                        entry.model = None;
                         entry.effort = None;
                         cx.notify();
                     }))
                 })
-                .children(efforts.iter().map(|ef| {
-                    let selected = cur_effort == *ef;
-                    let ef_val = ef.clone();
-                    let btn = Button::new(format!("role-{role}-effort-{ef}"))
-                        .label(ef.clone());
+                .children(cfg.agents.iter().map(|a| {
+                    let selected = cur_tool == *a;
+                    let tool_val = a.clone();
+                    let btn = Button::new(format!("role-{role}-tool-{a}"))
+                        .label(a.clone());
                     let btn = if selected { btn.primary() } else { btn.secondary() };
                     btn.on_click(cx.listener(move |this, _, _, cx| {
                         let entry = this
@@ -2986,13 +3526,140 @@ fn render_role_agent_picker(
                             .agents
                             .entry(role.to_string())
                             .or_default();
-                        entry.effort = Some(ef_val.clone());
+                        entry.tool = Some(tool_val.clone());
+                        entry.model = None;
+                        entry.effort = None;
                         cx.notify();
                     }))
                 }))
                 .into_any_element(),
             palette,
         ));
+
+        // Model selector
+        if !models.is_empty() {
+            let cur_model = role_conf.model.clone().unwrap_or_default();
+            card = card.child(setting_row(
+                "모델",
+                None,
+                h_flex()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child({
+                        let default_efforts = cfg
+                            .agent_efforts
+                            .get(&effective_tool)
+                            .cloned()
+                            .unwrap_or_default();
+                        let btn = Button::new(format!("role-{role}-model-default"))
+                            .label("기본값");
+                        let btn = if cur_model.is_empty() {
+                            btn.primary()
+                        } else {
+                            btn.secondary()
+                        };
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            let entry = this
+                                .global_settings_state
+                                .draft
+                                .agents
+                                .entry(role.to_string())
+                                .or_default();
+                            entry.model = None;
+                            if let Some(cur_ef) = entry.effort.as_deref()
+                                && !default_efforts.is_empty()
+                                && !default_efforts.iter().any(|v| v == cur_ef)
+                            {
+                                entry.effort = None;
+                            }
+                            cx.notify();
+                        }))
+                    })
+                    .children(models.iter().enumerate().map(|(i, m)| {
+                        let selected = cur_model == m.id;
+                        let mid = m.id.clone();
+                        let valid_efforts = if m.efforts.is_empty() {
+                            cfg.agent_efforts
+                                .get(&effective_tool)
+                                .cloned()
+                                .unwrap_or_default()
+                        } else {
+                            m.efforts.clone()
+                        };
+                        let btn = Button::new(format!("role-{role}-model-{i}"))
+                            .label(m.name.clone());
+                        let btn = if selected { btn.primary() } else { btn.secondary() };
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            let entry = this
+                                .global_settings_state
+                                .draft
+                                .agents
+                                .entry(role.to_string())
+                                .or_default();
+                            entry.model = Some(mid.clone());
+                            if let Some(cur_ef) = entry.effort.as_deref()
+                                && !valid_efforts.is_empty()
+                                && !valid_efforts.iter().any(|v| v == cur_ef)
+                            {
+                                entry.effort = None;
+                            }
+                            cx.notify();
+                        }))
+                    }))
+                    .into_any_element(),
+                palette,
+            ));
+        }
+
+        // Effort selector
+        if !efforts.is_empty() {
+            let cur_effort = role_conf.effort.clone().unwrap_or_default();
+            card = card.child(setting_row(
+                "노력도 (effort)",
+                None,
+                h_flex()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child({
+                        let btn = Button::new(format!("role-{role}-effort-default"))
+                            .label("기본값");
+                        let btn = if cur_effort.is_empty() {
+                            btn.primary()
+                        } else {
+                            btn.secondary()
+                        };
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            let entry = this
+                                .global_settings_state
+                                .draft
+                                .agents
+                                .entry(role.to_string())
+                                .or_default();
+                            entry.effort = None;
+                            cx.notify();
+                        }))
+                    })
+                    .children(efforts.iter().map(|ef| {
+                        let selected = cur_effort == *ef;
+                        let ef_val = ef.clone();
+                        let btn = Button::new(format!("role-{role}-effort-{ef}"))
+                            .label(ef.clone());
+                        let btn = if selected { btn.primary() } else { btn.secondary() };
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            let entry = this
+                                .global_settings_state
+                                .draft
+                                .agents
+                                .entry(role.to_string())
+                                .or_default();
+                            entry.effort = Some(ef_val.clone());
+                            cx.notify();
+                        }))
+                    }))
+                    .into_any_element(),
+                palette,
+            ));
+        }
     }
 
     for row in extra_rows {
@@ -4757,4 +5424,124 @@ fn render_lan_and_cors_card(
     ));
 
     card.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_agent_mode_toggle_seeds_and_preserves_pool() {
+        let mut conf = AgentConf {
+            tool: Some("claude".to_string()),
+            model: Some("opus".to_string()),
+            effort: Some("high".to_string()),
+            ultracode: Some(true),
+            ..AgentConf::default()
+        };
+
+        // Switching single -> pool seeds current single entry (keeping claude ultracode).
+        switch_role_agent_mode(&mut conf, AGENT_MODE_POOL, "codex");
+        assert!(conf.is_pool_mode());
+        assert_eq!(conf.pool.len(), 1);
+        assert_eq!(conf.pool[0].tool, "claude");
+        assert_eq!(conf.pool[0].model.as_deref(), Some("opus"));
+        assert_eq!(conf.pool[0].effort.as_deref(), Some("high"));
+        assert_eq!(conf.pool[0].ultracode, Some(true));
+
+        // Add another item, then toggle pool -> single: pool is preserved.
+        let allowed = vec!["claude".to_string(), "codex".to_string(), "agy".to_string()];
+        append_default_pool_entry(&mut conf, &allowed, "claude");
+        assert_eq!(conf.pool.len(), 2);
+        assert_eq!(conf.pool[1].tool, "codex");
+
+        switch_role_agent_mode(&mut conf, AGENT_MODE_SINGLE, "codex");
+        assert!(!conf.is_pool_mode());
+        assert_eq!(conf.mode.as_deref(), Some(AGENT_MODE_SINGLE));
+        assert_eq!(conf.pool.len(), 2);
+
+        // Switching back to pool preserves existing entries without re-seeding.
+        switch_role_agent_mode(&mut conf, AGENT_MODE_POOL, "codex");
+        assert_eq!(conf.pool.len(), 2);
+
+        // Clearing pool and switching back to single drops mode=None (legacy clean).
+        remove_pool_entry(&mut conf, 1);
+        remove_pool_entry(&mut conf, 0);
+        remove_pool_entry(&mut conf, 99); // out of bounds is a safe no-op
+        assert!(conf.pool.is_empty());
+        switch_role_agent_mode(&mut conf, AGENT_MODE_SINGLE, "codex");
+        assert_eq!(conf.mode, None);
+
+        // No-op click on active single mode does not insert an empty role entry.
+        let orig = std::collections::HashMap::new();
+        let mut draft_agents = std::collections::HashMap::new();
+        apply_role_agent_mode_change(&mut draft_agents, &orig, "work", AGENT_MODE_SINGLE, "codex");
+        assert!(!draft_agents.contains_key("work"));
+
+        // Toggling single -> pool -> remove seeded -> single removes empty key if absent originally.
+        apply_role_agent_mode_change(&mut draft_agents, &orig, "work", AGENT_MODE_POOL, "codex");
+        assert!(draft_agents["work"].is_pool_mode());
+        remove_pool_entry(draft_agents.get_mut("work").unwrap(), 0);
+        apply_role_agent_mode_change(&mut draft_agents, &orig, "work", AGENT_MODE_SINGLE, "codex");
+        assert!(!draft_agents.contains_key("work"));
+
+        // If original explicitly had mode: "single" with empty pool, round-trip preserves it.
+        let mut orig_single = std::collections::HashMap::new();
+        orig_single.insert(
+            "work".to_string(),
+            AgentConf {
+                tool: Some("claude".to_string()),
+                mode: Some(AGENT_MODE_SINGLE.to_string()),
+                ..AgentConf::default()
+            },
+        );
+        let mut draft_single = orig_single.clone();
+        apply_role_agent_mode_change(&mut draft_single, &orig_single, "work", AGENT_MODE_POOL, "codex");
+        remove_pool_entry(draft_single.get_mut("work").unwrap(), 0);
+        apply_role_agent_mode_change(&mut draft_single, &orig_single, "work", AGENT_MODE_SINGLE, "codex");
+        assert_eq!(draft_single["work"].mode.as_deref(), Some(AGENT_MODE_SINGLE));
+    }
+
+    #[test]
+    fn pool_entry_mutators_reset_incompatible_fields() {
+        let mut entry = AgentPoolEntry {
+            tool: "claude".to_string(),
+            model: Some("opus".to_string()),
+            effort: Some("high".to_string()),
+            ultracode: Some(true),
+        };
+
+        // Model change keeps compatible effort and drops incompatible effort.
+        set_pool_entry_model(
+            &mut entry,
+            Some("sonnet".to_string()),
+            &["low".to_string(), "high".to_string()],
+        );
+        assert_eq!(entry.effort.as_deref(), Some("high"));
+
+        set_pool_entry_model(
+            &mut entry,
+            Some("haiku".to_string()),
+            &["low".to_string(), "medium".to_string()],
+        );
+        assert_eq!(entry.effort, None);
+
+        // Tool change clears model, effort, and ultracode.
+        entry.effort = Some("medium".to_string());
+        set_pool_entry_tool(&mut entry, "codex".to_string());
+        assert_eq!(entry.tool, "codex");
+        assert_eq!(entry.model, None);
+        assert_eq!(entry.effort, None);
+        assert_eq!(entry.ultracode, None);
+
+        // Ultracode toggle is ignored on non-claude tools and toggles Some(true)/None on claude.
+        toggle_pool_entry_ultracode(&mut entry);
+        assert_eq!(entry.ultracode, None);
+
+        set_pool_entry_tool(&mut entry, "claude".to_string());
+        toggle_pool_entry_ultracode(&mut entry);
+        assert_eq!(entry.ultracode, Some(true));
+        toggle_pool_entry_ultracode(&mut entry);
+        assert_eq!(entry.ultracode, None);
+    }
 }
