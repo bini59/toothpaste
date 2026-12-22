@@ -12,7 +12,7 @@ from pathlib import Path
 from . import chat_usage, runner
 from .agents import SHELL_TOOLS, codex, reader, timestamp  # noqa: F401 (timestamp is imported from here)
 from .agents.base import clean_effort, clean_model
-from .config_schema import AGENT_EFFORTS
+from .config_schema import AGENT_EFFORTS, CLAUDE_MODEL_ALIASES
 from .domain import slug
 from .effects import active_effects
 from .storage.records import meta_get, meta_set
@@ -92,6 +92,35 @@ def _header_model_meta(log: Path, tool: str | None) -> tuple[str | None, str | N
     )
 
 
+def _is_claude_alias(tool: str | None, model: str | None) -> bool:
+    """True when `tool` is claude and `model` is a floating family alias (opus/sonnet/fable/haiku)."""
+    return tool == "claude" and isinstance(model, str) and model in CLAUDE_MODEL_ALIASES
+
+
+def _resolve_stored_model(tool: str | None, stored_model: str | None, eff_model: str | None) -> str | None:
+    """Return the model to persist: fill NULL, or upgrade a Claude alias to a concrete runtime version ID."""
+    if stored_model is None:
+        return eff_model
+    if _is_claude_alias(tool, stored_model) and eff_model is not None and not _is_claude_alias(tool, eff_model):
+        return eff_model
+    return stored_model
+
+
+def _model_update_value(tool: str | None, stored_model: str | None, eff_model: str | None) -> str | None:
+    """Return the new model value to write via COALESCE(?, model), or None if unchanged."""
+    resolved = _resolve_stored_model(tool, stored_model, eff_model)
+    return resolved if resolved != stored_model else None
+
+
+def _needs_transcript_model(tool: str | None, stored_model: str | None, meta_model: str | None) -> bool:
+    """True when a completed row still needs its transcript read to resolve a missing model or Claude alias."""
+    if stored_model is None and meta_model is None:
+        return True
+    if _is_claude_alias(tool, stored_model):
+        return True
+    return stored_model is None and _is_claude_alias(tool, meta_model)
+
+
 def _merge_model_meta(
     tool: str | None,
     meta_model: str | None,
@@ -103,13 +132,29 @@ def _merge_model_meta(
     transcript_model: str | None,
     transcript_effort: str | None,
 ) -> tuple[str | None, str | None, int | None]:
-    """Combine model/effort with precedence: .log.json > Codex header > transcript."""
-    fallback_model = header_model or clean_model(transcript_model)
+    """Combine model/effort with precedence: .log.json > Codex header > transcript.
+
+    Exception: for Claude floating aliases (`opus`/`sonnet`/`fable`/`haiku`), a concrete non-alias
+    version ID extracted from the session transcript replaces the alias.
+    """
+    resolved_transcript_model = clean_model(transcript_model)
+    fallback_model = header_model or resolved_transcript_model
+    if meta_model is not None:
+        if (
+            _is_claude_alias(tool, meta_model)
+            and resolved_transcript_model is not None
+            and not _is_claude_alias(tool, resolved_transcript_model)
+        ):
+            chosen_model: str | None = resolved_transcript_model
+        else:
+            chosen_model = meta_model
+    else:
+        chosen_model = fallback_model
     fallback_effort = (
         header_effort if header_saw_effort else (header_effort or _normalize_effort(tool, transcript_effort))
     )
     return (
-        meta_model if meta_model is not None else fallback_model,
+        chosen_model,
         meta_effort if meta_effort is not None else fallback_effort,
         meta_ultra,
     )
@@ -482,6 +527,7 @@ def collect(con, batch=40, budget=8):
     _backfill_subagents(con)
     _backfill_model_meta(con)
     _backfill_model_transcript(con)
+    _backfill_claude_alias_models(con)
     deadline = _now_monotonic() + budget
     # Runs whose zstd decoder failed (unmeasured runs and split backfills alike) go last, the one tried longest ago
     # first. A decoder that keeps failing on one rollout, or a slow one that uses up the budget, must not keep readable
@@ -546,7 +592,11 @@ RETRY_QUERY = "SELECT * FROM metric_agent_runs WHERE finished_at>0 AND started_a
 SUBAGENT_RETRY = "subagent_metrics_retry"
 SUBAGENT_RETRY_QUERY = "SELECT * FROM metric_agent_runs WHERE finished_at>0 AND started_at IS NOT NULL AND subagent_calls IS NULL"
 MODEL_RETRY = "model_transcript_retry"
-MODEL_RETRY_QUERY = "SELECT * FROM metric_agent_runs WHERE finished_at>0 AND model IS NULL"
+_CLAUDE_ALIASES_SQL = ",".join(f"'{a}'" for a in sorted(CLAUDE_MODEL_ALIASES))
+MODEL_RETRY_QUERY = (
+    "SELECT * FROM metric_agent_runs "
+    f"WHERE finished_at>0 AND (model IS NULL OR (tool='claude' AND model IN ({_CLAUDE_ALIASES_SQL})))"
+)
 
 
 def _set_retry(con, retry):
@@ -603,6 +653,7 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry, mode
                 header_model, header_effort, header_saw_effort,
                 detected_model, detected_effort,
             )
+            next_model = _model_update_value(resolved_tool, row["model"], eff_model)
             retry.discard(row["log"])
             in_subagent = row["log"] in subagent_retry
             if in_subagent:
@@ -616,17 +667,17 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry, mode
                     con.execute("""UPDATE metric_agent_runs SET tool=COALESCE(?,tool),tokens=?,tool_calls=?,
                                    help_calls=?,dev_calls=?,wait_calls=?,input_tokens=?,cache_read_tokens=?,
                                    cache_write_tokens=?,output_tokens=?,subagent_calls=?,subagent_tokens=?,
-                                   model=COALESCE(model,?),effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
+                                   model=COALESCE(?,model),effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
                                    WHERE log=?""",
                                 (resolved_tool, _total(tokens), calls, *patterns, *_split(tokens),
-                                 sub_calls, sub_tokens, eff_model, eff_effort, eff_ultra, str(log)))
+                                 sub_calls, sub_tokens, next_model, eff_effort, eff_ultra, str(log)))
                     _save_shares(con, log, boundaries, owners, shares)
-                elif eff_model is not None or eff_effort is not None or eff_ultra is not None or (row["tool"] is None and resolved_tool is not None):
+                elif next_model is not None or eff_effort is not None or eff_ultra is not None or (row["tool"] is None and resolved_tool is not None):
                     con.execute("""UPDATE metric_agent_runs
-                                   SET tool=COALESCE(tool,?),model=COALESCE(model,?),
+                                   SET tool=COALESCE(tool,?),model=COALESCE(?,model),
                                        effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
                                    WHERE log=?""",
-                                (resolved_tool, eff_model, eff_effort, eff_ultra, str(log)))
+                                (resolved_tool, next_model, eff_effort, eff_ultra, str(log)))
                 _set_retry(con, retry)
                 if in_subagent:
                     _set_subagent_retry(con, subagent_retry)
@@ -646,7 +697,7 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry, mode
             if in_model and not needs_split and not in_subagent:
                 detected_model = detected_effort = None
                 resolved_tool = inferred_tool
-                need_model = row["model"] is None and model is None and header_model is None
+                need_model = _needs_transcript_model(resolved_tool, row["model"], model) and header_model is None
                 need_effort = (
                     resolved_tool in (None, "codex")
                     and row["effort"] is None
@@ -672,20 +723,21 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry, mode
                     header_model, header_effort, header_saw_effort,
                     detected_model, detected_effort,
                 )
+                next_model = _model_update_value(resolved_tool, row["model"], eff_model)
                 model_retry.discard(row["log"])
                 with con:
                     if (
-                        (row["model"] is None and eff_model is not None)
+                        next_model is not None
                         or (row["effort"] is None and eff_effort is not None)
                         or (row["ultracode"] is None and eff_ultra is not None)
                         or (row["tool"] is None and resolved_tool is not None)
                     ):
                         con.execute(
                             """UPDATE metric_agent_runs
-                               SET tool=COALESCE(tool,?),model=COALESCE(model,?),
+                               SET tool=COALESCE(tool,?),model=COALESCE(?,model),
                                    effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
                                WHERE log=?""",
-                            (resolved_tool, eff_model, eff_effort, eff_ultra, str(log)),
+                            (resolved_tool, next_model, eff_effort, eff_ultra, str(log)),
                         )
                     _set_model_retry(con, model_retry)
             else:
@@ -720,6 +772,7 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry, mode
                     header_model, header_effort, header_saw_effort,
                     detected_model, detected_effort,
                 )
+                next_model = _model_update_value(resolved_tool, row["model"], eff_model)
                 if in_subagent:
                     subagent_retry.discard(row["log"])
                 if in_model:
@@ -732,17 +785,17 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry, mode
                                                  boundaries, owners, shares, sub_calls, sub_tokens)
                         _set_subagent_retry(con, subagent_retry)
                     if (needs_split or in_subagent or in_model) and (
-                        (row["model"] is None and eff_model is not None)
+                        next_model is not None
                         or (row["effort"] is None and eff_effort is not None)
                         or (row["ultracode"] is None and eff_ultra is not None)
                         or (row["tool"] is None and resolved_tool is not None)
                     ):
                         con.execute(
                             """UPDATE metric_agent_runs
-                               SET tool=COALESCE(tool,?),model=COALESCE(model,?),
+                               SET tool=COALESCE(tool,?),model=COALESCE(?,model),
                                    effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
                                WHERE log=?""",
-                            (resolved_tool, eff_model, eff_effort, eff_ultra, str(log)),
+                            (resolved_tool, next_model, eff_effort, eff_ultra, str(log)),
                         )
                     if in_model:
                         _set_model_retry(con, model_retry)
@@ -804,14 +857,15 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry, mode
                 header_model, header_effort, header_saw_effort,
                 detected_model, detected_effort,
             )
+            next_model = _model_update_value(resolved_tool, row["model"], eff_model)
             with con:
                 con.execute("""UPDATE metric_agent_runs SET started_at=?,finished_at=?,tool=?,tokens=?,tool_calls=?,
                                help_calls=?,dev_calls=?,wait_calls=?,input_tokens=?,cache_read_tokens=?,
                                cache_write_tokens=?,output_tokens=?,subagent_calls=?,subagent_tokens=?,
-                               model=COALESCE(model,?),effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
+                               model=COALESCE(?,model),effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
                                WHERE log=?""",
                             (start, end, resolved_tool, _total(tokens), calls, *patterns, *_split(tokens),
-                             sub_calls, sub_tokens, eff_model, eff_effort, eff_ultra, str(log)))
+                             sub_calls, sub_tokens, next_model, eff_effort, eff_ultra, str(log)))
                 _save_shares(con, log, boundaries, owners, shares)
         else:
             continue
@@ -939,3 +993,39 @@ def _backfill_model_transcript(con):
     with con:
         _set_model_retry(con, logs | set(meta_get(con, MODEL_RETRY) or []))
         meta_set(con, MODEL_TRANSCRIPT_BACKFILL, _now_time())
+
+
+CLAUDE_ALIAS_BACKFILL = "claude_alias_model_backfill"
+
+
+def _backfill_claude_alias_models(con):
+    """TOOTHPASTE-604, once per DB: list finished Claude runs recorded with a floating alias
+    (`opus`/`sonnet`/`fable`/`haiku`) in MODEL_RETRY so collect() replaces the alias with the actual
+    runtime version ID from retained session transcripts within its batch/budget limits.
+    Runs without a retained session file keep their existing alias."""
+    if meta_get(con, CLAUDE_ALIAS_BACKFILL):
+        return
+    raw_token_retry = set(meta_get(con, TOKEN_RETRY) or [])
+    raw_subagent_retry = set(meta_get(con, SUBAGENT_RETRY) or [])
+    token_retry = (
+        {r["log"] for r in con.execute(RETRY_QUERY) if r["log"] in raw_token_retry}
+        if raw_token_retry else set()
+    )
+    subagent_retry = (
+        {r["log"] for r in con.execute(SUBAGENT_RETRY_QUERY) if r["log"] in raw_subagent_retry}
+        if raw_subagent_retry else set()
+    )
+    rows = con.execute(
+        f"SELECT log FROM metric_agent_runs "
+        f"WHERE finished_at>0 AND tool='claude' AND model IN ({_CLAUDE_ALIASES_SQL})"
+    ).fetchall()
+    logs: set[str] = set()
+    for row in rows:
+        log_str = row["log"]
+        if log_str in token_retry or log_str in subagent_retry:
+            continue
+        if _start(_meta(Path(log_str))) is not None:
+            logs.add(log_str)
+    with con:
+        _set_model_retry(con, logs | set(meta_get(con, MODEL_RETRY) or []))
+        meta_set(con, CLAUDE_ALIAS_BACKFILL, _now_time())

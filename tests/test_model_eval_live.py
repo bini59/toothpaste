@@ -264,7 +264,8 @@ class ModelMetaSchemaAndBackfillTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 4) Regression: Claude run with explicit alias `opus` + effort `medium` in .log.json keeps config values.
+            # 4) Claude run with explicit alias `opus` + effort `medium` in .log.json upgrades model to runtime ID
+            #    while preserving effort from .log.json.
             cl_alias = _write_log(
                 root,
                 "cl-alias",
@@ -304,7 +305,7 @@ class ModelMetaSchemaAndBackfillTest(unittest.TestCase):
             missing_log = root / "missing.log"
 
             # Seed tickets & runs (cx_hdr, cx_roll, cl_fb, agy_fb, missing_log as already-completed model IS NULL;
-            # cl_alias as unmeasured new run to verify collect() preserves .log.json values).
+            # cl_alias as unmeasured new run to verify collect() upgrades Claude alias to runtime ID).
             for gid in ("t-cx-hdr", "t-cx-roll", "t-cl-fb", "t-cl-alias", "t-agy-fb", "t-missing"):
                 self.con.execute("INSERT INTO tickets(gid, key, stage) VALUES(?, ?, 'done')", (gid, gid.upper()))
             self.con.executemany(
@@ -351,7 +352,7 @@ class ModelMetaSchemaAndBackfillTest(unittest.TestCase):
             self.assertEqual(rows["cx-hdr"], ("gpt-6.2-sol", None))
             self.assertEqual(rows["cx-roll"], ("gpt-6.0-mini", "high"))
             self.assertEqual(rows["cl-fb"], ("claude-opus-5-5", None))
-            self.assertEqual(rows["cl-alias"], ("opus", "medium"))
+            self.assertEqual(rows["cl-alias"], ("claude-opus-5-5", "medium"))
             self.assertEqual(rows["agy-fb"], ("gemini-helium-high", None))
             self.assertEqual(rows["missing"], (None, None))
             self.assertEqual(records.meta_get(self.con, metrics_usage.MODEL_RETRY), [])
@@ -359,13 +360,14 @@ class ModelMetaSchemaAndBackfillTest(unittest.TestCase):
             # Re-running collect() is idempotent and does not re-queue completed rows.
             self.assertEqual(metrics_usage.collect(self.con), 0)
 
-            # Live scorecard groups fallback runs under their actual model labels, distinct from alias `opus`.
+            # Live scorecard groups runs under their actual runtime version IDs (separating effort levels).
             card = model_eval_live.live_scorecard(self.con, role="work", days=30, at=NOW)
             labels = {m["label"] for m in card["models"]}
             self.assertIn("codex gpt-6.2-sol", labels)
             self.assertIn("codex gpt-6.0-mini/high", labels)
             self.assertIn("claude claude-opus-5-5", labels)
-            self.assertIn("claude opus/medium", labels)
+            self.assertIn("claude claude-opus-5-5/medium", labels)
+            self.assertNotIn("claude opus/medium", labels)
             self.assertIn("agy gemini-helium-high", labels)
             self.assertNotIn("codex (default)", labels)
             self.assertNotIn("agy (default)", labels)
@@ -536,6 +538,97 @@ class ModelMetaSchemaAndBackfillTest(unittest.TestCase):
             self.assertEqual(rows["cl-corrupt"], ("claude", None, None))
             self.assertEqual(records.meta_get(self.con, metrics_usage.MODEL_RETRY), [])
             self.assertEqual(records.meta_get(self.con, metrics_usage.TOKEN_RETRY), [])
+
+    def test_claude_alias_backfill_upgrades_completed_rows_and_keeps_unreadable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            claude_home = root / "claude"
+            cl_dir = claude_home / "projects" / "p"
+            cl_dir.mkdir(parents=True)
+            start = NOW - 600
+            end = NOW - 300
+
+            def write_claude_run(stem: str, meta_model: str, session_id: str, msg_model: str | None) -> Path:
+                log = _write_log(
+                    root,
+                    stem,
+                    {"agent": "claude", "model": meta_model, "effort": "medium", "cwd": str(root),
+                     "started": start, "transcript_home": str(claude_home), "session": session_id},
+                    exit_mtime=end,
+                )
+                if msg_model is not None:
+                    (cl_dir / f"{session_id}.jsonl").write_text(
+                        json.dumps({
+                            "type": "assistant", "timestamp": _iso(start + 15),
+                            "message": {"id": f"m-{stem}", "model": msg_model,
+                                        "usage": {"input_tokens": 50, "output_tokens": 10}, "content": []},
+                        }) + "\n",
+                        encoding="utf-8",
+                    )
+                return log
+
+            opus_log = write_claude_run("cl-opus", "opus", "sess-opus", "claude-opus-5-5")
+            sonnet_log = write_claude_run("cl-sonnet", "sonnet", "sess-sonnet", "claude-sonnet-5-5")
+            gone_log = write_claude_run("cl-gone", "fable", "sess-gone", None)
+            synth_log = write_claude_run("cl-synth", "haiku", "sess-synth", "<synthetic>")
+            alias_only_log = write_claude_run("cl-alias-only", "opus", "sess-alias-only", "opus")
+            pinned_log = write_claude_run("cl-pinned", "claude-opus-4-6", "sess-pinned", "claude-opus-5-5")
+
+            # Seed tickets and completed runs simulating a DB that already ran TOOTHPASTE-596 backfill.
+            for gid in ("t-opus", "t-sonnet", "t-gone", "t-synth", "t-alias-only", "t-pinned"):
+                self.con.execute("INSERT INTO tickets(gid, key, stage) VALUES(?, ?, 'done')", (gid, gid.upper()))
+            self.con.executemany(
+                """INSERT INTO metric_agent_runs(
+                     log, kind, ticket_gid, started_at, finished_at, tool, model, effort,
+                     tokens, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, subagent_calls)
+                   VALUES(?, 'work', ?, ?, ?, 'claude', ?, 'medium', 100, 80, 0, 0, 20, 0)""",
+                [
+                    (str(opus_log), "t-opus", start, end, "opus"),
+                    (str(sonnet_log), "t-sonnet", start, end, "sonnet"),
+                    (str(gone_log), "t-gone", start, end, "fable"),
+                    (str(synth_log), "t-synth", start, end, "haiku"),
+                    (str(alias_only_log), "t-alias-only", start, end, "opus"),
+                    (str(pinned_log), "t-pinned", start, end, "claude-opus-4-6"),
+                ],
+            )
+            records.meta_set(self.con, "metrics_history_discovered", True)
+            records.meta_set(self.con, metrics_usage.BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.AGY_BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.SUBAGENT_BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.MODEL_META_BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.MODEL_TRANSCRIPT_BACKFILL, NOW)
+
+            with mock.patch.object(metrics_usage, "_now_time", return_value=NOW):
+                self.assertEqual(metrics_usage.collect(self.con, batch=2), 2)
+                self.assertIsNotNone(records.meta_get(self.con, metrics_usage.CLAUDE_ALIAS_BACKFILL))
+                for _ in range(5):
+                    metrics_usage.collect(self.con, batch=10)
+
+            rows = {
+                Path(r["log"]).stem: (r["model"], r["effort"])
+                for r in self.con.execute("SELECT log, model, effort FROM metric_agent_runs")
+            }
+            self.assertEqual(rows["cl-opus"], ("claude-opus-5-5", "medium"))
+            self.assertEqual(rows["cl-sonnet"], ("claude-sonnet-5-5", "medium"))
+            self.assertEqual(rows["cl-gone"], ("fable", "medium"))
+            self.assertEqual(rows["cl-synth"], ("haiku", "medium"))
+            self.assertEqual(rows["cl-alias-only"], ("opus", "medium"))
+            self.assertEqual(rows["cl-pinned"], ("claude-opus-4-6", "medium"))
+            self.assertEqual(records.meta_get(self.con, metrics_usage.MODEL_RETRY), [])
+
+            # Re-running collect() is idempotent.
+            with mock.patch.object(metrics_usage, "_now_time", return_value=NOW):
+                self.assertEqual(metrics_usage.collect(self.con), 0)
+
+            # Live scorecard displays versioned IDs separately from unresolved aliases.
+            card = model_eval_live.live_scorecard(self.con, role="work", days=30, at=NOW)
+            labels = {m["label"] for m in card["models"]}
+            self.assertIn("claude claude-opus-5-5/medium", labels)
+            self.assertIn("claude claude-sonnet-5-5/medium", labels)
+            self.assertIn("claude claude-opus-4-6/medium", labels)
+            self.assertIn("claude fable/medium", labels)
+            self.assertIn("claude haiku/medium", labels)
+            self.assertIn("claude opus/medium", labels)
 
 
 class LiveScorecardAggregationTest(unittest.TestCase):

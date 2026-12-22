@@ -144,7 +144,7 @@ export function ChatAgentSelector({
         value={isCustomModel ? "__typed" : effective.model ?? ""}
         onChange={(e) => handleModelSelect(e.target.value)}
         title={modelsError ? "모델 목록을 불러오지 못했어요 · 직접 입력할 수 있어요" : undefined}
-        className="min-w-36 max-w-56"
+        className="min-w-36 max-w-72"
       >
         <option value="">{waitingModels ? "목록 불러오는 중…" : "CLI 기본 모델"}</option>
         {models.map((m) => (
