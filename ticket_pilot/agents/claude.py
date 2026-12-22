@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ..chat_usage import _counts, _json, _object, _total
+from .base import clean_model, pick_frequent
 
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9-]+")
 
@@ -50,11 +51,14 @@ class ClaudeReader:
         return candidates.pop() if len(candidates) == 1 else None
 
     def read(self, path, start, end, *, on_call=None, on_tool=None, on_text=None,
-             on_subagent_call=None, on_subagent_tool=None, subagents=False):
+             on_subagent_call=None, on_subagent_tool=None, on_model=None, subagents=False):
         """Sum each API message once, optionally including retained subagent transcripts."""
         projects = path.parent.parent
         calls = {}
         tooled = False
+        model_counts: dict[str, int] = {}
+        model_seen: set[str] = set()
+        fallback_model_counts: dict[str, int] = {}
         try:
             paths = [(path, False)]
             if subagents:
@@ -81,6 +85,14 @@ class ClaudeReader:
                         message = _object(row.get("message"))
                         counts = _counts(_object(message.get("usage")))
                         ident = message.get("id") or row.get("requestId") or row.get("uuid")
+                        if not is_sub and on_model is not None:
+                            if msg_model := clean_model(message.get("model")):
+                                if isinstance(ident, str) and any(counts):
+                                    if ident not in model_seen:
+                                        model_seen.add(ident)
+                                        model_counts[msg_model] = model_counts.get(msg_model, 0) + 1
+                                else:
+                                    fallback_model_counts[msg_model] = fallback_model_counts.get(msg_model, 0) + 1
                         if isinstance(ident, str) and any(counts):
                             # Streaming blocks and forked history can repeat an API message.
                             first, previous, prev_sub = calls.get(ident, (ts, counts, is_sub))
@@ -108,6 +120,10 @@ class ClaudeReader:
                     on_call(ts, counts)
                 if is_sub and on_subagent_call:
                     on_subagent_call(ts, counts)
+        if on_model is not None:
+            chosen_model = pick_frequent(model_counts) or pick_frequent(fallback_model_counts)
+            if chosen_model is not None:
+                on_model(chosen_model, None)
         # A window with tool calls but no counted request is still readable (metrics count its tools).
         return _total(counts for _, counts, _ in calls.values()) if calls or tooled else None
 

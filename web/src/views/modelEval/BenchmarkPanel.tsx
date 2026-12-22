@@ -324,7 +324,7 @@ export function CaseComparisonTable({
                   >
                     <div className="flex items-center gap-1.5">
                       <span className={cn("h-2 w-2 shrink-0 rounded-full", style.swatch)} aria-hidden />
-                      <span className="max-w-[12rem] truncate" title={cand.label}>{cand.label}</span>
+                      <span className="max-w-[24rem] truncate" title={cand.label}>{cand.label}</span>
                     </div>
                   </th>
                 );

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ..antigravity import CONVERSATION
 from ..chat_usage import _json, _total
-from .base import timestamp
+from .base import clean_effort, clean_model, pick_frequent, timestamp
 
 SUBAGENT_MARKER = "Created the following subagent:"
 TRANSCRIPT_TAIL = Path(".system_generated") / "logs" / "transcript.jsonl"
@@ -59,7 +59,7 @@ class AgyReader:
             return None
 
     def read(self, path, start, end, *, on_call=None, on_tool=None, on_text=None,
-             on_subagent_call=None, on_subagent_tool=None, subagents=False):
+             on_subagent_call=None, on_subagent_tool=None, on_model=None, subagents=False):
         """Read PLANNER_RESPONSE calls/tools/text in [start, end], optionally recursing into subagents."""
         brain = path.parents[3] if len(path.parents) > 3 else None
         try:
@@ -69,6 +69,8 @@ class AgyReader:
         calls = []
         tooled = False
         visited: set[Path] = set()
+        model_counts: dict[str, int] = {}
+        effort_counts: dict[str, int] = {}
 
         def visit(source: Path, *, is_subagent: bool) -> None:
             nonlocal tooled
@@ -89,6 +91,12 @@ class AgyReader:
                             continue
                         kind = row.get("type")
                         if kind == "PLANNER_RESPONSE":
+                            if not is_subagent and on_model is not None:
+                                if row_model := clean_model(row.get("model")):
+                                    model_counts[row_model] = model_counts.get(row_model, 0) + 1
+                                if row_effort := (clean_effort(row.get("effort"))
+                                                  or clean_effort(row.get("reasoning_effort"))):
+                                    effort_counts[row_effort] = effort_counts.get(row_effort, 0) + 1
                             counts = (_int(row, "input_tokens"), _int(row, "cache_read_tokens"),
                                       0, _int(row, "output_tokens"))
                             if any(counts):
@@ -117,6 +125,11 @@ class AgyReader:
                 return
 
         visit(path, is_subagent=False)
+        if on_model is not None:
+            chosen_model = pick_frequent(model_counts)
+            chosen_effort = pick_frequent(effort_counts)
+            if chosen_model is not None or chosen_effort is not None:
+                on_model(chosen_model, chosen_effort)
         return _total(calls) if calls or tooled else None
 
 

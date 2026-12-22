@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from ..chat_usage import _json, _object, _total
-from .base import SHELL_TOOLS, timestamp
+from .base import SHELL_TOOLS, clean_effort, clean_model, pick_frequent, timestamp
 
 TOOL_ITEMS = {"function_call", "custom_tool_call", "local_shell_call", "web_search_call",
               "image_generation_call", "mcp_tool_call"}
@@ -283,7 +283,7 @@ class CodexReader:
             return None
 
     def read(self, path, start, end, *, on_call=None, on_tool=None, on_text=None,
-             on_subagent_call=None, on_subagent_tool=None, subagents=False):
+             on_subagent_call=None, on_subagent_tool=None, on_model=None, subagents=False):
         """Codex's cumulative input includes cached input. Take deltas to ignore repeated snapshots.
         When subagents=True, recursively discover and sum child rollouts (via spawn_agent output and parent_thread_id)."""
         codex_home = _codex_home(path)
@@ -318,6 +318,12 @@ class CodexReader:
             window_spawn_calls: set[str] = set()
             spawned: list[tuple[str, str]] = []
             seen_spawned: set[str] = set()
+            meta_model: str | None = None
+            meta_effort: str | None = None
+            prior_model: str | None = None
+            prior_effort: str | None = None
+            window_models: dict[str, int] = {}
+            window_efforts: dict[str, int] = {}
 
             def emit(fn, *args):
                 if fn is not None:
@@ -337,6 +343,27 @@ class CodexReader:
                             if isinstance(mid := payload.get("id"), str) and _UUID.fullmatch(mid):
                                 thread_id = mid
                                 visited_ids.add(mid)
+                            if not is_subagent and on_model is not None:
+                                meta_model = clean_model(payload.get("model")) or meta_model
+                                meta_effort = (clean_effort(payload.get("reasoning_effort"))
+                                               or clean_effort(payload.get("effort")) or meta_effort)
+                        elif row.get("type") == "turn_context" and not is_subagent and on_model is not None:
+                            settings = _object(_object(payload.get("collaboration_mode")).get("settings"))
+                            tm = clean_model(payload.get("model")) or clean_model(settings.get("model"))
+                            te = (clean_effort(payload.get("effort"))
+                                  or clean_effort(payload.get("reasoning_effort"))
+                                  or clean_effort(settings.get("reasoning_effort"))
+                                  or clean_effort(settings.get("effort")))
+                            if at >= start:
+                                if tm is not None:
+                                    window_models[tm] = window_models.get(tm, 0) + 1
+                                if te is not None:
+                                    window_efforts[te] = window_efforts.get(te, 0) + 1
+                            else:
+                                if tm is not None:
+                                    prior_model = tm
+                                if te is not None:
+                                    prior_effort = te
                         elif row.get("type") == "event_msg" and kind == "token_count":
                             usage = _object(_object(payload.get("info")).get("total_token_usage"))
                             counts = tuple(usage.get(k) for k in ("input_tokens", "output_tokens"))
@@ -404,6 +431,11 @@ class CodexReader:
 
             if not file_readable:
                 return False
+            if not is_subagent and on_model is not None:
+                chosen_model = pick_frequent(window_models) or prior_model or meta_model
+                chosen_effort = pick_frequent(window_efforts) or prior_effort or meta_effort
+                if chosen_model is not None or chosen_effort is not None:
+                    emit(on_model, chosen_model, chosen_effort)
             calls.extend(file_calls)
             all_held.extend(file_held)
 

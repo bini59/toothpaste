@@ -198,6 +198,438 @@ class ModelMetaSchemaAndBackfillTest(unittest.TestCase):
                 self.assertEqual(rows["new-run"], ("sonnet", "medium", 0, 1070))
                 self.assertEqual(rows["retry-run"], ("opus", "high", 1, 1070))
 
+    def test_collect_and_transcript_backfill_extract_runtime_model_and_preserve_log_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            claude_home = root / "claude"
+            codex_home = root / "codex"
+            agy_home = root / "agy"
+            start = NOW - 600
+            end = NOW - 300
+            codex_sid = "11111111-1111-4111-8111-111111111111"
+            codex_roll_sid = "22222222-2222-4222-8222-222222222222"
+            claude_sid = "claude-sess-1"
+            claude_alias_sid = "claude-sess-2"
+            agy_sid = "33333333-3333-4333-8333-333333333333"
+
+            # 1) Codex completed row with model IS NULL and header `reasoning effort: none` -> effort normalized to None.
+            cx_hdr = _write_log(
+                root,
+                "cx-hdr",
+                {"agent": "codex", "model": None, "effort": None, "cwd": str(root), "started": start,
+                 "transcript_home": str(codex_home), "session": codex_sid},
+                exit_mtime=end,
+            )
+            cx_hdr.write_text(
+                f"OpenAI Codex v0.172.0\n--------\nmodel: gpt-6.2-sol\nreasoning effort: none\nsession id: {codex_sid}\n--------\n",
+                encoding="utf-8",
+            )
+
+            # 2) Codex completed row with NO header -> falls back to rollout turn_context.
+            cx_roll = _write_log(
+                root,
+                "cx-roll",
+                {"agent": "codex", "model": None, "effort": None, "cwd": str(root), "started": start,
+                 "transcript_home": str(codex_home), "session": codex_roll_sid},
+                exit_mtime=end,
+            )
+            roll_dir = codex_home / "sessions" / datetime.fromtimestamp(start, UTC).strftime("%Y/%m/%d")
+            roll_dir.mkdir(parents=True)
+            (roll_dir / f"rollout-2026-12-20-{codex_roll_sid}.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in [
+                    {"type": "session_meta", "timestamp": _iso(start), "payload": {"id": codex_roll_sid}},
+                    {"type": "turn_context", "timestamp": _iso(start + 10), "payload": {"model": "gpt-6.0-mini", "effort": "HIGH"}},
+                    {"type": "event_msg", "timestamp": _iso(start + 20), "payload": {
+                        "type": "token_count", "info": {"total_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 20}}}},
+                ]),
+                encoding="utf-8",
+            )
+
+            # 3) Claude completed row without model -> extracts exact runtime ID (claude-opus-5-5).
+            cl_fb = _write_log(
+                root,
+                "cl-fb",
+                {"agent": "claude", "model": None, "effort": None, "cwd": str(root), "started": start,
+                 "transcript_home": str(claude_home), "session": claude_sid},
+                exit_mtime=end,
+            )
+            cl_dir = claude_home / "projects" / "p"
+            cl_dir.mkdir(parents=True)
+            (cl_dir / f"{claude_sid}.jsonl").write_text(
+                json.dumps({
+                    "type": "assistant", "timestamp": _iso(start + 15),
+                    "message": {"id": "m1", "model": "claude-opus-5-5",
+                                "usage": {"input_tokens": 50, "output_tokens": 10}, "content": []},
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            # 4) Claude run with explicit alias `opus` + effort `medium` in .log.json upgrades model to runtime ID
+            #    while preserving effort from .log.json.
+            cl_alias = _write_log(
+                root,
+                "cl-alias",
+                {"agent": "claude", "model": "opus", "effort": "medium", "cwd": str(root), "started": start,
+                 "transcript_home": str(claude_home), "session": claude_alias_sid},
+                exit_mtime=end,
+            )
+            (cl_dir / f"{claude_alias_sid}.jsonl").write_text(
+                json.dumps({
+                    "type": "assistant", "timestamp": _iso(start + 15),
+                    "message": {"id": "m2", "model": "claude-opus-5-5",
+                                "usage": {"input_tokens": 50, "output_tokens": 10}, "content": []},
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            # 5) Agy completed row without model -> extracts PLANNER_RESPONSE.model.
+            agy_fb = _write_log(
+                root,
+                "agy-fb",
+                {"agent": "agy", "model": None, "effort": None, "cwd": str(root), "started": start,
+                 "transcript_home": str(agy_home)},
+                exit_mtime=end,
+            )
+            Path(f"{agy_fb}.conversation").write_text(agy_sid, encoding="utf-8")
+            agy_log = agy_home / "brain" / agy_sid / ".system_generated/logs/transcript.jsonl"
+            agy_log.parent.mkdir(parents=True)
+            agy_log.write_text(
+                json.dumps({
+                    "step_index": 1, "type": "PLANNER_RESPONSE", "created_at": _iso(start + 15),
+                    "model": "gemini-helium-high", "input_tokens": 40, "output_tokens": 10,
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            # 6) Missing/corrupt log stays NULL without raising.
+            missing_log = root / "missing.log"
+
+            # Seed tickets & runs (cx_hdr, cx_roll, cl_fb, agy_fb, missing_log as already-completed model IS NULL;
+            # cl_alias as unmeasured new run to verify collect() upgrades Claude alias to runtime ID).
+            for gid in ("t-cx-hdr", "t-cx-roll", "t-cl-fb", "t-cl-alias", "t-agy-fb", "t-missing"):
+                self.con.execute("INSERT INTO tickets(gid, key, stage) VALUES(?, ?, 'done')", (gid, gid.upper()))
+            self.con.executemany(
+                """INSERT INTO metric_agent_runs(
+                     log, kind, ticket_gid, started_at, finished_at, tool,
+                     tokens, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, subagent_calls)
+                   VALUES(?, 'work', ?, ?, ?, ?, 100, 80, 0, 0, 20, 0)""",
+                [
+                    (str(cx_hdr), "t-cx-hdr", start, end, "codex"),
+                    (str(cx_roll), "t-cx-roll", start, end, "codex"),
+                    (str(cl_fb), "t-cl-fb", start, end, "claude"),
+                    (str(agy_fb), "t-agy-fb", start, end, "agy"),
+                    (str(missing_log), "t-missing", start, end, "claude"),
+                ],
+            )
+            self.con.execute(
+                "INSERT INTO metric_agent_runs(log, handle, kind, ticket_gid, started_at) VALUES(?, ?, 'work', 't-cl-alias', ?)",
+                (str(cl_alias), f"100 {cl_alias}", start),
+            )
+            records.meta_set(self.con, "metrics_history_discovered", True)
+            records.meta_set(self.con, metrics_usage.BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.AGY_BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.SUBAGENT_BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.MODEL_META_BACKFILL, NOW)
+
+            with (
+                mock.patch.object(metrics_usage, "_now_time", return_value=NOW),
+                mock.patch.object(runner, "running", return_value=False),
+            ):
+                # Batch cap processes incrementally and leaves remaining rows for the next tick.
+                self.assertEqual(metrics_usage.collect(self.con, batch=2), 2)
+                self.assertIsNotNone(records.meta_get(self.con, metrics_usage.MODEL_TRANSCRIPT_BACKFILL))
+                remaining = records.meta_get(self.con, metrics_usage.MODEL_RETRY) or []
+                self.assertGreater(len(remaining), 0)
+
+                # Drain the rest of the queue.
+                for _ in range(5):
+                    metrics_usage.collect(self.con, batch=10)
+
+            rows = {
+                Path(r["log"]).stem: (r["model"], r["effort"])
+                for r in self.con.execute("SELECT log, model, effort FROM metric_agent_runs")
+            }
+            self.assertEqual(rows["cx-hdr"], ("gpt-6.2-sol", None))
+            self.assertEqual(rows["cx-roll"], ("gpt-6.0-mini", "high"))
+            self.assertEqual(rows["cl-fb"], ("claude-opus-5-5", None))
+            self.assertEqual(rows["cl-alias"], ("claude-opus-5-5", "medium"))
+            self.assertEqual(rows["agy-fb"], ("gemini-helium-high", None))
+            self.assertEqual(rows["missing"], (None, None))
+            self.assertEqual(records.meta_get(self.con, metrics_usage.MODEL_RETRY), [])
+
+            # Re-running collect() is idempotent and does not re-queue completed rows.
+            self.assertEqual(metrics_usage.collect(self.con), 0)
+
+            # Live scorecard groups runs under their actual runtime version IDs (separating effort levels).
+            card = model_eval_live.live_scorecard(self.con, role="work", days=30, at=NOW)
+            labels = {m["label"] for m in card["models"]}
+            self.assertIn("codex gpt-6.2-sol", labels)
+            self.assertIn("codex gpt-6.0-mini/high", labels)
+            self.assertIn("claude claude-opus-5-5", labels)
+            self.assertIn("claude claude-opus-5-5/medium", labels)
+            self.assertNotIn("claude opus/medium", labels)
+            self.assertIn("agy gemini-helium-high", labels)
+            self.assertNotIn("codex (default)", labels)
+            self.assertNotIn("agy (default)", labels)
+            # Only missing.log remains `(default)`.
+            self.assertIn("claude (default)", labels)
+
+    def test_transcript_backfill_codex_header_short_circuits_rollout_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            start = NOW - 600
+            end = NOW - 300
+            sid = "44444444-4444-4444-8444-444444444444"
+            log = _write_log(
+                root,
+                "cx-fast",
+                {"agent": "codex", "model": None, "effort": None, "cwd": str(root), "started": start, "session": sid},
+                exit_mtime=end,
+            )
+            log.write_text(
+                f"OpenAI Codex v0.172.0\n--------\nmodel: gpt-6.2-sol\nreasoning effort: medium\nsession id: {sid}\n--------\n",
+                encoding="utf-8",
+            )
+            self.con.execute(
+                """INSERT INTO metric_agent_runs(
+                     log, kind, ticket_gid, started_at, finished_at, tool,
+                     tokens, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, subagent_calls)
+                   VALUES(?, 'work', 't-fast', ?, ?, 'codex', 100, 80, 0, 0, 20, 0)""",
+                (str(log), start, end),
+            )
+            records.meta_set(self.con, "metrics_history_discovered", True)
+            records.meta_set(self.con, metrics_usage.BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.AGY_BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.SUBAGENT_BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.MODEL_META_BACKFILL, NOW)
+
+            with (
+                mock.patch.object(metrics_usage, "_now_time", return_value=NOW),
+                mock.patch.object(metrics_usage, "_measure_model_only", side_effect=AssertionError("should not read rollout")),
+            ):
+                self.assertEqual(metrics_usage.collect(self.con), 1)
+            row = self.con.execute("SELECT model, effort FROM metric_agent_runs WHERE log=?", (str(log),)).fetchone()
+            self.assertEqual((row["model"], row["effort"]), ("gpt-6.2-sol", "medium"))
+
+    def test_transcript_backfill_waits_and_retries_on_decoder_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            start = NOW - 600
+            end = NOW - 300
+            sid = "55555555-5555-4555-8555-555555555555"
+            log = _write_log(
+                root,
+                "cx-zst",
+                {"agent": "codex", "model": None, "effort": None, "cwd": str(root), "started": start, "session": sid},
+                exit_mtime=end,
+            )
+            self.con.execute(
+                """INSERT INTO metric_agent_runs(
+                     log, kind, ticket_gid, started_at, finished_at, tool,
+                     tokens, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, subagent_calls)
+                   VALUES(?, 'work', 't-zst', ?, ?, 'codex', 100, 80, 0, 0, 20, 0)""",
+                (str(log), start, end),
+            )
+            records.meta_set(self.con, "metrics_history_discovered", True)
+            records.meta_set(self.con, metrics_usage.BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.AGY_BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.SUBAGENT_BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.MODEL_META_BACKFILL, NOW)
+
+            with (
+                mock.patch.object(metrics_usage, "_now_time", return_value=NOW),
+                mock.patch.object(metrics_usage, "_measure_model_only", side_effect=metrics_usage.codex.DecoderUnavailable("no zstd")),
+            ):
+                self.assertEqual(metrics_usage.collect(self.con), 0)
+            self.assertEqual(records.meta_get(self.con, metrics_usage.MODEL_RETRY), [str(log)])
+            self.assertIn(str(log), records.meta_get(self.con, metrics_usage.DECODER_WAITS) or {})
+
+            with (
+                mock.patch.object(metrics_usage, "_now_time", return_value=NOW + 10),
+                mock.patch.object(metrics_usage, "_measure_model_only", return_value=("codex", "gpt-6.2-sol", "high")),
+            ):
+                self.assertEqual(metrics_usage.collect(self.con), 1)
+            row = self.con.execute("SELECT model, effort FROM metric_agent_runs WHERE log=?", (str(log),)).fetchone()
+            self.assertEqual((row["model"], row["effort"]), ("gpt-6.2-sol", "high"))
+            self.assertEqual(records.meta_get(self.con, metrics_usage.MODEL_RETRY), [])
+            self.assertEqual(records.meta_get(self.con, metrics_usage.DECODER_WAITS), {})
+
+    def test_transcript_backfill_edge_cases_header_without_effort_stale_retry_and_inferred_tool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            start = NOW - 600
+            end = NOW - 300
+            codex_home = root / "codex"
+            sid = "66666666-6666-4666-8666-666666666666"
+            stale_sid = "77777777-7777-4777-8777-777777777777"
+            roll_dir = codex_home / "sessions" / datetime.fromtimestamp(start, UTC).strftime("%Y/%m/%d")
+            roll_dir.mkdir(parents=True)
+
+            # 1) Codex header has model but omits reasoning effort -> reads rollout to fill effort.
+            no_eff_log = _write_log(
+                root,
+                "cx-no-eff",
+                {"agent": "codex", "model": None, "effort": None, "cwd": str(root), "started": start,
+                 "transcript_home": str(codex_home), "session": sid},
+                exit_mtime=end,
+            )
+            no_eff_log.write_text(f"OpenAI Codex v0.172.0\n--------\nmodel: gpt-6.2-sol\nsession id: {sid}\n--------\n", encoding="utf-8")
+            (roll_dir / f"rollout-2026-12-20-{sid}.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in [
+                    {"type": "session_meta", "timestamp": _iso(start), "payload": {"id": sid}},
+                    {"type": "turn_context", "timestamp": _iso(start + 10), "payload": {"effort": "xhigh"}},
+                    {"type": "event_msg", "timestamp": _iso(start + 20), "payload": {
+                        "type": "token_count", "info": {"total_token_usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 5}}}},
+                ]),
+                encoding="utf-8",
+            )
+
+            # 2) Stale TOKEN_RETRY entry with tokens already set and tool NULL + Codex header -> still queued & infers tool='codex'.
+            stale_log = _write_log(
+                root,
+                "cx-stale",
+                {"cwd": str(root), "started": start, "session": stale_sid},
+                exit_mtime=end,
+            )
+            stale_log.write_text(
+                f"OpenAI Codex v0.172.0\n--------\nmodel: gpt-6.1\nreasoning effort: medium\nsession id: {stale_sid}\n--------\n",
+                encoding="utf-8",
+            )
+
+            # 3) Corrupt JSONL transcript stays NULL without raising.
+            corrupt_log = _write_log(
+                root,
+                "cl-corrupt",
+                {"agent": "claude", "model": None, "effort": None, "cwd": str(root), "started": start,
+                 "transcript_home": str(root / "claude"), "session": "bad-sess"},
+                exit_mtime=end,
+            )
+            corrupt_dir = root / "claude/projects/p"
+            corrupt_dir.mkdir(parents=True)
+            (corrupt_dir / "bad-sess.jsonl").write_text("{not valid json\n\x00\xff", encoding="utf-8")
+
+            self.con.executemany(
+                """INSERT INTO metric_agent_runs(
+                     log, kind, ticket_gid, started_at, finished_at, tool,
+                     tokens, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, subagent_calls)
+                   VALUES(?, 'work', ?, ?, ?, ?, 100, 80, 0, 0, 20, 0)""",
+                [
+                    (str(no_eff_log), "t-no-eff", start, end, "codex"),
+                    (str(stale_log), "t-stale", start, end, None),
+                    (str(corrupt_log), "t-corrupt", start, end, "claude"),
+                ],
+            )
+            records.meta_set(self.con, "metrics_history_discovered", True)
+            records.meta_set(self.con, metrics_usage.BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.AGY_BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.SUBAGENT_BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.MODEL_META_BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.TOKEN_RETRY, [str(stale_log)])
+
+            with mock.patch.object(metrics_usage, "_now_time", return_value=NOW):
+                self.assertEqual(metrics_usage.collect(self.con), 3)
+
+            rows = {
+                Path(r["log"]).stem: (r["tool"], r["model"], r["effort"])
+                for r in self.con.execute("SELECT log, tool, model, effort FROM metric_agent_runs")
+            }
+            self.assertEqual(rows["cx-no-eff"], ("codex", "gpt-6.2-sol", "xhigh"))
+            self.assertEqual(rows["cx-stale"], ("codex", "gpt-6.1", "medium"))
+            self.assertEqual(rows["cl-corrupt"], ("claude", None, None))
+            self.assertEqual(records.meta_get(self.con, metrics_usage.MODEL_RETRY), [])
+            self.assertEqual(records.meta_get(self.con, metrics_usage.TOKEN_RETRY), [])
+
+    def test_claude_alias_backfill_upgrades_completed_rows_and_keeps_unreadable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            claude_home = root / "claude"
+            cl_dir = claude_home / "projects" / "p"
+            cl_dir.mkdir(parents=True)
+            start = NOW - 600
+            end = NOW - 300
+
+            def write_claude_run(stem: str, meta_model: str, session_id: str, msg_model: str | None) -> Path:
+                log = _write_log(
+                    root,
+                    stem,
+                    {"agent": "claude", "model": meta_model, "effort": "medium", "cwd": str(root),
+                     "started": start, "transcript_home": str(claude_home), "session": session_id},
+                    exit_mtime=end,
+                )
+                if msg_model is not None:
+                    (cl_dir / f"{session_id}.jsonl").write_text(
+                        json.dumps({
+                            "type": "assistant", "timestamp": _iso(start + 15),
+                            "message": {"id": f"m-{stem}", "model": msg_model,
+                                        "usage": {"input_tokens": 50, "output_tokens": 10}, "content": []},
+                        }) + "\n",
+                        encoding="utf-8",
+                    )
+                return log
+
+            opus_log = write_claude_run("cl-opus", "opus", "sess-opus", "claude-opus-5-5")
+            sonnet_log = write_claude_run("cl-sonnet", "sonnet", "sess-sonnet", "claude-sonnet-5-5")
+            gone_log = write_claude_run("cl-gone", "fable", "sess-gone", None)
+            synth_log = write_claude_run("cl-synth", "haiku", "sess-synth", "<synthetic>")
+            alias_only_log = write_claude_run("cl-alias-only", "opus", "sess-alias-only", "opus")
+            pinned_log = write_claude_run("cl-pinned", "claude-opus-4-6", "sess-pinned", "claude-opus-5-5")
+
+            # Seed tickets and completed runs simulating a DB that already ran TOOTHPASTE-596 backfill.
+            for gid in ("t-opus", "t-sonnet", "t-gone", "t-synth", "t-alias-only", "t-pinned"):
+                self.con.execute("INSERT INTO tickets(gid, key, stage) VALUES(?, ?, 'done')", (gid, gid.upper()))
+            self.con.executemany(
+                """INSERT INTO metric_agent_runs(
+                     log, kind, ticket_gid, started_at, finished_at, tool, model, effort,
+                     tokens, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, subagent_calls)
+                   VALUES(?, 'work', ?, ?, ?, 'claude', ?, 'medium', 100, 80, 0, 0, 20, 0)""",
+                [
+                    (str(opus_log), "t-opus", start, end, "opus"),
+                    (str(sonnet_log), "t-sonnet", start, end, "sonnet"),
+                    (str(gone_log), "t-gone", start, end, "fable"),
+                    (str(synth_log), "t-synth", start, end, "haiku"),
+                    (str(alias_only_log), "t-alias-only", start, end, "opus"),
+                    (str(pinned_log), "t-pinned", start, end, "claude-opus-4-6"),
+                ],
+            )
+            records.meta_set(self.con, "metrics_history_discovered", True)
+            records.meta_set(self.con, metrics_usage.BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.AGY_BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.SUBAGENT_BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.MODEL_META_BACKFILL, NOW)
+            records.meta_set(self.con, metrics_usage.MODEL_TRANSCRIPT_BACKFILL, NOW)
+
+            with mock.patch.object(metrics_usage, "_now_time", return_value=NOW):
+                self.assertEqual(metrics_usage.collect(self.con, batch=2), 2)
+                self.assertIsNotNone(records.meta_get(self.con, metrics_usage.CLAUDE_ALIAS_BACKFILL))
+                for _ in range(5):
+                    metrics_usage.collect(self.con, batch=10)
+
+            rows = {
+                Path(r["log"]).stem: (r["model"], r["effort"])
+                for r in self.con.execute("SELECT log, model, effort FROM metric_agent_runs")
+            }
+            self.assertEqual(rows["cl-opus"], ("claude-opus-5-5", "medium"))
+            self.assertEqual(rows["cl-sonnet"], ("claude-sonnet-5-5", "medium"))
+            self.assertEqual(rows["cl-gone"], ("fable", "medium"))
+            self.assertEqual(rows["cl-synth"], ("haiku", "medium"))
+            self.assertEqual(rows["cl-alias-only"], ("opus", "medium"))
+            self.assertEqual(rows["cl-pinned"], ("claude-opus-4-6", "medium"))
+            self.assertEqual(records.meta_get(self.con, metrics_usage.MODEL_RETRY), [])
+
+            # Re-running collect() is idempotent.
+            with mock.patch.object(metrics_usage, "_now_time", return_value=NOW):
+                self.assertEqual(metrics_usage.collect(self.con), 0)
+
+            # Live scorecard displays versioned IDs separately from unresolved aliases.
+            card = model_eval_live.live_scorecard(self.con, role="work", days=30, at=NOW)
+            labels = {m["label"] for m in card["models"]}
+            self.assertIn("claude claude-opus-5-5/medium", labels)
+            self.assertIn("claude claude-sonnet-5-5/medium", labels)
+            self.assertIn("claude claude-opus-4-6/medium", labels)
+            self.assertIn("claude fable/medium", labels)
+            self.assertIn("claude haiku/medium", labels)
+            self.assertIn("claude opus/medium", labels)
+
 
 class LiveScorecardAggregationTest(unittest.TestCase):
     def setUp(self):

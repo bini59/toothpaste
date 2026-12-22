@@ -11,6 +11,8 @@ from pathlib import Path
 
 from . import chat_usage, runner
 from .agents import SHELL_TOOLS, codex, reader, timestamp  # noqa: F401 (timestamp is imported from here)
+from .agents.base import clean_effort, clean_model
+from .config_schema import AGENT_EFFORTS, CLAUDE_MODEL_ALIASES
 from .domain import slug
 from .effects import active_effects
 from .storage.records import meta_get, meta_set
@@ -64,6 +66,111 @@ def _model_meta(meta: dict) -> tuple[str | None, str | None, int | None]:
     else:
         ultra_val = None
     return model_val, effort_val, ultra_val
+
+
+def _normalize_effort(tool: str | None, effort: object) -> str | None:
+    """Normalize a fallback effort value against config_schema.AGENT_EFFORTS for the tool."""
+    norm = clean_effort(effort)
+    if norm is None:
+        return None
+    allowed = AGENT_EFFORTS.get(tool or "", ())
+    return norm if norm in allowed else None
+
+
+def _header_model_meta(log: Path, tool: str | None) -> tuple[str | None, str | None, bool]:
+    """Extract (model, effort, saw_effort) from a Codex .log/.log.err header block."""
+    if tool not in (None, "codex"):
+        return None, None, False
+    fields = runner.codex_header_fields(log)
+    if not fields:
+        return None, None, False
+    saw_effort = "effort" in fields
+    return (
+        clean_model(fields.get("model")),
+        _normalize_effort("codex", fields.get("effort")) if saw_effort else None,
+        saw_effort,
+    )
+
+
+def _is_claude_alias(tool: str | None, model: str | None) -> bool:
+    """True when `tool` is claude and `model` is a floating family alias (opus/sonnet/fable/haiku)."""
+    return tool == "claude" and isinstance(model, str) and model in CLAUDE_MODEL_ALIASES
+
+
+def _resolve_stored_model(tool: str | None, stored_model: str | None, eff_model: str | None) -> str | None:
+    """Return the model to persist: fill NULL, or upgrade a Claude alias to a concrete runtime version ID."""
+    if stored_model is None:
+        return eff_model
+    if _is_claude_alias(tool, stored_model) and eff_model is not None and not _is_claude_alias(tool, eff_model):
+        return eff_model
+    return stored_model
+
+
+def _model_update_value(tool: str | None, stored_model: str | None, eff_model: str | None) -> str | None:
+    """Return the new model value to write via COALESCE(?, model), or None if unchanged."""
+    resolved = _resolve_stored_model(tool, stored_model, eff_model)
+    return resolved if resolved != stored_model else None
+
+
+def _needs_transcript_model(tool: str | None, stored_model: str | None, meta_model: str | None) -> bool:
+    """True when a completed row still needs its transcript read to resolve a missing model or Claude alias."""
+    if stored_model is None and meta_model is None:
+        return True
+    if _is_claude_alias(tool, stored_model):
+        return True
+    return stored_model is None and _is_claude_alias(tool, meta_model)
+
+
+def _merge_model_meta(
+    tool: str | None,
+    meta_model: str | None,
+    meta_effort: str | None,
+    meta_ultra: int | None,
+    header_model: str | None,
+    header_effort: str | None,
+    header_saw_effort: bool,
+    transcript_model: str | None,
+    transcript_effort: str | None,
+) -> tuple[str | None, str | None, int | None]:
+    """Combine model/effort with precedence: .log.json > Codex header > transcript.
+
+    Exception: for Claude floating aliases (`opus`/`sonnet`/`fable`/`haiku`), a concrete non-alias
+    version ID extracted from the session transcript replaces the alias.
+    """
+    resolved_transcript_model = clean_model(transcript_model)
+    fallback_model = header_model or resolved_transcript_model
+    if meta_model is not None:
+        if (
+            _is_claude_alias(tool, meta_model)
+            and resolved_transcript_model is not None
+            and not _is_claude_alias(tool, resolved_transcript_model)
+        ):
+            chosen_model: str | None = resolved_transcript_model
+        else:
+            chosen_model = meta_model
+    else:
+        chosen_model = fallback_model
+    fallback_effort = (
+        header_effort if header_saw_effort else (header_effort or _normalize_effort(tool, transcript_effort))
+    )
+    return (
+        chosen_model,
+        meta_effort if meta_effort is not None else fallback_effort,
+        meta_ultra,
+    )
+
+
+class _MeasureResult(tuple):
+    """7-tuple returned by measure() with optional fallback (detected_model, detected_effort) attributes."""
+
+    detected_model: str | None
+    detected_effort: str | None
+
+    def __new__(cls, items, detected_model: str | None = None, detected_effort: str | None = None):
+        self = super().__new__(cls, items)
+        self.detected_model = detected_model
+        self.detected_effort = detected_effort
+        return self
 
 
 def register(con, handle, kind, ticket_gid=None, *, track_ws_set=False):
@@ -262,14 +369,50 @@ def measure(log: Path, meta: dict, start: float, end: float, boundaries=(), owne
     tool, session = runner.log_session(log, meta)
     tool = tool if isinstance(tool, str) else None
     readable = False
+    detected: list[str | None] = [None, None]
+
+    def on_model(model: str | None, effort: str | None) -> None:
+        if detected[0] is None and model is not None:
+            detected[0] = model
+        if detected[1] is None and effort is not None:
+            detected[1] = effort
+
     if (adapter := reader(tool)) and (path := adapter.locate(meta, session, subagents=True)):
         if path.suffix == ".zst" and not decode_zst:
             raise codex.DecoderUnavailable(f"cannot decode {path}")
         usage = adapter.read(path, start, end, on_call=on_call, on_tool=on_tool,
-                             on_subagent_call=on_subagent_call, subagents=True)
+                             on_subagent_call=on_subagent_call, on_model=on_model, subagents=True)
         readable = usage is not None
-    return (tool, tokens, len(seen) if readable else None, patterns, shares,
-            subagent_calls if readable else None, subagent_tokens if readable else None)
+    return _MeasureResult(
+        (tool, tokens, len(seen) if readable else None, patterns, shares,
+         subagent_calls if readable else None, subagent_tokens if readable else None),
+        detected_model=detected[0],
+        detected_effort=detected[1],
+    )
+
+
+def _measure_model_only(log: Path, meta: dict, start: float | None, end: float,
+                        decode_zst: bool = True) -> tuple[str | None, str | None, str | None]:
+    """Read only the parent session transcript (no subagents) to extract fallback (tool, model, effort)."""
+    tool, session = runner.log_session(log, meta)
+    tool = tool if isinstance(tool, str) else None
+    if start is None or not (adapter := reader(tool)):
+        return tool, None, None
+    path = adapter.locate(meta, session, subagents=False)
+    if path is None:
+        return tool, None, None
+    if path.suffix == ".zst" and not decode_zst:
+        raise codex.DecoderUnavailable(f"cannot decode {path}")
+    detected: list[str | None] = [None, None]
+
+    def on_model(model: str | None, effort: str | None) -> None:
+        if detected[0] is None and model is not None:
+            detected[0] = model
+        if detected[1] is None and effort is not None:
+            detected[1] = effort
+
+    adapter.read(path, start, end, on_model=on_model, subagents=False)
+    return tool, detected[0], detected[1]
 
 
 def _total(counts):
@@ -383,6 +526,8 @@ def collect(con, batch=40, budget=8):
     _backfill_agy(con)
     _backfill_subagents(con)
     _backfill_model_meta(con)
+    _backfill_model_transcript(con)
+    _backfill_claude_alias_models(con)
     deadline = _now_monotonic() + budget
     # Runs whose zstd decoder failed (unmeasured runs and split backfills alike) go last, the one tried longest ago
     # first. A decoder that keeps failing on one rollout, or a slow one that uses up the budget, must not keep readable
@@ -415,14 +560,24 @@ def collect(con, batch=40, budget=8):
                 _set_subagent_retry(con, subagent_retry)
     else:
         subagent_retry = set()
+    if model_listed := set(meta_get(con, MODEL_RETRY) or []):
+        model_waiting = [r for r in con.execute(MODEL_RETRY_QUERY) if r["log"] in model_listed]
+        rows += [r for r in model_waiting if r["log"] not in seen_logs]
+        seen_logs.update(r["log"] for r in model_waiting)
+        if (model_retry := {r["log"] for r in model_waiting}) != model_listed:
+            with con:
+                _set_model_retry(con, model_retry)
+    else:
+        model_retry = set()
     rows.sort(key=lambda r: (r["log"] in waits, waits.get(r["log"], 0), r["finished_at"] is not None,
                              -(r["started_at"] or 0)))
     try:
-        done = _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry)
+        done = _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry, model_retry)
     finally:
         pending = ({r["log"] for r in con.execute(query)}
                    | set(meta_get(con, TOKEN_RETRY) or [])
-                   | set(meta_get(con, SUBAGENT_RETRY) or []))
+                   | set(meta_get(con, SUBAGENT_RETRY) or [])
+                   | set(meta_get(con, MODEL_RETRY) or []))
         if (waits := {log: at for log, at in waits.items() if log in pending}) != before:
             with con:
                 meta_set(con, DECODER_WAITS, waits)
@@ -436,6 +591,12 @@ TOKEN_RETRY = "codex_token_retry"
 RETRY_QUERY = "SELECT * FROM metric_agent_runs WHERE finished_at>0 AND started_at IS NOT NULL AND tokens IS NULL"
 SUBAGENT_RETRY = "subagent_metrics_retry"
 SUBAGENT_RETRY_QUERY = "SELECT * FROM metric_agent_runs WHERE finished_at>0 AND started_at IS NOT NULL AND subagent_calls IS NULL"
+MODEL_RETRY = "model_transcript_retry"
+_CLAUDE_ALIASES_SQL = ",".join(f"'{a}'" for a in sorted(CLAUDE_MODEL_ALIASES))
+MODEL_RETRY_QUERY = (
+    "SELECT * FROM metric_agent_runs "
+    f"WHERE finished_at>0 AND (model IS NULL OR (tool='claude' AND model IN ({_CLAUDE_ALIASES_SQL})))"
+)
 
 
 def _set_retry(con, retry):
@@ -446,7 +607,13 @@ def _set_subagent_retry(con, retry):
     meta_set(con, SUBAGENT_RETRY, sorted(retry))
 
 
-def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
+def _set_model_retry(con, retry):
+    meta_set(con, MODEL_RETRY, sorted(retry))
+
+
+def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry, model_retry=None):
+    if model_retry is None:
+        model_retry = set()
     done = 0
     decoder_down = False
     for row in rows:
@@ -454,15 +621,24 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
         meta = _meta(log)
         start = _start(meta)
         model, effort, ultracode = _model_meta(meta)
+        tool_hint = row["tool"] or (meta.get("agent") if isinstance(meta.get("agent"), str) else None)
+        need_header = (row["model"] is None and model is None) or (row["effort"] is None and effort is None)
         if row["log"] in retry:
             start, end = row["started_at"], row["finished_at"]
             boundaries, owners = (
                 _review_windows(con, log, start, end, ticket_gid=row["ticket_gid"])
                 if row["kind"] == "review" else ((), ())
             )
+            header_model, header_effort, header_saw_effort = (
+                _header_model_meta(log, tool_hint) if need_header else (None, None, False)
+            )
+            inferred_tool = "codex" if (tool_hint is None and (header_model is not None or header_saw_effort)) else tool_hint
+            detected_model = detected_effort = None
             try:
-                tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = measure(
-                    log, meta, start, end, boundaries, owners, not decoder_down)
+                measured = measure(log, meta, start, end, boundaries, owners, not decoder_down)
+                tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = measured
+                detected_model = getattr(measured, "detected_model", None)
+                detected_effort = getattr(measured, "detected_effort", None)
             except codex.DecoderUnavailable as e:
                 waits[row["log"]] = _now_time()
                 decoder_down = decoder_down or not isinstance(e, codex.DecoderKilled)
@@ -470,64 +646,159 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
                     break
                 continue
             except (OSError, ValueError, TypeError, OverflowError):
-                tokens = calls = sub_calls = sub_tokens = None
+                tool, tokens, calls, sub_calls, sub_tokens = inferred_tool, None, None, None, None
+            resolved_tool = tool or inferred_tool
+            eff_model, eff_effort, eff_ultra = _merge_model_meta(
+                resolved_tool, model, effort, ultracode,
+                header_model, header_effort, header_saw_effort,
+                detected_model, detected_effort,
+            )
+            next_model = _model_update_value(resolved_tool, row["model"], eff_model)
             retry.discard(row["log"])
             in_subagent = row["log"] in subagent_retry
             if in_subagent:
                 subagent_retry.discard(row["log"])
+            in_model = row["log"] in model_retry
+            if in_model:
+                model_retry.discard(row["log"])
             with con:
                 # A re-read that finds nothing keeps what was measured before; the times never change here.
                 if tokens is not None or calls is not None:
                     con.execute("""UPDATE metric_agent_runs SET tool=COALESCE(?,tool),tokens=?,tool_calls=?,
                                    help_calls=?,dev_calls=?,wait_calls=?,input_tokens=?,cache_read_tokens=?,
                                    cache_write_tokens=?,output_tokens=?,subagent_calls=?,subagent_tokens=?,
-                                   model=COALESCE(model,?),effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
+                                   model=COALESCE(?,model),effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
                                    WHERE log=?""",
-                                (tool, _total(tokens), calls, *patterns, *_split(tokens),
-                                 sub_calls, sub_tokens, model, effort, ultracode, str(log)))
+                                (resolved_tool, _total(tokens), calls, *patterns, *_split(tokens),
+                                 sub_calls, sub_tokens, next_model, eff_effort, eff_ultra, str(log)))
                     _save_shares(con, log, boundaries, owners, shares)
-                elif model is not None or effort is not None or ultracode is not None:
+                elif next_model is not None or eff_effort is not None or eff_ultra is not None or (row["tool"] is None and resolved_tool is not None):
                     con.execute("""UPDATE metric_agent_runs
-                                   SET model=COALESCE(model,?),effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
+                                   SET tool=COALESCE(tool,?),model=COALESCE(?,model),
+                                       effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
                                    WHERE log=?""",
-                                (model, effort, ultracode, str(log)))
+                                (resolved_tool, next_model, eff_effort, eff_ultra, str(log)))
                 _set_retry(con, retry)
                 if in_subagent:
                     _set_subagent_retry(con, subagent_retry)
+                if in_model:
+                    _set_model_retry(con, model_retry)
         elif row["finished_at"] is not None:
-            start, end = row["started_at"], row["finished_at"]
-            boundaries, owners = (
-                _review_windows(con, log, start, end, ticket_gid=row["ticket_gid"])
-                if row["kind"] == "review" else ((), ())
-            )
-            try:
-                tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = measure(
-                    log, meta, start, end, boundaries, owners, not decoder_down)
-            except codex.DecoderUnavailable as e:
-                # A compressed rollout that could not be decoded now: read it on a later tick, after the others.
-                # Without a decoder, later compressed rollouts are skipped without another attempt (plain .jsonl ones
-                # still fill); a decoder killed on this rollout leaves the others their try. A skipped one goes to the
-                # back too: locating its rollout took time, and the plain ones behind it must get their turn on a
-                # later tick even when that search uses up the budget.
-                waits[row["log"]] = _now_time()
-                decoder_down = decoder_down or not isinstance(e, codex.DecoderKilled)
-                if _now_monotonic() >= deadline:
-                    break
-                continue
-            except (OSError, ValueError, TypeError, OverflowError):
-                tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = None, None, None, (0, 0, 0), {}, None, None
             needs_split = (row["tokens"] is not None and row["input_tokens"] is None
                            and row["split_unreadable"] is None)
             in_subagent = row["log"] in subagent_retry
-            if in_subagent:
-                subagent_retry.discard(row["log"])
-            with con:
-                if needs_split:
-                    _backfill_split(con, row, tokens, shares)
+            in_model = row["log"] in model_retry
+            start_win = row["started_at"] if row["started_at"] is not None else start
+            end = row["finished_at"]
+            header_model, header_effort, header_saw_effort = (
+                _header_model_meta(log, tool_hint) if need_header else (None, None, False)
+            )
+            inferred_tool = "codex" if (tool_hint is None and (header_model is not None or header_saw_effort)) else tool_hint
+            if in_model and not needs_split and not in_subagent:
+                detected_model = detected_effort = None
+                resolved_tool = inferred_tool
+                need_model = _needs_transcript_model(resolved_tool, row["model"], model) and header_model is None
+                need_effort = (
+                    resolved_tool in (None, "codex")
+                    and row["effort"] is None
+                    and effort is None
+                    and not header_saw_effort
+                )
+                if need_model or need_effort:
+                    try:
+                        t_tool, detected_model, detected_effort = _measure_model_only(
+                            log, meta, start_win, end, not decoder_down)
+                    except codex.DecoderUnavailable as e:
+                        waits[row["log"]] = _now_time()
+                        decoder_down = decoder_down or not isinstance(e, codex.DecoderKilled)
+                        if _now_monotonic() >= deadline:
+                            break
+                        continue
+                    except (OSError, ValueError, TypeError, OverflowError):
+                        detected_model = detected_effort = None
+                    else:
+                        resolved_tool = t_tool or resolved_tool
+                eff_model, eff_effort, eff_ultra = _merge_model_meta(
+                    resolved_tool, model, effort, ultracode,
+                    header_model, header_effort, header_saw_effort,
+                    detected_model, detected_effort,
+                )
+                next_model = _model_update_value(resolved_tool, row["model"], eff_model)
+                model_retry.discard(row["log"])
+                with con:
+                    if (
+                        next_model is not None
+                        or (row["effort"] is None and eff_effort is not None)
+                        or (row["ultracode"] is None and eff_ultra is not None)
+                        or (row["tool"] is None and resolved_tool is not None)
+                    ):
+                        con.execute(
+                            """UPDATE metric_agent_runs
+                               SET tool=COALESCE(tool,?),model=COALESCE(?,model),
+                                   effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
+                               WHERE log=?""",
+                            (resolved_tool, next_model, eff_effort, eff_ultra, str(log)),
+                        )
+                    _set_model_retry(con, model_retry)
+            else:
+                if start_win is None:
+                    continue
+                boundaries, owners = (
+                    _review_windows(con, log, start_win, end, ticket_gid=row["ticket_gid"])
+                    if row["kind"] == "review" else ((), ())
+                )
+                detected_model = detected_effort = None
+                try:
+                    measured = measure(log, meta, start_win, end, boundaries, owners, not decoder_down)
+                    tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = measured
+                    detected_model = getattr(measured, "detected_model", None)
+                    detected_effort = getattr(measured, "detected_effort", None)
+                except codex.DecoderUnavailable as e:
+                    # A compressed rollout that could not be decoded now: read it on a later tick, after the others.
+                    # Without a decoder, later compressed rollouts are skipped without another attempt (plain .jsonl ones
+                    # still fill); a decoder killed on this rollout leaves the others their try. A skipped one goes to the
+                    # back too: locating its rollout took time, and the plain ones behind it must get their turn on a
+                    # later tick even when that search uses up the budget.
+                    waits[row["log"]] = _now_time()
+                    decoder_down = decoder_down or not isinstance(e, codex.DecoderKilled)
+                    if _now_monotonic() >= deadline:
+                        break
+                    continue
+                except (OSError, ValueError, TypeError, OverflowError):
+                    tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = None, None, None, (0, 0, 0), {}, None, None
+                resolved_tool = tool or inferred_tool
+                eff_model, eff_effort, eff_ultra = _merge_model_meta(
+                    resolved_tool, model, effort, ultracode,
+                    header_model, header_effort, header_saw_effort,
+                    detected_model, detected_effort,
+                )
+                next_model = _model_update_value(resolved_tool, row["model"], eff_model)
                 if in_subagent:
-                    _apply_subagent_backfill(con, row, tool, tokens, calls, patterns,
-                                             boundaries, owners, shares, sub_calls, sub_tokens)
-                    _set_subagent_retry(con, subagent_retry)
+                    subagent_retry.discard(row["log"])
+                if in_model:
+                    model_retry.discard(row["log"])
+                with con:
+                    if needs_split:
+                        _backfill_split(con, row, tokens, shares)
+                    if in_subagent:
+                        _apply_subagent_backfill(con, row, tool, tokens, calls, patterns,
+                                                 boundaries, owners, shares, sub_calls, sub_tokens)
+                        _set_subagent_retry(con, subagent_retry)
+                    if (needs_split or in_subagent or in_model) and (
+                        next_model is not None
+                        or (row["effort"] is None and eff_effort is not None)
+                        or (row["ultracode"] is None and eff_ultra is not None)
+                        or (row["tool"] is None and resolved_tool is not None)
+                    ):
+                        con.execute(
+                            """UPDATE metric_agent_runs
+                               SET tool=COALESCE(tool,?),model=COALESCE(?,model),
+                                   effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
+                               WHERE log=?""",
+                            (resolved_tool, next_model, eff_effort, eff_ultra, str(log)),
+                        )
+                    if in_model:
+                        _set_model_retry(con, model_retry)
         elif start is None:
             if row["handle"] and runner.running(row["handle"]):
                 continue
@@ -539,9 +810,16 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
                 _review_windows(con, log, start, end, ticket_gid=row["ticket_gid"])
                 if row["kind"] == "review" else ((), ())
             )
+            header_model, header_effort, header_saw_effort = (
+                _header_model_meta(log, tool_hint) if need_header else (None, None, False)
+            )
+            inferred_tool = "codex" if (tool_hint is None and (header_model is not None or header_saw_effort)) else tool_hint
+            detected_model = detected_effort = None
             try:
-                tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = measure(
-                    log, meta, start, end, boundaries, owners)
+                measured = measure(log, meta, start, end, boundaries, owners)
+                tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = measured
+                detected_model = getattr(measured, "detected_model", None)
+                detected_effort = getattr(measured, "detected_effort", None)
             except codex.DecoderUnavailable as e:
                 # zstd is missing, cannot run or was killed: record the run's times now (active time needs no
                 # session) and read its tokens on a later tick, after the others. It does not count toward the
@@ -549,12 +827,19 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
                 waits[row["log"]] = _now_time()
                 retry.add(row["log"])
                 tool = runner.log_session(log, meta)[0]
+                tool_str = tool if isinstance(tool, str) else None
+                resolved_tool = tool_str or inferred_tool
+                eff_model, eff_effort, eff_ultra = _merge_model_meta(
+                    resolved_tool, model, effort, ultracode,
+                    header_model, header_effort, header_saw_effort,
+                    None, None,
+                )
                 with con:
                     con.execute("""UPDATE metric_agent_runs
                                    SET started_at=?,finished_at=?,tool=?,
                                        model=COALESCE(model,?),effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
                                    WHERE log=?""",
-                                (start, end, tool if isinstance(tool, str) else None, model, effort, ultracode, str(log)))
+                                (start, end, resolved_tool, eff_model, eff_effort, eff_ultra, str(log)))
                     _set_retry(con, retry)
                 # Without a decoder the split backfill skips compressed rollouts this tick; a kill on this rollout does
                 # not stop the others.
@@ -566,14 +851,21 @@ def _collect_rows(con, rows, waits, batch, deadline, retry, subagent_retry):
                 # An unreadable retained log still counts toward coverage and must not hold up newer runs.
                 tool, tokens, calls, patterns, shares, sub_calls, sub_tokens = (
                     None, None, None, (0, 0, 0), dict.fromkeys(owners), None, None)
+            resolved_tool = tool or inferred_tool
+            eff_model, eff_effort, eff_ultra = _merge_model_meta(
+                resolved_tool, model, effort, ultracode,
+                header_model, header_effort, header_saw_effort,
+                detected_model, detected_effort,
+            )
+            next_model = _model_update_value(resolved_tool, row["model"], eff_model)
             with con:
                 con.execute("""UPDATE metric_agent_runs SET started_at=?,finished_at=?,tool=?,tokens=?,tool_calls=?,
                                help_calls=?,dev_calls=?,wait_calls=?,input_tokens=?,cache_read_tokens=?,
                                cache_write_tokens=?,output_tokens=?,subagent_calls=?,subagent_tokens=?,
-                               model=COALESCE(model,?),effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
+                               model=COALESCE(?,model),effort=COALESCE(effort,?),ultracode=COALESCE(ultracode,?)
                                WHERE log=?""",
-                            (start, end, tool, _total(tokens), calls, *patterns, *_split(tokens),
-                             sub_calls, sub_tokens, model, effort, ultracode, str(log)))
+                            (start, end, resolved_tool, _total(tokens), calls, *patterns, *_split(tokens),
+                             sub_calls, sub_tokens, next_model, eff_effort, eff_ultra, str(log)))
                 _save_shares(con, log, boundaries, owners, shares)
         else:
             continue
@@ -666,3 +958,74 @@ def _backfill_model_meta(con):
                 updates,
             )
         meta_set(con, MODEL_META_BACKFILL, _now_time())
+
+
+MODEL_TRANSCRIPT_BACKFILL = "model_transcript_backfill"
+
+
+def _backfill_model_transcript(con):
+    """TOOTHPASTE-596, once per DB: list finished runs with model IS NULL in MODEL_RETRY so collect() fills their
+    fallback model/effort from Codex .log headers and retained session transcripts within its batch/budget limits.
+    Runs already in TOKEN_RETRY or SUBAGENT_RETRY are handled when those queues read the session."""
+    if meta_get(con, MODEL_TRANSCRIPT_BACKFILL):
+        return
+    raw_token_retry = set(meta_get(con, TOKEN_RETRY) or [])
+    raw_subagent_retry = set(meta_get(con, SUBAGENT_RETRY) or [])
+    token_retry = (
+        {r["log"] for r in con.execute(RETRY_QUERY) if r["log"] in raw_token_retry}
+        if raw_token_retry else set()
+    )
+    subagent_retry = (
+        {r["log"] for r in con.execute(SUBAGENT_RETRY_QUERY) if r["log"] in raw_subagent_retry}
+        if raw_subagent_retry else set()
+    )
+    rows = con.execute(MODEL_RETRY_QUERY).fetchall()
+    logs: set[str] = set()
+    for row in rows:
+        log_str = row["log"]
+        if log_str in token_retry or log_str in subagent_retry:
+            continue
+        log = Path(log_str)
+        if _start(_meta(log)) is not None or (
+            row["tool"] in (None, "codex") and (log.is_file() or Path(f"{log}.err").is_file())
+        ):
+            logs.add(log_str)
+    with con:
+        _set_model_retry(con, logs | set(meta_get(con, MODEL_RETRY) or []))
+        meta_set(con, MODEL_TRANSCRIPT_BACKFILL, _now_time())
+
+
+CLAUDE_ALIAS_BACKFILL = "claude_alias_model_backfill"
+
+
+def _backfill_claude_alias_models(con):
+    """TOOTHPASTE-604, once per DB: list finished Claude runs recorded with a floating alias
+    (`opus`/`sonnet`/`fable`/`haiku`) in MODEL_RETRY so collect() replaces the alias with the actual
+    runtime version ID from retained session transcripts within its batch/budget limits.
+    Runs without a retained session file keep their existing alias."""
+    if meta_get(con, CLAUDE_ALIAS_BACKFILL):
+        return
+    raw_token_retry = set(meta_get(con, TOKEN_RETRY) or [])
+    raw_subagent_retry = set(meta_get(con, SUBAGENT_RETRY) or [])
+    token_retry = (
+        {r["log"] for r in con.execute(RETRY_QUERY) if r["log"] in raw_token_retry}
+        if raw_token_retry else set()
+    )
+    subagent_retry = (
+        {r["log"] for r in con.execute(SUBAGENT_RETRY_QUERY) if r["log"] in raw_subagent_retry}
+        if raw_subagent_retry else set()
+    )
+    rows = con.execute(
+        f"SELECT log FROM metric_agent_runs "
+        f"WHERE finished_at>0 AND tool='claude' AND model IN ({_CLAUDE_ALIASES_SQL})"
+    ).fetchall()
+    logs: set[str] = set()
+    for row in rows:
+        log_str = row["log"]
+        if log_str in token_retry or log_str in subagent_retry:
+            continue
+        if _start(_meta(Path(log_str))) is not None:
+            logs.add(log_str)
+    with con:
+        _set_model_retry(con, logs | set(meta_get(con, MODEL_RETRY) or []))
+        meta_set(con, CLAUDE_ALIAS_BACKFILL, _now_time())

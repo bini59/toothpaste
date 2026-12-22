@@ -10646,6 +10646,7 @@ impl DesktopShell {
         self.model_eval_state.live_response = None;
         self.model_eval_state.live_error = None;
         self.model_eval_state.live_selected_override = None;
+        self.model_eval_state.live_low_sample_expanded = None;
         self.model_eval_state.hovered_model_key = None;
         self.fetch_model_eval_live(cx);
     }
@@ -10662,6 +10663,7 @@ impl DesktopShell {
         self.model_eval_state.live_response = None;
         self.model_eval_state.live_error = None;
         self.model_eval_state.live_selected_override = None;
+        self.model_eval_state.live_low_sample_expanded = None;
         self.model_eval_state.hovered_model_key = None;
         self.fetch_model_eval_live(cx);
     }

@@ -27,6 +27,7 @@ from .config_schema import (  # noqa: F401
     AGENT_ROLES,
     AGENTS,
     CHECK_KEYS,
+    CLAUDE_MODEL_ALIASES,
     CLAUDE_MODELS,
     DEFAULT_MAP,
     DEFAULT_SETTINGS,
@@ -45,6 +46,7 @@ from .config_schema import (  # noqa: F401
     ConfigError,
     _models_cache,
     _models_lock,
+    claude_models,
     clear_models_cache,
     codex_models,
 )
@@ -87,7 +89,7 @@ from .storage.settings_backup import BACKUP_KEEP  # noqa: F401
 
 def agent_models(*, refresh: bool = False) -> dict:
     """Model choices per agent tool for the 설정 page (id, name, efforts, default_effort)."""
-    return config_schema.agent_models(refresh=refresh, codex_loader=codex_models)
+    return config_schema.agent_models(refresh=refresh, codex_loader=codex_models, claude_loader=claude_models)
 
 
 def agent_models_state(*, refresh: bool = False) -> dict:
