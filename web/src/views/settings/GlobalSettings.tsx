@@ -189,10 +189,20 @@ function GlobalEditor({ c, section, onReload }: { c: ConfigState; section: strin
   const { models: agentModels, neonReason: agyNeonReason, loading: modelsLoading, error: modelsErr } = useAgentModels(shown === "agents");
   const role = (r: Role, title: string, desc: React.ReactNode, children: React.ReactNode) => (
     <Section title={title} desc={desc}>
-      <AgentFields key={r + (d.agents?.[r]?.tool || d.agent)} a={d.agents?.[r] || {}} c={c} accounts={accounts}
-        agentModels={agentModels} modelsLoading={modelsLoading} modelsError={modelsErr} agyNeonReason={agyNeonReason}
+      <AgentFields
+        key={r}
+        a={d.agents?.[r] || {}}
+        c={c}
+        accounts={accounts}
+        agentModels={agentModels}
+        modelsLoading={modelsLoading}
+        modelsError={modelsErr}
+        agyNeonReason={agyNeonReason}
         inherit={{ label: "기본 도구", tool: d.agent }}
-        onChange={(v) => set((x) => { const n = { ...(x.agents || {}) }; if (v) n[r] = v; else delete n[r]; x.agents = n; })} />
+        allowPool={r === "work" || r === "review"}
+        poolRoleLabel={r === "review" ? "리뷰" : "작업"}
+        onChange={(v) => set((x) => { const n = { ...(x.agents || {}) }; if (v) n[r] = v; else delete n[r]; x.agents = n; })}
+      />
       {children}
     </Section>
   );

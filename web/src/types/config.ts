@@ -39,12 +39,38 @@ interface RepoLink {
   role: string | null;
   default: boolean;
 }
+export type AgentMode = "single" | "pool";
+export interface AgentPoolItem {
+  tool: string;
+  model?: string | null;
+  effort?: string | null;
+  ultracode?: boolean | null;
+}
 export interface AgentConf {
   tool?: string | null;
   model?: string | null;
   effort?: string | null;
   ultracode?: boolean | null;
+  mode?: AgentMode | null;
+  pool?: AgentPoolItem[] | null;
 }
+interface AgentPreviewPoolItem {
+  tool: string;
+  model: string | null;
+  effort: string | null;
+  ultracode: boolean;
+  effort_source: "pool" | "model" | "cli";
+  label: string;
+}
+export type AgentPreviewField = "tool" | "model" | "effort" | "ultracode";
+export type AgentPreviewSource = "repo" | "role" | "global" | "cli" | "model";
+interface AgentPreviewResolution {
+  values: Record<AgentPreviewField, string | boolean | null>;
+  sources: Record<AgentPreviewField, AgentPreviewSource>;
+  mode?: "pool";
+  pool?: AgentPreviewPoolItem[];
+}
+export type AgentPreviewResponse = Partial<Record<"work" | "review" | "check" | "chat", AgentPreviewResolution>>;
 export interface AgentFallbackConf {
   enabled: boolean;
   order: string[];

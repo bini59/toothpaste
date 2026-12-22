@@ -350,6 +350,14 @@ impl DesktopShell {
             return;
         }
         let draft = self.global_settings_state.effective_draft(cx);
+        let pool_errs = draft.validate_agent_pools(&cfg.agents);
+        if !pool_errs.is_empty() {
+            self.global_settings_state
+                .save_flow
+                .fail_validation(pool_errs);
+            cx.notify();
+            return;
+        }
         let d_val = serde_json::to_value(&draft).unwrap_or_default();
         let o_val = serde_json::to_value(&cfg.config.global).unwrap_or_default();
         let diff = diff_json_object(&d_val, &o_val);

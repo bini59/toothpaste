@@ -5305,6 +5305,7 @@ mod tests {
                 model: Some("sonnet".to_string()),
                 effort: Some("medium".to_string()),
                 ultracode: None,
+                ..AgentConf::default()
             },
         );
 
@@ -5326,6 +5327,7 @@ mod tests {
             model: Some("gpt-5.4".to_string()),
             effort: Some("high".to_string()),
             ultracode: None,
+            ..AgentConf::default()
         };
         state
             .drafts
@@ -5362,6 +5364,7 @@ mod tests {
                 model: Some("neon".to_string()),
                 effort: Some("high".to_string()),
                 ultracode: None,
+                ..AgentConf::default()
             }),
             effective_agent: Some(ChatEffectiveAgent {
                 tool: "agy".to_string(),

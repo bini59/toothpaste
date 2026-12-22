@@ -27,7 +27,8 @@ pub mod usage;
 pub const TP_CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use automations::{
-    AgentConf, BUILDER_CREATE_EXAMPLES, BUILDER_EDIT_EXAMPLES, DEFAULT_ROUTINE_TIMEOUT_MIN,
+    AGENT_MODE_POOL, AGENT_MODE_SINGLE, AGENT_POOL_ROLES, AgentConf, AgentPoolEntry,
+    BUILDER_CREATE_EXAMPLES, BUILDER_EDIT_EXAMPLES, DEFAULT_ROUTINE_TIMEOUT_MIN,
     DEFAULT_ROUTINE_TIMEZONE, MAX_ROUTINE_DESC_LEN, MAX_ROUTINE_INTERVAL_MIN, MAX_ROUTINE_NAME_LEN,
     MAX_ROUTINE_PROMPT_LEN, Routine, RoutineBuilderApplyResponse, RoutineBuilderBusy,
     RoutineBuilderChat, RoutineBuilderCreateResponse, RoutineBuilderMessage,
@@ -38,8 +39,8 @@ pub use automations::{
     RoutineRunTokens, RoutineRunTrigger, RoutineRunsResponse, RoutineScheduleKind,
     RoutineScheduleSpec, RoutineStats, RoutineUpdatePayload, RoutinesResponse, WEEKDAY_LABELS,
     describe_cron_korean, format_duration_korean, format_routine_schedule,
-    format_routine_schedule_preview, parse_hhmm, routine_target_label, strip_routine_draft_fences,
-    validate_cron_expr, validate_routine_draft,
+    format_routine_schedule_preview, parse_hhmm, role_supports_agent_pool, routine_target_label,
+    strip_routine_draft_fences, validate_cron_expr, validate_routine_draft,
 };
 pub use board::{
     BLOCKED_STAGES, BOARD_COLUMNS, BoardColumnData, BoardColumnId, BoardColumnSpec, BoardItem,

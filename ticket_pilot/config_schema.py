@@ -41,6 +41,9 @@ AGENT_EFFORTS: dict[str, tuple[str, ...]] = {
     "agy": ("low", "medium", "high", "xhigh", "max"),
 }
 AGENT_KEYS = {"tool", "model", "effort", "ultracode"}
+AGENT_MODES = config_io.AGENT_MODES
+AGENT_POOL_ROLES = config_io.AGENT_POOL_ROLES
+AGENT_ROLE_KEYS = AGENT_KEYS | {"mode", "pool"}
 AGENT_ROLES = ("work", "review", "check", "chat")  # global.agents cards (runner.resolve role)
 # claude has no model list command (and tp must not use its OAuth token): the aliases `claude --model` takes
 CLAUDE_MODELS = [{"id": "opus", "name": "Opus (최신)"}, {"id": "sonnet", "name": "Sonnet (최신)"},

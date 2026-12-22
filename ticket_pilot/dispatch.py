@@ -1,6 +1,7 @@
 """Select queued work and start or resume its agent."""
 from __future__ import annotations
 
+import json
 import os
 from http.client import HTTPException
 from itertools import count
@@ -247,17 +248,23 @@ def _dispatch(con, dry_run, log, only):
             continue
         agent = R.repo_extra(repo["repo"]).get("agent")
         primary_tool = R.resolve(agent)["tool"]
-        fb = agent_fallback.select_provider(con, primary_tool)
-        if fb.exhausted:
+        sel = agent_fallback.select_agent(
+            con,
+            conf=agent,
+            role="work",
+            primary_tool=primary_tool,
+        )
+        if sel.exhausted:
             wait_msg = f"{t['key']}: 모든 에이전트 제공사가 한도에 도달했어요"
-            if fb.earliest_reset:
-                wait_msg += f" (가장 빠른 복귀 시각: {fb.earliest_reset})"
+            if sel.earliest_reset:
+                wait_msg += f" (가장 빠른 복귀 시각: {sel.earliest_reset})"
             log(wait_msg)
             event(con, "agent_fallback_exhausted", wait_msg, t["gid"],
-                  data={"repo": repo["repo"], "earliest_reset": fb.earliest_reset, "reason": fb.reason})
+                  data={"repo": repo["repo"], "earliest_reset": sel.earliest_reset, "reason": sel.reason})
             con.commit()
             continue
-        launch_agent = {"tool": fb.provider} if fb.switched and fb.provider else agent
+        launch_agent = sel.agent
+        pinned_agent_json = json.dumps(sel.agent, ensure_ascii=False) if sel.from_pool and sel.agent else None
         if existing is None:
             existing = R.worktrees(repo_paths(con))
         wt = None
@@ -311,18 +318,35 @@ def _dispatch(con, dry_run, log, only):
                 con, t, repo,
                 wt | {"workspaceStatus": WorkspaceStatus.IN_PROGRESS, "comment": f"{t['key']} {t['name']}"[:120]},
                 handle, RunOrigin.DISPATCH,
+                agent_json=pinned_agent_json,
             )
             con.execute("DELETE FROM meta WHERE k=?", (f"dispatch_pending:{wt['path']}",))
-            if fb.switched and fb.provider:
-                meta_set(con, f"run_fallback_tried:{run_id}", [primary_tool, fb.provider])
+            if sel.switched and sel.tool:
+                switched_from = sel.switched_from or primary_tool
+                meta_set(con, f"run_fallback_tried:{run_id}", [switched_from, sel.tool])
                 agent_fallback.record_fallback_event(
-                    con, primary_tool, fb.provider, fb.reason or "preflight",
+                    con, switched_from, sel.tool, sel.reason or "preflight",
                     scope="dispatch", ticket_gid=t["gid"], run_id=run_id,
                     extra={"repo": repo["repo"]},
                 )
+            resolved_launch = R.resolve(launch_agent)
+            dispatch_data = {
+                "repo": repo["repo"],
+                "worktree": worktree_name,
+                "branch": wt.get("branch"),
+                "base": base,
+                "agent": {
+                    "tool": resolved_launch["tool"],
+                    "model": resolved_launch["model"],
+                    "effort": resolved_launch["effort"],
+                    "ultracode": resolved_launch["ultracode"],
+                },
+            }
+            if sel.from_pool:
+                dispatch_data["from_pool"] = True
             event(con, "dispatch", f"{t['key']} -> {repo['repo']}/{worktree_name} ({description}, "
                                    f"{wt['branch']}{'; ' + prep if prep else ''})", t["gid"],
-                  run_id=run_id, data={"repo": repo["repo"], "worktree": worktree_name, "branch": wt.get("branch"), "base": base})
+                  run_id=run_id, data=dispatch_data)
         restage(con, ticket_gid=t["gid"])
         con.commit()
         if not adopt:

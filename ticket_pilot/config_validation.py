@@ -8,7 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import antigravity, lan, notion, notion_stages, notion_tickets, skills
-from .agent_env import resolve_with_sources
+from .agent_env import format_agent, normalize_pool_item, pool_candidates, resolve_with_sources
 from .gardener import common as gardener
 from .storage import config_io
 from .storage import migrations
@@ -23,6 +23,9 @@ from .config_schema import (
     AGENT_KEYS,
     AGENT_MAX_TOKENS_MAX,
     AGENT_MAX_TOOL_CALLS_MAX,
+    AGENT_MODES,
+    AGENT_POOL_ROLES,
+    AGENT_ROLE_KEYS,
     AGENT_ROLES,
     CHECK_KEYS,
     DEPLOY_KEYS,
@@ -56,37 +59,114 @@ def _need(err: list[str], ok, path: str, msg: str) -> None:
         err.append(f"{path}: {msg}")
 
 
-def _agent_conf_errors(path, ag, inherit, *, models=None, models_loader=None) -> list[str]:
-    """Validate one repo or role agent card against its effective tool."""
-    if ag is None or ag == {}:
-        return []
-    if not isinstance(ag, dict):
-        return [f"{path}: {{tool, model, effort, ultracode}} 객체여야 해요"]
-
+def _agent_item_errors(path: str, ag: dict, tool, *, require_tool: bool = False, catalog=None) -> list[str]:
+    """Validate {tool, model, effort, ultracode} fields for one agent entry."""
     err = []
 
     def need(ok, key, msg):
         if not ok:
             err.append(f"{key}: {msg}")
 
-    tool = ag.get("tool") or inherit
+    if require_tool:
+        need(ag.get("tool") in AGENTS, f"{path}.tool", f"{', '.join(AGENTS)} 중 하나여야 해요 (필수)")
+    else:
+        need(ag.get("tool") in (None, *AGENTS), f"{path}.tool", f"{', '.join(AGENTS)} 중 하나여야 해요")
     model = ag.get("model")
-    extra = set(ag) - AGENT_KEYS
-    need(not extra, path, f"알 수 없는 키 {', '.join(sorted(extra))}")
-    need(ag.get("tool") in (None, *AGENTS), f"{path}.tool", f"{', '.join(AGENTS)} 중 하나여야 해요")
     need(model is None or (isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9._:/\[\]-]+", model) is not None),
          f"{path}.model", "모델 이름은 영문, 숫자, . _ : / - [ ] 만 써요")
     levels = ()
     known = None
     if tool in AGENTS:
-        catalog = (agent_models if models_loader is None else models_loader)() if models is None else models
-        known = next((m for m in catalog.get(tool, []) if m["id"] == model), None)
+        known = next((m for m in (catalog or {}).get(tool, []) if m["id"] == model), None)
         pinned = antigravity.pinned_effort(model) if tool == "agy" else None
         levels = (pinned,) if pinned else (known or {}).get("efforts") or AGENT_EFFORTS[tool]
     need(ag.get("effort") is None or ag["effort"] in levels, f"{path}.effort",
          f"{tool}{' ' + model if known and model else ''}: {', '.join(levels)} 중 하나여야 해요")
-    need(ag.get("ultracode") in (None, True, False), f"{path}.ultracode", "true/false여야 해요")
-    need(not ag.get("ultracode") or tool == "claude", f"{path}.ultracode", "claude에서만 켤 수 있어요")
+    ultracode = ag.get("ultracode")
+    need(ultracode is None or isinstance(ultracode, bool), f"{path}.ultracode", "true/false여야 해요")
+    need(not ultracode or tool == "claude", f"{path}.ultracode", "claude에서만 켤 수 있어요")
+    return err
+
+
+def _agent_pool_errors(path: str, mode, pool, *, get_catalog) -> list[str]:
+    """Validate optional mode='single'|'pool' and pool[] candidate list on pool-capable role cards."""
+    err = []
+    if mode not in (None, *AGENT_MODES):
+        err.append(f"{path}.mode: {', '.join(AGENT_MODES)} 중 하나여야 해요")
+    if pool is None:
+        if mode == "pool":
+            err.append(f"{path}.pool: pool 모드에서는 1개 이상의 후보가 필요해요")
+        return err
+    if not isinstance(pool, list):
+        err.append(f"{path}.pool: 후보 목록(배열)이어야 해요")
+        return err
+    if mode == "pool" and not pool:
+        err.append(f"{path}.pool: pool 모드에서는 1개 이상의 후보가 필요해요")
+        return err
+
+    seen: dict[tuple[str, str | None, str | None, bool], int] = {}
+    for idx, item in enumerate(pool):
+        item_path = f"{path}.pool[{idx}]"
+        if not isinstance(item, dict):
+            err.append(f"{item_path}: {{tool, model, effort, ultracode}} 객체여야 해요")
+            continue
+        extra = set(item) - AGENT_KEYS
+        if extra:
+            msg = f"알 수 없는 키 {', '.join(sorted(extra))}"
+            if "weight" in extra:
+                msg += " (균등 랜덤 전용이라 가중치는 지원하지 않아요)"
+            err.append(f"{item_path}: {msg}")
+        item_tool = item.get("tool")
+        catalog = get_catalog() if item_tool in AGENTS else None
+        item_err = _agent_item_errors(item_path, item, item_tool, require_tool=True, catalog=catalog)
+        err.extend(item_err)
+        if not item_err and item_tool in AGENTS:
+            norm = normalize_pool_item(item)
+            norm_effort = norm["effort"]
+            if item_tool == "agy" and norm_effort is None:
+                norm_effort = antigravity.pinned_effort(norm["model"])
+            key = (item_tool, norm["model"], norm_effort, bool(norm["ultracode"]))
+            if key in seen:
+                err.append(f"{item_path}: pool[{seen[key]}]와 동일한 (tool, model, effort, ultracode) 조합이 중복돼 있어요")
+            else:
+                seen[key] = idx
+    return err
+
+
+def _agent_conf_errors(path, ag, inherit, *, models=None, models_loader=None, allow_pool: bool = False) -> list[str]:
+    """Validate one repo or role agent card against its effective tool."""
+    if ag is None or ag == {}:
+        return []
+    if not isinstance(ag, dict):
+        keys_label = "tool, model, effort, ultracode, mode?, pool?" if allow_pool else "tool, model, effort, ultracode"
+        return [f"{path}: {{{keys_label}}} 객체여야 해요"]
+
+    err = []
+    allowed = AGENT_ROLE_KEYS if allow_pool else AGENT_KEYS
+    extra = set(ag) - allowed
+    if not allow_pool:
+        for pool_key in ("mode", "pool"):
+            if pool_key in extra:
+                extra.discard(pool_key)
+                err.append(f"{path}.{pool_key}: 전역 {', '.join(AGENT_POOL_ROLES)} 역할에서만 사용할 수 있어요")
+    if extra:
+        err.append(f"{path}: 알 수 없는 키 {', '.join(sorted(extra))}")
+
+    catalog_loaded = models is not None
+    catalog_cache = models
+
+    def get_catalog():
+        nonlocal catalog_loaded, catalog_cache
+        if not catalog_loaded:
+            catalog_cache = (agent_models if models_loader is None else models_loader)()
+            catalog_loaded = True
+        return catalog_cache
+
+    tool = ag.get("tool") or inherit
+    catalog = get_catalog() if tool in AGENTS else None
+    err.extend(_agent_item_errors(path, ag, tool, catalog=catalog))
+    if allow_pool:
+        err.extend(_agent_pool_errors(path, ag.get("mode"), ag.get("pool"), get_catalog=get_catalog))
     return err
 
 
@@ -102,8 +182,13 @@ def _validate_global(st: dict, pm: dict, err: list[str], *, models_loader=None) 
     if isinstance(ags, dict):
         need(not set(ags) - set(AGENT_ROLES), "global.agents", f"{', '.join(AGENT_ROLES)} 만 써요")
         for role in AGENT_ROLES:
-            err.extend(_agent_conf_errors(f"global.agents.{role}", ags.get(role), st.get("agent"),
-                                          models_loader=models_loader))
+            err.extend(_agent_conf_errors(
+                f"global.agents.{role}",
+                ags.get(role),
+                st.get("agent"),
+                models_loader=models_loader,
+                allow_pool=role in AGENT_POOL_ROLES,
+            ))
     else:
         err.append(f"global.agents: {{{', '.join(AGENT_ROLES)}}} 객체여야 해요")
         ags = {}
@@ -491,7 +576,13 @@ def preview_agents(body) -> dict:
         models = {"codex": copy.deepcopy(_models_cache["codex"])}
     errors = []
     for role, card in cards.items():
-        errors.extend(_agent_conf_errors(f"global.agents.{role}", card, st["agent"], models=models))
+        errors.extend(_agent_conf_errors(
+            f"global.agents.{role}",
+            card,
+            st["agent"],
+            models=models,
+            allow_pool=role in AGENT_POOL_ROLES,
+        ))
     if errors:
         raise ConfigError(errors)
     work_tool = resolve_with_sources(None, "work", st)[0]["tool"]
@@ -506,5 +597,24 @@ def preview_agents(body) -> dict:
         if values["tool"] == "agy" and not values["effort"]:
             if pinned := antigravity.pinned_effort(values["model"]):
                 values["effort"], sources["effort"] = pinned, "model"
-        result[role] = {"values": values, "sources": sources}
+        entry: dict = {"values": values, "sources": sources}
+        candidates = pool_candidates(repo, role, st)
+        if candidates:
+            pool_out = []
+            for item in candidates:
+                effort = item["effort"]
+                effort_source = "pool" if effort else "cli"
+                if item["tool"] == "agy" and not effort:
+                    if pinned := antigravity.pinned_effort(item["model"]):
+                        effort, effort_source = pinned, "model"
+                resolved_item = {
+                    **item,
+                    "effort": effort,
+                    "effort_source": effort_source,
+                }
+                resolved_item["label"] = format_agent(resolved_item)
+                pool_out.append(resolved_item)
+            entry["mode"] = "pool"
+            entry["pool"] = pool_out
+        result[role] = entry
     return result
