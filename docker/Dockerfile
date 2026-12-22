@@ -22,7 +22,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
  && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
-    python3 git ca-certificates curl gnupg openssh-client procps zstd \
+    python3 python3-venv git ca-certificates curl gnupg openssh-client procps zstd \
     build-essential pkg-config libssl-dev \
     libxkbcommon-dev libxkbcommon-x11-dev \
     libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
@@ -48,6 +48,25 @@ RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/rustup-in
 RUN --mount=type=cache,target=/root/.npm \
     corepack enable \
  && npm install -g --no-audit --no-fund @anthropic-ai/claude-code @openai/codex
+
+# Python lint/typecheck tools pinned in pyproject.toml [dependency-groups].dev.
+# Installed outside /home/node so mounting an existing tp-home volume never hides them:
+# ruff lives in /opt/py-dev (symlinked to /usr/local/bin/ruff), and pyright uses the
+# image's Node 24 runtime directly (no runtime download, works on both amd64 and arm64).
+COPY pyproject.toml /tmp/pyproject.toml
+RUN --mount=type=cache,target=/root/.cache/pip \
+    --mount=type=cache,target=/root/.npm \
+    set -eux; \
+    RUFF_VER="$(python3 -c 'import tomllib; deps = tomllib.load(open("/tmp/pyproject.toml", "rb"))["dependency-groups"]["dev"]; m = [d.split("==", 1)[1] for d in deps if d.startswith("ruff==")]; assert len(m) == 1, m; print(m[0])')"; \
+    PYRIGHT_VER="$(python3 -c 'import tomllib; deps = tomllib.load(open("/tmp/pyproject.toml", "rb"))["dependency-groups"]["dev"]; m = [d.split("==", 1)[1] for d in deps if d.startswith("pyright==")]; assert len(m) == 1, m; print(m[0])')"; \
+    python3 -m venv /opt/py-dev; \
+    /opt/py-dev/bin/pip install --disable-pip-version-check "ruff==${RUFF_VER}"; \
+    chmod -R a+rX /opt/py-dev; \
+    ln -sf /opt/py-dev/bin/ruff /usr/local/bin/ruff; \
+    npm install -g --no-audit --no-fund "pyright@${PYRIGHT_VER}"; \
+    rm -f /tmp/pyproject.toml; \
+    ruff --version; \
+    pyright --version
 
 # the image's non-root user is node (uid 1000); the volumes take these folders' owner when they are first created.
 # tp mode docker (TP-165, docker/compose.override.yaml) builds with the host user's uid/gid and home path, so the

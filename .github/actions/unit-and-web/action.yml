@@ -1,5 +1,5 @@
 name: Unit and web checks
-description: Run the Python unit suite, ruff/pyright checks, and web build/check in parallel.
+description: Run Python unit tests on all OSes, and also run ruff/pyright and web build/check/e2e in parallel on Linux.
 runs:
   using: composite
   steps:
@@ -7,11 +7,13 @@ runs:
       with:
         python-version: "3.12"
     - uses: actions/setup-node@v4
+      if: runner.os == 'Linux'
       with:
         node-version: "24"  # runs the .ts check directly
         cache: npm
         cache-dependency-path: web/package-lock.json
     - name: Cache Python dev tools
+      if: runner.os == 'Linux'
       uses: actions/cache@v4
       with:
         path: |
@@ -19,6 +21,7 @@ runs:
           ~/.cache/pyright-python
         key: py-dev-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pyproject.toml') }}
     - name: Install Python dev tools (ruff, pyright)
+      if: runner.os == 'Linux'
       shell: bash
       run: |
         python3 -m venv "$RUNNER_TEMP/py-dev"
@@ -27,6 +30,7 @@ runs:
         echo "$RUNNER_TEMP/py-dev/bin" >> "$GITHUB_PATH"
     - name: Cache web/node_modules
       id: web-node-modules
+      if: runner.os == 'Linux'
       uses: actions/cache@v4
       with:
         path: web/node_modules
@@ -45,12 +49,18 @@ runs:
         mkdir -p "$RUNNER_TEMP/site"
         echo 'import socket; socket.getfqdn = lambda name="": name or socket.gethostname()' > "$RUNNER_TEMP/site/sitecustomize.py"
         echo "PYTHONPATH=$RUNNER_TEMP/site" >> "$GITHUB_ENV"
-    - name: Run Python unit tests, lint/type checks, and web checks in parallel
+    - name: Run checks (Python unit + lint/type + web on Linux; Python unit only on other OSes)
       shell: bash
       env:
         WEB_CACHE_HIT: ${{ steps.web-node-modules.outputs.cache-hit }}
         RUNNER_OS: ${{ runner.os }}
       run: |
+        if [ "$RUNNER_OS" != "Linux" ]; then
+          echo "Non-Linux runner ($RUNNER_OS): running Python unit tests only (skipping OS-independent lint/type/web checks)."
+          python3 scripts/run_unit_tests.py
+          exit 0
+        fi
+
         (
           set -e
           cd web
@@ -62,10 +72,8 @@ runs:
           fi
           npm run build
           npm run check
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            npx playwright install --with-deps chromium
-            npm run e2e
-          fi
+          npx playwright install --with-deps chromium
+          npm run e2e
           echo "web: $(($(date +%s)-t0))s"
         ) >"$RUNNER_TEMP/web.log" 2>&1 &
         web_pid=$!
