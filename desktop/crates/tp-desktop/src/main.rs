@@ -6,6 +6,7 @@ mod automations_view;
 mod blocked_view;
 mod board_view;
 mod chat_view;
+mod clarify_card;
 mod command_palette;
 mod compat_banner;
 mod gardener_view;
