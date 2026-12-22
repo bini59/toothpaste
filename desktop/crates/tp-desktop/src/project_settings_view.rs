@@ -568,6 +568,21 @@ impl ProjectSettingsState {
         self.notion_error = None;
     }
 
+    /// Replace `project_draft.notion` and atomically sync the `notion_contains_text`
+    /// input widget with `next.contains_text` (clearing it when empty or `None`)
+    /// so stale text cannot leak into the new Notion filter draft.
+    pub fn set_notion_draft(
+        &mut self,
+        next: Option<NotionFilters>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let contains = apply_notion_draft_reset(&mut self.project_draft.notion, next);
+        self.inputs
+            .notion_contains_text
+            .update(cx, |s, cx| s.set_value(contains, window, cx));
+    }
+
     pub fn effective_project_draft(&self, cx: &App) -> ProjectConf {
         let mut d = self.project_draft.clone();
         if self.project_synced {
@@ -1172,20 +1187,16 @@ fn render_project_source_section(
                     }
                     if s_val == "notion" {
                         if this.project_settings_state.project_draft.notion.is_none() {
-                            this.project_settings_state.project_draft.notion =
-                                Some(NotionFilters::empty());
-                            this.project_settings_state
-                                .inputs
-                                .notion_contains_text
-                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.project_settings_state.set_notion_draft(
+                                Some(NotionFilters::empty()),
+                                window,
+                                cx,
+                            );
                         }
                         this.load_notion_accounts(cx);
                     } else {
-                        this.project_settings_state.project_draft.notion = None;
                         this.project_settings_state
-                            .inputs
-                            .notion_contains_text
-                            .update(cx, |s, cx| s.set_value("", window, cx));
+                            .set_notion_draft(None, window, cx);
                     }
                     cx.notify();
                 }))
@@ -1276,11 +1287,8 @@ fn render_project_source_section(
                         btn.on_click(cx.listener(move |this, _, window, cx| {
                             let mut next = NotionFilters::empty();
                             next.connection_id = cid.clone();
-                            this.project_settings_state.project_draft.notion = Some(next);
                             this.project_settings_state
-                                .inputs
-                                .notion_contains_text
-                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                .set_notion_draft(Some(next), window, cx);
                             this.project_settings_state.notion_sources.clear();
                             this.project_settings_state.notion_people.clear();
                             this.project_settings_state.notion_properties.clear();
@@ -1313,11 +1321,8 @@ fn render_project_source_section(
                             let mut next = NotionFilters::empty();
                             next.connection_id = cid.clone();
                             next.data_source_id = ds_id.clone();
-                            this.project_settings_state.project_draft.notion = Some(next);
                             this.project_settings_state
-                                .inputs
-                                .notion_contains_text
-                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                .set_notion_draft(Some(next), window, cx);
                             this.project_settings_state.notion_properties.clear();
                             this.project_settings_state.notion_preview = None;
                             this.project_settings_state.notion_error = None;
@@ -2048,14 +2053,10 @@ fn render_repo_agent_section(
                     .label(a.clone());
                 let btn = if sel { btn.primary() } else { btn.secondary() };
                 btn.on_click(cx.listener(move |this, _, _, cx| {
-                    let entry = this
-                        .project_settings_state
-                        .repo_draft
-                        .agent
-                        .get_or_insert_with(AgentConf::default);
-                    entry.tool = Some(tool_val.clone());
-                    entry.model = None;
-                    entry.effort = None;
+                    apply_repo_agent_tool_change(
+                        &mut this.project_settings_state.repo_draft.agent,
+                        tool_val.clone(),
+                    );
                     cx.notify();
                 }))
             }))
@@ -2782,6 +2783,25 @@ fn render_repo_deploy_section(
     .into_any_element()
 }
 
+fn apply_repo_agent_tool_change(agent: &mut Option<AgentConf>, tool: String) {
+    let entry = agent.get_or_insert_with(AgentConf::default);
+    entry.tool = Some(tool);
+    entry.model = None;
+    entry.effort = None;
+}
+
+fn apply_notion_draft_reset(
+    slot: &mut Option<NotionFilters>,
+    next: Option<NotionFilters>,
+) -> String {
+    let contains = next
+        .as_ref()
+        .and_then(|n| n.contains_text.clone())
+        .unwrap_or_default();
+    *slot = next;
+    contains
+}
+
 fn garden_input_values(garden: Option<&RepoGardenConf>) -> [String; 3] {
     let Some(g) = garden else {
         return [String::new(), String::new(), String::new()];
@@ -2927,5 +2947,46 @@ mod tests {
         assert_eq!(draft.checks.len(), 1);
         assert_eq!(draft.checks[0].off, Some(true));
         assert_eq!(derive_check_mode(draft.ci, &draft.checks), CheckMode::None);
+    }
+
+    #[test]
+    fn repo_agent_tool_change_clears_model_and_effort() {
+        let mut agent = Some(AgentConf {
+            tool: Some("claude".to_string()),
+            model: Some("sonnet".to_string()),
+            effort: Some("high".to_string()),
+            ..AgentConf::default()
+        });
+        apply_repo_agent_tool_change(&mut agent, "codex".to_string());
+        let updated = agent.expect("agent conf should remain populated");
+        assert_eq!(updated.tool.as_deref(), Some("codex"));
+        assert!(updated.model.is_none());
+        assert!(updated.effort.is_none());
+    }
+
+    #[test]
+    fn resetting_notion_draft_clears_contains_text_input() {
+        let mut slot = Some(NotionFilters {
+            connection_id: "conn-1".to_string(),
+            data_source_id: "ds-1".to_string(),
+            contains_property: Some("Title".to_string()),
+            contains_text: Some("TP-".to_string()),
+            ..NotionFilters::empty()
+        });
+
+        // Switching connection/data source clears contains_text and returns empty widget value.
+        let mut next = NotionFilters::empty();
+        next.connection_id = "conn-2".to_string();
+        let widget_val = apply_notion_draft_reset(&mut slot, Some(next));
+        assert_eq!(widget_val, "");
+        assert_eq!(
+            slot.as_ref().and_then(|n| n.contains_text.as_deref()),
+            None
+        );
+
+        // Switching source away from Notion clears both slot and widget value.
+        let cleared_val = apply_notion_draft_reset(&mut slot, None);
+        assert_eq!(cleared_val, "");
+        assert!(slot.is_none());
     }
 }
