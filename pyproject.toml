@@ -69,6 +69,7 @@ strict = [
   "ticket_pilot/milestone_state.py",
   "ticket_pilot/mode_agents.py",
   "ticket_pilot/mode_env.py",
+  "ticket_pilot/model_eval_live.py",
   "ticket_pilot/observability.py",
   "ticket_pilot/proc.py",
   "ticket_pilot/project_layout.py",
