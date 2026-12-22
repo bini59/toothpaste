@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import copy
 import json
+import math
+import os
 import shutil
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 from . import antigravity
 from .agent_env import agent_path
@@ -42,12 +45,13 @@ AGENT_EFFORTS: dict[str, tuple[str, ...]] = {
 }
 AGENT_KEYS = {"tool", "model", "effort", "ultracode"}
 AGENT_ROLES = ("work", "review", "check", "chat")  # global.agents cards (runner.resolve role)
-# claude has no model list command (and tp must not use its OAuth token): the aliases `claude --model` takes
+# Fallback aliases when Claude Code's local model-catalog cache is absent or unreadable.
 CLAUDE_MODELS = [{"id": "opus", "name": "Opus (최신)"}, {"id": "sonnet", "name": "Sonnet (최신)"},
                  {"id": "fable", "name": "Fable (최신)"}, {"id": "haiku", "name": "Haiku (최신)"}]
+CLAUDE_MODEL_ALIASES = frozenset(m["id"] for m in CLAUDE_MODELS)
 MODELS_TTL_S = 600
 _models_lock = threading.Lock()
-_models_cache: dict = {"at": 0.0, "codex": []}
+_models_cache: dict = {"at": 0.0, "codex": [], "claude_at": 0.0, "claude_dir": "", "claude": []}
 
 # need a dashboard restart: shown read-only on the 설정 page (the CLI can still change them)
 READ_ONLY = ("dashboard_port", "asana_keychain_service")
@@ -75,9 +79,169 @@ class ConfigError(SystemExit):
 
 
 def clear_models_cache() -> None:
-    """Clear the cached codex model catalog."""
+    """Clear the cached codex and claude model catalogs."""
     with _models_lock:
-        _models_cache.update(at=0.0, codex=[])
+        _models_cache.update(at=0.0, codex=[], claude_at=0.0, claude_dir="", claude=[])
+
+
+def _fallback_claude_models() -> list[dict]:
+    return [m | {"efforts": list(AGENT_EFFORTS["claude"]), "default_effort": None} for m in CLAUDE_MODELS]
+
+
+def _parse_fetched_at(data: dict) -> float:
+    raw = data.get("fetchedAt")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        return val if math.isfinite(val) else -1.0
+    if isinstance(raw, str):
+        try:
+            val = float(raw)
+        except ValueError:
+            return -1.0
+        return val if math.isfinite(val) else -1.0
+    return -1.0
+
+
+def _parse_claude_catalog(config: dict) -> list[dict]:
+    raw_models = config.get("models")
+    if not isinstance(raw_models, list):
+        return []
+    main_models: list[dict] = []
+    overflow_models: list[dict] = []
+    seen_ids: set[str] = set()
+    by_id: dict[str, dict] = {}
+    first_by_family_main: dict[str, dict] = {}
+    first_by_family_any: dict[str, dict] = {}
+
+    parsed: list[tuple[int, int, str, str, dict]] = []
+    for idx, item in enumerate(raw_models):
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str) or not (mid := raw_id.strip()):
+            continue
+        raw_name = item.get("name")
+        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else mid
+        raw_section = item.get("section")
+        section = raw_section if isinstance(raw_section, str) else ""
+        raw_runtime = item.get("runtime")
+        runtime = raw_runtime if isinstance(raw_runtime, dict) else {}
+        raw_family = runtime.get("family")
+        family = raw_family.strip().lower() if isinstance(raw_family, str) and raw_family.strip() else ""
+        raw_efforts = runtime.get("effort_levels")
+        efforts = (
+            [e for e in raw_efforts if isinstance(e, str) and e]
+            if isinstance(raw_efforts, list)
+            else []
+        )
+        if not efforts:
+            efforts = list(AGENT_EFFORTS["claude"])
+        raw_default = runtime.get("default_effort")
+        default_effort = raw_default if isinstance(raw_default, str) and raw_default in efforts else None
+        entry = {"id": mid, "name": name, "efforts": efforts, "default_effort": default_effort}
+        parsed.append((0 if section == "main" else 1, idx, section, family, entry))
+
+    parsed.sort(key=lambda row: (row[0], row[1]))
+    for rank, _, section, family, entry in parsed:
+        mid = entry["id"]
+        if mid in seen_ids:
+            continue
+        seen_ids.add(mid)
+        by_id[mid] = entry
+        if family:
+            if section == "main":
+                first_by_family_main.setdefault(family, entry)
+            first_by_family_any.setdefault(family, entry)
+        if rank == 0:
+            main_models.append(entry)
+        else:
+            overflow_models.append(entry)
+
+    if not by_id:
+        return []
+
+    raw_alias_targets = config.get("provider_alias_targets")
+    alias_targets = raw_alias_targets if isinstance(raw_alias_targets, dict) else {}
+    alias_entries: list[dict] = []
+    for base in CLAUDE_MODELS:
+        alias_id = base["id"]
+        if alias_id in seen_ids:
+            continue
+        target = None
+        target_info = alias_targets.get(alias_id)
+        if isinstance(target_info, dict):
+            default_id = target_info.get("default")
+            if isinstance(default_id, str) and default_id in by_id:
+                target = by_id[default_id]
+        if target is None:
+            target = first_by_family_main.get(alias_id) or first_by_family_any.get(alias_id)
+        if target is not None:
+            target_name = target["name"]
+            prefix = base["name"].removesuffix(" (최신)").strip() or alias_id.capitalize()
+            suffix = (
+                target_name[len(alias_id) + 1:].strip()
+                if target_name.lower().startswith(f"{alias_id} ")
+                else target_name
+            )
+            alias_name = f"{prefix} (최신 · {suffix})" if suffix else base["name"]
+            alias_entries.append({
+                "id": alias_id,
+                "name": alias_name,
+                "efforts": list(target["efforts"]),
+                "default_effort": target["default_effort"],
+            })
+        else:
+            alias_entries.append(base | {"efforts": list(AGENT_EFFORTS["claude"]), "default_effort": None})
+        seen_ids.add(alias_id)
+
+    return [*main_models, *alias_entries, *overflow_models]
+
+
+def claude_models(*, refresh: bool = False) -> list[dict]:
+    """Models from Claude Code's local model-catalog cache (`*-cc.json`, excluding `.badges.json`).
+
+    Respects `CLAUDE_CONFIG_DIR`, picks the newest valid `fetchedAt` entry, orders `main` models before
+    family-matched aliases and `overflow` models, and falls back to `CLAUDE_MODELS` when unavailable.
+    """
+    config_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    catalog_dir = config_dir / "cache" / "model-catalog"
+    cache_key = str(catalog_dir)
+    with _models_lock:
+        if (
+            not refresh
+            and _models_cache["claude_dir"] == cache_key
+            and time.time() - _models_cache["claude_at"] < MODELS_TTL_S
+        ):
+            return copy.deepcopy(_models_cache["claude"])
+        candidates: list[tuple[float, float, list[dict]]] = []
+        try:
+            paths = sorted(catalog_dir.glob("*-cc.json"))
+        except OSError:
+            paths = []
+        for path in paths:
+            if path.name.endswith(".badges.json") or not path.is_file():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                mtime = path.stat().st_mtime
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            catalog = data.get("catalog")
+            cfg = catalog.get("config") if isinstance(catalog, dict) else None
+            if not isinstance(cfg, dict):
+                continue
+            parsed = _parse_claude_catalog(cfg)
+            if parsed:
+                candidates.append((_parse_fetched_at(data), mtime, parsed))
+        if candidates:
+            candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            out = candidates[0][2]
+        else:
+            out = _fallback_claude_models()
+        _models_cache.update(claude_at=time.time(), claude_dir=cache_key, claude=out)
+        return copy.deepcopy(out)
 
 
 def codex_models(*, refresh: bool = False) -> list[dict]:
@@ -102,11 +266,11 @@ def codex_models(*, refresh: bool = False) -> list[dict]:
         return copy.deepcopy(out)
 
 
-def agent_models(*, refresh: bool = False, codex_loader=None) -> dict:
+def agent_models(*, refresh: bool = False, codex_loader=None, claude_loader=None) -> dict:
     """Model choices per agent tool for the 설정 page (id, name, efforts, default_effort)."""
-    claude = [m | {"efforts": list(AGENT_EFFORTS["claude"]), "default_effort": None} for m in CLAUDE_MODELS]
-    loader = codex_models if codex_loader is None else codex_loader
-    return {"codex": loader(refresh=refresh), "claude": claude}
+    cx_loader = codex_models if codex_loader is None else codex_loader
+    cl_loader = claude_models if claude_loader is None else claude_loader
+    return {"codex": cx_loader(refresh=refresh), "claude": cl_loader(refresh=refresh)}
 
 
 def agent_models_state(*, refresh: bool = False, models_loader=None) -> dict:

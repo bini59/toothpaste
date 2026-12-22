@@ -107,7 +107,7 @@ function ChartLegend({
             )}
           >
             <span className={cn("h-2 w-2 shrink-0 rounded-full", style.swatch)} aria-hidden />
-            <span className="max-w-[12rem] truncate">{s.label}</span>
+            <span className="max-w-[24rem] truncate" title={s.label}>{s.label}</span>
           </button>
         );
       })}

@@ -124,7 +124,8 @@ Docker로 바꾼 동안에는 호스트 설치용 `tp update`, `tp setup`, `tp m
   - 역할(**작업 (work)** / **리뷰 (review)**)과 조회 기간(**14일 / 30일 / 90일 / 전체**)을 고릅니다.
   - 다중 모델 선택기에서 `(tool, model, effort)` 칩을 여러 개 켜고 끄면(전체 선택/선택 해제 지원) 종합 점수 카드, 5축 역량 밸런스 레이더 차트, 품질 vs 토큰 비용 산점도(원 크기 = 표본 수 `n`), 세부 지표 그룹 막대그래프, 상세 지표표의 상대 점수·순위·항목별 최고값 강조가 즉시 다시 계산돼요.
   - 표본 수가 15건 미만(`n < 15`)인 모델에는 **표본 부족** 경고 배지가 표시돼요.
-  - `.log.json`에 `model`/`effort`가 비어 있는 실행은 수집 시점에 Codex `.log` 헤더(`model:`, `reasoning effort:`)와 세션 트랜스크립트(Codex 롤아웃, Claude `message.model`, Agy `PLANNER_RESPONSE.model`)에서 실제 실행 모델을 폴백으로 채웁니다. `none`처럼 유효 목록 밖의 노력도 값은 비우고(`NULL`), `.log.json`에 명시된 값(예: Claude 별칭 `opus`)은 덮어쓰지 않고 그대로 유지해요. 그래서 설정 별칭(`opus`)과 폴백으로 기록된 실모델 ID(`claude-opus-5-5`)는 서로 다른 조합으로 구분돼 집계됩니다.
+  - `.log.json`에 `model`/`effort`가 비어 있는 실행은 수집 시점에 Codex `.log` 헤더(`model:`, `reasoning effort:`)와 세션 트랜스크립트(Codex 롤아웃, Claude `message.model`, Agy `PLANNER_RESPONSE.model`)에서 실제 실행 모델을 폴백으로 채웁니다. `none`처럼 유효 목록 밖의 노력도 값은 비우고(`NULL`), Claude는 `.log.json`이나 기존 기록이 계열 별칭(`opus`/`sonnet`/`fable`/`haiku`)일 때도 세션 `.jsonl`의 `message.model`(예: `claude-opus-5-5`)이 확인되면 실제 실행 버전 ID로 기록·백필합니다(세션 파일이 없으면 기존 별칭 유지). 그래서 실운영 비교와 벤치마크에서 버전별 성능이 섞이지 않고 분리돼 집계됩니다.
+  - Claude 모델 목록은 로컬 `~/.claude/cache/model-catalog/*-cc.json`(`CLAUDE_CONFIG_DIR` 존중, `.badges.json` 제외, 최신 `fetchedAt` 기준)에서 버전별 모델(`main` 우선, 구버전 `overflow` 포함)과 기존 설정 하위 호환 별칭(`Opus (최신 · 5.5)` 등)을 읽어오며, 캐시가 없거나 손상되면 기본 별칭 목록으로 폴백합니다.
   - **작업** 종합 점수는 1회 통과(0.30)·자율성(0.20)·CI 통과(0.20)·속도(0.15)·토큰 효율(0.15) 가중 평균, **리뷰** 종합 점수는 정밀도(0.30)·검출률(0.30)·지적 밀도(0.15)·속도(0.10)·토큰 효율(0.15) 가중 평균으로 계산해요.
 
 - **벤치마크 실행**:

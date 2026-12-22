@@ -107,7 +107,7 @@ export function ModelSelector({
                         )}
                         aria-hidden
                       />
-                      <span className="max-w-[16rem] truncate">{opt.label}</span>
+                      <span className="max-w-[24rem] truncate">{opt.label}</span>
                       {opt.sublabel && (
                         <span className="tabular-nums text-[11px] opacity-80">{opt.sublabel}</span>
                       )}
