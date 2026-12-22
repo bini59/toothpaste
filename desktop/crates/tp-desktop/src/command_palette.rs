@@ -66,7 +66,7 @@ fn palette_item_icon(item: &PaletteItem) -> IconName {
             "screen:office" => IconName::LayoutDashboard,
             "screen:automations" => IconName::Bot,
             "screen:gardener" => IconName::CircleCheck,
-            "screen:monitoring" | "screen:metrics" => IconName::LayoutDashboard,
+            "screen:monitoring" | "screen:metrics" | "screen:model-eval" => IconName::LayoutDashboard,
             "screen:reviews" => IconName::CircleCheck,
             "screen:log" | "screen:help" => IconName::Info,
             "screen:system-jobs" => IconName::Settings2,

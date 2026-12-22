@@ -65,6 +65,10 @@ const Metrics = lazy(() => import("./views/Metrics").then(
   (module) => ({ default: module.Metrics }),
   () => ({ default: MetricsLoadError }),
 ));
+const ModelEval = lazy(() => import("./views/ModelEval").then(
+  (module) => ({ default: module.ModelEval }),
+  () => ({ default: ModelEvalLoadError }),
+));
 
 const saveStars = (key: string, next: string[]) => {
   try {
@@ -79,6 +83,15 @@ function MetricsLoadError() {
   return (
     <div className="space-y-3">
       <p role="alert" className="text-sm text-danger-700">지표 화면을 불러오지 못했어요.</p>
+      <Button size="sm" variant="secondary" onClick={() => location.reload()}>페이지 새로고침</Button>
+    </div>
+  );
+}
+
+function ModelEvalLoadError() {
+  return (
+    <div className="space-y-3">
+      <p role="alert" className="text-sm text-danger-700">모델 평가 화면을 불러오지 못했어요.</p>
       <Button size="sm" variant="secondary" onClick={() => location.reload()}>페이지 새로고침</Button>
     </div>
   );
@@ -445,6 +458,10 @@ export default function App({
           ) : tab === "metrics" ? (
             <Suspense fallback={<p role="status" className="text-sm text-text-muted">지표를 불러오는 중…</p>}>
               <Metrics sub={sub} />
+            </Suspense>
+          ) : tab === "model-eval" ? (
+            <Suspense fallback={<p role="status" className="text-sm text-text-muted">모델 평가를 불러오는 중…</p>}>
+              <ModelEval />
             </Suspense>
           ) : !s || !I ? (
             error ? <p className="text-sm text-danger-700">데이터를 불러오지 못했어요: {error}</p>

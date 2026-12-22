@@ -25,6 +25,7 @@ __all__ = [
     "DROPPABLE_STAGES",
     "GardenerProposalStatus",
     "GardenerRunStatus",
+    "ModelEvalRunStatus",
     "NotificationPriority",
     "PRDict",
     "PRMergeable",
@@ -331,6 +332,13 @@ class GardenerProposalStatus(StrEnum):
     PENDING = "pending"
     APPROVED = "approved"
     DISMISSED = "dismissed"
+
+
+class ModelEvalRunStatus(StrEnum):
+    RUNNING = "running"
+    DONE = "done"
+    STOPPED = "stopped"
+    FAILED = "failed"
 
 
 VIOLATION_PREFIX = "BLOCKED: 규칙 위반"
