@@ -6,22 +6,25 @@ use tokio::net::TcpListener;
 use tp_core::{
     AGENT_ROLE_CHAT, ActiveProfileSession, ActiveProfileStreamEvent, AgentConf, AgentModel,
     AgentModelsState, ApiClientConfig, ApproveRequest, ChatDraftKey, ChatDraftStore,
-    ChatEffectiveAgent, ChatReadAllItem, ChatReadAllRequest, ChatSendFile, ChatStreamEvent,
-    CompatibilityStatus, CoreError, DEFAULT_UI_SCALE_PERCENT, DashboardStreamEvent, DeployRequest,
-    DeviceLoginPollResult, EvaluateCapabilitiesOptions, FileConfigBackend, FileTokenStore,
-    GlobalConf, InboxDestination, InboxFilter, InboxNotification, InboxPriorityFilter,
-    InboxResponse, InboxScope, InboxTarget, LanMeOutcome, MAX_UI_SCALE_PERCENT,
-    MIN_UI_SCALE_PERCENT, MemoryConfigBackend, MemoryTokenStore, MultiInboxHub,
-    MultiInboxProfileInput, NotificationPriority, ProfileColor, ProfileConnectionStatus,
-    ProfileInboxBadge, ProfileInboxState, ProfileStore, ReplyRequest, ServerMeta, ServerMetaProbe,
-    ServerProfile, SseParser, TokenStore, TpClient, UpsertProfileInput,
+    ChatEffectiveAgent, ChatLiveTurn, ChatReadAllItem, ChatReadAllRequest, ChatSendFile,
+    ChatStreamConnection, ChatStreamEvent, ChatToolStatus, CompatibilityStatus, CoreError,
+    DEFAULT_UI_SCALE_PERCENT, DashboardStreamEvent, DeployRequest, DeviceLoginPollResult,
+    EvaluateCapabilitiesOptions, FileConfigBackend, FileTokenStore, GlobalChatConversation,
+    GlobalChatMessagesResponse, GlobalChatStreamEvent, GlobalConf, InboxDestination, InboxFilter,
+    InboxNotification, InboxPriorityFilter, InboxResponse, InboxScope, InboxTarget, LanMeOutcome,
+    MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, MemoryConfigBackend, MemoryTokenStore,
+    MultiInboxHub, MultiInboxProfileInput, NotificationPriority, ProfileColor,
+    ProfileConnectionStatus, ProfileInboxBadge, ProfileInboxState, ProfileStore, ReplyRequest,
+    ServerMeta, ServerMetaProbe, ServerProfile, SseParser, TokenStore, TpClient,
+    UpsertProfileInput, apply_done_to_global_thread, apply_global_stream_event_to_live_turn,
     build_compatibility_dismiss_key, chat_agent_select_effort, chat_agent_select_model,
     chat_agent_select_tool, compare_versions, evaluate_server_capabilities, is_loopback_url,
     mark_inbox_target_read, mark_multi_profile_all_read, mark_multi_profile_info_read,
     merge_multi_profile_inbox, merge_scoped_inbox, normalize_profile_url,
-    normalize_ui_scale_percent, notification_kind_label, parse_semver, plan_open_inbox_item,
-    profile_web_url, resolve_inbox_destination, resolve_notification_priority, sanitize_inbox_href,
-    step_ui_scale_down, step_ui_scale_up, summarize_profile_inbox, summarize_profile_switcher,
+    normalize_ui_scale_percent, notification_kind_label, parse_global_chat_event, parse_semver,
+    plan_open_inbox_item, profile_web_url, resolve_inbox_destination,
+    resolve_notification_priority, sanitize_inbox_href, step_ui_scale_down, step_ui_scale_up,
+    summarize_profile_inbox, summarize_profile_switcher,
 };
 
 #[derive(Debug, Clone)]
@@ -5908,4 +5911,61 @@ async fn chat_agent_client_endpoints_and_conversation_fields() {
         .expect("POST /api/chat/send");
     assert_eq!(send_req["id"], "c-new-99");
     assert_eq!(send_req["agent"]["tool"], "agy");
+}
+
+#[test]
+fn global_chat_sse_parsing_and_live_turn_updates() {
+    let mut parser = SseParser::new();
+    let frames = parser.feed_str(concat!(
+        "event: ready\n",
+        "data: {\"conversation_id\":\"gc-1\",\"turn\":10,\"role\":\"assistant\",\"agent\":\"claude\",\"running\":true,\"since\":\"2026-12-20T00:00:00Z\",\"draft\":null,\"text\":\"초기 \",\"tools\":[],\"log\":\"\"}\n\n",
+        "event: delta\n",
+        "data: {\"turn\":10,\"text\":\"응답\"}\n\n",
+        "event: tool\n",
+        "data: {\"turn\":10,\"id\":\"t1\",\"name\":\"read\",\"status\":\"completed\",\"summary\":\"AGENTS.md\"}\n\n",
+        "event: done\n",
+        "data: {\"conversation_id\":\"gc-1\",\"turn\":10,\"status\":\"completed\",\"failed\":false,\"message\":{\"id\":10,\"conversation_id\":\"gc-1\",\"role\":\"assistant\",\"text\":\"초기 응답\",\"ts\":\"2026-12-20T00:00:00Z\",\"agent\":\"claude\",\"failed\":false,\"finished_at\":\"2026-12-20T00:00:05Z\"},\"draft\":{\"id\":\"demo\",\"name\":\"Demo\",\"source\":\"github\",\"repos\":[{\"github\":\"acme/demo\"}]}}\n\n",
+    ));
+    assert_eq!(frames.len(), 4);
+
+    let mut live = ChatLiveTurn::default();
+    let ev0 = parse_global_chat_event(&frames[0]).expect("ready");
+    assert!(apply_global_stream_event_to_live_turn(&mut live, &ev0));
+    assert_eq!(live.connection, ChatStreamConnection::Live);
+    assert_eq!(live.text, "초기 ");
+
+    let ev1 = parse_global_chat_event(&frames[1]).expect("delta");
+    assert!(apply_global_stream_event_to_live_turn(&mut live, &ev1));
+    assert_eq!(live.text, "초기 응답");
+
+    let ev2 = parse_global_chat_event(&frames[2]).expect("tool");
+    assert!(apply_global_stream_event_to_live_turn(&mut live, &ev2));
+    assert_eq!(live.tools.len(), 1);
+    assert_eq!(live.tools[0].status, ChatToolStatus::Completed);
+
+    let ev3 = parse_global_chat_event(&frames[3]).expect("done");
+    let GlobalChatStreamEvent::Done(done) = ev3 else {
+        panic!("expected Done event");
+    };
+    assert!(done.has_draft);
+    assert_eq!(
+        done.draft.as_ref().and_then(|d| d.name.as_deref()),
+        Some("Demo")
+    );
+
+    let mut thread = GlobalChatMessagesResponse {
+        chat: GlobalChatConversation {
+            id: "gc-1".to_string(),
+            running: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(apply_done_to_global_thread(&mut thread, &done));
+    assert!(!thread.chat.running);
+    assert_eq!(thread.messages.len(), 1);
+    assert_eq!(
+        thread.draft.as_ref().and_then(|d| d.id.as_deref()),
+        Some("demo")
+    );
 }

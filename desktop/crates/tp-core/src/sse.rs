@@ -1,4 +1,7 @@
 use crate::error::CoreError;
+use crate::global_chat::{
+    GlobalChatStreamEvent, GlobalChatStreamReady, parse_global_done_value,
+};
 use crate::types::{
     ChatBtwStreamDone, ChatBtwStreamEvent, ChatBtwStreamReady, ChatStreamDone, ChatStreamEvent,
     ChatStreamReady, ChatStreamStatus, DashboardStreamEvent, DashboardStreamPayload, SseFrame,
@@ -370,5 +373,58 @@ impl ChatStream {
             Err(e) => return Some(Err(e)),
         };
         Some(parse_chat_event(&frame))
+    }
+}
+
+pub fn parse_global_chat_event(frame: &SseFrame) -> Result<GlobalChatStreamEvent, CoreError> {
+    match frame.event.as_str() {
+        "ready" => Ok(GlobalChatStreamEvent::Ready(serde_json::from_str::<
+            GlobalChatStreamReady,
+        >(&frame.data)?)),
+        "delta" => {
+            let raw: Value = serde_json::from_str(&frame.data)?;
+            let text = raw
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let turn = raw.get("turn").and_then(Value::as_i64);
+            Ok(GlobalChatStreamEvent::Delta { text, turn, raw })
+        }
+        "tool" => Ok(GlobalChatStreamEvent::Tool(serde_json::from_str(
+            &frame.data,
+        )?)),
+        "status" => Ok(GlobalChatStreamEvent::Status(serde_json::from_str::<
+            ChatStreamStatus,
+        >(&frame.data)?)),
+        "log" => Ok(GlobalChatStreamEvent::Log(serde_json::from_str(
+            &frame.data,
+        )?)),
+        "done" => {
+            let raw: Value = serde_json::from_str(&frame.data)?;
+            Ok(GlobalChatStreamEvent::Done(parse_global_done_value(raw)?))
+        }
+        _ => Ok(GlobalChatStreamEvent::Unknown {
+            event: frame.event.clone(),
+            data: frame.data.clone(),
+        }),
+    }
+}
+
+pub struct GlobalChatStream {
+    inner: SseStream,
+}
+
+impl GlobalChatStream {
+    pub fn new(inner: SseStream) -> Self {
+        Self { inner }
+    }
+
+    pub async fn next_event(&mut self) -> Option<Result<GlobalChatStreamEvent, CoreError>> {
+        let frame = match self.inner.next_frame().await? {
+            Ok(f) => f,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(parse_global_chat_event(&frame))
     }
 }

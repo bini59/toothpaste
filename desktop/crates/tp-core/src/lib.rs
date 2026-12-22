@@ -5,6 +5,7 @@ pub mod chat;
 pub mod client;
 pub mod error;
 pub mod gardener;
+pub mod global_chat;
 pub mod inbox;
 pub mod milestone;
 pub mod monitoring;
@@ -134,11 +135,27 @@ pub use notifications::{
     NativeNotificationTracker, PendingNativeNotification, TrayBadgeSummary,
     resolve_notification_deeplink, summarize_tray_badge,
 };
+pub use global_chat::{
+    GLOBAL_CHAT_EXAMPLES, GLOBAL_CHAT_MAX_TEXT, GlobalChatChatResponse, GlobalChatConversation,
+    GlobalChatConversationsResponse, GlobalChatDeleteResponse, GlobalChatMessage,
+    GlobalChatMessagesResponse, GlobalChatNewResponse, GlobalChatSendResponse,
+    GlobalChatStreamDone, GlobalChatStreamEvent, GlobalChatStreamReady, ParsedGlobalChatMarkdown,
+    ParsedProjectDraftBlock, ProjectDraft, ProjectDraftCreateRepo, ProjectDraftRepo,
+    ProjectDraftSummary, apply_done_to_global_thread, apply_global_stream_event_to_live_turn,
+    canonical_draft_key, extract_latest_project_draft, parse_project_draft_blocks,
+    parse_project_draft_object, resolve_deleted_global_conversation_fallback,
+    resolve_draft_create_repo_spec, resolve_global_draft, summarize_project_draft,
+    upsert_global_conversation,
+};
 pub use onboard::{
-    ConfigUpdateItem, ONBOARD_REPO_ROLES, ONBOARD_UNSORTED_PROJECT_ID, OnboardAsanaProject,
+    ConfigUpdateItem, MAX_CREATE_REPO_DESCRIPTION_LEN, MAX_CREATE_REPO_NAME_LEN,
+    ONBOARD_REPO_ROLES, ONBOARD_UNSORTED_PROJECT_ID, OnboardAsanaProject,
     OnboardAsanaProjectsResponse, OnboardCheckPathRequest, OnboardCloneJob, OnboardCloneRequest,
-    OnboardCloneStatus, OnboardGithubRepo, OnboardGithubReposResponse, OnboardPathCheck,
-    default_repo_name_from_github, is_valid_project_id, is_valid_repo_name, slugify_project_id,
+    OnboardCloneStatus, OnboardCreateRepoRequest, OnboardCreateRepoResponse,
+    OnboardCreateRepoSpec, OnboardGithubRepo, OnboardGithubReposResponse, OnboardPathCheck,
+    build_create_repo_request, default_repo_name_from_github, extract_owner_suggestions,
+    is_valid_project_id, is_valid_repo_name, normalize_draft_role, slugify_project_id,
+    validate_create_repo_description, validate_create_repo_name, validate_create_repo_owner,
     validate_project_id, validate_repo_name,
 };
 pub use palette::{
@@ -199,8 +216,8 @@ pub use settings::{
     repo_dependency_candidates, serialize_repo_draft, validate_notion_filters,
 };
 pub use sse::{
-    ChatBtwStream, ChatStream, DashboardStream, SseParser, SseStream, parse_btw_event,
-    parse_chat_event, parse_dashboard_event,
+    ChatBtwStream, ChatStream, DashboardStream, GlobalChatStream, SseParser, SseStream,
+    parse_btw_event, parse_chat_event, parse_dashboard_event, parse_global_chat_event,
 };
 pub use types::*;
 pub use updater::{

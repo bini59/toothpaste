@@ -9,6 +9,7 @@ mod chat_view;
 mod command_palette;
 mod compat_banner;
 mod gardener_view;
+mod global_chat_view;
 mod help_view;
 mod inbox_view;
 mod milestones_view;

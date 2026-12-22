@@ -62,6 +62,7 @@ pub struct PaletteInput<'a> {
 
 const DEFAULT_SCREENS: &[(&str, &str, &str)] = &[
     ("inbox", "수신함", "알림 · 안 읽은 대화"),
+    ("chat", "전체 대화", "모든 프로젝트 질의 · 초안 생성"),
     ("board", "보드", "칸반 보드 · 리뷰 · 승인"),
     ("tickets", "전체 티켓", "검색 · 필터 · 테이블"),
     ("blocked", "막힘 티켓", "막힘 이력 타임라인 · 답장"),

@@ -25,6 +25,7 @@ use crate::gardener_view::{
     FindingFilter, GardenerTab, GardenerViewState, RepoErrorState, create_gardener_dismiss_input,
     render_gardener_view,
 };
+use crate::global_chat_view::{GlobalChatViewState, render_global_chat_view};
 use crate::help_view::{HelpViewState, render_help_view};
 use crate::inbox_view::{InboxViewState, render_inbox_view};
 use crate::milestones_view::{
@@ -193,6 +194,9 @@ pub enum MonitoringSection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavRoute {
     Inbox,
+    GlobalChat {
+        conversation_id: Option<String>,
+    },
     Board {
         ticket_key: Option<String>,
         ticket_gid: Option<String>,
@@ -230,6 +234,12 @@ impl NavRoute {
     pub fn hash(&self) -> String {
         match self {
             Self::Inbox => "#inbox".to_string(),
+            Self::GlobalChat { conversation_id } => match conversation_id {
+                Some(id) if !id.trim().is_empty() => {
+                    format!("#chat/{}", encode_hash_segment(id.trim()))
+                }
+                _ => "#chat".to_string(),
+            },
             Self::Board { ticket_key, .. } => match ticket_key {
                 Some(key) if !key.trim().is_empty() => {
                     format!("#board/{}", encode_hash_segment(key.trim()))
@@ -305,6 +315,7 @@ impl NavRoute {
     pub fn titlebar_label(&self, projects: &[Project]) -> String {
         match self {
             Self::Inbox => "수신함".to_string(),
+            Self::GlobalChat { .. } => "전체 대화".to_string(),
             Self::Board { ticket_key, .. } => match ticket_key {
                 Some(key) if !key.trim().is_empty() => format!("보드 · {}", key.trim()),
                 _ => "보드".to_string(),
@@ -367,6 +378,7 @@ impl NavRoute {
             Self::Start => Some("시작하기"),
             Self::Update => Some("업데이트"),
             Self::Inbox
+            | Self::GlobalChat { .. }
             | Self::Board { .. }
             | Self::Tickets
             | Self::Blocked { .. }
@@ -975,6 +987,7 @@ pub struct DesktopShell {
     pub(crate) palette_state: CommandPaletteState,
     pub(crate) usage_state: UsageCardState,
     pub(crate) chat_state: ChatViewState,
+    pub(crate) global_chat_state: GlobalChatViewState,
     pub(crate) milestones_state: MilestonesViewState,
     pub(crate) release_state: ReleaseViewState,
     pub(crate) automations_state: AutomationsViewState,
@@ -991,7 +1004,7 @@ pub struct DesktopShell {
     active_stream_connected: bool,
     pub(crate) active_status_error: Option<(ProfileConnectionStatus, String)>,
 
-    route: NavRoute,
+    pub(crate) route: NavRoute,
     route_history: RouteHistory,
     pub(crate) theme_preference: ThemePreference,
     pub(crate) ui_scale_percent: u16,
@@ -1021,6 +1034,8 @@ pub struct DesktopShell {
     pub(crate) board_override_input: Entity<TextareaState>,
     chat_composer_input: Entity<TextareaState>,
     pub(crate) chat_rename_input: Entity<InputState>,
+    pub(crate) global_chat_composer_input: Entity<TextareaState>,
+    pub(crate) global_chat_rename_input: Entity<InputState>,
     pub(crate) chat_search_input: Entity<InputState>,
     pub(crate) chat_memory_input: Entity<TextareaState>,
     pub(crate) chat_fts_search_input: Entity<InputState>,
@@ -1250,6 +1265,16 @@ impl DesktopShell {
         });
         let chat_rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("대화 제목을 입력하세요"));
+        let global_chat_composer_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(format!(
+                    "모든 프로젝트에 대해 질문하거나 새 프로젝트 초안을 요청하세요… (Enter / {} 전송)",
+                    crate::ui::send_shortcut_label()
+                ))
+                .submit_on_enter(true)
+        });
+        let global_chat_rename_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("대화 제목"));
         let chat_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("아카이브 제목 · 내용 필터"));
         let chat_memory_input = cx.new(|cx| {
@@ -1415,6 +1440,26 @@ impl DesktopShell {
                 }
             },
         ));
+        subscriptions.push(cx.subscribe_in(
+            &global_chat_composer_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary, shift } = ev
+                    && (*secondary || !*shift)
+                {
+                    this.submit_global_chat_composer(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &global_chat_rename_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.commit_global_chat_rename(window, cx);
+                }
+            },
+        ));
         subscriptions.push(
             cx.subscribe(&url_input, |this, entity, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
@@ -1574,6 +1619,7 @@ impl DesktopShell {
             palette_state: CommandPaletteState::default(),
             usage_state: UsageCardState::default(),
             chat_state: ChatViewState::default(),
+            global_chat_state: GlobalChatViewState::default(),
             milestones_state: MilestonesViewState::default(),
             release_state: ReleaseViewState::default(),
             automations_state: AutomationsViewState::default(),
@@ -1617,6 +1663,8 @@ impl DesktopShell {
             board_override_input,
             chat_composer_input,
             chat_rename_input,
+            global_chat_composer_input,
+            global_chat_rename_input,
             chat_search_input,
             chat_memory_input,
             chat_fts_search_input,
@@ -1820,6 +1868,11 @@ impl DesktopShell {
                             ) {
                                 self.refresh_chat_on_topic_update(cx);
                             }
+                        }
+                        if topics.iter().any(|t| t == "chat")
+                            && matches!(self.route, NavRoute::GlobalChat { .. })
+                        {
+                            self.refresh_global_chat_on_topic_update(cx);
                         }
                     }
                     ActiveProfileStreamEvent::Unauthorized { message, .. } => {
@@ -4412,6 +4465,11 @@ impl DesktopShell {
         self.sync_pending_chat_composer(window, cx);
         self.chat_memory_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.global_chat_state.reset_for_profile_switch();
+        self.global_chat_composer_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.global_chat_rename_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.chat_fts_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.chat_btw_input
@@ -4611,6 +4669,10 @@ impl DesktopShell {
     fn reload_active_route_data(&mut self, cx: &mut Context<Self>) {
         match active_route_reload_plan(&self.route) {
             ActiveRouteReload::None => {}
+            ActiveRouteReload::GlobalChat => {
+                let cid = self.global_chat_state.selected_id.clone();
+                self.ensure_global_chat_loaded(cid, cx);
+            }
             ActiveRouteReload::Automations => self.fetch_routines_list(cx),
             ActiveRouteReload::Gardener => self.refresh_gardener_all(cx),
             ActiveRouteReload::Monitoring(sec) => self.load_monitoring_section(sec, cx),
@@ -4808,12 +4870,23 @@ impl DesktopShell {
                 ..
             }
         );
-        if let NavRoute::Project {
+        if let NavRoute::GlobalChat { conversation_id } = route.clone() {
+            self.cleanup_btw_thread_on_server();
+            self.chat_state.btw.reset();
+            self.chat_state.abort_stream();
+            self.chat_state.live_turn = None;
+            self.chat_state.clear_pending_navigation();
+            self.chat_state.clear_transient_ui();
+            self.webview_preview.cancel_pending_open();
+            self.route = route;
+            self.ensure_global_chat_loaded(conversation_id, cx);
+        } else if let NavRoute::Project {
             project_id,
             tab: ProjectTab::Chat,
             conversation_id,
         } = route.clone()
         {
+            self.global_chat_state.leave_view();
             self.route = route;
             if !was_on_chat {
                 let has_loaded_thread = self.chat_state.thread.is_some()
@@ -4829,6 +4902,7 @@ impl DesktopShell {
             }
             self.ensure_chat_loaded(Some(project_id), conversation_id, cx);
         } else {
+            self.global_chat_state.leave_view();
             self.cleanup_btw_thread_on_server();
             self.chat_state.btw.reset();
             self.chat_state.abort_stream();
@@ -7842,6 +7916,12 @@ impl DesktopShell {
         match target {
             PaletteTarget::Screen(key) => match key.as_str() {
                 "inbox" => self.set_route(NavRoute::Inbox, cx),
+                "chat" => self.set_route(
+                    NavRoute::GlobalChat {
+                        conversation_id: None,
+                    },
+                    cx,
+                ),
                 "board" => self.set_route(
                     NavRoute::Board {
                         ticket_key: None,
@@ -10255,6 +10335,7 @@ impl Render for DesktopShell {
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.sync_pending_settings_inputs(window, cx);
+        self.sync_pending_onboard_repo_inputs(window, cx);
         self.sync_pending_chat_composer(window, cx);
         self.sync_pending_chat_memory_input(window, cx);
         if matches!(
@@ -10321,6 +10402,12 @@ impl Render for DesktopShell {
         } else {
             match &self.route {
                 NavRoute::Inbox => render_inbox_view(self, cx),
+                NavRoute::GlobalChat { .. } => render_global_chat_view(
+                    self,
+                    &self.global_chat_composer_input,
+                    &self.global_chat_rename_input,
+                    cx,
+                ),
                 NavRoute::Board {
                     ticket_key,
                     ticket_gid,
@@ -11167,6 +11254,22 @@ impl DesktopShell {
                         theme,
                         cx.listener(|this, _, _, cx| {
                             this.set_route(NavRoute::Inbox, cx);
+                        }),
+                    ))
+                    .child(sidebar_nav_item(
+                        "nav-global-chat",
+                        IconName::SquareTerminal,
+                        "전체 대화",
+                        matches!(self.route, NavRoute::GlobalChat { .. }),
+                        None,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_route(
+                                NavRoute::GlobalChat {
+                                    conversation_id: None,
+                                },
+                                cx,
+                            );
                         }),
                     ))
                     .child(sidebar_nav_item(
@@ -12325,6 +12428,9 @@ fn sanitize_route_for_profile_switch(route: &NavRoute, reset_scoped_params: bool
             ticket_gid: None,
         },
         NavRoute::Project { .. } => NavRoute::Inbox,
+        NavRoute::GlobalChat { .. } => NavRoute::GlobalChat {
+            conversation_id: None,
+        },
         NavRoute::Inbox
         | NavRoute::Tickets
         | NavRoute::Release
@@ -12343,6 +12449,7 @@ fn sanitize_route_for_profile_switch(route: &NavRoute, reset_scoped_params: bool
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveRouteReload {
     None,
+    GlobalChat,
     Automations,
     Gardener,
     Monitoring(MonitoringSection),
@@ -12355,6 +12462,7 @@ enum ActiveRouteReload {
 
 fn active_route_reload_plan(route: &NavRoute) -> ActiveRouteReload {
     match route {
+        NavRoute::GlobalChat { .. } => ActiveRouteReload::GlobalChat,
         NavRoute::Automations => ActiveRouteReload::Automations,
         NavRoute::Gardener => ActiveRouteReload::Gardener,
         NavRoute::Monitoring(sec) => ActiveRouteReload::Monitoring(*sec),
@@ -13807,5 +13915,31 @@ mod tests {
             .expect("filename");
         assert!(filename.starts_with("tp-artifact-chart_v1__svg-"));
         assert!(filename.ends_with(".html"));
+    }
+
+    #[test]
+    fn global_chat_route_hash_titlebar_reload_and_sanitize() {
+        let projects = Vec::new();
+        let gc_root = NavRoute::GlobalChat {
+            conversation_id: None,
+        };
+        let gc_sub = NavRoute::GlobalChat {
+            conversation_id: Some("gc-123".to_string()),
+        };
+        assert_eq!(gc_root.hash(), "#chat");
+        assert_eq!(gc_sub.hash(), "#chat/gc-123");
+        assert_eq!(gc_root.titlebar_label(&projects), "전체 대화");
+        assert_eq!(gc_sub.titlebar_label(&projects), "전체 대화");
+        assert!(!gc_root.is_more_menu_route());
+        assert_eq!(
+            active_route_reload_plan(&gc_sub),
+            ActiveRouteReload::GlobalChat
+        );
+        assert_eq!(
+            sanitize_route_for_profile_switch(&gc_sub, true),
+            NavRoute::GlobalChat {
+                conversation_id: None
+            }
+        );
     }
 }
